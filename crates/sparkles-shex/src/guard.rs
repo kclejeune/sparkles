@@ -1605,6 +1605,17 @@ impl CommitGuard for ShexGuard {
         self.inner.bypassed(seq);
     }
 
+    fn settings_files(&self) -> sparkles_core::Result<Option<Vec<(String, Vec<u8>)>>> {
+        let config = serde_json::to_vec_pretty(self.config()).map_err(|e| {
+            sparkles_core::Error::invalid(format!("cannot copy the ShEx configuration: {e}"))
+        })?;
+        let mut files = vec![(CONFIG_FILE.to_string(), config)];
+        if let Some((file, text)) = self.schema_copy() {
+            files.push((file.to_string(), text.as_bytes().to_vec()));
+        }
+        Ok(Some(files))
+    }
+
     fn describe(&self) -> String {
         self.inner.describe()
     }

@@ -204,6 +204,76 @@ fn a_clone_without_its_guard_refuses_writes() {
     c.update(BAD).unwrap();
 }
 
+/// A `guards` list has no top-level mode. A file that turns it off with one is malformed,
+/// and neither the dataset nor its clones become writable.
+#[test]
+fn a_combined_configuration_cannot_be_turned_off_as_a_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(&Dataset::open(dir.path()).unwrap());
+    let config = json!({"format":4, "mode":"off", "guards":[shacl(), shex()]});
+    std::fs::write(dir.path().join("validation.json"), config.to_string()).unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let memory = |ds: &Dataset| {
+        let c = ds
+            .clone_to_memory_with("c", &Default::default(), &Default::default())
+            .unwrap();
+        assert!(c.store.guard_required());
+        Dataset::from_store(c.store)
+    };
+    let first = memory(&ds);
+    let second = memory(&first);
+    for ds in [&ds, &first, &second] {
+        assert!(ds.guard_error().is_some());
+        assert!(matches!(ds.update(GOOD), Err(Error::GuardMissing(_))));
+    }
+}
+
+/// The settings of an in-memory source belong to the captured state, whatever changes
+/// while its quads are copied.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_memory_clone_keeps_the_settings_of_its_cut() {
+    use std::sync::Arc;
+    for language in ["shacl", "shex", "combined"] {
+        let ds = Dataset::memory();
+        fill(&ds);
+        set(&ds, language);
+        let other = ds.clone();
+        ds.store().set_failpoint(
+            "clone-captured",
+            Some(Arc::new(move |_| {
+                other.validation().guard().reset().unwrap();
+                other.queries().delete("people", None).unwrap();
+                other.update(BAD).unwrap();
+            })),
+        );
+        let c = ds.clone_to_memory_with("c", &Default::default(), &Default::default());
+        ds.store().set_failpoint("clone-captured", None);
+        let c = Dataset::from_store(c.unwrap().store);
+        assert!(ds.write_guard().is_none());
+        assert!(ds.queries().get("people", None).is_none());
+        assert_eq!(c.write_guard().unwrap().language().name(), language);
+        // the bad person is not in the copy, which its guard therefore accepts
+        assert_eq!(people(&c), 1);
+        assert!(matches!(c.update(BAD), Err(Error::Rejected(_))));
+        c.update(GOOD).unwrap();
+
+        // and a guard that is installed during the copy is not the clone's
+        let other = ds.clone();
+        ds.update("DELETE DATA { <urn:bad> a <urn:P> }").unwrap();
+        ds.store().set_failpoint(
+            "clone-captured",
+            Some(Arc::new(move |_| set(&other, language))),
+        );
+        let c = ds.clone_to_memory_with("c", &Default::default(), &Default::default());
+        ds.store().set_failpoint("clone-captured", None);
+        let c = Dataset::from_store(c.unwrap().store);
+        assert!(ds.write_guard().is_some());
+        assert!(c.write_guard().is_none() && c.guard_error().is_none());
+        c.update(BAD).unwrap();
+    }
+}
+
 /// An in-memory clone has no file that could be repaired, so unreadable stored queries
 /// refuse it.
 #[test]

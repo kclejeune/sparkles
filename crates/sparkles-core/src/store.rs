@@ -12372,15 +12372,22 @@ impl Store {
     /// it is opened: `text.json` (full-text search) and `geo.json` (the spatial index),
     /// when they are on. An in-memory store renders them from its running indexes.
     pub(crate) fn index_config_files(&self) -> Result<Vec<(&'static str, Vec<u8>)>> {
-        let read = |file: &str| -> Result<Option<Vec<u8>>> {
-            let Some(root) = &self.root else {
-                return Ok(None);
-            };
-            match std::fs::read(root.join(file)) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            }
+        self.index_config_files_with(|path| match std::fs::read(path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        })
+    }
+
+    /// [`index_config_files`](Self::index_config_files), with `read` for the files of a
+    /// persistent store. It gives `None` for a missing file.
+    fn index_config_files_with(
+        &self,
+        read: impl Fn(&Path) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        let read = |file: &str| match &self.root {
+            Some(root) => read(&root.join(file)),
+            None => Ok(None),
         };
         let mut out = Vec::new();
         // Persistent copies use the same durable active settings as file backup.
@@ -15469,11 +15476,7 @@ pub fn named(iri: &str) -> NamedNode {
 /// does not parse also requires a guard (fail closed).
 fn guard_required_by(root: &Path) -> bool {
     match std::fs::read(root.join(crate::guard::config::CONFIG_FILE)) {
-        Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
-            .map(|j| {
-                j.get("guards").is_some() || j.get("mode").and_then(|m| m.as_str()) != Some("off")
-            })
-            .unwrap_or(true),
+        Ok(b) => !crate::guard::config::is_off(&b),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }

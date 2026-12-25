@@ -151,12 +151,23 @@ struct Capture {
     files: Option<(PathBuf, LeaseGuard)>,
     /// the managed definitions current when the snapshot was taken
     definitions: Vec<super::DefinitionFile>,
-    /// the write-time validation and stored query files at that time
-    settings: super::definitions::ClonedSettings,
+    /// the settings of the destination's [`SettingsScope`] at that time
+    settings: super::definitions::CapturedSettings,
     /// the managed-graph registry's files (see [`crate::managed`]) at that time
     managed: Vec<(&'static str, Vec<u8>)>,
     /// captured configuration-history state and source provenance, when activated
     activated: Option<ActivatedCapture>,
+}
+
+/// Which settings a capture takes for its destination.
+#[derive(Clone, Copy)]
+enum SettingsScope {
+    /// The validation and stored query files, for a database directory.
+    Directory,
+    /// The same settings, which an in-memory source holds in memory.
+    Memory,
+    /// Every settings file of an archive.
+    Archive,
 }
 
 struct ActivatedCapture {
@@ -236,7 +247,7 @@ impl Store {
                 dir.display()
             )));
         }
-        let mut cap = self.clone_capture(opts, preparation)?;
+        let mut cap = self.clone_capture(opts, SettingsScope::Directory, preparation)?;
         // a definition the clone could not open is refused before anything is written
         super::definitions::check_all(&cap.definitions)?;
         std::fs::create_dir_all(dir)?;
@@ -352,7 +363,7 @@ impl Store {
         // write-time validation stays configured (the clone judges its first write in
         // full), and the stored queries, the named projections and the GraphQL
         // configuration come along
-        for (f, bytes) in &cap.settings {
+        for (f, bytes) in &cap.settings.files {
             write_atomic(&dir.join(f), bytes)?;
         }
         if let Some(root) = &self.root {
@@ -440,10 +451,9 @@ impl Store {
     /// `store_opts`. Its base is a generation in a temporary directory, as an
     /// in-memory store's is after a bulk load, which the store removes when it is
     /// dropped. The full-text, spatial and vector indexes are configured as in this
-    /// store and built again. The write-time validation and the stored queries of a
-    /// persistent store come along for the dataset that adopts the clone. Until then a
-    /// clone that requires validation refuses writes. An in-memory store keeps neither
-    /// itself, so its dataset passes them on.
+    /// store and built again. The write-time validation and the stored queries come
+    /// along for the dataset that adopts the clone, as they are when the snapshot is
+    /// taken. Until then a clone that requires validation refuses writes.
     /// A clone over `store_opts.max_memory_bytes` fails with `507`.
     pub fn clone_to_memory(
         &self,
@@ -451,7 +461,7 @@ impl Store {
         store_opts: StoreOptions,
     ) -> Result<(Store, CloneReport)> {
         let t0 = std::time::Instant::now();
-        let mut cap = self.clone_capture(opts, None)?;
+        let mut cap = self.clone_capture(opts, SettingsScope::Memory, None)?;
         let tmp = tempfile::Builder::new().prefix("sparkles-mem-").tempdir()?;
         let built =
             self.clone_generation(tmp.path(), &cap, opts, store_opts.min_free_disk_bytes)?;
@@ -600,7 +610,11 @@ impl Store {
         report(opts, 0.95, "configuring indexes");
         store.copy_memory_requests(&cap.definitions)?;
         store.seed_cloned_views(&cap.definitions)?;
-        store.seed_cloned_settings(cap.settings)?;
+        store.seed_cloned_settings(cap.settings.files)?;
+        if cap.settings.guard_missing {
+            store.set_guard_required(true);
+            store.set_guard_missing_reason(cap.settings.reason);
+        }
         self.configure_indexes(&store)?;
         report(opts, 1.0, "done");
         let report = CloneReport {
@@ -619,24 +633,39 @@ impl Store {
         Ok((store, report))
     }
 
-    /// The write-time validation and stored query files of this store's directory. An
-    /// in-memory store has none: its dataset holds them.
-    fn clone_settings(&self) -> Result<super::definitions::ClonedSettings> {
+    /// The settings of `scope`. Callers hold the writer lock. Every file must be a
+    /// regular one that fits an archive block.
+    fn clone_settings(&self, scope: SettingsScope) -> Result<super::definitions::CapturedSettings> {
         let Some(root) = &self.root else {
-            return Ok(Vec::new());
+            return match scope {
+                SettingsScope::Memory => self.capture_memory_settings(),
+                SettingsScope::Directory | SettingsScope::Archive => Ok(Default::default()),
+            };
+        };
+        let read = |path: &Path| super::definitions::read(path, archive::MAX_BLOCK as u64);
+        let names: Vec<&str> = match scope {
+            SettingsScope::Archive => archive::settings().collect(),
+            SettingsScope::Directory | SettingsScope::Memory => crate::guard::config::FILES
+                .into_iter()
+                .chain([crate::stored::FILE])
+                .collect(),
         };
         let mut files = Vec::new();
-        for f in crate::guard::config::FILES
-            .into_iter()
-            .chain([crate::stored::FILE])
-        {
-            match std::fs::read(root.join(f)) {
-                Ok(b) => files.push((f.to_string(), b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+        for name in names {
+            if let Some(bytes) = read(&root.join(name))? {
+                files.push((name.to_string(), bytes));
             }
         }
-        Ok(files)
+        if matches!(scope, SettingsScope::Archive) {
+            for (name, bytes) in self.index_config_files_with(read)? {
+                files.retain(|(n, _)| n != name);
+                files.push((name.to_string(), bytes));
+            }
+        }
+        Ok(super::definitions::CapturedSettings {
+            files,
+            ..Default::default()
+        })
     }
 
     /// The time of a clone's root commit: the store's clock, never before the commit
@@ -657,10 +686,11 @@ impl Store {
     fn clone_capture(
         &self,
         opts: &CloneOptions,
+        scope: SettingsScope,
         preparation: Option<&crate::access::Preparation>,
     ) -> Result<Capture> {
         for _ in 0..2 {
-            if let Some(cap) = self.clone_capture_once(opts, preparation)? {
+            if let Some(cap) = self.clone_capture_once(opts, scope, preparation)? {
                 return Ok(cap);
             }
         }
@@ -672,6 +702,7 @@ impl Store {
     fn clone_capture_once(
         &self,
         opts: &CloneOptions,
+        scope: SettingsScope,
         preparation: Option<&crate::access::Preparation>,
     ) -> Result<Option<Capture>> {
         self.failpoint("clone-admitting");
@@ -733,7 +764,7 @@ impl Store {
             }
             // the lock also keeps a configuration together with the shapes or schema it
             // names
-            let settings = self.clone_settings()?;
+            let settings = self.clone_settings(scope)?;
             let (managed, locked_activated) = if self.configuration_activated() {
                 let state = self.managed_state_shared();
                 let is_installed = matches!(

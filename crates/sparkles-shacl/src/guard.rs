@@ -1353,6 +1353,32 @@ impl CommitGuard for ShaclGuard {
         self.inner.rekey(old, new);
     }
 
+    fn settings_files(&self) -> sparkles_core::Result<Option<Vec<(String, Vec<u8>)>>> {
+        // inline shapes become the copy that a persistent dataset keeps, always in Turtle
+        let files = || -> Result<_> {
+            let mut cfg = self.config().clone();
+            let mut files = Vec::new();
+            if let Some(text) = cfg.shapes.inline.take() {
+                let syntax = inline_syntax(&cfg)?;
+                let text = if syntax == ShapesSyntax::default() {
+                    text
+                } else {
+                    crate::syntax::convert(&text, syntax, ShapesSyntax::default(), None)?
+                };
+                cfg.shapes.file = Some(SHAPES_FILE.into());
+                cfg.shapes.sha256 = Some(sha256_hex(text.as_bytes()));
+                cfg.shapes.format = None;
+                files.push((SHAPES_FILE.to_string(), text.into_bytes()));
+            }
+            let config = serde_json::to_vec_pretty(&cfg)?;
+            files.insert(0, (CONFIG_FILE.to_string(), config));
+            Ok(files)
+        };
+        files().map(Some).map_err(|e| {
+            sparkles_core::Error::invalid(format!("cannot copy the SHACL configuration: {e:#}"))
+        })
+    }
+
     fn describe(&self) -> String {
         self.inner.describe()
     }

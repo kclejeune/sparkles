@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"SPKX\0\0\0\x01";
-const MAX_BLOCK: usize = 64 << 20;
+pub(super) const MAX_BLOCK: usize = 64 << 20;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -28,7 +28,7 @@ struct Header {
     views: BTreeMap<String, (u32, String)>,
 }
 
-fn settings() -> impl Iterator<Item = &'static str> {
+pub(super) fn settings() -> impl Iterator<Item = &'static str> {
     crate::guard::config::FILES.into_iter().chain([
         crate::stored::FILE,
         crate::stored_mappings::FILE,
@@ -96,30 +96,26 @@ impl Store {
         if opts.graphs.is_some() || !opts.exclude_graphs.is_empty() {
             return Err(Error::invalid("archives require the complete dataset"));
         }
-        let cap = self.clone_capture(opts, None)?;
+        let cap = self.clone_capture(opts, SettingsScope::Archive, None)?;
         if cap.activated.is_some() || !cap.managed.is_empty() || cap.sources.is_some() {
             return Err(Error::unsupported(
                 "archive transfer of managed or provenance-bearing data",
             ));
         }
-        let mut configuration = BTreeMap::new();
-        if let Some(root) = self.root() {
-            for file in settings() {
-                if let Some(bytes) = definitions::read(&root.join(file), MAX_BLOCK as u64)? {
-                    configuration.insert(
-                        file.to_owned(),
-                        String::from_utf8(bytes)
-                            .map_err(|_| Error::invalid("non-UTF-8 clone setting"))?,
-                    );
-                }
-            }
+        let mut files = cap.settings.files;
+        if self.root().is_none() {
+            // an in-memory store has no settings files but renders those of its indexes
+            let rendered = self.index_config_files()?.into_iter();
+            files.extend(rendered.map(|(file, bytes)| (file.to_owned(), bytes)));
         }
-        for (file, bytes) in self.index_config_files()? {
-            configuration.insert(
-                file.to_owned(),
-                String::from_utf8(bytes).map_err(|_| Error::invalid("non-UTF-8 index setting"))?,
-            );
-        }
+        let configuration = files
+            .into_iter()
+            .map(|(file, bytes)| {
+                String::from_utf8(bytes)
+                    .map_err(|_| Error::invalid(format!("{file} is not UTF-8")))
+                    .map(|text| (file, text))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         definitions::check_all(&cap.definitions)?;
         let mut views = BTreeMap::new();
         for d in cap.definitions {

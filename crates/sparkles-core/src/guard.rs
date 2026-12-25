@@ -59,6 +59,14 @@ pub trait CommitGuard: Send + Sync {
     /// renumbered terms, while the writer lock is still held. A guard that keeps ids
     /// translates them (or forgets them).
     fn rekey(&self, _old: &Snapshot, _new: &Snapshot) {}
+    /// The files that configure this guard in a database directory, for a copy of an
+    /// in-memory store: [`config::CONFIG_FILE`] first, then the shapes or schema file it
+    /// names. `None` when the guard has no such configuration, and the copy then has no
+    /// guard. An error refuses the copy. It is called with the store's writer lock held,
+    /// so it must not wait for that lock.
+    fn settings_files(&self) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+        Ok(None)
+    }
     /// A short description, for errors and status.
     fn describe(&self) -> String;
     /// The summary of an authorized bypass, including any constituent guards.

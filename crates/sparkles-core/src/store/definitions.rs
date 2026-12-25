@@ -42,17 +42,29 @@ pub trait DefinitionSource: Send + Sync {
     fn capture_definitions(&self) -> Result<Vec<DefinitionFile>>;
 }
 
-/// The registered sources of a store, and the views and settings files a memory clone
-/// holds for the dataset that adopts it.
+/// The registered sources of a store, the views and settings files a memory clone holds
+/// for the dataset that adopts it, and the stored queries of the store's dataset.
 #[derive(Default)]
 pub(super) struct Sources(
     parking_lot::Mutex<Vec<Weak<dyn DefinitionSource>>>,
     parking_lot::Mutex<Vec<StoredView>>,
     parking_lot::Mutex<ClonedSettings>,
+    parking_lot::Mutex<Weak<crate::stored::Catalog>>,
 );
 
 /// Settings files copied into a memory clone, as a database directory would name them.
 pub type ClonedSettings = Vec<(String, Vec<u8>)>;
+
+/// The settings that a clone captures under the same writer lock as its snapshot.
+#[derive(Default)]
+pub(super) struct CapturedSettings {
+    pub files: ClonedSettings,
+    /// An in-memory source refuses writes for want of its guard, or has a required guard
+    /// that no file describes. Its clone refuses writes too.
+    pub guard_missing: bool,
+    /// why that guard could not be installed
+    pub reason: Option<String>,
+}
 
 impl Store {
     /// Prepare the definitions captured with the RDF cut for the first runtime
@@ -112,6 +124,49 @@ impl Store {
         self.set_guard_required(required);
         *self.definitions.2.lock() = files;
         Ok(())
+    }
+
+    /// The settings that an in-memory store passes to an in-memory clone: those it holds
+    /// for the dataset that has yet to adopt it, or else the configuration of its
+    /// installed guard and the stored queries of its dataset. Callers hold the writer
+    /// lock, under which guards are installed and removed.
+    pub(super) fn capture_memory_settings(&self) -> Result<CapturedSettings> {
+        let files = self.definitions.2.lock().clone();
+        if !files.is_empty() {
+            // a configuration among the files makes the clone require its guard
+            let config = crate::guard::config::CONFIG_FILE;
+            let guard_missing = self.guard_required() && files.iter().all(|(f, _)| f != config);
+            return Ok(CapturedSettings {
+                files,
+                guard_missing,
+                reason: self.guard_missing_reason().filter(|_| guard_missing),
+            });
+        }
+        let guard = match self.guard() {
+            Some(guard) => guard.settings_files()?,
+            None => None,
+        };
+        let guard_missing = guard.is_none() && self.guard_required();
+        let mut files = guard.unwrap_or_default();
+        let queries = self.definitions.3.lock().upgrade();
+        if let Some(queries) = queries
+            && let Some(bytes) = queries.settings_bytes()?
+        {
+            files.push((crate::stored::FILE.into(), bytes));
+        }
+        Ok(CapturedSettings {
+            files,
+            guard_missing,
+            reason: self.guard_missing_reason().filter(|_| guard_missing),
+        })
+    }
+
+    /// Capture the stored queries of an in-memory store from `catalog`, which its dataset
+    /// owns. A capture waits only for the catalog's own lock, and a catalog never waits
+    /// for a store.
+    #[doc(hidden)]
+    pub fn register_queries(&self, catalog: Weak<crate::stored::Catalog>) {
+        *self.definitions.3.lock() = catalog;
     }
 
     /// Transfer the copied settings files into the adopting dataset.

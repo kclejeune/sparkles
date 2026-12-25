@@ -1952,8 +1952,8 @@ drawn from graphs it may have left out.
 
 **In-memory clones.** With `type=mem`, the clone is a new in-memory dataset. Like every
 in-memory dataset, it stays registered after a restart but starts empty. The clone
-validates its writes and runs stored queries as the source did at the time of the copy,
-and later changes to either dataset's settings stay there. Stored mappings, named
+validates its writes and runs stored queries as the source did when the snapshot was
+taken, and later changes to either dataset's settings stay there. Stored mappings, named
 projections, the GraphQL configuration and gate settings are not copied. A source whose
 stored queries cannot be read refuses an in-memory clone. An in-memory dataset can be
 cloned too, into either type. Its write-time validation and stored queries reach an

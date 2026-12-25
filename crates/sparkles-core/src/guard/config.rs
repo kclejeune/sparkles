@@ -55,10 +55,12 @@ pub fn config_language(root: &Path) -> Result<Option<GuardLanguage>> {
     language_of(&bytes).map(Some)
 }
 
-/// Whether the bytes of a `validation.json` turn validation off. A file that does not
-/// parse does not.
+/// Whether the bytes of a `validation.json` turn validation off. Every other file
+/// requires a guard (fail closed): one that does not parse, and one with a `guards` list,
+/// whose guards have modes of their own and which has no top-level `mode`.
 pub fn is_off(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|j| j["mode"] == "off")
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|j| j.get("guards").is_none() && j["mode"] == "off")
 }
 
 /// [`config_language`] of the bytes of a `validation.json`.
@@ -531,6 +533,25 @@ mod tests {
         assert!(config_language(dir.path()).is_err());
         write("not json");
         assert!(config_language(dir.path()).is_err());
+    }
+
+    /// A store reads its directory and a clone the captured bytes with this one rule.
+    #[test]
+    fn only_a_plain_mode_turns_validation_off() {
+        assert!(is_off(br#"{"mode":"off"}"#));
+        assert!(is_off(br#"{"format":2,"language":"shex","mode":"off"}"#));
+        for on in [
+            r#"{"mode":"reject"}"#,
+            r#"{"mode":null}"#,
+            "{}",
+            "[]",
+            "not json",
+            r#"{"format":4,"guards":[]}"#,
+            r#"{"format":4,"mode":"off","guards":[]}"#,
+            r#"{"format":4,"mode":"off","guards":null}"#,
+        ] {
+            assert!(!is_off(on.as_bytes()), "{on}");
+        }
     }
 
     #[test]

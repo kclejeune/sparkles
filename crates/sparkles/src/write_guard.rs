@@ -108,11 +108,14 @@ impl WriteGuard {
         }
     }
 
-    #[cfg(all(feature = "shacl", feature = "shex"))]
+    #[cfg(any(feature = "shacl", feature = "shex"))]
     fn commit_guard(&self) -> &dyn crate::guard::CommitGuard {
         match self {
+            #[cfg(feature = "shacl")]
             Self::Shacl(guard) => guard.as_ref(),
+            #[cfg(feature = "shex")]
             Self::Shex(guard) => guard.as_ref(),
+            #[cfg(all(feature = "shacl", feature = "shex"))]
             Self::Combined(guard) => guard.as_ref(),
         }
     }
@@ -214,64 +217,13 @@ impl WriteGuard {
     /// dataset with the same configuration keeps.
     pub fn memory_files(&self) -> Vec<(String, Vec<u8>)> {
         #[cfg(any(feature = "shacl", feature = "shex"))]
-        let config = crate::guard::config::CONFIG_FILE.to_string();
-        match *self {
-            #[cfg(feature = "shacl")]
-            WriteGuard::Shacl(ref g) => {
-                // inline shapes become the copy a persistent dataset keeps
-                let mut cfg = g.config().clone();
-                let mut out = Vec::new();
-                if let Some(text) = cfg.shapes.inline.take() {
-                    // Match persistent installation: the copied file is always Turtle.
-                    let syntax = match cfg.shapes.format.as_deref() {
-                        None => sparkles_shacl::ShapesSyntax::default(),
-                        Some(media) => match sparkles_shacl::ShapesSyntax::from_media_type(media) {
-                            Some(syntax) => syntax,
-                            None => return Vec::new(),
-                        },
-                    };
-                    let text = if syntax == sparkles_shacl::ShapesSyntax::default() {
-                        text
-                    } else {
-                        match sparkles_shacl::syntax::convert(
-                            &text,
-                            syntax,
-                            sparkles_shacl::ShapesSyntax::default(),
-                            None,
-                        ) {
-                            Ok(text) => text,
-                            Err(_) => return Vec::new(),
-                        }
-                    };
-                    let file = crate::guard::config::SHACL_SHAPES_FILE;
-                    cfg.shapes.file = Some(file.to_string());
-                    cfg.shapes.sha256 = Some(crate::guard::config::sha256_hex(text.as_bytes()));
-                    cfg.shapes.format = None;
-                    out.push((file.to_string(), text.into_bytes()));
-                }
-                match serde_json::to_vec_pretty(&cfg) {
-                    Ok(b) => out.insert(0, (config, b)),
-                    Err(_) => out.clear(),
-                }
-                out
-            }
-            #[cfg(feature = "shex")]
-            WriteGuard::Shex(ref g) => match serde_json::to_vec_pretty(g.config()) {
-                Ok(b) => {
-                    let mut files = vec![(config, b)];
-                    if let Some((file, text)) = g.schema_copy() {
-                        files.push((file.to_string(), text.as_bytes().to_vec()));
-                    }
-                    files
-                }
-                Err(_) => Vec::new(),
-            },
-            #[cfg(all(feature = "shacl", feature = "shex"))]
-            WriteGuard::Combined(ref guard) => match serde_json::to_vec_pretty(&guard.config()) {
-                Ok(bytes) => vec![(config, bytes)],
-                Err(_) => Vec::new(),
-            },
+        {
+            // no files when the configuration cannot be written
+            let files = self.commit_guard().settings_files();
+            files.ok().flatten().unwrap_or_default()
         }
+        #[cfg(not(any(feature = "shacl", feature = "shex")))]
+        match *self {}
     }
 
     /// One line for `sparkles stats`: `reject · 2 shape graphs · 20 shapes · last full

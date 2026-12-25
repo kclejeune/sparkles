@@ -840,6 +840,8 @@ impl Dataset {
                 shown()
             );
         }
+        // an in-memory clone captures the queries with its snapshot
+        store.register_queries(Arc::downgrade(&queries));
         // The dataset's merge gate reads its stored queries from this open catalog. It is
         // installed first, so the write guard keeps it and the file is read once.
         if let StoreHandle::Own(s) = &store {

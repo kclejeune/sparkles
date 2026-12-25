@@ -456,6 +456,99 @@ fn clones_take_the_settings_of_the_captured_state() {
     upd(&m, "INSERT DATA { <urn:n> <urn:p> 1 }");
 }
 
+/// A store that refuses writes for want of a guard passes that on, also from one clone to
+/// the next while no dataset has adopted them.
+#[test]
+fn a_missing_guard_passes_through_memory_clones() {
+    let src = Store::in_memory(StoreOptions::default());
+    src.seed_cloned_settings(vec![(
+        crate::stored::FILE.into(),
+        br#"{"format":1,"queries":{}}"#.to_vec(),
+    )])
+    .unwrap();
+    src.set_guard_required(true);
+    src.set_guard_missing_reason(Some("no validator".into()));
+    let copy = |s: &Store| s.clone_to_memory(&Default::default(), Default::default());
+    let (first, _) = copy(&src).unwrap();
+    let (second, _) = copy(&first).unwrap();
+    for clone in [first, second] {
+        assert!(clone.guard_required());
+        assert_eq!(clone.guard_missing_reason().unwrap(), "no validator");
+        assert_eq!(clone.take_cloned_settings().len(), 1);
+    }
+}
+
+/// An archive takes every settings file from the capture, so a change made while the quads
+/// are written is not in it.
+#[test]
+fn an_archive_takes_the_settings_of_the_captured_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    let src = Store::open(&root, StoreOptions::default()).unwrap();
+    upd(&src, "INSERT DATA { <urn:s> <urn:p> 1 }");
+    let files: [(&str, &[u8]); 3] = [
+        (
+            crate::guard::config::CONFIG_FILE,
+            br#"{"mode":"off","note":1}"#,
+        ),
+        (crate::stored::FILE, br#"{"format":1,"queries":{}}"#),
+        ("gate.json", b"{}"),
+    ];
+    for (file, bytes) in files {
+        std::fs::write(root.join(file), bytes).unwrap();
+    }
+    let change = root.clone();
+    src.set_failpoint(
+        "clone-captured",
+        Some(Arc::new(move |_| {
+            for (file, _) in files {
+                std::fs::write(change.join(file), "changed").unwrap();
+            }
+        })),
+    );
+    let mut wire = Vec::new();
+    src.export_archive(&mut wire, &Default::default()).unwrap();
+    src.set_failpoint("clone-captured", None);
+    let out = dir.path().join("dst");
+    Store::import_archive(&wire[..], &out, &Default::default(), &Default::default()).unwrap();
+    for (file, bytes) in files {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), bytes, "{file}");
+    }
+}
+
+/// No kind of clone follows a link, or reads more than an archive block can hold.
+#[cfg(unix)]
+#[test]
+fn a_clone_reads_only_bounded_regular_settings_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    let src = source(&root);
+    let queries = root.join(crate::stored::FILE);
+    let refused = |what: &str| {
+        let errors = [
+            src.export_archive(std::io::sink(), &Default::default())
+                .err(),
+            src.clone_to(&dir.path().join("dst"), &Default::default())
+                .err(),
+            src.clone_to_memory(&Default::default(), Default::default())
+                .err(),
+        ];
+        for e in errors {
+            let e = e.expect(what).to_string();
+            assert!(e.contains(what) && e.contains(crate::stored::FILE), "{e}");
+        }
+    };
+    let outside = dir.path().join("outside.json");
+    std::fs::write(&outside, br#"{"format":1,"queries":{}}"#).unwrap();
+    std::os::unix::fs::symlink(&outside, &queries).unwrap();
+    refused("not a regular file");
+    std::fs::remove_file(&queries).unwrap();
+    // sparse, so that it takes no space
+    let large = std::fs::File::create(&queries).unwrap();
+    large.set_len((64 << 20) + 1).unwrap();
+    refused("size limit");
+}
+
 #[test]
 fn a_cancelled_file_clone_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();

@@ -297,6 +297,11 @@ impl CommitGuard for CombinedGuard {
         }
     }
 
+    fn settings_files(&self) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+        let config = serde_json::to_vec_pretty(&self.config()).map_err(invalid)?;
+        Ok(Some(vec![(CONFIG_FILE.to_string(), config)]))
+    }
+
     fn describe(&self) -> String {
         "write-time SHACL and ShEx validation".to_string()
     }

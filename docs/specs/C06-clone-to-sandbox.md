@@ -559,7 +559,9 @@ deletes the temporary file and releases the reserved name. The deadline covers t
 transfer only, so an import may take longer than the download that preceded it. An
 upload has no overall deadline by default and is bounded by the server's body timeouts.
 Tests between two servers cover these failures and compare the lineage, stored blank
-identities, prefixes and settings with an offline archive import.
+identities, prefixes and settings with an offline archive import. An archive takes its
+settings under the writer lock with its snapshot, and each must be a regular file that
+fits an archive block.
 
 Local clones preserve the committed quad snapshot, stored identity and source
 lineage under the scope below. In-memory clones also carry the source's write-time
@@ -661,8 +663,9 @@ with `forkedFrom: null`.
   cannot be read refuses the clone, because an in-memory dataset has no file to repair.
   SHACL, ShEx and combined guards keep their sources inline, so the clone's configuration
   can be read and edited on its own. Every version of a stored query comes along, and a
-  private query stays with its owner. An in-memory source has no such files, so its
-  dataset passes on the guard and catalog that are current when the copy completes. The
+  private query stays with its owner. An in-memory source has no such files. Its
+  installed guard and its catalog are written out in the same form under the same lock,
+  so a guard or query that changes while the copy is built does not reach the clone. The
   clone's first validated write judges its whole state.
 - **Partial clones.** `graph=` (repeatable, or a JSON `graphs` array) and
   `sparkles clone --graph` copy only the graphs named. Names and patterns follow graph
