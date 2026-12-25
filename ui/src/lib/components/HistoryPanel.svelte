@@ -1,6 +1,6 @@
 <script lang="ts">
   import { useAskContext } from '$lib/ask-thread.svelte';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
@@ -42,6 +42,7 @@
     branch = null,
     info,
     refreshKey = 0,
+    commit = null,
   }: {
     name: string;
     /** The branch to list (null: `main`). */
@@ -49,6 +50,8 @@
     info: api.DatasetInfo | undefined;
     /** Bump to reload the newest commits (after a write). */
     refreshKey?: number;
+    /** A commit to open the changes of (`?commit=`). */
+    commit?: number | null;
   } = $props();
 
   const target = $derived(onBranch(name, branch));
@@ -229,6 +232,29 @@
     void loadDiff();
   }
 
+  let section = $state<HTMLElement>();
+
+  /** Open the changes of the commit a link names. */
+  async function openCommit(seq: number) {
+    const owns = runs.claim('commit');
+    section?.scrollIntoView({ block: 'start' });
+    try {
+      const listed = (await api.commits(target, { before: seq + 1, limit: 1 })).commits[0];
+      if (!owns()) return;
+      if (listed?.seq !== seq) throw new Error(`Commit ${seq} is no longer listed.`);
+      if (commitParent(listed) == null) throw new Error(`Commit ${seq} has no parent.`);
+      graphOn = false;
+      showDiff(listed);
+    } catch (e) {
+      if (owns()) toasts.error(`Could not show commit ${seq}`, e);
+    }
+  }
+
+  $effect(() => {
+    void target;
+    if (commit != null) untrack(() => void openCommit(commit));
+  });
+
   function closeDiff() {
     runs.claim('diff');
     diffForm = null;
@@ -300,7 +326,7 @@
   }
 </script>
 
-<section class="panel">
+<section class="panel" bind:this={section}>
   <div class="panel-head">
     <h2>History</h2>
     {#if page}
@@ -417,7 +443,11 @@
           </thead>
           <tbody>
             {#each shown as c (c.seq)}
-              <tr class:head={c.seq === page.head} class:unreadable={!readable(c)}>
+              <tr
+                class:head={c.seq === page.head}
+                class:unreadable={!readable(c)}
+                aria-current={diffForm?.to === String(c.seq) ? 'true' : undefined}
+              >
                 <td
                   class="num mono seq"
                   title={readable(c)
@@ -746,6 +776,9 @@
     padding: 8px 14px;
     border-top: 1px solid var(--border);
     font-size: var(--fs-sm);
+  }
+  tr[aria-current] td {
+    background: var(--active);
   }
   tr.unreadable td {
     color: var(--text-2);

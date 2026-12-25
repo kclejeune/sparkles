@@ -16,6 +16,7 @@ export type GuardForm = {
   base: string;
   timeoutSeconds: number;
   reportLimit: number;
+  record: boolean;
 };
 const lines = (s: string) => s.split(/\s+/).filter(Boolean);
 
@@ -55,6 +56,7 @@ export function guardForm(v: GuardSource | null): GuardForm {
     base: src?.base ?? '',
     timeoutSeconds: c?.timeoutSeconds ?? 10,
     reportLimit: c?.reportLimit ?? 100,
+    record: c?.record ?? true,
   };
 }
 
@@ -97,6 +99,8 @@ export function guardConfig(f: GuardForm, previous: GuardSource | null): Validat
     timeoutSeconds: f.timeoutSeconds,
     reportLimit: f.reportLimit,
   };
+  // on by default, and unknown to older servers
+  if (!f.record) config.record = false;
   if (f.language === 'shacl') {
     config.shapes = source;
     config.threshold = f.threshold;

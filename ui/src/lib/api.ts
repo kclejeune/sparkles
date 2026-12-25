@@ -354,7 +354,9 @@ export type TaskKind =
   | 'backup-gc'
   | 'graphrag'
   | 'backup-policy'
-  | 'vector-projection';
+  | 'vector-projection'
+  | 'backfill'
+  | 'introduced';
 /** `queued`: waiting for a task slot; `cancelled`: stopped by `DELETE /$/tasks/{id}`. */
 export type TaskState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export type Task = {
@@ -3739,6 +3741,8 @@ export type ValidationConfig = {
   shapeMap?: string | Record<string, unknown>[];
   timeoutSeconds?: number;
   reportLimit?: number;
+  /** `false` keeps no quality record. */
+  record?: boolean;
   updated?: string;
 };
 
@@ -3785,6 +3789,162 @@ export async function writeValidation(
   });
   return body && body.config ? (body as WriteValidation) : null;
 }
+
+// --- the quality record ---
+
+/** What results are grouped by. An empty path asks for the results without one. */
+export type ValidationGroup = { shape: string; component: string; path?: string | null };
+type SeverityCounts = { violation: number; warning: number; info: number };
+type GroupCount = { group: number; count: number };
+type CommitFacts = { time?: string; kind?: string; author?: string; message?: string };
+
+/** A recorded commit, or a gap. `group` is a position in the timeline's `groups`. */
+export type ValidationTimelineEntry = CommitFacts & {
+  commit: number;
+  conforms?: boolean;
+  strategy?: 'full' | 'incremental';
+  bySeverity?: SeverityCounts;
+  byGroup?: GroupCount[];
+  introducedCount?: number | null;
+  resolvedCount?: number | null;
+  introducedByGroup?: GroupCount[];
+  truncated?: boolean;
+  /** The recorded commit this one is compared with. */
+  base?: number;
+  start?: boolean;
+  reconfigured?: boolean;
+  backfilled?: boolean;
+  /** Commits before this one were not recorded. */
+  missedBefore?: boolean;
+  gap?: 'bypassed' | 'unrecorded';
+};
+
+export type ValidationTimeline = {
+  dataset: string;
+  language: 'shacl' | 'shex';
+  head: number;
+  /** The record has the results of the head. */
+  current: boolean;
+  /** The first recorded or backfilled commit. */
+  firstCommit: number | null;
+  /** Where the record of the validated writes begins. */
+  recordedFrom: number | null;
+  /** The range has earlier entries. */
+  more: boolean;
+  groups: ValidationGroup[];
+  entries: ValidationTimelineEntry[];
+};
+
+export type RecordedGroup = ValidationGroup & {
+  count: number;
+  severity?: string | null;
+  introducedIn: (CommitFacts & { commit: number; count: number })[];
+  introducedInOthers?: number;
+  /** Results older than the record. */
+  older: number | null;
+};
+
+export type RecordedResult = {
+  key: string;
+  count: number;
+  introducedIn: number | null;
+  /** A SHACL result or a ShEx result-map entry, by the record's language. */
+  result: ShaclResult | ShexResult;
+};
+
+export type ValidationResults = {
+  dataset: string;
+  language: 'shacl' | 'shex';
+  head: number;
+  commit: number;
+  validated: number;
+  origin: number;
+  conforms: boolean;
+  bySeverity: SeverityCounts;
+  /** The state has too many results to follow one by one. */
+  truncated: boolean;
+  groups: RecordedGroup[];
+  total?: number;
+  results?: RecordedResult[];
+};
+
+export type IntroducedResult = CommitFacts & {
+  key: string;
+  commit: number | null;
+  after?: number | null;
+  exact: boolean;
+  source: 'record' | 'search' | null;
+};
+
+export type IntroducedResults = {
+  head: number;
+  validations: number;
+  /** The group has more older results than one search looks for. */
+  more: boolean;
+  results: IntroducedResult[];
+};
+
+type RecordLanguage = 'shacl' | 'shex' | undefined;
+
+/** `GET /$/validation/{ds}/timeline`: the latest `limit` recorded commits, oldest first. */
+export function validationTimeline(
+  ds: string,
+  opts: { limit?: number; language?: RecordLanguage; signal?: AbortSignal; retry?: PollRetry } = {},
+) {
+  const p = new URLSearchParams();
+  if (opts.limit != null) p.set('limit', String(opts.limit));
+  if (opts.language) p.set('language', opts.language);
+  const qs = p.toString();
+  return json<ValidationTimeline>(`/$/validation/${enc(ds)}/timeline${qs ? `?${qs}` : ''}`, {
+    signal: opts.signal,
+    retry: opts.retry,
+    cache: 'no-store',
+  });
+}
+
+/** `GET /$/validation/{ds}/results`: the recorded results by group, or one group's results. */
+export function validationResults(
+  ds: string,
+  opts: {
+    at?: string;
+    group?: ValidationGroup;
+    limit?: number;
+    language?: RecordLanguage;
+    signal?: AbortSignal;
+  } = {},
+) {
+  const p = new URLSearchParams();
+  if (opts.at) p.set('at', opts.at);
+  if (opts.language) p.set('language', opts.language);
+  if (opts.group) {
+    p.set('shape', opts.group.shape);
+    p.set('component', opts.group.component);
+    p.set('path', opts.group.path ?? '');
+  }
+  if (opts.limit != null) p.set('limit', String(opts.limit));
+  const qs = p.toString();
+  return json<ValidationResults>(`/$/validation/${enc(ds)}/results${qs ? `?${qs}` : ''}`, {
+    signal: opts.signal,
+    cache: 'no-store',
+  });
+}
+
+/** Validate the readable commits before the record, as a task. */
+export const backfillValidation = (
+  ds: string,
+  body: { every?: number; language?: RecordLanguage } = {},
+) => json<Task>(`/$/validation/${enc(ds)}/backfill`, jsonBody(body));
+
+/** Search for the commits that introduced a group's older results. A long search is a task. */
+export const findIntroduced = (
+  ds: string,
+  body: { group: ValidationGroup; language?: RecordLanguage },
+  signal?: AbortSignal,
+) =>
+  json<IntroducedResults | Task>(`/$/validation/${enc(ds)}/introduced`, {
+    ...jsonBody(body),
+    signal,
+  });
 
 /**
  * `GET /$/validation/{ds}` with the server's union-default flag, which the answer carries

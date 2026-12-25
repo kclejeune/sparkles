@@ -285,6 +285,7 @@ describe('requests', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (u: string, init: RequestInit) => {
+        if (u.includes('/results')) return new Response('{}', { status: 404 });
         url = u;
         body = String(init.body);
         return new Response(
@@ -299,6 +300,67 @@ describe('requests', () => {
     ]);
     expect(url).toContain('/ds/shex?schema=guard&results=nonconformant');
     expect(new URLSearchParams(body).get('map')).toBe(`<${EX}a>@START,_:b1@START`);
+  });
+
+  it('reads the results at the head from the quality record', async () => {
+    const calls: string[] = [];
+    let form = new URLSearchParams();
+    const result = {
+      focusNode: uri(EX + 'n0'),
+      resultPath: uri(EX + 'name'),
+      sourceShape: uri(EX + 'S'),
+      sourceConstraintComponent: uri('http://www.w3.org/ns/shacl#MinCountConstraintComponent'),
+      severity: uri('http://www.w3.org/ns/shacl#Warning'),
+      messages: ['one name'],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push(url);
+        form = new URLSearchParams(String(init.body));
+        return Response.json(
+          { total: 1, results: [{ key: 'k', count: 2, introducedIn: 4, result }] },
+          { headers: mainHeaders },
+        );
+      }),
+    );
+    const nodes = Array.from({ length: 501 }, (_, i) => uri(`${EX}n${i}`));
+    const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes);
+    expect(calls).toEqual(['/$/validation/ds/results', '/$/validation/ds/results']);
+    expect(form.getAll('focus')).toEqual([`<${EX}n500>`]);
+    // two results with one key, in each of the two answers
+    expect(results).toHaveLength(4);
+    expect(results[0]).toMatchObject({ kind: 'minCount', path: EX + 'name', severity: 'warning' });
+  });
+
+  it('validates when the record lacks the head, has more results, or is not the guard', async () => {
+    let calls: string[] = [];
+    let answer: () => Response = () => Response.json({}, { status: 404 });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url.split('?')[0]);
+        return url.includes('/results')
+          ? answer()
+          : Response.json({ conforms: true, results: [] }, { headers: mainHeaders });
+      }),
+    );
+    const record = '/$/validation/ds/results';
+    const nodes = Array.from({ length: 501 }, (_, i) => uri(`${EX}n${i}`));
+    await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes);
+    expect(calls).toEqual([record, '/ds/shacl', '/ds/shacl']);
+    calls = [];
+    answer = () => Response.json({ total: 9, results: [] }, { headers: mainHeaders });
+    await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes.slice(0, 1));
+    expect(calls).toEqual([record, '/ds/shacl']);
+    calls = [];
+    await validateNodes('ds', { kind: 'guard' }, 'shacl', nodes.slice(0, 1), { at: 'commit:3' });
+    await validateNodes('ds', { kind: 'graph', iri: EX + 'g' }, 'shacl', nodes.slice(0, 1));
+    expect(calls).toEqual(['/ds/shacl', '/ds/shacl']);
+    answer = () => Response.json({ error: 'no' }, { status: 403 });
+    await expect(
+      validateNodes('ds', { kind: 'guard' }, 'shacl', nodes.slice(0, 1)),
+    ).rejects.toThrow(/no/);
   });
 
   it('probes the guard', async () => {

@@ -38,6 +38,12 @@ describe('editable guard configuration', () => {
     expect(guardConfig(f, v)).toEqual({ ...v.config, language: 'shex' });
     expect(v.config.schema?.file).toBe('validation-schema.shexj');
   });
+  it('writes the record setting only when it is off', () => {
+    const v = validation('shacl', { mode: 'warn', shapes: { inline: '#' }, record: false });
+    expect(guardConfig(guardForm(v), v).record).toBe(false);
+    expect(guardConfig({ ...guardForm(v), record: true }, v)).not.toHaveProperty('record');
+    expect(guardForm(null).record).toBe(true);
+  });
   it('round trips memory inline schema without a nonexistent copied file', () => {
     const v = validation('shex', {
       mode: 'warn',

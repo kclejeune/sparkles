@@ -19,6 +19,7 @@
     prefixes,
     refreshKey = 0,
     canEdit = false,
+    onchange,
   }: {
     name: string;
     /** The branch to work on (null: `main`). */
@@ -27,6 +28,8 @@
     /** Bump to reload the status (data changed). */
     refreshKey?: number;
     canEdit?: boolean;
+    /** The guard was set or removed. */
+    onchange?: () => void;
   } = $props();
 
   const target = $derived(onBranch(name, branch));
@@ -53,6 +56,7 @@
       await api.removeWriteValidation(captured);
       if (captured === target) {
         editing = false;
+        onchange?.();
         await load();
       }
       toasts.push('success', 'Write validation disabled');
@@ -294,6 +298,7 @@
           onsaved={(savedTarget) => {
             if (savedTarget === target) {
               editing = false;
+              onchange?.();
               void load();
             }
           }}

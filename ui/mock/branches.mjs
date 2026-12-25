@@ -577,6 +577,11 @@ export async function handleBranches(req, res, url, seg, ctx) {
   if (seg[1] === 'validation') {
     const b = seg[2] ? ctx.datasets.get(seg[2]) : undefined;
     if (!b) return (ctx.fail(res, 404, `No such dataset: ${seg[2] ?? ''}`), true);
+    // the mock keeps no quality record; tests route the record's paths themselves
+    if (seg[3])
+      return (
+        ctx.send(res, 404, { error: 'no validation record', code: 'no-validation-record' }), true
+      );
     if (req.method === 'GET') return (ctx.send(res, 200, guardJson(b)), true);
     if (req.method === 'DELETE') {
       b.guard = null;

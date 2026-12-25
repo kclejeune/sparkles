@@ -72,6 +72,7 @@
   import IngestPanel from '$components/IngestPanel.svelte';
   import SnapshotsPanel from '$components/SnapshotsPanel.svelte';
   import Icon from '$components/Icon.svelte';
+  import QualityCard from '$components/QualityCard.svelte';
   import ReviewBadge from '$components/ReviewBadge.svelte';
   import { reviewCounts } from '$lib/review-count.svelte';
   import DatasetOperations from '$components/DatasetOperations.svelte';
@@ -271,6 +272,13 @@
   let taskKick = $state(0);
   /** Bumped after anything that may have changed the dataset (panels reload). */
   let refreshKick = $state(0);
+  /** Bumped when the write-time guard changes. */
+  let validationKick = $state(0);
+  /** `?commit=`: the commit whose changes the History panel opens. */
+  const linkedCommit = $derived.by(() => {
+    const c = page.url.searchParams.get('commit') ?? '';
+    return /^\d{1,15}$/.test(c) ? Number(c) : null;
+  });
   let deleteTarget = $state<string | null>(null);
   let cloneOpen = $state(false);
   /** The last clone of this dataset that finished, for an "Open" link. */
@@ -1249,7 +1257,7 @@ ex:PersonShape a sh:NodeShape ;
 
           <!-- commit history -->
           <div id="history">
-            <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} />
+            <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} commit={linkedCommit} />
           </div>
 
           <!-- named snapshots and retention -->
@@ -1474,8 +1482,21 @@ ex:PersonShape a sh:NodeShape ;
             {prefixes}
             refreshKey={refreshKick}
             canEdit={auth.can(name, 'admin') && !readOnly}
+            onchange={() => validationKick++}
           />
+        {/if}
 
+        <!-- the results of write-time validation over the commits -->
+        <QualityCard
+          {name}
+          {branch}
+          {prefixes}
+          refreshKey={refreshKick + validationKick}
+          at={revision ? (stats?.commit ?? null) : null}
+          canEdit={auth.can(name, 'admin') && !readOnly}
+        />
+
+        {#if !revision}
           <!-- how DESCRIBE describes a resource -->
           <DescribePanel {name} {branch} canEdit={auth.can(name, 'admin') && !readOnly} />
         {/if}

@@ -28,6 +28,7 @@ export const historyPanel = (page: Page) => datasetPanel(page, 'History');
 export const spatialIndexPanel = (page: Page) =>
   datasetPanel(page, 'Spatial index', { exact: false });
 export const writeValidationPanel = (page: Page) => datasetPanel(page, 'Write-time validation');
+export const qualityCard = (page: Page) => page.getByRole('region', { name: 'Quality' });
 export const validationResultsTable = (page: Page) =>
   page.getByRole('table', { name: 'Validation results' });
 

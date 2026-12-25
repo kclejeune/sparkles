@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import * as api from '$lib/api';
   import { guardConfig, guardForm, type GuardSource } from '$lib/validation-config';
+  import { toasts } from '$lib/app.svelte';
   import GuardReportView from './GuardReportView.svelte';
   import type { PrefixMap } from '$lib/rdf';
 
@@ -37,6 +38,9 @@
   function addGuard() {
     forms.push(fresh(forms[0].language === 'shacl' ? 'shex' : 'shacl'));
   }
+  /** Without a guard there is no record either: offer to validate the past with the setup. */
+  let backfill = $state(false);
+  const recorded = $derived(forms.filter((f) => f.record && f.mode !== 'off'));
   let busy = $state(false);
   let error = $state<string | null>(null);
   let report = $state<api.GuardReport | null>(null);
@@ -47,10 +51,21 @@
     opened.timeoutSeconds !== defaults.timeoutSeconds ||
     opened.reportLimit !== defaults.reportLimit ||
     opened.includeInferences !== defaults.includeInferences ||
+    opened.record !== defaults.record ||
     (opened.source === 'inline' && !!opened.sourceGraphs.trim());
   let more = $state(originals.map((v) => advanced(guardForm(v))));
   function original(language: 'shacl' | 'shex') {
     return originals.find((x) => x?.language === language) ?? null;
+  }
+  /** The guard is saved by now, so a refusal here is only reported. */
+  async function validatePast(language: 'shacl' | 'shex') {
+    try {
+      await api.backfillValidation(initialTarget, { language });
+      toasts.push('success', 'Validating past commits');
+    } catch (e) {
+      if (e instanceof api.ApiError && e.code === 'nothing-to-backfill') return;
+      toasts.error('Could not validate past commits', e);
+    }
   }
   async function save(e: Event) {
     e.preventDefault();
@@ -64,6 +79,7 @@
           ? guardConfig(forms[0], original(forms[0].language))
           : { format: 4, guards: forms.map((f) => guardConfig(f, original(f.language))) },
       );
+      if (!initial && backfill) for (const f of recorded) await validatePast(f.language);
       onsaved(initialTarget);
     } catch (e) {
       error = api.errorMessage(e);
@@ -209,6 +225,9 @@
         <label class="check"
           ><input type="checkbox" bind:checked={form.includeInferences} /> Include materialized inferences</label
         >
+        <label class="check"
+          ><input type="checkbox" bind:checked={form.record} /> Record the results of each commit</label
+        >
         {#if form.source === 'inline'}
           <label
             >Also read {form.language === 'shacl' ? 'shapes' : 'the schema'} from graphs (one per line)
@@ -226,6 +245,11 @@
   {#if forms.length === 1}<button class="btn sm" type="button" onclick={addGuard}
       >Add {forms[0].language === 'shex' ? 'SHACL' : 'ShEx'} guard</button
     >{/if}
+  {#if !initial && recorded.length}
+    <label class="check"
+      ><input type="checkbox" bind:checked={backfill} /> Validate past commits after saving</label
+    >
+  {/if}
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
   {#if report}<GuardReportView {report} {prefixes} />{/if}
   <div class="row">

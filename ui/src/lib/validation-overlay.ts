@@ -15,6 +15,7 @@ import {
   type ShexReport,
   type ShexResult,
   type Term,
+  type ValidationResults,
 } from './api';
 import { splitTarget } from './branches';
 import {
@@ -336,8 +337,48 @@ async function batch(
 }
 
 /**
+ * The results of one batch of nodes from the guard's quality record, or null when the
+ * record does not have the head's results.
+ */
+async function recorded(
+  ds: string,
+  lang: 'shacl' | 'shex',
+  nodes: Term[],
+  signal?: AbortSignal,
+): Promise<{ results: VResult[]; revision: Revision } | null> {
+  const form = new URLSearchParams({ language: lang });
+  for (const n of nodes) form.append('focus', nodeArg(n));
+  let res: Response;
+  try {
+    res = await request(`/$/validation/${enc(ds)}/results`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: form.toString(),
+      signal,
+    });
+  } catch (e) {
+    // no record, a head it does not have, or a server without one
+    if (e instanceof ApiError && [404, 405, 501].includes(e.status)) return null;
+    throw e;
+  }
+  const revision = servingRevision(ds, res.headers);
+  const page = (await res.json()) as ValidationResults;
+  if (!page.results || page.results.length !== page.total) return null;
+  return {
+    results: page.results.flatMap((r) => {
+      const one =
+        lang === 'shex' ? fromShex(r.result as ShexResult) : [fromShacl(r.result as ShaclResult)];
+      // results that differ only in what the record does not tell apart share a row
+      return Array.from({ length: r.count }, () => one).flat();
+    }),
+    revision,
+  };
+}
+
+/**
  * Validate `nodes` against `source`, in batches of `BATCH` (`EDITOR_BATCH` for the
- * editor's shapes), one in flight. A ShEx guard is `lang: 'shex'`.
+ * editor's shapes), one in flight. A ShEx guard is `lang: 'shex'`. The guard's results at
+ * the head come from its quality record when that has them, which validates nothing.
  */
 export async function validateNodes(
   ds: string,
@@ -351,8 +392,11 @@ export async function validateNodes(
   const parts = chunks(nodes, size);
   let done = 0;
   let revision: Revision | undefined;
+  let record = source.kind === 'guard' && !opts.at;
   for (const part of parts) {
-    const page = await batch(ds, source, lang, part, opts);
+    const known = record ? await recorded(ds, lang, part, opts.signal) : null;
+    record = known !== null;
+    const page = known ?? (await batch(ds, source, lang, part, opts));
     if (
       (opts.expected && !sameTarget(opts.expected, page.revision)) ||
       (revision && !sameRevision(revision, page.revision))
