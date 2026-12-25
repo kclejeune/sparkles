@@ -1225,6 +1225,10 @@ fn morphemes<'e>(expr: &'e str, kind: u8, units: &[u16]) -> Vec<(String, &'e str
         if kind == super::KIND_INFLECT {
             out.push((form.to_string(), tag));
         } else {
+            // the parts before this one cover the whole word
+            if at == units.len() {
+                break;
+            }
             let n = form.encode_utf16().count();
             let end = (at + n).min(units.len());
             out.push((String::from_utf16_lossy(&units[at..end]), tag));

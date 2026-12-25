@@ -791,6 +791,28 @@ fn the_format_is_versioned_and_checked() {
 }
 
 #[test]
+fn a_korean_compound_keeps_only_the_parts_that_its_word_covers() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_kodic(tmp.path());
+    let lex = tmp.path().join("lex.csv");
+    let text = std::fs::read_to_string(&lex).unwrap();
+    std::fs::write(&lex, text.replace("남/NNG/*", "남/NNG/*+자/NNG/*")).unwrap();
+    let d = Dictionary::from_bytes(&compile(tmp.path(), Layout::KoDic).unwrap()).unwrap();
+    let words = |text: &str| -> Vec<(String, usize, usize, usize)> {
+        tokens(&d, text)
+            .into_iter()
+            .map(|t| (t.text, t.offset_from, t.offset_to, t.position))
+            .collect()
+    };
+    // the word ends the text, and the word is followed by another
+    let first = [("썸".to_string(), 0, 3, 0), ("남".to_string(), 3, 6, 1)];
+    assert_eq!(words("썸남"), first);
+    let mut both = first.to_vec();
+    both.push(("서울".to_string(), 7, 13, 2));
+    assert_eq!(words("썸남 서울"), both);
+}
+
+#[test]
 fn install_with_empty_dir_syncs_current_directory() {
     const CHILD: &str = "SPARKLES_TEXT_DICT_EMPTY_DIR_TEST";
     if std::env::var_os(CHILD).is_none() {
