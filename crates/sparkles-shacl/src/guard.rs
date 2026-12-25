@@ -43,6 +43,9 @@ use sparkles_core::guard::config::{
 use sparkles_core::guard::generic::{
     self, Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
 };
+use sparkles_core::guard::quality::{
+    Group, QualityDelta, QualityLog, QualityResult, Totals, result_key,
+};
 use sparkles_core::guard::{
     Candidate, Changes, CommitGuard, GuardLanguage, GuardMode, GuardStatus, SettingsFiles,
     Severity, SeverityCounts, Strategy, ValidationSummary, WriteOptions,
@@ -82,6 +85,9 @@ pub struct ValidationConfig {
     pub timeout_seconds: f64,
     #[serde(default = "hundred")]
     pub report_limit: usize,
+    /// record the results of every validated commit (the quality record, on by default)
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub record: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
 }
@@ -97,6 +103,12 @@ fn ten() -> f64 {
 }
 fn hundred() -> usize {
     100
+}
+fn yes() -> bool {
+    true
+}
+fn is_yes(b: &bool) -> bool {
+    *b
 }
 
 /// Where the shapes come from: named graphs of the dataset (read from the state being
@@ -273,6 +285,7 @@ impl ExactState for Exact {
 struct Checked {
     summary: ValidationSummary,
     exact: Exact,
+    quality: Option<QualityDelta>,
 }
 
 /// `GET /$/validation/{ds}` status.
@@ -371,9 +384,12 @@ impl ShaclGuard {
             tuning: RwLock::new(*eng.tuning.read()),
             file_shapes: eng.file_shapes.clone(),
         };
-        Ok(Arc::new(Self {
-            inner: self.inner.fork_with(engine, loaded),
-        }))
+        let inner = self.inner.fork_with(engine, loaded);
+        if let Some(q) = self.inner.quality() {
+            let fork = q.fork(snap.commit);
+            inner.attach_quality(Arc::new(fork), &self.quality_config());
+        }
+        Ok(Arc::new(Self { inner }))
     }
 
     pub fn config(&self) -> &ValidationConfig {
@@ -598,6 +614,15 @@ impl ShaclEngine {
         for (si, _) in loaded.model.global() {
             per_shape.insert(si, counts_of(&runs[si].results));
         }
+        let quality = self.records(o).then(|| QualityDelta {
+            full: true,
+            after: runs
+                .iter()
+                .enumerate()
+                .flat_map(|(si, r)| quality_results(&loaded.shapes, si, &r.results, true))
+                .collect(),
+            ..Default::default()
+        });
         let listed: Vec<ValidationResult> = runs.into_iter().flat_map(|r| r.results).collect();
         let introduced = self.grandfather().then(|| match &pre {
             Some(pre) => new_blocking(&listed, pre, self.cfg.threshold),
@@ -627,7 +652,13 @@ impl ShaclEngine {
                 per_shape,
                 focus: Arc::new(focus),
             },
+            quality,
         })
+    }
+
+    /// Whether the results of a write go into the quality record.
+    fn records(&self, o: &WriteOptions) -> bool {
+        self.cfg.record && o.dry_run.is_none()
     }
 
     /// Validate the focus nodes the changed triples can affect, in the states before
@@ -696,8 +727,11 @@ impl ShaclEngine {
         let empty = exact.counts == SeverityCounts::default();
         let mut selected = std::collections::BTreeMap::new();
         let mut fallback = None;
+        let mut quality = self.records(c.opts).then(QualityDelta::default);
         for (si, f) in model.global() {
-            let stored = if self.grandfather() {
+            // the record finds the results before the write by the shape's name
+            let named = matches!(shapes.shapes()[si].node, Term::NamedNode(_));
+            let stored = if self.grandfather() || (quality.is_some() && !named) {
                 None
             } else {
                 exact.per_shape.get(&si).copied()
@@ -772,12 +806,23 @@ impl ShaclEngine {
         let mut focus = 0u64;
         for ((si, (sel, stored)), run) in selected.into_iter().zip(&post_runs) {
             let after = counts_of(&run.results);
+            if let Some(q) = &mut quality {
+                q.after
+                    .extend(quality_results(shapes, si, &run.results, true));
+            }
             let before = if empty {
                 SeverityCounts::default()
+            } else if let Some(stored) = stored {
+                if let Some(q) = &mut quality {
+                    q.roots.push(root_name(shapes, si));
+                }
+                stored
             } else {
-                stored.unwrap_or_else(|| {
-                    counts_of(&before_runs.next().expect("pre selection").results)
-                })
+                let pre = &before_runs.next().expect("pre selection").results;
+                if let Some(q) = &mut quality {
+                    q.before.extend(quality_results(shapes, si, pre, false));
+                }
+                counts_of(pre)
             };
             add(&mut counts, &after);
             if !sub(&mut counts, &before) {
@@ -812,6 +857,7 @@ impl ShaclEngine {
                 per_shape,
                 focus: exact.focus,
             },
+            quality,
         }))
     }
 
@@ -1087,12 +1133,13 @@ impl GuardEngine for ShaclEngine {
                 .collect();
             summary.focused = Some(Box::new(focused));
         }
-        Ok(CheckAction::Checked(GuardCheck {
+        Ok(CheckAction::Checked(Box::new(GuardCheck {
             summary,
             exact: Some(checked.exact),
             model: new_loaded,
             extra: (),
-        }))
+            quality: checked.quality.filter(|_| ctx.records()).map(Box::new),
+        })))
     }
 }
 
@@ -1234,6 +1281,68 @@ fn key(r: &ValidationResult) -> ResultKey {
         r.source_constraint_component.clone(),
         r.source_constraint.clone(),
     )
+}
+
+/// The name of a shape with targets, empty when it is anonymous: the labels a parser
+/// gives anonymous shapes differ from one start to the next.
+fn root_name(shapes: &Shapes, si: usize) -> String {
+    match &shapes.shapes()[si].node {
+        Term::NamedNode(n) => n.as_str().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The results of shape `si` for the quality record, with their JSON when `full`. The
+/// key has the fields of [`ResultKey`], with an anonymous shape or constraint left to the
+/// shape with targets, the component and the path.
+fn quality_results<'a>(
+    shapes: &Shapes,
+    si: usize,
+    results: &'a [ValidationResult],
+    full: bool,
+) -> impl Iterator<Item = QualityResult> + use<'a> {
+    let root = root_name(shapes, si);
+    results.iter().map(move |r| {
+        let named = |t: &Term| match t {
+            Term::NamedNode(n) => Some(n.as_str().to_string()),
+            _ => None,
+        };
+        let shape = named(&r.source_shape);
+        let path = r.result_path.as_ref().map(|p| match p {
+            PropertyPath::Predicate(n) => n.as_str().to_string(),
+            p => p.to_string(),
+        });
+        let focus = r.focus_node.to_string();
+        let value = r.value.as_ref().map(ToString::to_string);
+        let constraint = r.source_constraint.as_ref().and_then(named);
+        let component = r.source_constraint_component.as_str();
+        let key = result_key(&[
+            Some("shacl"),
+            Some(&root),
+            Some(&focus),
+            path.as_deref(),
+            value.as_deref(),
+            shape.as_deref(),
+            Some(component),
+            constraint.as_deref(),
+        ]);
+        QualityResult {
+            key,
+            group: Group {
+                shape: shape.unwrap_or_else(|| root.clone()),
+                component: component.to_string(),
+                path,
+            },
+            root: root.clone(),
+            severity: severity_of(r.severity.as_str()),
+            focus,
+            json: if full {
+                crate::report::result_json(r).to_string()
+            } else {
+                String::new()
+            },
+        }
+    })
 }
 
 /// For each result of `after`: whether it is blocking and not among `before` (results
@@ -1383,6 +1492,10 @@ impl CommitGuard for ShaclGuard {
         self.inner.describe()
     }
 
+    fn quality(&self, language: GuardLanguage) -> Option<Arc<QualityLog>> {
+        CommitGuard::quality(&self.inner, language)
+    }
+
     fn language(&self) -> GuardLanguage {
         self.inner.language()
     }
@@ -1514,6 +1627,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShaclGuard>>> {
         Some((root.to_path_buf(), hash.clone())),
     ));
     let head = store.head_commit().seq;
+    g.attach_quality(None, Some(root), head);
     if let Some(b) = StatusFile::read(root, head, &hash) {
         g.inner.set_exact(Some(Exact {
             commit: head,
@@ -1582,6 +1696,11 @@ pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOut
         persist = Some((r.clone(), sha256_hex(&bytes)));
     }
     guard.inner.set_persist(persist);
+    if let Some(r) = &root {
+        // the record of another language goes with its configuration
+        sparkles_core::guard::quality::remove_files(r, Some(GuardLanguage::Shacl))?;
+    }
+    guard.attach_quality(store.guard().as_deref(), root.as_deref(), head);
     if let Some((r, hash)) = guard.inner.persist() {
         StatusFile::of(&generic::baseline_of(&summary, head), hash).write(r)?;
     }
@@ -1634,6 +1753,11 @@ fn prepare(
             |ms| guard.inner.record_full_millis(ms),
         )?;
         let summary = checked.summary;
+        if let Some(q) = checked.quality {
+            guard
+                .inner
+                .establish_quality(snap.commit, q.after, Totals::of(&summary));
+        }
         guard
             .inner
             .set_baseline(Some(generic::baseline_of(&summary, snap.commit)));
@@ -1650,6 +1774,78 @@ fn prepare(
 }
 
 impl ShaclGuard {
+    /// Keep the results of every commit in the quality record, unless the configuration
+    /// turns it off: the record of `previous`, the guard this one replaces, or else the
+    /// one in `root`.
+    #[doc(hidden)]
+    pub fn attach_quality(
+        &self,
+        previous: Option<&dyn CommitGuard>,
+        root: Option<&Path>,
+        head: u64,
+    ) {
+        if !self.config().record || self.quality().is_some() {
+            return;
+        }
+        let config = self.quality_config();
+        let log = previous
+            .and_then(|g| g.quality(GuardLanguage::Shacl))
+            .unwrap_or_else(|| {
+                Arc::new(QualityLog::open(GuardLanguage::Shacl, root, head, &config))
+            });
+        self.inner.attach_quality(log, &config);
+    }
+
+    /// Identifies what the results depend on: the configuration without its time stamp,
+    /// its mode and its reporting.
+    fn quality_config(&self) -> String {
+        let c = self.config();
+        let text = c.shapes.inline.as_ref().map(|t| sha256_hex(t.as_bytes()));
+        sha256_hex(
+            serde_json::json!([
+                c.shapes.graphs,
+                text.as_ref().or(c.shapes.sha256.as_ref()),
+                c.data_graph,
+                c.include_inferences,
+            ])
+            .to_string()
+            .as_bytes(),
+        )
+    }
+
+    /// The quality record, unless the configuration turns it off.
+    pub fn quality(&self) -> Option<&Arc<QualityLog>> {
+        self.inner.quality()
+    }
+
+    /// The results of `snap` for the quality record under the guard's shapes as they are
+    /// now, for the nodes `focus` names or for every target.
+    pub fn quality_results(
+        &self,
+        snap: &Arc<Snapshot>,
+        focus: Option<&[Term]>,
+        o: &WriteOptions,
+    ) -> sparkles_core::Result<(Vec<QualityResult>, Totals)> {
+        let loaded = self.inner.model();
+        let shapes = &loaded.shapes;
+        let engine = self.inner.engine();
+        let deadline = engine.deadline(Instant::now(), o);
+        let mut state = engine.state(snap, shapes, o)?;
+        let sel = match (focus, &mut state) {
+            (Some(nodes), Some(st)) => crate::validate::select_nodes(&mut st.data, shapes, nodes),
+            _ => vec![Sel::All; shapes.len()],
+        };
+        let runs = ShaclEngine::run(state.as_mut(), &loaded, &sel, None, deadline)?;
+        let mut counts = SeverityCounts::default();
+        let mut out = Vec::new();
+        for (si, r) in runs.iter().enumerate() {
+            add(&mut counts, &counts_of(&r.results));
+            out.extend(quality_results(shapes, si, &r.results, true));
+        }
+        let conforms = counts == SeverityCounts::default();
+        Ok((out, Totals::new(conforms, counts, false)))
+    }
+
     /// Promote a detached guard under the drained store writer, after its standalone
     /// configuration has been published. Keep the old guard readable as part of the pair.
     #[doc(hidden)]

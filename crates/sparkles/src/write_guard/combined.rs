@@ -148,13 +148,13 @@ pub(crate) fn retain(
         match guard {
             WriteGuard::Shacl(g) => {
                 let cfg = serde_json::from_slice(cfg).map_err(invalid)?;
-                persist_retained(root, &files, publish, || {
+                persist_retained(root, guard.language(), &files, publish, || {
                     let (guard, status) = g.retain_persistent(cfg, root, hash, head);
                     (WriteGuard::Shacl(guard), status)
                 })?;
             }
             WriteGuard::Shex(g) => {
-                persist_retained(root, &files, publish, || {
+                persist_retained(root, guard.language(), &files, publish, || {
                     let (guard, status) = g.retain_persistent(root, hash, head);
                     (WriteGuard::Shex(guard), status)
                 })?;
@@ -169,6 +169,7 @@ pub(crate) fn retain(
 
 fn persist_retained(
     root: &std::path::Path,
+    language: GuardLanguage,
     files: &[(String, Vec<u8>)],
     publish: impl FnOnce(WriteGuard),
     promote: impl FnOnce() -> (WriteGuard, Option<StatusFile>),
@@ -193,7 +194,9 @@ fn persist_retained(
     })?;
     let mut keep = vec![config.as_str()];
     keep.extend(sources.iter().map(|(file, _)| file.as_str()));
-    if let Err(e) = remove_files(root, &keep) {
+    if let Err(e) = remove_files(root, &keep)
+        .and_then(|()| crate::guard::quality::remove_files(root, Some(language)))
+    {
         tracing::warn!("cannot remove obsolete validation files: {e}");
     }
     Ok(())
@@ -300,6 +303,12 @@ impl CommitGuard for CombinedGuard {
     fn settings_files(&self) -> Result<Option<SettingsFiles>> {
         let config = serde_json::to_vec_pretty(&self.config()).map_err(invalid)?;
         Ok(Some(vec![(CONFIG_FILE.to_string(), config)]))
+    }
+
+    fn quality(&self, language: GuardLanguage) -> Option<Arc<crate::guard::quality::QualityLog>> {
+        self.guards
+            .iter()
+            .find_map(|guard| guard.commit_guard().quality(language))
     }
 
     fn describe(&self) -> String {

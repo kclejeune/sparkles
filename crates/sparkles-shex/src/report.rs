@@ -83,6 +83,11 @@ fn result_json(r: &ShapeResult, node: J, shape: J) -> J {
     J::Object(o)
 }
 
+/// One result as [`to_json`] lists it.
+pub(crate) fn result(r: &ShapeResult) -> serde_json::Value {
+    result_json(r, term_json(r.node.as_term()), label_json(&r.shape))
+}
+
 /// See [`ResultMap::to_json`].
 pub fn to_json(r: &ResultMap) -> serde_json::Value {
     json!({
@@ -91,7 +96,7 @@ pub fn to_json(r: &ResultMap) -> serde_json::Value {
         "results": r
             .results
             .iter()
-            .map(|x| result_json(x, term_json(x.node.as_term()), label_json(&x.shape)))
+            .map(result)
             .collect::<Vec<_>>(),
         "warnings": r.warnings,
         "millis": r.millis,

@@ -118,7 +118,7 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 29] = [
+pub const ROOT_FILES: [&str; 33] = [
     sparkles_core::store::source_manifests::CURRENT,
     "CURRENT",
     "dataset.json",
@@ -139,6 +139,10 @@ pub const ROOT_FILES: [&str; 29] = [
     "validation-shapes.ttl",
     "validation-schema.shex",
     "validation-schema.json",
+    "validation-log-shacl.jsonl",
+    "validation-log-shex.jsonl",
+    "validation-backfill-shacl.jsonl",
+    "validation-backfill-shex.jsonl",
     "queries.json",
     "mappings.json",
     "algo.json",

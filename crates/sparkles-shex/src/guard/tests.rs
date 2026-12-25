@@ -979,6 +979,26 @@ proptest! {
                 }
                 r => r.unwrap(),
             };
+            // the quality record has the state after every write
+            let head = s.head_commit().seq;
+            let recorded = g.quality().unwrap().head(head, |_| true).unwrap();
+            prop_assert!(recorded.is_some(), "commit {} is not recorded", head);
+            let mut recorded: Vec<String> = recorded
+                .unwrap()
+                .results
+                .unwrap()
+                .iter()
+                .map(|(_, t)| {
+                    let r: serde_json::Value = serde_json::from_str(t.json()).unwrap();
+                    format!(
+                        "{}|{}",
+                        r["node"]["value"].as_str().unwrap_or_default(),
+                        r["shape"]["value"].as_str().unwrap_or("null")
+                    )
+                })
+                .collect();
+            recorded.sort();
+            prop_assert_eq!(&recorded, &na);
             let Some(v) = r.validation else { continue };
             if v.status == GuardStatus::Skipped {
                 prop_assert_eq!(&after, &before);
@@ -1011,6 +1031,77 @@ proptest! {
             }
         }
     }
+}
+
+/// The record of a ShEx guard names the commit that introduced each nonconformant
+/// association, across a restart, and follows its failures.
+#[test]
+fn the_quality_record_names_introducing_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let since = |g: &ShexGuard, commit: u64| -> Vec<(String, Option<u64>, String)> {
+        let r = g.quality().unwrap().head(commit, |_| true).unwrap();
+        let mut v: Vec<_> = r
+            .unwrap()
+            .results
+            .unwrap()
+            .into_iter()
+            .map(|(_, t)| (t.focus.to_string(), t.since, t.group.component.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+    let schema = "PREFIX ex: <http://ex.org/>\nex:S { ex:p [1 2] }";
+    let (a, b) = {
+        let s = open(dir.path());
+        upd(&s, "INSERT DATA { ex:a a ex:T }").unwrap();
+        installed(
+            set_config(
+                &s,
+                Some(cfg("warn", schema, "{FOCUS a ex:T}@ex:S")),
+                &NoImports,
+            )
+            .unwrap(),
+        );
+        upd(&s, "INSERT DATA { ex:b a ex:T }").unwrap();
+        let b = s.head_commit().seq;
+        (b - 1, b)
+    };
+    assert!(exists(dir.path(), sparkles_core::guard::quality::SHEX_FILE));
+    let s = open(dir.path());
+    let g = install(&s).unwrap().unwrap();
+    let kind = "cardinality".to_string();
+    let iri = |n: &str| format!("<http://ex.org/{n}>");
+    assert_eq!(
+        since(&g, b),
+        [
+            (iri("a"), None, kind.clone()),
+            (iri("b"), Some(b), kind.clone())
+        ]
+    );
+    // another failure of the same association keeps its commit
+    upd(&s, "INSERT DATA { ex:b ex:p 9 }").unwrap();
+    let now = since(&g, b + 1);
+    assert_eq!((now[1].1, now[1].2 != kind), (Some(b), true), "{now:?}");
+    upd(
+        &s,
+        "DELETE DATA { ex:b ex:p 9 } ; INSERT DATA { ex:b ex:p 1 }",
+    )
+    .unwrap();
+    assert_eq!(since(&g, b + 2), [(iri("a"), None, kind)]);
+    // the full validation of a past state gives the same keys
+    let snap = s
+        .snapshot_at(&sparkles_core::history::At::Commit(a), &Default::default())
+        .unwrap()
+        .0;
+    let (all, t) = g
+        .quality_results(&snap, None, &WriteOptions::default())
+        .unwrap();
+    assert_eq!((all.len(), t.violation), (1, 1));
+    let node = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/a"));
+    let (one, _) = g
+        .quality_results(&snap, Some(&[node]), &WriteOptions::default())
+        .unwrap();
+    assert_eq!(one[0].key, all[0].key);
 }
 
 /// Grandfather mode: `reject` is enabled while carol does not conform, writes that

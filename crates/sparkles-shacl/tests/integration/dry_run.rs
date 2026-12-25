@@ -41,6 +41,7 @@ fn cfg(mode: GuardMode, grandfather: bool) -> ValidationConfig {
         },
         timeout_seconds: 60.0, // generous: the tests run on loaded machines
         report_limit: 100,
+        record: true,
         updated: None,
     }
 }

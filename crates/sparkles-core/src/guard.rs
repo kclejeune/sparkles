@@ -5,7 +5,9 @@
 
 pub mod config;
 pub mod generic;
+pub mod introduced;
 pub mod precondition;
+pub mod quality;
 
 pub use generic::{
     Before, CheckAction, EvalContext, ExactState, GenericCommitGuard, GuardCheck, GuardEngine,
@@ -78,6 +80,10 @@ pub trait CommitGuard: Send + Sync {
             ValidationSummary::empty(GuardStatus::Bypassed, GuardMode::Off, Severity::Violation);
         summary.language = self.language();
         summary
+    }
+    /// The quality record the guard of `language` keeps.
+    fn quality(&self, _language: GuardLanguage) -> Option<Arc<quality::QualityLog>> {
+        None
     }
     /// The shape language this guard validates with.
     fn language(&self) -> GuardLanguage {

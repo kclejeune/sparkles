@@ -37,7 +37,7 @@ pub const BRANCH_FILE: &str = "branch.json";
 pub const MERGES_FILE: &str = "merges.bin";
 
 /// Configuration files a new branch copies from its upstream.
-const COPIED_FILES: [&str; 17] = [
+const COPIED_FILES: [&str; 21] = [
     "reasoning.json",
     "reasoning-imports.json",
     "rdfs.json",
@@ -46,6 +46,10 @@ const COPIED_FILES: [&str; 17] = [
     crate::guard::config::SHACL_SHAPES_FILE,
     crate::guard::config::SHEX_SCHEMA_SHEXC_FILE,
     crate::guard::config::SHEX_SCHEMA_SHEXJ_FILE,
+    crate::guard::quality::SHACL_FILE,
+    crate::guard::quality::SHEX_FILE,
+    crate::guard::quality::SHACL_BACKFILL_FILE,
+    crate::guard::quality::SHEX_BACKFILL_FILE,
     "text.json",
     crate::algo::catalog::FILE,
     crate::geo::CONFIG_FILE,

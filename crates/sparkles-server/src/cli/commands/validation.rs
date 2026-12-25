@@ -378,6 +378,7 @@ fn shacl_config(a: &GuardArgs, mode: GuardMode) -> Result<sparkles_shacl::guard:
         },
         timeout_seconds: a.timeout,
         report_limit: a.report_limit,
+        record: true,
         updated: None,
     })
 }
@@ -468,6 +469,7 @@ fn shex_config(
             },
             timeout_seconds: a.timeout,
             report_limit: a.report_limit,
+            record: true,
             updated: None,
         },
         resolver,

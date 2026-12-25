@@ -61,6 +61,7 @@ fn config() -> ValidationConfig {
         baseline: Default::default(),
         timeout_seconds: 60.0,
         report_limit: 100,
+        record: true,
         updated: None,
     }
 }

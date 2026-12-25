@@ -593,6 +593,7 @@ pub(super) fn config(mode: GuardMode, baseline: BaselinePolicy, shapes: &str) ->
         baseline,
         timeout_seconds: 60.0,
         report_limit: 10_000,
+        record: true,
         updated: None,
     }
 }
@@ -806,6 +807,41 @@ fn scenario(
                 && b.conforms.is_some()
             {
                 assert_eq!(b.by_severity, after_c, "baseline: {}", ctx());
+            }
+            // the quality record has the state after every write the guard judged
+            let record = g.quality().expect("the record is on");
+            let head = store.head_commit().seq;
+            if bypass {
+                assert!(record.broken().is_none(), "{}", ctx());
+            } else {
+                assert!(
+                    record.knows(head) || summary.is_none(),
+                    "not recorded: {}",
+                    ctx()
+                );
+            }
+            if let Some(r) = record.head(head, |_| true).unwrap() {
+                let mut recorded: Vec<String> = Vec::new();
+                for (_, t) in r.results.expect("few results") {
+                    let j = serde_json::from_str(t.json()).unwrap();
+                    recorded.extend(std::iter::repeat_n(identity(&j), t.count as usize));
+                }
+                // the record tells anonymous shapes apart by their component and path only
+                let named = |v: &[String]| -> Vec<String> {
+                    let mut v: Vec<String> = v
+                        .iter()
+                        .map(|r| {
+                            let mut j: J = serde_json::from_str(r).unwrap();
+                            if j["sourceShape"]["type"] == "bnode" {
+                                j.as_object_mut().unwrap().remove("sourceShape");
+                            }
+                            j.to_string()
+                        })
+                        .collect();
+                    v.sort();
+                    v
+                };
+                assert_eq!(named(&recorded), named(&before), "record: {}", ctx());
             }
         }
     }

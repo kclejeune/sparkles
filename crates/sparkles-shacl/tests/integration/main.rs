@@ -9,4 +9,5 @@ mod group_commit;
 mod guard;
 mod incremental;
 mod node_expr;
+mod quality;
 mod vectorized;

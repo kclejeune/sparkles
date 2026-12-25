@@ -447,6 +447,7 @@ impl FfiDataset {
                 baseline: Default::default(),
                 timeout_seconds: s.timeout_seconds,
                 report_limit: s.report_limit as usize,
+                record: true,
                 updated: None,
             };
             use sparkles::handles::GuardOutcome;

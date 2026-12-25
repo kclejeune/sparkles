@@ -20,7 +20,6 @@ use crate::error::Result;
 use crate::guard::GuardLanguage;
 use crate::store::Store;
 use serde_json::{Value as J, json};
-#[cfg(any(feature = "shacl", feature = "shex"))]
 use std::sync::Arc;
 
 #[cfg(all(feature = "shacl", feature = "shex"))]
@@ -122,6 +121,16 @@ impl WriteGuard {
 
     #[cfg(any(feature = "shacl", feature = "shex"))]
     fn attach(&self, store: &Store) {
+        let previous = store.guard();
+        let head = store.snapshot().commit;
+        #[cfg(feature = "shacl")]
+        if let Some(guard) = self.shacl() {
+            guard.attach_quality(previous.as_deref(), store.root(), head);
+        }
+        #[cfg(feature = "shex")]
+        if let Some(guard) = self.shex() {
+            guard.attach_quality(previous.as_deref(), store.root(), head);
+        }
         let guard: Arc<dyn crate::guard::CommitGuard> = match self {
             #[cfg(feature = "shacl")]
             Self::Shacl(guard) => guard.clone(),
@@ -165,6 +174,22 @@ impl WriteGuard {
         {
             let _ = store;
             match *self {}
+        }
+    }
+
+    /// The quality record of the guard of `language`: which results each validated commit
+    /// introduced and resolved.
+    pub fn quality(
+        &self,
+        language: GuardLanguage,
+    ) -> Option<Arc<crate::guard::quality::QualityLog>> {
+        match language {
+            #[cfg(feature = "shacl")]
+            GuardLanguage::Shacl => self.shacl()?.quality().cloned(),
+            #[cfg(feature = "shex")]
+            GuardLanguage::Shex => self.shex()?.quality().cloned(),
+            #[allow(unreachable_patterns)]
+            _ => None,
         }
     }
 

@@ -18,6 +18,7 @@ use super::config::{
     Baseline, BaselinePolicy, CONFIG_FILE, CheckHistory, Counters, DecisionCounts, STATUS_FILE,
     StatusFile, remove_files,
 };
+use super::quality::{QualityDelta, QualityLog, QualityResult, Staged, Totals};
 use super::{
     Candidate, CommitGuard, GuardLanguage, GuardMode, GuardStatus, Severity, ValidationSummary,
     WriteOptions,
@@ -29,8 +30,8 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Which pre-state report can be used for grandfather comparison.
@@ -58,6 +59,8 @@ pub struct Pending<M, X, D = ()> {
     pub baseline: Baseline,
     pub exact: Option<X>,
     pub extra: D,
+    /// what the commit adds to the quality record
+    pub quality: Staged,
 }
 
 /// Pending entry associated with a [`GuardEngine`].
@@ -70,6 +73,8 @@ pub struct GuardCheck<M, X, D = ()> {
     pub exact: Option<X>,
     pub model: Option<M>,
     pub extra: D,
+    /// the results the write changed, when [`EvalContext::records`]
+    pub quality: Option<Box<QualityDelta>>,
 }
 
 /// Decision returned by [`GuardEngine::evaluate`] for one candidate commit.
@@ -79,7 +84,7 @@ pub enum CheckAction<M, X, D = ()> {
     /// The shapes or schema graph failed to parse or compile; reject the write.
     ShapesError(String),
     /// The candidate was validated and produced a summary and updated exact state.
-    Checked(GuardCheck<M, X, D>),
+    Checked(Box<GuardCheck<M, X, D>>),
 }
 
 /// Context passed into [`GuardEngine::evaluate`].
@@ -91,6 +96,7 @@ pub struct EvalContext<'a> {
     timeout_seconds: f64,
     report_limit: usize,
     last_full: &'a AtomicU64,
+    records: bool,
 }
 
 impl<'a> EvalContext<'a> {
@@ -116,6 +122,11 @@ impl<'a> EvalContext<'a> {
 
     pub fn limit(&self, o: &WriteOptions) -> usize {
         report_limit(self.report_limit, o)
+    }
+
+    /// Whether the commit's results go into the quality record.
+    pub fn records(&self) -> bool {
+        self.records
     }
 
     /// Record the duration of a full validation, ignoring dry runs.
@@ -196,6 +207,10 @@ pub struct GenericCommitGuard<E: GuardEngine> {
     history: CheckHistory,
     /// Database directory and SHA-256 of its `validation.json`, when persistent.
     persist: Option<(PathBuf, String)>,
+    /// the results of each validated commit, unless the configuration turns them off
+    quality: OnceLock<Arc<QualityLog>>,
+    /// the results the guard was established with, until it has a record
+    established: Mutex<Option<(u64, Vec<QualityResult>, Totals)>>,
 }
 
 impl<E: GuardEngine> GenericCommitGuard<E> {
@@ -210,6 +225,8 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
             last_full: AtomicU64::new(u64::MAX),
             history: CheckHistory::default(),
             persist,
+            quality: OnceLock::new(),
+            established: Mutex::new(None),
         }
     }
 
@@ -255,6 +272,30 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
 
     pub fn set_persist(&mut self, persist: Option<(PathBuf, String)>) {
         self.persist = persist;
+    }
+
+    /// The quality record of this guard.
+    pub fn quality(&self) -> Option<&Arc<QualityLog>> {
+        self.quality.get()
+    }
+
+    /// Keep the results the guard was established with at `commit` for its record.
+    pub fn establish_quality(&self, commit: u64, results: Vec<QualityResult>, totals: Totals) {
+        *self.established.lock() = Some((commit, results, totals));
+    }
+
+    /// Record the results of every commit in `log`, starting with those the guard was
+    /// established with. `config` identifies the guard's configuration. A guard that has
+    /// a record keeps it.
+    pub fn attach_quality(&self, log: Arc<QualityLog>, config: &str) {
+        if self.quality.get().is_some() {
+            return;
+        }
+        match self.established.lock().take() {
+            Some((commit, results, totals)) => log.establish(commit, config, results, totals),
+            None => log.set_expected(config),
+        }
+        let _ = self.quality.set(log);
     }
 
     pub fn record_full_millis(&self, ms: u64) {
@@ -317,6 +358,8 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
             last_full: AtomicU64::new(self.last_full.load(Ordering::Relaxed)),
             history: self.history.clone(),
             persist: Some((root.to_path_buf(), hash)),
+            quality: self.quality.clone(),
+            established: Mutex::new(self.established.lock().take()),
         };
         (guard, status)
     }
@@ -362,6 +405,21 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
         (model, baseline, exact)
     }
 
+    /// Whether the quality record knows the results at commit `base`, published or in
+    /// flight. A guard without a record needs none.
+    fn quality_knows(&self, base: u64) -> bool {
+        let Some(q) = self.quality.get() else {
+            return true;
+        };
+        let pending = self.pending.lock();
+        if E::SPECULATIVE
+            && let Some(p) = pending.iter().find(|p| p.seq == base)
+        {
+            return !matches!(p.quality, Staged::Nothing);
+        }
+        q.knows(base)
+    }
+
     fn stage(&self, p: EnginePending<E>) {
         let mut pending = self.pending.lock();
         if E::SPECULATIVE {
@@ -378,6 +436,7 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
         live: bool,
         baseline: Option<Baseline>,
         exact: Option<E::Exact>,
+        known: bool,
     ) -> ValidationSummary {
         let summary = skipped_summary(
             E::LANGUAGE,
@@ -398,6 +457,11 @@ impl<E: GuardEngine> GenericCommitGuard<E> {
                 baseline,
                 exact,
                 extra: self.engine.skip_extra(),
+                quality: if self.quality.get().is_some() && known {
+                    Staged::Carry
+                } else {
+                    Staged::Nothing
+                },
             });
         } else {
             self.discard_pending(seq);
@@ -412,7 +476,13 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
         // A dry run validates like a write and records nothing: no counters, no history,
         // no state for the next commit.
         let live = c.opts.dry_run.is_none();
-        let (model, base_baseline, base_exact) = self.state_at(c.base.commit);
+        let (model, base_baseline, mut base_exact) = self.state_at(c.base.commit);
+        // a difference can only be recorded against a recorded state: without one the
+        // write is validated in full, and its results start the record again
+        let known = self.quality_knows(c.base.commit);
+        if live && !known {
+            base_exact = None;
+        }
         let ctx = EvalContext {
             seq,
             live,
@@ -421,12 +491,13 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
             timeout_seconds: self.engine.timeout_seconds(),
             report_limit: self.engine.report_limit(),
             last_full: &self.last_full,
+            records: live && self.quality.get().is_some(),
         };
         match self
             .engine
             .evaluate(c, &ctx, &model, base_baseline.as_ref(), base_exact.clone())?
         {
-            CheckAction::Skipped => Ok(self.skipped(seq, live, base_baseline, base_exact)),
+            CheckAction::Skipped => Ok(self.skipped(seq, live, base_baseline, base_exact, known)),
             CheckAction::ShapesError(err) => {
                 let summary = shapes_error_summary(
                     E::LANGUAGE,
@@ -442,6 +513,7 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
                 Ok(summary)
             }
             CheckAction::Checked(checked) => {
+                let checked = *checked;
                 let summary = checked.summary;
                 if !live {
                     return Ok(summary);
@@ -455,6 +527,9 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
                         baseline: baseline_of(&summary, seq),
                         exact: checked.exact,
                         extra: checked.extra,
+                        quality: checked
+                            .quality
+                            .map_or(Staged::Nothing, |d| Staged::Delta(d, Totals::of(&summary))),
                     });
                 }
                 Ok(summary)
@@ -488,6 +563,11 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
                 *self.exact.lock() = p.exact.clone();
                 self.engine
                     .on_committed(seq, p.extra, model_updated, self.persist.as_ref());
+                // before the pending lock is released, so a concurrent check finds the
+                // state in flight or in the record
+                if let Some(q) = self.quality.get() {
+                    q.committed(seq, p.quality);
+                }
                 drop(pending);
                 if let (Some((root, hash)), Some(_)) = (&self.persist, &p.exact)
                     && let Err(e) = StatusFile::of(&p.baseline, hash).write(root)
@@ -506,6 +586,9 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
                 }
                 *self.exact.lock() = None;
                 self.engine.on_committed_unknown(seq, self.persist.as_ref());
+                if let Some(q) = self.quality.get() {
+                    q.unjudged(seq);
+                }
             }
         }
     }
@@ -518,6 +601,9 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
         }
         *self.exact.lock() = None;
         self.engine.on_bypassed(seq, self.persist.as_ref());
+        if let Some(q) = self.quality.get() {
+            q.bypassing(seq);
+        }
     }
 
     fn speculative(&self) -> bool {
@@ -528,6 +614,16 @@ impl<E: GuardEngine> CommitGuard for GenericCommitGuard<E> {
         let model = self.model();
         self.engine
             .on_close(head, snapshot, self.persist.as_ref(), &model);
+        if let Some(q) = self.quality.get() {
+            q.sync();
+        }
+    }
+
+    fn quality(&self, language: GuardLanguage) -> Option<Arc<QualityLog>> {
+        self.quality
+            .get()
+            .filter(|_| language == E::LANGUAGE)
+            .cloned()
     }
 
     fn rekey(&self, old: &Snapshot, new: &Snapshot) {
@@ -693,6 +789,7 @@ pub fn remove_guard_config(store: &Store, root: Option<&Path>) -> Result<()> {
     store.set_guard_required(false);
     if let Some(r) = root {
         remove_files(r, &[])?;
+        super::quality::remove_files(r, None)?;
         StatusFile::remove(r)?;
     }
     Ok(())
@@ -807,7 +904,7 @@ mod tests {
                         Severity::Violation,
                     );
                     s.millis = 12;
-                    Ok(CheckAction::Checked(GuardCheck {
+                    Ok(CheckAction::Checked(Box::new(GuardCheck {
                         summary: s,
                         exact: Some(MockExact {
                             commit: ctx.seq(),
@@ -815,7 +912,8 @@ mod tests {
                         }),
                         model: None,
                         extra: 1,
-                    }))
+                        quality: None,
+                    })))
                 }
                 MockPlan::Reject(n) => {
                     let mut s = ValidationSummary::empty(
@@ -826,7 +924,7 @@ mod tests {
                     s.conforms = false;
                     s.blocking = *n;
                     s.total = *n;
-                    Ok(CheckAction::Checked(GuardCheck {
+                    Ok(CheckAction::Checked(Box::new(GuardCheck {
                         summary: s,
                         exact: Some(MockExact {
                             commit: ctx.seq(),
@@ -834,7 +932,8 @@ mod tests {
                         }),
                         model: None,
                         extra: 2,
-                    }))
+                        quality: None,
+                    })))
                 }
                 MockPlan::UpdateModel(m) => {
                     let s = ValidationSummary::empty(
@@ -842,7 +941,7 @@ mod tests {
                         self.mode,
                         Severity::Violation,
                     );
-                    Ok(CheckAction::Checked(GuardCheck {
+                    Ok(CheckAction::Checked(Box::new(GuardCheck {
                         summary: s,
                         exact: Some(MockExact {
                             commit: ctx.seq(),
@@ -850,7 +949,8 @@ mod tests {
                         }),
                         model: Some(*m),
                         extra: *m,
-                    }))
+                        quality: None,
+                    })))
                 }
             }
         }

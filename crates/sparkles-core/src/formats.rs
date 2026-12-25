@@ -461,6 +461,16 @@ pub const ANNOTATIONS: FileKind = FileKind {
     reads: &[1],
 };
 
+/// The quality record of write-time validation, and its backfilled entries.
+pub const VALIDATION_RECORD: FileKind = FileKind {
+    id: "validation-record",
+    files: "validation-log-shacl.jsonl, validation-log-shex.jsonl, validation-backfill-shacl.jsonl and validation-backfill-shex.jsonl",
+    marker: "`format` in the header line",
+    class: Class::Primary,
+    writes: crate::guard::quality::FORMAT,
+    reads: &[crate::guard::quality::FORMAT],
+};
+
 /// Digest bindings at the source retention boundary.
 pub const CURRENT_SOURCES: FileKind = FileKind {
     id: "source-current",
@@ -935,6 +945,7 @@ pub const KINDS: &[&FileKind] = &[
     &VECTOR,
     &GEO,
     &VALIDATION_TYPING,
+    &VALIDATION_RECORD,
     &VIEW_STATE,
     &INTERNAL_CIRCUIT_STATE,
     &PREWARM,

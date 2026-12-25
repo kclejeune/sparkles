@@ -36,6 +36,7 @@ fn configured(grouped: bool) -> (tempfile::TempDir, Store, Arc<ShaclGuard>) {
         baseline: Default::default(),
         timeout_seconds: 60.0,
         report_limit: 100,
+        record: true,
         updated: None,
     };
     let SetOutcome::Installed(guard, _) = set_config(&store, Some(cfg)).unwrap() else {

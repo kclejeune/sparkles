@@ -320,6 +320,7 @@ fn a_strict_write_guard_rejects_a_property_function_downstream_violation() {
         baseline: BaselinePolicy::Strict,
         timeout_seconds: 60.0,
         report_limit: 100,
+        record: true,
         updated: None,
     };
     assert!(matches!(
