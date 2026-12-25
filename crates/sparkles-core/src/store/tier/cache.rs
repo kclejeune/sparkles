@@ -224,6 +224,11 @@ impl SegmentTier {
         }
     }
 
+    /// Whether the cache can hold the data of a range. A larger one stays local.
+    pub(super) fn fits(&self, dat: &Descriptor) -> bool {
+        dat.bytes <= self.capacity
+    }
+
     /// Leave transfers to a scheduler that calls
     /// [`Store::tier_current_with`](crate::store::Store::tier_current_with). A compaction
     /// then returns without transferring what it wrote.
@@ -318,8 +323,11 @@ impl SegmentTier {
         use_file: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         let dat = &receipt.dat;
-        if dat.bytes > self.capacity {
-            return Err(Error::invalid("segment cache capacity exceeded"));
+        if !self.fits(dat) {
+            return Err(Error::invalid(format!(
+                "segment cache capacity exceeded: a cold range of {} bytes needs a larger cache than {} bytes",
+                dat.bytes, self.capacity
+            )));
         }
         let name = format!("{}-{}.dat", dat.sha256, dat.bytes);
         let path = self.root.join(&name);
@@ -464,9 +472,10 @@ impl SegmentTier {
             .tempfile_in(&self.root)?;
         {
             let _call = BackendCall::enter();
-            let remote =
-                self.backend
-                    .get_cancellable(&object(dat), version, flight.cancel_flag())?;
+            let cancel = Cancellation::from_flags([flight.cancel_flag().clone()]);
+            let remote = self
+                .backend
+                .get_cancellable(&object(dat), version, &cancel)?;
             let mut remote = Checked(remote, || flight.cancelled());
             transfer(&mut remote, &mut tmp, dat)?;
         }
@@ -540,14 +549,14 @@ mod tests {
 
     struct HeldBody {
         open: Arc<AtomicBool>,
-        cancel: Arc<AtomicBool>,
+        cancel: Cancellation,
         data: &'static [u8],
     }
 
     impl Read for HeldBody {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             while !self.open.load(SeqCst) {
-                if self.cancel.load(SeqCst) {
+                if self.cancel.check().is_err() {
                     return Err(std::io::Error::other("interrupted"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -570,7 +579,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            cancel: &Arc<AtomicBool>,
+            cancel: &Cancellation,
         ) -> Result<Box<dyn Read + Send>> {
             self.gets.fetch_add(1, SeqCst);
             Ok(Box::new(HeldBody {

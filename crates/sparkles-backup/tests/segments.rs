@@ -5,8 +5,9 @@
 
 use sparkles_backup::S3SegmentBackend;
 use sparkles_core::outbound::{OutboundPolicy, Resolver};
-use sparkles_core::store::tier::{SegmentBackend, SegmentTier};
+use sparkles_core::store::tier::{Moved, SegmentBackend, SegmentTier};
 use sparkles_core::store::{CompactOptions, PartialMode, Store, StoreOptions};
+use sparkles_core::task::{Cancel, Cancellation, Control};
 use sparkles_core::{Error, index::Perm, sparql::update::update};
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -176,7 +177,8 @@ async fn a_cancelled_download_does_not_wait_for_the_service() {
     let config = config(format!("http://{}", silent.local_addr().unwrap()), &keys);
     blocking(move || {
         let backend = S3SegmentBackend::open(ID, &config).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Cancel::new();
+        let cancel = Cancellation::from_flags([flag.flag()]);
         let began = Instant::now();
         std::thread::scope(|scope| {
             let read = scope.spawn(|| {
@@ -185,13 +187,92 @@ async fn a_cancelled_download_does_not_wait_for_the_service() {
                     .map(drop)
             });
             std::thread::sleep(Duration::from_millis(100));
-            cancel.store(true, Ordering::Relaxed);
+            flag.cancel();
             assert!(matches!(read.join().unwrap(), Err(Error::Cancelled)));
         });
         assert!(began.elapsed() < Duration::from_secs(10));
     })
     .await;
     drop(silent);
+}
+
+/// Wait until the service holds one more request than `before`.
+fn stalled(state: &Mutex<Backend>, before: usize) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while state.lock().unwrap().stalled == before {
+        assert!(Instant::now() < end, "no request arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_ends_while_the_service_holds_its_request() {
+    let service = serve().await;
+    let state = service.state.clone();
+    let config = service.config.clone();
+    let root = service.dir.path().join("db");
+    let cache = service.dir.path().join("cache");
+    blocking(move || {
+        let backend = Arc::new(S3SegmentBackend::open(ID, &config).unwrap());
+        let tier = SegmentTier::open(&cache, backend, 1 << 20).unwrap();
+        tier.defer_transfers();
+        let options = StoreOptions {
+            segment_tier: Some(tier),
+            ..Default::default()
+        };
+        let store = Store::open(&root, options).unwrap();
+        let insert = "INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:x> }";
+        update(&store, insert, &Default::default()).unwrap();
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                partial: Some(PartialMode::Always),
+                ..Default::default()
+            })
+            .unwrap();
+        let pending = store.tier_status().unwrap().pending_ranges;
+        assert!(pending > 0);
+        // The HEAD resolves the object that an earlier round left behind.
+        for request in [
+            ("PUT", "/v1/objects/"),
+            ("GET", "/v1/objects/"),
+            ("HEAD", "/v1/objects/"),
+            ("PUT", "/v1/receipts/"),
+            ("GET", "/v1/receipts/"),
+        ] {
+            state.lock().unwrap().stall = Some(request);
+            let transfer = |control: &Control| {
+                let mut moved = Moved::default();
+                let result = store.tier_current_with(control, &mut moved);
+                assert_eq!(moved, Moved::default(), "{request:?}");
+                result
+            };
+            let before = state.lock().unwrap().stalled;
+            let control = Control::none();
+            let began = std::thread::scope(|scope| {
+                let running = scope.spawn(|| transfer(&control));
+                stalled(&state, before);
+                let began = Instant::now();
+                control.cancel.cancel();
+                let result = running.join().unwrap();
+                assert!(matches!(result, Err(Error::Cancelled)), "{request:?}");
+                began
+            });
+            assert!(began.elapsed() < Duration::from_secs(30), "{request:?}");
+            let late = Control {
+                deadline: Some(Instant::now() + Duration::from_millis(500)),
+                ..Control::none()
+            };
+            assert!(
+                matches!(transfer(&late), Err(Error::Timeout)),
+                "{request:?}"
+            );
+            assert_eq!(store.tier_status().unwrap().pending_ranges, pending);
+        }
+        state.lock().unwrap().stall = None;
+        assert_eq!(store.tier_current().unwrap() as u64, pending);
+    })
+    .await;
 }
 
 #[tokio::test]

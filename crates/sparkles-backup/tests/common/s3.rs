@@ -143,6 +143,9 @@ struct Backend {
     immutable_deletes: usize,
     /// An access key the service no longer accepts.
     refused_access: Option<String>,
+    /// The method and a part of the path of requests that get no answer.
+    stall: Option<(&'static str, &'static str)>,
+    stalled: usize,
 }
 
 #[derive(Default)]
@@ -454,6 +457,19 @@ async fn connection(stream: TcpStream, state: Arc<Mutex<Backend>>) {
             .map_or(0, |n| n.parse().unwrap())
     ];
     stream.read_exact(&mut body).await.unwrap();
+    let stalled = {
+        let mut state = state.lock().unwrap();
+        let stalled = state
+            .stall
+            .is_some_and(|(stalled, part)| stalled == method && target.contains(part));
+        state.stalled += usize::from(stalled);
+        stalled
+    };
+    if stalled {
+        // keeps the connection open for as long as the client waits
+        let _ = stream.read(&mut [0]).await;
+        return;
+    }
     let response = state
         .lock()
         .unwrap()

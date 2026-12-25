@@ -5,17 +5,18 @@ use crate::{
     Error, Result, commit,
     format6::{self, File as Descriptor, Origin, Range, bad},
     formats,
+    guard::WriteOptions,
     index::Perm,
-    task::Control,
+    task::{Cancellation, Control},
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, OnceLock, Weak, atomic::AtomicBool},
+    sync::{Arc, LazyLock, OnceLock, Weak},
 };
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ use std::fs::remove_file as unlink_mapped;
 mod cache;
 mod flight;
 pub use cache::{CacheStatus, SegmentTier};
-use flight::Checked;
+use flight::{Checked, POLL};
 pub(crate) use flight::{Policy, Waiter, Waiting};
 
 pub const READER: u32 = 16;
@@ -41,16 +42,30 @@ pub trait SegmentBackend: Send + Sync {
     /// Create only if absent and return the immutable version, including for
     /// an existing key. The caller independently verifies its complete bytes.
     fn create(&self, key: &str, bytes: u64, body: &mut dyn Read) -> Result<String>;
+    /// [`create`](Self::create) for a transfer that `cancel` ends early. The body already
+    /// ends when `cancel` does, so only a backend that can interrupt a blocked request
+    /// needs its own implementation. An interrupted create can still take effect, which a
+    /// later create of the same key resolves.
+    fn create_cancellable(
+        &self,
+        key: &str,
+        bytes: u64,
+        body: &mut dyn Read,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        let _ = cancel;
+        self.create(key, bytes, body)
+    }
     /// Open the exact version or fail. Never substitute the current version.
     fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>>;
-    /// [`get`](Self::get) for a download that `cancel` ends early. The caller checks the
-    /// flag between reads, so only a backend that can interrupt a blocked request needs
+    /// [`get`](Self::get) for a download that `cancel` ends early. The caller checks
+    /// `cancel` between reads, so only a backend that can interrupt a blocked request needs
     /// its own implementation.
     fn get_cancellable(
         &self,
         key: &str,
         version: &str,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Cancellation,
     ) -> Result<Box<dyn Read + Send>> {
         let _ = cancel;
         self.get(key, version)
@@ -208,13 +223,13 @@ fn floor(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_metadata(path: &Path, r: &Range) -> Result<()> {
+fn check_metadata(path: &Path, r: &Range, check: impl Fn() -> Result<()>) -> Result<()> {
     for (ext, descriptor) in [("meta", &r.meta), ("seg", &r.seg)] {
         let file = path.with_extension(ext);
         let md = file.symlink_metadata()?;
         if !md.is_file()
             || md.len() != descriptor.bytes
-            || Descriptor::read(&file, || Ok(()))? != *descriptor
+            || Descriptor::read(&file, &check)? != *descriptor
         {
             return Err(bad("tier metadata digest"));
         }
@@ -257,7 +272,7 @@ impl Evidence {
                 .ok_or_else(|| Error::invalid("cold range requires a configured segment tier"))?
         };
         let receipt = Receipt::parse(&bytes, b.tier.id, perm, r)?;
-        check_metadata(path, r)?;
+        check_metadata(path, r, || Ok(()))?;
         Ok(Self {
             tier: b.tier.clone(),
             receipt,
@@ -305,6 +320,17 @@ impl Slot {
         }
         Ok(s)
     }
+
+    /// Wait for a reader that holds the local file, under a transfer's controls.
+    fn lock(&self, control: &Control) -> Result<MutexGuard<'_, ()>> {
+        loop {
+            control.check()?;
+            if let Some(guard) = self.local.try_lock_for(POLL) {
+                return Ok(guard);
+            }
+        }
+    }
+
     pub(crate) fn cold(&self) -> bool {
         self.evidence.get().is_some()
     }
@@ -517,7 +543,8 @@ pub(super) fn reuse(
 
 /// Only this phase talks to the backend. Its inputs are immutable metadata
 /// and an already pinned file. It has no store, writer or publication guard.
-/// Cancellation takes effect between two reads of a body and between requests.
+/// `control` ends it between two reads of a body, and within a request when the backend
+/// can interrupt one.
 fn upload(
     tier: &SegmentTier,
     perm: Perm,
@@ -526,16 +553,22 @@ fn upload(
     control: &Control,
 ) -> Result<(Receipt, Vec<u8>)> {
     allow_remote()?;
-    let cancel = control.cancel.flag();
+    let cancel = {
+        let control = control.clone();
+        Cancellation::from_check(move || control.check().is_err())
+    };
     let stop = || control.check().is_err();
     let key = object(&r.dat);
     // Never poison an immutable content-addressed key with a damaged local copy.
     transfer(&mut Checked(&mut *file, stop), std::io::sink(), &r.dat)?;
     std::io::Seek::rewind(file)?;
     let _call = BackendCall::enter();
-    let version = tier
-        .backend
-        .create(&key, r.dat.bytes, &mut Checked(&mut *file, stop))?;
+    let version = tier.backend.create_cancellable(
+        &key,
+        r.dat.bytes,
+        &mut Checked(&mut *file, stop),
+        &cancel,
+    )?;
     let receipt = Receipt::new(tier.id, perm, r, version)?;
     control.check()?;
     let body = tier
@@ -547,21 +580,27 @@ fn upload(
         return Err(bad("oversize tier receipt"));
     }
     let key = receipt.key();
-    let version = tier
-        .backend
-        .create(&key, bytes.len() as u64, &mut &bytes[..])?;
+    control.check()?;
+    let version = tier.backend.create_cancellable(
+        &key,
+        bytes.len() as u64,
+        &mut Checked(&bytes[..], stop),
+        &cancel,
+    )?;
     if version.is_empty() {
         return Err(bad("missing receipt version"));
     }
+    control.check()?;
+    let body = tier.backend.get_cancellable(&key, &version, &cancel)?;
     let mut proof = Vec::new();
-    tier.backend
-        .get(&key, &version)?
+    Checked(body, stop)
         .take(LIMIT + 1)
         .read_to_end(&mut proof)?;
     Receipt::parse(&proof, tier.id, perm, r)?;
     if proof != bytes {
         return Err(bad("remote receipt bytes"));
     }
+    control.check()?;
     Ok((receipt, proof))
 }
 
@@ -570,10 +609,27 @@ struct Target<'a> {
     binding: &'a Binding,
     generation: &'a super::Generation,
     dir: PathBuf,
+    control: &'a Control,
 }
 
 impl Target<'_> {
+    /// The writer lock, waited for under the transfer's controls.
+    fn lock_writer(&self) -> Result<super::WriterGuard<'_>> {
+        let w = self.store.lock_writer_writable(&WriteOptions {
+            cancel: Some(self.control.cancel.flag()),
+            deadline: self.control.deadline,
+            ..Default::default()
+        })?;
+        if w.poisoned {
+            return Err(Error::Poisoned);
+        }
+        Ok(w)
+    }
+
+    /// Whether the transfer may still change the generation. The caller holds the writer
+    /// lock, which a role change takes too.
     fn check_current(&self) -> Result<()> {
+        self.store.check_writable_role()?;
         self.store.check_branch_writable()?;
         if self.store.snapshot().generation.uid != self.generation.uid
             || fs::read_to_string(self.binding.root.join("CURRENT"))?.trim() != self.generation.name
@@ -586,12 +642,9 @@ impl Target<'_> {
 
     // Pin the switched inode and release all guards before the first PUT.
     fn pin(&self, path: &Path, s: &Slot, perm: Perm, r: &Range) -> Result<Option<File>> {
-        let w = self.store.lock_writer_writable(&Default::default())?;
-        if w.poisoned {
-            return Err(Error::Poisoned);
-        }
+        let _w = self.lock_writer()?;
         self.check_current()?;
-        let _guard = s.local.lock();
+        let _guard = s.lock(self.control)?;
         if !path.try_exists()? {
             Evidence::local(path, perm, r)?;
             return Ok(None);
@@ -604,6 +657,7 @@ impl Target<'_> {
 
     // All remote work has completed. Recheck the same generation and inode
     // before publishing the already verified bytes or removing a local name.
+    // `moved` counts the range as soon as its local name is gone, whatever follows.
     fn publish(
         &self,
         path: &Path,
@@ -611,23 +665,25 @@ impl Target<'_> {
         file: File,
         receipt: Receipt,
         proof: &[u8],
-    ) -> Result<bool> {
-        let w = self.store.lock_writer_writable(&Default::default())?;
-        if w.poisoned {
-            return Err(Error::Poisoned);
-        }
-        let _fence = self.store.lock_branch_publish_fence()?;
+        moved: &mut Moved,
+    ) -> Result<()> {
+        let _w = self.lock_writer()?;
+        let _fence = self
+            .store
+            .lock_branch_publish_fence_with(POLL, || self.control.check())?;
         self.store.failpoint("tier-publish-fenced");
         self.check_current()?;
-        let _guard = s.local.lock();
+        let _guard = s.lock(self.control)?;
         if !path.try_exists()? {
-            return Ok(false);
+            return Ok(());
         }
         if !path.symlink_metadata()?.is_file()
             || same_file::Handle::from_file(file)? != same_file::Handle::from_path(path)?
         {
             return Err(bad("tier source replaced"));
         }
+        // The last chance to stop. The steps below run to their end.
+        self.control.check()?;
         self.store.require_tier()?;
         self.store.failpoint("tier-reader-raised");
         let local = path.with_extension("tier");
@@ -642,7 +698,10 @@ impl Target<'_> {
         }
         super::sync_dir(&self.binding.root)?;
         self.store.failpoint("tier-receipt-installed");
+        let bytes = receipt.dat.bytes;
         unlink_mapped(path)?;
+        moved.ranges += 1;
+        moved.bytes += bytes;
         self.store.failpoint("tier-data-unlinked");
         let _ = s.evidence.set(Evidence {
             tier: self.binding.tier.clone(),
@@ -650,7 +709,7 @@ impl Target<'_> {
         });
         super::sync_dir(&self.dir)?;
         self.store.quota.invalidate();
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -749,12 +808,16 @@ impl super::Store {
     /// Transfer the current, durably switched `partitioned` base. Each range is
     /// independently retryable. A failure leaves the affected data local.
     pub fn tier_current(&self) -> Result<usize> {
-        self.tier_current_with(&Control::none())
+        let mut moved = Moved::default();
+        self.tier_current_with(&Control::none(), &mut moved)?;
+        Ok(moved.ranges as usize)
     }
 
     /// [`tier_current`](Self::tier_current) with cancellation, a deadline and progress by
-    /// bytes. The ranges transferred before a cancellation stay transferred.
-    pub fn tier_current_with(&self, control: &Control) -> Result<usize> {
+    /// bytes. `moved` adds up the ranges that moved, which stay moved when the transfer
+    /// then fails. A replica or a demoted dataset moves nothing, and a range larger than
+    /// the segment cache stays local, since no reader could fetch it.
+    pub fn tier_current_with(&self, control: &Control, moved: &mut Moved) -> Result<()> {
         allow_remote()?;
         let Some(binding) = &self.tier_binding else {
             return Err(Error::invalid("no segment tier configured"));
@@ -765,23 +828,24 @@ impl super::Store {
             generation.meta.directory.as_deref(),
             tier_blocker(generation),
         ) else {
-            return Ok(0);
+            return Ok(());
         };
         let target = Target {
             store: self,
             binding,
             generation,
             dir: binding.root.join(&generation.name),
+            control,
         };
         let mut ranges = Vec::new();
         for (perm, r) in movable(d) {
             let path = range_path(&target.dir, perm, r);
-            if path.try_exists()? {
+            if binding.tier.fits(&r.dat) && path.try_exists()? {
                 ranges.push((perm, r, path));
             }
         }
         let total: u64 = ranges.iter().map(|(_, r, _)| r.dat.bytes).sum();
-        let (mut count, mut bytes) = (0, 0u64);
+        let mut bytes = 0u64;
         for (i, (perm, r, path)) in ranges.iter().enumerate() {
             control.check()?;
             control.progress.report(
@@ -793,15 +857,13 @@ impl super::Store {
             let Some(mut file) = target.pin(path, &s, *perm, r)? else {
                 continue;
             };
-            check_metadata(path, r)?;
+            check_metadata(path, r, || control.check())?;
             let (receipt, proof) = upload(&binding.tier, *perm, r, &mut file, control)
                 .map_err(|e| control.check().err().unwrap_or(e))?;
             self.failpoint("tier-before-publish");
-            if target.publish(path, &s, file, receipt, &proof)? {
-                count += 1;
-            }
+            target.publish(path, &s, file, receipt, &proof, moved)?;
         }
-        Ok(count)
+        Ok(())
     }
 
     /// What [`tier_current`](Self::tier_current) has transferred of the current generation
@@ -827,12 +889,15 @@ impl super::Store {
         };
         let dir = binding.root.join(&generation.name);
         for (perm, r) in movable(d) {
-            if range_path(&dir, perm, r).try_exists()? {
-                status.pending_ranges += 1;
-                status.pending_bytes += r.dat.bytes;
-            } else {
+            if !range_path(&dir, perm, r).try_exists()? {
                 status.tiered_ranges += 1;
                 status.tiered_bytes += r.dat.bytes;
+            } else if !binding.tier.fits(&r.dat) {
+                status.oversized_ranges += 1;
+                status.oversized_bytes += r.dat.bytes;
+            } else {
+                status.pending_ranges += 1;
+                status.pending_bytes += r.dat.bytes;
             }
         }
         Ok(status)
@@ -877,6 +942,16 @@ pub struct TierStatus {
     pub tiered_bytes: u64,
     pub pending_ranges: u64,
     pub pending_bytes: u64,
+    /// Local ranges larger than the segment cache, which stay local.
+    pub oversized_ranges: u64,
+    pub oversized_bytes: u64,
+}
+
+/// What a transfer has moved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    pub ranges: u64,
+    pub bytes: u64,
 }
 
 fn tier_blocker(generation: &super::Generation) -> Option<TierBlocker> {

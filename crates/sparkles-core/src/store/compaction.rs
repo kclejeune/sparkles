@@ -2050,9 +2050,15 @@ impl Store {
         if o.format6
             && self.tier_binding.as_ref().is_some_and(|b| !b.deferred())
             && relink.is_none()
-            && let Err(error) = self.tier_current()
+            && self.check_writable_role().is_ok()
         {
-            tracing::warn!(target: "sparkles::store::compaction", %error, "segment transfer incomplete, retry with tier_current");
+            let control = o.cancel.clone().map_or_else(
+                crate::task::Control::none,
+                crate::task::Control::with_cancel,
+            );
+            if let Err(error) = self.tier_current_with(&control, &mut Default::default()) {
+                tracing::warn!(target: "sparkles::store::compaction", %error, "segment transfer incomplete, retry with tier_current");
+            }
         }
         Ok(CompactReport {
             generation: name,

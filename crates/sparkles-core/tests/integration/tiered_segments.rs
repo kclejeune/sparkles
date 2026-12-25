@@ -6,8 +6,9 @@ use sparkles_core::{
     sparql::{explain, query, update::update},
     store::{
         CompactOptions, PartialMode, Store, StoreOptions,
-        tier::{SegmentBackend, SegmentTier},
+        tier::{Moved, SegmentBackend, SegmentTier},
     },
+    task::{Cancel, Cancellation, Control},
 };
 use std::{
     collections::HashMap,
@@ -18,6 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -934,4 +936,238 @@ fn format7_existing_format6_tier_and_link_fold() {
     assert!(!files(&current(&root), "tier").is_empty());
     assert_eq!(store.compact_with(&compact()).unwrap().mode, "full");
     assert_eq!(store.snapshot().generation.meta.format_version, 7);
+}
+
+/// Holds each request whose key contains `hold`, until the request is cancelled or the
+/// hold ends.
+struct Held {
+    inner: Arc<Backend>,
+    hold: Mutex<&'static str>,
+    waiting: AtomicUsize,
+}
+
+impl Held {
+    fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Backend::new(root),
+            hold: Mutex::new(""),
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
+    fn hold(&self, key: &'static str) {
+        *self.hold.lock().unwrap() = key;
+    }
+
+    fn wait(&self, key: &str, cancel: &Cancellation) -> Result<()> {
+        let held = || {
+            let hold = *self.hold.lock().unwrap();
+            !hold.is_empty() && key.contains(hold)
+        };
+        if held() {
+            self.waiting.fetch_add(1, SeqCst);
+            while held() {
+                cancel.check()?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait until the backend has held one more request than `before`.
+    fn reached(&self, before: usize) {
+        until("a held request", || self.waiting.load(SeqCst) > before);
+    }
+}
+
+impl SegmentBackend for Held {
+    fn id(&self) -> Uuid {
+        self.inner.id
+    }
+    fn create(&self, _: &str, _: u64, _: &mut dyn Read) -> Result<String> {
+        unreachable!("a transfer passes its cancellation")
+    }
+    fn create_cancellable(
+        &self,
+        key: &str,
+        len: u64,
+        body: &mut dyn Read,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        self.wait(&format!("create {key}"), cancel)?;
+        self.inner.create(key, len, body)
+    }
+    fn get(&self, _: &str, _: &str) -> Result<Box<dyn Read + Send>> {
+        unreachable!("every download passes its cancellation")
+    }
+    fn get_cancellable(
+        &self,
+        key: &str,
+        version: &str,
+        cancel: &Cancellation,
+    ) -> Result<Box<dyn Read + Send>> {
+        self.wait(&format!("get {key}"), cancel)?;
+        self.inner.get(key, version)
+    }
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A dataset with a local base and six ranges that wait for the caller's transfer.
+fn local(dir: &Path, capacity: u64) -> (Store, Arc<SegmentTier>, Arc<Held>) {
+    let root = dir.join("db");
+    let backend = Held::new(&root);
+    let tier = SegmentTier::open(&dir.join("cache"), backend.clone(), capacity).unwrap();
+    tier.defer_transfers();
+    let store = seed(&root, &tier);
+    (store, tier, backend)
+}
+
+#[test]
+fn a_transfer_ends_at_every_wait_and_publishes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, _tier, backend) = local(tmp.path(), 1 << 20);
+    let transfer = |control: &Control| {
+        let mut moved = Moved::default();
+        let result = store.tier_current_with(control, &mut moved);
+        assert_eq!(moved, Moved::default());
+        result
+    };
+    let late = || Control {
+        deadline: Some(Instant::now() + Duration::from_millis(200)),
+        ..Control::none()
+    };
+    for key in [
+        "create v1/objects/",
+        "get v1/objects/",
+        "create v1/receipts/",
+        "get v1/receipts/",
+    ] {
+        backend.hold(key);
+        let before = backend.waiting.load(SeqCst);
+        let control = Control::none();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| transfer(&control));
+            backend.reached(before);
+            control.cancel.cancel();
+            let result = running.join().unwrap();
+            assert!(matches!(result, Err(Error::Cancelled)), "{key}");
+        });
+        assert!(matches!(transfer(&late()), Err(Error::Timeout)), "{key}");
+    }
+    backend.hold("");
+
+    // The transfer needs the writer lock, which another write holds.
+    let writer = store.write();
+    std::thread::scope(|scope| {
+        let control = Control::none();
+        let running = scope.spawn(|| (transfer(&control), transfer(&late())));
+        until("the transfer", || store.writers_waiting() > 0);
+        control.cancel.cancel();
+        let (cancelled, late) = running.join().unwrap();
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert!(matches!(late, Err(Error::Timeout)));
+    });
+    drop(writer);
+
+    // A cancellation after the last remote request still comes before the publication.
+    let cancel = Cancel::new();
+    let flag = cancel.clone();
+    store.set_failpoint(
+        "tier-publish-fenced",
+        Some(Arc::new(move |_| flag.cancel())),
+    );
+    let control = Control {
+        cancel,
+        ..Control::none()
+    };
+    assert!(matches!(transfer(&control), Err(Error::Cancelled)));
+    store.set_failpoint("tier-publish-fenced", None);
+    let dir = current(&tmp.path().join("db"));
+    assert!(files(&dir, "tier").is_empty());
+    assert_eq!(files(&dir, "dat").len(), 8);
+    assert_eq!(store.tier_current().unwrap(), 6);
+}
+
+#[test]
+fn a_demoted_dataset_moves_nothing_and_keeps_what_has_moved() {
+    use sparkles_core::replication::{PrimaryRef, Role};
+    for role in [
+        Role::Demoted,
+        Role::Replica {
+            primary: PrimaryRef {
+                url: "https://example.org".into(),
+                dataset: "db".into(),
+            },
+        },
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _tier, _backend) = local(tmp.path(), 1 << 20);
+        let refused = |result: Result<()>| {
+            assert!(
+                matches!(result, Err(Error::Demoted | Error::ReadReplica { .. })),
+                "{result:?}"
+            );
+        };
+        // The role changes after the second upload and before its publication.
+        let uploads = AtomicUsize::new(0);
+        let next = role.clone();
+        store.set_failpoint(
+            "tier-before-publish",
+            Some(Arc::new(move |s| {
+                if uploads.fetch_add(1, SeqCst) == 1 {
+                    s.set_role(next.clone()).unwrap();
+                }
+            })),
+        );
+        let mut moved = Moved::default();
+        refused(store.tier_current_with(&Control::none(), &mut moved));
+        assert_eq!(moved.ranges, 1);
+        assert!(moved.bytes > 0);
+        store.set_failpoint("tier-before-publish", None);
+        let status = store.tier_status().unwrap();
+        assert_eq!((status.tiered_ranges, status.pending_ranges), (1, 5));
+        assert_eq!(status.tiered_bytes, moved.bytes);
+        // and a new transfer stops before it pins a range
+        let mut again = Moved::default();
+        refused(store.tier_current_with(&Control::none(), &mut again));
+        assert_eq!(again, Moved::default());
+        store.set_role(Role::Primary).unwrap();
+        assert_eq!(store.tier_current().unwrap(), 5);
+    }
+}
+
+#[test]
+fn ranges_above_the_cache_capacity_stay_local_and_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, tier, _backend) = local(tmp.path(), 1);
+    let status = store.tier_status().unwrap();
+    assert_eq!(status.blocker, None);
+    assert_eq!((status.pending_ranges, status.pending_bytes), (0, 0));
+    assert_eq!((status.tiered_ranges, status.oversized_ranges), (0, 6));
+    assert!(status.oversized_bytes > 6);
+    assert_eq!(store.tier_current().unwrap(), 0);
+    assert!(files(&current(&tmp.path().join("db")), "tier").is_empty());
+    for perm in Perm::ALL {
+        assert_eq!(store.snapshot().scan_keys(perm, &[]).unwrap().len(), 3);
+    }
+    drop((store, tier));
+
+    // A cache as large as the largest file takes every range.
+    let largest = files(&current(&tmp.path().join("db")), "dat")
+        .into_iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .max()
+        .unwrap();
+    let backend = Held::new(&tmp.path().join("db"));
+    let tier = SegmentTier::open(&tmp.path().join("larger"), backend, largest).unwrap();
+    let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
+    assert_eq!(store.tier_status().unwrap().pending_ranges, 6);
+    assert_eq!(store.tier_current().unwrap(), 6);
 }

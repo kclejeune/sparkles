@@ -16,10 +16,10 @@ use object_store::aws::AmazonS3ConfigKey;
 use object_store::path::Path;
 use object_store::{ClientConfigKey, GetOptions, GetResult, ObjectStore, PutMode, PutPayload};
 use sparkles_core::store::tier::SegmentBackend;
+use sparkles_core::task::Cancellation;
 use sparkles_core::{Error, Result};
 use std::future::Future;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use uuid::Uuid;
@@ -31,7 +31,7 @@ const PIECE: u64 = 1 << 20;
 /// One request, including the upload of its whole body. A download that hits the limit
 /// resumes where it stopped.
 const REQUEST_TIMEOUT: &str = "300s";
-/// How often a waiting download looks at its cancellation flag.
+/// How often a waiting request looks at its cancellation.
 const POLL: Duration = Duration::from_millis(20);
 
 /// Versioned objects under `s3://bucket/prefix`, for one backend UUID.
@@ -88,7 +88,7 @@ fn version(found: Option<String>) -> Result<String> {
 }
 
 async fn unless_cancelled<T>(
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&Cancellation>,
     work: impl Future<Output = T>,
 ) -> Result<T> {
     let Some(cancel) = cancel else {
@@ -96,9 +96,7 @@ async fn unless_cancelled<T>(
     };
     tokio::pin!(work);
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
+        cancel.check()?;
         if let Ok(value) = tokio::time::timeout(POLL, &mut work).await {
             return Ok(value);
         }
@@ -263,14 +261,14 @@ struct Body {
     inner: Arc<Inner>,
     stream: BoxStream<'static, object_store::Result<Bytes>>,
     rest: Bytes,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Cancellation>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.rest.is_empty() && !buf.is_empty() {
-            let next = unless_cancelled(self.cancel.as_deref(), self.stream.next());
+            let next = unless_cancelled(self.cancel.as_ref(), self.stream.next());
             match self.inner.block_on(next).map_err(std::io::Error::other)? {
                 Some(piece) => {
                     self.rest = piece.map_err(|e| std::io::Error::other(unavailable(&e)))?;
@@ -289,7 +287,7 @@ impl S3SegmentBackend {
         &self,
         key: &str,
         version: &str,
-        cancel: Option<Arc<AtomicBool>>,
+        cancel: Option<Cancellation>,
     ) -> Result<Box<dyn Read + Send>> {
         let path = path(key)?;
         let inner = self.0.clone();
@@ -297,7 +295,7 @@ impl S3SegmentBackend {
             let permit = inner.permit().await;
             Ok::<_, Error>((permit, inner.open(&path, version).await?))
         };
-        let (permit, found) = inner.block_on(unless_cancelled(cancel.as_deref(), open))??;
+        let (permit, found) = inner.block_on(unless_cancelled(cancel.as_ref(), open))??;
         Ok(Box::new(Body {
             stream: found.into_stream(),
             rest: Bytes::new(),
@@ -306,20 +304,18 @@ impl S3SegmentBackend {
             inner,
         }))
     }
-}
-
-fn path(key: &str) -> Result<Path> {
-    Path::parse(key).map_err(|_| Error::invalid("invalid segment object key"))
-}
-
-impl SegmentBackend for S3SegmentBackend {
-    fn id(&self) -> Uuid {
-        self.0.id
-    }
 
     /// The whole body is in memory during the request, since a conditional create takes
-    /// one PUT. The number of transfers at a time bounds that memory.
-    fn create(&self, key: &str, bytes: u64, body: &mut dyn Read) -> Result<String> {
+    /// one PUT. The number of transfers at a time bounds that memory. Dropping the
+    /// request on a cancellation closes its connection, and the service may still have
+    /// taken the object, which the next create of the key finds.
+    fn put(
+        &self,
+        key: &str,
+        bytes: u64,
+        body: &mut dyn Read,
+        cancel: Option<&Cancellation>,
+    ) -> Result<String> {
         let path = path(key)?;
         if bytes > MAX_PUT {
             return Err(Error::Unsupported(format!(
@@ -338,7 +334,32 @@ impl SegmentBackend for S3SegmentBackend {
             return Err(Error::invalid("a segment body is longer than declared"));
         }
         let payload = pieces.into_iter().collect::<PutPayload>();
-        self.0.block_on(self.0.create(&path, bytes, payload))
+        let create = self.0.create(&path, bytes, payload);
+        self.0.block_on(unless_cancelled(cancel, create))?
+    }
+}
+
+fn path(key: &str) -> Result<Path> {
+    Path::parse(key).map_err(|_| Error::invalid("invalid segment object key"))
+}
+
+impl SegmentBackend for S3SegmentBackend {
+    fn id(&self) -> Uuid {
+        self.0.id
+    }
+
+    fn create(&self, key: &str, bytes: u64, body: &mut dyn Read) -> Result<String> {
+        self.put(key, bytes, body, None)
+    }
+
+    fn create_cancellable(
+        &self,
+        key: &str,
+        bytes: u64,
+        body: &mut dyn Read,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        self.put(key, bytes, body, Some(cancel))
     }
 
     fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>> {
@@ -349,7 +370,7 @@ impl SegmentBackend for S3SegmentBackend {
         &self,
         key: &str,
         version: &str,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Cancellation,
     ) -> Result<Box<dyn Read + Send>> {
         self.body(key, version, Some(cancel.clone()))
     }

@@ -14,7 +14,7 @@ use axum::{Extension, Json, Router};
 use parking_lot::Mutex;
 use serde_json::{Value as J, json};
 use sparkles::store::AutoCompactionOptions;
-use sparkles::store::tier::{SegmentTier, TierStatus};
+use sparkles::store::tier::{Moved, SegmentTier};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -223,19 +223,22 @@ fn start_transfer(st: &Arc<AppState>, ds: Arc<Dataset>) {
     st.start_task_opts(id, TASK, &name, None, true, move |h| {
         let started = SystemTime::now();
         let t0 = Instant::now();
-        let before = ds.store.tier_status()?;
-        let result = ds.store.tier_current_with(&h.control());
+        let generation = ds.store.snapshot().generation.name.clone();
         // the ranges that moved before a failure stay moved
-        let after = ds.store.tier_status().unwrap_or_else(|_| before.clone());
-        let moved = Moved::between(&before, &after, result.as_ref().ok().copied());
+        let mut moved = Moved::default();
+        let result = ds.store.tier_current_with(&h.control(), &mut moved);
         if let Err(e) = &result {
             tracing::warn!(target: "sparkles::tiering", "/{}: {e}", ds.key());
         }
         record(&state, &ds.key(), started, t0.elapsed(), &moved, &result);
         match result {
             Err(sparkles::Error::Conflict(_)) => Ok(format!(
-                "superseded by a newer generation after {} ranges",
-                moved.ranges
+                "superseded by a newer generation after {} ranges ({} bytes)",
+                moved.ranges, moved.bytes
+            )),
+            Err(sparkles::Error::ReadReplica { .. } | sparkles::Error::Demoted) => Ok(format!(
+                "stopped after {} ranges ({} bytes), since the dataset is no longer a primary",
+                moved.ranges, moved.bytes
             )),
             result => {
                 result?;
@@ -243,38 +246,12 @@ fn start_transfer(st: &Arc<AppState>, ds: Arc<Dataset>) {
                     "moved {} ranges ({} bytes) of {} in {:.2} s",
                     moved.ranges,
                     moved.bytes,
-                    before.generation,
+                    generation,
                     t0.elapsed().as_secs_f64()
                 ))
             }
         }
     });
-}
-
-/// What one transfer moved.
-#[derive(Default)]
-struct Moved {
-    ranges: u64,
-    bytes: u64,
-}
-
-impl Moved {
-    fn between(before: &TierStatus, after: &TierStatus, count: Option<usize>) -> Self {
-        if before.generation == after.generation {
-            return Moved {
-                ranges: before.pending_ranges.saturating_sub(after.pending_ranges),
-                bytes: before.pending_bytes.saturating_sub(after.pending_bytes),
-            };
-        }
-        // the old generation is gone, and a complete transfer moved all it had
-        match count {
-            Some(n) => Moved {
-                ranges: n as u64,
-                bytes: before.pending_bytes,
-            },
-            None => Moved::default(),
-        }
-    }
 }
 
 /// Keep what a transfer did, for the status and the metrics.
@@ -284,7 +261,7 @@ fn record(
     started: SystemTime,
     took: Duration,
     moved: &Moved,
-    result: &sparkles::Result<usize>,
+    result: &sparkles::Result<()>,
 ) {
     let mut states = st.tiering.states.lock();
     let s = states.entry(name.to_string()).or_default();
@@ -294,7 +271,12 @@ fn record(
     let outcome = match result {
         Ok(_) => "done",
         Err(sparkles::Error::Cancelled) => "cancelled",
-        Err(sparkles::Error::Conflict(_)) => "superseded",
+        // The scheduler looks at the new generation, or at the new role, on its next pass.
+        Err(
+            sparkles::Error::Conflict(_)
+            | sparkles::Error::ReadReplica { .. }
+            | sparkles::Error::Demoted,
+        ) => "superseded",
         Err(_) => "failed",
     };
     *s.outcomes.entry(outcome).or_default() += 1;

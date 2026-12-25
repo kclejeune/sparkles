@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often a waiting reader checks its own cancellation and deadline.
-const POLL: Duration = Duration::from_millis(10);
+/// How often a waiting reader or transfer checks its own cancellation and deadline.
+pub(super) const POLL: Duration = Duration::from_millis(10);
 
 /// Open caches of the process. Queries skip the bookkeeping of [`Waiter`] while it is zero.
 pub(super) static TIERS: AtomicUsize = AtomicUsize::new(0);

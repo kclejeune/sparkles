@@ -8965,6 +8965,30 @@ impl Store {
         Ok(Some(guard))
     }
 
+    /// [`lock_branch_publish_fence`](Self::lock_branch_publish_fence), waited for in
+    /// steps of `poll` for as long as `check` passes.
+    pub(super) fn lock_branch_publish_fence_with(
+        &self,
+        poll: std::time::Duration,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Option<BranchPublishFence>> {
+        if self.branching.ident.is_none() {
+            return Ok(None);
+        }
+        let guard = loop {
+            check()?;
+            if let Some(guard) = self.branching.publish_fence.try_read_arc_for(poll) {
+                break guard;
+            }
+        };
+        let fence = BranchPublishFence {
+            _guard: guard,
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
+        };
+        self.check_branch_writable()?;
+        Ok(Some(fence))
+    }
+
     fn branch_publish_fence(&self) -> BranchPublishFence {
         BranchPublishFence {
             _guard: self.branching.publish_fence.read_arc(),
