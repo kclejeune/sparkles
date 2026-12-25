@@ -633,7 +633,7 @@ impl Page<'_> {
                 Value::Map(out.into())
             }
             c => {
-                self.held.add(c.weight() + 64)?;
+                self.held.add(c.scalar_weight() + 64)?;
                 c.literal()
                     .map_or(Value::Null, |l| Value::Literal(Arc::new(l)))
             }

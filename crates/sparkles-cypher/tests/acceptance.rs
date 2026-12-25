@@ -1031,9 +1031,47 @@ fn a_deeply_nested_list_is_refused_before_it_is_written() {
         for q in [
             "UNWIND [$list] AS x RETURN count(x)",
             "MATCH (p:Person) WHERE p.name IN [$list] RETURN p.name",
+            "RETURN 1 AS x UNION RETURN $list AS x",
         ] {
             let r = db.ask(q, json!({ "list": nested }), &options);
             assert_eq!(stopped(r), Some(BudgetKind::Memory), "{q}");
+        }
+    }
+    // JSON nests lists without escapes, and a SPARQL format writes each as a literal
+    let name = format!("{}p.name{}", "[".repeat(60), "]".repeat(60));
+    for (q, want) in [
+        ("RETURN $list".to_string(), json!([nested])),
+        (
+            "RETURN [{a: $list}]".to_string(),
+            json!([[{ "a": nested }]]),
+        ),
+        (
+            format!("MATCH (p:Person {{name: 'Alice'}}) RETURN {name}"),
+            json!([(0..60).fold(json!("Alice"), |v, _| json!([v]))]),
+        ),
+    ] {
+        let parameters = json!({ "list": nested });
+        let a = db.ask(&q, parameters.clone(), &Options::default()).unwrap();
+        assert_eq!(rows(&a), [want], "{q}");
+        let written = prepare(
+            db.store.snapshot(),
+            &db.facts,
+            db.settings.clone(),
+            &q,
+            &object(parameters),
+            &Options::default(),
+        )
+        .unwrap()
+        .run(false)
+        .and_then(|mut a| {
+            let format = Format::Sparql(QueryResultsFormat::Json);
+            a.write(Vec::new(), format, J::Null, false)
+        });
+        // the text of a map has no escapes before it is an element of a list
+        if q.contains('{') && !q.contains("name") {
+            assert!(written.is_ok(), "{q}");
+        } else {
+            assert_eq!(stopped(written), Some(BudgetKind::Memory), "{q}");
         }
     }
     let shallow = db.ask(
@@ -1042,6 +1080,49 @@ fn a_deeply_nested_list_is_refused_before_it_is_written() {
         &Options::default(),
     );
     assert_eq!(rows(&shallow.unwrap()), [json!([[["a", [1, null]]]])]);
+}
+
+/// A projection that names one list or map twice doubles it, and a chain of them is short
+/// text for a value without end.
+#[test]
+fn a_doubling_projection_is_refused() {
+    let db = db("");
+    let chain = |start: &str, step: &str, end: &str| format!("{start}{}{end}", step.repeat(100));
+    for q in [
+        chain("WITH ['a'] AS a", " WITH [a, a] AS a", " RETURN a"),
+        chain(
+            "WITH ['a'] AS a",
+            " WITH [a, a] AS a",
+            " UNWIND [a] AS x RETURN count(x)",
+        ),
+        chain("WITH {x: 1} AS a", " WITH {x: a, y: a} AS a", " RETURN a"),
+        chain(
+            "WITH {x: 1} AS a",
+            " WITH {x: a, y: a} AS a",
+            " UNWIND [a] AS x RETURN count(x)",
+        ),
+    ] {
+        let r = db.ask(&q, J::Null, &Options::default());
+        assert_eq!(stopped(r), Some(BudgetKind::Memory), "{q}");
+    }
+    // a map of nodes is copied by each projection
+    let q = chain(
+        "MATCH (p:Person) WITH {x: p} AS a",
+        " WITH {x: a, y: a} AS a",
+        " RETURN 1",
+    );
+    let options = Options {
+        query: memory(4 << 20),
+        ..Default::default()
+    };
+    let r = db.ask(&q, J::Null, &options);
+    assert_eq!(stopped(r), Some(BudgetKind::Memory));
+
+    let deep = chain("WITH ['a'] AS a", &" WITH [a] AS a".repeat(10), " RETURN 1");
+    assert!(matches!(
+        db.ask(&deep, J::Null, &Options::default()),
+        Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
+    ));
 }
 
 #[test]

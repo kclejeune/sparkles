@@ -6,6 +6,7 @@
 use crate::error::{CypherError, Result};
 use crate::meter::Meter;
 use crate::names::RDF_REIFIES;
+use crate::value::{Size, bounded};
 use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, Term, TermRef};
 use serde::ser::{Error as _, SerializeMap};
@@ -223,7 +224,66 @@ impl Cell<'_> {
 
 /// The exact term of a value: a list or a path is a `spk:list` literal and a map an
 /// `rdf:JSON` literal. What it builds is admitted to `scratch`.
+///
+/// Each level of a nested list escapes the levels below it, so its text can double. The
+/// whole value is measured before any of it is written, and one that is too large is
+/// refused without a memory limit too.
 pub(crate) fn cell<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
+    if matches!(v, Value::List(_) | Value::Path(_) | Value::Map(_)) {
+        bounded(measure(v, scratch)?.weight())?;
+    }
+    write(v, scratch)
+}
+
+/// The size of a value as an RDF term.
+fn measure(v: &Value, meter: &mut Meter) -> Result<Size> {
+    meter.tick()?;
+    let list = |items: &[Value], meter: &mut Meter| -> Result<Size> {
+        let mut size = Size::list();
+        for v in items {
+            size.push(measure(v, meter)?);
+        }
+        Ok(size)
+    };
+    let map = |entries: &[(Arc<str>, Value)], meter: &mut Meter| -> Result<Size> {
+        let mut size = Size::object();
+        for (k, v) in entries {
+            size.entry(k, measure(v, meter)?);
+        }
+        Ok(size)
+    };
+    Ok(match v {
+        Value::Null => Size::null(),
+        Value::Literal(l) => Size::literal(l),
+        Value::Node(n) => {
+            let mut json = map(n.properties(), meter)?;
+            json.entry("elementId", Size::term(&n.term, None));
+            for label in &*n.entity.labels {
+                json.entry("labels", measure(label, meter)?);
+            }
+            Size::term(&n.term, Some(json))
+        }
+        Value::Relationship(r) => {
+            let mut json = map(r.properties(), meter)?;
+            // the identifiers of the relationship and its ends, and its type
+            for name in [
+                "elementId",
+                "type",
+                "startNodeElementId",
+                "endNodeElementId",
+            ] {
+                json.entry(name, Size::term(&r.term, None));
+            }
+            Size::term(&r.term, Some(json))
+        }
+        Value::Triple(t) => Size::term(t, None),
+        Value::List(l) => list(l, meter)?,
+        Value::Path(p) => list(&p.elements, meter)?,
+        Value::Map(m) => map(m, meter)?,
+    })
+}
+
+fn write<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
     Ok(Some(match v {
         Value::Null => return Ok(None),
         Value::Literal(l) => Cell::Ref((**l).as_ref().into()),
@@ -255,7 +315,7 @@ fn list(items: &[Value], scratch: &mut Meter) -> Result<Term> {
     scratch.many(items.len(), size_of::<Option<Term>>())?;
     let mut terms = Vec::with_capacity(items.len());
     for v in items {
-        let t = match cell(v, scratch)? {
+        let t = match write(v, scratch)? {
             None => None,
             Some(Cell::Own(t)) => Some(t),
             Some(Cell::Ref(t)) => {

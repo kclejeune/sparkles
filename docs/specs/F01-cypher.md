@@ -726,8 +726,11 @@ count toward the `rows-produced` budget.
 A query opens as a cursor. Each pull returns a batch of typed values, and the shaper reads
 only the nodes, relationships and properties of that batch. It reserves memory on the
 request's account before it builds them, and the memory returns when the batch is dropped.
-Compiling charges the same account. One constant list or map may take at most 4 GiB in the
-compiled query, also when the request has no memory limit.
+Compiling charges the same account. One list or map may take at most 4 GiB as text, also when the request has no memory limit,
+and lists and maps nest at most 512 levels deep. A list is an RDF literal in the algebra and
+in the SPARQL formats, and each level of nesting escapes the levels inside it, so a list
+nested about 28 levels deep reaches that size there. Cypher JSON writes the levels without
+escapes.
 
 ### 6.4 Statistics-driven choices
 

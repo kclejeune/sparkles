@@ -1,12 +1,13 @@
 //! Values known before the query runs: literals, parameters, and the lists and maps that
 //! are built from them (spec F01 §4.6 and §4.7).
 
-use crate::error::Result;
+use crate::error::{Code, CypherError, Diagnostic, Result};
 use crate::meter::Meter;
-use oxrdf::vocab::xsd;
+use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, Term};
 use serde_json::Value as J;
 use sparkles_core::sparql::cypher::{LIST, list_literal};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -25,6 +26,34 @@ pub enum Const {
 
 /// The bytes of a shared text besides its characters.
 pub const TEXT: usize = 32;
+
+/// The most memory that one constant or one returned value may take as text.
+pub(crate) const MAX_CONSTANT: u64 = 4 << 30;
+
+/// The most levels that lists and maps nest, which bounds every walk of them.
+pub(crate) const MAX_LEVELS: u32 = 512;
+
+/// Refuse a value of more than [`MAX_CONSTANT`] bytes, without a memory limit too.
+pub(crate) fn bounded(requested: u64) -> Result<u64> {
+    if requested > MAX_CONSTANT {
+        return Err(sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+            kind: sparkles_core::BudgetKind::Memory,
+            limit: MAX_CONSTANT,
+            requested,
+        })
+        .into());
+    }
+    Ok(requested)
+}
+
+pub(crate) fn too_deep() -> CypherError {
+    Diagnostic::new(
+        Code::Semantic,
+        "NestingTooDeep",
+        format!("a list or map nests deeper than {MAX_LEVELS} levels"),
+    )
+    .into()
+}
 
 /// The bytes of a text by what they become inside a quoted RDF term. A list is a literal
 /// whose text quotes its elements, so each level of nesting escapes the levels below it
@@ -103,21 +132,166 @@ impl Tally {
     }
 }
 
-/// The bytes of a term as an element of a list, at most.
-pub(crate) fn written(t: &Term) -> u64 {
+fn quoted_literal(l: &Literal) -> Tally {
+    Tally::of(l.value()).quoted(l.datatype().as_str().len() + l.language().map_or(0, str::len) + 16)
+}
+
+fn quoted_term(t: &Term) -> Tally {
     match t {
-        Term::Literal(l) => Tally::of(l.value())
-            .quoted(l.datatype().as_str().len() + l.language().map_or(0, str::len) + 16)
-            .total(),
-        Term::Triple(t) => written(&t.object)
-            .saturating_add(t.predicate.as_str().len() as u64)
-            .saturating_add(match &t.subject {
+        Term::Literal(l) => quoted_literal(l),
+        Term::Triple(t) => {
+            let subject = match &t.subject {
                 oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
                 oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
-            } as u64)
-            .saturating_add(32),
-        Term::NamedNode(n) => n.as_str().len() as u64 + 2,
-        Term::BlankNode(b) => b.as_str().len() as u64 + 2,
+            };
+            quoted_term(&t.object).and(Tally::plain(subject + t.predicate.as_str().len() + 32))
+        }
+        Term::NamedNode(n) => Tally::plain(n.as_str().len() + 2),
+        Term::BlankNode(b) => Tally::plain(b.as_str().len() + 2),
+    }
+}
+
+/// The bytes of a term as an element of a list, at most.
+pub(crate) fn written(t: &Term) -> u64 {
+    quoted_term(t).total()
+}
+
+/// What a value takes as text. The size of a list follows from the sizes of its elements.
+#[derive(Clone, Copy)]
+pub(crate) struct Size {
+    /// the text of the literal
+    text: Tally,
+    /// the literal as an element of a list
+    term: Tally,
+    /// the value in JSON, which is the text of a map
+    json: Tally,
+    /// the elements and entries at every depth
+    elements: u64,
+    levels: u32,
+    /// whether the value is or holds a map, which has no term in the algebra
+    pub map: bool,
+}
+
+impl Size {
+    pub fn null() -> Size {
+        Size::scalar(&Const::Null)
+    }
+
+    pub fn literal(l: &Literal) -> Size {
+        let text = Tally::of(l.value());
+        Size {
+            text,
+            term: quoted_literal(l),
+            json: text.quoted(0),
+            ..Size::null()
+        }
+    }
+
+    /// The size of a node or another term whose JSON has the size `json`.
+    pub fn term(t: &Term, json: Option<Size>) -> Size {
+        let term = quoted_term(t);
+        Size {
+            text: term,
+            term,
+            json: json.map_or(term.quoted(0), |s| s.json),
+            ..Size::null()
+        }
+    }
+
+    fn scalar(c: &Const) -> Size {
+        let text = match c {
+            Const::Null => Tally::plain(4),
+            Const::Bool(_) => Tally::plain(5),
+            Const::Int(s) => Tally::plain(s.len()),
+            // a double is written without an exponent
+            Const::Float(x) if *x == 0.0 || (1e-5..1e16).contains(&x.abs()) => Tally::plain(32),
+            Const::Float(_) => Tally::plain(352),
+            Const::Str(s) => Tally::of(s),
+            Const::List(_) | Const::Map(_) => Tally::default(),
+        };
+        let (term, json) = match c {
+            Const::Null => (text, text),
+            // JSON escapes what an RDF term escapes, or less
+            Const::Str(_) => (text.quoted(0), text.quoted(0)),
+            // the longest datatype is `xsd:integer`
+            _ => (text.quoted(48), text),
+        };
+        Size {
+            text,
+            term,
+            json,
+            elements: 0,
+            levels: 0,
+            map: false,
+        }
+    }
+
+    /// The size of an empty list, to which [`push`](Size::push) adds the elements.
+    pub fn list() -> Size {
+        let text = Tally::plain(2);
+        Size {
+            text,
+            term: text.quoted(LIST.len() + 4),
+            json: text,
+            elements: 0,
+            levels: 1,
+            map: false,
+        }
+    }
+
+    pub fn push(&mut self, item: Size) {
+        self.text = self.text.and(item.term).and(Tally::plain(1));
+        self.term = self.text.quoted(LIST.len() + 4);
+        self.json = self.json.and(item.json).and(Tally::plain(1));
+        self.nest(item);
+        self.map |= item.map;
+    }
+
+    /// The size of an empty map, to which [`entry`](Size::entry) adds the entries.
+    pub fn object() -> Size {
+        let text = Tally::plain(2);
+        Size {
+            text,
+            term: text.quoted(rdf::JSON.as_str().len() + 4),
+            json: text,
+            elements: 0,
+            levels: 1,
+            map: true,
+        }
+    }
+
+    pub fn entry(&mut self, key: &str, item: Size) {
+        self.json = self.json.and(Tally::of(key).quoted(2)).and(item.json);
+        self.text = self.json;
+        self.term = self.text.quoted(rdf::JSON.as_str().len() + 4);
+        self.nest(item);
+    }
+
+    fn nest(&mut self, item: Size) {
+        self.elements = self
+            .elements
+            .saturating_add(1)
+            .saturating_add(item.elements);
+        self.levels = self.levels.max(item.levels.saturating_add(1));
+    }
+
+    /// The bytes of the value in JSON, where nested lists have no escapes.
+    pub fn json(&self) -> u64 {
+        self.json.total()
+    }
+
+    /// The bytes that the literal of a list or map allocates, at most. The text doubles
+    /// as it grows, beside the texts of the elements and the vectors that hold their
+    /// terms. Saturates for a value too deep to write.
+    pub fn weight(&self) -> u64 {
+        self.text
+            .total()
+            .saturating_mul(4)
+            .saturating_add(
+                self.elements
+                    .saturating_mul(3 * size_of::<Option<Term>>() as u64),
+            )
+            .saturating_add(96)
     }
 }
 
@@ -159,61 +333,78 @@ impl Const {
         })
     }
 
-    /// The bytes that [`literal`](Const::literal) allocates for the constant, at most, or
-    /// those of its parts for a map. Saturates for a list too deep to write.
-    pub fn weight(&self) -> u64 {
-        let own = match self {
-            Const::Null | Const::Bool(_) | Const::Int(_) | Const::Float(_) => self.text().total(),
-            Const::Str(s) => s.len() as u64,
-            // the text doubles as it grows, beside the texts of its elements and the
-            // vectors that hold their terms
-            Const::List(_) => self.text().total().saturating_mul(4).saturating_add(
-                self.elements()
-                    .saturating_mul(3 * size_of::<Option<Term>>() as u64),
-            ),
-            Const::Map(m) => m
-                .iter()
-                .map(|(k, v)| v.weight().saturating_add(k.len() as u64))
-                .fold(0, u64::saturating_add),
-        };
+    /// The bytes that [`literal`](Const::literal) allocates for a scalar, at most.
+    pub fn scalar_weight(&self) -> u64 {
         // the term and its allocations
-        own.saturating_add(96)
-    }
-
-    /// The text of the constant's literal, whose length is exact except for numbers.
-    fn text(&self) -> Tally {
-        match self {
-            Const::Null => Tally::plain(4),
-            Const::Bool(_) => Tally::plain(5),
-            Const::Int(s) => Tally::plain(s.len()),
-            // a double is written without an exponent
-            Const::Float(x) if *x == 0.0 || (1e-5..1e16).contains(&x.abs()) => Tally::plain(32),
-            Const::Float(_) => Tally::plain(352),
-            Const::Str(s) => Tally::of(s),
-            Const::List(l) => l.iter().fold(Tally::plain(2), |sum, c| {
-                let term = match c {
-                    Const::Null => c.text(),
-                    Const::Str(_) => c.text().quoted(0),
-                    Const::List(_) => c.text().quoted(LIST.len() + 4),
-                    // the longest datatype is `xsd:integer`
-                    _ => c.text().quoted(48),
-                };
-                sum.and(term).and(Tally::plain(1))
-            }),
-            // a map has no literal
-            Const::Map(_) => Tally::default(),
+        96 + match self {
+            Const::Str(s) => s.len() as u64,
+            c => Size::scalar(c).text.total(),
         }
     }
 
-    /// The elements of a list at every depth.
-    fn elements(&self) -> u64 {
+    /// The bytes that [`literal`](Const::literal) allocates for the constant, at most, or
+    /// those of the JSON text for a map. A list or map that the constant holds in several
+    /// places is measured once, and the walk stops with the request.
+    pub fn weight(&self, meter: &mut Meter) -> Result<u64> {
         match self {
-            Const::List(l) => l
-                .iter()
-                .map(Const::elements)
-                .fold(l.len() as u64, u64::saturating_add),
-            _ => 0,
+            Const::List(_) | Const::Map(_) => Ok(self.size(meter)?.weight()),
+            c => Ok(c.scalar_weight()),
         }
+    }
+
+    pub fn size(&self, meter: &mut Meter) -> Result<Size> {
+        self.measure(meter, &mut HashMap::new(), 0)
+    }
+
+    /// `seen` has the lists and maps with more than one owner, by address. The constant
+    /// keeps them alive, so no address is used again.
+    fn measure(
+        &self,
+        meter: &mut Meter,
+        seen: &mut HashMap<usize, Size>,
+        level: u32,
+    ) -> Result<Size> {
+        meter.tick()?;
+        // an empty list or map can share its address with another
+        let (address, owners) = match self {
+            Const::List(l) if !l.is_empty() => (l.as_ptr().addr(), Arc::strong_count(l)),
+            Const::Map(m) if !m.is_empty() => (m.as_ptr().addr(), Arc::strong_count(m)),
+            Const::List(_) | Const::Map(_) => (0, 1),
+            c => return Ok(Size::scalar(c)),
+        };
+        if level >= MAX_LEVELS {
+            return Err(too_deep());
+        }
+        if owners > 1
+            && let Some(size) = seen.get(&address)
+        {
+            return Ok(*size);
+        }
+        let size = match self {
+            Const::Map(m) => {
+                let mut size = Size::object();
+                for (k, c) in &**m {
+                    size.entry(k, c.measure(meter, seen, level + 1)?);
+                }
+                size
+            }
+            Const::List(l) => {
+                let mut size = Size::list();
+                for c in &**l {
+                    size.push(c.measure(meter, seen, level + 1)?);
+                }
+                size
+            }
+            c => Size::scalar(c),
+        };
+        if size.levels > MAX_LEVELS {
+            return Err(too_deep());
+        }
+        if owners > 1 {
+            meter.many(1, 2 * size_of::<(usize, Size)>())?;
+            seen.insert(address, size);
+        }
+        Ok(size)
     }
 
     /// The literal of a scalar or a list, or `None` for null, a map, and a list that
@@ -236,15 +427,6 @@ impl Const {
                 list_literal(terms.iter().map(Option::as_ref))
             }
         })
-    }
-
-    /// Whether the value is or holds a map, which has no term.
-    pub fn has_map(&self) -> bool {
-        match self {
-            Const::Map(_) => true,
-            Const::List(l) => l.iter().any(Const::has_map),
-            _ => false,
-        }
     }
 
     /// The entry of a map, null when the key is absent.
@@ -304,7 +486,6 @@ impl Hash for Same<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CypherError;
     use crate::meter::unlimited;
     use serde_json::json;
     use sparkles_core::Error;
@@ -337,13 +518,15 @@ mod tests {
             let c = of(nested.clone());
             let text = c.literal().unwrap();
             let length = text.value().len() as u64;
-            assert!(c.text().total() >= length, "{depth}");
+            let size = c.size(&mut unlimited()).unwrap();
+            let total = size.text.total();
+            assert!(total >= length, "{depth}");
+            assert!(total <= 2 * length + 1024, "{depth}: {total} for {length}");
+            assert!(size.weight() >= 3 * length, "{depth}");
             assert!(
-                c.text().total() <= 2 * length + 1024,
-                "{depth}: {} for {length}",
-                c.text().total()
+                size.json.total() >= nested.to_string().len() as u64,
+                "{depth}"
             );
-            assert!(c.weight() >= 3 * length, "{depth}");
             let term = Term::from(text);
             assert!(written(&term) >= term.to_string().len() as u64, "{depth}");
             nested = json!([nested]);
@@ -352,7 +535,51 @@ mod tests {
         for _ in 0..100 {
             nested = json!([nested]);
         }
-        assert_eq!(of(nested).weight(), u64::MAX);
+        assert_eq!(of(nested).weight(&mut unlimited()).unwrap(), u64::MAX);
+    }
+
+    /// A list that holds one list twice at every level has few parts and many elements.
+    #[test]
+    fn a_shared_list_is_measured_once() {
+        let mut c = of(json!(["a"]));
+        for _ in 0..200 {
+            c = Const::List([c.clone(), c].into());
+        }
+        assert_eq!(c.weight(&mut unlimited()).unwrap(), u64::MAX);
+        let mut m = of(json!({"a": 1}));
+        for _ in 0..200 {
+            m = Const::Map([("x".into(), m.clone()), ("y".into(), m)].into());
+        }
+        let size = m.size(&mut unlimited()).unwrap();
+        assert!(size.map && size.weight() == u64::MAX);
+        let mut deep = of(json!([1]));
+        for _ in 0..MAX_LEVELS {
+            deep = Const::List([deep].into());
+        }
+        assert!(matches!(
+            deep.weight(&mut unlimited()),
+            Err(CypherError::Query(d)) if d.detail == "NestingTooDeep"
+        ));
+    }
+
+    #[test]
+    fn measuring_stops_at_a_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let budget = OutputBudget::for_request(store.snapshot(), &opts).unwrap();
+        let mut meter = Meter::new(&budget).unwrap();
+        let c = of(json!(vec![1; 5000]));
+        c.weight(&mut meter).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            c.weight(&mut meter),
+            Err(CypherError::Engine(Error::Cancelled))
+        ));
     }
 
     #[test]

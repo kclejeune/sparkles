@@ -17,7 +17,7 @@ use crate::meter::Meter;
 use crate::names::{Names, Role};
 use crate::read::Reader;
 use crate::settings::MultiValued;
-use crate::value::{Const, Same};
+use crate::value::{Const, MAX_LEVELS, Same, bounded, too_deep};
 use alg::{E, P};
 use oxrdf::{NamedNode, Term, Variable};
 use serde_json::{Map, Value as J};
@@ -30,9 +30,6 @@ use std::sync::Arc;
 
 /// The most `UNION` branches that variable-length patterns may add to one query.
 pub const MAX_BRANCHES: u64 = 256;
-
-/// The most memory that one constant of the query may take as a literal.
-const MAX_CONSTANT: u64 = 4 << 30;
 
 /// What a value is known to be before the query runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,19 +530,62 @@ impl Compiler<'_> {
         self.meter.add(bytes)
     }
 
-    /// Admit the literal of a constant before it is built. A list that nests so deeply
-    /// that its escapes fill [`MAX_CONSTANT`] is refused without a memory limit too.
+    /// Admit the literal of a constant before it is built.
     fn embed_constant(&mut self, c: &Const) -> Result<()> {
-        let requested = c.weight();
-        if requested > MAX_CONSTANT {
-            return Err(sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
-                kind: sparkles_core::BudgetKind::Memory,
-                limit: MAX_CONSTANT,
-                requested,
-            })
-            .into());
+        let bytes = bounded(c.weight(&mut self.meter)?)?;
+        self.embed(bytes)
+    }
+
+    /// Refuse a returned constant that is too large to write. A list or map that it holds
+    /// in several places is written in each of them. The formats that write a list as an
+    /// RDF term, whose escapes take more, refuse the rest when they write it.
+    fn returned(&mut self, s: &Shape) -> Result<()> {
+        match s {
+            Shape::Const(c) => {
+                bounded(c.size(&mut self.meter)?.json())?;
+            }
+            Shape::Split(a, b) => {
+                self.returned(a)?;
+                self.returned(b)?;
+            }
+            Shape::List(items) => {
+                for s in items {
+                    self.returned(s)?;
+                }
+            }
+            Shape::Map(_, entries) => {
+                for e in entries {
+                    if let Entry::Key(_, s) = e {
+                        self.returned(s)?;
+                    }
+                }
+            }
+            // the rows of an `UNWIND` were admitted there
+            Shape::Row(..)
+            | Shape::Cell(_)
+            | Shape::Path(_)
+            | Shape::Late { .. }
+            | Shape::Properties { .. }
+            | Shape::Keys { .. }
+            | Shape::Labels(_) => {}
         }
-        self.embed(requested)
+        Ok(())
+    }
+
+    /// Admit a copy of a map of the scope. A map that holds one map twice copies it
+    /// twice, so a chain of projections can double it at every step.
+    fn copied(&mut self, b: &Binding, bytes: &mut u64, level: u32) -> Result<()> {
+        let Binding::Map(m) = b else { return Ok(()) };
+        if level >= MAX_LEVELS {
+            return Err(too_deep());
+        }
+        for (k, b) in m {
+            let own = size_of::<(String, Binding)>() + k.len();
+            self.meter.many(1, own)?;
+            *bytes = bounded(bytes.saturating_add(own as u64))?;
+            self.copied(b, bytes, level + 1)?;
+        }
+        Ok(())
     }
 
     /// A cell of a `VALUES` block, admitted before its term is built.
@@ -767,7 +807,11 @@ impl Compiler<'_> {
                     cells.push(c.get(&k).unwrap_or(Const::Null));
                 }
                 // a nested map has no term, and reading its column is refused
-                if cells.iter().any(Const::has_map) {
+                let mut nested = false;
+                for c in &cells {
+                    nested |= c.size(&mut self.meter)?.map;
+                }
+                if nested {
                     continue;
                 }
                 let ty = cells.iter().fold(Ty::Null, |t, c| t.or(Ty::of(c)));
@@ -783,7 +827,9 @@ impl Compiler<'_> {
             let mut rows = Vec::with_capacity(items.len());
             let mut first: HashMap<Same<'_>, usize> = HashMap::with_capacity(items.len());
             for (i, c) in items.iter().enumerate() {
-                self.embed(Const::Null.weight())?;
+                self.embed(Const::Null.scalar_weight())?;
+                // the hash below reads the whole map
+                bounded(c.weight(&mut self.meter)?)?;
                 // equal maps are one value, so they share the number of the first
                 let id = *first.entry(Same(c)).or_insert(i);
                 let mut line = vec![
@@ -1058,10 +1104,16 @@ impl Compiler<'_> {
             return Ok(b.clone());
         }
         if let Some(c) = self.constant(t, e)? {
+            // each projection can nest the last one's value once more
+            c.size(&mut self.meter)?;
             return Ok(Binding::Const(c));
         }
         match &e.kind {
-            Kind::Var(v) => return self.lookup(t, v, e.pos).cloned(),
+            Kind::Var(v) => {
+                let b = self.lookup(t, v, e.pos)?;
+                self.copied(b, &mut 0, 0)?;
+                return Ok(b.clone());
+            }
             Kind::Map(m) => {
                 let mut out = Vec::new();
                 for (k, e) in m {
@@ -1755,6 +1807,11 @@ impl Compiler<'_> {
                     "DifferentColumnsInUnion",
                     "the parts of a UNION must return the same column names in one order",
                 ));
+            }
+        }
+        for p in &parts {
+            for s in &p.shapes {
+                self.returned(s)?;
             }
         }
         let distinct = parts.len() > 1 && !query.all;

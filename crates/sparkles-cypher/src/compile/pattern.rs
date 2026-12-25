@@ -1138,7 +1138,7 @@ impl Compiler<'_> {
                     match i {
                         Const::Str(s) if !s.starts_with("_:") => {
                             // the IRI, its row, and its place in the three tables
-                            self.embed(i.weight() + 256)?;
+                            self.embed(i.scalar_weight() + 256)?;
                             if seen.insert(s.clone())
                                 && let Ok(n) = NamedNode::new(&**s)
                             {
