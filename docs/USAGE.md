@@ -8769,10 +8769,11 @@ a POST form otherwise.
 
 The builder takes `basic_auth(user, password)`, `bearer_token(token)` for API tokens and
 OIDC access tokens, `token_source(…)` for tokens that expire and are refreshed after a
-`401`, and `saved_credentials()` for the token of `sparkles auth login`. `SPARKLES_TOKEN`
-takes precedence over the saved token. `Client::from_env()` picks the server as the
-CLI's `--server` does. Credentials are never sent over plain http to a host other than
-localhost unless the builder calls `allow_insecure_http()`.
+`401` to a read that can be repeated, and `saved_credentials()` for the token of
+`sparkles auth login`. `SPARKLES_TOKEN` takes precedence over the saved token.
+`Client::from_env()` picks the server as the CLI's `--server` does. Credentials are never
+sent over plain http to a host other than localhost unless the builder calls
+`allow_insecure_http()`.
 
 The client retries reads on transport failures and on `429`, `502`, `503` and
 `504`. A replayable write can retry when the connection was never made. After

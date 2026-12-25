@@ -18,9 +18,11 @@ use sparkles_client::admin_types::{
 use sparkles_client::{
     AdminOptions, At, BranchDeleteOptions, ChangesOptions, Client, Error, Graph,
     MergePreviewOptions, PickPreviewOptions, RdfBody, RdfFormat, SettingsOptions, ShexRequest,
-    TextSearchOptions, ValidationOptions,
+    TextSearchOptions, TokenSource, ValidationOptions,
 };
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -608,6 +610,53 @@ async fn validation() {
             "DELETE /$/validation/ds"
         ]
     );
+}
+
+struct Rotating(Arc<Mutex<Vec<bool>>>);
+
+impl TokenSource for Rotating {
+    fn token(
+        &self,
+        refresh: bool,
+    ) -> Pin<Box<dyn Future<Output = sparkles_client::Result<String>> + Send + '_>> {
+        self.0.lock().unwrap().push(refresh);
+        Box::pin(async { Ok("token".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn a_401_is_not_retried_without_leave() {
+    const EXPIRED: &str = r#"{"error":"expired"}"#;
+    let (client, mock) = start().await;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let base = client.base_url().unwrap().as_str();
+    let client = Client::builder(base)
+        .token_source(Rotating(asked.clone()))
+        .build()
+        .unwrap();
+    let ds = client.dataset("ds");
+    let shapes = b"<urn:s> <urn:p> 1 .".as_slice();
+
+    // a reader is consumed by the first request
+    mock.reply(401, EXPIRED);
+    let body = RdfBody::reader(shapes, RdfFormat::Turtle);
+    let error = ds.shacl(body, &ValidationOptions::new()).await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    mock.request();
+
+    mock.reply(401, EXPIRED);
+    let options = AdminOptions::new().no_retry();
+    let error = ds.quota(&options).await.unwrap_err();
+    assert_eq!(error.status(), Some(401));
+    mock.request();
+    assert_eq!(*asked.lock().unwrap(), [false, false]);
+
+    // a replayable read still refreshes
+    mock.reply(401, EXPIRED);
+    mock.reply(200, QUOTA);
+    ds.quota(&AdminOptions::new()).await.unwrap();
+    assert_eq!(mock.lines().len(), 2);
+    assert_eq!(*asked.lock().unwrap(), [false, false, false, true]);
 }
 
 #[tokio::test]

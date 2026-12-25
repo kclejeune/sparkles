@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 /// A source of bearer tokens, for OIDC access tokens that expire. The client asks for a
 /// token before each request (`refresh == false`) and once more with `refresh == true`
-/// after a read receives a `401`, then retries the read with the new token.
+/// after a read receives a `401`, then retries the read with the new token. A call with
+/// `no_retry` or a one-shot body returns the `401` instead.
 pub trait TokenSource: Send + Sync + 'static {
     fn token(&self, refresh: bool) -> Pin<Box<dyn Future<Output = Result<String>> + Send + '_>>;
 }
@@ -710,6 +711,7 @@ impl Client {
                         return Ok(resp);
                     }
                     if r.safe
+                        && !r.call.no_retry
                         && status == StatusCode::UNAUTHORIZED
                         && !refreshed
                         && matches!(self.inner.auth, Auth::Source(_))

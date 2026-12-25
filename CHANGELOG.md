@@ -64,8 +64,8 @@
   `Retry-After` under its own retry count and a cap on the total wait, and holds requests
   back while the server's `RateLimit` fields say they would be refused. It is off by
   default. With it a write is repeated after a refusal by the server's own limiter.
-- Added `Error::RateLimited` for a request that was held back and not sent. A `match` on
-  `Error` without a wildcard needs a new arm.
+- A read with `no_retry()` or a one-shot body returns a `401` instead of refreshing its
+  token and sending the request again.
 - Fixed `BranchDeleteOptions::release_holds`, which panicked in debug builds because the
   client's operation table did not list its parameter.
 
