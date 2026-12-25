@@ -567,10 +567,6 @@ fn failures_retry_with_backoff_within_attempts_and_end_otherwise() {
         "lease-lost"
     );
     // make it eligible now and exhaust the attempts
-    let mut def = s.definitions["collect"].clone();
-    def.lease_ms = 1;
-    def.max_lease_extension_ms = 1;
-    let _ = def;
     force_eligible(&ds, c.run);
     let c2 = claim(&ds, &w);
     assert_eq!(c2.number, 2);
@@ -3129,8 +3125,6 @@ mod classify_kind {
         assert!(view.next_eligible_ms.is_some());
     }
 
-    // Round 1 review regressions.
-
     #[test]
     fn a_submitter_whose_write_view_protects_triples_is_refused() {
         use crate::access::triples::{Caller as Viewer, Limits, Protection, Rule, TripleRules};
@@ -3436,8 +3430,6 @@ mod classify_kind {
             .unwrap();
     }
 
-    // Round 2 review regressions.
-
     #[test]
     fn a_stop_before_the_publication_commits_records_a_transient_failure() {
         let ds = Dataset::memory();
@@ -3540,8 +3532,6 @@ mod classify_kind {
         ds.jobs().cancel(leased.run, &admin()).unwrap();
         assert!(ds.jobs().builtin_waiting(now).unwrap());
     }
-
-    // Round 3 review regressions.
 
     /// A guard that passes every commit and sets `stop` while it checks one, as a
     /// shutdown during the validation of a publication would.
@@ -3711,7 +3701,7 @@ mod classify_kind {
     }
 }
 
-/// Astra r2 3: a `git-import` definition is the one Git sync registers, and no schedule
+/// A `git-import` definition is the one Git sync registers, and no schedule
 /// stages its runs, whatever principal it names.
 #[test]
 fn git_import_definitions_are_pinned_and_never_scheduled() {
@@ -3743,7 +3733,7 @@ fn git_import_definitions_are_pinned_and_never_scheduled() {
     );
 }
 
-/// Astra r2 14: the dispatcher's read-only probe finds a due retry behind more than a
+/// The dispatcher's read-only probe finds a due retry behind more than a
 /// list page of newer runs that are not due, and an expired lease.
 #[test]
 fn has_due_finds_an_older_due_retry_behind_newer_waiting_runs() {

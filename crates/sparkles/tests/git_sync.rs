@@ -710,10 +710,6 @@ fn per_commit_and_squashed_git_export_preserve_metadata_trailers_and_mapping() {
     assert!(dataset_matches_tree(&feat, &squash_tree).unwrap());
 }
 
-// ================================================================================
-// Round 1 regression tests (F1–F12)
-// ================================================================================
-
 #[test]
 fn golden_canonical_turtle_is_byte_identical_across_features() {
     let dir = tempfile::tempdir().unwrap();
@@ -1769,10 +1765,6 @@ fn strict_verify_rejects_layout_violations_and_range_and_metadata_edge_cases() {
     assert_eq!(msg2.trim(), "# leading hash subject");
 }
 
-// ================================================================================
-// Round 2 regression tests (R2-1 through R2-16)
-// ================================================================================
-
 #[cfg(unix)]
 #[test]
 fn root_symlink_aliases_with_trailing_slash_or_dot_are_rejected_everywhere() {
@@ -2812,10 +2804,6 @@ fn strict_verify_rejects_noncanonical_blank_node_labels_in_graph_and_quads() {
         "expected c14n00 rejection, got: {err2:?}"
     );
 }
-
-// ================================================================================
-// Round 3 regression tests (D1–D12)
-// ================================================================================
 
 #[cfg(unix)]
 #[test]

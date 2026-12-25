@@ -176,14 +176,9 @@ fn main() {
             ));
         }
     }
-    let base = QueryOptions {
-        no_cache: true,
-        ..Default::default()
-    };
     let view = |ds: &Dataset, mode: ReasoningMode, no_cache: bool| {
         let mut o = ds.inference_view(mode).unwrap().query_options();
         o.no_cache = no_cache;
-        let _ = &base;
         o
     };
     let demand = |p: &Profile| Demand {

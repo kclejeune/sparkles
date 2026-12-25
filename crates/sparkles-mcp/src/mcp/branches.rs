@@ -931,7 +931,6 @@ impl Tools<'_> {
             if id != source_info.id {
                 return Err(ToolError::new("stale-source", 409, "source branch changed"));
             }
-            o.expect_source_id = Some(id);
         }
         o.expect_target_id = expect.target_id;
         if let Some(v) = a.gate_override {

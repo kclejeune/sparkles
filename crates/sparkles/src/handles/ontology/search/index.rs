@@ -1179,8 +1179,6 @@ impl Index {
     }
 
     /// The index of `snap`, read from its type facts and then the watched properties.
-    /// The index of `snap`. `check` runs between the scans and every 65,536 facts, and
-    /// its error ends the build.
     #[cfg(test)]
     pub(super) fn build(snap: &Snapshot, check: &dyn Fn() -> Result<()>) -> Result<Index> {
         Self::build_charged(

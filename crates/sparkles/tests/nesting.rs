@@ -265,7 +265,6 @@ fn chains_are_refused_past_the_limit() {
         let ds = dataset();
         for (i, (what, q)) in chained_queries(100).into_iter().enumerate() {
             ds.query(&q).unwrap_or_else(|e| panic!("{what}: {e}"));
-            // the longest chain under the limit runs, one more operator is refused
             // the longest chain whose count is at the limit
             let depth = |k: usize| measure(&chained_queries(k)[i].1).depth;
             let ks: Vec<usize> = (0..MAX_DEPTH).collect();

@@ -827,7 +827,6 @@ fn install_shapes(conn: &Conn) -> Value {
 
 // ----------------------------------------------------------- import & sync ------
 
-/// The import base, the caller's principal and the dataset's id.
 /// The caller's name in import graphs: the server's principal, or the user of a local
 /// run.
 fn principal_of(conn: &Conn) -> Result<String, CmdError> {

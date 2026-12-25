@@ -772,7 +772,6 @@ pub(super) fn sync_worktree_to_commit_no_filters(req: WorktreeSyncRequest<'_>) -
 
     // Remove verified previously tracked files absent from the target commit, holding
     // verified directory handles and preserving any concurrent edit or recreated entry.
-    let mut removed_count = 0usize;
     for planned in &to_remove {
         #[cfg(unix)]
         let removed = {
@@ -822,14 +821,10 @@ pub(super) fn sync_worktree_to_commit_no_filters(req: WorktreeSyncRequest<'_>) -
             )?
         };
         if removed {
-            removed_count += 1;
             #[cfg(test)]
-            if removed_count == 1 {
-                test_hooks::after_first_worktree_removal()?;
-            }
+            test_hooks::after_first_worktree_removal()?;
         }
     }
-    let _ = removed_count;
 
     #[cfg(unix)]
     let prepared = {

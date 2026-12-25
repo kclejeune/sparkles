@@ -3399,7 +3399,7 @@ fn read_origin(path: &Path) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
     use crate::io::RdfFormat;
-    use oxrdf::{Literal, NamedNodeRef};
+    use oxrdf::Literal;
 
     fn check_followed_record_publication(fail_validation: bool) {
         let dir = tempfile::tempdir().unwrap();
@@ -3835,7 +3835,6 @@ mod tests {
                 ds.named_graph("http://ex.org/g").unwrap().clear().unwrap(),
                 1
             );
-            let _ = NamedNodeRef::new_unchecked("x");
         }
     }
 

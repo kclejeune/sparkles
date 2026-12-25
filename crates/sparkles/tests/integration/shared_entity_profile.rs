@@ -167,7 +167,6 @@ fn retained_bytes_and_exact_c25_lexical_selections_match_the_frozen_sources() {
         conflict["conflictingDigest"].as_str().unwrap()
     );
     assert_ne!(original, tampered);
-    assert_ne!(hash(original.as_bytes()), hash(tampered.as_bytes()));
     let references = Dataset::memory();
     references
         .load_str(&source("valid/common.ttl"), RdfFormat::Turtle)

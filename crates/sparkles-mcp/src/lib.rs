@@ -87,7 +87,6 @@ pub fn install_hooks(state: &AppState) {
 /// Build the core runtime router with all `sparkles-mcp` routes (and any extra routes
 /// supplied via [`AssistHooks::extra_routes`]) merged.
 pub fn router(state: Arc<AppState>) -> Router {
-    install_hooks(&state);
     let mut extra = routes(&state);
     if let Some(assist_routes) = assist_hooks(&state).extra_routes {
         extra = extra.merge(assist_routes(&state));
@@ -240,8 +239,7 @@ mod integration_hook_tests {
         );
 
         // Once set_conf binds a configuration on a fresh state, a second set_conf is refused,
-        // and `routes(&bound_state)` reports `mcp_mounted == true` while `ExtraRoutes::default()`
-        // keeps `mcp_mounted == false`.
+        // and `routes(&bound_state)` reports `mcp_mounted == true`.
         let bound_state = Arc::new(AppState::standalone(
             sparkles::store::StoreOptions::default(),
             Duration::from_secs(30),
@@ -249,7 +247,6 @@ mod integration_hook_tests {
         crate::mcp::http::set_conf(&bound_state, Some(dummy_conf.clone())).unwrap();
         assert!(crate::mcp::http::set_conf(&bound_state, Some(dummy_conf)).is_err());
         assert!(crate::routes(&bound_state).mcp_mounted);
-        assert!(!sparkles_http::ExtraRoutes::default().mcp_mounted);
 
         // An unrelated extension type stored on AppState cannot collide with pending::registry.
         core_only

@@ -1,10 +1,9 @@
 //! Auth test harness for `sparkles-mcp` router tests (MCP + GraphRAG evidence).
 
 use super::*;
-#[allow(unused_imports)]
 pub(crate) use sparkles_http::auth_test_support::{
-    self, AuthServer, Fixture, R, b, basic, bearer, call, call_from, config_text, default_peer,
-    graphs_fixture as graphs, password_session, raw_hash_password_with as hash_password_with, tok,
+    self, AuthServer, Fixture, R, b, bearer, call, config_text, graphs_fixture as graphs,
+    password_session, raw_hash_password_with as hash_password_with, tok,
     triples_fixture as triples,
 };
 

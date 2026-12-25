@@ -3,8 +3,7 @@
 //! thread that owns a write transaction on behalf of a caller whose threads cannot hold
 //! the writer lock.
 //!
-//! The JVM bindings (`crates/sparkles-ffi`, spec P04) use all of it. The Python bindings
-//! keep their own worker until they next change.
+//! The JVM bindings (`crates/sparkles-ffi`, spec P04) use all of it.
 
 use crate::Dataset;
 use crate::commit::Receipt;

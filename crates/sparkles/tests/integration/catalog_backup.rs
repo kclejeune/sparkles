@@ -232,7 +232,7 @@ fn manual_policy_runs_skip_unchanged_and_apply_retention() {
         .unwrap();
     let ds = cat.create("wiki", &Default::default()).unwrap();
     ds.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
-    let mut policy: backup::PolicyConfig = serde_json::from_value(serde_json::json!({
+    let policy: backup::PolicyConfig = serde_json::from_value(serde_json::json!({
         "name":"nightly", "repository":"local", "datasets":["wi*"], "schedule":"every 1h",
         "skipUnchanged":true, "nameTemplate":"{dataset}-{seq}", "retention":{"maxCount":1,"minCount":1}
     }))
@@ -248,7 +248,6 @@ fn manual_policy_runs_skip_unchanged_and_apply_retention() {
         Some("unchanged")
     );
     ds.update("INSERT DATA { <urn:t> <urn:p> 2 }").unwrap();
-    policy.retention.min_count = 1;
     cat.run_policy(&policy, &Default::default()).unwrap();
     let repo = cat.repositories().unwrap().open("local").unwrap();
     assert_eq!(

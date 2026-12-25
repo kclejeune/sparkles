@@ -1536,7 +1536,6 @@ const EXTRA_KEYS: &[&str] = &[
     "catalog.get",
     "catalog.get_by_id",
     "catalog.attach",
-    "catalog.rename",
     "catalog.reserve",
     "catalog.repositories",
     "dataset.open",
@@ -1576,7 +1575,6 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     cat.get("d");
     cat.get_by_id(ds.dataset_id());
     cat.attach("d", sparkles::catalog::Attach::Memory);
-    cat.rename("d", "e");
     cat.reserve("d", sparkles::catalog::ReservationKind::Clone, "holder");
     Dataset::open("db");
     ds.auto_compact(Default::default());

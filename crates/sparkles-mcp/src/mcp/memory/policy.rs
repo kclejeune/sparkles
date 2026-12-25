@@ -76,8 +76,6 @@ pub struct Redirect {
     pub call: Call,
     pub binding: QueueBinding,
     pub notice: String,
-    pub review_required: bool,
-    pub review_branch: Option<String>,
 }
 
 /// A resolved `sparql_update` approval-queue plan (read-only: creates no branch).
@@ -163,18 +161,6 @@ pub fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str
     }
     // Never truncate the 12-hex principal hash; callers reject names that fail `valid_name`.
     compact
-}
-
-/// The branch of an agent's held conversation facts (user-matched default name).
-#[allow(dead_code)]
-pub fn inbox_branch(agent: &str) -> String {
-    format!("proposals.{agent}.inbox")
-}
-
-/// The branch of an agent's held `sparql_update` writes (user-matched default name).
-#[allow(dead_code)]
-pub fn update_branch(agent: &str) -> String {
-    format!("proposals.{agent}.updates")
 }
 
 pub fn call_on_branch(call: &Call, branch: Option<&str>) -> Call {
@@ -323,8 +309,6 @@ pub fn redirect(
         call: call_on_branch(call, Some(&branch)),
         binding,
         notice,
-        review_required: false,
-        review_branch: None,
     }))
 }
 
@@ -386,12 +370,6 @@ pub fn apply_redirect(
     match out {
         Ok(Outcome::Structured(Value::Object(mut m))) => {
             m.insert("notice".into(), json!(redirect.notice));
-            if redirect.review_required {
-                m.insert("reviewRequired".into(), json!(true));
-            }
-            if let Some(b) = &redirect.review_branch {
-                m.insert("reviewBranch".into(), json!(b));
-            }
             Ok(Outcome::Structured(Value::Object(m)))
         }
         other => other,

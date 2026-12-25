@@ -564,12 +564,10 @@ fn bounded_display_records_exact_taxonomy_visits_and_returned_name_requests() {
         at: Some(At::Commit(c.opened.snapshot.commit)),
         ..req()
     };
-    let mut measurements = Vec::new();
     let _ = diagnostic::take();
-    let status = read(&ds, &r, &KeptQuery::default());
+    read(&ds, &r, &KeptQuery::default());
     let work = diagnostic::take();
     assert_eq!((work.equivalence_candidates, work.name_requests), (0, 0));
-    measurements.push(json!({"part":"status","rows":0,"jsonBytes":serde_json::to_vec(&super::super::wire::kept_body("fixture", &status).unwrap()).unwrap().len(),"work":work}));
     for offset in [0, 100, 600] {
         let reply = read(
             &ds,
@@ -589,7 +587,6 @@ fn bounded_display_records_exact_taxonomy_visits_and_returned_name_requests() {
         assert_eq!(work.name_requests, 7);
         // Self is examined once; lexical offsets still scan earlier members.
         assert_eq!(work.equivalence_candidates, offset + 8);
-        measurements.push(json!({"part":"equivalents","offset":offset,"total":page.total,"rows":page.items.len(),"jsonBytes":serde_json::to_vec(&super::super::wire::kept_body("fixture", &reply).unwrap()).unwrap().len(),"work":work}));
     }
     let frame = super::super::wire::classify_body(
         "fixture",
@@ -616,7 +613,6 @@ fn bounded_display_records_exact_taxonomy_visits_and_returned_name_requests() {
             .len(),
         7
     );
-    measurements.push(json!({"part":"explicitFrame","jsonBytes":serde_json::to_vec(&frame).unwrap().len(),"work":work}));
     let legacy = super::super::wire::classify_body(
         "fixture",
         &c,
@@ -630,11 +626,6 @@ fn bounded_display_records_exact_taxonomy_visits_and_returned_name_requests() {
     )
     .unwrap();
     assert_eq!(legacy["class"]["classes"].as_array().unwrap().len(), 642);
-    measurements.push(json!({"part":"legacyExplicitClass","classMembersIncludingSelf":642,"jsonBytes":serde_json::to_vec(&legacy).unwrap().len(),"note":"legacy output is preserved; this records response cardinality, not server work or latency"}));
-    println!(
-        "kept-display-diagnostic {}",
-        json!({"fixtureEquivalents":641,"limit":7,"scope":"taxonomy/source candidate visits and name requests only; excludes RDF/index work and latency","measurements":measurements})
-    );
 }
 
 fn stopped_frame_control(partial: bool, composite: bool) {

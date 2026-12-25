@@ -501,8 +501,6 @@ fn refused(e: &Error) -> bool {
     )
 }
 
-/// The time the retries of `run` end under the policy it was accepted with (spec C26
-/// §4.4).
 /// Whether a claim on the `builtin` side of the kinds may take `run` under `def`: the
 /// definition is enabled, of that side, and of the revision the run was accepted under.
 fn claimable(def: &Definition, run: &Run, builtin: bool) -> bool {

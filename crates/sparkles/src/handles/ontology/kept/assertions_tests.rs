@@ -1401,7 +1401,7 @@ fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
         ds_bg
             .update(&format!("{P} INSERT DATA {{ :z a :A . }}"))
             .unwrap();
-        let (outcome, ()) = ds_bg
+        let (_, ()) = ds_bg
             .ontology()
             .edit_from_head(
                 &req(),
@@ -1416,7 +1416,6 @@ fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
             )
             .ok()
             .expect("edit_from_head callback open_at must succeed");
-        let _ = outcome;
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(10))
@@ -1669,8 +1668,7 @@ fn kept_read_updates_lru_eviction_order() {
     let b2 = bytes_of(true, false);
     assert!(b0 > 0 && b1 > 0 && b2 > 0);
 
-    // Measure (true, true) size on a fresh cache or estimate upper bound from (true, false),
-    // then touch ONLY (false, false) via a read-only `kept_classification` call!
+    // Touch ONLY (false, false) via a read-only `kept_classification` call!
     let hit = read(
         &ds,
         &req(),
@@ -2461,10 +2459,6 @@ fn incompatible_refusal_preserves_concurrent_kept_read_lru_touch() {
 
 #[test]
 fn kept_assertions_horn_individuals_keys_universal_data_and_eager_parity() {
-    use crate::DatasetOptions;
-    use crate::store::Store;
-    use sparkles_core::sparql::pool::QueryPool;
-
     // 1. Persistent dataset with Horn + individuals + HasKey + owl:topObjectProperty + data
     //    restrictions under default `assertions: true` (coordinating item 753 with item 590).
     let dir = tempfile::tempdir().unwrap();

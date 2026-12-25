@@ -1913,7 +1913,6 @@ async fn many_small_completed_tasks_trim_grants_and_never_starve_pool() {
 
     let pool = QueryPool::new(32 << 20);
     let tasks = Tasks::with_ttl(Duration::from_secs(60));
-    let mut task_ids = Vec::new();
     for i in 0..20usize {
         // Every call starts with a full 16 MiB `INITIAL_GRANT` (20 * 16 MiB = 320 MiB >> 32 MiB).
         let grant =
@@ -1952,7 +1951,6 @@ async fn many_small_completed_tasks_trim_grants_and_never_starve_pool() {
             .await,
             "task {i} did not complete"
         );
-        task_ids.push(task.task_id);
     }
 
     // All 20 retained tasks together MUST hold far less than 1 MiB (not 20 * 16 MiB = 320 MiB!).
@@ -1974,7 +1972,6 @@ async fn many_small_completed_tasks_trim_grants_and_never_starve_pool() {
         "tasks.shutdown() leaked credit: granted={}",
         pool.granted()
     );
-    assert_eq!(task_ids.len(), 20);
 }
 
 fn legacy_post(sid: &str, body: Value) -> Request<Body> {

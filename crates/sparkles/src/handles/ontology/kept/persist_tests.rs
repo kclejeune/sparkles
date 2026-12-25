@@ -2125,7 +2125,7 @@ fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
         &[(&[thing], &[], &[]), (&[nothing], &[], &[])],
         &[],
     );
-    // Replace the `requested` varint (or `generation` length) with 9x 0x80 + 0x02 (= 0 after <<63 truncation!).
+    // Replace the `generation` length with 9x 0x80 + 0x02 (= 0 after <<63 truncation!).
     // Truncating 0x02 << 63 yields 0u64 in unfixed read_varint, which passes `read_count(1)`!
     let mut overflow_body = Vec::new();
     overflow_body.extend_from_slice(&bad_varint_body[..56]);
@@ -2133,7 +2133,6 @@ fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
     overflow_body.push(0x02); // 10th byte with bit 1 set -> overflows u64, truncates to 0 if unchecked!
     // Skip original generation length + generation bytes so the rest stays valid if unchecked:
     let gen_len = snap.generation.name.len();
-    // Wait: if generation becomes "", pin check returns MismatchedPin (Ok) instead of Corrupt!
     overflow_body.extend_from_slice(&bad_varint_body[56 + 1 + gen_len..]);
     std::fs::write(&slot_path, wrap_spkclsf_v1(&overflow_body)).unwrap();
     let res = persist::read_slot(persist::ReadSlotRequest {
@@ -2154,7 +2153,6 @@ fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
             Err(e) => format!("Err({e:?})"),
         }
     );
-    let _ = bad_varint_body.len();
 }
 
 #[test]
@@ -2381,19 +2379,6 @@ fn r1_p2_12_sidecar_write_respects_dataset_quota_and_disk_reserve() {
     // 2. Free-space reserve refusal preserves the in-memory classification without writing sidecar.
     {
         let dir = tempfile::tempdir().unwrap();
-        let ds = Dataset::open_with(
-            dir.path(),
-            DatasetOptions {
-                store: StoreOptions {
-                    min_free_disk_bytes: Some(u64::MAX / 2),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        // Open without reserve first to load data, then reopen with reserve.
-        drop(ds);
         {
             let ds_init = Dataset::open(dir.path()).unwrap();
             ds_init.update(&sample_ontology_update()).unwrap();

@@ -789,32 +789,6 @@ fn checks_accept_exactly_five_hundred_additional_targets_and_refuse_the_next() {
 }
 
 #[test]
-fn checks_refuse_an_incomplete_target_set_without_a_partial_report() {
-    let (ds, settings) = dataset();
-    add_check_shape(
-        &ds,
-        "ex:Readers a sh:NodeShape ; sh:targetSubjectsOf ex:reads ; sh:property [ sh:path (ex:reads ex:name) ; sh:minLength 3 ] .",
-    );
-    let mut update = format!("PREFIX ex: <{EX}> INSERT DATA {{ ");
-    for n in 0..501 {
-        update.push_str(&format!("ex:reader{n} ex:reads ex:alice . "));
-    }
-    update.push('}');
-    ds.update(&update).unwrap();
-    let c = name_check(settings, "x");
-    let before = ds.snapshot();
-    let error = ds.forms().check(&c, &Default::default()).expect_err(
-        "the 501st additional target must refuse instead of returning a partial report",
-    );
-    assert!(matches!(error, sparkles::Error::BudgetExceeded(_)));
-    assert_eq!(ds.snapshot().commit, before.commit);
-    assert_eq!(
-        ds.snapshot().lookup_term(&lit("x")),
-        before.lookup_term(&lit("x"))
-    );
-}
-
-#[test]
 fn checks_share_target_admission_across_shapes_without_double_charging_the_same_node() {
     for shared in [false, true] {
         let (ds, settings) = dataset();

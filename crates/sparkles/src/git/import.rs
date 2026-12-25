@@ -3748,7 +3748,6 @@ mod tests {
         let a = ground("http://example.org/a", "http://example.org/1");
         let (_s, src, upstream) = exported_repo(std::slice::from_ref(&a));
         let local = tempfile::tempdir().unwrap();
-        run_git(upstream.path(), &["rev-parse", "HEAD"]).unwrap();
         let status = Command::new("git")
             .args(["init", "-q", "--bare"])
             .arg(local.path())
@@ -5834,10 +5833,6 @@ mod tests {
             }
             out
         }
-        assert_eq!(
-            escape_git_config_subsection(r#"C:\Temp\first\"q\"\"#),
-            r#"C:\\Temp\\first\\\"q\\\"\\"#
-        );
 
         let first_base = format!(
             "{}{}",

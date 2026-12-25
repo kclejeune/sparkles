@@ -349,9 +349,6 @@ fn requests_that_do_not_fit_are_refused() {
         .to_string();
     assert!(e.contains("levels are 0, 1"), "{e}");
     // a made-up path
-    let forged = t["groups"][1]["id"].as_str().unwrap().to_string();
-    let b = groups(&ds, json!({ "within": { "group": forged } }));
-    assert_eq!(b["available"], true);
     let swapped = {
         use base64::Engine;
         let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;

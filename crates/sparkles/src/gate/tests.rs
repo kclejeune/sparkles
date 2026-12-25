@@ -727,8 +727,6 @@ fn the_unsatisfiable_classes_check_requires_ontology() {
     );
 }
 
-// ---- round 2 of the slice 1 review ---------------------------------------------------
-
 #[test]
 fn a_shapes_graph_is_not_a_reserved_graph() {
     for g in [
@@ -879,8 +877,6 @@ fn the_canonical_limit_counts_every_byte() {
     .expect_err("one byte past the limit");
     assert!(e.0.contains("N-Triples"), "{e}");
 }
-
-// ---- round 3 of the slice 1 review ---------------------------------------------------
 
 #[cfg(feature = "shacl")]
 #[test]

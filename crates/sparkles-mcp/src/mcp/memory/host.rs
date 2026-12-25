@@ -85,10 +85,6 @@ impl MemoryHost for Tools<'_> {
         self.call.cancel.clone()
     }
 
-    fn arrived(&self) -> Instant {
-        self.call.arrived
-    }
-
     fn branch(&self) -> Option<&str> {
         self.call.principal.branch.as_deref()
     }
@@ -310,10 +306,6 @@ impl MemoryHost for AssertTools<'_> {
 
     fn cancel(&self) -> Arc<AtomicBool> {
         self.tools.cancel()
-    }
-
-    fn arrived(&self) -> Instant {
-        self.tools.arrived()
     }
 
     fn branch(&self) -> Option<&str> {

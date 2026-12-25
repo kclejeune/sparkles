@@ -981,7 +981,6 @@ pub fn request_from_json(j: &J) -> Result<(ExplainRequest, ExplainMode, Option<D
 }
 
 pub fn derivation_json(d: &crate::explain::Derivation) -> J {
-    use crate::sparql::results::term_json;
     let mut o = json!({
         "id": d.id,
         "triple": {
@@ -1050,7 +1049,6 @@ pub fn explanation_json(e: &Explanation) -> J {
     let mut o = json!({ "mode": "why", "commit": e.commit });
     #[cfg(feature = "reasoning")]
     if let Some(w) = &e.why_not {
-        use crate::sparql::results::term_json;
         use sparkles_reasoner::whynot::WhyNot;
         let triple =
             |t: &[Term; 3]| json!({"s":term_json(&t[0]),"p":term_json(&t[1]),"o":term_json(&t[2])});

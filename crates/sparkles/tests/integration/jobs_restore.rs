@@ -78,7 +78,6 @@ fn restored() -> (
     assert_eq!(c.run, queued);
     let c2 = ds.jobs().claim(&[], &worker()).unwrap().unwrap();
     ds.jobs().cancel(c2.run, &admin()).unwrap();
-    let _ = (leased, failed);
     ds.backups(&repo)
         .create_with(
             &CreateOptions {
@@ -174,11 +173,10 @@ fn restored_work_waits_paused_for_the_recovery_route() {
 /// until it runs.
 #[test]
 fn a_reopened_restore_continues_its_recovery() {
-    let (dir, cat, _src, copy, runs, _) = restored();
+    let (_dir, cat, _src, copy, runs, _) = restored();
     let path = copy.store().root().unwrap().to_path_buf();
     drop(copy);
     drop(cat);
-    let _ = dir;
     let copy = Dataset::open(&path).unwrap();
     let r = copy.jobs().get(runs[0], &admin()).unwrap().unwrap();
     assert_eq!(

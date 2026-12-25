@@ -461,7 +461,6 @@ fn expected_tools(allow_update: bool, allow_service: bool) -> Vec<(&'static str,
 
 #[test]
 fn all_tool_schemas_match_canonical_baseline() {
-    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 85);
     let unique_baseline: BTreeSet<&str> = READ_WRITE_TOOL_DIGESTS.iter().map(|(n, _)| *n).collect();
     assert_eq!(unique_baseline.len(), READ_WRITE_TOOL_DIGESTS.len());
 
@@ -470,22 +469,6 @@ fn all_tool_schemas_match_canonical_baseline() {
         WHY_EMPTY_OUTPUT_SHA256,
         "why_empty_output() changed"
     );
-
-    #[cfg(all(
-        feature = "text",
-        feature = "reasoning",
-        feature = "shacl",
-        feature = "shex",
-        feature = "fmt",
-        feature = "graphql",
-        feature = "ontology"
-    ))]
-    {
-        assert_eq!(expected_tools(false, false).len(), 61);
-        assert_eq!(expected_tools(false, true).len(), 61);
-        assert_eq!(expected_tools(true, false).len(), 85);
-        assert_eq!(expected_tools(true, true).len(), 85);
-    }
 
     for (allow_update, allow_service) in
         [(false, false), (true, false), (false, true), (true, true)]

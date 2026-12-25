@@ -282,20 +282,6 @@ fn compare_or_refuse(name: &str, text: &str, refused: bool) {
                     timeless(sa),
                     "{name} {mode:?} {imports:?} {c:?}"
                 );
-                if fb != sb
-                    && let Ok(dir) = std::env::var("ONTOLOGY_FILE_DUMP")
-                {
-                    std::fs::write(
-                        format!("{dir}/file.json"),
-                        serde_json::to_string_pretty(&fb).unwrap(),
-                    )
-                    .unwrap();
-                    std::fs::write(
-                        format!("{dir}/store.json"),
-                        serde_json::to_string_pretty(&sb).unwrap(),
-                    )
-                    .unwrap();
-                }
                 assert_eq!(fb, sb, "{name} {mode:?} {imports:?} {check:?}");
             }
         }

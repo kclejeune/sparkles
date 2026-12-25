@@ -2337,7 +2337,6 @@ const POLL_EVERY: usize = 1024;
 
 /// Count one step of a kept axiom scan and poll the request's controls every
 /// [`POLL_EVERY`] steps, so that a large group cannot outlast a cancellation.
-/// Check the request's controls once every [`POLL_EVERY`] steps of a long read.
 pub(super) fn poll(opts: &QueryOptions, work: &mut usize) -> Result<()> {
     #[cfg(test)]
     SCAN_STEPS.with(|n| {

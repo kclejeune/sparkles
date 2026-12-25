@@ -662,12 +662,6 @@ pub struct KeptEntailments {
     pub individuals_kept: Kept,
 }
 
-impl Default for KeptEntailments {
-    fn default() -> Self {
-        Self::unavailable(false)
-    }
-}
-
 /// The signature a capture keeps: which IRIs the ontology types as object and as data
 /// properties, and a visit of each property it declares or types so.
 pub(crate) struct Signature<'a> {

@@ -424,8 +424,6 @@ fn demand_and_why_not_work_without_materialization_and_enforce_visibility() {
     ds.load_str("@prefix ex: <http://ex.org/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . ex:hr { ex:alice a ex:Manager . } ex:ontology { ex:Manager rdfs:subClassOf ex:Employee . }",RdfFormat::TriG).unwrap();
     let mut req = ExplainRequest::new([ex("alice"), ty(), ex("Employee")]);
     req.profile = Some("rdfs".into());
-    // The default input is the default graph, so use a fresh materialized dataset's
-    // recorded graph selection for the visible-view case below.
     let e = ds.reasoning().explain(&req).unwrap();
     assert!(matches!(e.explained, Explained::NotFound));
     let ds = Dataset::memory();

@@ -45,15 +45,13 @@ fn snapshots_and_history() {
     assert!(h.commit(&CommitRef::Seq(head + 5)).unwrap().is_none());
     assert_eq!("head".parse::<CommitRef>().unwrap(), CommitRef::Head);
     assert!("nonsense".parse::<CommitRef>().is_err());
-    let d = h
-        .diff(
-            &At::Snapshot("before".into()),
-            &At::Head,
-            &Default::default(),
-        )
-        .unwrap();
+    h.diff(
+        &At::Snapshot("before".into()),
+        &At::Head,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(serde_json::to_value(&c).unwrap()["seq"], head + 1);
-    let _ = d;
     assert!(ds.snapshots().delete("before").unwrap());
     assert!(!ds.snapshots().delete("before").unwrap());
 

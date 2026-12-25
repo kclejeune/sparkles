@@ -1733,7 +1733,6 @@ mod tests {
                 .iter()
                 .any(|w| w.message.contains("outside OWL 2 RL"))
         );
-        assert_eq!(res.read_warning(), None);
     }
 
     #[test]

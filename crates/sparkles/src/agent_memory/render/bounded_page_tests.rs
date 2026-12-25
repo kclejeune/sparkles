@@ -270,8 +270,6 @@ fn owned_table_fits_exact_max_bytes_and_truncates_one_byte_below() {
     let at_exact = owned_page(&make_page(exact_len), &prefixes, false, &budget).unwrap();
     assert_eq!(at_exact.as_str(), full.as_str());
     assert_eq!(at_exact.as_str().len(), exact_len);
-    let legacy_at_exact = super::super::table(&make_page(exact_len), &prefixes);
-    assert!(legacy_at_exact.contains("TRUNCATED: maxBytes="));
 
     let one_below = owned_page(&make_page(exact_len - 1), &prefixes, false, &budget).unwrap();
     assert!(
