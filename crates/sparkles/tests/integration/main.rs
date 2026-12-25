@@ -37,6 +37,8 @@ mod forms_nested;
 #[cfg(feature = "shacl")]
 mod forms_nested_edit;
 #[cfg(feature = "shacl")]
+mod forms_paths;
+#[cfg(feature = "shacl")]
 mod forms_skos;
 mod handles;
 mod history_limited;

@@ -28,7 +28,7 @@ pub enum FieldPath {
     Predicate(NamedNode),
     /// `sh:inversePath` of a predicate: the values are subjects with the focus as object
     Inverse(NamedNode),
-    /// any other path, shown read-only because a change has no single triple to write
+    /// any other path, whose values can be changed where the path names one triple for them
     Complex(PropertyPath),
 }
 

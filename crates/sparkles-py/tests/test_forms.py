@@ -87,7 +87,9 @@ def test_the_model_lists_fields_with_their_values(ds: Dataset) -> None:
     assert name["id"] == NAME
     assert name["constraints"]["minCount"] == 1
     assert name["values"][0]["term"] == lit("Alice Lima")
-    assert field(m, "Employer name")["reason"] == "complex-path"
+    # the name at the end of the path is one triple of the employer
+    assert field(m, "Employer name")["editable"] is True
+    assert field(m, "Employer name")["values"][0]["term"] == lit("Acme Corp")
     # triples no editable field covers are listed read-only
     assert [o["predicate"] for o in m["other"]] == [EX + "worksFor"]
 
@@ -435,3 +437,11 @@ def test_nested_children_and_lists_are_edited_in_one_save() -> None:
     forms = d.query(f"SELECT ?f WHERE {{ <{EX}c> <{EX}label>/<{EX}form> ?f }} ORDER BY ?f")
     assert [str(r["f"].value) for r in forms] == ["Chats", "Felines"]
     assert d.query(f"ASK {{ <{EX}c> <{EX}members> (<{EX}d> <{EX}c>) }}")
+
+
+def test_a_value_at_the_end_of_a_path_is_edited_where_it_is_stored(ds: Dataset) -> None:
+    path = f"<{EX}worksFor>/<{EX}name>"
+    c = change(path, [lit("Acme Corp")], [lit("Acme Ltd")], [lit("Acme Corp")])
+    ds.forms.save(c, settings=SETTINGS)
+    assert names(ds, "acme") == ["Acme Ltd"]
+    assert names(ds) == ["Alice Lima"]

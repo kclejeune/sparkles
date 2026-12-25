@@ -761,6 +761,10 @@
 
 ### Shape-driven forms
 
+- **Values of complex paths (`613`).** Forms list the values of sequence, alternative and
+  repeated paths and edit each one that a single triple holds, including the blank-node
+  children of `sh:node` fields. Values gain `reason` and fields gain `addable`, and a new
+  value takes the place of a removed one where the path ends at several nodes.
 - **Data-reading targets and queries in form checks (`615`).** Form models and checks
   evaluate target expressions and `sh:targetWhere` filters that read the data within the
   discovery allowance, and follow SHACL-SPARQL dependencies through joins and the

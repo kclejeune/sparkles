@@ -210,6 +210,7 @@ fn c29_flat_sort_refuses_before_rendering_a_large_key() {
             graph: None,
             label: None,
             read_only: false,
+            reason: None,
             items: None,
         })
         .collect();

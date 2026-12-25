@@ -222,33 +222,18 @@ impl Pool {
             .preparation
             .as_ref()
             .ok_or_else(|| Error::invalid("nested form preparation is missing"))?;
-        for source in &built.layout.fields {
-            built.limits.unit()?;
-            if !source.constraints.node.is_empty() && matches!(source.path, FieldPath::Complex(_)) {
-                return Err(Error::invalid(
-                    "complex nested path producer is not admitted",
-                ));
-            }
-        }
         for field in &model.fields {
             built.limits.unit()?;
-            let predicate = field
-                .path
-                .trim_start_matches('^')
-                .trim_start_matches('<')
-                .trim_end_matches('>');
             let mut source = None;
             for candidate in &built.layout.fields {
                 built.limits.unit()?;
                 if let Some(p) = candidate.path.predicate() {
                     built.limits.lexical(p.as_str())?;
-                    built.limits.lexical(predicate)?;
-                    if p.as_str() == predicate
-                        && matches!(candidate.path, FieldPath::Inverse(_)) == field.inverse
-                    {
-                        source = Some(candidate);
-                        break;
-                    }
+                }
+                built.limits.lexical(&field.id)?;
+                if candidate.id() == field.id {
+                    source = Some(candidate);
+                    break;
                 }
             }
             let Some(source) = source else { continue };
@@ -414,8 +399,8 @@ impl Built {
     }
 
     /// The templates of new children: the `sh:node` shape sets that fields of the root,
-    /// of pooled children and of templates declare on predicate paths, closed over the
-    /// templates' own fields, at most [`MAX_NESTED_NODES`].
+    /// of pooled children and of templates declare on paths that end at an object, closed
+    /// over the templates' own fields, at most [`MAX_NESTED_NODES`].
     fn templates(
         &self,
         writable: bool,
@@ -425,7 +410,12 @@ impl Built {
         let declared = |layout: &FormLayout, out: &mut Vec<Vec<usize>>| -> Result<()> {
             for f in &layout.fields {
                 self.limits.unit()?;
-                if f.constraints.node.is_empty() || !matches!(f.path, FieldPath::Predicate(_)) {
+                let forward = match &f.path {
+                    FieldPath::Predicate(_) => true,
+                    FieldPath::Inverse(_) => false,
+                    FieldPath::Complex(path) => paths::ends_forward(path, false),
+                };
+                if f.constraints.node.is_empty() || !forward {
                     continue;
                 }
                 let set: Vec<usize> = f

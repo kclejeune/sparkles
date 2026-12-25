@@ -189,25 +189,18 @@ fn nested_model_refuses_identity_depth_and_shared_preparation_exhaustion() {
 }
 
 #[test]
-fn nested_model_rejects_an_unadmitted_complex_path_instead_of_omitting_children() {
+fn nested_model_reads_the_children_at_the_end_of_a_complex_path() {
     let (ds, req) = dataset(
         "ex:R sh:targetNode ex:root ; sh:property [ sh:path (ex:p ex:q) ; sh:node ex:S ] . ex:S sh:property [ sh:path ex:name ] .",
         "ex:root ex:p _:a . _:a ex:q _:b . _:b ex:name \"child\" .",
     );
-    let error = ds
-        .forms()
-        .nested_model(&req, &Default::default())
-        .unwrap_err();
-    assert!(error.to_string().contains("complex nested path producer"));
-    let sparkles::forms::NestedRead::Root { root, reason } = ds
-        .forms()
-        .nested_model_or_root(&req, &Default::default())
-        .unwrap()
-    else {
-        panic!("an incomplete child model must not be returned as complete");
-    };
-    assert_eq!(root.fields.len(), 1);
-    assert!(reason.contains("complex nested path producer"));
+    let nested = ds.forms().nested_model(&req, &Default::default()).unwrap();
+    assert_eq!(nested.nested_nodes.len(), 1);
+    let child = &nested.nested_nodes[0];
+    assert_eq!(child.anchors.len(), 1);
+    assert_eq!(child.anchors[0].field, "<http://ex/p>/<http://ex/q>");
+    assert_eq!(child.model.fields[0].values.len(), 1);
+    assert_eq!(nested.templates.len(), 1);
 }
 
 #[test]

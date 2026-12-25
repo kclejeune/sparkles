@@ -150,8 +150,9 @@ preparation units. One unit admits a structural step or 128 lexical bytes, and a
 smaller `QueryOptions::max_memory_bytes` lowers that allowance by dividing its value by
 128. Field views generated again after another declaration joins a shared child use
 the same cumulative allowance. Cancellation or exhaustion refuses the whole model.
-Complex nested paths and matching composite range comparisons refuse before their
-uncontrolled producers run. Visible blank graph names retain the stored `_:label` on
+A sequence, alternative or repeated path is followed over at most 2,048 index rows, and the
+children at its end join the pool ([§4.2](#42-paths)). Matching composite range comparisons
+refuse before their uncontrolled producers run. Visible blank graph names retain the stored `_:label` on
 values, anchors and targets. These graph contexts are read-only. No truncated nested model is returned as complete.
 
 This admission covers layout preparation and adapter-owned traversal and retention.
@@ -309,7 +310,9 @@ type FormModel = {
     label: string; description?: string; group: string | null; order: number | null;
     widget: string; editor?: string; viewer?: string;
     constraints: Record<string, unknown>;   // the constraints the browser checks
-    values: { term: Term; graph: string | null; label?: string }[];
+    values: { term: Term; graph: string | null; label?: string;
+              readOnly?: boolean; reason?: "complex-path" }[];
+    addable?: boolean;          // false: each new value replaces a removed one
   }[];
   other: { predicate: string; values: { term: Term; graph: string | null }[] }[];
   graph: string | null;         // where new values go
@@ -362,9 +365,32 @@ their fields too, under a group named after the referenced shape.
 
 ### 4.2 Paths
 
-A predicate path or an inverse path (`sh:inversePath p`) is editable. Sequence,
-alternative and transitive paths are shown read-only with `reason: "complex-path"`,
-because a change to them has no single triple to write.
+A predicate path or an inverse path (`sh:inversePath p`) is editable. A sequence,
+alternative or repeated path is editable where it names one triple.
+
+The server follows the path from the focus node and keeps the edges it reads, at most 2,048
+index rows. The last steps of the path start at its *sites*, each a node, a predicate and a
+direction. The path names one triple for a value when a single edge of the sites reaches
+the value and leaving out that edge loses this value and no other. Removing the value
+deletes that triple in each graph that holds it. Every other value is read-only with
+`reason: "complex-path"`. In `ex:root ex:broader ex:mid . ex:mid ex:broader ex:top`, the path
+`ex:broader+` names a triple for `ex:top` but none for `ex:mid`, whose triple also leads to
+`ex:top`.
+
+A path with one site takes new values there. With several sites the field has
+`addable: false`, and the new value at position *k* of `add` goes to the site of the removed
+value at position *k* of `remove`, so an alternative keeps its predicate and a sequence its
+intermediate node. New values go to the graph that the target-graph policy gives the site's
+node. An inverse last step takes IRIs only. The protections and graph grants of the caller
+apply to the predicate and graph of the triple that is written.
+
+A change is refused when its removals together would lose a value it does not remove, and
+when the same request writes a triple that the path of another changed field follows. Both
+are saved one after the other. A save checks the values and their sites again under the
+writer lock. The answer is judged on the triples the caller can see. Lists at the end of
+such paths stay read-only, and a path past its allowance lists no values. A field that
+declares `sh:node` edits, adds and removes the children at the end of its path as
+[§2.3.2](#232-nested-list-and-alternative-changes) describes.
 
 ### 4.3 The checks in the browser
 
@@ -534,7 +560,10 @@ redirect to a session branch uses field expectations because the main branch tag
 cannot identify the destination. An unscoped resource form rechecks stale edits on
 the same branch and retains them when another commit changed unrelated fields.
 [Concurrent changes](#27-concurrent-changes) describes conflict resolution.
-Nested values through complex
-paths and the remaining target and query producers belong to items 613 and 615. Strict
-physical reader admission uses the bounded-read preparation work of item 395, and the
-discovery allowance is not a total SHACL heap limit.
+Values of sequence, alternative and repeated paths are edited where the path names one
+triple, as [§4.2](#42-paths) describes, and nested forms open the blank-node children at the
+end of such paths. Target expressions, target filters and SHACL-SPARQL dependencies that
+read the data are followed within the discovery allowance, so checks of shapes that use
+them complete, as [bounded affected-target checks](OUTCOME.md#bounded-affected-target-checks)
+records. Strict physical reader admission uses the bounded-read preparation work of item
+395, and the discovery allowance is not a total SHACL heap limit.

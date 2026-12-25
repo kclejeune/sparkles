@@ -125,8 +125,11 @@ fn a1_the_form_lists_the_fields_in_order_with_groups_and_values() {
     assert_eq!(teams["path"], format!("^<{}>", ex("member")));
     assert_eq!(teams["values"][0]["term"]["value"], ex("core"));
     let complex = field(&m, "Employer name");
-    assert_eq!(complex["editable"], false);
-    assert_eq!(complex["reason"], "complex-path");
+    assert_eq!(complex["editable"], true);
+    assert_eq!(
+        complex["values"][0]["term"],
+        json!({ "type": "literal", "value": "Acme Corp" })
+    );
     // A7: other properties
     assert_eq!(
         m["other"],
@@ -245,7 +248,7 @@ fn a5_a_save_commits_once_and_a_stale_form_gets_the_conflict() {
 }
 
 #[test]
-fn a_save_needs_the_loaded_values_and_refuses_read_only_fields() {
+fn a_save_needs_the_loaded_values_of_every_kind_of_path() {
     let (ds, settings) = dataset();
     let mut c = change("email", vec![], vec![lit("y@example.org")], vec![]);
     c.expect.clear();
@@ -264,8 +267,10 @@ fn a_save_needs_the_loaded_values_and_refuses_read_only_fields() {
         settings,
         ..Default::default()
     };
-    let e = ds.forms().save(&c, &Default::default()).unwrap_err();
-    assert!(e.to_string().contains("complex path"), "{e}");
+    let FormSaved::Conflict(conflicts) = ds.forms().save(&c, &Default::default()).unwrap() else {
+        panic!("the form did not load the stored value of the path");
+    };
+    assert_eq!(conflicts[0].now, vec![lit("Acme Corp")]);
 }
 
 #[test]

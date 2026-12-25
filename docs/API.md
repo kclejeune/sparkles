@@ -13073,12 +13073,14 @@ type FormField = {
   sources: string[];                // the shapes that constrain this path
   values: FormValue[];
   truncated?: boolean;              // more than 200 values, so the field is read-only
+  addable?: boolean;                // false when a change adds no more values than it removes
 };
 type FormValue = {
   term: Term;
   graph: string | null;
   label?: string;
   readOnly?: boolean;
+  reason?: "complex-path";          // no single triple holds this value on the field's path
   items?: FormValue[];              // the members of a list field's rdf:List, in order
 };
 ```
@@ -13118,8 +13120,15 @@ Forms display these graphs read-only. A scoped request still selects an IRI or
 `default`. Graph grants permit edits to the selected graph when the caller can
 read and write it. A restricted view withholds validation results.
 
-A predicate path and an inverse path are editable. Sequence, alternative and repetition
-paths are read-only with `reason: "complex-path"` and show no values. A field is also
+A predicate path and an inverse path are editable. A sequence, alternative or repeated path
+lists its values, and a change to one writes the last triple of the path. That works when
+one triple reaches the value and leaving it out loses no other value. Any other value has
+`readOnly: true` with `reason: "complex-path"`. A path that ends at one node takes new
+values there. A path that ends at several has `addable: false`, and each term of a change's
+`add` takes the place of the term of `remove` at the same position. The field itself is
+read-only with `reason: "complex-path"` when no value can change and none can be added, when
+it has list constraints, or when following the path reads more than 2,048 index rows, which
+also sets `truncated` and lists no values. A field is also
 read-only when its shape has `dash:readOnly true`, when a protection of the caller's grants
 keeps the predicate from writes (`protected`), when new values would go to a graph the
 caller cannot write (`graph`), when it holds more than 200 values (`too-many`), and when
@@ -13158,7 +13167,7 @@ describes. Source shape parsing and dataset prefix metadata share that allowance
 Flat and nested layouts admit at most 64 alternative options and 512 option
 fields per layout. Repeated references count each time. A refusal during source
 or root preparation fails the request. If child expansion alone exceeds its
-allowance or encounters a complex nested path, HTTP returns the already prepared
+allowance, HTTP returns the already prepared
 root with `nested: {refused}` set to the reason. A template is the
 empty form of a new child under a field whose `constraints.node` is its `node`, one
 for each distinct set that the root, the children and the templates declare.
@@ -13199,6 +13208,10 @@ type NodeChange = {
 
 The server checks each change before it writes anything. A field that is not in the form,
 or a literal on an inverse path, is a `400`, because the change could not name its triple.
+On a sequence, alternative or repeated path the same holds for a value without a triple of
+its own, for a new value without a place, for removals that together would change other
+values, and for a second change in the request that writes a triple the path follows. Such
+changes are saved one after the other.
 A blank node may be removed only from a field that declares `sh:node`, and added only as a
 new child that a `nested` entry describes under that field. A label that a field's `add`
 names is always a new child, even when it spells a stored blank node, and the server gives

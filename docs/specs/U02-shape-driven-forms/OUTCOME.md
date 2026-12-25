@@ -39,8 +39,27 @@ After a `412`, an unscoped resource form rechecks its edits against a new
 revision of the same branch. Unrelated changes refresh the ETag, commit and
 preview without discarding edits. Overlapping changes require a choice for each
 affected field, including hidden alternatives. The form never resubmits a write
-automatically. Scoped edits and replacement branches require a reload. Complex nested paths and
-the remaining target producers stay under items 613 and 615.
+automatically. Scoped edits and replacement branches require a reload.
+
+## Values of complex paths
+
+A field with a sequence, alternative or repeated path lists its values and edits the ones
+that one triple holds, as [§4.2](SPEC.md#42-paths) specifies. The library follows the path
+with an allowance of 2,048 index rows, and decides from the edges it read which triple each
+value names and whether the path has one place for new values. The model gains
+`FormValue.reason` and `Field.addable`, which are left out in every other case, so the
+format number stays 1. The same reader supplies the children of `sh:node` fields to the
+nested model, which refused such fields before.
+
+The browser keeps the stored value each input started from. A change to a field that cannot
+grow lists each new value at the position of the value it replaces, and **Add** appears only
+while a place is free. A nested child that another commit removed is not written again when
+it has values behind a complex path, because the steps in between went with it.
+
+Library tests cover each kind of path, replacement by position, shared values, conflicts,
+nested children, the row allowance and the changes that are refused. Vitest covers the
+pairing and the checks of the browser. A mock Playwright test edits a sequence path that
+ends at several resources, and a browser test edits the name of an employer on a real server.
 
 ## Nested library read models
 
@@ -54,8 +73,8 @@ history state, as other historical reads do.
 
 The request shares its preparation allowance across layouts, retained values, frontier
 entries and repeated declarations. Node, field, anchor and depth limits refuse the
-whole result. Complex nested paths and matching composite bound comparisons refuse
-before uncontrolled producer work. The [design](SPEC.md#231-nested-read-models-in-the-rust-library)
+whole result. Matching composite bound comparisons refuse before uncontrolled producer
+work. The [design](SPEC.md#231-nested-read-models-in-the-rust-library)
 records the finite limits. Source parsing and prefix metadata now share the allowance. The physical reader
 shares the request budget with permission masks, retained history and nested work.
 Controlled key lookups preserve stored blank identities for child and conflict checks.

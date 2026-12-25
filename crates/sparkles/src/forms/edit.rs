@@ -6,6 +6,8 @@
 //! such anchors from the root, and a save checks those anchors again under the writer
 //! lock. New children take labels that no stored node has, so a client's label can never
 //! alias a stored node.
+//!
+//! A field with a complex path writes the last triple of the path ([`paths`]).
 
 use super::*;
 use crate::store::WriteTxn;
@@ -39,6 +41,9 @@ pub struct NodeChange {
     pub expect: BTreeMap<String, Vec<Term>>,
 }
 
+/// Where the values of a changed field are stored, which a save compares with its plan.
+type Signature = Vec<(String, Option<String>)>;
+
 /// One quad a change deletes or inserts.
 #[derive(Clone, Debug)]
 pub(super) struct Op {
@@ -54,6 +59,8 @@ struct Changed {
     id: String,
     path: FieldPath,
     list: bool,
+    /// the graph new values of the node go to, as planned
+    target: Option<String>,
 }
 
 /// A visible edge from a parent to an existing nested node that a change relies on.
@@ -422,6 +429,16 @@ struct Acc {
     changed: Vec<Changed>,
     removed: Vec<Term>,
     fresh: usize,
+    /// the changed fields with a complex path
+    traced: Vec<Traced>,
+}
+
+/// What a changed field with a complex path read, and its own operations in [`Acc`].
+struct Traced {
+    name: String,
+    slots: BTreeSet<String>,
+    del: std::ops::Range<usize>,
+    ins: std::ops::Range<usize>,
 }
 
 impl Acc {
@@ -429,6 +446,42 @@ impl Acc {
         let t = Term::BlankNode(BlankNode::new_unchecked(format!("{FRESH}{}", self.fresh)));
         self.fresh += 1;
         t
+    }
+
+    /// Refuse a change that writes an edge the path of another of its fields follows.
+    /// The values of that field would then come from a state its plan did not read.
+    fn check_traced(&self, limits: &Limits) -> Result<()> {
+        for field in &self.traced {
+            let others = |own: &std::ops::Range<usize>, i: usize| !own.contains(&i);
+            for quad in self
+                .del
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| others(&field.del, *i))
+                .chain(
+                    self.ins
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| others(&field.ins, *i)),
+                )
+                .map(|(_, quad)| quad)
+            {
+                limits.unit()?;
+                if paths::edge_keys(quad)
+                    .iter()
+                    .any(|key| field.slots.contains(key))
+                {
+                    return Err(Error::invalid(format!(
+                        "field {} follows <{}> on {}, which the same change writes: save the \
+                         two changes one after the other",
+                        field.name,
+                        quad.predicate.as_str(),
+                        quad.subject
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -501,6 +554,7 @@ impl Built {
             n.built
                 .plan_fields(changes, i, &nodes, change, track, &mut acc)?;
         }
+        acc.check_traced(&self.limits)?;
         // the removed children's own quads, when nothing else refers to them
         let mut edges = Vec::new();
         if !acc.removed.is_empty() {
@@ -665,10 +719,10 @@ impl Built {
                     .ok_or_else(|| {
                         Error::invalid(format!("nested: no field {} on {}", e.field, parent.term))
                     })?;
-                if f.constraints.node.is_empty() || f.path.predicate().is_none() {
+                if f.constraints.node.is_empty() {
                     return Err(Error::invalid(format!(
-                        "nested: field {} declares no sh:node on a predicate or inverse path, \
-                         so its values are not nested forms",
+                        "nested: field {} declares no sh:node, so its values are not nested \
+                         forms",
                         e.field
                     )));
                 }
@@ -677,10 +731,24 @@ impl Built {
                     None => &change.changes,
                     Some(pe) => &change.nested[pe].changes,
                 };
-                let is_new = parent_changes
+                let added = parent_changes
                     .iter()
-                    .any(|c| c.field == e.field && c.add.contains(&child_term));
-                if is_new {
+                    .find(|c| c.field == e.field && c.add.contains(&child_term));
+                if let Some(added) = added {
+                    // the child's values go to the graph of the edge that reaches it
+                    let target = match &f.path {
+                        FieldPath::Complex(path) => {
+                            let read = parent.built.read()?;
+                            let found =
+                                read.follow_all(&parent.term, path, parent.built.placement())?;
+                            let k = added.add.iter().position(|v| *v == child_term);
+                            let site = found.place(added, k.unwrap_or(0)).map_err(|why| {
+                                Error::invalid(format!("field {}: {why}", e.field))
+                            })?;
+                            found.sites[site].target.clone()
+                        }
+                        _ => parent.built.target.clone(),
+                    };
                     let shapes: Vec<usize> = f
                         .constraints
                         .node
@@ -691,10 +759,7 @@ impl Built {
                         "{FRESH}c{}",
                         nodes.len()
                     )));
-                    let built =
-                        parent
-                            .built
-                            .fresh_child(&term, &shapes, parent.built.target.clone())?;
+                    let built = parent.built.fresh_child(&term, &shapes, target)?;
                     nodes.push(Node {
                         term,
                         built: Owner::Child(Box::new(built)),
@@ -713,7 +778,11 @@ impl Built {
                     )));
                 }
                 // the child must be a visible value of the parent's field now
-                let values = parent.built.read()?.values(&parent.term, &f.path)?;
+                let values = parent.built.read()?.all_values(
+                    &parent.term,
+                    &f.path,
+                    parent.built.placement(),
+                )?;
                 let anchor_graph = values
                     .iter()
                     .find(|v| v.term == child_term)
@@ -835,11 +904,10 @@ impl Built {
                     c.field
                 )));
             }
-            if matches!(f.path, FieldPath::Complex(_)) {
-                return Err(Error::invalid(format!(
-                    "field {}{on} has a complex path, which a form cannot change",
-                    c.field
-                )));
+            if let FieldPath::Complex(path) = &f.path {
+                self.plan_path(c, f, path, &read, me, nodes, change, track, acc)?;
+                self.push_changed(c, f, node, acc)?;
+                continue;
             }
             if self.protected(f, target.as_ref()) {
                 return Err(Error::NotPermitted(format!(
@@ -1006,26 +1074,7 @@ impl Built {
             for v in &c.add {
                 let value = match v {
                     Term::BlankNode(b) => {
-                        // a new child that a nested entry of this field describes
-                        let child = nodes.iter().find(|n| {
-                            n.new
-                                && n.label.as_ref() == Some(b)
-                                && n.entry.is_some_and(|e| {
-                                    change.nested[e].field == c.field
-                                        && change.nested[e].parent == node.label
-                                })
-                        });
-                        match child {
-                            Some(n) if nested_field && !inverse => n.term.clone(),
-                            _ => {
-                                return Err(Error::invalid(format!(
-                                    "field {}{on}: the blank node _:{} in add must be a new \
-                                     nested node that nested describes under this field",
-                                    c.field,
-                                    b.as_str()
-                                )));
-                            }
-                        }
+                        new_child(b, c, node, nodes, change, nested_field && !inverse, &on)?
                     }
                     v => v.clone(),
                 };
@@ -1044,24 +1093,179 @@ impl Built {
                     acc.touched.push(v.clone());
                 }
             }
-            if !acc
+            self.push_changed(c, f, node, acc)?;
+        }
+        Ok(())
+    }
+
+    /// Record a changed field of an existing node for the checks of a save.
+    fn push_changed(
+        &self,
+        c: &FieldChange,
+        f: &FormField,
+        node: &Node<'_>,
+        acc: &mut Acc,
+    ) -> Result<()> {
+        if node.new
+            || acc
                 .changed
                 .iter()
-                .any(|x| x.id == c.field && x.focus == *focus)
-                && !node.new
-            {
-                let prep = &self.limits.read;
-                let mut held = self.limits.held.borrow_mut();
-                Buffer::reserve_in(&mut acc.changed, 1, &mut held)?;
-                acc.changed.push(Changed {
-                    focus: copy_term(focus, &mut held)?,
-                    node: copy_label(node.label.as_ref(), &mut held)?,
-                    id: prep.copy_string(&c.field, &mut held)?,
-                    path: copy_path(&f.path, &mut held)?,
-                    list: is_list,
-                });
+                .any(|x| x.id == c.field && x.focus == self.focus)
+        {
+            return Ok(());
+        }
+        let prep = &self.limits.read;
+        let mut held = self.limits.held.borrow_mut();
+        Buffer::reserve_in(&mut acc.changed, 1, &mut held)?;
+        let target = self
+            .target
+            .as_deref()
+            .map(|g| prep.copy_string(g, &mut held))
+            .transpose()?;
+        acc.changed.push(Changed {
+            focus: copy_term(&self.focus, &mut held)?,
+            node: copy_label(node.label.as_ref(), &mut held)?,
+            id: prep.copy_string(&c.field, &mut held)?,
+            path: copy_path(&f.path, &mut held)?,
+            list: f.constraints.list.is_some(),
+            target,
+        });
+        Ok(())
+    }
+
+    /// Plan the change of a field with a complex path: each removed value loses the one
+    /// triple the path names for it, and each new value gets a triple at the path's only
+    /// site, or at the site of the value it takes the place of.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_path(
+        &self,
+        c: &FieldChange,
+        f: &FormField,
+        path: &sparkles_shacl::PropertyPath,
+        read: &Reader<'_>,
+        me: usize,
+        nodes: &[Node<'_>],
+        change: &FormChange,
+        track: bool,
+        acc: &mut Acc,
+    ) -> Result<()> {
+        let node = &nodes[me];
+        let on = match &node.label {
+            None => String::new(),
+            Some(l) => format!(" of _:{}", l.as_str()),
+        };
+        let name = format!("{}{on}", c.field);
+        if c.list.is_some() || f.constraints.list.is_some() {
+            return Err(Error::invalid(format!(
+                "field {name} has a list at the end of a complex path, which a form cannot \
+                 change"
+            )));
+        }
+        if acc.traced.iter().any(|t| t.name == name) {
+            return Err(Error::invalid(format!("field {name} is changed twice")));
+        }
+        let mut found = read.follow_all(&self.focus, path, self.placement())?;
+        let slots = found.slots(read, &self.focus)?;
+        let (del, ins) = (acc.del.len(), acc.ins.len());
+        let permitted = |predicate: &NamedNode, graph: Option<&str>| match self
+            .edge_blocked(predicate, graph)
+        {
+            None => Ok(()),
+            Some("protected") => Err(Error::NotPermitted(format!(
+                "your access protects <{}>, which field {name} writes",
+                predicate.as_str()
+            ))),
+            Some(_) => Err(Error::NotPermitted(format!(
+                "field {name} writes to {}, which you cannot write",
+                graph.map_or("the default graph".into(), |g| format!("<{g}>"))
+            ))),
+        };
+        let mut removed = Vec::new();
+        for v in &c.remove {
+            if let Term::BlankNode(b) = v {
+                if f.constraints.node.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "field {name}: a blank node cannot be named in a change"
+                    )));
+                }
+                if nodes.iter().any(|n| !n.new && n.label.as_ref() == Some(b)) {
+                    return Err(Error::invalid(format!(
+                        "the change removes the nested node _:{} and also changes it",
+                        b.as_str()
+                    )));
+                }
+            }
+            let rows: Vec<usize> = (0..found.values.len())
+                .filter(|&i| found.values[i].value.term == *v)
+                .collect();
+            for &i in &rows {
+                let row = &found.values[i];
+                let Some(site) = row.site.map(|s| &found.sites[s]) else {
+                    return Err(Error::invalid(format!(
+                        "field {name}: the path does not name one triple for {v}, so a form \
+                         cannot remove it"
+                    )));
+                };
+                let graph = row.value.graph.as_deref();
+                permitted(&site.predicate, graph)?;
+                let q = site_quad(site, v, graph, &name)?;
+                if track {
+                    let subject = q.subject.clone().into();
+                    self.change_quad(&mut acc.quads, &subject, &q.predicate, &q.object, graph)?;
+                }
+                acc.del.push(q);
+                acc.touched.push(site.node.clone());
+            }
+            match v {
+                Term::NamedNode(_) => acc.touched.push(v.clone()),
+                Term::BlankNode(_) if !rows.is_empty() => {
+                    let mut held = self.limits.held.borrow_mut();
+                    Buffer::reserve_in(&mut acc.removed, 1, &mut held)?;
+                    acc.removed.push(copy_term(v, &mut held)?);
+                }
+                _ => {}
+            }
+            removed.extend(rows);
+        }
+        let mut kept = Vec::new();
+        for (k, v) in c.add.iter().enumerate() {
+            let at = found
+                .place(c, k)
+                .map_err(|why| Error::invalid(format!("field {name}: {why}")))?;
+            kept.push(at);
+            let site = &found.sites[at];
+            let target = site.target.as_deref();
+            permitted(&site.predicate, target)?;
+            let value = match v {
+                Term::BlankNode(b) => {
+                    let nested = !f.constraints.node.is_empty() && !site.inverse;
+                    new_child(b, c, node, nodes, change, nested, &on)?
+                }
+                v => v.clone(),
+            };
+            let q = site_quad(site, &value, target, &name)?;
+            if track {
+                let subject = q.subject.clone().into();
+                self.change_quad(&mut acc.quads, &subject, &q.predicate, &q.object, target)?;
+            }
+            acc.ins.push(q);
+            acc.touched.push(site.node.clone());
+            if let Term::NamedNode(_) = v {
+                acc.touched.push(v.clone());
             }
         }
+        if !found.without(&self.limits, &removed, &kept)? {
+            return Err(Error::invalid(format!(
+                "field {name}: removing these values together would change other values of \
+                 the path, so remove them one after the other"
+            )));
+        }
+        acc.traced.push(Traced {
+            name,
+            slots,
+            del: del..acc.del.len(),
+            ins: ins..acc.ins.len(),
+        });
         Ok(())
     }
 
@@ -1108,6 +1312,123 @@ impl Built {
             graph_name(graph),
         ));
         Ok(())
+    }
+}
+
+/// The new nested child that the blank node `b` in the `add` of `c` names.
+fn new_child(
+    b: &BlankNode,
+    c: &FieldChange,
+    parent: &Node<'_>,
+    nodes: &[Node<'_>],
+    change: &FormChange,
+    allowed: bool,
+    on: &str,
+) -> Result<Term> {
+    nodes
+        .iter()
+        .find(|n| {
+            allowed
+                && n.new
+                && n.label.as_ref() == Some(b)
+                && n.entry.is_some_and(|e| {
+                    change.nested[e].field == c.field && change.nested[e].parent == parent.label
+                })
+        })
+        .map(|n| n.term.clone())
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "field {}{on}: the blank node _:{} in add must be a new nested node that \
+                 nested describes under this field",
+                c.field,
+                b.as_str()
+            ))
+        })
+}
+
+/// The quad of one value of a complex path at a site.
+fn site_quad(site: &paths::Site, v: &Term, graph: Option<&str>, name: &str) -> Result<Quad> {
+    let (subject, object) = if site.inverse {
+        let Term::NamedNode(s) = v else {
+            return Err(Error::invalid(format!(
+                "field {name} ends with an inverse step: its values are IRIs"
+            )));
+        };
+        (s.clone().into(), site.node.clone())
+    } else {
+        (subject_of(&site.node)?, v.clone())
+    };
+    Ok(Quad::new(
+        subject,
+        site.predicate.clone(),
+        object,
+        graph_name(graph),
+    ))
+}
+
+impl paths::PathValues {
+    /// The site of the `k`th added value of a change: the only site of the path, or that
+    /// of the value it takes the place of.
+    fn place(&self, change: &FieldChange, k: usize) -> std::result::Result<usize, String> {
+        if let Some(open) = self.open {
+            return Ok(open);
+        }
+        let Some(old) = change.remove.get(k) else {
+            return Err(
+                "the path does not end at one node, so a new value has to take the place of a \
+                 value that the change removes"
+                    .into(),
+            );
+        };
+        self.values
+            .iter()
+            .find(|v| v.value.term == *old)
+            .and_then(|v| v.site)
+            .ok_or_else(|| {
+                format!("the path does not name one triple for {old}, so a form cannot replace it")
+            })
+    }
+}
+
+impl Reader<'_> {
+    /// The values of any path at `focus`, with their graphs.
+    fn all_values(
+        &self,
+        focus: &Term,
+        path: &FieldPath,
+        placement: Placement<'_>,
+    ) -> Result<Vec<FormValue>> {
+        match path {
+            FieldPath::Complex(path) => Ok(self
+                .follow_all(focus, path, placement)?
+                .values
+                .into_iter()
+                .map(|v| v.value)
+                .collect()),
+            path => self.values(focus, path),
+        }
+    }
+
+    /// The values of a changed field, and what its plan relies on besides them.
+    fn placed_values(
+        &self,
+        c: &Changed,
+        policy: &str,
+        held: &mut Reservation,
+    ) -> Result<(Vec<FormValue>, Signature)> {
+        if let FieldPath::Complex(path) = &c.path {
+            let placement = Placement {
+                policy,
+                target: c.target.as_deref(),
+            };
+            let found = self.follow_all(&c.focus, path, placement)?;
+            let signature = found.signature(self, held)?;
+            let values = found.values.into_iter().map(|v| v.value).collect();
+            return Ok((values, signature));
+        }
+        let values = self.values(&c.focus, &c.path)?;
+        let signature = placed(&values, &self.limits.read, held)?;
+        Ok((values, signature))
     }
 }
 
@@ -1218,10 +1539,19 @@ fn copy_term(term: &Term, held: &mut Reservation) -> Result<Term> {
 }
 
 fn copy_path(path: &FieldPath, held: &mut Reservation) -> Result<FieldPath> {
-    let predicate = path
-        .predicate()
-        .ok_or_else(|| Error::invalid("complex path in form change"))?;
-    held.grow_by(predicate.as_str().len() as u64)?;
+    match path {
+        FieldPath::Predicate(p) | FieldPath::Inverse(p) => {
+            held.grow_by(p.as_str().len() as u64)?;
+        }
+        FieldPath::Complex(path) => {
+            let mut names = Vec::new();
+            paths::predicates(path, &mut names);
+            for name in names {
+                // the predicate and the steps around it
+                held.grow_by((name.as_str().len() + 128) as u64)?;
+            }
+        }
+    }
     Ok(path.clone())
 }
 
@@ -1303,7 +1633,7 @@ impl Guard {
                 want.dedup();
             }
             let _inputs = read.comparison();
-            let planned = placed(&read.values(&c.focus, &c.path)?, prep, &mut held)?;
+            let (_, planned) = read.placed_values(&c, &built.target_policy, &mut held)?;
             checks.push(Check {
                 changed: c,
                 want,
@@ -1360,7 +1690,15 @@ impl Guard {
         let mut stale = false;
         for a in &self.anchors {
             let _inputs = read.comparison();
-            let values = read.values(&a.parent, &a.path)?;
+            // only the values matter here, so the graphs of the sites do not
+            let values = read.all_values(
+                &a.parent,
+                &a.path,
+                Placement {
+                    policy: "default",
+                    target: None,
+                },
+            )?;
             // a child's new values go to a graph that its type or its edge decides
             if let Some(edge) = values.iter().find(|v| v.term == a.child) {
                 let (target, _) = super::nested::child_target(
@@ -1392,13 +1730,13 @@ impl Guard {
         }
         for c in &self.checks {
             let _inputs = read.comparison();
-            let values = read.values(&c.changed.focus, &c.changed.path)?;
+            let mut scratch = prep.reserve(0)?;
+            let (values, placed) = read.placed_values(&c.changed, &self.policy, &mut scratch)?;
             let now = keys(&read, &values, c.changed.list)?;
             if !now.rows.iter().map(|row| &row.0).eq(&c.want) {
                 push_conflict(&mut out, &c.changed.id, c.changed.node.as_ref(), &now, prep)?;
             } else {
-                let mut scratch = prep.reserve(0)?;
-                stale |= placed(&values, prep, &mut scratch)? != c.planned;
+                stale |= placed != c.planned;
             }
         }
         if out.is_empty() && !stale {
@@ -1436,6 +1774,7 @@ fn c29_conflict_keys_admit_clones_and_rendering_before_allocating() {
         graph: None,
         label: None,
         read_only: false,
+        reason: None,
         items: None,
     }];
     let (result, largest, _) = super::model_allocations::measured(|| keys(&read, &values, false));
@@ -1471,6 +1810,7 @@ fn c29_conflict_copy_outlives_the_comparison_reader() {
                 id: "p".into(),
                 path: FieldPath::Predicate(NamedNode::new_unchecked("urn:p")),
                 list: false,
+                target: None,
             },
             want: vec![],
             planned: vec![],

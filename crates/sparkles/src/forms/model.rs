@@ -54,6 +54,11 @@ pub use nested::{
     NestedFormModel, NestedNode, NestedRead, NestedTemplate,
 };
 
+#[path = "paths.rs"]
+mod paths;
+pub use paths::MAX_PATH_ROWS;
+use paths::Placement;
+
 #[path = "edit.rs"]
 mod edit;
 use edit::{Guard, Plan};
@@ -142,9 +147,14 @@ pub struct FormValue {
     pub graph: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// the caller cannot write the graph that holds it
+    /// the caller cannot write the graph that holds it, or `reason` says why no change
+    /// can name it
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "readOnly")]
     pub read_only: bool,
+    /// `complex-path`: the field's path reaches the value over more than one triple, or
+    /// the triple that reaches it also leads to another value
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
     /// the members of an `rdf:List` value of a list field, in order (`None`: not a list
     /// field, or the value is not a well-formed list)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,9 +196,15 @@ pub struct Field {
     /// the property shapes the field applies
     pub sources: Vec<String>,
     pub values: Vec<FormValue>,
-    /// the field holds more values than [`MAX_FIELD_VALUES`]
+    /// the field holds more values than [`MAX_FIELD_VALUES`], or its path reads more than
+    /// [`MAX_PATH_ROWS`] index rows and lists none
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Whether a change may add more values than it removes. A complex path that ends at
+    /// several nodes has no single place for a new value, so each added value takes the
+    /// place of the removed value at the same position.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub addable: bool,
 }
 
 /// The values of a predicate no property shape covers.
@@ -234,6 +250,8 @@ pub struct FieldChange {
     /// the field's id
     pub field: String,
     pub remove: Vec<Term>,
+    /// the new values. In a field that is not [`addable`](Field::addable), each takes the
+    /// place of the value of `remove` at the same position.
     pub add: Vec<Term>,
     /// a list field (SHACL 1.2 list constraints): the members its `rdf:List` value takes,
     /// replacing the stored list; `remove` and `add` stay empty
@@ -1157,11 +1175,23 @@ impl Built {
             if let Some(preparation) = &self.limits.preparation {
                 preparation.field()?;
             }
-            let mut values = read.values(&self.focus, &f.path)?;
-            let truncated = values.len() > MAX_FIELD_VALUES;
-            values.truncate(MAX_FIELD_VALUES);
+            let complex = match &f.path {
+                FieldPath::Complex(path) => Some(self.path_field(&read, f, path)?),
+                _ => None,
+            };
+            let (mut values, truncated, addable, blocked) = match complex {
+                Some(field) => field,
+                None => {
+                    let mut values = read.values(&self.focus, &f.path)?;
+                    let truncated = values.len() > MAX_FIELD_VALUES;
+                    values.truncate(MAX_FIELD_VALUES);
+                    for v in &mut values {
+                        v.read_only = !self.writable_graph(v.graph.as_deref());
+                    }
+                    (values, truncated, true, None)
+                }
+            };
             for v in &mut values {
-                v.read_only = !self.writable_graph(v.graph.as_deref());
                 if let Term::NamedNode(n) = &v.term {
                     v.label = read.label(n, lang)?;
                 }
@@ -1189,8 +1219,11 @@ impl Built {
                 Some("state")
             } else if f.read_only {
                 Some("readOnly")
+            } else if blocked.is_some() {
+                blocked
             } else if matches!(f.path, FieldPath::Complex(_)) {
-                Some("complex-path")
+                // each value and the site of new ones decided for themselves
+                truncated.then_some("too-many")
             } else if !list_ok {
                 Some("list")
             } else if self.protected(f, target_term.as_ref()) {
@@ -1237,6 +1270,7 @@ impl Built {
                     .collect(),
                 values,
                 truncated,
+                addable,
             });
         }
         // by group order (ungrouped first), then by sh:order, then by label
@@ -1387,20 +1421,95 @@ impl Built {
     /// Whether the view hides the field's predicate from reads in the graph new values go
     /// to, by a protection that names predicates and graphs only.
     fn hidden(&self, f: &FormField, target: Option<&Term>) -> bool {
-        let (Some(p), Some(rules)) = (
-            f.path.predicate(),
-            self.access.as_ref().and_then(|a| a.triples.as_ref()),
-        ) else {
+        let Some(rules) = self.access.as_ref().and_then(|a| a.triples.as_ref()) else {
             return false;
         };
+        // a complex path shows nothing of a predicate it only passes through either
+        let mut names = Vec::new();
+        match &f.path {
+            FieldPath::Predicate(p) | FieldPath::Inverse(p) => names.push(p),
+            FieldPath::Complex(path) => paths::predicates(path, &mut names),
+        }
         rules.rules.iter().any(|r| {
             !r.read.is_all()
                 && r.protection.classes.is_none()
                 && r.protection.pattern.is_none()
-                && r.protection.covers_predicate(p.as_str())
+                && names
+                    .iter()
+                    .any(|p| r.protection.covers_predicate(p.as_str()))
                 && r.protection.covers_graph(target)
                 && !r.read.allows(target)
         })
+    }
+
+    /// The values of a field with a complex path, whether there are more than the model
+    /// lists, whether a change may add values without removing others, and why the field
+    /// is read-only when neither its values nor a new one can be written.
+    #[allow(clippy::type_complexity)]
+    fn path_field(
+        &self,
+        read: &Reader<'_>,
+        f: &FormField,
+        path: &sparkles_shacl::PropertyPath,
+    ) -> Result<(Vec<FormValue>, bool, bool, Option<&'static str>)> {
+        let Some(found) = read.follow(&self.focus, path, self.placement())? else {
+            return Ok((Vec::new(), true, false, Some("complex-path")));
+        };
+        // a list has cells of its own, which one triple does not replace
+        let list = f.constraints.list.is_some();
+        let named = !list && found.values.iter().any(|v| v.site.is_some());
+        let site = found.open.filter(|_| !list).map(|i| &found.sites[i]);
+        let addable = site.is_some_and(|s| self.site_blocked(s).is_none());
+        let mut values = Vec::new();
+        let mut blocked = site.and_then(|s| self.site_blocked(s));
+        for v in found.values {
+            let mut value = v.value;
+            match v.site.filter(|_| !list).map(|i| &found.sites[i]) {
+                None => {
+                    value.read_only = true;
+                    value.reason = Some("complex-path");
+                }
+                Some(site) => {
+                    let why = self
+                        .site_blocked(site)
+                        .or_else(|| self.edge_blocked(&site.predicate, value.graph.as_deref()));
+                    value.read_only = why.is_some();
+                    blocked = blocked.or(why);
+                }
+            }
+            values.push(value);
+        }
+        let reason = if site.is_none() && !named {
+            Some("complex-path")
+        } else if addable || values.iter().any(|v| !v.read_only) {
+            None
+        } else {
+            blocked
+        };
+        let truncated = values.len() > MAX_FIELD_VALUES;
+        values.truncate(MAX_FIELD_VALUES);
+        Ok((values, truncated, addable, reason))
+    }
+
+    fn placement(&self) -> Placement<'_> {
+        Placement {
+            policy: &self.target_policy,
+            target: self.target.as_deref(),
+        }
+    }
+
+    /// Why the caller cannot write new values at a site of a complex path.
+    fn site_blocked(&self, site: &paths::Site) -> Option<&'static str> {
+        self.edge_blocked(&site.predicate, site.target.as_deref())
+    }
+
+    /// Why the caller cannot write triples of a predicate in a graph.
+    fn edge_blocked(&self, predicate: &NamedNode, graph: Option<&str>) -> Option<&'static str> {
+        if self.protects(predicate, graph.map(graph_term).as_ref()) {
+            Some("protected")
+        } else {
+            (!self.writable_graph(graph)).then_some("graph")
+        }
     }
 
     /// Whether the write view's protections keep the caller from writing the field's
@@ -1408,10 +1517,11 @@ impl Built {
     /// and graphs alone count here: one scoped by classes or a pattern depends on the
     /// data, and the write itself enforces it.
     fn protected(&self, f: &FormField, target: Option<&Term>) -> bool {
-        let (Some(p), Some(rules)) = (
-            f.path.predicate(),
-            self.write_access.as_ref().and_then(|a| a.triples.as_ref()),
-        ) else {
+        f.path.predicate().is_some_and(|p| self.protects(p, target))
+    }
+
+    fn protects(&self, p: &NamedNode, target: Option<&Term>) -> bool {
+        let Some(rules) = self.write_access.as_ref().and_then(|a| a.triples.as_ref()) else {
             return false;
         };
         rules.rules.iter().any(|r| {
@@ -1968,7 +2078,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The values of a predicate or inverse path at `focus`, with their graphs, in a
-    /// stable order. A complex path has none here.
+    /// stable order. A complex path has none here: [`follow`](Self::follow) reads it.
     fn values(&self, focus: &Term, path: &FieldPath) -> Result<Vec<FormValue>> {
         let (Some(f), Some(p)) = (
             self.lookup_term(focus)?,
@@ -2002,6 +2112,7 @@ impl<'a> Reader<'a> {
                 graph,
                 label: None,
                 read_only: false,
+                reason: None,
                 items: None,
             })?;
         }
@@ -2174,6 +2285,7 @@ impl<'a> Reader<'a> {
                 graph,
                 label: None,
                 read_only: true,
+                reason: None,
                 items: None,
             });
         }
