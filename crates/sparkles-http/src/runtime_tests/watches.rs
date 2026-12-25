@@ -83,6 +83,20 @@ name = "pat"
 password = "{}"
 datasets = {{ pds = "read", cds = "read" }}
 
+# reads every graph and writes one
+[[users]]
+name = "wendy"
+password = "{}"
+
+[[users.grants]]
+dataset = "ds"
+level = "read"
+
+[[users.grants]]
+dataset = "ds"
+level = "write"
+graphs = ["urn:g:onto"]
+
 [roles.readers]
 datasets = {{ ds = "read" }}
 
@@ -111,6 +125,7 @@ classes = ["urn:Secret"]
         h("erin-pw"),
         h("rita-pw"),
         h("pat-pw"),
+        h("wendy-pw"),
     )
 }
 
@@ -227,6 +242,11 @@ impl Srv {
     }
 
     async fn update_in(&self, ds: &str, user: &str, branch: &str, u: &str) {
+        let s = self.try_update(ds, user, branch, u).await;
+        assert!(s.is_success(), "update {u}: {s}");
+    }
+
+    async fn try_update(&self, ds: &str, user: &str, branch: &str, u: &str) -> StatusCode {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/{ds}/update?branch={branch}"))
@@ -235,8 +255,7 @@ impl Srv {
             .header("content-type", "application/sparql-update")
             .body(Body::from(u.to_string()))
             .unwrap();
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        assert!(res.status().is_success(), "update {u}: {}", res.status());
+        self.app.clone().oneshot(req).await.unwrap().status()
     }
 
     async fn watch(&self, user: &str, body: J) -> J {
@@ -733,6 +752,32 @@ async fn an_inferred_watch_follows_the_kept_classification() {
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(v["code"], "watch-unsupported-scope", "{v}");
+}
+
+/// A grant that writes only some graphs restricts no read, so its owner follows the kept
+/// classification like any other reader of the whole dataset.
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn limited_writes_do_not_refuse_the_inferred_scope() {
+    let mut s = server();
+    pets(&s).await;
+    classify_pets(&s).await;
+    let w = s
+        .watch(
+            "wendy",
+            json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": "inferred"}),
+        )
+        .await;
+    let id = w["id"].as_str().unwrap().to_string();
+    // the grant writes its graph and refuses another
+    s.update("wendy", "main", &label("urn:Rock", "Rock")).await;
+    let other = "INSERT DATA { <urn:a> <urn:p> 1 }";
+    let st = s.try_update("ds", "wendy", "main", other).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let m = s.matched("wendy", &id).await;
+    assert_eq!(commits(&m), vec![s.head()]);
+    assert_eq!(m[0]["inferred"], true);
 }
 
 /// Put a kept classification of a newer release where this one reads the first slot.

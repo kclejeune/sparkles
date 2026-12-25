@@ -95,11 +95,12 @@ pub fn sight(
     if p.level(&main.name).is_none() {
         return Err(Blind::Unreadable);
     }
+    // a view that limits only writes reads everything
+    let queries_everything = p.can_at(&main.name, Endpoint::Query, Level::Read)
+        && p.view(&main.name, Endpoint::Query)
+            .is_none_or(|v| v.reads_everything());
     let Some(v) = p.view(&main.name, Endpoint::Diff) else {
-        return Ok(Sight::of_everything(
-            p.can_at(&main.name, Endpoint::Query, Level::Read)
-                && p.view(&main.name, Endpoint::Query).is_none(),
-        ));
+        return Ok(Sight::of_everything(queries_everything));
     };
     let term = graph_term(graph);
     if !v.settled().readable(term.as_ref()) {
@@ -113,7 +114,7 @@ pub fn sight(
     Ok(Sight {
         rules: v.triples.clone().filter(|_| key.is_some()),
         view: key.map(|k| crate::resources::recipe::hash(k.as_bytes())),
-        everything: false,
+        everything: queries_everything && v.reads_everything(),
     })
 }
 
