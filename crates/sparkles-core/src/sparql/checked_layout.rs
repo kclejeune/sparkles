@@ -239,11 +239,11 @@ impl<'a> Layout<'a> {
                 max: None,
             } => {
                 self.slots::<P>(2)?;
-                for _ in 0..2 {
-                    self.slots::<P>(1)?;
-                    self.connected_path(inner)?;
-                }
-                Ok(())
+                // Both copies have one layout. Measure it once, as nested ranges double it.
+                let start = self.bytes;
+                self.slots::<P>(1)?;
+                self.connected_path(inner)?;
+                self.add(usize::try_from(self.bytes - start).unwrap_or(usize::MAX))
             }
             P::Reverse(inner)
             | P::ZeroOrMore(inner)

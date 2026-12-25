@@ -2642,9 +2642,11 @@ fn prepare_query_input_policy(
     } else {
         &pattern
     };
-    let planned = rdfs::apply(&ctx, input, &opts.initial_bindings);
+    let (planned, rewrite_charge) = rdfs::apply(&ctx, input, &opts.initial_bindings)?;
     ioacct::mark("plan");
     let node = planner.plan(&planned, &ActiveGraph::Default, Vec::new())?;
+    drop(planned);
+    drop(rewrite_charge);
     ctx.release_variable_index();
     // the count of the parsed query bounds the plan, and this makes it true of the plan
     let plan_depth = depth::check_plan(node.depth())?;
@@ -2995,8 +2997,10 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
             },
             _ => pattern,
         };
-        let pattern = rdfs::apply(&ctx, &pattern, &opts.initial_bindings);
-        let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;
+        let (planned, rewrite_charge) = rdfs::apply(&ctx, &pattern, &opts.initial_bindings)?;
+        let node = planner.plan(&planned, &ActiveGraph::Default, Vec::new())?;
+        drop(planned);
+        drop(rewrite_charge);
         depth::check_plan(node.depth())?;
         let mut info = exec::try_describe(&ctx, &node)?;
         if let Some(a) = &ctx.reasoning {

@@ -42,6 +42,7 @@ mod explain;
 pub use explain::{AssertedResolver, SchemaLeaves, WorkspaceResolver};
 
 use super::cache::{Atom, Footprint, Graphs, Pin};
+use super::checked_layout::Layout;
 use super::ctx::{Charge, Ctx};
 use crate::error::Result;
 use crate::id::Id;
@@ -973,6 +974,7 @@ pub(super) fn virtual_link<'a>(
         n: Cell::new(0),
         calls: ctx.extensions.as_deref(),
         used_vars,
+        budget: None,
     };
     let s = TermPattern::Variable(a.clone());
     let o = TermPattern::Variable(b.clone());
@@ -1168,40 +1170,48 @@ impl RdfsSchema {
 /// The query pattern with RDFS on read applied, when the context has a schema.
 /// `initial_bindings` names are reserved so freshly generated variables never collide with
 /// externally bound variables.
-pub(crate) fn apply<'a>(
-    ctx: &Ctx,
+///
+/// The returned charge holds the storage of the rewritten property paths. The caller keeps
+/// it until the planner has consumed the algebra.
+pub(crate) fn apply<'a, 'c>(
+    ctx: &'c Ctx,
     gp: &'a GraphPattern,
     initial_bindings: &[(String, Term)],
-) -> Cow<'a, GraphPattern> {
-    match ctx.rdfs.as_deref() {
-        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(
-            gp,
-            s,
-            ctx.extensions.as_deref(),
-            initial_bindings
-                .iter()
-                .map(|(name, _)| name.trim_start_matches(['?', '$'])),
-        )),
-        _ => Cow::Borrowed(gp),
-    }
+) -> Result<(Cow<'a, GraphPattern>, Option<Charge<'c>>)> {
+    let Some(schema) = ctx.rdfs.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok((Cow::Borrowed(gp), None));
+    };
+    let charge = ctx.charge(0)?;
+    let rewritten = rewrite_calls(
+        gp,
+        schema,
+        ctx.extensions.as_deref(),
+        initial_bindings
+            .iter()
+            .map(|(name, _)| name.trim_start_matches(['?', '$'])),
+        Some((ctx, &charge)),
+    )?;
+    Ok((Cow::Owned(rewritten), Some(charge)))
 }
 
 /// `gp` over stored triples, answering as RDFS on read with `schema` answers.
 pub fn rewrite(gp: &GraphPattern, schema: &RdfsSchema) -> GraphPattern {
-    rewrite_calls(gp, schema, None, std::iter::empty())
+    rewrite_calls(gp, schema, None, std::iter::empty(), None).expect("unlimited rewrite")
 }
 
 /// [`rewrite`], leaving the properties that `calls` registers out of every pattern the
 /// rewrite adds and their own patterns as written, and reserving `reserved` variable names.
+/// The rewritten paths are admitted to `budget`.
 fn rewrite_calls<'b>(
     gp: &GraphPattern,
     schema: &RdfsSchema,
     calls: Option<&super::extensions::ExtensionRegistry>,
     reserved: impl IntoIterator<Item = &'b str>,
-) -> GraphPattern {
+    budget: Option<(&Ctx, &Charge<'_>)>,
+) -> Result<GraphPattern> {
     let mut g = gp.clone();
     if schema.is_empty() {
-        return g;
+        return Ok(g);
     }
     // Blank nodes of the patterns become variables, so that the parts a pattern is split
     // into still share them. Labels are scoped to one basic graph pattern, and the
@@ -1214,9 +1224,10 @@ fn rewrite_calls<'b>(
         n: Cell::new(0),
         calls: calls.filter(|r| !r.is_empty()),
         used_vars,
+        budget,
     };
-    rw.walk(&mut g);
-    g
+    rw.walk(&mut g)?;
+    Ok(g)
 }
 
 const TYPE: NamedNodeRef<'static> = rdf::TYPE;
@@ -1232,6 +1243,20 @@ struct Rewriter<'a> {
     calls: Option<&'a super::extensions::ExtensionRegistry>,
     /// variable names already present in the input query, which `fresh` must avoid
     used_vars: HashSet<String>,
+    /// the query, and the charge that holds the paths the rewrite keeps; `None` without a
+    /// limit
+    budget: Option<(&'a Ctx, &'a Charge<'a>)>,
+}
+
+/// How [`Rewriter::path_changes`] reads the closures of a path.
+#[derive(Clone, Copy)]
+enum Closures {
+    /// as written
+    Written,
+    /// as `plan::counted` writes them
+    Counted,
+    /// as `plan::connected` writes them
+    Connected,
 }
 
 /// A table of schema terms joined with a pattern.
@@ -1243,7 +1268,28 @@ enum Table {
     Values(GraphPattern),
 }
 
-impl Rewriter<'_> {
+impl<'a> Rewriter<'a> {
+    /// Admit `bytes` that the rewritten algebra keeps, before they are allocated.
+    fn admit(&self, bytes: u64) -> Result<()> {
+        let Some((ctx, charge)) = self.budget else {
+            return Ok(());
+        };
+        ctx.check()?;
+        charge.add(bytes)
+    }
+
+    /// Admit storage that the rewrite drops again, before it is allocated.
+    fn hold(
+        &self,
+        measure: impl FnOnce(&mut Layout<'_>) -> Result<()>,
+    ) -> Result<Option<Charge<'a>>> {
+        let Some((ctx, _)) = self.budget else {
+            return Ok(None);
+        };
+        ctx.check()?;
+        ctx.charge(path_bytes(measure)?).map(Some)
+    }
+
     /// Whether `p` is a registered property function, a call rather than stored data.
     fn call(&self, p: &NamedNode) -> bool {
         self.calls.is_some_and(|r| r.property(p.as_str()).is_some())
@@ -1266,7 +1312,7 @@ impl Rewriter<'_> {
         }
     }
 
-    fn walk(&self, gp: &mut GraphPattern) {
+    fn walk(&self, gp: &mut GraphPattern) -> Result<()> {
         use GraphPattern as G;
         match gp {
             G::Bgp { patterns } => {
@@ -1279,8 +1325,8 @@ impl Rewriter<'_> {
                 path,
                 object,
             } => {
-                if self.path_changes(path, true) {
-                    *gp = self.path(subject, path, object);
+                if self.path_changes(path, true, Closures::Written) {
+                    *gp = self.path(subject, path, object)?;
                 }
             }
             G::Join { left, right }
@@ -1289,23 +1335,23 @@ impl Rewriter<'_> {
             | G::Minus { left, right }
             | G::SemiJoin { left, right }
             | G::AntiJoin { left, right } => {
-                self.walk(left);
-                self.walk(right);
+                self.walk(left)?;
+                self.walk(right)?;
             }
             G::LeftJoin {
                 left,
                 right,
                 expression,
             } => {
-                self.walk(left);
-                self.walk(right);
+                self.walk(left)?;
+                self.walk(right)?;
                 if let Some(e) = expression {
-                    self.expr(e);
+                    self.expr(e)?;
                 }
             }
             G::Filter { expr, inner } => {
-                self.expr(expr);
-                self.walk(inner);
+                self.expr(expr)?;
+                self.walk(inner)?;
             }
             G::Extend {
                 inner, expression, ..
@@ -1316,21 +1362,21 @@ impl Rewriter<'_> {
             | G::Unfold {
                 inner, expression, ..
             } => {
-                self.expr(expression);
-                self.walk(inner);
+                self.expr(expression)?;
+                self.walk(inner)?;
             }
             G::Graph { inner, .. }
             | G::Project { inner, .. }
             | G::Distinct { inner }
             | G::Reduced { inner }
-            | G::Slice { inner, .. } => self.walk(inner),
+            | G::Slice { inner, .. } => self.walk(inner)?,
             G::OrderBy { inner, expression } => {
                 for o in expression {
                     match o {
-                        OrderExpression::Asc(e) | OrderExpression::Desc(e) => self.expr(e),
+                        OrderExpression::Asc(e) | OrderExpression::Desc(e) => self.expr(e)?,
                     }
                 }
-                self.walk(inner);
+                self.walk(inner)?;
             }
             G::Group {
                 inner, aggregates, ..
@@ -1342,31 +1388,32 @@ impl Rewriter<'_> {
                         AggregateExpression::Fold {
                             expr, value, order, ..
                         } => {
-                            self.expr(expr);
+                            self.expr(expr)?;
                             if let Some(v) = value {
-                                self.expr(v);
+                                self.expr(v)?;
                             }
                             for o in order {
                                 match o {
                                     OrderExpression::Asc(e) | OrderExpression::Desc(e) => {
-                                        self.expr(e)
+                                        self.expr(e)?
                                     }
                                 }
                             }
                         }
                     }
                 }
-                self.walk(inner);
+                self.walk(inner)?;
             }
             // the remote endpoint answers SERVICE; tables hold no patterns
             G::Service { .. } | G::Values { .. } => {}
         }
+        Ok(())
     }
 
-    fn expr(&self, e: &mut Expression) {
+    fn expr(&self, e: &mut Expression) -> Result<()> {
         use Expression as E;
         match e {
-            E::Exists(p) => self.walk(p),
+            E::Exists(p) => self.walk(p)?,
             E::Or(a, b)
             | E::And(a, b)
             | E::Equal(a, b)
@@ -1379,22 +1426,25 @@ impl Rewriter<'_> {
             | E::Subtract(a, b)
             | E::Multiply(a, b)
             | E::Divide(a, b) => {
-                self.expr(a);
-                self.expr(b);
+                self.expr(a)?;
+                self.expr(b)?;
             }
             E::In(a, l) => {
-                self.expr(a);
-                l.iter_mut().for_each(|x| self.expr(x));
+                self.expr(a)?;
+                l.iter_mut().try_for_each(|x| self.expr(x))?;
             }
-            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => self.expr(a),
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => self.expr(a)?,
             E::If(a, b, c) => {
-                self.expr(a);
-                self.expr(b);
-                self.expr(c);
+                self.expr(a)?;
+                self.expr(b)?;
+                self.expr(c)?;
             }
-            E::Coalesce(l) | E::FunctionCall(_, l) => l.iter_mut().for_each(|x| self.expr(x)),
+            E::Coalesce(l) | E::FunctionCall(_, l) => {
+                l.iter_mut().try_for_each(|x| self.expr(x))?;
+            }
             E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
         }
+        Ok(())
     }
 
     /// A basic graph pattern with its changed patterns replaced, or `None` when none
@@ -1878,7 +1928,10 @@ impl Rewriter<'_> {
 
     /// Whether a path's answers can change: at the top (`top`), through its links and
     /// negated property sets; inside `*`, `+` and `?`, through links with subproperties.
-    fn path_changes(&self, path: &PropertyPathExpression, top: bool) -> bool {
+    /// Inside `multi(…)` and `shortest(…)` this answers for the path that `plan::counted`
+    /// or `plan::connected` makes, by `closures`, without making it. A change to either
+    /// must change this.
+    fn path_changes(&self, path: &PropertyPathExpression, top: bool, closures: Closures) -> bool {
         use PropertyPathExpression as P;
         match path {
             P::NamedNode(p) => {
@@ -1894,17 +1947,40 @@ impl Rewriter<'_> {
                 }
             }
             P::NegatedPropertySet(_) => top,
-            P::Reverse(x) => self.path_changes(x, top),
+            P::Reverse(x) => self.path_changes(x, top, closures),
             P::Sequence(a, b) | P::Alternative(a, b) => {
-                self.path_changes(a, top) || self.path_changes(b, top)
+                self.path_changes(a, top, closures) || self.path_changes(b, top, closures)
             }
-            P::ZeroOrMore(x) | P::OneOrMore(x) | P::ZeroOrOne(x) => self.path_changes(x, false),
-            P::Distinct(x) => self.path_changes(x, top),
-            P::Shortest(x) => self.path_changes(&super::plan::connected(x), top),
-            P::Multi(x) => self.path_changes(&super::plan::counted(x), top),
-            // a short range is rewritten as its sequences, so its links count as at the top
-            P::Range { path: x, max, .. } => {
-                self.path_changes(x, top && max.is_some_and(|m| m <= RANGE_UNROLL))
+            // counted, `p?` is the short range `p{0,1}`
+            P::ZeroOrOne(x) => {
+                self.path_changes(x, top && matches!(closures, Closures::Counted), closures)
+            }
+            P::ZeroOrMore(x) | P::OneOrMore(x) => self.path_changes(x, false, closures),
+            // a set form inside `shortest(…)` is dropped, and inside `multi(…)` it stays
+            // as written
+            P::Distinct(x) => {
+                let inside = match closures {
+                    Closures::Connected => Closures::Connected,
+                    Closures::Written | Closures::Counted => Closures::Written,
+                };
+                self.path_changes(x, top, inside)
+            }
+            P::Shortest(x) => self.path_changes(x, top, Closures::Connected),
+            P::Multi(x) => {
+                let inside = match closures {
+                    Closures::Connected => Closures::Connected,
+                    Closures::Written | Closures::Counted => Closures::Counted,
+                };
+                self.path_changes(x, top, inside)
+            }
+            // a short range is rewritten as its sequences, so its links count as at the
+            // top; connected, `p{n,}` starts with the range `p{n}`
+            P::Range { path: x, min, max } => {
+                let steps = match (max, closures) {
+                    (None, Closures::Connected) if *min >= 2 => Some(*min),
+                    _ => *max,
+                };
+                self.path_changes(x, top && steps.is_some_and(|m| m <= RANGE_UNROLL), closures)
             }
         }
     }
@@ -1914,15 +1990,20 @@ impl Rewriter<'_> {
     /// it and its subproperties. An ARQ range of at most [`RANGE_UNROLL`] steps becomes
     /// the union of its sequences, so that each entailed link counts once; inside a
     /// longer range, a link that holds through a property and its subproperty counts
-    /// twice.
+    /// twice. Each part is admitted before it is made.
     fn path(
         &self,
         s: &TermPattern,
         path: &PropertyPathExpression,
         o: &TermPattern,
-    ) -> GraphPattern {
+    ) -> Result<GraphPattern> {
         use PropertyPathExpression as P;
-        match path {
+        // the pattern, fresh variable and surrounding projection or union branch
+        self.admit(1024)?;
+        if let P::NamedNode(_) | P::NegatedPropertySet(_) = path {
+            self.admit(path_bytes(|layout| layout.path(path))?)?;
+        }
+        Ok(match path {
             // a path link reads stored triples, also of a registered property, which
             // as a triple pattern would be a call
             P::NamedNode(p) if self.call(p) => GraphPattern::Path {
@@ -1934,7 +2015,7 @@ impl Rewriter<'_> {
                 let pred = NamedNodePattern::NamedNode(p.clone());
                 self.triple(s, &pred, o).unwrap_or_else(|| tp(s, p, o))
             }
-            P::Reverse(x) => self.path(o, x, s),
+            P::Reverse(x) => self.path(o, x, s)?,
             P::Sequence(a, b) => {
                 let v = TermPattern::Variable(self.fresh());
                 let mut vars = Vec::new();
@@ -1942,29 +2023,38 @@ impl Rewriter<'_> {
                 collect_vars(o, &mut vars);
                 vars.dedup();
                 GraphPattern::Project {
-                    inner: Box::new(join(self.path(s, a, &v), self.path(&v, b, o))),
+                    inner: Box::new(join(self.path(s, a, &v)?, self.path(&v, b, o)?)),
                     variables: dedup(vars),
                 }
             }
             P::Alternative(a, b) => GraphPattern::Union {
-                left: Box::new(self.path(s, a, o)),
-                right: Box::new(self.path(s, b, o)),
+                left: Box::new(self.path(s, a, o)?),
+                right: Box::new(self.path(s, b, o)?),
             },
             // the pairs of the rewritten path, each once
             P::Distinct(x) | P::Shortest(x) => {
-                let reached = matches!(path, P::Shortest(_)).then(|| super::plan::connected(x));
+                let (_reached_charge, reached) = if matches!(path, P::Shortest(_)) {
+                    let held = self.hold(|layout| layout.connected_path(x))?;
+                    (held, Some(super::plan::connected(x)))
+                } else {
+                    (None, None)
+                };
                 let x = reached.as_ref().unwrap_or(x);
                 let mut vars = Vec::new();
                 collect_vars(s, &mut vars);
                 collect_vars(o, &mut vars);
                 GraphPattern::Distinct {
                     inner: Box::new(GraphPattern::Project {
-                        inner: Box::new(self.path(s, x, o)),
+                        inner: Box::new(self.path(s, x, o)?),
                         variables: dedup(vars),
                     }),
                 }
             }
-            P::Multi(x) => self.path(s, &super::plan::counted(x), o),
+            P::Multi(x) => {
+                // counted closures have the same layout
+                let _counted = self.hold(|layout| layout.path(x))?;
+                self.path(s, &super::plan::counted(x), o)?
+            }
             P::NegatedPropertySet(list) => {
                 let f = self.fresh();
                 let pred = NamedNodePattern::Variable(f.clone());
@@ -1998,16 +2088,25 @@ impl Rewriter<'_> {
             } if *max <= RANGE_UNROLL => {
                 let branches = (*min..=*max)
                     .map(|k| match k {
-                        0 => GraphPattern::Path {
-                            subject: s.clone(),
-                            path: P::Range {
-                                path: x.clone(),
-                                min: 0,
-                                max: Some(0),
-                            },
-                            object: o.clone(),
-                        },
+                        0 => {
+                            self.admit(path_bytes(|layout| layout.path(path))?)?;
+                            Ok(GraphPattern::Path {
+                                subject: s.clone(),
+                                path: P::Range {
+                                    path: x.clone(),
+                                    min: 0,
+                                    max: Some(0),
+                                },
+                                object: o.clone(),
+                            })
+                        }
                         k => {
+                            let _steps = self.hold(|layout| {
+                                (0..k).try_for_each(|_| {
+                                    layout.slots::<P>(2)?;
+                                    layout.path(x)
+                                })
+                            })?;
                             let mut seq = (**x).clone();
                             for _ in 1..k {
                                 seq = P::Sequence(Box::new(seq), x.clone());
@@ -2015,25 +2114,29 @@ impl Rewriter<'_> {
                             self.path(s, &seq, o)
                         }
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 union(branches)
             }
             P::ZeroOrMore(_) | P::OneOrMore(_) | P::ZeroOrOne(_) | P::Range { .. } => {
                 GraphPattern::Path {
                     subject: s.clone(),
-                    path: self.links(path),
+                    path: self.links(path)?,
                     object: o.clone(),
                 }
             }
-        }
+        })
     }
 
     /// A path with each link that has subproperties replaced by the alternative of the
-    /// link and its subproperties.
-    fn links(&self, path: &PropertyPathExpression) -> PropertyPathExpression {
+    /// link and its subproperties. Each node is admitted before it is made.
+    fn links(&self, path: &PropertyPathExpression) -> Result<PropertyPathExpression> {
         use PropertyPathExpression as P;
-        let b = |x: &P| Box::new(self.links(x));
-        match path {
+        let b = |x: &P| self.links(x).map(Box::new);
+        self.admit(size_of::<P>() as u64)?;
+        if let P::NamedNode(_) | P::NegatedPropertySet(_) = path {
+            self.admit(path_bytes(|layout| layout.path(path))?)?;
+        }
+        Ok(match path {
             P::NamedNode(p) => {
                 let mut out = P::NamedNode(p.clone());
                 if p.as_ref() != TYPE
@@ -2046,28 +2149,36 @@ impl Rewriter<'_> {
                         .flatten()
                         .filter(|q| !self.call(q))
                     {
+                        self.admit((2 * size_of::<P>() + q.as_str().len()) as u64)?;
                         out = P::Alternative(Box::new(out), Box::new(P::NamedNode(q.clone())));
                     }
                 }
                 out
             }
             P::NegatedPropertySet(_) => path.clone(),
-            P::Reverse(x) => P::Reverse(b(x)),
-            P::Sequence(x, y) => P::Sequence(b(x), b(y)),
-            P::Alternative(x, y) => P::Alternative(b(x), b(y)),
-            P::ZeroOrMore(x) => P::ZeroOrMore(b(x)),
-            P::OneOrMore(x) => P::OneOrMore(b(x)),
-            P::ZeroOrOne(x) => P::ZeroOrOne(b(x)),
+            P::Reverse(x) => P::Reverse(b(x)?),
+            P::Sequence(x, y) => P::Sequence(b(x)?, b(y)?),
+            P::Alternative(x, y) => P::Alternative(b(x)?, b(y)?),
+            P::ZeroOrMore(x) => P::ZeroOrMore(b(x)?),
+            P::OneOrMore(x) => P::OneOrMore(b(x)?),
+            P::ZeroOrOne(x) => P::ZeroOrOne(b(x)?),
             P::Range { path, min, max } => P::Range {
-                path: b(path),
+                path: b(path)?,
                 min: *min,
                 max: *max,
             },
-            P::Distinct(x) => P::Distinct(b(x)),
-            P::Multi(x) => P::Multi(b(x)),
-            P::Shortest(x) => P::Shortest(b(x)),
-        }
+            P::Distinct(x) => P::Distinct(b(x)?),
+            P::Multi(x) => P::Multi(b(x)?),
+            P::Shortest(x) => P::Shortest(b(x)?),
+        })
     }
+}
+
+/// The bytes that `measure` adds to an unlimited layout.
+fn path_bytes(measure: impl FnOnce(&mut Layout<'_>) -> Result<()>) -> Result<u64> {
+    let mut layout = Layout::unchecked(false);
+    measure(&mut layout)?;
+    Ok(layout.bytes())
 }
 
 /// The longest ARQ path range rewritten as the union of its sequences (see
@@ -3661,6 +3772,140 @@ mod bgp_rewrite_tests {
                 got, want,
                 "bag mismatch on {name}:\n  on-read:      {got:?}\n  materialized: {want:?}"
             );
+        }
+    }
+
+    /// `shortest(p{33,})` copies `p`, so nested ranges double the path at each level. The
+    /// query's budget refuses the expanded path before it is made, also when only the
+    /// check for a rewrite reads it.
+    #[test]
+    fn nested_shortest_ranges_are_admitted_before_they_expand() {
+        const DEPTH: u32 = 8;
+        const LIMIT: u64 = 64 << 10;
+        let link = iri(EX, &"p".repeat(1000));
+        let name = link.as_str().len() as u64;
+        let copies = (1u64 << DEPTH) * name;
+        let mut path = PropertyPathExpression::NamedNode(link.clone());
+        for _ in 0..DEPTH {
+            path = PropertyPathExpression::Range {
+                path: Box::new(path),
+                min: 33,
+                max: None,
+            };
+        }
+        let var = |n: &str| TermPattern::Variable(Variable::new_unchecked(n));
+        let query = GraphPattern::Path {
+            subject: var("s"),
+            path: PropertyPathExpression::Shortest(Box::new(path)),
+            object: var("o"),
+        };
+        let schema = |sup: &NamedNode| {
+            Arc::new(RdfsSchema::from_triples(&[Triple::new(
+                iri(EX, "sub"),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(sup.clone()),
+            )]))
+        };
+        let store = Store::in_memory(StoreOptions::default());
+        let with = |schema: Arc<RdfsSchema>, limit: u64| {
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.mem_limit = limit;
+            ctx.rdfs = Some(schema);
+            ctx
+        };
+
+        // the whole expanded path is requested at once, and nothing stays charged
+        let ctx = with(schema(&link), LIMIT);
+        match apply(&ctx, &query, &[]) {
+            Err(crate::error::Error::BudgetExceeded(b)) => {
+                assert_eq!(b.kind, crate::error::BudgetKind::Memory);
+                assert!(b.requested >= copies, "{} < {copies}", b.requested);
+            }
+            Err(e) => panic!("expected a memory refusal, got {e}"),
+            Ok(_) => panic!("the expanded path fits in {LIMIT} bytes"),
+        }
+        assert_eq!(ctx.live_bytes(), 0);
+
+        // a schema that changes no link leaves the path as written, within the same budget
+        let ctx = with(schema(&iri(EX, "other")), LIMIT);
+        let (same, charge) = apply(&ctx, &query, &[]).unwrap();
+        assert_eq!(*same, query);
+        assert_eq!(charge.expect("a schema").bytes(), 0);
+
+        // with room for it, the rewritten path stays charged until the caller drops it
+        let ctx = with(schema(&link), 64 << 20);
+        let (rewritten, charge) = apply(&ctx, &query, &[]).unwrap();
+        assert_ne!(*rewritten, query);
+        assert!(charge.as_ref().expect("a schema").bytes() >= copies);
+        drop(charge);
+        assert_eq!(ctx.live_bytes(), 0);
+    }
+
+    /// The check for a rewrite reads `shortest(…)` and `multi(…)` as the paths the planner
+    /// makes of them.
+    #[test]
+    fn path_changes_match_the_expanded_paths() {
+        use PropertyPathExpression as P;
+        let schema = RdfsSchema::from_triples(&[
+            Triple::new(
+                iri(EX, "sub"),
+                rdfs::SUB_PROPERTY_OF.into_owned(),
+                Term::NamedNode(iri(EX, "p")),
+            ),
+            Triple::new(
+                iri(EX, "C"),
+                rdfs::SUB_CLASS_OF.into_owned(),
+                Term::NamedNode(iri(EX, "D")),
+            ),
+        ]);
+        let rw = Rewriter {
+            s: &schema,
+            n: Cell::new(0),
+            calls: None,
+            used_vars: HashSet::new(),
+            budget: None,
+        };
+        let range = |min, max| move |x| P::Range { path: x, min, max };
+        let wrap: Vec<Box<dyn Fn(Box<P>) -> P>> = vec![
+            Box::new(P::Reverse),
+            Box::new(P::ZeroOrMore),
+            Box::new(P::OneOrMore),
+            Box::new(P::ZeroOrOne),
+            Box::new(P::Distinct),
+            Box::new(P::Multi),
+            Box::new(P::Shortest),
+            Box::new(range(0, None)),
+            Box::new(range(1, None)),
+            Box::new(range(2, None)),
+            Box::new(range(9, None)),
+            Box::new(range(2, Some(3))),
+            Box::new(range(2, Some(9))),
+        ];
+        let mut paths = vec![
+            P::NamedNode(TYPE.into_owned()),
+            P::NamedNode(iri(EX, "p")),
+            P::NamedNode(iri(EX, "q")),
+            P::NegatedPropertySet(vec![iri(EX, "q")]),
+        ];
+        for _ in 0..2 {
+            let inner = paths.clone();
+            for w in &wrap {
+                paths.extend(inner.iter().map(|x| w(Box::new(x.clone()))));
+            }
+        }
+        for x in &paths {
+            for top in [true, false] {
+                for (closures, expanded) in [
+                    (Closures::Connected, super::super::plan::connected(x)),
+                    (Closures::Counted, super::super::plan::counted(x)),
+                ] {
+                    assert_eq!(
+                        rw.path_changes(x, top, closures),
+                        rw.path_changes(&expanded, top, Closures::Written),
+                        "{x} as {expanded}, top: {top}"
+                    );
+                }
+            }
         }
     }
 

@@ -2659,7 +2659,7 @@ fn run_delete_insert(
         ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
     }
     let initial = crate::sparql::rdfs::initial_bindings(&ctx, pattern, &req.opts.initial_bindings);
-    let pattern = super::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
+    let (pattern, rewrite_charge) = super::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings)?;
     // list bindings were joined by the parser (see `parse_update`)
     let mut planner = Planner::new(&ctx);
     // initial bindings: substitute variables in the WHERE clause
@@ -2667,6 +2667,8 @@ fn run_delete_insert(
         planner.bind_initial(name, term);
     }
     let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;
+    drop(pattern);
+    drop(rewrite_charge);
     // Shared so streaming cursor operators, LIMIT, ASK and EXISTS share one context.
     let ctx = ctx.into_shared();
     let plan_depth = super::depth::check_plan(node.depth())?;
@@ -4027,12 +4029,15 @@ mod hoist_stream_differential_tests {
                     pattern,
                     &req.opts.initial_bindings,
                 );
-                let pattern = crate::sparql::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
+                let (pattern, rewrite_charge) =
+                    crate::sparql::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings)?;
                 let mut planner = Planner::new(&ctx);
                 for (name, term) in initial {
                     planner.bind_initial(name, term);
                 }
                 let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;
+                drop(pattern);
+                drop(rewrite_charge);
                 let ctx = ctx.into_shared();
                 let plan_depth = crate::sparql::depth::check_plan(node.depth())?;
                 let (input, _) = crate::sparql::depth::with_stack(plan_depth, || {

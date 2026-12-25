@@ -11049,7 +11049,8 @@ pub(super) fn counted(p: &PropertyPathExpression) -> PropertyPathExpression {
 /// A path that connects the pairs that `p` connects, with each unbounded range in it
 /// as the closure that visits a node once instead of once per walk. A range `p{n,}` of
 /// two or more steps is `p{n}/p*`, whose first `n` steps still count walks. That copies
-/// `p`, so a change here must change `Layout::connected_path` and `Walk::path_levels`.
+/// `p`, so a caller admits `Layout::connected_path` first. A change here must change that,
+/// `Walk::path_levels` and the RDFS rewrite's `path_changes`.
 pub(super) fn connected(p: &PropertyPathExpression) -> PropertyPathExpression {
     use PropertyPathExpression as PP;
     let b = |x: &PropertyPathExpression| Box::new(connected(x));
