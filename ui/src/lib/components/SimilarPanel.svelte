@@ -18,6 +18,8 @@
     type Metric,
     type SimilarHit,
   } from '$lib/vectors';
+  import { hitSignals } from '$lib/retrieval';
+  import HitAttribution from './HitAttribution.svelte';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
 
@@ -220,6 +222,19 @@
                 {:else}
                   <TermView term={h.term} {prefixes} />
                 {/if}
+                <HitAttribution
+                  signals={hitSignals(h, i + 1, {
+                    kind: 'vector',
+                    metric,
+                    graph,
+                    branch: splitTarget(ds).branch,
+                    at,
+                    selfLeftOut: true,
+                  })}
+                  subject={h.term.type === 'uri'
+                    ? (labels.get(h.term.value) ?? shortLabel(h.term.value, prefixes))
+                    : `result ${i + 1}`}
+                />
               </td>
               <td class="num score">
                 <span class="bar" style:width="{bars[i] * 100}%"></span>

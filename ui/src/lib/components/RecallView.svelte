@@ -14,6 +14,8 @@
     type MemoryFilter,
   } from '$lib/memory';
   import type { PrefixMap } from '$lib/rdf';
+  import type { Signal } from '$lib/retrieval';
+  import HitAttribution from './HitAttribution.svelte';
   import TermView from './TermView.svelte';
 
   let {
@@ -24,6 +26,7 @@
     superseded = [],
     onopen,
     showHeader = true,
+    attribution,
   }: {
     result: RecallResult;
     prefixes: PrefixMap;
@@ -34,6 +37,8 @@
     superseded?: RecallSuperseded[];
     onopen?: (iri: string) => void;
     showHeader?: boolean;
+    /** Why an entity was retrieved, shown under its header when given. */
+    attribution?: (e: RecallEntity) => Signal[];
   } = $props();
 
   const all = $derived({ ...prefixes, ...result.prefixes });
@@ -85,6 +90,7 @@
           >
         </h4>
       {/if}
+      {#if attribution}<HitAttribution signals={attribution(e)} subject={e.label ?? e.iri} />{/if}
       {#if groups.length === 0 && gone.length === 0}
         <p class="faint small">No facts to show.</p>
       {/if}

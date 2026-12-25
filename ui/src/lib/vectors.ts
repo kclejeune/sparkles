@@ -180,6 +180,9 @@ export function vectorErrorHint(e: unknown): { title: string; hint?: string } {
 export const MAX_PAGE_K = 100;
 export const MAX_EF = 4096;
 
+/** The constant of the reciprocal rank fusion a hybrid search asks for (`rrf:60`). */
+export const RRF_K = 60;
+
 export type VectorSearchQuery = {
   predicate: string;
   /** An entity whose single vector under the predicate is the query, or a vector's lexical form. */
@@ -210,7 +213,7 @@ export function buildVectorSearch(q: VectorSearchQuery): string {
     return `PREFIX spk: <${SPK}>
 SELECT ?s ?score ?textRank ?vectorRank WHERE {
   (?s ?score ?textRank ?vectorRank) spk:hybridSearch (
-    (${text} ${k}) (${sparqlIri(q.predicate)} ${query} ${k} ${opts.join(' ')}) ${k} "rrf:60") .
+    (${text} ${k}) (${sparqlIri(q.predicate)} ${query} ${k} ${opts.join(' ')}) ${k} "rrf:${RRF_K}") .
 }
 ORDER BY DESC(?score)`;
   }

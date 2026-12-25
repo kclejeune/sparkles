@@ -12,6 +12,8 @@
   import { LatestRun } from '$lib/supersede';
   import { poll, type PollRetry } from '$lib/poll';
   import { textErrorHint, textSearch, type TextHit } from '$lib/textsearch';
+  import { hitSignals } from '$lib/retrieval';
+  import HitAttribution from './HitAttribution.svelte';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
 
@@ -43,6 +45,8 @@
   let limit = $state(50);
   /** Also search the named graphs (GRAPH ?g). */
   let namedGraphs = $state(false);
+  /** Whether the hits on screen came from the named graphs too. */
+  let hitsNamed = $state(false);
   let hits = $state<TextHit[] | null>(null);
   let labels = $state<Map<string, string>>(new Map());
   let error = $state<{ title: string; hint?: string } | null>(null);
@@ -98,18 +102,20 @@
     labels = new Map();
     error = null;
     const t0 = performance.now();
+    const named = !graph && namedGraphs;
     try {
       const found = await textSearch(ds, text, {
         predicates: predicate ? [predicate] : undefined,
         lang: lang.trim() || undefined,
         limit,
-        namedGraphs: !graph && namedGraphs,
+        namedGraphs: named,
         scope: readScope(graph, at),
         signal: c.signal,
       });
       if (!owns()) return;
       ms = performance.now() - t0;
       hits = found;
+      hitsNamed = named;
       error = null;
       const iris = [
         ...new Set(found.flatMap((h) => (h.subject.type === 'uri' ? [h.subject.value] : []))),
@@ -309,6 +315,18 @@
                       in graph <span class="mono">{displayIri(h.graph, prefixes)}</span>
                     </div>
                   {/if}
+                  <HitAttribution
+                    signals={hitSignals({ term: h.subject, score: h.score }, i + 1, {
+                      kind: 'text',
+                      searched: hitsNamed ? 'named' : 'default',
+                      graph,
+                      branch: splitTarget(ds).branch,
+                      at,
+                    })}
+                    subject={h.subject.type === 'uri'
+                      ? (labels.get(h.subject.value) ?? shortLabel(h.subject.value, prefixes))
+                      : `result ${i + 1}`}
+                  />
                 </div>
                 <span class="score mono" title="BM25 score">{h.score.toFixed(3)}</span>
               </li>

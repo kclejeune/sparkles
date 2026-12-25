@@ -39,6 +39,8 @@ flowchart TD
     rrf --> join["SPARQL join"]
 ```
 
+In the web UI, each hit in Similar, Text search and Recall expands into the reasons it was retrieved, which are its text rank, vector rank or distance, graph filter and fused rank. A hybrid hit missing from one list reads **not ranked**, and a rank the server does not return, such as the component ranks behind `recall`, reads **not reported**.
+
 The `spk:hybridSearch` operator fuses `text:query` and `spk:vectorSearch` results with reciprocal rank fusion and returns the top-k combined matches. The rest of the SPARQL query joins directly against those ranked hits ([hybrid search API](../API.md#hybrid-text-and-vector-search)).
 
 - **Literals and exact scoring:** `spk:vector` and `spk:vectorB64` literals support cosine, dot-product, and Euclidean similarity. Ordering by descending similarity with a limit runs exact search, while `spk:vectorSearch` returns top-k matches.

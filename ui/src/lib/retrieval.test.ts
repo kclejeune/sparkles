@@ -1,5 +1,14 @@
 import { expect, it, vi } from 'vitest';
-import { compareRanks, compareSearch, rememberVector, restoreVector } from './retrieval';
+import {
+  compareRanks,
+  compareSearch,
+  hitSignals,
+  querySignals,
+  recallSignals,
+  rememberVector,
+  reportSignals,
+  restoreVector,
+} from './retrieval';
 import { buildVectorSearch, rankedHits, type VectorSearchResult } from './vectors';
 import * as api from './api';
 
@@ -104,4 +113,78 @@ it('evicts older vectors when the remaining session quota only fits a single lin
   const current = rememberVector('a', '[2]', storage)!;
   expect(restoreVector('a', old, storage)).toBeNull();
   expect(restoreVector('a', current, storage)).toBe('[2]');
+});
+
+const hit = { term: { type: 'uri', value: 'urn:a' }, score: 0.0308 } as const;
+const states = (signals: ReturnType<typeof hitSignals>) =>
+  Object.fromEntries(signals.map((s) => [s.key, [s.state, s.value]]));
+
+it('attributes a fused hit to each list, and tells an absent rank from an unreported one', () => {
+  const scope = { kind: 'hybrid', graph: 'urn:g', at: 'commit:4' } as const;
+  const signals = hitSignals({ ...hit, textRank: 7 }, 1, scope);
+  expect(states(signals)).toEqual({
+    text: ['used', '#7'],
+    vector: ['absent', 'not ranked'],
+    scope: ['used', 'urn:g'],
+    fused: ['used', '#1'],
+  });
+  expect(signals[0].note).toContain('1 / (60 + 7) = 0.0149');
+  expect(signals[2].note).toContain('commit:4');
+  expect(states(hitSignals(hit, 1, scope))).toMatchObject({
+    text: ['unknown', 'not reported'],
+    vector: ['unknown', 'not reported'],
+  });
+});
+it('says which signals a single search did not use', () => {
+  expect(states(hitSignals(hit, 2, { kind: 'text' }))).toEqual({
+    text: ['used', '#2'],
+    vector: ['unused', 'not used'],
+    scope: ['unused', 'no graph filter'],
+    fused: ['unused', 'not fused'],
+  });
+  const v = hitSignals(hit, 2, { kind: 'vector', metric: 'euclidean', selfLeftOut: true });
+  expect(states(v)).toMatchObject({ text: ['unused', 'not used'], vector: ['used', '#2'] });
+  expect(v[1].note).toBe(
+    'Euclidean distance 0.0308, lower is closer. The query entity is left out of the numbering.',
+  );
+});
+it('does not invent the ranks recall and a stored global answer leave out', () => {
+  expect(states(recallSignals({ seed: 3, hop: 0 }, {}))).toMatchObject({
+    text: ['unknown', 'not reported'],
+    fused: ['used', '#3'],
+  });
+  expect(states(recallSignals({ hop: 1 }, {})).fused).toEqual(['unused', '1 hop from a hit']);
+  const point = { n: 1, text: '', score: 0, reports: [], findings: [] };
+  const stored = states(reportSignals({ points: [point], reports: [], global: {} }, [1]));
+  expect(stored).toMatchObject({ text: ['unknown', 'not kept'], fused: ['unknown', 'not kept'] });
+  expect(stored.point).toBeUndefined();
+});
+it('names what was searched without a graph filter', () => {
+  const note = (signals: ReturnType<typeof hitSignals>) =>
+    signals.find((s) => s.key === 'scope')!.note;
+  expect(note(hitSignals(hit, 1, { kind: 'text' }))).toContain('default view');
+  expect(note(hitSignals(hit, 1, { kind: 'text', searched: 'named' }))).toContain(
+    'default graph and the named graphs',
+  );
+  expect(note(recallSignals({ seed: 1, hop: 0 }, {}))).toContain('Every graph');
+  expect(note(recallSignals({ seed: 1, hop: 0 }, { graph: 'urn:g' }))).toContain('Only this graph');
+});
+it('does not claim which index ranked what the server leaves out', () => {
+  const [text] = reportSignals({ points: [], reports: [], global: { ranking: 'search' } }, []);
+  expect([text.state, text.note]).toEqual([
+    'unknown',
+    'The reports were ranked by a search. The server does not say whether text, vectors or both ranked them.',
+  ]);
+  expect(states(querySignals({}, 'SELECT * { ?s text:query "x" }'))).toMatchObject({
+    text: ['unknown', 'not reported'],
+    vector: ['unused', 'not used'],
+    fused: ['unused', 'not fused'],
+  });
+  // a hybrid search in the query fuses, with ranks that are not known here
+  const hybrid = 'SELECT * { (?s ?score) spk:hybridSearch ("x" ex:emb ?q) }';
+  expect(states(querySignals({}, hybrid))).toMatchObject({
+    text: ['unknown', 'not reported'],
+    vector: ['unknown', 'not reported'],
+    fused: ['unknown', 'not reported'],
+  });
 });

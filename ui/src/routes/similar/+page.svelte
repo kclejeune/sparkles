@@ -14,9 +14,16 @@
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
-  import { compareSearch, rememberVector, restoreVector } from '$lib/retrieval';
+  import {
+    compareSearch,
+    hitSignals,
+    recallSignals,
+    rememberVector,
+    restoreVector,
+  } from '$lib/retrieval';
   import { buildTextQuery } from '$lib/textsearch';
   import { recall, recallUnavailable, type RecallResult } from '$lib/ask-api';
+  import HitAttribution from '$components/HitAttribution.svelte';
   import RecallView from '$components/RecallView.svelte';
   import { branchParam, onBranch } from '$lib/branches';
   import * as ex from '$lib/explore';
@@ -530,6 +537,8 @@
     goto(resolve('/query'));
   }
 
+  /** What the search on screen read, for each hit's breakdown. */
+  const readState = $derived({ graph, branch: selectedBranch, at: resultAt });
   const info = $derived(
     kind === 'vector'
       ? metricInfo(ran?.q.metric ?? usedMetric)
@@ -880,7 +889,12 @@
             ? ' · partial recall'
             : ''}
         </p>
-        <RecallView result={recalled} {prefixes} onopen={(iri) => goto(exploreHref(iri))} />
+        <RecallView
+          result={recalled}
+          {prefixes}
+          onopen={(iri) => goto(exploreHref(iri))}
+          attribution={(e) => recallSignals(e, readState)}
+        />
       {:else if result}
         {#if comparison}
           <section class="panel-body" aria-label="Ranking comparison">
@@ -951,6 +965,17 @@
                       {:else}
                         <TermView term={h.term} {prefixes} />
                       {/if}
+                      <HitAttribution
+                        signals={hitSignals(h, i + 1, {
+                          ...readState,
+                          kind: ran ? (ran.q.hybridText ? 'hybrid' : 'vector') : 'text',
+                          metric: ran?.q.metric,
+                          selfLeftOut: !!ran?.self,
+                        })}
+                        subject={h.term.type === 'uri'
+                          ? (labels.get(h.term.value) ?? shortLabel(h.term.value, prefixes))
+                          : `result ${i + 1}`}
+                      />
                     </td>
                     <td class="score">
                       <span class="val mono">{fmtScore(h.score)}</span>
