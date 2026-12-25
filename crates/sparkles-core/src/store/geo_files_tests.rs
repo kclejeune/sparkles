@@ -11,6 +11,7 @@ use crate::store::Store;
 use crate::store::{Snapshot, StoreOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 const P: &str = "PREFIX ex: <http://example.org/> \
     PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
@@ -53,6 +54,77 @@ fn persistent(dir: &Path, cfg: GeoConfig) -> Store {
     let s = ds.enable_geo(cfg).unwrap();
     assert_eq!(s.state, "ready");
     ds
+}
+
+/// Runs `f` while the writer lock is held and its holder waits for application code.
+fn during_callback<R>(ds: &Store, f: impl FnOnce() -> R) -> R {
+    let held = ds.writer.lock();
+    ds.writer_callbacks.fetch_add(1, Ordering::SeqCst);
+    let r = f();
+    ds.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
+    drop(held);
+    r
+}
+
+/// A refused configuration never reaches `geo.json`, also when several calls are refused
+/// at once.
+#[test]
+fn a_refused_configuration_is_not_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join(crate::geo::CONFIG_FILE);
+    let cfg = |query_rewrite| GeoConfig {
+        query_rewrite,
+        ..GeoConfig::default()
+    };
+    let refused = |ds: &Store| {
+        during_callback(ds, || {
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for n in 0..4 {
+                    let (start, cfg) = (&start, cfg(n % 2 == 0));
+                    s.spawn(move || {
+                        start.wait();
+                        assert!(matches!(ds.enable_geo(cfg), Err(crate::Error::WriterBusy)));
+                    });
+                }
+            });
+        });
+    };
+    let ds = Store::open(tmp.path(), opts()).unwrap();
+    refused(&ds);
+    assert!(!file.exists() && !ds.geo_enabled());
+    ds.enable_geo(cfg(false)).unwrap();
+    let accepted = std::fs::read(&file).unwrap();
+    refused(&ds);
+    assert_eq!(std::fs::read(&file).unwrap(), accepted);
+    // the file of concurrent accepted calls is the one of the index that is installed
+    std::thread::scope(|s| {
+        for n in 0..4 {
+            let (ds, cfg) = (&ds, cfg(n % 2 == 0));
+            s.spawn(move || ds.enable_geo(cfg).unwrap());
+        }
+    });
+    let installed = ds.geo.load_full().unwrap().config.query_rewrite;
+    let written = crate::geo::read_config(tmp.path()).unwrap().unwrap();
+    assert_eq!(written.query_rewrite, installed);
+}
+
+/// A wait for a build ends when the build waits for a transaction that waits for
+/// application code, and the build is published afterwards.
+#[test]
+fn a_build_wait_gives_way_to_a_callback() {
+    let ds = super::tests::fixture(opts());
+    ds.pause_geo_build(true);
+    assert_eq!(
+        ds.enable_geo(GeoConfig::default()).unwrap().state,
+        "building"
+    );
+    let status = during_callback(&ds, || {
+        ds.pause_geo_build(false);
+        ds.wait_geo().unwrap()
+    });
+    assert_eq!(status.state, "building");
+    assert_eq!(ds.wait_geo().unwrap().state, "ready");
 }
 
 fn geo_dir(snap: &Snapshot) -> PathBuf {

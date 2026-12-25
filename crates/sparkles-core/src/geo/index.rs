@@ -29,7 +29,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// An indexed quad (raw ids). The layout is that of the rows in `rtree.spkg` (four
 /// little-endian `u64`), which are read in place.
@@ -1375,6 +1375,8 @@ pub struct GeoIndex {
     pub(crate) retired: AtomicBool,
     /// test hook: background builds wait before they publish
     pub(crate) paused: AtomicBool,
+    /// builds that wait for the writer lock to publish
+    pub(crate) publishing: AtomicUsize,
     /// test hook: the next commit-path update fails
     #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fail_next: AtomicBool,
@@ -1391,6 +1393,7 @@ impl GeoIndex {
             done: Condvar::new(),
             retired: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            publishing: AtomicUsize::new(0),
             #[cfg(any(test, feature = "failpoints"))]
             fail_next: AtomicBool::new(false),
         }
@@ -1418,10 +1421,14 @@ impl GeoIndex {
         self.info.lock().message = Some(message);
     }
 
-    /// Wait until the build of `epoch` (or a later one) is over.
-    pub(crate) fn wait(&self, epoch: u64) {
+    /// Wait until the build of `epoch` (or a later one) is over, or until a build waits
+    /// for a writer lock whose holder is `blocked`, perhaps by this thread.
+    pub(crate) fn wait(&self, epoch: u64, blocked: impl Fn() -> bool) {
         let mut i = self.info.lock();
-        while i.finished < epoch && !self.retired.load(Ordering::SeqCst) {
+        while i.finished < epoch
+            && !self.retired.load(Ordering::SeqCst)
+            && !(self.publishing.load(Ordering::SeqCst) != 0 && blocked())
+        {
             self.done
                 .wait_for(&mut i, std::time::Duration::from_millis(50));
         }

@@ -66,32 +66,26 @@ const PAUSE: &str = "geo-build-paused";
 impl Store {
     /// Enable (or reconfigure) the spatial index and build it from the current state.
     /// The configuration is kept in `geo.json`. Writes go on while the index is built;
-    /// the returned status is the one after the build.
+    /// the returned status is the one after the build, or `building` when the build waits
+    /// to publish while the write transaction waits for application code.
     pub fn enable_geo(&self, c: GeoConfig) -> Result<GeoStatus> {
         c.validate()?;
         #[cfg(not(feature = "geo"))]
         return Err(crate::geo::not_built());
         #[cfg(feature = "geo")]
         {
-            let file = self.root.as_ref().map(|r| r.join(crate::geo::CONFIG_FILE));
-            let before = file.as_ref().and_then(|f| std::fs::read(f).ok());
-            if let Some(file) = &file {
-                super::write_atomic(file, &serde_json::to_vec_pretty(&c).expect("serializable"))?;
+            // One lock covers the file and the index, so a refused call writes nothing and
+            // concurrent calls leave the file of the index that is installed.
+            let w = self.admitted_writer()?;
+            if let Some(root) = &self.root {
+                super::write_atomic(
+                    &root.join(crate::geo::CONFIG_FILE),
+                    &serde_json::to_vec_pretty(&c).expect("serializable"),
+                )?;
             }
             let epoch = self.geo.load_full().map_or(1, |g| g.epoch() + 1);
-            let (idx, snap) = match self.install_geo(c, epoch) {
-                Ok(installed) => installed,
-                Err(e) => {
-                    // The next opening must not enable what this call refused.
-                    if let Some(file) = &file {
-                        match before {
-                            Some(before) => super::write_atomic(file, &before)?,
-                            None => std::fs::remove_file(file)?,
-                        }
-                    }
-                    return Err(e);
-                }
-            };
+            let (idx, snap) = self.install_geo(&w, c, epoch);
+            drop(w);
             self.spawn_geo_build(idx.clone(), epoch, snap, true);
             self.wait_geo_epoch(&idx, epoch)
         }
@@ -139,7 +133,8 @@ impl Store {
     }
 
     /// Rebuild the spatial index of the current generation from RDF (after a failure,
-    /// for instance). Writes go on meanwhile.
+    /// for instance). Writes go on meanwhile. The returned status is as for
+    /// [`enable_geo`](Self::enable_geo).
     pub fn rebuild_geo(&self) -> Result<GeoStatus> {
         self.snapshot().check_index_config(AuxiliaryIndex::Geo)?;
         if !self.geo_enabled() {
@@ -198,13 +193,14 @@ impl Store {
 
     /// Wait for a running build of the spatial index (the one started at open, say) and
     /// return the status after it (`None`: not enabled). Returns at once while builds
-    /// are paused.
+    /// are paused, and before the build is over when it waits to publish while the write
+    /// transaction waits for application code.
     pub fn wait_geo(&self) -> Option<GeoStatus> {
         #[cfg(feature = "geo")]
         if let Some(idx) = self.geo.load_full()
             && !idx.paused.load(Ordering::SeqCst)
         {
-            idx.wait(idx.epoch());
+            idx.wait(idx.epoch(), || self.check_writer_callbacks().is_err());
         }
         self.geo_status()
     }
@@ -263,13 +259,15 @@ impl Store {
                     return;
                 }
             };
-            let (idx, snap) = match self.install_geo(cfg, 1) {
-                Ok(installed) => installed,
+            let w = match self.admitted_writer() {
+                Ok(w) => w,
                 Err(e) => {
                     self.index_open_failed(AuxiliaryIndex::Geo, e);
                     return;
                 }
             };
+            let (idx, snap) = self.install_geo(&w, cfg, 1);
+            drop(w);
             self.spawn_geo_build(idx, 1, snap, true);
         }
     }
@@ -538,15 +536,16 @@ pub(super) fn historical_geo_view(config: Arc<GeoConfig>, epoch: u64) -> Arc<Geo
 #[cfg(feature = "geo")]
 impl Store {
     /// Make a new index current (retiring the previous one) and publish the current
-    /// snapshot with a `building` view; returns the index and that snapshot.
+    /// snapshot with a `building` view, under the writer lock `_w`; returns the index and
+    /// that snapshot.
     fn install_geo(
         &self,
+        _w: &super::WriterLockGuard<'_>,
         mut cfg: GeoConfig,
         epoch: u64,
-    ) -> Result<(Arc<GeoIndex>, Arc<Snapshot>)> {
+    ) -> (Arc<GeoIndex>, Arc<Snapshot>) {
         // the server can switch query rewrite off whatever `geo.json` says
         cfg.query_rewrite &= self.opts.geo_query_rewrite;
-        let _w = self.admitted_writer()?;
         let idx = Arc::new(GeoIndex::new(cfg, epoch, self.opts.geo_budget_bytes));
         #[cfg(any(test, feature = "failpoints"))]
         idx.paused
@@ -557,7 +556,7 @@ impl Store {
         }
         let snap = self.snapshot();
         let snap = self.publish_geo(&snap, self.building_view(&idx, epoch, &snap));
-        Ok((idx, snap))
+        (idx, snap)
     }
 
     fn building_view(&self, idx: &GeoIndex, epoch: u64, snap: &Snapshot) -> GeoView {
@@ -584,7 +583,7 @@ impl Store {
     /// The status after the build of `epoch` (at once while builds are paused).
     fn wait_geo_epoch(&self, idx: &GeoIndex, epoch: u64) -> Result<GeoStatus> {
         if !idx.paused.load(Ordering::SeqCst) {
-            idx.wait(epoch);
+            idx.wait(epoch, || self.check_writer_callbacks().is_err());
         }
         self.geo_status()
             .ok_or_else(|| crate::error::Error::invalid("spatial index is not enabled"))
@@ -680,7 +679,10 @@ impl Store {
                 // and a commit queued before now carries a view derived from the old one
                 // (X09 section 17.3). The writer lock keeps new commits out meanwhile.
                 let mut w = loop {
-                    let w = cleanup.wrap(&writer, writer.lock());
+                    idx.publishing.fetch_add(1, Ordering::SeqCst);
+                    let w = writer.lock();
+                    idx.publishing.fetch_sub(1, Ordering::SeqCst);
+                    let w = cleanup.wrap(&writer, w);
                     if w.closed || superseded() {
                         drop(w);
                         idx.finish(epoch, None, None);
