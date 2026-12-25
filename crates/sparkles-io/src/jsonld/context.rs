@@ -281,9 +281,9 @@ impl Expansion<'_> {
     }
 }
 
-/// At least the length of a reference once it is resolved.
+/// What resolving a reference takes: the result, and the path before its dot segments go.
 fn resolved_size(base: Option<&str>, reference: &str) -> usize {
-    base.map_or(0, str::len) + reference.len() + 1
+    2 * (base.map_or(0, str::len) + reference.len()) + 1
 }
 
 /// The parts of a possible compact IRI: around the first colon, which is not the first
