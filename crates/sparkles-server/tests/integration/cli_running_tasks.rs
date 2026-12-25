@@ -413,7 +413,13 @@ fn a_success_that_does_not_describe_the_request_is_an_error() {
 }
 
 /// What the commands draw on a terminal, which a pseudoterminal stands in for.
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_vendor = "apple"
+))]
 mod terminal {
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};

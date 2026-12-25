@@ -104,7 +104,14 @@ mod mcp_bridge_pipes;
 mod mcp_scratch_expiry_serve;
 #[cfg(feature = "mcp")]
 mod mcp_stdio;
-#[cfg(unix)]
+// the systems where rustix can name a pseudoterminal
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_vendor = "apple"
+))]
 mod pseudoterminal;
 mod reviewed_requests;
 mod rust_client;

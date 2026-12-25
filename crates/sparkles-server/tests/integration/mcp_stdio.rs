@@ -505,6 +505,10 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     fn wait_for(fd: impl AsFd, events: PollFlags, deadline: Instant, label: &str) {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting on sparkles mcp for {label}"
+            );
             let timeout = Timespec::try_from(remaining).unwrap();
             match poll(&mut [PollFd::new(&fd, events)], Some(&timeout)) {
                 Ok(0) => panic!("timed out waiting on sparkles mcp for {label}"),

@@ -651,7 +651,13 @@ fn load_reports_progress_on_stderr_unless_quiet() {
 }
 
 /// Ctrl-C and SIGTERM end the line that the bar is drawn on, and still stop a load at once.
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_vendor = "apple"
+))]
 #[test]
 fn an_interrupted_load_ends_its_progress_line() {
     use rustix::process::Signal;
@@ -664,7 +670,13 @@ fn an_interrupted_load_ends_its_progress_line() {
 }
 
 /// A terminal that takes no output, as after Ctrl-S, does not keep the load running.
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_vendor = "apple"
+))]
 #[test]
 fn an_interrupted_load_stops_while_its_terminal_is_suspended() {
     use rustix::process::Signal;
@@ -676,7 +688,13 @@ fn an_interrupted_load_stops_while_its_terminal_is_suspended() {
 
 /// Send `signal` to a load that has drawn its bar on a terminal and waits for more input,
 /// check that the signal stops it, and return what the terminal showed.
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_vendor = "apple"
+))]
 fn interrupted_load(signal: rustix::process::Signal, suspended: bool) -> String {
     use rustix::process::{Pid, kill_process};
     use rustix::termios::{Action, tcflow};
