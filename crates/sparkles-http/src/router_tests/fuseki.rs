@@ -608,6 +608,67 @@ async fn a_dry_run_reports_a_refused_assembler() {
     assert!(s.state.get("y").is_none());
 }
 
+/// What a description names is checked in a dry run too, and a failed check is part of the
+/// report. The request without `dryRun` keeps the status of the failure.
+#[tokio::test]
+async fn an_assembler_dry_run_reports_failed_preparation() {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("load");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("bad.rules"), "[r: (?x").unwrap();
+    std::fs::write(dir.join("bad.ttl"), "<urn:a> <urn:p> .").unwrap();
+    let s = with_load_dir(&dir);
+    let mut cases = vec![
+        (
+            "a ja:MemoryDataset ; ja:data <file:absent.ttl>",
+            400,
+            "no such file",
+        ),
+        (
+            "a ja:MemoryDataset ; ja:data <file:../absent.ttl>",
+            403,
+            "load directory",
+        ),
+        (
+            "a ja:DatasetRDFS ; ja:rdfsSchema <file:bad.ttl> ; ja:dataset [ a ja:MemoryDataset ]",
+            400,
+            "bad.ttl",
+        ),
+    ];
+    if cfg!(feature = "reasoning") {
+        cases.push((
+            r#"a ja:RDFDataset ; ja:defaultGraph [ a ja:InfModel ;
+                <http://jena.hpl.hp.com/2003/RuleReasoner#ruleMode> "backward" ;
+                ja:reasoner [ ja:reasonerURL <http://jena.hpl.hp.com/2003/GenericRuleReasoner> ;
+                    ja:rulesFrom <file:bad.rules> ] ]"#,
+            400,
+            "the reasoner's rules",
+        ));
+    }
+    for (dataset, status, what) in cases {
+        let body = description("x", dataset);
+        let r = describe_dataset(&s, "?dryRun=true", body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{dataset}: {}", r.text());
+        let j = r.json();
+        assert_eq!(
+            (&j["dryRun"], &j["accepted"]),
+            (&true.into(), &false.into()),
+            "{j}"
+        );
+        let items = j["report"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["kind"] == "unsupported"
+                && i["place"] == "dataset /x"
+                && i["message"].as_str().unwrap().contains(what)),
+            "{dataset}: {j}"
+        );
+        let r = describe_dataset(&s, "", body).await;
+        assert_eq!(r.status.as_u16(), status, "{dataset}: {}", r.text());
+        assert!(r.text().contains(what), "{dataset}: {}", r.text());
+        assert!(s.state.get("x").is_none(), "{dataset}");
+    }
+}
+
 #[tokio::test]
 async fn graph_store_takes_and_gives_jena_binary_syntaxes() {
     let s = server();

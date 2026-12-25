@@ -128,7 +128,18 @@ internal class StageBatching(private val dsg: DatasetGraphSparkles, private val 
             // a variable that every input solution binds has nothing to bring back
             val news = vars.entries.filter { (from, _) -> rows.any { !it.contains(from) } }
             for ((_, to) in news) q.addResultVar(to)
-            return Joined(open(q, exec, rows, noCache = true) { originals[it] ?: Var.alloc(it) }, rows, news.map { it.key })
+            // The answer has the original names again, where the query may use `?row` itself.
+            val number = numberVar(rows)
+            val iter = open(q, exec, rows, noCache = true) { if (it == ROW.varName) number else originals[it] ?: Var.alloc(it) }
+            return Joined(iter, rows, number, news.map { it.key })
+        }
+
+        /** A variable for the number of the input solution that neither the pattern nor an input solution has. */
+        private fun numberVar(rows: List<Binding>): Var {
+            var v = ROW
+            var i = 0
+            while (v in vars || rows.any { it.contains(v) }) v = Var.alloc("row${i++}")
+            return v
         }
 
         private fun addPattern(group: ElementGroup) {
@@ -150,14 +161,19 @@ internal class StageBatching(private val dsg: DatasetGraphSparkles, private val 
         }
     }
 
-    /** The answer for one chunk, whose rows name the input solution each one extends. */
-    class Joined(private val iter: QueryIterSparkles, private val rows: List<Binding>, private val news: List<Var>) {
+    /** The answer for one chunk, whose rows name the input solution each one extends in `number`. */
+    class Joined(
+        private val iter: QueryIterSparkles,
+        private val rows: List<Binding>,
+        private val number: Var,
+        private val news: List<Var>,
+    ) {
         fun hasNext(): Boolean = iter.hasNext()
 
         fun next(): Binding {
             val b = iter.nextBinding()
             if (iter.recovered) return b
-            val parent = rows[b.get(ROW).literalLexicalForm.toInt()]
+            val parent = rows[b.get(number).literalLexicalForm.toInt()]
             val out = BindingFactory.builder(parent)
             for (v in news) if (!parent.contains(v)) b.get(v)?.let { out.add(v, it) }
             return out.build()
@@ -223,7 +239,10 @@ internal class StageBatching(private val dsg: DatasetGraphSparkles, private val 
     }
 
     private companion object {
-        /** The column with the number of the input solution. The pattern's variables are `v0`, `v1` and so on. */
+        /**
+         * The column with the number of the input solution. In the query's text the pattern's
+         * variables are `v0`, `v1` and so on, so none of them has this name.
+         */
         val ROW: Var = Var.alloc("row")
         const val MIN_ROWS = 4
         const val FIRST_CHUNK = 16

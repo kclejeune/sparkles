@@ -318,40 +318,50 @@ async fn create_dataset_inner(
                 gsp_direct_naming: &st2.gsp_direct_naming,
                 file_loads: &st2.file_loads,
             };
-            Ok(match fuseki::assembler::parse(&body, format, &server) {
-                Ok(spec) => {
-                    let prepared = sparkles_runtime::fuseki_config::runtime::Prepared::new(
-                        spec.plan,
-                        &st2.file_loads,
-                    )?;
-                    Ok((prepared, spec.report))
+            let fuseki::assembler::Spec { plan, mut report } =
+                match fuseki::assembler::parse(&body, format, &server) {
+                    Ok(spec) => spec,
+                    Err(refusal) => {
+                        let e = err(StatusCode::BAD_REQUEST, refusal.message);
+                        return Ok(Err((refusal.report, e)));
+                    }
+                };
+            let place = format!("dataset /{}", plan.name);
+            let prepared = (|| -> ApiResult<_> {
+                let prepared =
+                    sparkles_runtime::fuseki_config::runtime::Prepared::new(plan, &st2.file_loads)?;
+                let geo = sparkles_runtime::geo::create_option(&prepared.geo)?;
+                let text = text_create_option(&prepared.text)?;
+                Ok((prepared, geo, text))
+            })();
+            match prepared {
+                Ok((prepared, geo, text)) => Ok(Ok((prepared, geo, text, report))),
+                // the server failed, which says nothing of the description
+                Err(e) if e.0.is_server_error() && e.0 != StatusCode::NOT_IMPLEMENTED => Err(e),
+                Err(e) => {
+                    report.unsupported(place, e.1["error"].as_str().unwrap_or_default());
+                    Ok(Err((report, e)))
                 }
-                Err(refusal) => Err(refusal),
-            })
+            }
         })
         .await?;
-        let (prepared, report) = match read {
+        let (prepared, geo, text, report) = match read {
             Ok(read) => read,
-            Err(refusal) if dry_run => {
+            Err((report, _)) if dry_run => {
                 return Ok(Json(json!({
                     "dryRun": true,
                     "accepted": false,
-                    "report": refusal.report.items,
+                    "report": report.items,
                 }))
                 .into_response());
             }
-            Err(refusal) => return Err(err(StatusCode::BAD_REQUEST, refusal.message)),
+            Err((_, e)) => return Err(e),
         };
         let kind = match prepared.kind {
             DbType::Mem => "mem",
             DbType::Persistent => "persistent",
         };
-        let options = (
-            prepared.name.clone(),
-            kind.to_string(),
-            sparkles_runtime::geo::create_option(&prepared.geo)?,
-            text_create_option(&prepared.text)?,
-        );
+        let options = (prepared.name.clone(), kind.to_string(), geo, text);
         description = Some((prepared, report));
         options
     } else if ct == "application/json" {

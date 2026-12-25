@@ -73,6 +73,29 @@ fn a10_query_only_examples_convert_with_an_update_endpoint() {
     }
 }
 
+/// The converter turns the timeout of Jena's server example into `--timeout`, which a
+/// description sent to a running server cannot set.
+#[test]
+fn the_server_timeout_example_is_refused() {
+    let dir = jena().join("examples");
+    let body = std::fs::read(dir.join("config-timeout-server.ttl")).unwrap();
+    let file_loads = FileLoads::under(&dir).unwrap();
+    let server = assembler::Server {
+        union_default_graph: false,
+        gsp_direct_naming: &GspDirectNaming::OFF,
+        file_loads: &file_loads,
+    };
+    let refused = assembler::parse(&body, oxrdfio::RdfFormat::Turtle, &server)
+        .err()
+        .expect("the timeout is refused");
+    assert!(
+        refused.message.contains("server: query timeout 10 s"),
+        "{}",
+        refused.message
+    );
+    assert!(refused.report.has_unsupported());
+}
+
 /// A10: where the assembler bodies of `POST /$/datasets` accept a description, the
 /// converter makes a dataset of the same name, type, indexes, inference and data files.
 #[test]

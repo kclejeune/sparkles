@@ -8,8 +8,13 @@
 //! created. Settings that Sparkles keeps for the whole server (timeouts, access rules)
 //! are refused.
 
-use super::convert::{Converter, DatasetPlan, Inputs, Mode, Reasoning, SCHEMA_GRAPH, ServerPlan};
-use super::graph::{self, ACCESS, ConfigGraph, FUSEKI, GEO, JA, TDB1, TDB2, TEXT, short};
+use super::convert::{
+    Converter, DatasetPlan, Inputs, Mode, Reasoning, SCHEMA_GRAPH, ServerPlan, context_entry,
+    context_symbol, parse_timeout,
+};
+use super::graph::{
+    self, ACCESS, ConfigGraph, FUSEKI, GEO, JA, TDB1, TDB2, TEXT, as_subject, short,
+};
 use super::report::{Kind, Report};
 use crate::state::{AppState, Dataset, DbType, Task};
 use anyhow::Result;
@@ -98,6 +103,27 @@ pub fn convert(
     for s in g.of_type(&format!("{FUSEKI}Server")) {
         for t in g.about(&s) {
             let p = t.predicate.as_str();
+            // a timeout of the server is refused below, as one of the dataset is
+            if p == format!("{JA}context")
+                && let Some(entry) = as_subject(&t.object)
+            {
+                let (name, value) = context_entry(g, &entry);
+                let limits = match context_symbol(&name) {
+                    "queryTimeout" | "timeout" => Some(&mut c.timeouts.query),
+                    "updateTimeout" => Some(&mut c.timeouts.update),
+                    _ => None,
+                };
+                if let Some(limits) = limits {
+                    match parse_timeout(&value) {
+                        Some((secs, _)) => limits.push(("server".to_string(), secs)),
+                        None => c.report.unsupported(
+                            "server",
+                            format!("{name} \"{value}\" is not a timeout in milliseconds"),
+                        ),
+                    }
+                    continue;
+                }
+            }
             if p == format!("{FUSEKI}allowedUsers") {
                 c.report.unsupported(
                     "server",

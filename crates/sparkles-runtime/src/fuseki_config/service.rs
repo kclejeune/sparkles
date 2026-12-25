@@ -6,7 +6,8 @@ use super::convert::{
 };
 use super::endpoints;
 use super::graph::{
-    ACCESS, ConfigGraph, FUSEKI, GEO, TDB1, TDB2, TEXT, as_subject, boolean, lexical, short, shown,
+    ACCESS, ConfigGraph, FUSEKI, GEO, JA, TDB1, TDB2, TEXT, as_subject, boolean, lexical, short,
+    shown,
 };
 use anyhow::{Result, bail};
 use oxrdf::{NamedOrBlankNode, Term};
@@ -14,6 +15,20 @@ use std::path::PathBuf;
 
 /// Graph access entries of a registry: user → graphs.
 pub(super) type Registry = Vec<(String, Vec<String>)>;
+
+/// The dataset types the converter reads, one entry for each kind of dataset.
+const DATASET_TYPES: [(&str, &[&str]); 7] = [
+    (TDB2, &["DatasetTDB2", "DatasetTDB"]),
+    (TDB1, &["DatasetTDB"]),
+    (JA, &["MemoryDataset", "DatasetTxnMem", "DatasetMemory"]),
+    (TEXT, &["TextDataset"]),
+    (GEO, &["GeosparqlDataset", "geosparqlDataset"]),
+    (JA, &["DatasetRDFS"]),
+    (ACCESS, &["AccessControlledDataset"]),
+];
+
+/// Types of Jena's vocabulary that a dataset of any kind may state beside its own.
+const DATASET_SUPERTYPES: [&str; 2] = ["RDFDataset", "Object"];
 
 impl Converter<'_> {
     /// One service: its name, endpoints and dataset.
@@ -365,6 +380,9 @@ impl Converter<'_> {
             plan.aggregate_errors = Some(m);
         }
         let types = g.types(d);
+        if self.mode == Mode::Runtime {
+            self.dataset_types(&types, place);
+        }
         let is = |t: String| types.contains(&t);
         if is(format!("{TDB2}DatasetTDB2"))
             || is(format!("{TDB2}DatasetTDB"))
@@ -461,6 +479,47 @@ impl Converter<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Refuse the types of a dataset that its conversion would leave out: those the
+    /// converter does not know, and those of a second kind of dataset.
+    fn dataset_types(&mut self, types: &[String], place: &str) {
+        let mut unknown = Vec::new();
+        let mut kinds = Vec::new();
+        for t in types {
+            let kind = DATASET_TYPES.iter().position(|(ns, names)| {
+                t.strip_prefix(*ns)
+                    .is_some_and(|local| names.contains(&local))
+            });
+            match kind {
+                Some(k) if !kinds.contains(&k) => kinds.push(k),
+                Some(_) => {}
+                None if t
+                    .strip_prefix(JA)
+                    .is_some_and(|local| DATASET_SUPERTYPES.contains(&local)) => {}
+                None => unknown.push(short(t)),
+            }
+        }
+        // a dataset with none of the known types is refused as a whole
+        if !unknown.is_empty() && unknown.len() < types.len() {
+            self.report.unsupported(
+                place,
+                format!(
+                    "the dataset type {} has no Sparkles equivalent",
+                    unknown.join(", ")
+                ),
+            );
+        }
+        if kinds.len() > 1 {
+            let names: Vec<String> = types.iter().map(|t| short(t)).collect();
+            self.report.unsupported(
+                place,
+                format!(
+                    "the dataset has types of several kinds of dataset: {}",
+                    names.join(", ")
+                ),
+            );
+        }
     }
 
     fn tdb(

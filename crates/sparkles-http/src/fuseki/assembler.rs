@@ -352,6 +352,77 @@ mod tests {
     }
 
     #[test]
+    fn every_type_of_a_dataset_is_read_or_refused() {
+        let service = |dataset: &str| {
+            spec(&format!(
+                r#"@prefix text: <http://jena.apache.org/text#> .
+                   [] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ {dataset} ] ."#
+            ))
+        };
+        for dataset in [
+            "a ja:MemoryDataset, <urn:unsupported>",
+            "a <urn:unsupported>, tdb2:DatasetTDB2",
+            "a ja:RDFDataset, <urn:unsupported>",
+            "a <urn:unsupported>",
+            // the dataset inside a wrapper
+            "a ja:DatasetRDFS ; ja:rdfsSchema <file:a.ttl> ; \
+             ja:dataset [ a ja:MemoryDataset, <urn:unsupported> ]",
+        ] {
+            let e = service(dataset).unwrap_err();
+            assert!(e.contains("urn:unsupported"), "{dataset}: {e}");
+        }
+        // the conversion would follow one of the two and drop the other
+        for dataset in [
+            "a ja:MemoryDataset, tdb2:DatasetTDB2",
+            "a ja:MemoryDataset, text:TextDataset",
+        ] {
+            let e = service(dataset).unwrap_err();
+            assert!(e.contains("several kinds"), "{dataset}: {e}");
+        }
+        // two names of one kind, and Jena's superclasses of every dataset
+        for (dataset, memory) in [
+            ("a ja:MemoryDataset, ja:DatasetTxnMem", true),
+            ("a ja:RDFDataset, ja:Object, ja:MemoryDataset", true),
+            ("a tdb2:DatasetTDB2, ja:RDFDataset", false),
+        ] {
+            assert_eq!(service(dataset).unwrap(), ("x".into(), memory), "{dataset}");
+        }
+    }
+
+    #[test]
+    fn server_timeouts_are_refused() {
+        let service = |context: &str| {
+            spec(&format!(
+                r#"[] a fuseki:Server ; ja:context [ {context} ] .
+                   [] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ] ."#
+            ))
+        };
+        for (context, what) in [
+            (
+                r#"ja:cxtName "arq:queryTimeout" ; ja:cxtValue "10000,60000""#,
+                "server: query timeout 60 s",
+            ),
+            (
+                r#"ja:cxtName "http://jena.apache.org/ARQ#queryTimeout" ; ja:cxtValue "1000""#,
+                "server: query timeout 1 s",
+            ),
+            (
+                r#"ja:cxtName "arq:updateTimeout" ; ja:cxtValue "2000""#,
+                "server: update timeout 2 s",
+            ),
+            (
+                r#"ja:cxtName "arq:queryTimeout" ; ja:cxtValue "soon""#,
+                "not a timeout",
+            ),
+        ] {
+            let e = service(context).unwrap_err();
+            assert!(e.contains(what), "{context}: {e}");
+        }
+        // the server keeps its other settings, which the report says
+        assert!(service(r#"ja:cxtName "arq:optFilterPlacement" ; ja:cxtValue "false""#).is_ok());
+    }
+
+    #[test]
     fn refusals_name_what_is_refused() {
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a <http://jena.apache.org/text#TextDataset> ] ."#).unwrap_err();
         assert!(e.contains("text:TextDataset has no text:index"), "{e}");

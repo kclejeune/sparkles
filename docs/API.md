@@ -1143,14 +1143,18 @@ an array that says what each part of the description became.
 
 `?dryRun=true` creates nothing. It answers `200` with `{ "dryRun": true, "accepted": true,
 "name", "type", "text", "geo", "report" }`, or with `accepted: false` and the report of a
-description that would be refused.
+description that would be refused. The report includes files that are missing or outside
+the load directory, and rules and schemas that do not parse. Data files are parsed only by
+the load.
 
 `tdb2:location` is otherwise ignored, because Sparkles keeps its databases under its data
 directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`. Inferences are
 materialized once, and later writes follow `--auto-reason` or `PUT /$/reason/{ds}/auto`.
 Anything without a counterpart is refused with a `400` that names it. That covers access
-control in the description, which belongs in the `--auth-config` file, timeouts, which
-apply to the whole server, custom endpoint names and Java classes. A service without a
+control in the description, which belongs in the `--auth-config` file, timeouts of the
+server, the dataset or an endpoint, which `serve --timeout` and `--update-timeout` set for
+the whole server, custom endpoint names, Java classes and dataset types that Sparkles does
+not know. A dataset with the types of two kinds of dataset is refused. A service without a
 write endpoint is refused too, since Sparkles serves every endpoint of a dataset.
 `sparkles config import fuseki` translates a whole configuration, with its indexes,
 inference, timeouts and access rules, into server flags and settings files

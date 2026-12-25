@@ -452,27 +452,8 @@ impl Converter<'_> {
             let Some(c) = as_subject(c) else {
                 continue;
             };
-            let name = g
-                .one(&c, &ja("cxtName"))
-                .ok()
-                .flatten()
-                .and_then(|t| lexical(t).or(iri(t)))
-                .unwrap_or("")
-                .to_string();
-            let value = g
-                .one(&c, &ja("cxtValue"))
-                .ok()
-                .flatten()
-                .and_then(|t| lexical(t).or(iri(t)))
-                .unwrap_or("")
-                .to_string();
-            // `arq:queryTimeout`, or the symbol's full IRI
-            let local = name
-                .rsplit_once(['#', ':'])
-                .map(|(_, l)| l)
-                .unwrap_or(&name)
-                .to_string();
-            match local.as_str() {
+            let (name, value) = context_entry(g, &c);
+            match context_symbol(&name) {
                 "queryTimeout" | "timeout" => match parse_timeout(&value) {
                     Some((secs, first)) => {
                         if first {
@@ -591,9 +572,27 @@ pub(super) enum Scope {
     Local,
 }
 
+/// The `ja:cxtName` and `ja:cxtValue` of one `ja:context`.
+pub(super) fn context_entry(g: &ConfigGraph, c: &NamedOrBlankNode) -> (String, String) {
+    let text = |p: &str| {
+        g.one(c, &ja(p))
+            .ok()
+            .flatten()
+            .and_then(|t| lexical(t).or(iri(t)))
+            .unwrap_or("")
+            .to_string()
+    };
+    (text("cxtName"), text("cxtValue"))
+}
+
+/// The symbol a context name such as `arq:queryTimeout` or its full IRI ends with.
+pub(super) fn context_symbol(name: &str) -> &str {
+    name.rsplit_once(['#', ':']).map_or(name, |(_, l)| l)
+}
+
 /// `"10000"` or `"1000,60000"` (first result, overall) in milliseconds → seconds, and
 /// whether a first-result part was given.
-fn parse_timeout(v: &str) -> Option<(f64, bool)> {
+pub(super) fn parse_timeout(v: &str) -> Option<(f64, bool)> {
     let parts: Vec<&str> = v.split(',').map(str::trim).collect();
     let ms: f64 = parts.last()?.parse().ok()?;
     if !(ms.is_finite() && ms >= 0.0) || parts.len() > 2 {

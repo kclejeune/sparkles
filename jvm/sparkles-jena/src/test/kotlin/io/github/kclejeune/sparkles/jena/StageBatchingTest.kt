@@ -132,6 +132,29 @@ class StageBatchingTest {
         assertEquals(queries.size.toLong(), fallbacks)
     }
 
+    /** A chunk numbers its input solutions in a column of its own, whatever the query calls its variables. */
+    @Test fun a_variable_named_row_keeps_its_bindings() {
+        val reference = DatasetGraphFactory.createTxnMem().also(::load)
+        batches { ds ->
+            for (q in listOf(
+                // the pattern binds ?row
+                "{ VALUES ?p { :p1 :p2 :p3 :p4 :p5 } FILTER(<$java>(?p)) ?p :age ?row ; :name ?n }",
+                // every input solution binds it, inside and outside the pattern
+                "{ VALUES ?row { :p1 :p2 :p3 :p4 :p5 } FILTER(<$java>(?row)) ?row :knows ?q . ?q :name ?n }",
+                "{ VALUES (?p ?row) { (:p1 9) (:p2 8) (:p3 7) (:p4 6) (:p5 5) } FILTER(<$java>(?p)) ?p :age ?a ; :name ?n }",
+                // some of them do, and the names tried next are taken as well
+                "{ VALUES (?p ?row) { (:p1 1) (:p2 UNDEF) (:p3 3) (:p4 UNDEF) (:p5 0) } FILTER(<$java>(?p)) ?p :age ?row ; :name ?n }",
+                "{ VALUES (?p ?row0) { (:p1 9) (:p2 8) (:p3 7) (:p4 6) (:p5 5) } FILTER(<$java>(?p)) ?p :age ?row ; :name ?row1 }",
+            )) {
+                val expected = rows(reference, parse(q), context())
+                assertFalse(expected.isEmpty(), q)
+                val before = ds.handle.queryTimeNanos.get()
+                assertEquals(expected, rows(ds, parse(q), context()), q)
+                assertTrue(ds.handle.queryTimeNanos.get() > before, "ran natively: $q")
+            }
+        }
+    }
+
     @Test fun stages_read_the_union_default_graph() {
         val reference = DatasetGraphFactory.createTxnMem().also(::load)
         batches { ds ->
