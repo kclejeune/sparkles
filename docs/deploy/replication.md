@@ -4,31 +4,30 @@ description: Configure asynchronous read replicas, control read consistency with
 
 # Replication
 
-An asynchronous replica follows one dataset's `main` branch from a primary server,
-preserves the primary's commit numbers and refuses local writes with `403`. Use replicas
-to scale read traffic or maintain a warm standby; failover requires manual promotion.
+An asynchronous replica follows one dataset's `main` branch from a primary, keeps the
+primary's commit numbers and rejects local writes with `403`. Use replicas to scale reads
+or hold a warm standby; failover requires manual promotion.
 
 ```mermaid
 flowchart TD
     pri["Primary main branch"] -->|"verified capture"| boot["Replica bootstrap"]
-    pri -->|"Async commit stream"| rep["Read replica (403 on writes)"]
+    pri -->|"Async commit stream"| rep["Read replica (403 writes)"]
     boot --> rep
+    rep -->|"minCommit=N read"| cli["Client"]
     rep -.->|"manual promote"| fork["New UUID + forkedFrom"]
 ```
 
 ## Prerequisites
 
-- A primary dataset with a `replication` grant (see
-  [replication grants](access-control.md#replication-grants)) or mutual TLS peer
-  certificates listed in `--peer-roster-file` or `[[peers]]`. The replica fetches the
-  initial capture itself from the primary.
-- Network reachability from the replica to the primary over HTTPS (or loopback HTTP for
-  local tests).
+- Primary dataset with a `replication` grant
+  ([replication grants](access-control.md#replication-grants)) or mutual TLS peer certs in
+  `--peer-roster-file` or `[[peers]]`.
+- HTTPS reachability from replica to primary (or loopback HTTP for local tests).
 
 ## Replica lifecycle
 
-A replica bootstraps by fetching a verified capture from the primary containing the
-dataset generation, history and identity, then long-polls the primary for new commits.
+A replica fetches a verified capture (generation, history and identity), then long-polls
+the primary for new commits.
 
 ```sh
 sparkles serve --port 3031 --data /srv/replica \
@@ -37,9 +36,8 @@ sparkles serve --port 3031 --data /srv/replica \
   --replication-token-file /run/secrets/replication-token
 ```
 
-To manage multiple settings in one file, pass `--replication-config` pointing to a TOML
-configuration file. A primary authenticating static mutual TLS peers configures TLS,
-client CA verification and the peer roster instead:
+Use a TOML file via `--replication-config` to manage multiple settings together. A
+primary using mutual TLS configures TLS, client CA verification and the peer roster:
 
 ```sh
 sparkles serve --port 3030 --data /srv/primary \
@@ -49,51 +47,43 @@ sparkles serve --port 3030 --data /srv/primary \
   --peer-roster-file /etc/sparkles/peers.toml
 ```
 
-Graph-restricted grants cannot replicate because replicas copy whole generations and
-commits. See [replication commands](../USAGE.md#replication) for retention flags and
-online management.
+Graph-restricted grants cannot replicate whole generations. See
+[replication commands](../USAGE.md#replication) for retention flags and online controls.
 
 ## Read consistency
 
-Clients can request an exact commit or wait for a recent write to arrive on the replica.
-
-- **Read-your-writes:** pass `minCommit=N` on a query request. The replica answers once it
-  reaches commit `N`, or returns `503 commit-not-visible` when its wait times out.
-- **Exact snapshot:** pass `at=commit:N` to read a specific retained commit number.
-- **Fork detection:** send the original `Sparkles-Dataset-Id` header with `minCommit` so
-  clients detect commits missing from a promoted fork.
+- **Read-your-writes:** pass `minCommit=N` on queries to wait for commit `N`, or receive
+  `503 commit-not-visible` on timeout.
+- **Exact snapshot:** pass `at=commit:N` to read a retained commit number.
+- **Fork detection:** send `Sparkles-Dataset-Id` with `minCommit` to spot commits missing
+  from a promoted fork.
 
 ## Operations and failover
 
 ### Health and lag monitoring
 
-Readiness routes expose replica state to load balancers and operators.
-
-- **Single dataset:** `/$/ready/{ds}` returns `503` while the replica is paused, has not
-  reached its primary or exceeds its lag limit.
-- **Any ready replica:** `/$/health/replica` returns success when at least one replica is
-  ready.
-- **Status inspection:** open **Admin > Replication** in the web UI or check
-  [replication status](../API.md#replication) for role, lag, last contact and known
+- **Single dataset:** `/$/ready/{ds}` returns `503` when paused, disconnected or past lag
+  limit.
+- **Any ready replica:** `/$/health/replica` succeeds when at least one replica is ready.
+- **Status inspection:** **Admin > Replication** or
+  [replication status](../API.md#replication) reports role, lag, last contact and known
   replicas.
 
 ### Manual failover
 
-Failover is manual, and promoting a lagging replica loses commits that have not arrived
-from the primary.
+Promoting a lagging replica drops unreceived commits from the primary.
 
 1. Stop writes on the primary dataset.
-2. Compare the head commit numbers on the primary and the replica.
-3. Promote the replica from **Admin > Replication** or with the
-   [replication promote command](../USAGE.md#replication).
+2. Compare head commit numbers on primary and replica.
+3. Promote via **Admin > Replication** or the
+   [promote command](../USAGE.md#replication).
 
-Promotion mints a new dataset UUID and records the previous UUID in `forkedFrom`. Pointing
-another replica at a different primary still uses the CLI or API. Re-point clients after
-verifying key application queries against the promoted dataset.
+Promotion mints a new UUID and records the prior UUID in `forkedFrom`. Re-point clients
+after verifying key queries.
 
 ## Limits
 
-Replication follows one dataset's `main` branch asynchronously. It excludes non-`main`
+Replication follows one dataset's `main` branch asynchronously and excludes non-`main`
 branch families, encrypted captures, continuous archiving, synchronous quorum and
-automatic failover. See [feature limitations](../guides-limitations.md) and
-[backup and restore](backup-and-restore.md) for complementary protection.
+automatic failover ([limitations](../guides-limitations.md),
+[backup and restore](backup-and-restore.md)).

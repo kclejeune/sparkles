@@ -5,8 +5,7 @@ description: Size memory profiles, query pools, disk spill and storage reserves 
 # Sizing and scale
 
 Sparkles trades resident memory for query speed through decoded-block caches and streaming
-execution while keeping large datasets within bounded RAM. Measure startup allowances with
-`--dry-run` before sizing a host or container limit.
+execution within bounded RAM. Run `--dry-run` before sizing a host or container cap.
 
 ```mermaid
 flowchart TD
@@ -18,10 +17,8 @@ flowchart TD
 
 ## Memory profiles
 
-Sparkles ships a default memory profile for ordinary hosts and a `small` profile for
-constrained hosts or containers. Both profiles keep automatic caches together within one
-quarter of available memory at startup (the smaller of physical RAM and Linux cgroup
-limits, assuming 512 MiB when unknown).
+Both profiles cap automatic caches combined within 25% of startup memory (the lower of
+physical RAM and Linux cgroup limits, assuming 512 MiB when unknown).
 
 | Automatic upper limit | `default` profile | `small` profile |
 |---|---:|---:|
@@ -33,76 +30,57 @@ limits, assuming 512 MiB when unknown).
 | Single-query memory | 8192 MiB | 1024 MiB |
 | Shared query pool | Half left after caches | Same, capped at 2048 MiB |
 
-Vector and spatial index budgets are added to the retained pool and can exceed physical
-RAM unless `--vector-memory-mb` and `--geo-mb` are set on small hosts. Memory profiles
-cap caches and query work, not total resident process memory. See
-[memory and caches](../USAGE.md#memory-and-caches) for details.
+Vector and spatial budgets add onto the retained pool; set `--vector-memory-mb` and
+`--geo-mb` on small hosts. Profiles cap caches and query work, not total RSS
+([memory and caches](../USAGE.md#memory-and-caches)).
 
 ## Published scale measurements
 
-Benchmark results are controlled single-workload measurements rather than production SLAs,
-and RSS figures depend on memory mapping versus explicit reads.
+These single-workload benchmark runs are not production SLAs, and RSS depends on memory
+mapping versus explicit reads.
 
 ### Billion-triple DBpedia
 
 Full English DBpedia (1,237,418,025 lines, 1,014,683,275 distinct triples, 205.9M terms)
-ran inside a 14 GiB cap with no swap, an 8 GiB query budget and a 300 s timeout.
+ran inside a 14 GiB cap, no swap, 8 GiB query budget and 300 s timeout:
 
-- **On-disk index:** `28.7 GiB` for Sparkles, compared with `33.4 GiB` for QLever and
-  `69.7 GiB` for Fluree.
-- **Post-run RSS:** `4,480 MiB` for Sparkles (memory-mapped clean file pages count toward
-  RSS), compared with `1,426 MiB` for QLever (`pread` excludes clean page cache).
-- **Throughput:** `1,517 q/s` on `entity-facts-1` and `830 q/s` on `place-births-1` with
-  16 clients.
+- **On-disk index:** `28.7 GiB` Sparkles vs `33.4 GiB` QLever and `69.7 GiB` Fluree.
+- **Post-run RSS:** `4,480 MiB` Sparkles (`mmap` counts clean page cache) vs `1,426 MiB`
+  QLever (`pread` excludes it).
+- **Throughput:** `1,517 q/s` (`entity-facts-1`) and `830 q/s` (`place-births-1`) at 16
+  clients.
 
-Full timings, host specifications and methodology live in the
-[DBpedia results](../benchmarks/dbpedia/RESULTS.md) and the
-[memory and disk results](../benchmarks/memory/RESULTS.md) (QLever and Fluree index sizes
-and RSS).
+See [DBpedia results](../benchmarks/dbpedia/RESULTS.md) and
+[memory and disk results](../benchmarks/memory/RESULTS.md).
 
-### Cache and index sizing
+### Cache and load sizing
 
-On the 10.5M-triple synthetic workload, the working set touched about 378 MiB of index
-blocks. Running with a 256 MiB block cache reached 237 q/s (1,056 ms sum of 28 query
-means), matching 1,024 MiB (234 q/s, 1,058 ms), while disabling the cache dropped
-throughput to 127 q/s (3,548 ms). See
-[memory and disk results](../benchmarks/memory/RESULTS.md) for full sweeps and host
-records.
-
-On the 50M-triple DBpedia slice, a single-pass load completed in 24.55 s with 3,229 MiB
-peak RSS and a 1.41 GiB on-disk index. See
-[DBpedia results](../benchmarks/dbpedia/RESULTS.md) for load comparisons.
+On the 10.5M-triple synthetic set (~378 MiB working set), a 256 MiB block cache matched
+1,024 MiB (237 q/s and 1,056 ms versus 234 q/s and 1,058 ms), while disabling it dropped
+throughput to 127 q/s (3,548 ms). A 50M-triple DBpedia slice loaded in 24.55 s with
+3,229 MiB peak RSS and 1.41 GiB index ([memory results](../benchmarks/memory/RESULTS.md),
+[DBpedia results](../benchmarks/dbpedia/RESULTS.md)).
 
 ## Disk spill and reservations
 
-Queries that exceed their memory budget spill sorted runs and intermediates to disk.
-
-- **Spill encryption:** `--spill encrypted` encrypts temporary files with in-memory keys;
-  `--spill off` keeps query data off disk entirely.
-- **Spill directory:** place `--spill-dir` on fast local storage. Configure the shared
-  space cap and per-query cap with the [memory and caches](../USAGE.md#memory-and-caches)
-  flags.
-- **Shared reservations:** spill files, staged uploads, local backups, restores and
-  storage writes share disk reservations per filesystem, subtracting active writes and the
-  highest free-space reserve in use.
-
-Bulk loads reserve space for compressed batches and blank-node spills before writing them.
-Ensure free disk covers both index growth and temporary build peaks.
+- **Spill modes:** encrypted spill uses in-memory keys (`--spill encrypted`), while
+  disabling spill keeps query data off disk. Place `--spill-dir` on fast local storage
+  ([memory and caches](../USAGE.md#memory-and-caches)).
+- **Shared reservations:** spill, staged uploads, local backups, restores and writes share
+  per-filesystem reservations subtracting active writes and the highest free-space reserve.
+  Bulk loads reserve batch and blank-node spill space before writing.
 
 ## Diagnosing resource errors
 
-Inspect the HTTP status and response body when requests hit limits under load.
+- **`503` with `Retry-After`:** query pool full; inspect `--query-admission-wait` and
+  `/$/server/memory`.
+- **`503 write-backpressure`:** write feed full or overlapping update; wait `Retry-After`
+  and resend the same observation.
+- **`507` on query:** exhausted query budget (rows, response bytes, memory or spill) named
+  in the body.
+- **`507` on write:** free disk space or storage quota exhausted; check `sparkles quota`.
 
-- **`503` with `Retry-After`:** the shared query pool is full; check pool size,
-  `--query-admission-wait` and `/$/server/memory`.
-- **`503 write-backpressure`:** the write feed is full or an update overlaps an active
-  one; wait for `Retry-After`, then resend the same observation.
-- **`507` on a query:** an exhausted query budget (such as rows, response bytes, memory
-  or spill) named in the response body.
-- **`507` on a write:** free disk space or the dataset storage quota is exhausted; check
-  with `sparkles quota`.
-
-Run a dry run before deploying limit changes.
+Check computed limits with a dry run before deploying changes.
 
 ```sh
 sparkles serve --data /var/lib/sparkles --memory-profile small --dry-run

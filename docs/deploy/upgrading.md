@@ -4,10 +4,9 @@ description: Check on-disk format compatibility, migrate databases safely, recov
 
 # Upgrading
 
-On-disk index and metadata formats carry explicit versions, and a new build rejects any
-version it does not understand. Sparkles carries no released compatibility guarantee yet, so
-keep the matching binary, a verified backup and original source data whenever upgrading a
-database.
+On-disk index and metadata formats carry explicit versions, and new builds refuse unknown
+versions cleanly. Sparkles carries no release compatibility guarantee, so keep the
+matching binary, a verified backup and original source data during every upgrade.
 
 ```mermaid
 flowchart TD
@@ -20,58 +19,49 @@ flowchart TD
 
 ## Pre-upgrade checks
 
-Before touching production data, confirm which formats the running server uses and verify
-that a current backup restores cleanly.
-
 1. Query `GET /$/server` and inspect the `formats` field.
 2. Run a [restore verification drill](backup-and-restore.md#restore-verification-drill)
-   using the current build and record the backup manifest reference.
-3. Confirm free disk space can hold a second copy of the database if keeping the old
-   directory side by side.
+   with the current build and record its backup manifest reference.
+3. Verify free disk fits a second database copy when preserving the old directory.
 
 ## Migration procedure
 
-Stop every process that holds the database lock before running migration commands.
+Stop every process holding the database lock before running migration commands.
 
-1. Test compatibility without modifying files.
+1. Test compatibility without writing changes.
 
    ```sh
    sparkles migrate --loc /var/lib/sparkles/databases/books --check
    ```
 
-2. If the new build reports an unsupported format without an in-place migration path, dump
-   the dataset using the old compatible build and reload it into a fresh directory.
-3. Run the migration while preserving the previous directory copy.
+2. When a build reports an unsupported format without an in-place path, dump with the old
+   build and reload into a fresh directory.
+3. Migrate while preserving the previous directory copy.
 
    ```sh
    sparkles migrate --loc /var/lib/sparkles/databases/books --keep-old
    ```
 
-4. Start the new build with `--read-only` (or block writers at the proxy) until readiness,
-   integrity checks and key application queries pass.
+4. Start the new build with `--read-only` (or block writes at the proxy) until checks pass.
 
    ```sh
    sparkles check --loc /var/lib/sparkles/databases/books
    curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
    ```
 
-See [upgrading databases](../USAGE.md#upgrading-databases) for migration flags and
-recovery steps after an interrupted migration.
+See [upgrading databases](../USAGE.md#upgrading-databases) for recovery after an
+interrupted migration.
 
 ## Rollback
 
-If verification fails, keep both the migrated and preserved directories intact. Stop the
-new build and restore service using the compatible previous build with the verified
-pre-upgrade copy. Resolve any interrupted migration before attempting a restore or moving
-directories by hand.
+Keep both migrated and preserved directories intact if verification fails. Stop the new
+build and restart the previous compatible build against the preserved copy; resolve any
+interrupted migration before moving directories manually.
 
 ## Interrupted deletes and compatibility
 
-Restart the server after an interrupted dataset delete or in-place restore. Startup
-reconciles the catalog from `delete.json` and `config.json`. Keep any `.kept-*` or
-`.replaced-*` directory whose state is unclear, and stop every process using the
-database before manual recovery.
-
-For HTTP routes, CLI flags and library contracts, pin a build when scripts depend on exact
-JSON fields or exit codes. See the [API compatibility policy](../DEVELOPMENT.md#api-compatibility)
-and [compatibility boundaries](../CAPABILITIES.md#compatibility-boundaries).
+Restart the server after an interrupted delete or in-place restore; startup reconciles
+from `delete.json` and `config.json`. Keep unclear `.kept-*` or `.replaced-*` directories
+and stop all processes before manual recovery. Pin a build whenever scripts rely on exact
+JSON fields or exit codes ([API compatibility](../DEVELOPMENT.md#api-compatibility),
+[compatibility boundaries](../CAPABILITIES.md#compatibility-boundaries)).

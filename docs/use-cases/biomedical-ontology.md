@@ -1,28 +1,25 @@
 ---
-description: Curate OWL 2 biomedical ontologies with consequence-based classification when an edit is classified, DL Query, unsatisfiability checks, and SHACL release gates.
+description: Curate OWL 2 biomedical ontologies with consequence-based classification, DL Query, unsatisfiability checks and SHACL release gates.
 ---
 
 # Biomedical ontology curation and release validation
 
-When a curator adds or edits a logical definition in a disease or anatomy vocabulary, a
-misplaced class silently drops conditions from clinical cohort queries and drug-safety
-groupings. Sparkles runs a concurrent OWL 2 classifier, DL Query, SHACL metadata
-validation, and ROBOT-compatible release chains over one versioned store, catching broken
-axioms before a release ships.
+A misplaced logical axiom in a disease or anatomy ontology silently drops conditions from
+clinical cohorts and drug-safety queries. Sparkles combines OWL 2 classification, DL
+Query, SHACL metadata validation and ROBOT-compatible release chains in one versioned
+store.
 
-## The problem
+## Problem
 
-Managing an ontology in plain hierarchy tables, unreasoned RDF stores, or disconnected
-file pipelines slows curation and lets subtle errors escape. Adding an existential
-restriction or property chain reclassifies distant subclasses that asserted-only tables
-never compute, while a disjointness violation makes downstream classes unsatisfiable yet
-file pipelines catch it only in nightly builds. Logical consistency alone also misses
-absent labels or definitions, and bouncing files between separate editors, reasoners, and
-validators breaks single-commit branch traceability.
+Plain hierarchy tables miss existential restrictions and property chains, while
+disconnected file pipelines catch unsatisfiable classes only in nightly builds. Logical
+consistency still misses absent labels or definitions, and shuffling files across tools
+breaks single-commit branch traceability.
 
-## The graph model
+## Graph model
 
-How does a curation edit move from logical classification to a checked ontology release?
+Every ontology edit runs classification and metadata checks before a protected merge or
+release export proceeds.
 
 ```mermaid
 flowchart TD
@@ -34,18 +31,13 @@ flowchart TD
     meta --> shacl
 ```
 
-- **Anatomy and disorder classes:** named classes (such as `Heart`, `CardiacMuscleCell`,
-  `CardiacDisorder`, and `Myocarditis`) live in RDF or OWL Functional Syntax alongside
-  human-readable labels and curation annotations.
-- **Logical axioms:** transitive `partOf` edges, a property chain composing `locatedIn`
-  with `partOf`, class disjointness between cells and organs, and equivalence definitions
-  encode domain semantics once in the ontology.
-- **Kept OWL 2 classifications:** consequence-based classification across OWL 2 EL,
-  Horn-SHIQ, and bounded disjunctive DL persists inferred hierarchies per commit for
-  editors, DL Query, and Browse.
-- **Release shapes and merge gates:** SHACL node shapes require every named `owl:Class` to
-  carry metadata such as `rdfs:label`, paired with `chk:UnsatisfiableClassesCheck` on
-  protected branches.
+- **Anatomy and disorder axioms:** transitive `partOf`, a `locatedIn`/`partOf` property
+  chain, disjoint cells and organs, and equivalence definitions live in RDF or OWL
+  Functional Syntax.
+- **Kept OWL 2 classifications:** OWL 2 EL, Horn-SHIQ and bounded disjunctive DL persist
+  inferred hierarchies per commit for editors, DL Query and Browse.
+- **Release gates:** SHACL shapes require metadata such as `rdfs:label`, paired with
+  `chk:UnsatisfiableClassesCheck` on protected branches.
 
 ```text
 TransitiveObjectProperty(:partOf)
@@ -59,71 +51,40 @@ SubClassOf(:Myocarditis
   ObjectIntersectionOf(:Disorder ObjectSomeValuesFrom(:locatedIn :CardiacMuscleCell)))
 ```
 
-## Answers and workbench view
+## Queries and workbench
 
-- **Automatic reclassification:** propagates `locatedIn` through `partOf` so `Myocarditis`
-  reclassifies directly under `CardiacDisorder` without an asserted subclass edge.
-- **Live DL Query:** evaluates Manchester class expressions such as
-  `Disorder and (locatedIn some Heart)` against the kept taxonomy to retrieve both defined
-  equivalents and inferred subclasses.
-- **Unsatisfiability debugging:** catches disjointness errors when the edit is classified
-  (or automatically after commit when enabled via `PUT /$/ontology/{ds}/auto`), tracing
-  both the root conflict and every downstream disease class that inherits it if a curator
-  also asserts `SubClassOf(:CardiacMuscleCell :Organ)`.
-- **Combined release gating:** enforces zero unsatisfiable classes alongside SHACL label
-  and annotation checks before a branch merges or exports a release artifact.
-
-Ontology Workbench renders inferred parent edges beside asserted trees so curators inspect
-hierarchy shifts, debug unsatisfiable classes, and review semantic diffs across commits in
-one interface.
+- **Reclassification and DL Query:** `Myocarditis` infers under `CardiacDisorder`, and
+  Manchester expressions query the kept taxonomy directly.
+- **Unsatisfiability debugging:** catches disjointness clashes (on classify or post-commit
+  via `PUT /$/ontology/{ds}/auto`) and separates root conflicts from inheriting classes.
+- **Semantic diffs:** Ontology Workbench compares asserted and inferred trees alongside
+  commit-pinned diffs.
 
 ![Ontology Diff view in Workbench marking an inferred parent edge beside the asserted class tree](../images/ontology-diff.png)
 
-## Limits
+## Status and limits
 
-- **Completeness boundaries:** strict classification refuses incomplete runs with HTTP 422
-  whenever an ontology exceeds covered tiers or budgets; partial mode returns proven
-  subsumptions alongside open classes.
-- **Branch classification scope:** local CLI classification targets a standalone file or
-  `main`; session branches classify through the HTTP ontology endpoint, a gate suite, or
-  Ontology Workbench.
-- **Logical versus metadata checks:** OWL classification verifies satisfiability and
-  subsumption only, so release pipelines must pair it with SHACL or ShEx validation for
-  labels, annotations, and identifier rules.
+- **Completeness bounds:** strict mode returns HTTP `422` when an ontology exceeds
+  covered DL tiers or budgets; partial mode returns proven subsumptions and open classes.
+- **Branch scope:** local CLI classification targets a file or `main`; session branches
+  classify through HTTP, gate suites or Workbench.
+- **Metadata checks:** OWL checks logic only; pair it with SHACL or ShEx for labels and
+  identifier rules.
 
-## Local preview and guides
+## Demo and guides
 
-### Workbench demo
-
-Start a local server (source builds require the optional UI build for `/ui/`):
+Start a server with UI assets, then open
+[http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo)
+to load `bio-demo`. It provides the heart disorder ontology, SHACL shape graph, starter
+queries (stated hierarchy, `Myocarditis` path, missing labels) and a link straight to
+`Myocarditis` in the ontology editor.
 
 ```sh
 sparkles serve
 ```
 
-Open [http://localhost:3030/ui/datasets?demo=bio-demo](http://localhost:3030/ui/datasets?demo=bio-demo)
-to launch the **Biomedical ontology** preset in **Load a demo dataset**. **Load demo
-data** creates the `bio-demo` dataset with the heart disorder ontology and SHACL shape
-graph, then offers three prefilled starter queries and a direct **Open the ontology
-editor** link on `Myocarditis`:
-
-- **The stated class hierarchy:** lists each class with the parents the ontology states,
-  before any reasoning.
-- **Why myocarditis is a cardiac disorder:** finds the part-of path from where a disorder
-  is located to the heart.
-- **Classes without a label:** returns the classes that the SHACL shape in this dataset
-  reports.
-
-### Related guides
-
-- [OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification) details
-  EL, Horn-SHIQ, and disjunctive tiers, automatic post-commit classification, and kept
-  results.
+- [OWL 2 classification](../reasoning/owl-classification.md#owl-2-classification)
 - [DL Query and ROBOT commands](../reasoning/owl-classification.md#dl-query-and-robot-commands)
-  covers Manchester queries and in-process release chains.
-- [Gate suite validation](../reasoning/validation.md#gate-suite-validation) documents
-  unsatisfiability checks and SHACL merge gates.
-- [Ontology editor](../visualization/ontology-workbench.md#ontology-editor) covers
-  asserted versus inferred tree diffs and the Unsatisfiability debugger.
-- [Ontology review](../visualization/ontology-workbench.md#ontology-review) covers
-  semantic diffs across commits, axiom justifications, and refactoring previews.
+- [Gate suite validation](../reasoning/validation.md#gate-suite-validation)
+- [Ontology editor](../visualization/ontology-workbench.md#ontology-editor)
+- [Ontology review](../visualization/ontology-workbench.md#ontology-review)
