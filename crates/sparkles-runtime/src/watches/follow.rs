@@ -272,6 +272,8 @@ struct W {
     entity: u32,
     scope: Scope,
     depth: Option<u32>,
+    /// the watch matches only commits after this one
+    since: u64,
 }
 
 /// The follower's own numbers for IRIs, which do not change with the store's
@@ -525,6 +527,7 @@ impl Follower {
                 entity: self.names.intern(&w.entity),
                 scope: w.scope,
                 depth: w.depth,
+                since: w.since,
             })
             .collect();
         let wanted: BTreeSet<Option<String>> = self
@@ -1004,7 +1007,9 @@ impl Follower {
             {
                 continue;
             }
-            unchecked.extend(&view.inferred);
+            // a commit from before a watch was made is no part of what it missed
+            let of = view.inferred.iter().copied();
+            unchecked.extend(of.filter(|&i| c.seq > self.watches[i].since));
         }
         if hits.is_empty() && unchecked.is_empty() {
             return true;

@@ -938,7 +938,7 @@ async fn an_unverified_match_is_mailed_unless_every_commit_is_the_owners() {
     assert_eq!(commits(&m), vec![own]);
     assert_eq!(
         (&m[0]["own"], &m[0]["author"]),
-        (&json!(true), &json!("bob"))
+        (&json!(true), &json!("user:bob"))
     );
     assert!(s.st.watches.batches.waiting().is_empty());
     // the last commit is bob's, and the one before it is not
@@ -953,6 +953,32 @@ async fn an_unverified_match_is_mailed_unless_every_commit_is_the_owners() {
     let batch = s.st.watches.batches.waiting().pop().unwrap();
     assert_eq!(batch.refs, vec![(id, last)]);
     assert!(build(&s, &batch, Utc::now()).is_ok());
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn a_commit_from_before_a_watch_does_not_author_its_unverified_match() {
+    let mut s = server();
+    s.f.set_hold(Duration::ZERO);
+    mailing(&s, 9).await;
+    pets(&s).await;
+    // a watch made earlier has the follower read commits from before the inferred one
+    let body = json!({"dataset": "ds", "graph": G, "entity": "urn:Person"});
+    s.watch("bob", body).await;
+    unreadable_classification(&s);
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let body = json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": "inferred"});
+    let id = s.watch("bob", body).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.update("bob", "main", &label("urn:Rock", "Rock")).await;
+    let m = s.matched("bob", &id).await;
+    assert_eq!(commits(&m), vec![s.head()]);
+    assert_eq!(m[0]["exact"], false);
+    assert_eq!(m[0]["own"], true);
+    assert_eq!(m[0]["author"], "user:bob");
+    assert!(s.st.watches.batches.waiting().is_empty());
 }
 
 #[tokio::test]
