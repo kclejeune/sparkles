@@ -165,6 +165,9 @@ mod tests {
             assert_eq!(canonical_json(&number), text);
             assert!(canonical_size(&number) >= text.len() as u64);
         }
+        // the parser rounds to the nearest double
+        let parsed = serde_json::from_str("333333333.33333329").unwrap();
+        assert_eq!(canonical_json(&parsed), "333333333.3333333");
     }
 
     #[test]
