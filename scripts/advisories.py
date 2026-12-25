@@ -63,6 +63,7 @@ SCANNED = [*CARGO, *VENDORED, *NPM, IMAGE]
 # Tracked lockfiles that no release ships. A test checks that every tracked lockfile is
 # in CARGO, NPM or this list.
 UNSHIPPED = {
+    "crates/sparkles-bolt/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-office/fuzz/Cargo.lock": "fuzz targets",
     "crates/sparkles-fmt/fuzz/Cargo.lock": "fuzz targets",
     "website/pnpm-lock.yaml": "tools that build the static website",

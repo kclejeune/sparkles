@@ -44,6 +44,7 @@ sparkles-tls = { path = "crates/sparkles-tls" }
 sparkles-client = { path = "crates/sparkles-client", default-features = false }
 sparkles-graphql = { path = "crates/sparkles-graphql" }
 sparkles-cypher = { path = "crates/sparkles-cypher" }
+sparkles-bolt = { path = "crates/sparkles-bolt" }
 sparkles-memory-import = { path = "crates/sparkles-memory-import" }
 sparkles-modelstore = { path = "crates/sparkles-modelstore" }
 sparkles-embed = { path = "crates/sparkles-embed" }

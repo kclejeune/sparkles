@@ -5854,6 +5854,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-bolt"
+version = "0.1.0"
+dependencies = [
+ "oxsdatatypes",
+ "parking_lot",
+ "proptest",
+ "tokio",
+ "tracing",
+ "tungstenite",
+]
+
+[[package]]
 name = "sparkles-budget"
 version = "0.1.0"
 
