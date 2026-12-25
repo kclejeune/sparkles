@@ -1,6 +1,17 @@
 # Museum catalog tutorial
 
-A museum catalog links `Mira Vale` and `M. Vale` on a branch to catch a misattributed engraving (*Salt Marsh*) before readers see the change. A write-time SHACL guard enforces single-engraver cardinality, cited memory replaces the erroneous credit with provenance, and named snapshots let queries compare the original and corrected answers.
+Real knowledge graphs rarely break on their first bulk load. They break on day-two
+maintenance: merging two identifiers suddenly pulls an erroneous record into search
+results, a quick manual fix threatens data invariants, and months later an auditor asks why
+an earlier answer changed and which document supported it.
+
+This tutorial exists to prove that one local Sparkles store handles that entire change
+lifecycle without a server, external workflow engine, or language model. Using a small
+museum catalog, it stages an identity merge linking `Mira Vale` and `M. Vale` on a branch
+to surface a misattributed engraving (*Salt Marsh*, 1952) before live readers see it,
+enforces single-engraver cardinality with a write-time SHACL guard, replaces the erroneous
+credit with cited provenance, and uses named snapshots to compare and explain the original
+and corrected query answers.
 
 ## Branches, write guards and provenance
 
