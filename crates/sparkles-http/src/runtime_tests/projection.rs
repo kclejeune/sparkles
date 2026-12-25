@@ -2,9 +2,9 @@
 //! (A6), entities with several vectors sit at their mean, the density grid counts every
 //! point, regions and limits sample by priority, the binary format matches the JSON,
 //! `colour=` names values, a commit makes a projection stale, the neighbour layout runs
-//! as a task and repeats with its seed, the server keeps at most four projections, and
-//! the request checks. The projections of a restricted caller are tested in
-//! `router_tests::auth::overview`.
+//! as a task and repeats with its seed, the server keeps at most four projections, a
+//! persistent dataset's projection outlives a restart, and the request checks. The
+//! projections of a restricted caller are tested in `router_tests::auth::overview`.
 
 use crate::router;
 use axum::Router;
@@ -692,4 +692,78 @@ async fn dataset_stats_report_live_vector_counts_without_provider_details() {
     assert!(index["bytes"].as_u64().unwrap() > 0);
     assert_eq!(index["pending"], 0);
     assert!(index.get("embedding").is_none());
+}
+
+/// A persistent dataset's projection is read back after a restart without a computation,
+/// until a commit, and the listing names the index with its methods.
+#[tokio::test]
+async fn a_projection_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let state = AppState::with_memory(
+            dir.path(),
+            StoreOptions::default(),
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+        let state = Arc::new(state);
+        if state.get("d").is_none() {
+            state.attach("d", DbType::Persistent, None).unwrap();
+        }
+        state.set_phase(Phase::Ready);
+        (router(state.clone()), state)
+    };
+    let (app, state) = open();
+    let load = |state: &AppState, text: String| {
+        state
+            .get("d")
+            .unwrap()
+            .store
+            .load(&[Source::from_bytes(
+                text.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+    };
+    load(&state, data(20));
+    state.get("d").unwrap().store.compact().unwrap();
+    let s = Server {
+        _dir: tempfile::tempdir().unwrap(),
+        app,
+        state,
+    };
+    index(&s, "e", "emb").await;
+    let (st, listed) = json_of(&s.app, get("/$/vector-projections/d")).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(listed["limited"], false);
+    assert_eq!(listed["indexes"][0]["name"], "e");
+    assert_eq!(listed["indexes"][0]["predicate"], format!("{EX}emb"));
+    assert_eq!(
+        listed["indexes"][0]["methods"],
+        json!(["pca", "neighbours"])
+    );
+    let (st, j) = json_of(&s.app, post("/$/vector/d/e/projection", "")).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    let (_, mut before) = json_of(&s.app, get("/$/vector/d/e/projection")).await;
+    drop(s);
+
+    let (app, state) = open();
+    assert_eq!(sparkles_runtime::projection::kept(&state).0, 0);
+    let (st, mut after) = json_of(&app, get("/$/vector/d/e/projection")).await;
+    assert_eq!(st, StatusCode::OK, "{after}");
+    // a float in a JSON header need not come back to its last bit
+    let built = |j: &mut J| j.as_object_mut().unwrap().remove("builtMs").unwrap();
+    let (a, b) = (built(&mut after), built(&mut before));
+    assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-6);
+    assert_eq!(after, before);
+    assert_eq!(sparkles_runtime::projection::kept(&state).0, 1);
+    // the file is of one commit: once the head moves on, a restart starts without one
+    load(&state, format!("<{EX}late> a <{EX}A> .\n"));
+    drop(app);
+    drop(state);
+    let (app, _state) = open();
+    let (st, j) = json_of(&app, get("/$/vector/d/e/projection")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{j}");
 }

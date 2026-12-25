@@ -632,7 +632,7 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
 
     routes! { p, tag = "Search", see = "embedding-map" => {
         POST "/$/vector/{ds}/{name}/projection" => "computeVectorProjection", "Compute a projection of a vector index"
-            .doc("Computes a two-dimensional projection of the index's entities at the head and keeps it in memory for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.")
+            .doc("Computes a two-dimensional projection of the index's entities at the head and keeps it for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A persistent dataset also writes its projections beside the index, so that a restart does not compute them again. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.")
             .query("method", string_enum(&["pca", "neighbours"]).default_val("pca"), "How the vectors are placed.")
             .param("timeout")
             .json_inline_body(false, "The sample, seed and layout steps.", closed_schema! {
@@ -672,7 +672,21 @@ pub(super) fn format_and_mcp(p: &mut Paths) {
                 }),
                 ("application/x-sparkles-points", string().format("binary")),
             ])))
-            .errors(&[400, 403, 404]);
+            .errors(&[400, 403, 404, 408, 503, 507]);
+
+        GET "/$/vector-projections/{ds}" => "listVectorProjections", "List the vector indexes a caller can project"
+            .doc("Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.")
+            .ok_inline("The indexes.", obj_schema! {
+                *"limited": boolean() => "Whether the caller's access covers part of the dataset.",
+                *"indexes": array(obj_schema! {
+                    *"name": string(),
+                    *"predicate": string(),
+                    *"dimension": int(),
+                    *"metric": string_enum(&["cosine", "dot", "euclidean"]),
+                    *"methods": array(string_enum(&["pca", "neighbours"])),
+                }),
+            })
+            .errors(&[403, 404, 408, 503, 507]);
     }}
 
     p.add(

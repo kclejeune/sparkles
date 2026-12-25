@@ -171,6 +171,7 @@ pub fn classify(
             || admin == "forms/{ds}"
             || admin == "forms/{ds}/check"
             || admin == "vector/{ds}/{name}/projection"
+            || admin == "vector-projections/{ds}"
             || admin.starts_with("stats/")
             || admin == "reason/{ds}/diagnostics"
             || admin == "reason/{ds}/explain"

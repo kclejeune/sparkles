@@ -43,6 +43,7 @@ pub fn routes() -> Router<Arc<crate::state::AppState>> {
             "/$/vector/{ds}/{name}/projection",
             get(crate::projection::answer).post(crate::projection::compute),
         )
+        .route("/$/vector-projections/{ds}", get(crate::projection::list))
 }
 
 /// `GET /$/vector/{ds}`: the memory budget, the configured indexes, and the predicates

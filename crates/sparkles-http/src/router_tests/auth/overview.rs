@@ -638,3 +638,80 @@ async fn a_commit_drops_a_restricted_projection() {
     let r = projection(&app, "oprot", "GET", "").await;
     assert!(!r.text().contains("http://ex/p3"), "{}", r.text());
 }
+
+/// Vectors of a protected predicate, in the graph that `oga` does not read.
+const PAY: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/gb> {
+  ex:p5 ex:salary "[3, 1, 2]"^^<urn:x-sparkles:vector> .
+  ex:p4 ex:salary "[1, 2, 3]"^^<urn:x-sparkles:vector> .
+}
+"#;
+
+/// The names of the indexes a caller is told it can project, after the checks every
+/// restricted listing passes.
+async fn projectable(app: &Router, user: &str) -> Vec<String> {
+    let uri = "/$/vector-projections/ov";
+    let r = call(app, "GET", uri, &[("authorization", &b(user))], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
+    let a = r.json();
+    assert_eq!(a["limited"], true, "{user}: {a}");
+    let mut names = Vec::new();
+    for i in a["indexes"].as_array().unwrap() {
+        assert_eq!(i["methods"], json!(["pca"]), "{user}: {a}");
+        assert_eq!(i["dimension"], 3, "{user}: {a}");
+        // no count tells of the hidden vectors
+        let mut members: Vec<&str> = i.as_object().unwrap().keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            ["dimension", "methods", "metric", "name", "predicate"]
+        );
+        names.push(i["name"].as_str().unwrap().to_string());
+    }
+    names
+}
+
+/// The listing names an index to a restricted caller exactly when the caller can project
+/// it: when it reads one of its vectors, in the index file or in the delta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_listing_names_only_the_indexes_the_caller_reads() {
+    let pay = |st: &Arc<AppState>| {
+        let store = &st.get("ov").unwrap().store;
+        let cfg = sparkles::vector::VectorIndexConfig::new("http://ex/salary", 3);
+        store.create_vector_index("pay", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("pay").unwrap().state, "ready");
+    };
+    for packed in [4, 1] {
+        let (_dir, st, app) = vectors(&[READABLE, HIDDEN, SECRET, PAY], packed);
+        pay(&st);
+        for (user, names) in [
+            ("oga", vec!["v"]),
+            ("oprot", vec!["v"]),
+            ("olift", vec!["v"]),
+            ("ofull", vec!["pay", "v"]),
+        ] {
+            assert_eq!(projectable(&app, user).await, names, "{user}");
+            for name in ["v", "pay"] {
+                let uri = format!("/$/vector/ov/{name}/projection");
+                let r = call(&app, "POST", &uri, &[("authorization", &b(user))], "").await;
+                assert_eq!(
+                    r.status != StatusCode::NOT_FOUND,
+                    names.contains(&name),
+                    "{user} {name}: {}",
+                    r.text()
+                );
+            }
+        }
+        // a grant of the info endpoint alone reads no vector
+        let uri = "/$/vector-projections/ov";
+        let r = call(&app, "GET", uri, &[("authorization", &b("oinfo"))], "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+
+    // an index whose vectors are all hidden is not named until a readable one arrives
+    let (_dir, st, app) = vectors(&[HIDDEN], 1);
+    assert!(projectable(&app, "oga").await.is_empty());
+    let store = &st.get("ov").unwrap().store;
+    auth_test_support::load_rdf(store, READABLE, oxrdfio::RdfFormat::TriG);
+    assert_eq!(projectable(&app, "oga").await, ["v"]);
+}

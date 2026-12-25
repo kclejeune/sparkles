@@ -75911,6 +75911,110 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/vector-projections/{ds}": {
+      "get": {
+        "description": "Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#embedding-map"
+        },
+        "operationId": "listVectorProjections",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "indexes": {
+                      "items": {
+                        "properties": {
+                          "dimension": {
+                            "type": "integer"
+                          },
+                          "methods": {
+                            "items": {
+                              "enum": [
+                                "pca",
+                                "neighbours"
+                              ],
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "metric": {
+                            "enum": [
+                              "cosine",
+                              "dot",
+                              "euclidean"
+                            ],
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "predicate": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "predicate",
+                          "dimension",
+                          "metric",
+                          "methods"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "limited": {
+                      "description": "Whether the caller's access covers part of the dataset.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "limited",
+                    "indexes"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The indexes."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the vector indexes a caller can project",
+        "tags": [
+          "Search"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/vector/{ds}": {
       "get": {
         "externalDocs": {
@@ -76309,6 +76413,15 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -76320,7 +76433,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Computes a two-dimensional projection of the index's entities at the head and keeps it in memory for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.",
+        "description": "Computes a two-dimensional projection of the index's entities at the head and keeps it for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A persistent dataset also writes its projections beside the index, so that a restart does not compute them again. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#embedding-map"
         },

@@ -9669,6 +9669,7 @@ exactly.
 | POST | `/$/vector/{ds}/{name}/recall?samples=100&k=10&ef=` | Measures recall@k against the exact search, with stored vectors as queries. Returns `{ k, samples, ef, recall, hnswMs, exactMs }`. `recall` is `null` when no vector was sampled, for example while the index has no graph to search. |
 | POST | `/$/vector/{ds}/{name}/projection?method=pca` | Computes a two-dimensional projection of the index and keeps it. See [Embedding map](#embedding-map). |
 | GET | `/$/vector/{ds}/{name}/projection?bbox=&limit=&colour=` | The kept projection with its density grid, classes and up to 50,000 points. |
+| GET | `/$/vector-projections/{ds}` | The indexes the caller can project, as `{ limited, indexes: [{ name, predicate, dimension, metric, methods }] }`. |
 
 A `VectorIndexStatus` is
 `{ name, predicate, dimension, metric, model?, state, progress?, message?, generation, rows, overlay: { inserts, deletes, indexed, pending, overBudget }, skipped: { malformed, wrongDimension, zeroNorm }, memory: { segmentBytes, hnswBytes, residency }, hnsw, exactThreshold, files?, lastBuild?, embedding? }`.
@@ -9770,12 +9771,21 @@ reader is done, and a projection the pool or the limit cannot hold is refused wi
 `507`. An index replaced under the same name with another predicate, dimension or
 metric forgets its projections. A
 kept projection holds the snapshot it read, so after a compaction the replaced generation's
-files stay open until the projection is replaced or dropped. Projections are not written to
-disk, and a restart forgets them. A projection read at an older commit than the head has
+files stay open until the projection is replaced or dropped. A projection read at an older commit than the head has
 `stale: true` until a new one is computed. `GET` answers `404` until a `POST` computed one.
 `/metrics` reports `sparkles_vector_projections` and `sparkles_vector_projection_bytes`.
 
-Both routes need `read`. A point reveals that an entity exists and what it is like, so a
+A persistent dataset also writes each projection of the whole dataset beside the index, as
+`gen-NNNN/vectors/<index>.<method>.spkp`. After a restart, `GET` reads the file back into
+memory under the limits above, so a file that the pool cannot hold answers `503` or `507`.
+The file is used only while the head is the commit it was computed at and the index has the
+same configuration. After a later commit a restarted server answers `404` until the next
+`POST`. A file that is damaged or has a format version the server does not know is left in
+place and not used, and the next projection of the index by that method replaces it. A
+write that fails is logged, and the projection stays in memory. Branches, datasets in memory
+and restricted callers write no file, and backups and replicas do not carry them.
+
+All three routes need `read`. A point reveals that an entity exists and what it is like, so a
 caller whose grants or protections cover part of the dataset gets a projection of its own.
 It is computed from the vectors the caller may read through the `query` endpoint, and its
 positions, counts, classes and colours depend on nothing else. Such a caller also differs
@@ -9786,9 +9796,15 @@ from an unrestricted one in these points.
   among all vectors.
 * A `GET` after a commit answers `404` until the next `POST`, instead of `stale: true`,
   because a commit may have put an entity under a protection.
-* An index without a vector the caller reads answers the same `404` as a missing index. The
-  status route `/$/vector/{ds}` still answers `403`, so the caller has to know the index's
-  name.
+* An index without a vector the caller reads answers the same `404` as a missing index.
+
+`GET /$/vector-projections/{ds}` lists the indexes a caller can project, with the `methods`
+open to it. The status route `/$/vector/{ds}` counts every vector, so it answers `403` to a
+restricted caller, who finds its indexes here. For that caller `limited` is `true`, `methods`
+is `["pca"]`, and the list leaves out every index without a vector the caller reads, whether
+the index is hidden, still being built or failed. The listing looks for the first such vector
+of each index, so an index whose vectors are all hidden is read through once per request,
+within the server's query timeout.
 
 The library computes a projection with
 `ds.indexes().vector().projection(name, &ProjectionConfig, &Control)`, or with

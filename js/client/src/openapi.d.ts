@@ -4292,6 +4292,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/vector-projections/{ds}": {
+        parameters: EmptyParameters;
+        /**
+         * List the vector indexes a caller can project
+         * @description Returns the vector indexes whose projection the caller may read, with the methods open to it. `limited` is true for a caller whose access covers part of the dataset. The list then names only the indexes that hold a vector the caller may read, and `methods` is `pca` alone.
+         */
+        get: operations["listVectorProjections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/vector/{ds}": {
         parameters: EmptyParameters;
         /** Vector indexes of a dataset */
@@ -4328,7 +4343,7 @@ export interface paths {
         put?: never;
         /**
          * Compute a projection of a vector index
-         * @description Computes a two-dimensional projection of the index's entities at the head and keeps it in memory for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.
+         * @description Computes a two-dimensional projection of the index's entities at the head and keeps it for `GET`. `pca` projects every vector on the two leading principal components of a sample, and an entity with several vectors sits at the mean of their projections. It runs in the request for an index of up to 1,000,000 vectors and as a task above that. `neighbours` lays out the index's HNSW neighbour graph from the PCA positions and always runs as a task. The server keeps four projections, 1 GiB in all, charged to the query memory pool, and refuses one it cannot hold with `507`. A persistent dataset also writes its projections beside the index, so that a restart does not compute them again. A caller whose access covers part of the dataset gets a `pca` projection of the vectors it may query, computed from those alone in the request, and `403` for `neighbours`.
          */
         post: operations["computeVectorProjection"];
         delete?: never;
@@ -32610,6 +32625,47 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listVectorProjections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The indexes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        indexes: {
+                            dimension: number;
+                            methods: ("pca" | "neighbours")[];
+                            /** @enum {string} */
+                            metric: "cosine" | "dot" | "euclidean";
+                            name: string;
+                            predicate: string;
+                        }[];
+                        /** @description Whether the caller's access covers part of the dataset. */
+                        limited: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     getVectorIndexes: {
         parameters: {
             query?: never;
@@ -32799,6 +32855,9 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

@@ -337,6 +337,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/vector/{ds}/{name}/reembed", &["POST"]),
     ("/$/vector/{ds}/{name}/recall", &["POST"]),
     ("/$/vector/{ds}/{name}/projection", &["GET", "POST"]),
+    ("/$/vector-projections/{ds}", &["GET"]),
     ("/$/snapshots/{ds}", &["GET", "POST"]),
     ("/$/snapshots/{ds}/{name}", &["GET", "DELETE"]),
     ("/$/snapshots/{ds}/{name}/rebase", &["POST"]),
@@ -774,6 +775,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/vector/{ds}"
         | "/$/vector/{ds}/{name}/recall"
         | "/$/vector/{ds}/{name}/projection"
+        | "/$/vector-projections/{ds}"
         | "/{ds}/sparql"
         | "/{ds}/query"
         | "/{ds}/explain"

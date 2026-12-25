@@ -15,6 +15,11 @@
 //!   generation stays readable until the projection is replaced or dropped.
 //! * **Staleness.** A projection read at an older commit than the head is answered with
 //!   `stale: true` until a new one is computed.
+//! * **Files.** A persistent dataset's projections of the whole dataset are also written
+//!   beside the index (`sparkles::vector::projection_file`), and `GET` reads them back
+//!   after a restart while the head is still the commit they were made at. A write that
+//!   fails is logged, and the projection stays in memory. A branch's projections and those
+//!   of a view are kept in memory only.
 //! * **Access.** The routes need `read`. A caller whose access covers part of the dataset
 //!   gets a projection computed from the vectors it may query and nothing else, since a
 //!   point reveals that an entity exists and what it is like, and since the axes of a full
@@ -387,6 +392,124 @@ fn find(
     Some(e.projection.clone())
 }
 
+/// The projection an earlier run left beside the index, kept in memory again: of `method`,
+/// or of the first method that has one. It covers the whole dataset, so it answers no view.
+fn reload(
+    st: &crate::state::AppState,
+    ds: &crate::state::Dataset,
+    index: &str,
+    method: Option<ProjectionMethod>,
+    request: Option<&sparkles::sparql::pool::PoolGrant>,
+) -> ApiResult<Option<Arc<Held>>> {
+    let methods = match method {
+        Some(m) => vec![m],
+        None => vec![ProjectionMethod::Pca, ProjectionMethod::Neighbours],
+    };
+    let limit = keep_limit(st);
+    for m in methods {
+        let grant = Mutex::new(None);
+        let admit = |bytes: u64| {
+            if bytes > limit {
+                return Err(sparkles::Error::BudgetExceeded(sparkles::Budget {
+                    kind: sparkles::BudgetKind::ServerMemory,
+                    limit,
+                    requested: bytes,
+                }));
+            }
+            if let Some(pool) = st.catalog.pool() {
+                // the kept projection outlives the request, so it takes a grant of its
+                // own, for which the request's unused share makes room
+                if let Some(request) = request {
+                    request.trim_to_used();
+                }
+                let g = pool.try_grant(bytes).ok_or_else(|| pool.exhausted(bytes))?;
+                g.charge(bytes)?;
+                *grant.lock() = Some(g);
+            }
+            Ok(())
+        };
+        if let Some(p) = ds.store.load_vector_projection(index, m, &admit)? {
+            let key = key_of(ds, index, m, None);
+            return keep(st, key, p, grant.into_inner()).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Write a kept projection beside its index. It is a cache, so a failure is logged only.
+fn save(ds: &crate::state::Dataset, p: &Projection) {
+    if let Err(e) = ds.store.save_vector_projection(p) {
+        tracing::warn!(
+            target: "sparkles::projection",
+            "/{}: the projection of vector index {} was not written: {e}",
+            ds.name, p.index
+        );
+    }
+}
+
+/// `GET /$/vector-projections/{ds}`: the vector indexes the caller can project, with the
+/// methods open to it. A caller limited to part of the dataset sees the indexes that hold a
+/// vector it reads, and none of the facts that count hidden ones.
+pub async fn list(
+    State(st): St,
+    Path(ds_name): Path<String>,
+    Extension(caller): Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    let ds = dataset(&st, &ds_name)?;
+    let view = view_of(&ds, &caller)?;
+    let deadline = Instant::now() + crate::http::timeout_param(&st, &crate::http::Params::empty());
+    let (cancel, _guard) = crate::http::cancel_on_drop();
+    let request = crate::server_memory::current_grant();
+    blocking(move || {
+        let methods: &[&str] = match view {
+            None => &["pca", "neighbours"],
+            Some(_) => &["pca"],
+        };
+        let indexes = match &view {
+            None => ds.store.vector_index_configs()?,
+            Some(v) => {
+                let prep = request_preparation(cancel, deadline, request)?;
+                ds.store.vector_indexes_for(v, &prep).map_err(view_error)?
+            }
+        };
+        let indexes: Vec<J> = indexes
+            .into_iter()
+            .map(|(name, c)| {
+                json!({
+                    "name": name,
+                    "predicate": c.predicate,
+                    "dimension": c.dimension,
+                    "metric": c.metric,
+                    "methods": methods,
+                })
+            })
+            .collect();
+        Ok(Json(
+            json!({ "limited": view.is_some(), "indexes": indexes }),
+        ))
+    })
+    .await
+}
+
+/// The controls and the memory of a view's work that ends with the request: the request's
+/// own admission grant pays for it.
+fn request_preparation(
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+    request: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
+) -> ApiResult<Preparation> {
+    let ctl = sparkles::task::Control {
+        cancel: sparkles::task::Cancel::from_flag(cancel),
+        deadline: Some(deadline),
+        ..Default::default()
+    };
+    match request {
+        Some(grant) => Preparation::with_grant(ctl, u64::MAX, grant),
+        None => Preparation::new(ctl, u64::MAX),
+    }
+    .map_err(view_error)
+}
+
 fn params(uri: &Uri) -> Vec<(String, String)> {
     uri.query()
         .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
@@ -524,8 +647,9 @@ pub async fn compute(
             &ctl,
         )?;
         let n = p.len();
-        keep(&st2, key, p, paid.into_grant())
+        let held = keep(&st2, key, p, paid.into_grant())
             .map_err(|e| crate::state::TaskFailure::error(e.message()))?;
+        save(&ds2, &held);
         Ok(format!(
             "vector index {name}: {} projection of {n} entities",
             method.name()
@@ -586,6 +710,14 @@ async fn in_request(
     // the view's key comes from the snapshot the projection read, not from one before it
     let key = key_of(&ds, &index, method, p.view());
     let held = keep(&st, key, p, grant)?;
+    if held.view().is_none() {
+        let (ds, held) = (ds.clone(), held.clone());
+        blocking(move || {
+            save(&ds, &held);
+            Ok(())
+        })
+        .await?;
+    }
     Ok(Json(summary(&held, &ds)).into_response())
 }
 
@@ -814,16 +946,7 @@ pub async fn answer(
         let viewed = match view {
             None => None,
             Some(v) => {
-                let ctl = sparkles::task::Control {
-                    cancel: sparkles::task::Cancel::from_flag(cancel),
-                    deadline: Some(deadline),
-                    ..Default::default()
-                };
-                let prep = match request {
-                    Some(grant) => Preparation::with_grant(ctl, u64::MAX, grant),
-                    None => Preparation::new(ctl, u64::MAX),
-                }
-                .map_err(view_error)?;
+                let prep = request_preparation(cancel, deadline, request.clone())?;
                 let head = ds2.store.snapshot();
                 Some((view_key(&v, &head, &prep).map_err(view_error)?, head.commit))
             }
@@ -831,7 +954,11 @@ pub async fn answer(
         let wanted = viewed
             .as_ref()
             .map(|((key, _), commit)| (key.as_str(), *commit));
-        let Some(proj) = find(&st, &ds2, &name, method, wanted) else {
+        let kept = match find(&st, &ds2, &name, method, wanted) {
+            None if wanted.is_none() => reload(&st, &ds2, &name, method, request.as_deref())?,
+            kept => kept,
+        };
+        let Some(proj) = kept else {
             return Err(err(
                 StatusCode::NOT_FOUND,
                 format!(

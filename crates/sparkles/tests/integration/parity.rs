@@ -446,6 +446,10 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("getVectorIndexes", "indexes.vector.list", |ds| {
             ds.indexes().vector().list();
         }),
+        // the indexes a caller may project; the library has no caller to limit
+        op!("listVectorProjections", "indexes.vector.list", |ds| {
+            ds.indexes().vector().list();
+        }),
         op!("getVectorIndex", "indexes.vector.get", |ds| {
             ds.indexes().vector().get("v");
         }),
