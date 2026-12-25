@@ -821,6 +821,59 @@ fn clearing_the_union_graph_is_refused() {
     assert_eq!(ds.len(), 2);
 }
 
+/// A draft shows the write guard's shapes only to a caller that may read every shapes
+/// graph of the guard, as the schema report does.
+#[cfg(all(feature = "graphql", feature = "shacl"))]
+#[test]
+fn a_graphql_draft_hides_guard_shapes_the_caller_cannot_read() {
+    use sparkles::access::{GraphAccess, GraphRule, Graphs};
+    use sparkles::handles::graphql::DraftRequest;
+    let (_dir, ds) = persistent();
+    ds.load_str_into(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+         ex:S a sh:NodeShape ; sh:targetClass ex:Hidden ; sh:property [ sh:path ex:salary ] .",
+        RdfFormat::Turtle,
+        "http://ex.org/shapes",
+    )
+    .unwrap();
+    let cfg = serde_json::json!({
+        "mode": "warn", "shapes": { "graphs": ["http://ex.org/shapes"] }
+    });
+    ds.validation()
+        .guard()
+        .set_shacl(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let draft = |graphs: Option<&[&str]>, source: Option<&str>| {
+        ds.graphql()
+            .draft(
+                "ds",
+                DraftRequest {
+                    source: source.map(str::to_string),
+                    view: graphs.map(|g| {
+                        let read = Graphs::Only(GraphRule::new(g, &[]));
+                        Arc::new(GraphAccess::graphs(read, Graphs::none()))
+                    }),
+                    ..Default::default()
+                },
+            )
+            .map(|(d, _)| d.sdl)
+    };
+    let shown = draft(None, Some("shapes")).unwrap();
+    assert!(shown.contains("Hidden"), "{shown}");
+    let shown = draft(Some(&["http://ex.org/shapes"]), Some("shapes")).unwrap();
+    assert!(shown.contains("Hidden"), "{shown}");
+    // refused as for a dataset without a guard
+    let refused = draft(Some(&["default"]), Some("shapes"));
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("no SHACL write-time validation")),
+        "{refused:?}"
+    );
+    // and the default source falls back to the data
+    let observed = draft(Some(&["default"]), None).unwrap();
+    assert!(!observed.contains("Hidden"), "{observed}");
+    assert!(observed.contains("drafted from the data"), "{observed}");
+}
+
 #[test]
 fn first_load_distinct_counts_survive_reopen_and_compaction() {
     let (dir, ds) = persistent();

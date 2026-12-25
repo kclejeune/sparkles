@@ -322,6 +322,14 @@ pub fn draft_of(
     data_graph: &DataGraphSel,
     r: DraftRequest,
 ) -> Result<(draft::Draft, u64)> {
+    // the caller sees the guard's shapes only when it may read every shapes graph of the
+    // guard, as in the schema report; otherwise the draft is as without a guard
+    #[cfg(feature = "shacl")]
+    let guard = guard.filter(|g| {
+        let readable = |iri: &String| r.view.as_ref().is_none_or(|v| v.read.allows_iri(iri));
+        g.shacl()
+            .is_none_or(|s| s.config().shapes.graphs.iter().flatten().all(readable))
+    });
     #[cfg(feature = "shacl")]
     let has_guard = guard.as_ref().is_some_and(|v| v.shacl().is_some());
     #[cfg(not(feature = "shacl"))]

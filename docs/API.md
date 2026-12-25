@@ -5242,7 +5242,7 @@ takes `NAME_ASC`, `AGE_DESC` and so on for single-valued value fields, and `ID_A
 | GET | `/$/graphql/{ds}/versions` | `read` | The kept versions, newest first. |
 | PUT | `/$/graphql/{ds}` | `admin` | Installs a configuration as the next version. `201` for the first one, `200` otherwise, with `changed` and `warnings`. A body of `application/graphql` replaces the SDL and keeps the other fields. `If-Match` and `If-None-Match: *` apply. An invalid schema is `400` with each error and its line. |
 | DELETE | `/$/graphql/{ds}` | `admin` | Removes the configuration and its versions (`204`). |
-| GET | `/$/graphql/{ds}/draft` | `read` | A drafted mapping schema as SDL, or with `format=json` its decisions. `source=shapes` drafts from the write-time guard's SHACL shapes or the graph `shapesGraph`, and `source=observed` from the shapes the data supports, with `support`, `graph`, `class` and `minInstances`. Nothing is installed. |
+| GET | `/$/graphql/{ds}/draft` | `read` | A drafted mapping schema as SDL, or with `format=json` its decisions. `source=shapes` drafts from the write-time guard's SHACL shapes or the graph `shapesGraph`, and `source=observed` from the shapes the data supports, with `support`, `graph`, `class` and `minInstances`. A caller that may not read every shapes graph of the guard gets the answer of a dataset without a guard. Nothing is installed. |
 
 The configuration is kept in the database directory as `graphql.json`, which backups and
 clones include. An in-memory dataset keeps it in memory.
