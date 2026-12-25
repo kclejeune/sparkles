@@ -250,7 +250,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "handoff_branch",
-        "a981e1d4f8c88e294afbc0e6c41963001603ee98ae3ceff22d1f547e94e25256",
+        "22ff217ab2b66b580f696400576047c51b04a9cc89fb12522bc90db7bae0166f",
     ),
     (
         "merge_branch",
