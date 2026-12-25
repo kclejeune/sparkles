@@ -110,7 +110,7 @@ This page consolidates the current technical and operational boundaries across a
 - The [live plan](API.md#live-query-progress) counts processor time on an operator's own thread only, and an operator that materializes reports the operators inside it once it has finished. Its overhead has not been measured ([item 27](ROADMAP-DETAILS.md)).
 - Graph layout runs client-side without server caching or binary transfer, the overview does not group by named graph, and WebGL omits interactive badges, parallel predicates, and self-loops.
 - Explore maps and facets apply the selected branch and bucket short date ranges by month.
-- The embedding map gives a caller limited to some graphs or triples the PCA layout only, for an index it names itself, and the server keeps projections in memory and not on disk.
+- The embedding map shows only the head and gives a caller limited to some graphs or triples the PCA layout only. A projection on disk is used after a restart only while the head is the commit it was computed at.
 - The validation overlay covers up to 1,500 drawn nodes and requires unrestricted access.
 - The [data quality history](API.md#data-quality-history) requires unrestricted access, starts anew in clones, is not recorded on replication followers, and follows up to 50,000 results one by one.
 - The schema diagram compares counts and datatypes with the direct instances of a class, and leaves other constraints uncompared. Its validation results need a SHACL guard, and results on blank nodes are counted without a class. The ShEx schema diagram reads ShExC and not ShExJ.

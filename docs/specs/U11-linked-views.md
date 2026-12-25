@@ -1,11 +1,10 @@
 # U11: Linked views beside the graph
 
-> **Status:** implemented in part, Phases 1, 2 and 3 with recorded omissions.
+> **Status:** implemented, Phases 1, 2 and 3.
 >
 > **Phases:** Located-entity arcs, server facets, linked graph and map selections and
-> the embedding map are available. Additional colouring and date facets, stored
-> projections, keyboard actions and hardware rendering measurements remain under items
-> 140 to 142.
+> the embedding map are available, with projections on disk and a listing for restricted
+> callers. The [Outcome](#outcome) records the limits, which item 1795 follows up.
 >
 > **User docs:** [Arcs on the map](../USAGE.md#arcs-on-the-map),
 > [facets](../USAGE.md#facets-and-use-in-query),
@@ -391,6 +390,7 @@ it says "The embedding map shows the head".
    [Outcome](#outcome) describes.
 2. Whether projections should be written to disk beside the index, which would need a
    versioned file and a refusal of unknown versions, so a restart does not recompute them.
+   *Resolved.* They are, as [Projections on disk](#outcome) in the Outcome describes.
 3. Whether facets should also offer counts of IRI-valued properties by the class of the value,
    such as "works for an Org in France", which needs a join per facet.
 
@@ -417,8 +417,8 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 Phase 1 shipped on 2026-10-23 under [ROADMAP](../ROADMAP.md) item 107, with no server
-change. Phases 2 and 3 shipped on 2026-10-24, and their sections below describe them. Items
-140 to 142 hold what remains.
+change. Phases 2 and 3 shipped on 2026-10-24, and their sections below describe them. Item
+1795 holds the follow-ups.
 
 **Selection.** `ui/src/lib/selection.svelte.ts` holds one selection of entity terms, keyed
 by their SPARQL form, with the name of the view that made it. It keeps at most 20,000
@@ -639,9 +639,16 @@ graph tab from a map and from the query page's facets, the empty state and A10 a
 with taps. The mock counts the facets with the route's queries through oxigraph.
 `ui/tests/e2e/facets.spec.ts` runs A3 and A5 against a real server.
 
+**On a phone.** At widths up to 760 px, opening the facets in Explore shows a tab list,
+**Views of the entities**, with **Graph**, **Map** and **Facets**. The **Facets** tab fills the
+screen below the page's headers. The canvas stays mounted while another tab is open, so the
+layout, the camera and the selection are kept, and one selection bar stays at the bottom of all
+three tabs. The arrow keys, `Home` and `End` move between the tabs, which are 44 px high.
+Closing the facets brings the toolbar back and returns the focus to the button that opened
+them.
+
 **Limits.** Explore refines short date spans to monthly counts of distinct entities.
-Query result facets retain year bins. At a phone's width Explore's facets sit below the graph and the page scrolls to
-them, rather than in a full-screen tab of their own. A query set runs again inside each of
+Query result facets retain year bins. A query set runs again inside each of
 the route's counts, which costs one run of the query per count until the answer is cached,
 and the route was not measured on a set near its 1,000,000 cap. The candidates are an
 estimate from 1,000 entities. Explore's facets and map share the selected branch. Explore's
@@ -761,7 +768,32 @@ before the mask is built, and the key is computed from the same pinned head and 
 policy, so a configuration that changes meanwhile gives another key. The cost is
 one computation per distinct view instead of one per index, and the views share the four kept
 projections with everyone else. `GET /$/vector/{ds}` still answers `403`, because its counts
-cover every vector, so the caller has to know the index's name.
+cover every vector. `GET /$/vector-projections/{ds}` lists the indexes a caller can project
+instead, with the methods open to it. For a restricted caller it names an index only when the
+view reads a row that the projection would count, so the listing and the `404` of the
+projection agree, and an index that is hidden, being built or failed is left out in the same
+way. It binds the view under the same `Preparation`, on the request's own grant, and gives no
+counts. It stops at the first readable row of each index, so an index whose rows are all hidden
+is read through on every request, which item 1795 follows up.
+
+**Projections on disk.** Open question 2 is decided for writing them. A projection of the whole
+dataset is a derived file, `gen-NNNN/vectors/<index>.<method>.spkp`, written and read by
+`crates/sparkles-core/src/vector/projection_file.rs`. It starts with the magic `SPKPROJ\0`
+and the format version 1, then a JSON header, the columns and a CRC-32 of everything before
+it. The header records the dataset, the branch, the generation, the commit with its time and
+counts, and the predicate, metric and dimension of the index. A file is used only when all of
+them match the head, because the subjects are ids of one state's vocabulary and commit numbers
+repeat between copies of a dataset. The reader refuses an unknown version before it reads
+further, and it checks the file's length against the header's counts before it allocates. An
+unusable file is left in place, `sparkles check` reports it as a warning, and the next
+projection replaces it. The file is written to a temporary name, synced and renamed. A write
+that fails is logged and does not fail the request, since the projection is already in memory.
+A `GET` that finds no kept projection reads the file, whose bytes take a grant of the pool
+first, and keeps the result as a computed one is kept. Dropping the index or replacing it with a
+rebuild removes the file, and compaction removes it with its generation. Restricted callers,
+branches, linked datasets and in-memory stores write none, and backups and replicas do not
+carry it. A stale projection is not served from disk after a restart, and a restricted caller
+is never answered from a file.
 
 **The map.** `/ui/similar/map?ds=…&index=…&method=…&colour=…` is
 `ui/src/routes/similar/map/+page.svelte`, and `ui/src/lib/components/EmbeddingMap.svelte`
@@ -787,7 +819,8 @@ selection's centre, and **Open as graph** opens Explore with `selection=1`, whic
 shared selection. **List** shows the first 200 points in view with a checkbox each. `L` and
 `B` toggle the lasso and the box. At 390 px the pointer modes give way to a **Lasso** toggle.
 The dataset page's index cards, Explore's graph toolbar and the Similar page link to the map,
-and Explore and the Similar page leave the link out when the vector status answers `403`.
+Explore when the caller can project an index, and the Similar page when it can read the vector
+status.
 When the query page reads a past state, the map says that it shows the head.
 
 **Decisions where the spec left room.** The spec's `{entity, x, y, class?}` points carry a
@@ -801,9 +834,9 @@ by its request, equal settings share one. The address keeps the settings.
 `ui/src/lib/embedding-communities.svelte.ts` holds the state and
 `ui/src/lib/components/CommunityControls.svelte` the controls. On the embedding map `Shift+M`
 toggles this colouring, and in Explore it keeps toggling the geographic map. §2.5 asked for it
-to open the embedding map when the canvas shows one, which no canvas does. When the vector
-status answers `403`, the page asks for the index's name, offers the PCA alone and says that
-the map holds only what the caller reads. **Use in query** opens a
+to open the embedding map when the canvas shows one, which no canvas does. The page
+reads the listing, so a restricted caller chooses among the indexes it can project. It is
+offered the PCA alone and told that the map holds only what it reads. **Use in query** opens a
 new query with `?entity` rather than editing a query, because the map has no query of its own.
 
 **Tests.** `crates/sparkles-core/src/vector/projection.rs` checks the PCA axes against the
@@ -820,7 +853,11 @@ checks that the layout's edges include the live nodes the snapshot holds.
 `router_tests::auth::tasks` checks that a reader may cancel a projection task.
 `router_tests::auth::overview` compares a restricted caller's projection with that of a
 dataset that holds only what the caller reads, with the hidden vectors in the index file and in
-the delta, and checks the refusals and that a commit drops the projection. The Python
+the delta, and checks the refusals, that a commit drops the projection and that the listing
+names an index exactly when the caller can project it. `vector_index.rs` checks that a
+projection file is read only for its own state, that a damaged file and an unknown version are
+refused, and that an in-memory store writes none, and `runtime_tests/projection.rs` reads one
+back after a restart. The Python
 binding is checked in `test_admin.py`. The Vitest suite `embedding.test.ts` covers the binary
 format and its version refusal, the lasso and the box, the order by distance, the legend, the
 numeric ranges, the density grid, the community colours and the `VALUES` text, and
@@ -828,28 +865,38 @@ numeric ranges, the density grid, the community colours and the `VALUES` text, a
 cancelled and failed runs, and the controls. The Playwright suite
 `ui/tests/mock/embedding.spec.ts` runs A7 with `Shift` and `Alt`, **Open as graph**, a task
 with progress and **Cancel**, the legend and the list, staleness and **Recompute**, the states
-without an index and without access, the entry links, and the page at 390 px, against
+without an index and with partial access, the entry links, and the page at 390 px, against
 `ui/mock/projection.mjs`, which computes a real PCA of `foaf`'s vectors and invents 6,000
 shipments for `world`. `ui/tests/e2e/embedding.spec.ts` runs A6 on 10,000 vectors and A8
 against a real server.
 
-**A9.** The frame times were measured in headless Chromium, whose WebGL is SwiftShader in
-software, against the mock with `MOCK_SHIPMENTS=50000`, on a 16 thread laptop with a load
-average between 16 and 33 from other work, so they are an upper bound and not a published
-figure. With 50,000 points and the density shading, a drag pans at about 1 to 2 frames per
-second, and a CPU profile puts nearly all of each frame in the browser's native rendering
-rather than in the page's code, so the gate of 30 frames per second needs the GPU run of item
-141. A box over 20,000 of the 50,000 points updates the selection, including one redraw, in 91
-to 126 ms over three runs after the first. Two changes found by profiling brought that down
-from 560 to 800 ms. The projection is held in a raw state, not a deeply reactive one, so
-reading its columns does not go through proxies, and the order by distance computes each
-distance once rather than in every comparison. The density grid is drawn once into an image
-of one pixel per cell and scaled onto the map in one call per frame, and the faded colour of
-each point is computed when the point is added rather than in every redraw.
+**A9.** `mise run ui:perf:gpu` runs `ui/tests/perf/linked-views.gpu.ts` against a production
+build of the UI and the mock with 50,000 points. It fails on a software WebGL renderer instead of
+measuring it. It fails when the median of five pans is below 30 frames per second, or when the
+median of five lassos, after a first one that is recorded but not judged, takes more than 100 ms
+from the release of the button to the next painted frame. No CI task runs it, because the CI
+hosts have no GPU.
 
-**Limits.** A9's frame rate was measured only in software rendering, and its GPU run is item
-141. Projections are not written to disk, which is open question 2, and a restricted caller
-has to know an index's name, both item 142. The
+Both targets are met. The host was a laptop with an Intel Core i7-12800H, whose Iris Xe graphics
+drew the WebGL through ANGLE's OpenGL ES back end in headless Chromium 158 at 1440 by 900. Other
+work kept its load average between 9 and 21, so the figures are upper bounds and not published
+ones. In three runs of five pans with the density shading, each pan averaged 57 to 60 frames per
+second on a display of 60, with a 95th percentile of 16.8 ms between frames. The median lasso over
+20,000 of the 50,000 points took 51, 69 and 64 ms. The first lasso after the page opened, which
+also compiles the code and makes the entities' keys, took 121 to 154 ms.
+
+An earlier GPU run missed the lasso target with a median of 175 ms. A CPU profile put about 135 ms
+in making and hashing the term key of every point twice. The keys of a projection are now made
+once, a selection reads only the points it found, and the redraw changes sigma's copy of a
+point's attributes instead of copying it again. Kept keys hold one string per drawn point, at
+most 50,000. Earlier changes came from the same kind of profile. The projection is held in a raw
+state, so reading its columns does not go through proxies, the order by distance computes each
+distance once, and the density grid is drawn once into an image of one pixel per cell.
+
+**Limits.** A9 was measured on a laptop under other load and not on a dedicated runner. A
+restricted caller has no neighbour layout. The Similar page reads the vector status, which such a
+caller cannot, so it offers that caller no link to the map, while Explore does. Item 1795 covers
+that link, the first lasso of an opened map and the cost of the listing. The
 library call is bound in Python as `Dataset.indexes.vector.projection`, and `bindings.toml`
 marks the Node.js and JVM bindings as planned.
 
@@ -863,4 +910,4 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 468, the developer ecosyste
 
 **Facet and Apply-to-query correctness.** Make `IN` brushes agree with bar-list counts and support queries with `LIMIT`, `OFFSET`, `GROUP BY` and `HAVING`. U11 records two such mismatches.
 
-**Arc layout in a worker and a UMAP projection.** Move arc clustering off the main thread and add UMAP beside PCA. Arc layout stalls 100–220 ms per zoom. It depends on items 29 and 141.
+**Arc layout in a worker and a UMAP projection.** Move arc clustering off the main thread and add UMAP beside PCA. Arc layout stalls 100–220 ms per zoom. It depends on item 29.

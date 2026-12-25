@@ -4778,8 +4778,9 @@ With a histogram focused, the arrow keys move a cursor over the bins, `Shift` wi
 brushes from where the cursor was, `Enter` brushes the bin under the cursor, and `Escape`
 clears the brush. The handles are sliders that the arrow keys move by a bin, and they read
 out the brush and its count. **Table** lists the bins with their counts, and `Space` toggles
-the focused value of a list. At a phone's width the facets sit below the graph, and the
-values and handles are 44 px targets.
+the focused value of a list. At a phone's width **Graph**, **Map** and **Facets** become tabs
+of Explore while the facets are open. The **Facets** tab fills the screen, the selection bar
+stays at the bottom of every tab, and the values and handles are 44 px targets.
 
 **Use in query** in the selection bar writes the selected entities into the query as a
 `VALUES` block at the start of the `WHERE` group. On the query page it edits the query in the
@@ -4795,7 +4796,8 @@ The embedding map draws the entities of a vector index as points on a plane, so 
 entities with alike vectors sit close together. **Embedding map** on an index's card on the
 dataset page, in Explore's graph toolbar and on the Similar page opens it at
 `/ui/similar/map?ds=…&index=…`. The server computes the projection the first time the map is
-opened and keeps it in memory, so later visits draw at once.
+opened and keeps it, so later visits draw at once. A persistent dataset also writes it beside
+the index, and a restart reads it back while the data is unchanged.
 
 **Layout** chooses how the points are placed. **PCA** projects every vector onto the two
 directions along which the index's vectors vary most, and the line above the map says how
@@ -4841,10 +4843,10 @@ ones. When the data changes after the projection was built, the line above the m
 because vector indexes answer only at the head.
 
 A caller whose access covers only part of the dataset gets a map of the vectors that it can
-read, computed from those alone, so the map tells nothing about the others. The list of
-indexes counts every vector and stays closed to such a caller, who types the index's name
-in **Index** instead. **Neighbours** is not offered, because the neighbour graph links
-readable vectors through hidden ones, and the tooltips leave out the nearest neighbours.
+read, computed from those alone, so the map tells nothing about the others. **Index** offers
+only the indexes that hold such a vector. **Neighbours** is not offered, because the
+neighbour graph links readable vectors through hidden ones. Explore's toolbar links to the
+map for this caller as well, and the Similar page does not.
 
 At a phone's width the pointer modes give way to a **Lasso** toggle, so that a
 plain drag still pans.

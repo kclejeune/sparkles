@@ -182,7 +182,7 @@ opens any of them.
 
 | Task | What Sparkles provides |
 |---|---|
-| Explore relationships and places | [Explore](visualization/explore-and-query.md#explore) draws graphs and facets, and [maps](visualization/explore-and-query.md#maps) draw locations. **Why?** explains a derived triple. |
+| Explore relationships and places | [Explore](visualization/explore-and-query.md#explore) draws graphs and facets, and [maps](visualization/explore-and-query.md#maps) draw locations. The [embedding map](visualization/explore-and-query.md#embedding-map) draws a vector index. **Why?** explains a derived triple. |
 | Find the slow part of a query | The [plan profiler](USAGE.md#from-an-operator-to-its-patterns) marks the patterns behind an operator in the query and shows its estimates beside its measurements. A [running query](USAGE.md#the-plan-of-a-running-query) shows its rows and times so far. |
 | Read and edit an ontology | The [ontology browser](visualization/ontology-workbench.md#ontology-browser) shows hierarchies, and the [ontology editor](visualization/ontology-workbench.md#ontology-editor) changes class axioms. |
 | Follow changes to an entity | A [watch](API.md#watches) lists the commits that change an entity, its asserted subtree or its inferred subtree. The owner can also receive them by email. |

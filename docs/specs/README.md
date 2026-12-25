@@ -212,7 +212,7 @@ every later extension or compatibility goal is built.
 | [U08](U08-visual-query-builder.md) | Two-way visual query canvas synced with the SPARQL editor via text splices, schema-backed predicates and locked blocks for unsupported syntax. | implemented |
 | [U09](U09-path-finder.md) | Shortest, all-shortest and k-shortest path finder animated in Explore and query graphs, with reifier weights, excluded predicates and hub degree limits. | implemented |
 | [U10](U10-canvas-lenses.md) | Graph canvas lenses for node size, colour, badges, dashed inferred edges, cached F14 algorithm metrics and inferred-edge derivation trees. | implemented (Phases 1–3) |
-| [U11](U11-linked-views.md) | Selection-linked map arcs, server-computed facet histograms and vector-index embedding maps whose brushes and lassos filter the query and graph. | implemented in part (Phases 1–3, partial) |
+| [U11](U11-linked-views.md) | Selection-linked map arcs, server-computed facet histograms and vector-index embedding maps whose brushes and lassos filter the query and graph. | implemented (Phases 1–3) |
 | [U12](U12-ontology-workbench/README.md) | Ontology and thesaurus editing, inferred browsing, DL Query, SHACL editing, vocabulary governance and co-editing. The editable schema diagram remains planned. | implemented in part |
 | [U13](U13-desktop-application/README.md) | Standalone desktop application for local datasets and remote servers, with framework selection gated on performance and web UI parity. | specified |
 

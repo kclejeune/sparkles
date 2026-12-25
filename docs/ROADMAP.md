@@ -125,8 +125,7 @@ combining newly scoped operational work with items promoted from later tiers.
   profiling and ship verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), compiled agent memory
   briefs (1332) and locality modules
-  for grounding (1731). Decide the on-disk format of
-  embedding-map projections (142).
+  for grounding (1731).
 - **Security, authentication and tiered operations:** finish the
   client-certificate work with a PKCS#11 fixture in CI and acceptance on CAC, PIV
   and YubiKey hardware (63). Finish the encryption phases beyond repository key
