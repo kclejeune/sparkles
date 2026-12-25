@@ -14,8 +14,8 @@ The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-135
 
 | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|
-| 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 |
-| 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 |
+| 4 | 298 / 298 | **73.84** | 44.7 | **1,542.9** |
+| 1 | 298 / 298 | 87.11 | **40.8** | 2,035.5 |
 
 The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
 
@@ -25,18 +25,18 @@ Post-parse classification medians on `forge` compare Sparkles against ELK 0.6.0,
 
 | Ontology | Classes | Sparkles 8T | ELK 8T | Konclude 8T | Whelk 1T | HermiT 1T |
 |---|---:|---:|---:|---:|---:|---:|
-| GO 2026-07-26 | 51,986 | 77 ms | 579 ms | 1.32 s | 3.37 s | 28.97 s |
-| ChEBI lite 256 | 238,150 | 393 ms | 2,591 ms | 4.16 s | 16.47 s | 111.55 s |
-| `ore_ont_868` | 981,151 | 599 ms | 5,532 ms | 12.23 s | 28.46 s | 39.31 s |
-| `ore_ont_3836` | 58,887 | 225 ms | 4,621 ms | — | — | — |
+| GO 2026-07-26 | 51,986 | **77 ms** | 579 ms | 1.32 s | 3.37 s | 28.97 s |
+| ChEBI lite 256 | 238,150 | **393 ms** | 2,591 ms | 4.16 s | 16.47 s | 111.55 s |
+| `ore_ont_868` | 981,151 | **599 ms** | 5,532 ms | 12.23 s | 28.46 s | 39.31 s |
+| `ore_ont_3836` | 58,887 | **225 ms** | 4,621 ms | — | — | — |
 
 Peak resident memory on `forge` at 8 threads (1 thread for Whelk and HermiT) reflects JVM fixed heaps of 4 to 10 GiB for the Java reasoners alongside Sparkles' native allocations.
 
 | Ontology | Sparkles (MiB) | ELK (MiB) | Konclude (MiB) | Whelk (MiB) | HermiT (MiB) |
 |---|---:|---:|---:|---:|---:|
-| GO | 295 | 2,398 | 713 | 5,167 | 6,011 |
-| ChEBI lite | 988 | 4,452 | 2,233 | 8,372 | 7,351 |
-| `ore_ont_868` | 1,688 | 9,185 | 5,952 | 11,015 | 10,146 |
+| GO | **295** | 2,398 | 713 | 5,167 | 6,011 |
+| ChEBI lite | **988** | 4,452 | 2,233 | 8,372 | 7,351 |
+| `ore_ont_868` | **1,688** | 9,185 | 5,952 | 11,015 | 10,146 |
 
 Single-threaded timings across eight large ORE ontologies and the full ELK scaling table appear in [reference reasoners](el-classification/RESULTS.md#reference-reasoners) and [against ELK](el-classification/RESULTS.md#against-elk).
 
@@ -47,9 +47,9 @@ Single-threaded timings across eight large ORE ontologies and the full ELK scali
 | Command | GO time (s) | GO peak RSS (MiB) | ChEBI lite time (s) | ChEBI lite peak RSS (MiB) |
 |---|---:|---:|---:|---:|
 | `robot reason` | 14.04 | 3,597 | 30.63 | 8,287 |
-| `sparkles ontology reason` | 3.45 | 1,525 | 7.74 | 2,516 |
-| `sparkles ontology reason relax reduce` | 3.87 | 1,527 | 10.27 | 2,516 |
-| `sparkles ontology classify` | 2.77 | 1,374 | 5.61 | 2,563 |
+| `sparkles ontology reason` | 3.45 | 1,525 | 7.74 | **2,516** |
+| `sparkles ontology reason relax reduce` | 3.87 | 1,527 | 10.27 | **2,516** |
+| `sparkles ontology classify` | **2.77** | **1,374** | **5.61** | 2,563 |
 
 All rows are 3-run `forge` medians from RDF/XML input to functional-style output with an 8 GiB heap for ROBOT.
 

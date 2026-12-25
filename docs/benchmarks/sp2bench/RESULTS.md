@@ -66,7 +66,7 @@ speedup claims.
 
 | Query, mean ± σ ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
-| q4 | 15115.9 ± 41.9 | timeout | wrong answer | OOM | timeout |
+| q4 | **15115.9 ± 41.9** | timeout | wrong answer | OOM | timeout |
 | q6 | **1104.5 ± 9.1** | 122587.3 ± 454.0 | wrong answer | timeout | timeout |
 | q8 | **9.8 ± 0.5** | 53.2 ± 17.4 | wrong answer | 232.5 ± 13.2 | 1993.2 ± 15.8 |
 | q12b | 5.7 ± 0.3 | 12.0 ± 1.1 | wrong answer | 223.8 ± 14.6 | **5.2 ± 0.3** |

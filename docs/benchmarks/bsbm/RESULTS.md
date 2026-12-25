@@ -46,12 +46,12 @@ Driver throughput (50 warm-up and 500 measured mixes):
 
 | Mix | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
-| Standard QMpH | 1 | 45,077 | 2,047 | error | 95,969 † | 15,622 |
-| Standard QMpH | 4 | 165,605 | 3,173 | error | 304,636 † | error |
-| Standard QMpH | 16 | 200,083 | 2,012 | error | 579,271 † | error |
-| SELECT-only QMpH | 1 | 36,687 | 2,105 | error | 103,489 † | 18,144 |
-| SELECT-only QMpH | 4 | 169,528 | 3,237 | error | 329,816 † | 74,102 |
-| SELECT-only QMpH | 16 | 203,454 | error | error | 662,847 † | error |
+| Standard QMpH | 1 | **45,077** | 2,047 | error | 95,969 † | 15,622 |
+| Standard QMpH | 4 | **165,605** | 3,173 | error | 304,636 † | error |
+| Standard QMpH | 16 | **200,083** | 2,012 | error | 579,271 † | error |
+| SELECT-only QMpH | 1 | **36,687** | 2,105 | error | 103,489 † | 18,144 |
+| SELECT-only QMpH | 4 | **169,528** | 3,237 | error | 329,816 † | 74,102 |
+| SELECT-only QMpH | 16 | **203,454** | error | error | 662,847 † | error |
 
 - QLever refuses the standard mix's RDF/XML requests (HTTP 406) and crashed with SIGSEGV
   in isolated SELECT-only retries after 256–292 mixes ([receipt](runs/2026-10-25-error-recovery-explore-forge/validation.json)).
@@ -76,7 +76,7 @@ timed out on two `q7` instances.
 | q8 | **35.04** | 121.75 | 68.09 † | 202.66 † | 184.04 |
 
 - Source oracles (`bi-float-oracle.py`, `bi-answer-oracle.py`) verify all five engines on
-  `q4`–`q7` within binary32 float rounding (allowing tie-breaking variation on `q7`'s
+  `q4` to `q7` within binary32 float rounding (allowing tie-breaking variation on `q7`'s
   inner LIMIT) and confirm Sparkles on `q2`, where Fluree differs and stays unranked.
   Fluree `q3`/`q8` and QLever `q8` remain unresolved fingerprint disagreements.
 - `q4` is within 10% of Fluree. On `q3`, Sparkles' lead over QLever (1.09×–1.13× across

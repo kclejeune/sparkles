@@ -12,14 +12,14 @@ Sparkles supports forward-chaining OWL 2 RL and RDFS materialization with increm
 
 Quiet `forge` medians over three rounds on build `c02d0ffd8` compare `sparkles infer --full` from a loaded store against single-threaded Nemo 0.10.1 using aligned OWL 2 RL rules. Nemo's total time includes importing N-Triples and exporting derived facts, while `Nemo reasoning` isolates rule evaluation. Every workload produced 100% triple-for-triple identical closures with zero unexplained differences.
 
-| Workload | Host | Base triples | Derived triples | Nemo total (s) | Nemo reasoning (s) | Sparkles 1T (s) | Sparkles 20T (s) | Speedup vs Nemo | Peak RSS, Nemo / Sparkles 20T | Incremental 1% ins / del (s) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| LUBM(10) | `forge` | 1,272,868 | 1,038,100 | 27.28 | 18.66 | 2.29 | 1.68 | 16.2× | 437 / 810 MiB | 0.24 / 0.37 |
-| OWL2Bench(1) | `forge` | 54,815 | 1,400,688 | 19.59 | 17.39 | 0.86 | 0.83 | 23.6× | 132 / 549 MiB | 0.42 / 0.62 |
-| LUBM(100) | `forge` | 13,405,674 | 10,907,379 | 305.34 | 204.41 | 33.13 | 21.08 | 14.5× | 4,235 / 3,085 MiB | — |
-| OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | — | 52,966,139 | 752.8 | 680.0 | 72.0 | 55.0 | 13.7× | 2,933 / 9,808 MiB | — |
+| Workload | Host | Derived triples | Sparkles 20T (s) | Sparkles 1T (s) | Nemo total (s) | Nemo reasoning (s) | Speedup vs Nemo | Peak RSS, Nemo / Sparkles 20T | Incr. 1% ins / del (s) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| LUBM(10) | `forge` | 1,038,100 | **1.68** | 2.29 | 27.28 | 18.66 | 16.2× | **437** / 810 MiB | 0.24 / 0.37 |
+| OWL2Bench(1) | `forge` | 1,400,688 | **0.83** | 0.86 | 19.59 | 17.39 | **23.6×** | **132** / 549 MiB | 0.42 / 0.62 |
+| LUBM(100) | `forge` | 10,907,379 | **21.08** | 33.13 | 305.34 | 204.41 | 14.5× | 4,235 / **3,085** MiB | — |
+| OWL2Bench(5) | Atlas (15,620 MiB, 13 GiB cap) | 52,966,139 | **55.0** | 72.0 | 752.8 | 680.0 | 13.7× | **2,933** / 9,808 MiB | — |
 
-On LUBM(100) on `forge`, Sparkles finishes 14.5× faster than Nemo total wall time and 9.7× faster than Nemo's reasoning phase alone, while using 27% less peak RAM at 3,085 MiB versus 4,235 MiB (3,045 MiB at 1 thread). On smaller inputs and OWL2Bench(5) on Atlas, Nemo uses less peak memory.
+Base triple counts on `forge` are 1,272,868 (LUBM(10)), 54,815 (OWL2Bench(1)) and 13,405,674 (LUBM(100)). On LUBM(100) on `forge`, Sparkles finishes 14.5× faster than Nemo total wall time and 9.7× faster than Nemo's reasoning phase alone, while using 27% less peak RAM at 3,085 MiB versus 4,235 MiB (3,045 MiB at 1 thread). On smaller inputs and OWL2Bench(5) on Atlas, Nemo uses less peak memory.
 
 The immutable `forge` run records are [lubm-10.rl-reference.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json) and [lubm-100.rl-reference.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 
@@ -29,10 +29,10 @@ Quiet `forge` cold-process wall timings (4 Rayon threads, 12 GiB memory limit, 6
 
 | Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM | 14 / 14 | 14 | 1.25 | 30.17 | 64.2 | 2,119.0 | 25.58× |
-| NPD (exact bag match) | 26 / 31 | 26 | 1.67 | 119.43 | 64.4 | 4,598.6 | 71.35× |
-| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | 0.58 | 22.73 | 64.4 | 2,519.9 | 39.16× |
-| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | 1.03 | 20.98 | 114.6 | 2,268.8 | 20.16× |
+| LUBM | 14 / 14 | 14 | **1.25** | 30.17 | **64.2** | 2,119.0 | 25.58× |
+| NPD (exact bag match) | 26 / 31 | 26 | **1.67** | 119.43 | **64.4** | 4,598.6 | **71.35×** |
+| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.16× |
+| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
 
 Five NPD queries and one OWL2Bench query fall outside the exact bag-agreement sets above.
 

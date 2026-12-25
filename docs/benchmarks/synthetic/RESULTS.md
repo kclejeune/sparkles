@@ -61,7 +61,7 @@ See [Run environment](#run-environment) for revisions and records.
 | knows-reach | **16.1 ± 0.2** | 364.1 ± 35.9 | 60.5 ± 6.1 ‡ | 58.2 ± 0.4 | 346.5 ± 4.0 |
 | distinct-join | **8.2 ± 0.2** | 423.4 ± 1.4 | 25.9 ± 4.7 | 90.8 ± 3.5 | 679.6 ± 14.0 |
 | lang-filter | **4.2 ± 0.2** | 32.3 ± 1.5 | 44.1 ± 3.8 ‡ | 6.3 ± 0.2 | 81.6 ± 6.1 |
-| star-lookup | **3.7 ± 0.2** ‡ | 6.0 ± 0.4 ‡ | 10.5 ± 0.5 ‡ | 3.7 ± 0.1 | 4.7 ± 0.3 |
+| star-lookup | **3.7 ± 0.2** ‡ | 6.0 ± 0.4 ‡ | 10.5 ± 0.5 ‡ | **3.7 ± 0.1** | 4.7 ± 0.3 |
 | values-star | **3.6 ± 0.2** | 6.5 ± 0.5 | 11.1 ± 0.7 ‡ | 4.0 ± 0.1 | 4.0 ± 0.1 |
 | employee-docs | **3.6 ± 0.1** | 6.6 ± 0.2 | 6.4 ± 0.2 | 3.8 ± 0.1 | 4.3 ± 0.1 |
 | expr-bind-group | **4.5 ± 0.3** | 49.8 ± 2.0 ‡ | 7.4 ± 0.2 ‡ | 45.2 ± 0.2 | 42.1 ± 4.9 |
@@ -232,7 +232,7 @@ time-to-ready:
 | `star-lookup` | 12.7 | **3.5** | 18.8 | 11.4 | **3.3** | 15.3 |
 | `values-star` | 7.2 | **3.9** | 5.7 | 7.3 | **3.7** | 5.7 |
 | `employee-docs` | 9.2 | **3.6** | 9.2 | 10.5 | **3.2** | 12.3 |
-| `path-plus` | 3.7 | 3.5 | 2.7 | 3.4 | 3.3 | 2.8 |
+| `path-plus` | 3.7 | **3.5** | 2.7 | 3.4 | **3.3** | 2.8 |
 | `star-join` | 21.5 | **11.4** | 18.5 | 77.9 | **33.4** | 71.1 |
 
 ## Separate Wally optional-chain profile
@@ -244,7 +244,7 @@ it has no warm mean. These results remain separate from Forge.
 
 | Engine | Native request mean ± σ ms | Answer and timing disposition |
 |---|---:|---|
-| Sparkles `6b7f32ce` | 90.3 ± 2.9 | Complete source-oracle match. |
+| Sparkles `6b7f32ce` | **90.3 ± 2.9** | Complete source-oracle match. |
 | Jena | 2878.8 ± 26.5 | Complete source-oracle match. |
 | QLever | 583.2 ± 14.5 | Complete source-oracle match. |
 | Fluree | unavailable | One complete correct answer succeeds. Repeated warm requests exceed the 26 GiB memory-cgroup cap. |
@@ -291,7 +291,7 @@ ratio (above 1 means streaming was slower).
 | two-hop-count | 2.03 | 1.17 | 3.85 | 1.01 | 12.4 | 1.01 | 29.0 | 1.00 |
 | types-grouped | 0.558 | 1.47 | 1.96 | 1.01 | 0.571 | 1.41 | 1.95 | 1.01 |
 | values-star | 0.676 | 1.40 | 1.98 | 1.00 | 0.663 | 1.34 | 1.98 | 1.00 |
-| **geometric mean** | | 1.23 | | 1.04 | | 1.15 | | 0.99 |
+| **geometric mean** | | 1.23 | | 1.04 | | 1.15 | | **0.99** |
 
 Server execution times are nearly identical across modes (geometric mean ratio 0.94–1.02).
 On 12 threads, streaming adds ~0.3 ms of response-hand-off wall time on sub-millisecond
@@ -308,12 +308,10 @@ hosts.
 
 ### Quiet forge executor matrix
 
-On `forge`, a 13th Gen Intel Core i5-13500 running kernel `7.3.3`, commit
-`b6365e2e8` ran the 31-query eager-against-streaming matrix at 1.05M and 10.5M
-triples on 1 and 12 Rayon threads across two A,B,B,A rounds with 3 warm-up and
-10 timed requests per query and server. All 248 eager and streaming answer
-checks matched. This single-binary matrix compares execution modes on
-`b6365e2e8`, alongside the matched two-revision gate below.
+On `forge` (Intel Core i5-13500, kernel `7.3.3`), commit `b6365e2e8` ran the 31-query
+eager-against-streaming matrix at 1.05M and 10.5M triples (1 and 12 Rayon threads, two
+A,B,B,A rounds, 3 warm-up and 10 timed requests per server). All 248 answer checks
+matched.
 
 | Cell | Queries | Streaming / eager geometric mean | Raw record |
 |---|---:|---:|---|
@@ -335,13 +333,11 @@ and
 
 ### Quiet forge matched two-revision query gate
 
-On `forge`, under the same host configuration and 0.00% CPU steal, a matched
-two-revision four-arm query gate compared `55cfccef0` (`base-eager` and
-`base-streaming`) against `b6365e2e8` (`tip-default` and `tip-streaming`)
-across all 31 synthetic queries at 1.05M triples on 1 and 12 Rayon threads.
-Each cell ran two rounds (`A,B,C,D,D,C,B,A` then `B,A,D,C,C,D,A,B`) with 3
-warm-up and 10 timed requests per query and server. All 124 answer checks
-passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
+On `forge` (same setup, 0.00% CPU steal), a four-arm gate compared `55cfccef0`
+(`base-eager`, `base-streaming`) against `b6365e2e8` (`tip-default`, `tip-streaming`)
+across 31 queries at 1.05M triples (1 and 12 threads, two rounds `A,B,C,D,D,C,B,A` and
+`B,A,D,C,C,D,A,B`, 3 warm-up and 10 timed requests). All 124 answer checks passed (0
+failed, 0 missing, 0 changed fingerprints).
 
 | Cell | Queries | `tip-streaming` / `base-streaming` exec geomean | `tip-streaming` / `base-streaming` wall geomean | `>= 0.3 ms` exec regressions | Sub-0.02 ms metadata exec delta | Raw record |
 |---|---:|---:|---:|---:|---|---|
@@ -368,28 +364,23 @@ reflect the existing eager-against-streaming difference on sub-millisecond wall
 times and `group-avg` (3.351 vs 4.769 ms at 1 thread and 3.308 vs 4.243 ms at
 12 threads) rather than a revision slowdown.
 
-The 18 matched `base-streaming` vs `tip-streaming` flags break down into 13
-sub-0.3 ms execution flags (`slower, short` under `bench-gate.py`'s 0%
-short-query threshold) and 5 wall-time flags (`>= 0.3 ms`). The 13 sub-0.3 ms
-execution flags are 3 cells at 1 thread (`count-all`, `not-exists` and
-`subquery-agg`) and 10 cells at 12 threads (`class-predicate-list`,
-`class-predicates`, `count-all`, `distinct-obj`, `minus`, `not-exists`,
-`optional-count`, `predicate-counts`, `star-lookup` and `subquery-agg`). The 5
-wall-time flags are 2 cells at 1 thread (`exists-join` at 2.457 to 2.808 ms,
-ratio 1.143 with flat `execMs` 0.766 to 0.772 ms where `base-streaming` wall
-is the low outlier beside `base-eager` 2.795 ms and `tip-default` 2.806 ms;
-and `expr-agg-arg` at 3.268 to 3.812 ms, ratio 1.166 with flat `execMs` 1.926
-to 1.934 ms where `tip-streaming` wall is the client-side outlier beside
-`base-eager` 3.397 ms and `tip-default` 3.226 ms) and 3 cells at 12 threads on
-sub-0.3 ms execution queries (`count-all` 1.127, `subquery-agg` 1.080 and
-`class-predicates` 1.067). All 10 sub-0.3 ms queries at 1 thread are qualified
-by the `RAYON_THREADS=1` position-corrected latency gate below; the 10
-12-thread sub-0.3 ms execution cells (including `subquery-agg` at 1.090 /
-+13.6 µs and `not-exists` at 1.012 / +3.2 µs) and those 3 12-thread wall flags
-were not run under `RAYON_THREADS=1` `latency.sh` and are recorded in
-[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754) as pending
-12-thread confirmation. The full four-arm wall and execution tables, manifest
-and all 124 check fingerprints live in
+The 18 matched `base-streaming` vs `tip-streaming` flags comprise 13 sub-0.3 ms execution
+flags (0% short-query threshold) and 5 wall-time flags (`>= 0.3 ms`):
+
+- 1T sub-0.3 ms exec (3): `count-all`, `not-exists`, `subquery-agg` (all qualified below).
+- 12T sub-0.3 ms exec (10): `class-predicate-list`, `class-predicates`, `count-all`,
+  `distinct-obj`, `minus`, `not-exists`, `optional-count`, `predicate-counts`,
+  `star-lookup`, `subquery-agg` (including `subquery-agg` 1.090 / +13.6 µs, `not-exists`
+  1.012 / +3.2 µs).
+- 1T wall (2): `exists-join` (2.457 to 2.808 ms, 1.143; flat `execMs` 0.766 to 0.772 ms;
+  `base-eager` 2.795, `tip-default` 2.806) and `expr-agg-arg` (3.268 to 3.812 ms, 1.166;
+  flat `execMs` 1.926 to 1.934 ms; `base-eager` 3.397, `tip-default` 3.226).
+- 12T wall (3): `count-all` (1.127), `subquery-agg` (1.080), `class-predicates` (1.067).
+
+All 10 sub-0.3 ms 1T queries are qualified below; the 10 12T exec cells and 3 12T wall
+flags are pending 12T confirmation in
+[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754). Full tables and 124
+fingerprints live in
 [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md)
 and
 [forge-ab-55cfccef0-b6365e2e8-record.json](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json).
@@ -408,15 +399,15 @@ gate passes` in both logs).
 
 | Query | Base (ms) | Tip / base | 95% interval | Added (µs) | Same-build ratio | Gate |
 |---|---:|---:|---|---:|---:|---|
-| `class-predicate-list` | 0.0040 | 0.9810 | 0.9608–0.9920 | -0.08 | 0.9674 | pass |
+| `class-predicate-list` | 0.0040 | **0.9810** | 0.9608–0.9920 | -0.08 | 0.9674 | pass |
 | `class-predicates` | 0.0059 | 0.9939 | 0.9802–1.0015 | -0.04 | 0.9994 | pass |
 | `count-all` | 0.0057 | 1.0097 | 0.9967–1.0195 | +0.06 | 1.0161 | pass |
-| `distinct-obj` | 0.0048 | 0.9650 | 0.9537–0.9762 | -0.17 | 1.0354 | pass |
+| `distinct-obj` | 0.0048 | **0.9650** | 0.9537–0.9762 | -0.17 | 1.0354 | pass |
 | `minus` | 0.2362 | 1.0008 | 0.9994–1.0025 | +0.20 | 1.0006 | pass |
-| `not-exists` | 0.2549 | 0.9976 | 0.9965–0.9986 | -0.61 | 0.9990 | pass |
+| `not-exists` | 0.2549 | **0.9976** | 0.9965–0.9986 | -0.61 | 0.9990 | pass |
 | `optional-count` | 0.1311 | 1.0010 | 0.9990–1.0026 | +0.13 | 1.0022 | pass |
 | `predicate-counts` | 0.0057 | 0.9998 | 0.9855–1.0107 | -0.00 | 1.0166 | pass |
-| `star-lookup` | 0.0697 | 0.9874 | 0.9797–0.9935 | -0.88 | 0.9975 | pass |
+| `star-lookup` | 0.0697 | **0.9874** | 0.9797–0.9935 | -0.88 | 0.9975 | pass |
 | `subquery-agg` | 0.1606 | 1.0072 | 1.0025–1.0139 | +1.16 | 0.9998 | pass |
 
 Nine of the ten queries are faster or within the 0.5 µs Intel noise floor at
@@ -443,11 +434,11 @@ and 15 counted requests per query and process.
 
 | Query | Mode | A instr/req | B instr/req | B/A | 95% interval | CPU-time B/A |
 |---|---|---:|---:|---:|---|---:|
-| `order-by-expr-spill` (2 MiB spill) | streaming | 2.979G | 2.973G | 0.9982 | 0.9981–0.9983 | 1.016 |
-| `order-by-few-keys` (2 MiB spill) | streaming | 3.955G | 3.581G | 0.9054 | 0.9053–0.9054 | 0.876 |
-| `order-by-many-keys` (2 MiB spill) | streaming | 2.392G | 1.764G | 0.7372 | 0.7371–0.7373 | 0.715 |
-| `knows-reach` (unbounded) | auto | 90.295M | 63.125M | 0.6991 | 0.6990–0.6991 | 0.782 |
-| `knows-reach` (unbounded) | streaming | 90.303M | 63.145M | 0.6993 | 0.6992–0.6993 | 0.786 |
+| `order-by-expr-spill` (2 MiB spill) | streaming | 2.979G | **2.973G** | **0.9982** | 0.9981–0.9983 | 1.016 |
+| `order-by-few-keys` (2 MiB spill) | streaming | 3.955G | **3.581G** | **0.9054** | 0.9053–0.9054 | **0.876** |
+| `order-by-many-keys` (2 MiB spill) | streaming | 2.392G | **1.764G** | **0.7372** | 0.7371–0.7373 | **0.715** |
+| `knows-reach` (unbounded) | auto | 90.295M | **63.125M** | **0.6991** | 0.6990–0.6991 | **0.782** |
+| `knows-reach` (unbounded) | streaming | 90.303M | **63.145M** | **0.6993** | 0.6992–0.6993 | **0.786** |
 
 Across `55cfccef0..b6365e2e8` under the 2 MiB spill cap, `order-by-few-keys`
 drops 9.5% in instructions and 12.4% in CPU time, `order-by-many-keys` drops
@@ -525,7 +516,7 @@ quads.
 
 | Revision | Runs | Throughput range (commits/s) | Median commits/s | p50 range (ms) | Median p50 (ms) | p99 range (ms) | Cold reopen quads |
 |---|---:|---|---:|---|---:|---|---:|
-| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (run 1) |
+| `55cfccef0` | 4 | 1,421.9–1,480.7 | **1,460.5** | 0.644–0.652 | **0.648** | 1.108–1.796 | 1,053,001 (run 1) |
 | `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (run 2) |
 
 Throughput and p50 latency ranges overlap across the two revisions, indicating

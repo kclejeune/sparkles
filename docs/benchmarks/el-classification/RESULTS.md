@@ -16,48 +16,43 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 ## Quiet forge ORE 2015 DL and EL corpus
 
-On the dedicated Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM; Sparkles DL under Linux 7.3.3, reusing peer Konclude and HermiT measurements recorded on the same `forge` host under Linux 7.2.9), build
-`daed58f82` completes all 591 of 591 ORE 2015 DL ontologies within 120 seconds and 10 GiB
-at 4 threads (588 strict including `ore_ont_1194.owl` in 53.93 s, plus 3 lenient IRI mode
-in 0.60 s, with zero timeouts, zero partial results and zero OOMs, 292.37 s total across
-the corpus) and 590 of 591 at 1 thread (587 strict plus 3 lenient in 0.83 s, with
-`ore_ont_1194.owl` timing out at 120 s). Konclude 0.7.0-1138 completes 583 of 591 at 4
-threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread (6 OOMs, 2 timeouts, 1
-error). HermiT 1.4.5.519 completes 459 of 591 under a 30-second limit (128 timeouts, 4
-errors). All 590 ontologies completed within 120 seconds at both thread counts produce
-byte-identical SHA-256 taxonomies between 1-thread and 4-thread execution, and all 591
-4-thread taxonomies match the recorded `fae32d79b` outputs byte-for-byte. Across the 580
-common strict completed ontologies against Konclude 0.7.0-1138, the carried-over oracle
-checks record exact agreement on 575 against Konclude and 4 additional files
-(`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`)
-against HermiT 1.4.5.519, while the remaining 1 of 580 common completions is not covered
-by the recorded oracle summary.
+On `forge` (Intel Core i5-13500, 20 CPUs, 15.6 GiB RAM; Sparkles DL on Linux 7.3.3,
+reused Konclude/HermiT runs on Linux 7.2.9), build `daed58f82` completes all 591/591 ORE
+2015 DL ontologies at 4T within 120 s and 10 GiB (292.37 s total; 588 strict including
+`ore_ont_1194.owl` in 53.93 s, 3 lenient IRI in 0.60 s, 0 timeouts/partials/OOMs) and
+590/591 at 1T (587 strict, 3 lenient in 0.83 s, `ore_ont_1194.owl` timeout). Konclude
+0.7.0-1138 completes 583/591 at 4T (4 OOM, 3 timeout, 1 error) and 582/591 at 1T (6 OOM,
+2 timeout, 1 error). HermiT 1.4.5.519 completes 459/591 under 30 s (128 timeout, 4
+error). All 590 common 1T/4T outputs match byte-for-byte by SHA-256, all 591 4T outputs
+match `fae32d79b`, and among 580 common strict completions vs Konclude, 575 match Konclude
+and 4 (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl`, `ore_ont_9540.owl`)
+match HermiT (1/580 lacks a carried-over oracle entry).
 
 | Comparison | Common ok | Sparkles total (s) | Peer total (s) | Total speedup | Geomean speedup | Sparkles wins | Sparkles median (ms) | Peer median (ms) | Sparkles p95 (s) | Peer p95 (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| vs Konclude 0.7.0-1138 (4T) | 580 | 184.26 | 904.27 | 4.91× | 2.79× | 552 / 580 (95.2%) | 70.7 | 172.0 | 1.74 | 8.12 |
-| vs Konclude 0.7.0-1138 (1T) | 579 | 312.70 | 1,159.46 | 3.71× | 2.60× | 537 / 579 (92.7%) | 87.8 | 170.7 | 3.33 | 8.94 |
-| vs HermiT 1.4.5.519 (1T, 30 s) | 458 | 84.92 | 1,909.39 | 22.48× | 25.73× | 458 / 458 (100.0%) | 48.0 | 1,136.4 | 0.70 | 24.11 |
+| vs Konclude 0.7.0-1138 (4T) | 580 | **184.26** | 904.27 | 4.91× | 2.79× | **552 / 580 (95.2%)** | **70.7** | 172.0 | **1.74** | 8.12 |
+| vs Konclude 0.7.0-1138 (1T) | 579 | **312.70** | 1,159.46 | 3.71× | 2.60× | **537 / 579 (92.7%)** | **87.8** | 170.7 | **3.33** | 8.94 |
+| vs HermiT 1.4.5.519 (1T, 30 s) | 458 | **84.92** | 1,909.39 | **22.48×** | **25.73×** | **458 / 458 (100.0%)** | **48.0** | 1,136.4 | **0.70** | 24.11 |
 
 Representative hard ORE 2015 DL ontologies from the same `forge` run:
 
 | Ontology | Sparkles 4T (ms) | Sparkles 1T (ms) | Konclude 4T (ms) | Konclude 4T status |
 |---|---:|---:|---:|---|
-| `ore_ont_3215.owl` | 2,602.7 | 7,314.3 | 43,502.7 | ok |
-| `ore_ont_7192.owl` | 4,167.9 | 6,992.1 | 120,379.4 | timeout |
-| `ore_ont_9151.owl` | 2,076.1 | 3,539.1 | 797.9 | ok |
-| `ore_ont_13912.owl` | 30.3 | 23.9 | 108.3 | ok |
-| `ore_ont_15682.owl` | 99.9 | 210.2 | 78.1 | ok |
-| `ore_ont_15803.owl` | 1,582.3 | 2,275.0 | 19,116.0 | ok |
-| `ore_ont_4911.owl` | 3,700.1 | 8,632.5 | 17,210.2 | ok |
-| `ore_ont_13647.owl` | 2,690.8 | 5,681.0 | 15,125.5 | ok |
-| `ore_ont_9899.owl` | 277.6 | 335.4 | 499.3 | ok |
-| `ore_ont_6132.owl` | 271.1 | 313.7 | 542.6 | ok |
-| `ore_ont_7646.owl` | 24,380.2 | 47,661.4 | 42,058.4 | oom |
-| `ore_ont_11553.owl` | 7,022.1 | 24,799.6 | 20,064.5 | oom |
-| `ore_ont_11196.owl` | 8,190.2 | 28,891.9 | 20,961.7 | oom |
-| `ore_ont_10621.owl` | 4,465.3 | 9,913.7 | 8,850.4 | ok |
-| `ore_ont_1194.owl` | 53,932.6 | timeout | 23,951.5 | oom |
+| `ore_ont_3215.owl` | **2,602.7** | 7,314.3 | 43,502.7 | ok |
+| `ore_ont_7192.owl` | **4,167.9** | 6,992.1 | 120,379.4 | timeout |
+| `ore_ont_9151.owl` | 2,076.1 | 3,539.1 | **797.9** | ok |
+| `ore_ont_13912.owl` | 30.3 | **23.9** | 108.3 | ok |
+| `ore_ont_15682.owl` | 99.9 | 210.2 | **78.1** | ok |
+| `ore_ont_15803.owl` | **1,582.3** | 2,275.0 | 19,116.0 | ok |
+| `ore_ont_4911.owl` | **3,700.1** | 8,632.5 | 17,210.2 | ok |
+| `ore_ont_13647.owl` | **2,690.8** | 5,681.0 | 15,125.5 | ok |
+| `ore_ont_9899.owl` | **277.6** | 335.4 | 499.3 | ok |
+| `ore_ont_6132.owl` | **271.1** | 313.7 | 542.6 | ok |
+| `ore_ont_7646.owl` | **24,380.2** | 47,661.4 | 42,058.4 | oom |
+| `ore_ont_11553.owl` | **7,022.1** | 24,799.6 | 20,064.5 | oom |
+| `ore_ont_11196.owl` | **8,190.2** | 28,891.9 | 20,961.7 | oom |
+| `ore_ont_10621.owl` | **4,465.3** | 9,913.7 | 8,850.4 | ok |
+| `ore_ont_1194.owl` | **53,932.6** | timeout | 23,951.5 | oom |
 
 On the same quiet `forge` host, build `c02d0ffd8` classified all 298 ORE 2015 EL ontologies
 at both thread counts in 73.84 s total (44.7 ms median, 1,542.9 ms p95) at 4 threads and
@@ -67,8 +62,8 @@ appear in [Agreement](#agreement).
 
 | Corpus | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|---:|
-| ORE 2015 EL | 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 |
-| ORE 2015 EL | 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 |
+| ORE 2015 EL | 4 | 298 / 298 | **73.84** | 44.7 | **1,542.9** |
+| ORE 2015 EL | 1 | 298 / 298 | 87.11 | **40.8** | 2,035.5 |
 
 See [DL summary.json](runs/2026-12-16-ore-dl-forge-daed58f82/summary.json) and [EL summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) for the immutable records.
 
@@ -349,10 +344,10 @@ saturation:
 
 | Case | Threads | Sparkles `--no-coverage` cold / fresh (ms) | Sparkles later removal / restore (ms) | Sparkles fresh / kept round range | ELK cold / fresh (ms) | ELK later removal / restore (ms) | Sparkles / ELK kept round range |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| GO 2026-07-26 | 1 | 328.0 / 327.7 | 89.9 / 88.8 | 3.64–3.64× | 4,999.7 / 5,417.5 | 48.0 / 46.1 | 1.86–1.93× |
-| GO 2026-07-26 | 4 | 132.5 / 132.8 | 61.3 / 60.0 | 2.15–2.18× | 1,720.6 / 1,766.0 | 18.8 / 17.2 | 3.18–3.56× |
-| ChEBI lite 256 | 1 | 1,222.4 / 1,222.9 | 612.4 / 610.2 | 1.99–2.00× | 13,298.7 / 12,957.0 | 119.1 / 113.5 | 4.63–6.01× |
-| ChEBI lite 256 | 4 | 496.8 / 499.0 | 308.2 / 306.9 | 1.62–1.64× | 4,462.2 / 4,482.2 | 38.7 / 37.9 | 7.61–8.07× |
+| GO 2026-07-26 | 1 | **328.0 / 327.7** | 89.9 / 88.8 | 3.64–3.64× | 4,999.7 / 5,417.5 | **48.0 / 46.1** | 1.86–1.93× |
+| GO 2026-07-26 | 4 | **132.5 / 132.8** | 61.3 / 60.0 | 2.15–2.18× | 1,720.6 / 1,766.0 | **18.8 / 17.2** | 3.18–3.56× |
+| ChEBI lite 256 | 1 | **1,222.4 / 1,222.9** | 612.4 / 610.2 | 1.99–2.00× | 13,298.7 / 12,957.0 | **119.1 / 113.5** | 4.63–6.01× |
+| ChEBI lite 256 | 4 | **496.8 / 499.0** | 308.2 / 306.9 | 1.62–1.64× | 4,462.2 / 4,482.2 | **38.7 / 37.9** | 7.61–8.07× |
 
 ## Rooted classification by default
 
@@ -365,13 +360,13 @@ Full logs are stored in the [DL agreement](runs/item-823-rooted-default/ore-dev-
 
 | File | Outside (`--no-rooted` to default) | `--no-rooted` 4t ms | Default 4t ms | HermiT 1.4.5.519 parity |
 |---|---:|---:|---:|---|
-| `ore_ont_10321` | 1 to 0 | 0.6 | 1.0 | Exact match, complete |
-| `ore_ont_10362` | 3 to 0 | 1.0 | 12.6 | Exact match, complete |
-| `ore_ont_5857` | 38 to 0 | 770.4 | 1,819.3 | Exact match, complete |
-| `ore_ont_9904` | 6 to 0 | 0.9 | 38.6 | Exact match, complete |
-| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete. HermiT timed out at 120 s on Boat. The taxonomy matched `--no-rooted` byte for byte. |
-| `ore_ont_3250` | 19 to 15 | 0.5 | 118.5 | Sound partial (0 extra pairs) |
-| `ore_ont_10006` | 12 to 2 | 69.4 | 1,817.9 | Sound partial (byte-equal to unrooted) |
+| `ore_ont_10321` | 1 to 0 | **0.6** | 1.0 | Exact match, complete |
+| `ore_ont_10362` | 3 to 0 | **1.0** | 12.6 | Exact match, complete |
+| `ore_ont_5857` | 38 to 0 | **770.4** | 1,819.3 | Exact match, complete |
+| `ore_ont_9904` | 6 to 0 | **0.9** | 38.6 | Exact match, complete |
+| `ore_ont_15803` | 16 to 0 | **941.1** | 3,117.2 | Complete. HermiT timed out at 120 s on Boat. Taxonomy matched `--no-rooted`. |
+| `ore_ont_3250` | 19 to 15 | **0.5** | 118.5 | Sound partial (0 extra pairs) |
+| `ore_ont_10006` | 12 to 2 | **69.4** | 1,817.9 | Sound partial (byte-equal to unrooted) |
 
 Pinned P-core Atlas ABBA timing on EL inputs ([record](runs/item-823-rooted-default/intel-el-atlas-r3.json))
 found 7 of 10 configurations within noise and +0.67% to +0.72% on three single-thread ORE
@@ -379,16 +374,16 @@ files:
 
 | File | Threads | `--no-rooted` median ms | Default median ms | Paired median ratio | 95% bootstrap interval | Delta ms |
 |---|---:|---:|---:|---:|---|---:|
-| `go.ofn` | 1 | 308.35 | 307.60 | 0.9977x | `[0.9945, 1.0016]` | -0.74 |
-| `go.ofn` | 4 | 108.96 | 108.94 | 1.0004x | `[0.9950, 1.0040]` | -0.01 |
-| `chebi_lite.ofn` | 1 | 765.17 | 765.15 | 1.0002x | `[0.9978, 1.0051]` | -0.03 |
-| `chebi_lite.ofn` | 4 | 291.94 | 291.09 | 0.9980x | `[0.9937, 1.0051]` | -0.84 |
-| `ore_ont_15059.owl` | 1 | 1,016.05 | 1,016.69 | 1.0002x | `[0.9957, 1.0054]` | +0.64 |
-| `ore_ont_1559.owl` | 1 | 926.80 | 931.26 | 1.0070x | `[1.0040, 1.0142]` | +4.46 |
-| `ore_ont_3836.owl` | 1 | 465.88 | 468.97 | 1.0053x | `[0.9874, 1.0075]` | +3.09 |
-| `ore_ont_3524.owl` | 1 | 535.41 | 538.95 | 1.0067x | `[1.0048, 1.0120]` | +3.54 |
-| `ore_ont_13482.owl` | 1 | 909.40 | 916.77 | 1.0072x | `[1.0045, 1.0099]` | +7.37 |
-| `ore_ont_868.owl` | 1 | 1,459.28 | 1,460.31 | 1.0011x | `[0.9990, 1.0021]` | +1.02 |
+| `go.ofn` | 1 | 308.35 | **307.60** | 0.9977x | `[0.9945, 1.0016]` | -0.74 |
+| `go.ofn` | 4 | 108.96 | **108.94** | 1.0004x | `[0.9950, 1.0040]` | -0.01 |
+| `chebi_lite.ofn` | 1 | 765.17 | **765.15** | 1.0002x | `[0.9978, 1.0051]` | -0.03 |
+| `chebi_lite.ofn` | 4 | 291.94 | **291.09** | 0.9980x | `[0.9937, 1.0051]` | -0.84 |
+| `ore_ont_15059.owl` | 1 | **1,016.05** | 1,016.69 | 1.0002x | `[0.9957, 1.0054]` | +0.64 |
+| `ore_ont_1559.owl` | 1 | **926.80** | 931.26 | 1.0070x | `[1.0040, 1.0142]` | +4.46 |
+| `ore_ont_3836.owl` | 1 | **465.88** | 468.97 | 1.0053x | `[0.9874, 1.0075]` | +3.09 |
+| `ore_ont_3524.owl` | 1 | **535.41** | 538.95 | 1.0067x | `[1.0048, 1.0120]` | +3.54 |
+| `ore_ont_13482.owl` | 1 | **909.40** | 916.77 | 1.0072x | `[1.0045, 1.0099]` | +7.37 |
+| `ore_ont_868.owl` | 1 | **1,459.28** | 1,460.31 | 1.0011x | `[0.9990, 1.0021]` | +1.02 |
 
 ## Per-holder witness inequalities beside counted loops
 
@@ -397,10 +392,10 @@ unsound subsumptions:
 
 | Mode | Complete | Exact HermiT matches | Excluded axioms | Over bound |
 |---|---:|---:|---:|---:|
-| Counting off (run default), 1T | 291 | 579 | 1,030 | 0 |
-| Counting, 1T | 440 | 604 | 532 | 2 |
-| Counting, 4T | 440 | 604 | 532 | 2 |
-| Counting eager, 4T | 440 | 604 | 532 | 2 |
+| Counting off (run default), 1T | 291 | 579 | 1,030 | **0** |
+| Counting, 1T | **440** | **604** | **532** | 2 |
+| Counting, 4T | **440** | **604** | **532** | 2 |
+| Counting eager, 4T | **440** | **604** | **532** | 2 |
 | Counting, no number order, 1T | 438 | 604 | 545 | 4 |
 | Counting, no number order, 4T | 438 | 604 | 545 | 4 |
 
@@ -446,9 +441,9 @@ peak was 27.96 MiB on 1 thread and 56.18 MiB on 4).
 
 | Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
-| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
-| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
+| Default | 1 | **37.33** (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | **106.13** | 326.41 (3.08×) | **138.18** / 368.77 (2.67×) | 26.49 / **22.41** |
+| Default | 4 | **24.43** (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | **85.04** | 324.01 (3.81×) | **98.16** / 362.23 (3.69×) | 29.82 / **23.64** |
+| EL-only | 1 | **36.81** (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | **103.60** | 322.01 (3.11×) | **119.31** / 338.71 (2.84×) | 26.49 / **22.41** |
 
 ## Rooted at-most agreement
 
@@ -484,7 +479,7 @@ for wide sparse keys:
 
 | Encoding | Exact matches with HermiT out of 190 runs |
 | --- | ---: |
-| Per-key choice | 124 |
+| Per-key choice | **124** |
 | Pair encoding forced | 110 |
 | Factored encoding forced | 94 |
 
@@ -514,9 +509,9 @@ EL ontology matches its class count. All rounds produced identical taxonomy fing
 
 | Ontology | Classes | Quads | File size | Cold `classify` median | Cold classifier stages median | Reload kept read median | Reload `classify` median | Speedup vs cold `classify` | Speedup vs cold stages |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Gene Ontology (`go.ofn`) | 51,986 | 267,499 | 3.11 MB | 789.50 ms | 215.74 ms | 15.71 ms | 517.35 ms | 50.3x | 13.7x |
-| ChEBI lite (`chebi_lite.ofn`) | 238,150 | 975,615 | 14.83 MB | 2,862.81 ms | 625.61 ms | 78.99 ms | 2,057.41 ms | 36.2x | 7.9x |
-| Synthetic SNOMED-scale EL | 370,001 | 1,405,968 | 18.05 MB | 4,526.21 ms | 1,030.27 ms | 110.62 ms | 3,140.41 ms | 40.9x | 9.3x |
+| Gene Ontology (`go.ofn`) | 51,986 | 267,499 | 3.11 MB | 789.50 ms | 215.74 ms | **15.71 ms** | 517.35 ms | **50.3x** | **13.7x** |
+| ChEBI lite (`chebi_lite.ofn`) | 238,150 | 975,615 | 14.83 MB | 2,862.81 ms | 625.61 ms | **78.99 ms** | 2,057.41 ms | 36.2x | 7.9x |
+| Synthetic SNOMED-scale EL | 370,001 | 1,405,968 | 18.05 MB | 4,526.21 ms | 1,030.27 ms | **110.62 ms** | 3,140.41 ms | 40.9x | 9.3x |
 
 Speedups divide cold times by the direct kept-read median. Calling `classify()` after
 restart still opens the ontology to populate `Classified`, skipping saturation, coverage
@@ -581,9 +576,9 @@ ROBOT with 8 GiB heap, [record](runs/2026-11-03-robot-commands-forge-71fcf893/re
 | `robot reason` | 14.04 | 3,597 | 30.63 | 8,287 |
 | `sparkles ontology reason` | 3.45 | 1,525 | 7.74 | 2,516 |
 | `sparkles ontology reduce` | 3.49 | 1,521 | 8.30 | 2,508 |
-| `sparkles ontology relax` | 3.04 | 1,492 | 5.70 | 2,499 |
+| `sparkles ontology relax` | 3.04 | 1,492 | 5.70 | **2,499** |
 | `sparkles ontology reason relax reduce` | 3.87 | 1,527 | 10.27 | 2,516 |
-| `sparkles ontology classify` | 2.77 | 1,374 | 5.61 | 2,563 |
+| `sparkles ontology classify` | **2.77** | **1,374** | **5.61** | 2,563 |
 
 Approximate single-run laptop scale reference for ROBOT commands (8 GiB heap, under load,
 not comparable with Forge):
@@ -646,40 +641,40 @@ via `InverseObjectProperties`.
 
 | Ontology | Threads | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|---:|
-| GO | 1 | 0.28 | 1.18 | 1.32 | 3.37 | 28.97 |
-|  | 8 | 0.08 | 0.58 | 1.32 |  |  |
-| ChEBI lite | 1 | 1.05 | 6.61 | 4.24 | 16.47 | 111.55 |
-|  | 8 | 0.39 | 2.59 | 4.16 |  |  |
+| GO | 1 | **0.28** | 1.18 | 1.32 | 3.37 | 28.97 |
+|  | 8 | **0.08** | 0.58 | 1.32 |  |  |
+| ChEBI lite | 1 | **1.05** | 6.61 | 4.24 | 16.47 | 111.55 |
+|  | 8 | **0.39** | 2.59 | 4.16 |  |  |
 
 | Ontology | Classes | Classifier 1 | Classifier 8 | ELK 1 | ELK 8 | Konclude 1 | Konclude 8 | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `ore_ont_868` | 981,151 | 1.41 | 0.60 | 11.77 | 5.53 | 12.39 | 12.23 | 28.46 | 39.31 |
-| `ore_ont_10689` | 981,148 | 1.38 | 0.59 | 11.26 | 5.15 | 12.10 | 11.94 | 26.97 | 38.85 |
-| `ore_ont_9674` | 981,148 | 1.40 | 0.57 | 11.53 | 5.14 | 12.19 | 12.32 | 26.26 | 40.22 |
-| `ore_ont_8486` | 903,617 | 1.24 | 0.55 | 10.86 | 4.63 | 10.89 | 11.07 | 24.27 | 37.03 |
-| `ore_ont_14459` | 847,760 | 1.16 | 0.46 | 9.75 | 4.29 | 10.36 | 10.55 | 23.26 | 33.77 |
-| `ore_ont_16008` | 733,100 | 1.07 | 0.43 | 8.41 | 3.63 | 8.81 | 8.93 | 19.89 | 29.75 |
-| `ore_ont_14042` | 517,023 | 1.10 | 0.47 | 6.96 | 8.09 | 7.11 | 7.02 | 14.63 | 513.47 |
-| `ore_ont_11395` | 517,023 | 1.09 | 0.49 | 6.96 | 7.03 | 7.09 | 7.09 | 15.14 | 525.19 |
+| `ore_ont_868` | 981,151 | 1.41 | **0.60** | 11.77 | 5.53 | 12.39 | 12.23 | 28.46 | 39.31 |
+| `ore_ont_10689` | 981,148 | 1.38 | **0.59** | 11.26 | 5.15 | 12.10 | 11.94 | 26.97 | 38.85 |
+| `ore_ont_9674` | 981,148 | 1.40 | **0.57** | 11.53 | 5.14 | 12.19 | 12.32 | 26.26 | 40.22 |
+| `ore_ont_8486` | 903,617 | 1.24 | **0.55** | 10.86 | 4.63 | 10.89 | 11.07 | 24.27 | 37.03 |
+| `ore_ont_14459` | 847,760 | 1.16 | **0.46** | 9.75 | 4.29 | 10.36 | 10.55 | 23.26 | 33.77 |
+| `ore_ont_16008` | 733,100 | 1.07 | **0.43** | 8.41 | 3.63 | 8.81 | 8.93 | 19.89 | 29.75 |
+| `ore_ont_14042` | 517,023 | 1.10 | **0.47** | 6.96 | 8.09 | 7.11 | 7.02 | 14.63 | 513.47 |
+| `ore_ont_11395` | 517,023 | 1.09 | **0.49** | 6.96 | 7.03 | 7.09 | 7.09 | 15.14 | 525.19 |
 
 Peak RSS (MiB, 8 threads where supported). JVM resident sets reflect fixed heaps (4–10 GiB)
 more than live data:
 
 | Ontology | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|
-| GO | 295 | 2,398 | 713 | 5,167 | 6,011 |
-| ChEBI lite | 988 | 4,452 | 2,233 | 8,372 | 7,351 |
+| GO | **295** | 2,398 | 713 | 5,167 | 6,011 |
+| ChEBI lite | **988** | 4,452 | 2,233 | 8,372 | 7,351 |
 
 | Ontology | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|
-| `ore_ont_868` | 1,688 | 9,185 | 5,952 | 11,015 | 10,146 |
-| `ore_ont_10689` | 1,721 | 9,478 | 5,811 | 10,952 | 10,141 |
-| `ore_ont_9674` | 1,656 | 9,700 | 5,809 | 11,011 | 10,638 |
-| `ore_ont_8486` | 1,526 | 8,977 | 5,373 | 10,938 | 10,468 |
-| `ore_ont_14459` | 1,488 | 8,183 | 5,060 | 10,975 | 9,648 |
-| `ore_ont_16008` | 1,296 | 7,659 | 4,413 | 10,770 | 9,895 |
-| `ore_ont_14042` | 1,383 | 7,225 | 4,212 | 9,873 | 8,271 |
-| `ore_ont_11395` | 1,406 | 6,645 | 4,283 | 9,918 | 8,242 |
+| `ore_ont_868` | **1,688** | 9,185 | 5,952 | 11,015 | 10,146 |
+| `ore_ont_10689` | **1,721** | 9,478 | 5,811 | 10,952 | 10,141 |
+| `ore_ont_9674` | **1,656** | 9,700 | 5,809 | 11,011 | 10,638 |
+| `ore_ont_8486` | **1,526** | 8,977 | 5,373 | 10,938 | 10,468 |
+| `ore_ont_14459` | **1,488** | 8,183 | 5,060 | 10,975 | 9,648 |
+| `ore_ont_16008` | **1,296** | 7,659 | 4,413 | 10,770 | 9,895 |
+| `ore_ont_14042` | **1,383** | 7,225 | 4,212 | 9,873 | 8,271 |
+| `ore_ont_11395` | **1,406** | 6,645 | 4,283 | 9,918 | 8,242 |
 
 ## Against ELK
 
@@ -691,26 +686,26 @@ versions of one ontology.
 
 | Ontology | Classes | Threads | Classifier | Peak RSS | ELK | ELK peak RSS | ELK time over the classifier's |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| GO 2026-07-26 | 51,986 | 1 | 279 | 196 | 1,182 | 2,402 | 4.2 |
-| | | 8 | 77 | 295 | 579 | 2,398 | 7.6 |
-| ChEBI lite 256 | 238,150 | 1 | 1,049 | 650 | 6,611 | 4,457 | 6.3 |
-| | | 8 | 393 | 988 | 2,591 | 4,452 | 6.6 |
-| `ore_ont_13482` | 58,376 | 1 | 897 | 1,294 | 2,766 | 5,260 | 3.1 |
-| | | 8 | 368 | 1,491 | 3,244 | 7,985 | 8.8 |
-| `ore_ont_868` | 981,151 | 1 | 1,405 | 1,535 | 11,772 | 9,627 | 8.4 |
-| | | 8 | 599 | 1,688 | 5,532 | 9,185 | 9.2 |
-| `ore_ont_9674` | 981,148 | 1 | 1,397 | 1,535 | 11,530 | 9,347 | 8.3 |
-| | | 8 | 574 | 1,656 | 5,142 | 9,700 | 9.0 |
-| `ore_ont_10689` | 981,148 | 1 | 1,379 | 1,537 | 11,259 | 9,700 | 8.2 |
-| | | 8 | 587 | 1,721 | 5,147 | 9,478 | 8.8 |
-| `ore_ont_1559` | 264,022 | 1 | 993 | 1,776 | 8,166 | 10,171 | 8.2 |
-| | | 8 | 425 | 1,853 | 6,873 | 10,465 | 16.2 |
-| `ore_ont_15059` | 142,884 | 1 | 1,132 | 2,039 | 9,336 | 6,684 | 8.2 |
-| | | 8 | 467 | 2,217 | 8,162 | 8,866 | 17.5 |
-| `ore_ont_3524` | 123,311 | 1 | 563 | 1,422 | 7,563 | 6,784 | 13.4 |
-| | | 8 | 250 | 1,539 | 5,073 | 6,104 | 20.3 |
-| `ore_ont_3836` | 58,887 | 1 | 569 | 1,182 | 4,829 | 5,545 | 8.5 |
-| | | 8 | 225 | 1,202 | 4,621 | 5,847 | 20.5 |
+| GO 2026-07-26 | 51,986 | 1 | **279** | **196** | 1,182 | 2,402 | 4.2 |
+| | | 8 | **77** | **295** | 579 | 2,398 | 7.6 |
+| ChEBI lite 256 | 238,150 | 1 | **1,049** | **650** | 6,611 | 4,457 | 6.3 |
+| | | 8 | **393** | **988** | 2,591 | 4,452 | 6.6 |
+| `ore_ont_13482` | 58,376 | 1 | **897** | **1,294** | 2,766 | 5,260 | 3.1 |
+| | | 8 | **368** | **1,491** | 3,244 | 7,985 | 8.8 |
+| `ore_ont_868` | 981,151 | 1 | **1,405** | **1,535** | 11,772 | 9,627 | 8.4 |
+| | | 8 | **599** | **1,688** | 5,532 | 9,185 | 9.2 |
+| `ore_ont_9674` | 981,148 | 1 | **1,397** | **1,535** | 11,530 | 9,347 | 8.3 |
+| | | 8 | **574** | **1,656** | 5,142 | 9,700 | 9.0 |
+| `ore_ont_10689` | 981,148 | 1 | **1,379** | **1,537** | 11,259 | 9,700 | 8.2 |
+| | | 8 | **587** | **1,721** | 5,147 | 9,478 | 8.8 |
+| `ore_ont_1559` | 264,022 | 1 | **993** | **1,776** | 8,166 | 10,171 | 8.2 |
+| | | 8 | **425** | **1,853** | 6,873 | 10,465 | 16.2 |
+| `ore_ont_15059` | 142,884 | 1 | **1,132** | **2,039** | 9,336 | 6,684 | 8.2 |
+| | | 8 | **467** | **2,217** | 8,162 | 8,866 | 17.5 |
+| `ore_ont_3524` | 123,311 | 1 | **563** | **1,422** | 7,563 | 6,784 | 13.4 |
+| | | 8 | **250** | **1,539** | 5,073 | 6,104 | 20.3 |
+| `ore_ont_3836` | 58,887 | 1 | **569** | **1,182** | 4,829 | 5,545 | 8.5 |
+| | | 8 | **225** | **1,202** | 4,621 | 5,847 | **20.5** |
 
 ## Classification time and memory
 
@@ -738,8 +733,8 @@ all three property-chain automaton reductions:
 
 | ORE ontology | Classification time | Peak memory | Conclusions |
 |---|---:|---:|---:|
-| 9654 | 3,088 → 762 ms | 1,359 → 665 MiB | 45,903,674 → 9,576,942 |
-| 14817 | 58,433 → 59,904 ms | 1,695 → 1,694 MiB | 29,062,079 → 22,090,247 |
+| 9654 | 3,088 → **762 ms** | 1,359 → **665 MiB** | 45,903,674 → **9,576,942** |
+| 14817 | **58,433** → 59,904 ms | 1,695 → **1,694 MiB** | 29,062,079 → **22,090,247** |
 
 ### Horn individuals
 
@@ -767,22 +762,22 @@ files under 20 ms. Table lists files above 40 ms on 1 thread plus two assertion-
 
 | Ontology | Classifier 1 | Konclude 1 | Ratio 1 | Classifier 4 | Konclude 4 | Ratio 4 | HermiT 1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `ore_ont_16744` | 4,352 | 10,811 | 0.40 | 1,790 | 10,920 | 0.16 | timeout (>180 s) |
-| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 | error (exit 1) |
-| `ore_ont_3914` | 880 | 5,117 | 0.17 | 501 | 3,642 | 0.14 | 50,890 |
-| `ore_ont_10073` | 154 | 2,326 | 0.07 | 106 | 1,857 | 0.06 | 3,500 |
-| `ore_ont_5481` | 138 | 2,253 | 0.06 | 107 | 1,836 | 0.06 | 3,230 |
-| `ore_ont_4755` | 135 | 1,484 | 0.09 | 83.0 | 1,268 | 0.07 | 4,117 |
-| `ore_ont_4510` | 197 | 1,323 | 0.15 | 133 | 871 | 0.15 | 64,417 |
-| `ore_ont_1370` | 101 | 1,319 | 0.08 | 72.3 | 2,125 | 0.03 | 3,577 |
-| `ore_ont_4572` | 289 | 1,138 | 0.25 | 277 | 771 | 0.36 | 1,569 |
-| `ore_ont_12414` | 69.8 | 1,079 | 0.06 | 56.5 | 924 | 0.06 | 2,024 |
-| `ore_ont_12901` | 144 | 971 | 0.15 | 102 | 647 | 0.16 | 20,224 |
-| `ore_ont_12448` | 58.6 | 733 | 0.08 | 42.0 | 671 | 0.06 | 1,802 |
-| `ore_ont_11110` | 42.5 | 568 | 0.07 | 30.2 | 512 | 0.06 | 1,410 |
-| `ore_ont_11311` | 48.2 | 437 | 0.11 | 28.9 | 411 | 0.07 | timeout (>180 s) |
-| `ore_ont_14375` | 26.9 | 362 | 0.07 | 24.3 | 320 | 0.08 | 1,176 |
-| `ore_ont_10951` | 12.0 | 251 | 0.05 | 12.1 | 245 | 0.05 | 515 |
+| `ore_ont_16744` | **4,352** | 10,811 | 0.40 | **1,790** | 10,920 | 0.16 | timeout (>180 s) |
+| `ore_ont_8737` | **4,100** | 9,557 | 0.43 | **1,529** | 9,400 | 0.16 | error (exit 1) |
+| `ore_ont_3914` | **880** | 5,117 | 0.17 | **501** | 3,642 | 0.14 | 50,890 |
+| `ore_ont_10073` | **154** | 2,326 | 0.07 | **106** | 1,857 | 0.06 | 3,500 |
+| `ore_ont_5481` | **138** | 2,253 | 0.06 | **107** | 1,836 | 0.06 | 3,230 |
+| `ore_ont_4755` | **135** | 1,484 | 0.09 | **83.0** | 1,268 | 0.07 | 4,117 |
+| `ore_ont_4510` | **197** | 1,323 | 0.15 | **133** | 871 | 0.15 | 64,417 |
+| `ore_ont_1370` | **101** | 1,319 | 0.08 | **72.3** | 2,125 | **0.03** | 3,577 |
+| `ore_ont_4572` | **289** | 1,138 | 0.25 | **277** | 771 | 0.36 | 1,569 |
+| `ore_ont_12414` | **69.8** | 1,079 | 0.06 | **56.5** | 924 | 0.06 | 2,024 |
+| `ore_ont_12901` | **144** | 971 | 0.15 | **102** | 647 | 0.16 | 20,224 |
+| `ore_ont_12448` | **58.6** | 733 | 0.08 | **42.0** | 671 | 0.06 | 1,802 |
+| `ore_ont_11110` | **42.5** | 568 | 0.07 | **30.2** | 512 | 0.06 | 1,410 |
+| `ore_ont_11311` | **48.2** | 437 | 0.11 | **28.9** | 411 | 0.07 | timeout (>180 s) |
+| `ore_ont_14375` | **26.9** | 362 | 0.07 | **24.3** | 320 | 0.08 | 1,176 |
+| `ore_ont_10951` | **12.0** | 251 | **0.05** | **12.1** | 245 | 0.05 | 515 |
 
 ### Link products in runs
 

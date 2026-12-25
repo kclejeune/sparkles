@@ -9,7 +9,7 @@ description: Published memory and disk measurements for Sparkles across index, c
 ## Memory and disk
 
 Sparkles trades resident memory (decoded-block cache, eager execution and mimalloc) for
-query speed, typically using more RAM than QLever and less than Jena and Oxigraph. Result
+query speed, using more RAM than QLever and less than Jena and Oxigraph on most reference runs. Result
 caching (`--result-cache-mb`, 256 MiB default shared across datasets, 64 MiB in `small`)
 was off throughout. See [Run environment](#run-environment) for revisions and records.
 
@@ -47,32 +47,19 @@ Both the original sorter at `55cfccef0` and the revised sorter returned
 all 4,096 ordered keys in the separate budget sweep at every 16 KiB step
 from 64 through 512 KiB. Both refused the three lower steps.
 
-On quiet `atlas`, six A,B,B,A rounds comparing `55cfccef0` against `b6365e2e8`
-on one pinned thread qualified the 2 MiB spilled external sort workload. Across
-`55cfccef0..b6365e2e8`, `order-by-few-keys` dropped 9.5% in instructions and
-12.4% in CPU time (`0.9054` and `0.876`), `order-by-many-keys` dropped 26.3% in
-instructions and 28.5% in CPU time (`0.7372` and `0.715`), and
-`order-by-expr-spill` stayed within the instruction noise floor (`0.9982`
-instructions and `1.016` CPU time). A three-pair isolating bisect on quiet
-`atlas` (four A,B,B,A rounds, 20 counted requests per query and process) then
-attributed all unbounded increases across `55cfccef0..b6365e2e8` to Batch 20B
-(`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the
-leading candidate, tracked under item 1754), while isolated item 1193
-(`b802e9941..3d6b3da29`) and post-Batch 20A (`3d6b3da29..b6365e2e8`) each
-returned zero flags within the instruction noise floor (`0 of 8 flagged`,
-`verdict: clean`), with `order-by-full` at `0.9997` auto and `0.9996` streaming
-(`1.0000` in both modes post-20A) and `distinct-join` at `1.0000` auto and
-`0.9991` streaming (`1.0000` and `1.0001` post-20A). An isolated interleaved
-elapsed-time A/B on quiet `atlas` (`b802e9941` vs `3d6b3da29`, four A,B,B,A
-rounds, 20 timed requests per query and server, user busy loops, valid with
-2.8% spread and 0.00% steal) confirmed `distinct-join` at `1.279` to `1.276 ms`
-`execMs` (`0.998`, per-round B/A `1.000`, `0.998`, `0.995`, `0.998`; wall
-`2.904` to `2.901 ms`, `0.999`) and `order-by-full` at `15.928` to `15.710 ms`
-`execMs` (`0.986`, per-round B/A `0.954`, `1.012`, `0.983`, `0.996`; wall
-`49.240` to `49.225 ms`, `1.000`), with `0.992` `execMs` and `0.999` wall
-geometric means. Together with the matched two-revision quiet
-`forge` query gate, these measurements complete item 1193 and X19 criterion 4
-for the external sort. Full host settings, binary hashes and tables live in the
+On quiet `atlas` (1 pinned thread, 6 A,B,B,A rounds, `55cfccef0` vs `b6365e2e8`), 2 MiB spilled
+external sorts improved on `order-by-few-keys` (`0.9054` insn, `0.876` CPU) and
+`order-by-many-keys` (`0.7372` insn, `0.715` CPU); `order-by-expr-spill` stayed flat
+(`0.9982` insn, `1.016` CPU). A 3-pair bisect (4 A,B,B,A rounds, 20 requests) isolated
+all unbounded increases to Batch 20B (`55cfccef0..b802e9941`, item 1754, leading candidate
+`Vocab::decode_block_with` in `d9aa59fdc`). Isolated item 1193 (`b802e9941..3d6b3da29`)
+and post-20A (`3d6b3da29..b6365e2e8`) returned 0/8 flags (`clean`): `order-by-full`
+`0.9997`/`0.9996` (`1.0000`/`1.0000` post-20A) and `distinct-join` `1.0000`/`0.9991`
+(`1.0000`/`1.0001` post-20A). Elapsed-time A/B on `b802e9941` vs `3d6b3da29` (2.8% spread,
+0.00% steal) measured `distinct-join` `1.279` to `1.276 ms` exec (`0.998`; wall `2.904` to
+`2.901 ms`, `0.999`) and `order-by-full` `15.928` to `15.710 ms` exec (`0.986`; wall
+`49.240` to `49.225 ms`, `1.000`), with `0.992` exec and `0.999` wall geomeans. Full
+tables live in the
 [quiet atlas external sort summary](../synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings).
 
 ### Server memory and index size
@@ -117,10 +104,10 @@ cost, while 256 MiB matches 1 GiB speed here because the working set is 378 MiB.
 
 | Block cache | Probe RSS after the queries | Probe peak RSS | Suite RSS after the run | Held by the cache | Throughput (q/s) | Sum of 28 query means |
 |---|---:|---:|---:|---:|---:|---:|
-| 0 MiB | 150 MiB | 614 MiB | 304 MiB | 0 MiB | 127 | 3,548 ms |
-| 256 MiB | 577 MiB | 985 MiB | 713 MiB | 255 MiB | 237 | 1,056 ms |
+| 0 MiB | **150 MiB** | **614 MiB** | **304 MiB** | **0 MiB** | 127 | 3,548 ms |
+| 256 MiB | 577 MiB | 985 MiB | 713 MiB | 255 MiB | **237** | **1,056 ms** |
 | 1024 MiB (default) | 724 MiB | 1101 MiB | 851 MiB | 378 MiB | 234 | 1,058 ms |
-| 4096 MiB | 724 MiB | 1121 MiB | 849 MiB | 378 MiB | 231 | 1,056 ms |
+| 4096 MiB | 724 MiB | 1121 MiB | 849 MiB | 378 MiB | 231 | **1,056 ms** |
 
 #### Streaming execution
 
@@ -205,33 +192,33 @@ matching answers across modes). Namespace ABBA runs:
 
 | 10.5M, ms | Automatic | Eager | Streamed |
 |---|---:|---:|---:|
-| `exists-bind`, researchers grouped by BIND(EXISTS { ?p ex:authorOf ?d }) | 8.4 | 8.8 | 7.7 |
-| `exists-bind-join`, students grouped by BIND(NOT EXISTS) on the city of their advisor's employer | 7.4 | 7.9 | 7.3 |
-| `exists-optional`, students with an OPTIONAL advisor who wrote a paper | 12.9 | 12.5 | 57.4 |
-| `optional-filter`, the same OPTIONAL with a plain FILTER condition | 40.8 | 12.3 | 45.9 |
-| `exists-if`, an EXISTS inside IF, evaluated per key | 4,364 | 4,245 | 4,982 |
+| `exists-bind`, researchers grouped by BIND(EXISTS { ?p ex:authorOf ?d }) | 8.4 | 8.8 | **7.7** |
+| `exists-bind-join`, students grouped by BIND(NOT EXISTS) on the city of their advisor's employer | 7.4 | 7.9 | **7.3** |
+| `exists-optional`, students with an OPTIONAL advisor who wrote a paper | 12.9 | **12.5** | 57.4 |
+| `optional-filter`, the same OPTIONAL with a plain FILTER condition | 40.8 | **12.3** | 45.9 |
+| `exists-if`, an EXISTS inside IF, evaluated per key | 4,364 | **4,245** | 4,982 |
 
 Atlas runs measure 1-thread nested `EXISTS` and sorted-merge conditional `OPTIONAL` (`UNION` patterns evaluate per distinct outer key, and rarely taken `IF` branches still probe).
 
 | 10.5M, ms | Eager | Streamed |
 |---|---:|---:|
-| `exists-agg`, SUM(IF(EXISTS { ?p ex:authorOf ?d }, 1, 0)) over researchers | 16.0 | 14.7 |
-| `not-exists`, the bench query | 17.1 | 17.2 |
-| `exists-bind`, as in the table above | 12.5 | 12.2 |
-| `exists-bind-join`, as in the table above | 10.7 | 10.4 |
-| `exists-union`, a COUNT over FILTER EXISTS of a UNION, which has no key set | 2,125 | 2,174 |
-| `exists-union-bind`, a grouping by BIND(EXISTS) of a UNION | 1,538 | 1,545 |
+| `exists-agg`, SUM(IF(EXISTS { ?p ex:authorOf ?d }, 1, 0)) over researchers | 16.0 | **14.7** |
+| `not-exists`, the bench query | **17.1** | 17.2 |
+| `exists-bind`, as in the table above | 12.5 | **12.2** |
+| `exists-bind-join`, as in the table above | 10.7 | **10.4** |
+| `exists-union`, a COUNT over FILTER EXISTS of a UNION, which has no key set | **2,125** | 2,174 |
+| `exists-union-bind`, a grouping by BIND(EXISTS) of a UNION | **1,538** | 1,545 |
 
 | 10.5M, ms | Eager | Streamed |
 |---|---:|---:|
-| `optional-filter`, students with an OPTIONAL advisor that is not `ex:nobody`, counted | 27.2 | 19.3 |
-| `optional-cond`, the advisors of students other than `ex:x`, listed | 18.6 | 19.4 |
-| `exists-optional`, students with an OPTIONAL advisor who wrote a paper, counted | 21.7 | 19.7 |
-| `knows-fail`, an OPTIONAL `foaf:knows` whose FILTER fails every pair | 150 | 198 |
-| `knows-exists`, the same OPTIONAL with FILTER EXISTS on the friend | 133 | 181 |
-| `knows-mixed`, the same OPTIONAL with a FILTER that ORs a comparison and a NOT EXISTS | 547 | 647 |
-| `class-fail`, a conditional OPTIONAL that hashes in both modes | 83.0 | 77.7 |
-| `class-exists`, the same with FILTER EXISTS | 38.5 | 32.5 |
+| `optional-filter`, students with an OPTIONAL advisor that is not `ex:nobody`, counted | 27.2 | **19.3** |
+| `optional-cond`, the advisors of students other than `ex:x`, listed | **18.6** | 19.4 |
+| `exists-optional`, students with an OPTIONAL advisor who wrote a paper, counted | 21.7 | **19.7** |
+| `knows-fail`, an OPTIONAL `foaf:knows` whose FILTER fails every pair | **150** | 198 |
+| `knows-exists`, the same OPTIONAL with FILTER EXISTS on the friend | **133** | 181 |
+| `knows-mixed`, the same OPTIONAL with a FILTER that ORs a comparison and a NOT EXISTS | **547** | 647 |
+| `class-fail`, a conditional OPTIONAL that hashes in both modes | 83.0 | **77.7** |
+| `class-exists`, the same with FILTER EXISTS | 38.5 | **32.5** |
 
 Enabling `merge_pair_conditions` (default on) evaluates single-key merge `OPTIONAL` filters before copying rows across Atlas 1-thread ABBA runs and Forge pinned-core qualification against eager execution (`class-exists` stays eager under automatic admission).
 
@@ -306,23 +293,23 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 
 | Response | Encoding | Bytes | Ratio | Wall (s) | Server CPU (s) |
 |---|---|---:|---:|---:|---:|
-| Full N-Quads export | identity | 1,121,335,687 | 1.00 | 5.141 | 5.427 |
-| | gzip-6 | 74,937,009 | 14.96 | 9.478 | 14.745 |
+| Full N-Quads export | identity | 1,121,335,687 | 1.00 | 5.141 | **5.427** |
+| | gzip-6 | **74,937,009** | **14.96** | 9.478 | 14.745 |
 | | br-4 | 96,641,420 | 11.60 | 5.295 | 10.453 |
-| | zstd-3 | 83,261,471 | 13.47 | 5.139 | 6.650 |
+| | zstd-3 | 83,261,471 | 13.47 | **5.139** | 6.650 |
 | | zstd-1 | 79,063,209 | 14.18 | 5.145 | 6.325 |
-| `SELECT * … LIMIT 500000` as TSV | identity | 45,411,223 | 1.00 | 0.089 | 0.253 |
+| `SELECT * … LIMIT 500000` as TSV | identity | 45,411,223 | 1.00 | **0.089** | **0.253** |
 | | gzip-6 | 2,919,848 | 15.55 | 0.432 | 0.672 |
 | | br-4 | 3,490,551 | 13.01 | 0.266 | 0.517 |
 | | zstd-3 | 3,134,195 | 14.49 | 0.093 | 0.307 |
-| | zstd-1 | 2,905,885 | 15.63 | 0.093 | 0.290 |
+| | zstd-1 | **2,905,885** | **15.63** | 0.093 | 0.290 |
 
 `/$/backup` N-Quads dump medians (3 runs):
 
 | Codec | Seconds | Size |
 |---|---:|---:|
-| none | 5.66 | 1,121.3 MB |
-| gzip-6 | 45.11 | 74.9 MB |
+| none | **5.66** | 1,121.3 MB |
+| gzip-6 | 45.11 | **74.9 MB** |
 | zstd-3 | 9.70 | 81.5 MB |
 | brotli-5 | 17.69 | 119.0 MB |
 | lz4 | 6.12 | 161.9 MB |

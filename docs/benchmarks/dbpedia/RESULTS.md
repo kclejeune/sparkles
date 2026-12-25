@@ -11,7 +11,7 @@ description: Published Sparkles results on the 50M-triple slice and full English
 All five engines agreed on the 27 queries checked for content on the 50M slice.
 On the full dataset, Fluree returned 165 groups for `births-by-decade` while
 Sparkles and QLever returned 171. The rankings exclude this disagreement
-and [two queries with different triple counts](#why-count-all-and-predicate-counts-differ).
+and [two queries with different triple counts](#difference-in-count-all-and-predicate-counts).
 
 ## DBpedia
 
@@ -105,14 +105,14 @@ costs on the 50M slice:
 
 | query | Sparkles (q/s) | Fuseki (q/s) | QLever (q/s) | Fluree (q/s) | Oxigraph (q/s) |
 |---|---:|---:|---:|---:|---:|
-| entity-facts-1 | 272.5 | 240.9 | 261.3 | 271.6 | 269.7 |
-| place-births-1 | 269.6 | 244.3 | 244.5 | 267.3 | 268.7 |
+| entity-facts-1 | **272.5** | 240.9 | 261.3 | 271.6 | 269.7 |
+| place-births-1 | **269.6** | 244.3 | 244.5 | 267.3 | 268.7 |
 
 | load measurement | Sparkles | TDB2 | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
-| Time in seconds | 24.55 | 579.35 | 49.46 | 106.14 | 83.27 |
-| Peak RSS in MiB | 3229 | 6411 | 7134 | 5057 | 3550 |
-| Index size in GiB | 1.41 | 4.25 | 1.57 | 3.48 | 5.96 |
+| Time in seconds | **24.55** | 579.35 | 49.46 | 106.14 | 83.27 |
+| Peak RSS in MiB | **3229** | 6411 | 7134 | 5057 | 3550 |
+| Index size in GiB | **1.41** | 4.25 | 1.57 | 3.48 | 5.96 |
 
 ### DBpedia at 1.24 billion triples
 
@@ -125,13 +125,13 @@ warm queries while completing all 31 cold queries.
 | query | sparkles (ms) | qlever (ms) | fluree (ms) |
 |---|---:|---:|---:|
 | abstract-contains | **37.2 ± 7.0** | 234.2 ± 1.1 ‡ | 6719.1 ± 317.4 |
-| births-by-decade | **51.3 ± 3.5** | 137.9 ± 8.3 | 4300.2 ± 88.3 † |
+| births-by-decade | 51.3 ± 3.5 | 137.9 ± 8.3 | 4300.2 ± 88.3 † |
 | category-people-1 | **13.0 ± 0.9** | 53.6 ± 3.5 | 63.2 ± 34.1 |
 | category-people-2 | **6.8 ± 1.8** | 36.3 ± 8.2 | 49.1 ± 34.3 |
 | category-tree | **269.3 ± 2.3** | 2050.1 ± 10.1 ‡ | — § |
 | class-counts | **10.8 ± 2.2** | 99.1 ± 5.8 ‡ | — § |
 | costar-birthplace | **50.9 ± 5.8** | 154.4 ± 5.6 ‡ | — § |
-| count-all | **8.4 ± 3.4** | 2616.8 ± 11.9 † | — § |
+| count-all | 8.4 ± 3.4 † | 2616.8 ± 11.9 † | — § |
 | country-population | **12.2 ± 1.7** | 19.6 ± 6.0 ‡ | — § |
 | entity-facts-1 | **10.9 ± 0.5** | 16.1 ± 0.3 ‡ | — § |
 | entity-facts-2 | **5.7 ± 2.6** | 12.1 ± 4.0 | — § |
@@ -161,7 +161,7 @@ warm queries while completing all 31 cold queries.
 - ‡ Equal values as different RDF terms (QLever `xsd:int`).
 - § Fluree OOM-killed at the 14 GiB cap.
 - † Unranked answer disagreement (`births-by-decade` 165 vs 171 groups, and `count-all` /
-  `predicate-counts` [explained below](#why-count-all-and-predicate-counts-differ)).
+  `predicate-counts` [explained below](#difference-in-count-all-and-predicate-counts)).
 - `geo-box` uses the median of 11 warm requests with the
   [numeric column](#numeric-literals-in-the-vocabulary).
 
@@ -199,7 +199,7 @@ warm queries while completing all 31 cold queries.
 | sameas-subjects | **9.4** | 38.2 | 772.8 |
 | top-linked | **938.8** | 6538.4 | 57624.6 |
 
-#### Why `count-all` and `predicate-counts` differ
+#### Difference in `count-all` and `predicate-counts`
 
 QLever folds distinct lexical forms of equal `xsd:float` and `xsd:double` values (two pairs
 in `geo:lat` and `dbo:orbitalPeriod`), counting 1,014,683,273 triples where Sparkles and
@@ -215,7 +215,7 @@ medians with identical answers compare the default against `SPARKLES_NUMERIC_COL
 | 1.01B | cold, with (ms) | cold, without (ms) | warm, with (ms) | warm, without (ms) |
 |---|---:|---:|---:|---:|
 | `geo-box` | **108** | 255 | **27.1** | 139.5 |
-| `country-population` | 29.0 | 28.2 | **2.8** | 3.2 |
+| `country-population` | 29.0 | **28.2** | **2.8** | 3.2 |
 | `geo-avg` | **553** | 3,001 | **191** | 580 |
 | `lat-order` | **72** | 137 | **21.8** | 50.2 |
 | `pop-topk` | **41** | 90 | **9.3** | 20.7 |

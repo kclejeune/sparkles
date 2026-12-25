@@ -21,10 +21,10 @@ only the queries with exact bag agreement in each suite.
 
 | Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM | 14 / 14 | 14 | 1.25 | 30.17 | 64.2 | 2,119.0 | 25.58× |
-| NPD (exact bag match) | 26 / 31 | 26 | 1.67 | 119.43 | 64.4 | 4,598.6 | 71.35× |
-| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | 0.58 | 22.73 | 64.4 | 2,519.9 | 39.16× |
-| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | 1.03 | 20.98 | 114.6 | 2,268.8 | 20.16× |
+| LUBM | 14 / 14 | 14 | **1.25** | 30.17 | **64.2** | 2,119.0 | 25.58× |
+| NPD (exact bag match) | 26 / 31 | 26 | **1.67** | 119.43 | **64.4** | 4,598.6 | **71.35×** |
+| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.16× |
+| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
 
 On NPD, `npd.record.json` establishes exact bag agreement on 26 of 31 queries with a 71.35×
 geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical
@@ -123,12 +123,12 @@ ordering with identical derived-fact digests.
 
 | Workload | Threads | Greedy orders | Sampled orders | Pairs |
 |---|---|---|---|---|
-| OWL2Bench(5), rules | 1 | 51.6 to 51.8 s | 29.9 s | 3 |
-| OWL2Bench(5), rules | 20 | 12.5 to 12.8 s | 9.5 to 9.7 s | 5 |
-| OWL2Bench(5), materialization | 1 | 102.5 to 102.8 s | 80.6 to 80.8 s | 2 |
-| OWL2Bench(5), materialization | 20 | 45.5 to 49.2 s | 42.5 to 42.7 s | 3 |
-| OWL2Bench(1), rules | 1 | 976 to 988 ms | 662 to 696 ms | 7 |
-| OWL2Bench(1), rules | 20 | 403 to 451 ms | 319 to 355 ms | 7 |
+| OWL2Bench(5), rules | 1 | 51.6 to 51.8 s | **29.9 s** | 3 |
+| OWL2Bench(5), rules | 20 | 12.5 to 12.8 s | **9.5 to 9.7 s** | 5 |
+| OWL2Bench(5), materialization | 1 | 102.5 to 102.8 s | **80.6 to 80.8 s** | 2 |
+| OWL2Bench(5), materialization | 20 | 45.5 to 49.2 s | **42.5 to 42.7 s** | 3 |
+| OWL2Bench(1), rules | 1 | 976 to 988 ms | **662 to 696 ms** | 7 |
+| OWL2Bench(1), rules | 20 | 403 to 451 ms | **319 to 355 ms** | 7 |
 | LUBM(100), rules | 1 | 14.50 to 14.55 s | 14.51 to 14.55 s | 6 |
 | LUBM(100), rules | 20 | 2.85 to 2.91 s | 2.82 to 2.89 s | 6 |
 | LUBM(100), materialization | 1 | 40.7 to 41.3 s | 40.7 to 40.8 s | 3 |
@@ -185,10 +185,10 @@ step, approximate due to shared host):
 
 | Data | Change, reasoner | Change, operator | Undo, reasoner | Undo, operator |
 |---|---:|---:|---:|---:|
-| LUBM(1), 100 triples, 6 rounds | 31.8 ms | 133 ms | 23.0 ms | 347 ms |
-| LUBM(1), 1,000 triples, 6 rounds | 11.3 ms | 677 ms | 14.4 ms | 1,526 ms |
-| LUBM(10), 100 triples, 10 rounds | 4.7 ms | 705 ms | 4.6 ms | 1,325 ms |
-| LUBM(10), 1,000 triples, 10 rounds | 10.9 ms | 7,136 ms | 9.6 ms | 15,063 ms |
+| LUBM(1), 100 triples, 6 rounds | **31.8 ms** | 133 ms | **23.0 ms** | 347 ms |
+| LUBM(1), 1,000 triples, 6 rounds | **11.3 ms** | 677 ms | **14.4 ms** | 1,526 ms |
+| LUBM(10), 100 triples, 10 rounds | **4.7 ms** | 705 ms | **4.6 ms** | 1,325 ms |
+| LUBM(10), 1,000 triples, 10 rounds | **10.9 ms** | 7,136 ms | **9.6 ms** | 15,063 ms |
 
 The generic operator holds explicit facts alongside derived facts (~1,000 B vs 57–82 B per
 derived fact) and runs 4–1,600× slower, so reasoner maintenance stays on its dedicated
@@ -214,12 +214,12 @@ Incremental 1,000-triple `rdfs` edits on LUBM(10):
 
 | Run, `rdfs` | Without witnesses | With witnesses, bound 8 |
 |---|---:|---:|
-| Full run | 1.5 s | 14.6 s |
-| Settle after reading the closure back | 0.23 s | 12.0 s |
-| Change | 12 ms | 5.3 s |
-| Undo | 10 ms | 4.5 s |
-| Change again | 8 ms | 6.6 s |
-| Kept closure | 83 MiB | 849 MiB |
+| Full run | **1.5 s** | 14.6 s |
+| Settle after reading the closure back | **0.23 s** | 12.0 s |
+| Change | **12 ms** | 5.3 s |
+| Undo | **10 ms** | 4.5 s |
+| Change again | **8 ms** | 6.6 s |
+| Kept closure | **83 MiB** | 849 MiB |
 
 Witnesses are not persisted, so reopening rebuilds them, and edits re-evaluate truncated
 facts (~230k on LUBM(10)).
@@ -254,14 +254,14 @@ triple for triple with zero unexplained differences.
 
 | Input | Host | Profile | Derived triples | Nemo | Nemo reasoning | Sparkles, 1 thread | Sparkles, 20 threads | Peak RSS, Nemo and Sparkles at 20 threads | Incremental 1% ins / del |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.29 s | 1.68 s | 437 and 810 MiB | 0.24 / 0.37 s |
-| OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.86 s | 0.83 s | 132 and 549 MiB | 0.42 / 0.62 s |
-| LUBM(100) | `forge` | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | 21.08 s | 4,235 and 3,085 MiB | — |
-| OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | 55.0 s | 2,933 and 9,808 MiB | — |
-| LUBM(10) | `atlas` | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | 2.31 s | 229 and 812 MiB | — |
-| LUBM(100) | `atlas` | `rdfs` | 5,527,675 | 93.0 s | 38.8 s | 19.5 s | 15.0 s | 2,234 and 2,861 MiB | — |
-| OWL2Bench(1) | `atlas` | `rdfs` | 23,335 | 0.48 s | 0.19 s | 0.11 s | 0.12 s | 22 and 221 MiB | — |
-| OWL2Bench(5) | `atlas` | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | 0.47 s | 75 and 560 MiB | — |
+| LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.29 s | **1.68 s** | **437** and 810 MiB | 0.24 / 0.37 s |
+| OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.86 s | **0.83 s** | **132** and 549 MiB | 0.42 / 0.62 s |
+| LUBM(100) | `forge` | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | **21.08 s** | 4,235 and **3,085** MiB | — |
+| OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | **55.0 s** | **2,933** and 9,808 MiB | — |
+| LUBM(10) | `atlas` | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | **2.31 s** | **229** and 812 MiB | — |
+| LUBM(100) | `atlas` | `rdfs` | 5,527,675 | 93.0 s | 38.8 s | 19.5 s | **15.0 s** | **2,234** and 2,861 MiB | — |
+| OWL2Bench(1) | `atlas` | `rdfs` | 23,335 | 0.48 s | 0.19 s | **0.11 s** | 0.12 s | **22** and 221 MiB | — |
+| OWL2Bench(5) | `atlas` | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | **0.47 s** | **75** and 560 MiB | — |
 
 On `forge`, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time and
 9.7× faster than Nemo's reasoning step alone, while using 27% less peak RAM at 3,085 MiB
@@ -283,14 +283,14 @@ the [128-vertex](records/closure-1753/n-128.jsonl) and
 
 | Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
 |---:|---|---:|---:|---:|---|
-| 128 | Cycle | 3.529 | 3.748 | 1.0111 | 0.9823–1.0509 |
-| 128 | Chord | 3.472 | 3.600 | 1.0008 | 0.9629–1.0669 |
-| 128 | Chain | 2.240 | 2.274 | 1.0154 | 0.9829–1.0430 |
-| 128 | Mixed | 2.451 | 2.478 | 0.9885 | 0.9741–1.0373 |
-| 1,024 | Cycle | 89.590 | 91.530 | 1.0261 | 1.0023–1.0456 |
-| 1,024 | Chord | 90.259 | 91.338 | 1.0111 | 1.0002–1.0258 |
-| 1,024 | Chain | 46.559 | 45.400 | 0.9733 | 0.9524–0.9884 |
-| 1,024 | Mixed | 51.377 | 51.233 | 1.0001 | 0.9790–1.0293 |
+| 128 | Cycle | **3.529** | 3.748 | 1.0111 | 0.9823–1.0509 |
+| 128 | Chord | **3.472** | 3.600 | 1.0008 | 0.9629–1.0669 |
+| 128 | Chain | **2.240** | 2.274 | 1.0154 | 0.9829–1.0430 |
+| 128 | Mixed | **2.451** | 2.478 | **0.9885** | 0.9741–1.0373 |
+| 1,024 | Cycle | **89.590** | 91.530 | 1.0261 | 1.0023–1.0456 |
+| 1,024 | Chord | **90.259** | 91.338 | 1.0111 | 1.0002–1.0258 |
+| 1,024 | Chain | 46.559 | **45.400** | **0.9733** | 0.9524–0.9884 |
+| 1,024 | Mixed | 51.377 | **51.233** | 1.0001 | 0.9790–1.0293 |
 
 The shortcut slowed its target cycle by 2.6% at 1,024 vertices. Finding one
 component takes little work compared with emitting 1,047,552 derived facts.
@@ -307,14 +307,14 @@ the [source hashes](records/closure-1753-d359588bd/sources.txt) and
 
 | Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
 |---:|---|---:|---:|---:|---|
-| 128 | Cycle | 3.755 | 3.708 | 0.9939 | 0.9167–1.0310 |
-| 128 | Chord | 3.768 | 3.792 | 0.9887 | 0.9464–1.0552 |
-| 128 | Chain | 2.388 | 2.220 | 0.9319 | 0.9121–0.9460 |
-| 128 | Mixed | 2.508 | 2.445 | 0.9729 | 0.9613–0.9990 |
-| 1,024 | Cycle | 95.429 | 96.637 | 1.0209 | 0.9988–1.0380 |
-| 1,024 | Chord | 95.309 | 97.004 | 1.0143 | 0.9954–1.0317 |
-| 1,024 | Chain | 49.809 | 45.449 | 0.9188 | 0.9001–0.9336 |
-| 1,024 | Mixed | 52.431 | 51.231 | 0.9816 | 0.9587–1.0098 |
+| 128 | Cycle | 3.755 | **3.708** | **0.9939** | 0.9167–1.0310 |
+| 128 | Chord | **3.768** | 3.792 | **0.9887** | 0.9464–1.0552 |
+| 128 | Chain | 2.388 | **2.220** | **0.9319** | 0.9121–0.9460 |
+| 128 | Mixed | 2.508 | **2.445** | **0.9729** | 0.9613–0.9990 |
+| 1,024 | Cycle | **95.429** | 96.637 | 1.0209 | 0.9988–1.0380 |
+| 1,024 | Chord | **95.309** | 97.004 | 1.0143 | 0.9954–1.0317 |
+| 1,024 | Chain | 49.809 | **45.449** | **0.9188** | 0.9001–0.9336 |
+| 1,024 | Mixed | 52.431 | **51.231** | **0.9816** | 0.9587–1.0098 |
 
 Every `cycle` and `chord` 95% interval spans `1.0`, which is noise under the
 Intel comparison rule. Meanwhile `d359588bd` is 6.8% to 8.1% faster on `chain`

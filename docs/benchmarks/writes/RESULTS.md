@@ -113,12 +113,12 @@ Four clients commit 50,000 changes. The paired throughput gate scales up to 1.5�
 
 | Index | Dataset | Ordinary tx/s | Grouped tx/s | Paired ratio | Ordinary sync (ms) | Required gain | Peak RSS difference |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Full-text | 1.05M | 926 (637–1,008) | 1,241 (1,207–1,503) | 1.496 met | 0.98 | 1.408 | 8.5 MiB met |
-| Full-text | 10.5M | 795 (634–1,028) | 1,311 (1,154–1,543) | 1.675 met | 1.16 | 1.483 | -3.4 MiB met |
-| Spatial | 1.05M | 860 (638–1,071) | 1,284 (1,199–4,106) | 1.522 met | 1.09 | 1.452 | 7.8 MiB met |
-| Spatial | 10.5M | 929 (726–1,035) | 1,243 (1,118–3,634) | 1.593 met | 0.99 | 1.413 | 9.3 MiB met |
-| Embedding | 1.05M | 650 (463–740) | 1,549 (766–1,816) | 2.382 met | 1.03 | 1.428 | 19.6 MiB met |
-| Embedding | 10.5M | 608 (569–662) | 1,245 (1,151–1,256) | 2.059 met | 1.10 | 1.458 | 0.1 MiB met |
+| Full-text | 1.05M | 926 (637–1,008) | **1,241** (1,207–1,503) | 1.496 met | 0.98 | 1.408 | 8.5 MiB met |
+| Full-text | 10.5M | 795 (634–1,028) | **1,311** (1,154–1,543) | 1.675 met | 1.16 | 1.483 | -3.4 MiB met |
+| Spatial | 1.05M | 860 (638–1,071) | **1,284** (1,199–4,106) | 1.522 met | 1.09 | 1.452 | 7.8 MiB met |
+| Spatial | 10.5M | 929 (726–1,035) | **1,243** (1,118–3,634) | 1.593 met | 0.99 | 1.413 | 9.3 MiB met |
+| Embedding | 1.05M | 650 (463–740) | **1,549** (766–1,816) | **2.382** met | 1.03 | 1.428 | 19.6 MiB met |
+| Embedding | 10.5M | 608 (569–662) | **1,245** (1,151–1,256) | 2.059 met | 1.10 | 1.458 | 0.1 MiB met |
 
 With four clients, text and spatial fences batch a median of 1.9 to 2.0 commits, bounding throughput gain near 2×. Drive carryover across blocks causes ordinary throughput to drop between block start (950–1,010 tx/s) and end (700–740 tx/s), while fast-state spells explain the 3,634 and 4,106 tx/s spatial upper bounds.
 
@@ -148,8 +148,8 @@ Five ABBA blocks ran on `forge` while another job shared the host under its heav
 | Spatial at 10.5M, serial literal | p50 and p90 (ms) | 0.432, 0.468 | 0.434, 0.480 | 1.002, 1.012 | Met. |
 | Spatial at 10.5M, serial IRI | p50 and p90 (ms) | 0.487, 1.383 | 0.480, 1.374 | 1.001, 0.992 | Met. |
 | Spatial at 10.5M, serial delete | p50 and p90 (ms) | 0.423, 0.453 | 0.424, 0.462 | 0.997, 1.005 | Met. |
-| Spatial at 1.05M, four writers | tx/s | 1,439 (1,269–1,816) | 2,253 (2,011–2,814) | 1.564 | Met, with 1.257 required. |
-| Full-text at 1.05M, four writers | tx/s | 1,524 (1,423–2,339) | 2,381 (2,002–2,755) | 1.564 | Met, with 1.240 required. |
+| Spatial at 1.05M, four writers | tx/s | 1,439 (1,269–1,816) | **2,253** (2,011–2,814) | 1.564 | Met, with 1.257 required. |
+| Full-text at 1.05M, four writers | tx/s | 1,524 (1,423–2,339) | **2,381** (2,002–2,755) | 1.564 | Met, with 1.240 required. |
 | Spatial at 1.05M, readers at 478 tx/s | Reader p50 and p99 (ms) | 0.972, 1.394 | 0.988, 1.398 | 1.028, 1.003 | Met. |
 
 The drive stayed mostly in its fast state (0.58–0.62 ms ordinary sync), RSS deltas stayed between −3.7 and 3.5 MiB and calibrating the reader run to 80% of slow-state capacity kept schedule lag at 3.3 to 8.5 ms.
@@ -163,8 +163,8 @@ Five ABBA blocks ran on `atlas` (same CPU, SK hynix drive and LUKS/LVM/ext4 stac
 | Spatial at 10.5M, serial literal | p50 and p90 (ms) | 0.568, 0.641 | 0.561, 0.629 | 0.984, 0.973 | Met. |
 | Spatial at 10.5M, serial IRI | p50 and p90 (ms) | 0.648, 2.018 | 0.646, 2.020 | 0.999, 1.000 | Met. |
 | Spatial at 10.5M, serial delete | p50 and p90 (ms) | 0.541, 0.612 | 0.558, 0.619 | 1.016, 1.019 | Met. |
-| Spatial at 1.05M, four writers | tx/s | 723 (648–888) | 1,654 (996–2,368) | 2.253 | Met, with 1.5 required. |
-| Full-text at 1.05M, four writers | tx/s | 683 (631–908) | 1,249 (1,082–2,276) | 1.805 | Met, with 1.5 required. |
+| Spatial at 1.05M, four writers | tx/s | 723 (648–888) | **1,654** (996–2,368) | 2.253 | Met, with 1.5 required. |
+| Full-text at 1.05M, four writers | tx/s | 683 (631–908) | **1,249** (1,082–2,276) | 1.805 | Met, with 1.5 required. |
 | Spatial at 1.05M, readers at 466 tx/s | Reader p50 and p99 (ms) | 1.654, 2.204 | 1.653, 2.187 | 0.999, 1.005 | Met. |
 
 RSS deltas stayed between −2.2 and 8.4 MiB, ordinary writers ran in the slow state (1.26–1.32 ms sync) and reader lag stayed at 11.1 to 21.0 ms (an earlier campaign that hit an external 7–12 ms device stall across both modes in block 5 remains in the run record). At that commit, grouped fences used buffered writes plus two `fdatasync` calls while ordinary commits wrote through `O_DIRECT`/`O_DSYNC`, limiting slow-state grouped gains to 1.40× (see [PERFORMANCE-EXPERIMENTS.md](../../PERFORMANCE-EXPERIMENTS.md#writes) for a log-only flush experiment that measured no faster). Serial `perf stat` counts showed 0.1% more user instructions per IRI insert and 0.3% per geometry insert for group admission checks.
@@ -179,8 +179,8 @@ Outside-engine probes on `forge` alternated parallel 4 KiB `O_DIRECT`/`O_DSYNC` 
 
 | State | Pairs | Write-through fence (ms) | Flushing fence (ms) | Paired ratio | Write-through faster |
 |---|---:|---:|---:|---:|---:|
-| Fast | 14 | 0.241 | 0.342 | 0.704 | 14 |
-| Slow | 332 | 1.612 | 1.701 | 0.944 | 308 |
+| Fast | 14 | **0.241** | 0.342 | 0.704 | 14 |
+| Slow | 332 | **1.612** | 1.701 | 0.944 | 308 |
 
 Write-through fences overlap in the fast state and stay faster in 308 of 332 slow-state pairs (drive thermal counters stayed zero throughout).
 
@@ -207,10 +207,10 @@ Four writers and two readers ran six rounds per setting at 10.5M triples. The pa
 
 | Measure | Unpaced, ordinary | Unpaced, group commit | Ratio | Paced, ordinary | Paced, group commit | Ratio |
 |---|--:|--:|--:|--:|--:|--:|
-| Transactions/s | 3,452.5 | 5,995.8 | 1.737 | 3,426.7 | 3,449.7 | 1.007 |
-| Writer p50 (ms) | 1.126 | 0.634 | 0.563 | 1.119 | 0.712 | 0.636 |
-| Reader p50 (ms) | 0.482 | 0.332 | 0.689 | 0.478 | 0.496 | 1.037 |
-| Reader p99 (ms) | 4.639 | 5.039 | 1.086 | 3.980 | 3.986 | 1.002 |
+| Transactions/s | 3,452.5 | **5,995.8** | 1.737 | 3,426.7 | **3,449.7** | 1.007 |
+| Writer p50 (ms) | 1.126 | **0.634** | 0.563 | 1.119 | **0.712** | 0.636 |
+| Reader p50 (ms) | 0.482 | **0.332** | 0.689 | **0.478** | 0.496 | 1.037 |
+| Reader p99 (ms) | **4.639** | 5.039 | 1.086 | **3.980** | 3.986 | 1.002 |
 
 *Measured on Forge (see [Run environment](#run-environment)).*
 
@@ -278,9 +278,9 @@ Fifty thousand single-triple HTTP commits (35,000 inserts, 15,000 deletes) ran a
 
 | Query, median of 20 | With a 50,000-quad delta | After an automatic compaction |
 |---|---:|---:|
-| `types-grouped` | 5.8 ms | 1.9 ms |
-| `predicate-counts` | 2.0 ms | 1.9 ms |
-| `distinct-obj` | 7.8 ms | 2.2 ms |
+| `types-grouped` | 5.8 ms | **1.9 ms** |
+| `predicate-counts` | 2.0 ms | **1.9 ms** |
+| `distinct-obj` | 7.8 ms | **2.2 ms** |
 
 Compaction took 2.0 s with a 5.7 ms writer lock. With `deltaRatio` 0.01, two compactions ran during the 50,000 commits (1.26 s and 1.44 s, carrying 348 and 497 concurrent commits with 3.4 and 3.3 ms lock holds), and concurrent commit latency (2.0 / 15.1 ms p50/p99) stayed faster than without compaction (2.7 / 21.0 ms).
 
@@ -305,12 +305,12 @@ Delta predicate statistics, the control keyspace and the spatial tail clone pers
 
 | Case at 10,000 and at 1,000,000 entries | `imbl` | `PMap` or `AppendVec` |
 |---|---:|---:|
-| Clone and update one existing predicate, 10,000 | 409 ns | 465 ns |
-| Clone and add one new predicate, 10,000 | 475 ns | 553 ns |
-| Clone and update one existing predicate, 1,000,000 | 1.34 µs | 1.44 µs |
-| Insert into one unshared map, 1,000,000 | 202 ns | 322 ns |
-| Clone and set one control key, 1,000,000 | 2.51 µs | 2.41 µs |
-| Clone and remove one control key, 1,000,000 | 1.90 µs | 2.36 µs |
+| Clone and update one existing predicate, 10,000 | **409 ns** | 465 ns |
+| Clone and add one new predicate, 10,000 | **475 ns** | 553 ns |
+| Clone and update one existing predicate, 1,000,000 | **1.34 µs** | 1.44 µs |
+| Insert into one unshared map, 1,000,000 | **202 ns** | 322 ns |
+| Clone and set one control key, 1,000,000 | 2.51 µs | **2.41 µs** |
+| Clone and remove one control key, 1,000,000 | **1.90 µs** | 2.36 µs |
 
 ### Branches and merges, 10.5M triples
 
@@ -348,9 +348,9 @@ On 200,000 typed resources, `Diff::group_by_class` groups single-commit changes 
 
 | Changes | Diff | Grouping by class |
 |---:|---:|---:|
-| 1,000 | 0.68 ms | 1.30 ms |
-| 10,000 | 5.35 ms | 11.21 ms |
-| 100,000 | 78.63 ms | 119.54 ms |
+| 1,000 | **0.68 ms** | 1.30 ms |
+| 10,000 | **5.35 ms** | 11.21 ms |
+| 100,000 | **78.63 ms** | 119.54 ms |
 
 Grouping adds roughly 1.2 µs per change, scaling with diff size rather than store size.
 
@@ -397,8 +397,8 @@ With 0, 10 and 100 views across 2,000 commits, commit latency does not grow beca
 
 | Views | Commit median ms | Commit p99 ms | Commits per second | Catch-up after the last commit ms |
 |---:|---:|---:|---:|---:|
-| 0 | 0.324 | 1.908 | 1,609 | 0 |
-| 10 | 0.229 | 0.355 | 4,175 | 64 |
+| 0 | 0.324 | 1.908 | 1,609 | **0** |
+| 10 | **0.229** | **0.355** | **4,175** | 64 |
 | 100 | 0.230 | 0.370 | 4,128 | 5,352 |
 
 Views over RDFS-on-read or materialized inferences re-evaluate the full query on touching commits and skip unrelated commits in at most 0.053 ms (`inferred_pass_against_query`, medians of three runs on `forge` CPUs 0–11). A materialized class-count view skipped 166 of 200 commits and matched one-off query times on the 34 touching commits (3.8 vs 3.8 ms at 200k, 12.6 vs 12.5 ms at 1M).

@@ -15,7 +15,7 @@ geometric mean on all three in every round.
 
 ## WatDiv
 
-Bold marks the lowest unrounded mean. Every engine agreed by RDF value multiset on all 88
+Bold marks the lowest displayed mean (both on ties). Every engine agreed by RDF value multiset on all 88
 instances (peer agreement only, without an independent oracle). `C3` returns 419,866 rows
 and includes the full HTTP response. See [Run environment](#run-environment) for revisions
 and records.
@@ -33,7 +33,7 @@ and records.
 | S4 | 5 | **3.61** | 13.1 | 7.62 | 5.01 | 28.4 |
 | S5 | 5 | **3.67** | 6.90 | 10.2 | 4.35 | 13.4 |
 | S6 | 5 | **3.63** | 6.61 | 6.99 | 3.90 | 6.19 |
-| S7 | 5 | 3.56 | 5.39 | 9.48 | **3.56** | 3.65 |
+| S7 | 5 | **3.56** | 5.39 | 9.48 | **3.56** | 3.65 |
 | F1 | 5 | **3.85** | 8.00 | 16.0 | 4.12 | 14.1 |
 | F2 | 5 | **3.80** | 7.09 | 33.0 | 4.20 | 8.42 |
 | F3 | 5 | **3.78** | 6.31 | 17.3 | 27.7 | 6.03 |

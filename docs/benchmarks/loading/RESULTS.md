@@ -37,11 +37,11 @@ decompression ahead of the parallel parser adds 0.1–0.5 s):
 
 | Input | File size | Seconds | CPU (s) | Parallelism |
 |---|---:|---:|---:|---:|
-| raw | 1,121.3 MB | 3.85 | 28.5 | 7.4 |
+| raw | 1,121.3 MB | **3.85** | **28.5** | 7.4 |
 | gzip-6 | 81.9 MB | 4.27 | 36.8 | 8.7 |
 | zstd-3 | 78.6 MB | 4.08 | 36.2 | 8.7 |
-| brotli-5 | 69.0 MB | 4.37 | 36.9 | 8.2 |
-| lz4 | 160.0 MB | 3.99 | 36.2 | 9.0 |
+| brotli-5 | **69.0 MB** | 4.37 | 36.9 | 8.2 |
+| lz4 | 160.0 MB | 3.99 | 36.2 | **9.0** |
 
 ### Jena's syntaxes
 
@@ -91,8 +91,8 @@ parse single-threaded):
 
 | Validation of 1.05M triples, medians of 5 | Parallel | Sequential |
 |---|---:|---:|
-| SHACL, 20 shapes, 48,428 results | 449 ms | 933 ms |
-| ShEx, 152,000 shape associations | 1.532 s | 2.192 s |
+| SHACL, 20 shapes, 48,428 results | **449 ms** | 933 ms |
+| ShEx, 152,000 shape associations | **1.532 s** | 2.192 s |
 
 ### Partial compaction and the spatial index
 
@@ -101,12 +101,12 @@ store (90% new `foaf:knows`, 10% deleted `foaf:age`, 12–66× faster, writer lo
 
 | Delta | Blocks rewritten | Partial build | Full build |
 |---|---:|---:|---:|
-| 1,000 concentrated | 102 | 0.112 s | 7.343 s |
-| 10,000 concentrated | 107 | 0.584 s | 7.168 s |
-| 100,000 concentrated | 117 | 0.234 s | 7.317 s |
-| 1,000 spread | 1,201 | 0.572 s | 7.313 s |
-| 10,000 spread | 1,223 | 0.597 s | 7.245 s |
-| 100,000 spread | 1,223 | 0.669 s | 7.752 s |
+| 1,000 concentrated | 102 | **0.112 s** | 7.343 s |
+| 10,000 concentrated | 107 | **0.584 s** | 7.168 s |
+| 100,000 concentrated | 117 | **0.234 s** | 7.317 s |
+| 1,000 spread | 1,201 | **0.572 s** | 7.313 s |
+| 10,000 spread | 1,223 | **0.597 s** | 7.245 s |
+| 100,000 spread | 1,223 | **0.669 s** | 7.752 s |
 
 On 100,000 spatial points (500 prior commits, 100 during build), median writer lock at
 generation switch was 4.9 ms without a spatial index and 25.3 ms with one.
@@ -119,7 +119,7 @@ development laptop (approximate, default `--convert-memory` 2 GiB,
 
 | 5 KB DOCX | Median | 90th percentile |
 |---|---:|---:|
-| In process | 41 µs | 54 µs |
+| In process | **41 µs** | **54 µs** |
 | On a thread, the fallback path | 85 µs | 184 µs |
 | In a child process | 8.5 ms | 9.5 ms |
 
@@ -130,10 +130,10 @@ Shared-Atlas medians (3 rounds, approximate, 1M rows to 4M triples,
 
 | 1,000,000 rows | Wall time | Peak memory |
 |---|---:|---:|
-| `sparkles csv convert`, the default CSV mapping | 2.81 s | 39 MB |
-| `sparkles map run`, the YARRRML mapping | 1.61 s | 41 MB |
+| `sparkles csv convert`, the default CSV mapping | 2.81 s | **39 MB** |
+| `sparkles map run`, the YARRRML mapping | **1.61 s** | 41 MB |
 | `sparkles load`, the default CSV mapping | 4.12 s | 830 MB |
-| `sparkles load --mapping`, the YARRRML mapping | 2.88 s | 834 MB |
+| `sparkles load --mapping`, the YARRRML mapping | **2.88 s** | 834 MB |
 
 A 10M-row, 227 MB Parquet file mapped to 20M triples in 11.6 s at 46 MB peak memory.
 
@@ -147,10 +147,10 @@ time, not full writer hold duration.
 
 | 1,000,000 quads | Bulk wall | Transactional wall | Bulk peak RSS | Transactional peak RSS | First busy sample (bulk HTTP) | Max reader latency (bulk) |
 |---|---:|---:|---:|---:|---:|---:|
-| Persistent file `LOAD` | 1.811 s | 3.009 s | 575 MiB | 1,011 MiB | — | 5 to 27 µs |
-| Persistent loopback HTTP `LOAD` | 1.376 s | 2.287 s | 560 MiB | 1,014 MiB | 12.8 ms | 5 to 27 µs |
-| In-memory file `LOAD` | 1.192 s | 2.090 s | 798 MiB | 1,013 MiB | — | 5 to 27 µs |
-| In-memory loopback HTTP `LOAD` | 1.750 s | 2.190 s | 778 MiB | 1,016 MiB | 13.8 ms | 5 to 27 µs |
+| Persistent file `LOAD` | **1.811 s** | 3.009 s | **575 MiB** | 1,011 MiB | — | 5 to 27 µs |
+| Persistent loopback HTTP `LOAD` | **1.376 s** | 2.287 s | **560 MiB** | 1,014 MiB | 12.8 ms | 5 to 27 µs |
+| In-memory file `LOAD` | **1.192 s** | 2.090 s | **798 MiB** | 1,013 MiB | — | 5 to 27 µs |
+| In-memory loopback HTTP `LOAD` | **1.750 s** | 2.190 s | **778 MiB** | 1,016 MiB | 13.8 ms | 5 to 27 µs |
 
 ## Run environment
 

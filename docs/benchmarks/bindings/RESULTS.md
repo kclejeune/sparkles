@@ -69,7 +69,7 @@ four small lookups use the six-process Forge assessment):
 | `star-lookup` | **0.209** | 0.303 | 3.928 | 4.625 |
 | `values-star` | 0.131 | **0.120** | 3.887 | 3.671 |
 | `employee-docs` | **0.122** | 0.134 | 2.337 | 3.234 |
-| Peak RSS, load process (MiB) | 65 | 65 | 127 | 160 |
+| Peak RSS, load process (MiB) | **65** | **65** | 127 | 160 |
 | Peak RSS, read process (MiB) | 135 | **97** | 197 | 291 |
 
 ### Node.js

@@ -66,13 +66,13 @@ gives `instructions:u` per request of a plain SPARQL JSON request at 10.5M, over
 warm requests in two passes that agreed within 0.1%, for a build that still named the
 patterns for every request and for the current one.
 
-| Query | Naming patterns for every request | Naming them only for a shown plan |
+| Query | Always named | Shown plan only |
 |---|--:|--:|
-| `count-all` | 329.6 thousand | 329.0 thousand |
-| `path-plus` | 321.4 thousand | 320.0 thousand |
-| `types-grouped` | 659.8 thousand | 659.1 thousand |
-| `values-star` | 1,154.2 thousand | 1,150.9 thousand |
-| `star-lookup` | 2,439.0 thousand | 2,433.9 thousand |
+| `count-all` | 329.6 thousand | **329.0 thousand** |
+| `path-plus` | 321.4 thousand | **320.0 thousand** |
+| `types-grouped` | 659.8 thousand | **659.1 thousand** |
+| `values-star` | 1,154.2 thousand | **1,150.9 thousand** |
+| `star-lookup` | 2,439.0 thousand | **2,433.9 thousand** |
 
 *Instructions were counted on Atlas with both binaries built in the Nix development shell,
 before the result buffer of the next section (see [Run environment](#run-environment)).*
@@ -95,12 +95,12 @@ a few bytes at a time and for the current one.
 
 | Query | Writing to the response writer | Writing to the buffer |
 |---|--:|--:|
-| `count-all` | 329.6 thousand | 316.6 thousand |
-| `path-plus` | 320.6 thousand | 308.5 thousand |
-| `types-grouped` | 660.1 thousand | 520.2 thousand |
-| `values-star` | 1,152.4 thousand | 895.3 thousand |
-| `star-lookup` | 2,437.8 thousand | 1,616.8 thousand |
-| `subquery-agg` | 15,383.0 thousand | 15,271.0 thousand |
+| `count-all` | 329.6 thousand | **316.6 thousand** |
+| `path-plus` | 320.6 thousand | **308.5 thousand** |
+| `types-grouped` | 660.1 thousand | **520.2 thousand** |
+| `values-star` | 1,152.4 thousand | **895.3 thousand** |
+| `star-lookup` | 2,437.8 thousand | **1,616.8 thousand** |
+| `subquery-agg` | 15,383.0 thousand | **15,271.0 thousand** |
 
 *Instructions were counted on a development laptop with both binaries built in the Nix
 development shell (see [Run environment](#run-environment)).*
@@ -131,13 +131,13 @@ beside them. The eager counts of the two builds agree within 0.5%.
 
 | Query | Writing to the response writer | Writing to the buffer | Eager |
 |---|--:|--:|--:|
-| `count-all` | 453.2 thousand | 390.9 thousand | 306.8 thousand |
-| `predicate-counts` | 670.3 thousand | 509.7 thousand | 422.3 thousand |
-| `star-lookup` | 1,760.0 thousand | 1,327.1 thousand | 1,188.7 thousand |
-| `star-join` | 67.6 million | 40.4 million | 39.6 million |
-| `optional-chain` | 315.1 million | 157.6 million | 182.4 million |
-| `order-by-full` | 1,407.3 million | 970.5 million | 975.8 million |
-| `export-500k` | 6,132.2 million | 2,816.6 million | 3,537.1 million |
+| `count-all` | 453.2 thousand | 390.9 thousand | **306.8 thousand** |
+| `predicate-counts` | 670.3 thousand | 509.7 thousand | **422.3 thousand** |
+| `star-lookup` | 1,760.0 thousand | 1,327.1 thousand | **1,188.7 thousand** |
+| `star-join` | 67.6 million | 40.4 million | **39.6 million** |
+| `optional-chain` | 315.1 million | **157.6 million** | 182.4 million |
+| `order-by-full` | 1,407.3 million | **970.5 million** | 975.8 million |
+| `export-500k` | 6,132.2 million | **2,816.6 million** | 3,537.1 million |
 
 *Instructions were counted on a development laptop with the server on four performance
 cores for matched release builds made on the same host (see
@@ -152,10 +152,10 @@ that had the host to itself.
 
 | Query | Streamed, writing to the response writer | Streamed, writing to the buffer | Eager |
 |---|--:|--:|--:|
-| `star-join` | 5.88 ms | 4.55 ms | 4.89 ms |
-| `optional-chain` | 18.4 ms | 10.4 ms | 14.1 ms |
-| `order-by-full` | 50.6 ms | 31.7 ms | 42.7 ms |
-| `export-500k` | 289 ms | 121 ms | 220 ms |
+| `star-join` | 5.88 ms | **4.55 ms** | 4.89 ms |
+| `optional-chain` | 18.4 ms | **10.4 ms** | 14.1 ms |
+| `order-by-full` | 50.6 ms | **31.7 ms** | 42.7 ms |
+| `export-500k` | 289 ms | **121 ms** | 220 ms |
 
 *Wall times were measured on Atlas for the same two release builds made on Wally (see
 [Run environment](#run-environment)). They are not comparable with Forge's figures.*
@@ -201,10 +201,10 @@ reduction and the 16-entry stream channel.
 
 | Query | Base (`fd47b7ae`) | Tip (`a6814599`) | Tip against base | 95% interval | Added time |
 |---|--:|--:|--:|---|--:|
-| `export-500k` | 676.68 ms | 250.94 ms | 0.3710 | 0.3703 to 0.3716 | −425.13 ms |
-| `optional-chain` | 224.86 ms | 211.72 ms | 0.9420 | 0.9327 to 0.9481 | −13.06 ms |
-| `order-by-full` | 1,018.84 ms | 794.14 ms | 0.7782 | 0.7759 to 0.7817 | −226.45 ms |
-| `star-join` | 63.35 ms | 53.87 ms | 0.8508 | 0.8348 to 0.8580 | −9.52 ms |
+| `export-500k` | 676.68 ms | **250.94 ms** | **0.3710** | 0.3703 to 0.3716 | −425.13 ms |
+| `optional-chain` | 224.86 ms | **211.72 ms** | 0.9420 | 0.9327 to 0.9481 | −13.06 ms |
+| `order-by-full` | 1,018.84 ms | **794.14 ms** | 0.7782 | 0.7759 to 0.7817 | −226.45 ms |
+| `star-join` | 63.35 ms | **53.87 ms** | 0.8508 | 0.8348 to 0.8580 | −9.52 ms |
 
 *Wall times were measured on quiet `atlas` for matched release builds made on `wally` (see
 [Run environment](#run-environment)). They are not comparable with `forge`'s figures.*
@@ -262,12 +262,12 @@ the scan stopped charging its block between reads, and the shared-scan build.
 
 | Query | Mode | Base | Current against base | 95% interval | Added time |
 |---|---|--:|--:|---|--:|
-| `root-limit` | streaming | 3.6 µs | 1.039 | 1.004 to 1.075 | 0.14 µs |
-| `root-limit` | automatic | 11.5 µs | 1.040 | 1.011 to 1.088 | 0.46 µs |
-| `root-scan` | streaming | 82.4 µs | 1.024 | 1.021 to 1.027 | 1.98 µs |
-| `root-scan` | automatic | 83.9 µs | 1.011 | 1.007 to 1.014 | 0.89 µs |
-| `export-500k` | streaming | 391.3 µs | 1.005 | 1.003 to 1.008 | 1.95 µs |
-| `export-500k` | automatic | 409.0 µs | 1.003 | 0.999 to 1.006 | 1.07 µs |
+| `root-limit` | streaming | **3.6 µs** | 1.039 | 1.004 to 1.075 | 0.14 µs |
+| `root-limit` | automatic | **11.5 µs** | 1.040 | 1.011 to 1.088 | 0.46 µs |
+| `root-scan` | streaming | **82.4 µs** | 1.024 | 1.021 to 1.027 | 1.98 µs |
+| `root-scan` | automatic | **83.9 µs** | 1.011 | 1.007 to 1.014 | 0.89 µs |
+| `export-500k` | streaming | **391.3 µs** | 1.005 | 1.003 to 1.008 | 1.95 µs |
+| `export-500k` | automatic | **409.0 µs** | 1.003 | 0.999 to 1.006 | 1.07 µs |
 
 *Measured on atlas.*
 
@@ -364,13 +364,13 @@ the same queries with and without the patterns, as medians of the server's execu
 
 | Query | Without patterns | With patterns |
 |---|---:|---:|
-| DBpedia 50M, `COUNT(DISTINCT ?s)` per predicate over every subject | 1,915 ms | 1.3 ms |
-| DBpedia 50M, the same for `dbo:Person` instances | 264 ms | 21 ms |
-| DBpedia 50M, the same for `dbo:Film` instances | 24 ms | 11.7 ms |
-| DBpedia 50M, `SELECT DISTINCT ?p` of `dbo:Film` instances | 17.4 ms | 10.8 ms |
-| 10.5M, `predicate-subjects` | 469 ms | 0.020 ms |
-| 10.5M, `class-predicates` | 508 ms | 10.2 ms |
-| 10.5M, `class-predicate-list` | 73 ms | 10.2 ms |
+| DBpedia 50M, `COUNT(DISTINCT ?s)` per predicate over every subject | 1,915 ms | **1.3 ms** |
+| DBpedia 50M, the same for `dbo:Person` instances | 264 ms | **21 ms** |
+| DBpedia 50M, the same for `dbo:Film` instances | 24 ms | **11.7 ms** |
+| DBpedia 50M, `SELECT DISTINCT ?p` of `dbo:Film` instances | 17.4 ms | **10.8 ms** |
+| 10.5M, `predicate-subjects` | 469 ms | **0.020 ms** |
+| 10.5M, `class-predicates` | 508 ms | **10.2 ms** |
+| 10.5M, `class-predicate-list` | 73 ms | **10.2 ms** |
 
 *Measured on Forge (see [Run environment](#run-environment)).*
 
@@ -394,15 +394,15 @@ at 0.3 ms or more.
 
 | Measurement | 10.5M front | 10.5M FSST | DBpedia 50M front | DBpedia 50M FSST |
 |---|---:|---:|---:|---:|
-| `vocab.dat` | 25.87 MB | 17.69 MB | 485.06 MB | 344.48 MB |
-| Store on disk | 312.8 MB | 304.7 MB | 1,577.5 MB | 1,436.9 MB |
-| Mean load time | 3.8 s | 3.8 s | 24.0 s | 24.9 s |
-| Warm `export-500k` | 105.6 ms | 115.7 ms | | |
-| Warm `contains` | 12.77 ms | 13.31 ms | | |
-| Warm `lang-filter` | 9.30 ms | 9.69 ms | | |
-| Warm `star-join` | 28.86 ms | 30.40 ms | | |
-| Warm `export-1m` | | | 347.7 ms | 366.4 ms |
-| Cold `export-500k` | 131.4 ms | 134.1 ms | | |
+| `vocab.dat` | 25.87 MB | **17.69 MB** | 485.06 MB | **344.48 MB** |
+| Store on disk | 312.8 MB | **304.7 MB** | 1,577.5 MB | **1,436.9 MB** |
+| Mean load time | **3.8 s** | **3.8 s** | **24.0 s** | 24.9 s |
+| Warm `export-500k` | **105.6 ms** | 115.7 ms | | |
+| Warm `contains` | **12.77 ms** | 13.31 ms | | |
+| Warm `lang-filter` | **9.30 ms** | 9.69 ms | | |
+| Warm `star-join` | **28.86 ms** | 30.40 ms | | |
+| Warm `export-1m` | | | **347.7 ms** | 366.4 ms |
+| Cold `export-500k` | **131.4 ms** | 134.1 ms | | |
 | Warm geometric mean, FSST against front | | 1.012 | | 1.022 |
 | Cold geometric mean, FSST against front | | 1.000 | | 0.990 |
 
@@ -444,14 +444,14 @@ the smaller caps give up much of the gain.
 
 | Workload | Sets | Geometric mean | 90th percentile | Largest | `stats.json` | Open | Memory once ready |
 |---|---|---|---|---|---|---|---|
-| WatDiv at scale 100 | Base build | 8.80 | 661 | 1,222 | 2.5 MB | 0.10 s | 127 MB |
-| WatDiv at scale 100 | 8,192 | 4.72 | 49 | 666 | 4.4 MB | 0.07 s | 133 MB |
-| WatDiv at scale 100 | 16,384 | 4.36 | 31 | 666 | 9.3 MB | 0.10 s | 144 MB |
-| WatDiv at scale 100 | 32,768 | 3.98 | 59 | 666 | 16.3 MB | 0.13 s | 156 MB |
-| DBpedia, 8.2M-triple slice | Base build | 4.84 | 78 | 1,478 | 5.0 MB | 0.07 s | 133 MB |
-| DBpedia, 8.2M-triple slice | 8,192 | 3.36 | 15 | 78 | 7.1 MB | 0.07 s | 141 MB |
-| DBpedia, 8.2M-triple slice | 16,384 | 2.06 | 6.0 | 78 | 16.7 MB | 0.14 s | 157 MB |
-| DBpedia, 8.2M-triple slice | 32,768 | 1.96 | 7.7 | 78 | 44.3 MB | 0.30 s | 214 MB |
+| WatDiv at scale 100 | Base build | 8.80 | 661 | 1,222 | **2.5 MB** | 0.10 s | **127 MB** |
+| WatDiv at scale 100 | 8,192 | 4.72 | 49 | **666** | 4.4 MB | **0.07 s** | 133 MB |
+| WatDiv at scale 100 | 16,384 | 4.36 | **31** | **666** | 9.3 MB | 0.10 s | 144 MB |
+| WatDiv at scale 100 | 32,768 | **3.98** | 59 | **666** | 16.3 MB | 0.13 s | 156 MB |
+| DBpedia, 8.2M-triple slice | Base build | 4.84 | 78 | 1,478 | **5.0 MB** | **0.07 s** | **133 MB** |
+| DBpedia, 8.2M-triple slice | 8,192 | 3.36 | 15 | **78** | 7.1 MB | **0.07 s** | 141 MB |
+| DBpedia, 8.2M-triple slice | 16,384 | 2.06 | **6.0** | **78** | 16.7 MB | 0.14 s | 157 MB |
+| DBpedia, 8.2M-triple slice | 32,768 | **1.96** | 7.7 | **78** | 44.3 MB | 0.30 s | 214 MB |
 
 The 90th percentile is lower at 16,384 sets than at 32,768 because the plans, and so the
 joins measured, differ. Against 32,768 sets, the largest join error of WatDiv `F1-2` rises
@@ -460,26 +460,19 @@ from 17 to 49 at 8,192 sets and that of `F4-2` from 9 to 58, and at 16,384 sets 
 
 ### Estimation timing on forge
 
-`abtime.py` timed main without the correlation-aware estimates against the build with them
-on forge, with every other benchmark held off by the bench lock. Both builds came from
-the same host, wally, without learned incremental reuse. Each workload ran four rounds
-of base, change, change and base. Each run was a fresh server pinned to 12 CPUs with 12
-threads and the result cache off, and each query got 3 warm-ups and 20 timed requests. A
-request's time is the server's planning and execution time, and the table gives the
-geometric mean of the per-query ratios of the medians. The change ran on stores that it
-loaded itself, and the SELECT answer fingerprints agreed. The digest did not inspect
-RDF graph output, so the six BSBM Explore CONSTRUCT and DESCRIBE comparisons do not
-establish graph equality. The manual run note qualifies those historical markers without
-changing the timings. The flagged synthetic and DBpedia queries ran again in eight rounds.
-Every query's medians, per-round ratios, changed plans, reruns and commands are retained
-in [Run environment](#run-environment).
+`abtime.py` timed `main` without vs with correlation-aware estimates on quiet `forge`
+(bench lock; both builds from `wally`, no learned incremental reuse, four A,B,B,A rounds,
+12 pinned CPUs/threads, result cache off, 3 warm-ups and 20 timed requests). Ratios are
+geometric means of per-query server plan+exec medians. SELECT fingerprints agreed; graph
+output for the six BSBM Explore CONSTRUCT/DESCRIBE queries was not digested. Flagged
+synthetic and DBpedia queries reran in eight rounds ([Run environment](#run-environment)).
 
 | Workload | Queries | Change to base | Queries 5% or more slower |
 |---|---|---|---|
 | Synthetic, 1.05M triples | 45 | 1.028 | Five queries under 0.15 ms, `expr-agg-arg`, `f-expr-range-join` and `f-regex-iri-join`. |
 | WatDiv at scale 100 | 88 | 0.968 | `F4-1` to `F4-5`, `S4-2` and `S4-4`. |
 | BSBM explore, 10M | 33 | 1.000 | None. |
-| BSBM BI, 10M | 24 | 0.933 | None. |
+| BSBM BI, 10M | 24 | **0.933** | None. |
 | LUBM(10) with OWL RL | 14 | 0.946 | None. |
 | DBpedia, 8.2M-triple slice | 30 | 0.993 | Three queries under 0.1 ms, each within 2.5% in eight rounds. |
 
@@ -611,8 +604,8 @@ the queries of automatic execution whose processes split left out.
 
 | Instructions per request | One binary | One source built on two hosts |
 |---|--:|--:|
-| Under 2 million, 20 cells | 0.47% | 1.07% |
-| 2 million or more, 56 cells | 0.17% | 0.12% |
+| Under 2 million, 20 cells | **0.47%** | 1.07% |
+| 2 million or more, 56 cells | 0.17% | **0.12%** |
 
 The small queries' counts spread by 0.1% to 4.1% over processes, and the larger queries'
 by at most 0.43%. Under automatic execution some queries ran on a different executor in
