@@ -6641,8 +6641,9 @@ A read receipt describes what an answer was computed from. The OpenAPI schema
 
 A read asks for its receipt with `receipt=true`. SPARQL queries on `/{ds}`,
 `/{ds}/sparql` and `/{ds}/query`, stored-query runs, and Graph Store `GET` and `HEAD`
-take the parameter. On a write the same parameter adds the
-[commit receipt](#commits). Other read routes return no read receipt.
+take the parameter. A run of a [governed metric](#governed-metrics) ignores it and returns
+no read receipt. On a write the same parameter adds the [commit receipt](#commits). Other
+read routes return no read receipt.
 
 ```sh
 curl -sD - 'http://localhost:3030/uni/sparql?receipt=true' \
