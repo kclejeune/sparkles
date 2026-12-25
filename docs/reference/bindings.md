@@ -25,6 +25,9 @@ flowchart TD
     core --> lock["Dataset and sparkles.lock"]
 ```
 
+All four language bindings open the engine in process under `sparkles.lock`, whereas
+HTTP clients route requests through `sparkles serve`.
+
 Worked tutorials and recipes live in
 [Embedded libraries and clients](../USAGE.md#embedded-libraries-and-clients).
 
@@ -119,7 +122,7 @@ Type stubs live in `crates/sparkles-py/python/sparkles/_sparkles.pyi` and
 | Operation | Synchronous (`sparkles`) | Asynchronous (`sparkles.aio`) |
 |---|---|---|
 | Queries | `ds.query(q)`, `ds.select(q)`, `ds.ask(q)` | `await ds.query(q)`, `select(q)`, `ask(q)` |
-| Bounded cursors | Iterator rows (`row["name"]`, `row[0]`, `row.as_dict()`) | `select_cursor(q, batch_rows=256, batch_bytes=1 << 20)` and `graph_cursor` |
+| Bounded cursors | Iterator rows (`row["name"]`, `row[0]`, `row.as_dict()`) | `async with (await ds.select_cursor(q, batch_rows=256, batch_bytes=1 << 20)) as cursor:` and `graph_cursor` |
 | Updates and transactions | `ds.update(u)`, `with ds.transaction() as tx:` | `await ds.update(u)`, `async with ds.transaction(timeout=5) as tx:` |
 | Loading and admin | `ds.load(path=...)`, `ds.dump("dump.rt.gz")` | All 26 `Dataset` handles plus `load_files`, `apply_patch`, `clone_to`, `clone_to_memory`, `backups` |
 
@@ -160,9 +163,9 @@ mise run jvm:build            # jvm/sparkles-jena/build/libs/sparkles-jena-0.1.0
 ```
 
 Depends on `sparkles-jena-natives`, `jena-arq`, JNA, Kotlin stdlib and JSpecify
-(`sparkles-jena-all` bundles Fuseki dependencies). Override native extraction with
-`-Dsparkles.native.dir` or `-Dsparkles.native.path`. On Java 24+, pass
-`--enable-native-access=ALL-UNNAMED`.
+(`sparkles-jena-all` bundles the SDK, supporting libraries and native libraries for use
+in Fuseki). Override native extraction with `-Dsparkles.native.dir` or
+`-Dsparkles.native.path`. On Java 24+, pass `--enable-native-access=ALL-UNNAMED`.
 
 ### Entry points and handles
 

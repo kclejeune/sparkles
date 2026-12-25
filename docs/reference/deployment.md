@@ -18,6 +18,9 @@ flowchart TD
     proc -->|"async commit stream"| rep["Optional read replicas"]
 ```
 
+Every packaging target runs one writer holding `sparkles.lock` per data directory, with
+optional read replicas following the commit stream asynchronously.
+
 ## `sparkles serve` network, TLS, auth, and limits
 
 The server binds `127.0.0.1:3030` by default and refuses non-loopback addresses without
@@ -83,7 +86,8 @@ CAs running as unprivileged uid/gid `10001` (`sparkles`).
 | OCR Docker image | `docker build --target ocr -t sparkles:ocr .` | Adds `pdf-ocr` plus SHA-256-verified PDFium and ONNX Runtime (`PDFIUM_LIB_PATH`, `ORT_DYLIB_PATH`). |
 | Nix OCI images | `nix build .#image` / `nix build .#image-ocr` | Streamable OCI archives; health checks call `sparkles ping`. |
 
-Build arguments: `FEATURES`, `NO_DEFAULT_FEATURES=1`, `KEEP_DEBUGINFO=1`, `BUILD_JOBS`.
+Build arguments are `FEATURES`, `NO_DEFAULT_FEATURES=1`, `KEEP_DEBUGINFO=1` and
+`BUILD_JOBS`.
 
 ### Compose services and profiles
 
@@ -97,11 +101,11 @@ Build arguments: `FEATURES`, `NO_DEFAULT_FEATURES=1`, `KEEP_DEBUGINFO=1`, `BUILD
 | `sparkles-ocr` | `ocr` | OCR image with `./ocr-models:/ocr-models:ro`; stop `sparkles` first (shared volume). |
 | `models-pull` | `models-pull` | One-shot `sparkles models pull` into `sparkles-models`. |
 
-Env vars: `SPARKLES_PORT` (`3030`), `RUST_LOG`, `SPARKLES_LOG_FORMAT` (`text`/`json`),
-`SPARKLES_BUILD_JOBS`, `SPARKLES_FEATURES`. Before external exposure, mount
-`./auth.toml:/etc/sparkles/auth.toml:ro` (uid `10001`, mode `0600`), pass
-`--auth-config /etc/sparkles/auth.toml` and remove `SPARKLES_ALLOW_OPEN_NETWORK`
-([Docker](../USAGE.md#docker)).
+Compose environment variables are `SPARKLES_PORT` (`3030`), `RUST_LOG`,
+`SPARKLES_LOG_FORMAT` (`text`/`json`), `SPARKLES_BUILD_JOBS` and `SPARKLES_FEATURES`.
+Before external exposure, mount `./auth.toml:/etc/sparkles/auth.toml:ro` (uid `10001`,
+mode `0600`), pass `--auth-config /etc/sparkles/auth.toml` and remove
+`SPARKLES_ALLOW_OPEN_NETWORK` ([Docker](../USAGE.md#docker)).
 
 ## Kubernetes (Helm)
 
@@ -126,9 +130,9 @@ Upgrades stop the existing pod before starting its replacement.
 | `service`, `ingress`, `httpRoute`, `podDisruptionBudget` | `ClusterIP:3030`, disabled | Exposure and eviction policy (avoid `maxUnavailable: 0` on single replica). |
 | `resources`, `tmp` | `500m`/`1Gi` req, `4Gi` limit | CPU/memory budgets and `/tmp` emptyDir for spools. |
 
-Security context defaults: `runAsNonRoot: true`, uid/gid `10001`,
-`readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
-`capabilities.drop: [ALL]`, `automountServiceAccountToken: false`.
+The chart enforces a hardened security context with `runAsNonRoot: true`, uid/gid
+`10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+`capabilities.drop: [ALL]` and `automountServiceAccountToken: false`.
 
 ### Health probes
 
@@ -175,7 +179,7 @@ See [Deploying on NixOS](../USAGE.md#deploying-on-nixos) for SOPS/agenix and
 | `enable` | user profile | Installs `sparkles`, completions and man pages. |
 | `server` | `memory.toml`, Codex MCP | Default remote URL for `memory` and Codex MCP. |
 | `memory.server`, `memory.dataset`, `memory.settings` | `$XDG_CONFIG_HOME/sparkles/memory.toml` | `skip-projects`, `transcripts`, `redact`, `claude-dir`, `codex-dir`. |
-| `memory.hooks.harnesses`, `briefOnly`, `transcripts` | agent config (`claude-code`, `codex`) | Memory hooks, extraction skill and Codex MCP entry. |
+| `memory.hooks.harnesses`, `memory.hooks.briefOnly`, `memory.hooks.transcripts` | agent config (`claude-code`, `codex`) | Memory hooks, extraction skill and Codex MCP entry. |
 | `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | Read-only Nix-store repo config (secret refs only). |
 | `fmt.settings` | `~/.sparklesfmt.toml` | User formatter and `[lint]` defaults. |
 

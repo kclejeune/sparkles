@@ -16,12 +16,12 @@ clustering.
 
 | Peer | Shared ground | Key gap or tradeoff | Guide |
 |---|---|---|---|
-| Apache Jena / Fuseki | Standard HTTP protocols and clients carry over. | No Java servlets or Fuseki modules; TDB2 stores require dump and reload. | [Fuseki and Jena](compare/fuseki-and-jena.md) |
-| QLever | Columnar permutation indexes over RDF. | Lower peak RSS on QLever under concurrent reads; QLever kept updates in memory. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
-| Oxigraph | Shared RDF and SPARQL parser crates. | No browser WebAssembly build; Oxigraph wins tiny single-call lookups. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
+| Apache Jena / Fuseki | Standard HTTP protocols and clients carry over. | Java handlers need the JVM binding or a port; TDB2 requires reload. | [Fuseki and Jena](compare/fuseki-and-jena.md) |
+| QLever | Columnar permutation indexes over RDF. | Compare representative queries and answer parity; QLever kept updates in memory. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
+| Oxigraph | Shared RDF and SPARQL parser crates. | Native apps can move; browser WebAssembly stays on Oxigraph. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
 | Fluree | Commits, point-in-time reads and history. | Optional SHA-256 digests without commit signatures or multi-writer quorum. | [Operations](operations/README.md) |
 | Blazegraph / GraphDB / Stardog | Standard RDF, SPARQL 1.1 and rule/shape models. | No HA write quorums, clusters, Kafka/ES connectors or live virtual SQL graphs. | [Blazegraph/GraphDB](compare/blazegraph-and-graphdb.md), [Stardog](compare/stardog.md) |
-| Property graphs / Neo4j | Directed labeled graphs with edge properties. | No openCypher/GQL or multi-node clusters; RDF 1.2 triple terms and SPARQL replace them. | [Property graphs](compare/property-graphs.md) |
+| Property graphs / Neo4j | Directed labeled graphs with edge properties. | SPARQL replaces openCypher and GQL, and RDF 1.2 triple terms model edge properties. Multi-node clusters have no equivalent. | [Property graphs](compare/property-graphs.md) |
 
 See [Benchmarks](BENCHMARKS.md) for numbers, [known tradeoffs](BENCHMARKS.md#known-tradeoffs)
 where peers lead, [capability status](CAPABILITIES.md#capability-status) for scope and

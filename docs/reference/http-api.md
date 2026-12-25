@@ -20,7 +20,7 @@ pagination live in [API.md](../API.md) and OpenAPI 3.1.
 | `sparkles openapi [--format yaml]` | JSON or YAML | Local CLI | Emits spec without starting a server. |
 
 Operations include `operationId`, `tags`, `x-sparkles-permission` and
-`x-sparkles-pagination`. Permission values: `public`, `any caller`, `signed in`,
+`x-sparkles-pagination`. Permission values are `public`, `any caller`, `signed in`,
 `web session`, dataset roles (`read`, `write`, `admin`) and server roles (`metrics`,
 `federate`, `server-admin`).
 
@@ -46,9 +46,10 @@ Conditional writes honor `If-Match` and `If-None-Match`.
 | `/{ds}/live` | `GET` | `read` | Stream incremental live-query or view updates. |
 | `/{ds}/prefixes` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `write` | Manage namespace prefixes. |
 
-Specs: [SPARQL protocol](../API.md#per-dataset-sparql-protocol-fuseki-compatible),
+See [SPARQL protocol](../API.md#per-dataset-sparql-protocol-fuseki-compatible),
 [stored queries](../API.md#stored-queries),
-[incremental views](../API.md#incremental-views), [GraphQL](../API.md#graphql).
+[incremental views](../API.md#incremental-views) and [GraphQL](../API.md#graphql) for
+media types, parameters and response bodies.
 
 ## Server health, admin, and dataset lifecycle
 
@@ -73,8 +74,9 @@ Long-running routes return a task ID tracked under `/$/tasks`.
 | `/$/views/{ds}`, `/$/views/{ds}/{name}`, `/$/views/{ds}/{name}/rebuild` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage and rebuild incremental views. |
 | `/$/format`, `/$/lint` | `POST` | `any caller` | Format or lint SPARQL and RDF documents. |
 
-Specs: [server](../API.md#server), [datasets admin](../API.md#datasets-admin).
-Operational checks: [startup and shutdown](../operations/README.md#startup-and-shutdown),
+See [server](../API.md#server) and [datasets admin](../API.md#datasets-admin) for
+metrics, task schemas and configuration details. Verify operational checks in
+[startup and shutdown](../operations/README.md#startup-and-shutdown),
 [access control](../server/README.md#graph-and-triple-protections) and
 [test a restore](../operations/README.md#test-a-restore).
 
@@ -89,29 +91,29 @@ Every committed write advances a gap-free commit sequence.
 | `/$/snapshots/{ds}`, `/$/snapshots/{ds}/{name}`, `/$/history/{ds}` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Named snapshots and history retention. |
 | `/$/branches/{ds}`, `/$/branches/{ds}/{name}` | `GET`, `POST`, `PATCH`, `DELETE` | `read` | Manage branches and protection (per-action roles). |
 | `/$/merge/{ds}`, `/$/cherry-pick/{ds}`, `/$/commit-graph/{ds}` | `GET`, `POST` | `read` | Preview/run merges, cherry-picks or inspect DAG. |
-| `/$/change-requests/{ds}`, `…/{id}`, `…/{id}/reviews`, `…/{id}/merge` | `GET`, `POST`, `PATCH` | `read` / branch roles | Change requests, reviews and approved merges. |
+| `/$/change-requests/{ds}`, `/$/change-requests/{ds}/{id}`, `/$/change-requests/{ds}/{id}/reviews`, `/$/change-requests/{ds}/{id}/merge` | `GET`, `POST`, `PATCH` | `read` / branch roles | Change requests, reviews and approved merges. |
 | `/$/backup/{ds}`, `/$/backups-list` | `GET`, `POST` | `admin` / `any caller` | Fuseki-style N-Quads dumps and dump listings. |
-| `/$/backups/{ds}`, `…/{repo}/{backup}`, `…/verify`, `…/restore` | `GET`, `POST`, `DELETE` | `read` / `admin` | Repository backup lifecycle. |
-| `/$/repositories`, `…/{repo}`, `…/test`, `…/verify`, `…/gc`, `…/backups`, `…/locks` | `GET`, `PUT`, `POST`, `DELETE` | `any caller` / `server-admin` | Backup repos, checks, GC and locks (`DELETE …/locks/{id}`). |
-| `/$/backup-policies`, `…/preview`, `…/{policy}`, `…/run`, `…/retention`, `…/runs` | `GET`, `PUT`, `POST`, `DELETE` | `server-admin` | Scheduled backup policies, previews and retention. |
+| `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}`, `/$/backups/{ds}/{repo}/{backup}/verify`, `/$/backups/{ds}/{repo}/{backup}/restore` | `GET`, `POST`, `DELETE` | `read` / `admin` | Repository backup lifecycle. |
+| `/$/repositories`, `/$/repositories/{repo}`, `/$/repositories/{repo}/test`, `/$/repositories/{repo}/verify`, `/$/repositories/{repo}/gc`, `/$/repositories/{repo}/backups`, `/$/repositories/{repo}/locks` | `GET`, `PUT`, `POST`, `DELETE` | `any caller` / `server-admin` | Backup repos, checks, GC and locks (`DELETE /$/repositories/{repo}/locks/{id}`). |
+| `/$/backup-policies`, `/$/backup-policies/preview`, `/$/backup-policies/{policy}`, `/$/backup-policies/{policy}/run`, `/$/backup-policies/{policy}/retention`, `/$/backup-policies/{policy}/runs` | `GET`, `PUT`, `POST`, `DELETE` | `server-admin` | Scheduled backup policies, previews and retention. |
 | `/$/replication/{ds}`, `/$/replication/{ds}/{action}` | `GET`, `POST` | `read` / `server-admin` | Status or `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`. |
 
-Specs: [commits](../API.md#commits), [branches and merges](../API.md#branches-and-merges),
-[snapshots](../API.md#point-in-time-reads-and-snapshots),
-[backup repositories](../API.md#backup-repositories).
+See [commits](../API.md#commits), [branches and merges](../API.md#branches-and-merges),
+[snapshots](../API.md#point-in-time-reads-and-snapshots) and
+[backup repositories](../API.md#backup-repositories) for payloads and error codes.
 
 ## Search, vector, graph, and GeoSPARQL
 
 | Route | Methods | Permission | Purpose |
 |---|---|---|---|
 | `/$/text/{ds}`, `/$/text/{ds}/rebuild`, `/{ds}/text` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | BM25 full-text indexes, rebuilds and search. |
-| `/$/vector/{ds}`, `…/{name}`, `…/rebuild`, `…/reembed`, `…/recall`, `…/projection` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | HNSW indexes, quantization, recall and 2D projections (`read`). |
+| `/$/vector/{ds}`, `/$/vector/{ds}/{name}`, `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/vector/{ds}/{name}/recall`, `/$/vector/{ds}/{name}/projection` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | HNSW indexes, quantization, recall and 2D projections (`read`). |
 | `/$/geo/{ds}`, `/$/geo/{ds}/rebuild`, `/{ds}/geo`, `/$/geo/convert` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / `any caller` | Spatial indexes, bounds queries and geometry conversion. |
-| `/$/algo/{ds}/projections`, `…/{name}`, `/$/algo/{ds}/run` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / by operation | Named projections and graph algorithms. |
+| `/$/algo/{ds}/projections`, `/$/algo/{ds}/projections/{name}`, `/$/algo/{ds}/run` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / by operation | Named projections and graph algorithms. |
 
-SPARQL bindings: [full-text](../API.md#full-text-search),
+SPARQL bindings are documented in [full-text](../API.md#full-text-search),
 [vector](../API.md#vector-similarity), [paths](../API.md#path-search),
-[graph algorithms](../API.md#graph-algorithms), [GeoSPARQL](../API.md#geosparql).
+[graph algorithms](../API.md#graph-algorithms) and [GeoSPARQL](../API.md#geosparql).
 
 ## Reasoning, ontology, SHACL, and ShEx
 
@@ -121,15 +123,16 @@ SPARQL bindings: [full-text](../API.md#full-text-search),
 | `/$/reason/{ds}/explain`, `/$/reason/{ds}/justify`, `/$/reason/{ds}/diff` | `GET`, `POST` | `read` | Explanations, minimal justifications and entailment diffs. |
 | `/$/rdfs/{ds}`, `/$/reason/{ds}/query` | `GET`, `PUT`, `DELETE` | `read` / `admin` | RDFS-on-read and query-time demand reasoning. |
 | `/$/ontology/{ds}`, `/$/ontology/{ds}/axioms`, `/$/ontology/{ds}/entities` | `GET`, `POST` | `read` / `write` | Summaries, axioms, entities, hierarchies, imports, diffs. |
-| `/$/ontology/{ds}/classify`, `…/classification`, `…/auto` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | EL/Horn-SHIQ/DL classification, kept reads and auto runs. |
+| `/$/ontology/{ds}/classify`, `/$/ontology/{ds}/classification`, `/$/ontology/{ds}/auto` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | EL/Horn-SHIQ/DL classification, kept reads and auto runs. |
 | `/$/validation/{ds}` | `GET`, `PUT`, `DELETE` | `read` / `admin` | Write-time SHACL/ShEx guard configuration. |
 | `/{ds}/shacl`, `/{ds}/shex` | `POST` | `read` | On-demand SHACL or ShEx validation. |
 | `/$/forms/{ds}`, `/$/forms/{ds}/check`, `/$/forms/{ds}/save` | `GET`, `POST` | `read` / branch `write` | SHACL editing forms (`read`), draft checks and saves. |
 
-Specs: [ontology](../API.md#ontology),
+See [ontology](../API.md#ontology),
 [reasoning](../API.md#reasoning-status-and-diagnostics),
 [write-time validation](../API.md#write-time-validation),
-[SHACL](../API.md#shacl-validation), [ShEx](../API.md#shex-validation).
+[SHACL](../API.md#shacl-validation) and [ShEx](../API.md#shex-validation) for payload
+details.
 
 ## Authentication, RBAC, MCP, and Ask
 
@@ -137,7 +140,7 @@ Specs: [ontology](../API.md#ontology),
 |---|---|---|---|
 | `/$/auth/config`, `/$/whoami` | `GET` | `public` | Sign-in methods and caller permissions. |
 | `/$/auth/login`, `/$/auth/logout` | `POST` | `public` / `any caller` | Start or end a browser session. |
-| `/$/auth/oidc/login`, `…/callback`, `…/backchannel-logout` | `GET`, `POST` | `public` | OIDC authorization code flow and logout. |
+| `/$/auth/oidc/login`, `/$/auth/oidc/callback`, `/$/auth/oidc/backchannel-logout` | `GET`, `POST` | `public` | OIDC authorization code flow and logout. |
 | `/$/auth/device`, `/$/auth/token`, `/$/auth/cli/authorize` | `POST` | `public` / `web session` | RFC 8628 device flow and CLI tokens. |
 | `/$/auth/tokens`, `/$/auth/tokens/{id}` | `GET`, `POST`, `DELETE` | `signed in` / `server-admin` | Create, list or revoke personal bearer tokens. |
 | `/$/mcp` | `GET`, `POST`, `DELETE` | `any caller` | Streamable HTTP MCP endpoint (JSON-RPC). |
@@ -146,10 +149,10 @@ Specs: [ontology](../API.md#ontology),
 | `/$/asks/{ds}`, `/$/asks/{ds}/{id}/feedback` | `GET`, `POST`, `DELETE` | `read` | List, clear or rate Ask sessions. |
 | `/{ds}/recall`, `/{ds}/memory/brief`, `/$/memory/{ds}`, `/$/memory/{ds}/inbox` | `GET`, `POST` | `read` | Memory recall (`POST`), brief (`POST`), status (`GET`) and inbox (`GET`). |
 
-Configure memory through `/$/settings/{ds}/memory`. Specs:
+Configure memory through `/$/settings/{ds}/memory`. See
 [authentication](../API.md#authentication-and-access-control),
-[MCP server](../API.md#mcp-server),
-[Ask](../API.md#natural-language-questions).
+[MCP server](../API.md#mcp-server) and
+[Ask](../API.md#natural-language-questions) for protocol contracts.
 
 ## Error envelope and status codes
 
@@ -185,7 +188,7 @@ use GraphQL `errors` and JSON-RPC error envelopes:
 | `422` | SHACL/ShEx guard rejection, reasoning overflow or unformattable input. | `reasoning-budget`, `reasoning-rules`. |
 | `429` | Per-client rate limit exceeded. | `Retry-After`, `RateLimit`. |
 | `501` | Feature omitted from build or unsupported on dataset. | |
-| `503` | Cancelled, concurrency cap, failed WAL write or restore active. | `dataset-restoring` (`Retry-After: 5`); admission (`Retry-After: 1`). |
+| `503` | Cancelled, concurrency cap, failed WAL write (writes blocked until restart) or restore active. | `dataset-restoring` (`Retry-After: 5`); admission (`Retry-After: 1`). |
 | `507` | Query budget, dataset quota or free-disk limit exceeded. | Body names budget (for example `outbound-bytes`). |
 | `500` | Unexpected internal error. | |
 

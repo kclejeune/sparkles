@@ -105,17 +105,21 @@ before [network exposure](../USAGE.md#network-exposure); anonymous callers then 
 ```mermaid
 flowchart TD
     req["Incoming request"] --> auth["Authentication"]
+    auth -->|"invalid"| refuse["Refuse (401, 403, or 404)"]
     auth --> grants["Policy and outbound guards"]
     grants --> union["Unioned role and user grants"]
     union --> filter["Graph, branch, and triple protections"]
-    filter --> out{"Outbound SERVICE or LOAD?"}
-    out -->|"yes"| host["Allowlist and private-IP check"]
-    out -->|"no"| data["Dataset snapshot"]
-    host --> data
+    filter -->|"denied"| refuse
+    filter --> data["Dataset snapshot"]
+    data --> out{"Outbound SERVICE or LOAD?"}
+    out -->|"yes"| fed["federate grant and private-IP check"]
+    fed -->|"denied"| refuse
+    fed -->|"allowed"| remote["Remote endpoint"]
 ```
 
-Each request clears identity, unioned grants and protection rules before reaching data.
-Outbound `SERVICE` and `LOAD` calls pass a separate host and private-address policy.
+Requests pass authentication, unioned grants, and protection rules before reaching a
+snapshot; outbound `SERVICE` and `LOAD` calls additionally pass the `federate` grant
+and host or private-IP checks before contacting a remote endpoint.
 
 ### Authentication, sessions, and transport
 
@@ -199,9 +203,9 @@ charge the calling query, and cancellation and deadlines apply throughout. Provi
 cannot account for work or retained state refuse the read; a timeout or cancellation token
 alone keeps the ordinary query path. Unrestricted reads need no permission view.
 
-Direct snapshot consumers using `GraphAccess::masked_controlled` pass an explicit
-`Preparation`, retain reservations and must apply the bound
-[graph policy](../ARCHITECTURE.md#engine-enforced-access-control).
+`GraphAccess::masked_controlled` accepts an explicit `Preparation`. The returned view
+retains the reservations, bound [graph policy](../ARCHITECTURE.md#engine-enforced-access-control)
+and triple mask. Consumers reading the snapshot directly must apply the graph policy.
 [SHACL forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
 use the same controls for physical reads.
 

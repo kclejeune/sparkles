@@ -35,8 +35,8 @@ flowchart TD
 ### Deployment
 
 - [NixOS](../USAGE.md#deploying-on-nixos) configures `services.sparkles` under systemd; [Home Manager](../USAGE.md#home-manager) configures `programs.sparkles` for CLI and agent hooks.
-- [Server distributions](../DEVELOPMENT.md#server-artifact-candidates) ship the CLI, embedded UI, man pages, completions, OpenAPI, license notices and Sigstore bundles.
-- [Docker and Compose](../USAGE.md#docker) run an unprivileged image bound to loopback by default.
+- [Server distributions](../DEVELOPMENT.md#server-artifact-candidates) include the CLI, embedded UI, man pages, completions, OpenAPI and license notices. Signed release files carry a separate Sigstore bundle.
+- [Docker and Compose](../USAGE.md#docker) ship an unprivileged image where the `Dockerfile` binds `0.0.0.0` inside the container while Compose publishes on host loopback by default.
 - [Kubernetes Helm](../USAGE.md#kubernetes-helm) deploys a single-replica StatefulSet once image and auth values are supplied.
 - [Source builds](../DEVELOPMENT.md#building-from-source) compile the single binary with selected Cargo features.
 
@@ -55,9 +55,12 @@ curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 - **HTTP `503`:** server or `books` is not ready; body gives `status` and `state`.
 - **HTTP `404`:** dataset is unknown or caller lacks a grant.
 
-A server-wide `503` occurs during startup, shutdown, or after any dataset fails to open.
-Dataset `503` occurs while opening, after open failure, or when a replica is paused,
-unconnected or past lag limit.
+A `503` on `/$/ready/books` can have a cause outside that dataset: incomplete startup,
+shutdown, or another dataset that failed to open.
+
+Both `/$/ready` and `/$/ready/{ds}` return `503` while a dataset is opening, after it
+failed to open, or while a replica is paused, has not reached its primary, or exceeds its
+lag limit.
 
 A failed dataset still leaves other datasets serving traffic. To ignore failed datasets
 in server-wide readiness while keeping their own routes at `503`, pass
@@ -76,10 +79,12 @@ finish. Inspect commit history before retrying interrupted writes. See
 
 ### Settings and notifications
 
-Locked server-wide defaults load from a settings file; dataset [settings](../API.md#settings)
-update at `/$/settings/{ds}/{kind}` with `If-Match`. Declared prefixes supply completion
-across CLI, language server and web UI, and data loads cannot overwrite them
-([declared prefixes](../USAGE.md#declared-prefixes)).
+`serve --settings FILE` sets defaults for every dataset and can lock them against dataset
+edits. Dataset [settings](../API.md#settings) update at `/$/settings/{ds}/{kind}` with
+`If-Match`. Declared prefixes supply completion across CLI, language server and web UI,
+and data loads cannot overwrite them ([declared prefixes](../USAGE.md#declared-prefixes)).
+
+Global model providers and budgets are managed through the CLI or Server Models UI.
 
 ```sh
 sparkles settings --global show
@@ -115,6 +120,9 @@ flowchart TD
     overflow -->|"yes"| spill["Encrypted or plain disk spill (or 507)"]
     overflow -->|"no"| exec["In-memory execution"]
 ```
+
+Memory profiles divide available memory between caches and the shared query pool, with
+queries spilling to disk or returning `507` once they exceed their budget.
 
 | Symptom | Check |
 |---|---|
@@ -155,7 +163,7 @@ under `sparkles::audit`.
 Local or S3 repositories store deduplicated, commit-pinned backups pairing a manifest with
 referenced blobs; manifests alone cannot restore.
 [Repository encryption](../USAGE.md#encrypted-repositories) is optional and requires an
-independent recovery key.
+independent recovery key; keep a separate copy and test it.
 
 | Task | Command or route |
 |---|---|
@@ -203,7 +211,8 @@ Never run offline backup creation on a directory held by a live server.
    ```
 
 In production recoveries, run application queries and required historical reads before
-switching traffic, and keep the original store if any check fails
+switching traffic. Account for writes made after the capture when choosing a rollback
+point, and leave the original dataset in place if any check fails
 ([backups](../USAGE.md#backup-repositories), [integrity](../USAGE.md#checking-a-database)).
 The [catalog recovery check](../benchmarks/recovery/README.md#catalog-recovery) covers
 stopped catalogs with pinned history, changed grants, search indexes and paused jobs.
@@ -212,9 +221,9 @@ stopped catalogs with pinned history, changed grants, search indexes and paused 
 
 A dataset backup covers one branch (default `main`). Whole-server backups
 [omit other branches](../specs/F09-branches-and-merges.md#branch-aware-backups) even with
-history enabled; capture each branch individually and verify with `--level restore` before
-deleting its source. Restoring a non-`main` branch creates a dataset without `main`'s job
-settings, queue or deliveries.
+history enabled; capture each branch with `backup create --branch NAME` and verify with
+`--level restore` before deleting its source. Restoring a non-`main` branch creates a
+dataset without the job settings, queue or deliveries of the main branch.
 
 Backups keep the current generation and omit older generations, snapshots and retention
 policies unless `--include-history` (`includeHistory`) is set for a persistent `main`
@@ -283,28 +292,32 @@ original `Sparkles-Dataset-Id` with `minCommit` detect commits absent from the f
 
 ```mermaid
 flowchart TD
-    check["Inspect formats and test restore"] --> compat["sparkles migrate --check"]
+    check["Test restore on current build"] --> compat["migrate --check (new build)"]
     compat -->|"supported"| migrate["sparkles migrate --keep-old"]
-    compat -->|"unsupported"| reload["Dump and reload fresh store"]
+    compat -->|"unsupported"| reload["Dump (compatible build) and reload"]
     migrate --> verify{"Checks and readiness pass?"}
     verify -->|"yes"| serve["Resume writes"]
     verify -->|"no"| rollback["Preserve previous copy and roll back"]
 ```
 
-1. Inspect `formats` in `GET /$/server` and [test a restore](#test-a-restore) on the current build.
-2. Stop all database processes and check migration compatibility (unsupported formats need dump and reload):
+Upgrades verify a restore on the current build, test compatibility with the new build,
+migrate with a preserved copy, and fall back to dumping or rolling back on the compatible
+build when needed.
+
+1. Inspect `formats` in `GET /$/server` and [test a restore](#test-a-restore) on the current build, keeping the build and its data together.
+2. Stop all database processes and check migration compatibility on the new build. Unsupported formats require dumping with the compatible build and reloading into a fresh database.
 
    ```sh
    sparkles migrate --loc db --check
    ```
 
-3. Migrate while preserving the previous directory copy, keeping writes paused until integrity, readiness and application checks pass:
+3. Migrate while preserving the previous directory copy, keeping writes paused until integrity, readiness and application checks pass.
 
    ```sh
    sparkles migrate --loc db --keep-old
    ```
 
-4. On failure, keep both copies and roll back to the verified pre-upgrade copy. Resolve interrupted migrations via [migration recovery](../USAGE.md#upgrading-databases) before restoring or moving directories.
+4. If verification fails, preserve both copies and roll back using the compatible build with a verified pre-upgrade copy. Resolve interrupted migrations via [migration recovery](../USAGE.md#upgrading-databases) before restoring or moving directories.
 
 ### Interrupted dataset deletes
 

@@ -60,12 +60,17 @@ Readers and term streams are single-use unless a replay staging budget is config
   covers all 26 `Dataset` handles, `TxnWorker` transactions, bulk loads, patches, clones
   and backups. [Release builds](../DEVELOPMENT.md#releases) target x64 and arm64 on Linux,
   macOS and Windows, plus Alpine for Python and Node.js.
-- **Mappings:** Rust, Python, JVM and Node.js execute R2RML, RML and YARRRML mappings with
-  cancellation and deadlines; SQLite and Parquet sources stay off by default.
-- **Ontology and classification:** Python, Node.js and JVM expose ontology JSON
-  ([API.md](../API.md#ontology)) as frozen `Axiom` objects, commit-pinned pages and
-  transactional `OntModel` views. All four native bindings expose kept-classification
-  selectors ([OWL 2](../reasoning/owl-classification.md#owl-2-ontologies)).
+- **Mappings (Python and Rust):** `run_mapping` / `mappings.run` in Python and
+  `run_mapping_with` / `StoredMappings::run` in Rust execute R2RML, RML and YARRRML
+  mappings with cancellation and deadlines.
+- **Mappings (JVM and Node.js):** `mappings()` on the JVM and `mappings` in Node.js run
+  the same mapping formats; SQLite and Parquet sources stay off by default.
+- **Ontology (Python and Node.js):** Python `Dataset.ontology` returns frozen hashable
+  `Axiom` objects, and Node.js `dataset.ontology` returns commit-pinned pages of ontology
+  JSON ([API.md](../API.md#ontology)).
+- **Ontology (JVM and classification):** `DatasetGraphSparkles.ontology()` returns
+  transactional `SparklesOnt.model` (`OntModel`) views. All four native bindings expose
+  kept-classification selectors ([OWL 2](../reasoning/owl-classification.md#owl-2-ontologies)).
 - **Agent memory and errors:** Embedded agent memory runs through transport-free
   `AgentMemory` in the `sparkles` crate so Python and Node.js avoid depending on
   `sparkles-mcp`. Every binding maps errors through `ErrorCategory`.

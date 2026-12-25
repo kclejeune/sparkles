@@ -23,8 +23,9 @@ memory assertion and import JSON receipts report `target` and `branch`.
 
 `load --format ttl -` reads Turtle from stdin and `patch --format binary -` reads RDF
 Thrift; both accept `--receipt jsonl` locally and remotely. Remote stdin is single-use
-unless `--replay-stdin` stages it for retries
-([loading RDF](../USAGE.md#load-and-query-rdf)).
+unless `--replay-stdin` stages it for retries (see
+[loading RDF](../USAGE.md#load-and-query-rdf) for compression, `--max-stage-bytes` and
+transaction boundaries).
 
 | Target mode | Flags and environment | Ownership and locking |
 |---|---|---|
@@ -49,8 +50,8 @@ store or run `serve`. File-only and remote commands (`auth`, `check`, `fmt`, `li
 | `--derived-table-cache-mb N` | `256` (`small`: `64`) | Retained demand-reasoning table budget in MiB. |
 | `--history-cache-mb N` | `512` (`small`: `128`) | Past-state cache in MiB for point-in-time reads. |
 | `--vector-memory-mb N` | `4096` | Per-generation packed vector and HNSW limit in MiB. |
-| `--service-cache-mb N` | `64` (`small`: `16`) | `SERVICE <cache:...>` budget; TTL `3600` s, disk `256` MiB. |
-| `--algo-threads N` | `0` (half cores) | Graph-algorithm pool; max per call `4`, cache `256` MiB. |
+| `--service-cache-mb N` | `64` (`small`: `16`) | `SERVICE <cache:...>` budget; `--service-cache-ttl` `3600` s, `--service-cache-disk-mb` `256` MiB. |
+| `--algo-threads N` | `0` (half cores) | Graph-algorithm pool; `--algo-max-threads-per-call` `4`, `--algo-cache-mb` `256`. |
 | `--union-default-graph` | off | Treats the default graph as the union of named graphs. |
 | `--aggregate-errors MODE` | `jena` | Aggregate error mode (`jena`, `sparkles`, `spec`). |
 | `--branch NAME` | `main` | Branch for `query`, `update`, `load`, `dump`, `log`, `diff`, `snapshot`, `compact`, `stats`, `clone`, `backup create`. |
@@ -115,7 +116,7 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 | `history` | Query change log across a commit range. | `--loc PATH`, `--from`, `--to`, `--op add\|remove`, `--limit 100`. | Local lock. |
 | `clone` | Copy database with a fresh identity. | `--loc`, `--to DIR`, `--branch`, `--mode auto\|link\|rebuild`, `--inferences copy\|drop`. | Local lock on source. |
 | `git` | `export`, `import`, `write-tree`, `verify` Git trees. | `--loc PATH` (or `--dir PATH` for `verify`). | Local lock; read-only on `verify`. |
-| `backup` | N-Quads dumps or repo backups (`create`, `list`, `show`, `restore`, `verify`, `delete`). | `--backup-config FILE` (`SPARKLES_BACKUP_CONFIG`), `--compress zstd`. | Local lock and repo lock. |
+| `backup` | N-Quads dumps (`--loc --out`) or repo backups (`create`, `list`, `show`, `restore`, `verify`, `delete`). | `--backup-config FILE` (`SPARKLES_BACKUP_CONFIG`), `--compress zstd`. | Local lock and repo lock. |
 | `repo` | Administer backup repos (`add`, `key`, `list`, `show`, `test`, `verify`, `remove`, `gc`, `locks`). | `--backup-config FILE` (`SPARKLES_BACKUP_CONFIG`). | Repo lock on mutating ops. |
 
 ## Ontologies, reasoning, validation, and search
@@ -142,7 +143,7 @@ non-conformant IRIs common in legacy biomedical ontologies.
 |---|---|---|---|
 | `mcp` | Serve MCP over stdio or bridge to `/$/mcp`. | `--loc [NAME=]PATH`, `--data FILE...`, or `--url URL` (`--token`). | Local lock on `--loc` only. |
 | `ask` | Ground, draft, check, run and summarize SPARQL from questions. | `--loc` or `--data FILE...`, `DATASET`, `QUESTION` (`--questions FILE`). | Local lock on `--loc` only. |
-| `ingest` | Convert Markdown, HTML and PDF to review-branch claims or draft mappings. | `--loc`, `DATASET`, `FILES...`, `--mode branch\|preview\|auto\|claims`. | Write lock. |
+| `ingest` | Convert Markdown, HTML and PDF to proposed facts on a review branch (`branch`, `claims`), or draft CSV/TSV mappings. | `--loc`, `DATASET`, `FILES...`, `--mode branch\|preview\|auto\|claims`. | Write lock. |
 | `memory` | Import, sync, brief, recall, assert, query and review agent memory. | `--server --dataset` (`SPARKLES_MEMORY_DATASET`) or `--loc`; `sync --watch`. | HTTP or local lock. |
 | `graphrag` | Build/refresh GraphRAG community reports and print status. | `--loc` or `--server --dataset`. | Write lock or HTTP. |
 | `models` | Pull, list, verify or remove Hugging Face model snapshots. | `--dir` (`SPARKLES_MODELS_DIR`), `--manifest`, `--hub-token-file` (`HF_TOKEN`). | Model store dir; no DB lock. |
