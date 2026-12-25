@@ -225,7 +225,7 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     );
     assert_eq!(o.status.code(), Some(2));
 
-    let o = run(dir, &["load", "--loc", "db", "lib.ttl"]);
+    let o = run(dir, &["load", "--create", "--loc", "db", "lib.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(json(&with(&["dump", "--loc", "db"], &frame)), framed);
     let o = run(
