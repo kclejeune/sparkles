@@ -341,8 +341,12 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   private names: string[] = [];
   /** the position of each variable name, shared by the rows when there are many names */
   private index?: Map<string, number>;
-  /** the next batch, requested once half of the current one has been consumed */
+  /** the second batch, requested once half of the first one has been consumed */
   private prefetched?: Promise<T[] | null>;
+  /** the batch after the last decoded one, still in its wire form */
+  private ahead?: Promise<NativeBatch | null>;
+  /** the caller has read past the first batch, so it is taken to read the result on */
+  private reading = false;
   private exhausted = false;
   /** the native side freed the rows with the last batch, so closing needs no native call */
   private drained = false;
@@ -377,16 +381,30 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   [Symbol.asyncIterator]() {
     return this;
   }
+  private request() {
+    return this.handle.nextBatch(
+      this.options.batchSize ?? defaults.batchSize,
+      this.options.batchBytes ?? defaults.batchBytes,
+    );
+  }
+  /**
+   * Have the engine compute the next batch while this one is decoded and consumed. Only
+   * its wire form is held, at most `batchBytes`, and the result has a single request in
+   * flight. A caller that stops within the first batch never causes a third one.
+   */
+  private readAhead() {
+    this.ahead = this.request();
+    this.ahead.catch(() => {});
+  }
   /** Pull and decode one batch, or `null` once the cursor is drained. */
   private async fetch(): Promise<T[] | null> {
-    const value =
-      this.handle.takeFirst() ??
-      (await this.handle.nextBatch(
-        this.options.batchSize ?? defaults.batchSize,
-        this.options.batchBytes ?? defaults.batchBytes,
-      ));
+    const pending = this.ahead;
+    this.ahead = undefined;
+    const value = this.handle.takeFirst() ?? (await (pending ?? this.request()));
     if (this.closed) return null;
-    return value ? this.decode(value) : this.end();
+    if (!value) return this.end();
+    if (this.reading && !(value.data[3] & 1)) this.readAhead();
+    return this.decode(value);
   }
   private end(): null {
     this.drained = true;
@@ -411,7 +429,8 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     // of earlier lexical forms. Bound a shared slab by the whole live dictionary.
     this.dictionaryUnits += text.length;
     const slabRows = this.options.factory || this.dictionaryUnits > 65536 ? 1 : 32;
-    const getter = detachedCells(text, data, this.options.factory, this.dictionary);
+    const dictionary = this.dictionary;
+    const getter = detachedCells(text, data, this.options.factory, dictionary);
     const out: T[] = new Array(rows);
     let cell = 4 + 4 * entries;
     // Only detached getters escape. Small slabs bound unrelated retention
@@ -422,7 +441,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       for (let i = 0; i < count; i++, r++) {
         for (let col = 0; col < width; col++) {
           const id = data[cell++];
-          if (id) cells[i * width + col] = getter(id);
+          if (id) cells[i * width + col] = dictionary[id] ?? getter(id);
         }
         out[r] = new LazyBindings(this.names, cells, readCell, i * width, this.index) as T;
       }
@@ -440,10 +459,11 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       this.batch = [];
       this.position = 0;
     }
-    // Once half of the batch has been consumed, ask for the next one, so that it is
-    // computed while the caller works through the rest.
+    // Once half of the first batch has been consumed, ask for the next one, so that it is
+    // computed while the caller works through the rest. Later ones are read ahead.
     if (
       !this.prefetched &&
+      !this.ahead &&
       !this.exhausted &&
       this.batch.length - this.position <= this.batchLength / 2
     ) {
@@ -499,6 +519,10 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
         await this.close();
         return { done: true, value: undefined } as IteratorResult<T>;
       }
+      if (this.batchLength > 0) {
+        this.reading = true;
+        if (!this.exhausted && !this.ahead) this.readAhead();
+      }
       this.batch = batch;
       this.position = 0;
       this.batchLength = batch.length;
@@ -516,6 +540,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     this.batch = [];
     this.position = 0;
     this.prefetched = undefined;
+    this.ahead = undefined;
     this.options.signal?.removeEventListener('abort', this.abort);
     try {
       if (!this.drained) await this.handle.close();
@@ -2099,14 +2124,23 @@ const ABORTED = Symbol('aborted');
 const WORKER_ENDED = Symbol('worker ended');
 type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
 
+/** the longest batch text, in UTF-16 units, that a term may keep alive */
+const PINNED_UNITS = 256;
 // Sliced V8 strings can retain the entire dictionary. Decode independent ranges
-// from the UTF-16 backing copy once per entry, including nested triple terms.
+// from a backing copy once per entry, including nested triple terms. Text that is all
+// ASCII, as most is, gives strings of one byte per character. The text of a point lookup
+// is shorter than the copy is worth, so its terms are slices that may retain it.
 function detachedCells(
   text: string,
   data: Uint32Array,
   f?: RDF.DataFactory,
   cache?: (() => RDF.Term)[],
 ) {
+  if (text.length <= PINNED_UNITS) return wireCells((a, b) => text.slice(a, b), data, f, cache);
+  if (Buffer.byteLength(text) === text.length) {
+    const ascii = Buffer.from(text, 'latin1');
+    return wireCells((a, b) => ascii.toString('latin1', a, b), data, f, cache);
+  }
   const bytes = Buffer.from(text, 'utf16le');
   return wireCells((a, b) => bytes.toString('utf16le', 2 * a, 2 * b), data, f, cache);
 }

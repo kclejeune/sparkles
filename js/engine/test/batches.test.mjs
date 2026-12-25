@@ -146,3 +146,76 @@ test('a match runs inline in memory and on the pool on disk, with the same answe
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a result is read one batch ahead from its second batch on', async () => {
+  const ds = Dataset.memory();
+  try {
+    const rows = Array.from({ length: 30 }, (_, i) => i);
+    await ds.addAll(rows.map((i) => f.quad(ex(`r${i}`), ex('p'), f.literal(`${i} é`))));
+    const text = 'SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?s';
+    for (const execution of ['eager', 'streaming']) {
+      const open = async () => {
+        const result = await ds.select(text, { execution, batchSize: 4 });
+        const request = result.request;
+        const seen = { requests: 0, open: 0, most: 0 };
+        result.request = function () {
+          seen.requests++;
+          seen.most = Math.max(seen.most, ++seen.open);
+          return request.call(this).finally(() => seen.open--);
+        };
+        return { result, seen };
+      };
+      const whole = await open();
+      const values = (await whole.result.toArray()).map((b) => b.get('o').value);
+      const want = rows.map((i) => [`r${i}`, `${i} é`]).sort(([a], [b]) => (a < b ? -1 : 1));
+      assert.deepEqual(
+        values,
+        want.map(([, o]) => o),
+      );
+      assert.equal(whole.seen.most, 1);
+
+      // The first batch came with the result. Half of it asks for the second, and no
+      // third is asked for until the caller has reached the second.
+      const early = await open();
+      const first = early.seen.requests;
+      for (let i = 0; i < 4; i++) await early.result.next();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const second = early.seen.requests;
+      assert.ok(second - first <= 2);
+      await early.result.next();
+      assert.equal(early.seen.requests, second + 1);
+      await early.result.close();
+      assert.equal((await early.result.next()).done, true);
+
+      const aborted = new AbortController();
+      const reason = new Error('stop');
+      const stopped = await ds.select(text, { execution, batchSize: 4, signal: aborted.signal });
+      for (let i = 0; i < 5; i++) await stopped.next();
+      aborted.abort(reason);
+      await assert.rejects(stopped.next(), (e) => e === reason);
+    }
+  } finally {
+    await ds.close();
+  }
+});
+
+test('terms survive batches of plain text, other scripts and few characters', async () => {
+  const ds = Dataset.memory();
+  try {
+    const values = ['', 'a', 'é', '𐐀', '\u0000', 'x'.repeat(300), 'é'.repeat(300), 'ÿ', '日本'];
+    await ds.addAll(values.map((v, i) => f.quad(ex(`t${i}`), ex('p'), f.literal(v))));
+    for (const batchSize of [1, 2, 100]) {
+      const got = new Map();
+      const query = 'SELECT ?s ?o WHERE { ?s ?p ?o }';
+      for await (const row of await ds.select(query, { batchSize }))
+        got.set(row.get('s').value, row.get('o').value);
+      values.forEach((v, i) => assert.equal(got.get(ex(`t${i}`).value), v));
+    }
+    for (const [i, v] of values.entries()) {
+      const [q] = await ds.match(ex(`t${i}`)).toArray();
+      assert.equal(q.object.value, v);
+    }
+  } finally {
+    await ds.close();
+  }
+});

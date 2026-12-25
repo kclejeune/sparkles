@@ -33,7 +33,13 @@ const MAX_HANDLES = 1 << 16;
  */
 export class TermCache {
   private iris = new Map<string, number>();
-  private literals = new Map<string, number>();
+  /** typed literals by datatype and then by lexical form, so that a probe builds no key */
+  private typed = new Map<string, Map<string, number>>();
+  /** the lexical forms of the datatype used last, usually `xsd:string` */
+  private typedLast: Map<string, number> | undefined;
+  private typedLastIri = '';
+  /** language-tagged literals by lexical form, tag and direction */
+  private tagged = new Map<string, number>();
   private defaultGraph = 0;
   private next = 1;
   // Count UTF-16 units as well as handles so a stream of wide literals cannot
@@ -164,7 +170,10 @@ export class TermCache {
   /** Start over, after the addon rejected a request and dropped its own table. */
   forget() {
     this.iris.clear();
-    this.literals.clear();
+    this.typed.clear();
+    this.typedLast = undefined;
+    this.typedLastIri = '';
+    this.tagged.clear();
     this.defaultGraph = 0;
     this.next = 1;
     this.retainedUnits = 0;
@@ -210,6 +219,31 @@ export class TermCache {
     return e;
   }
 
+  /** A literal without a language, with its datatype by IRI alone, as `encodeTerm` reads it. */
+  private typedLiteral(value: string, datatype: string): number {
+    if (typeof datatype !== 'string') throw new TypeError('Expected an RDF/JS term');
+    let values = this.typedLastIri === datatype ? this.typedLast : this.typed.get(datatype);
+    const known = values?.get(value);
+    if (known !== undefined) {
+      this.typedLast = values;
+      this.typedLastIri = datatype;
+      return (known | HANDLE_BIT) >>> 0;
+    }
+    const c = this.iri(datatype);
+    const a = this.add(value);
+    const b = this.units;
+    // a datatype's own map is made, and its key counted, only with a literal to keep
+    const h = this.handle(values ? value.length : value.length + datatype.length);
+    const e = this.entry(TYPED, h, a, b, c);
+    if (h) {
+      if (!values) this.typed.set(datatype, (values = new Map()));
+      values.set(value, h);
+      this.typedLast = values;
+      this.typedLastIri = datatype;
+    }
+    return e;
+  }
+
   private cell(term: RDF.Term | null | undefined): number {
     if (!term || typeof term.value !== 'string') throw new TypeError('Expected an RDF/JS term');
     switch (term.termType) {
@@ -218,36 +252,24 @@ export class TermCache {
       case 'Literal': {
         const language = term.language;
         const direction = (term as { direction?: string }).direction ?? '';
-        const key = language
-          ? term.value + '\u0000@' + language + '\u0000' + direction
-          : term.value + '\u0000' + (term.datatype?.value ?? XSD_STRING);
-        const known = this.literals.get(key);
-        if (known !== undefined) return (known | HANDLE_BIT) >>> 0;
-        let kind = TYPED;
-        let c: number;
-        let a: number;
-        let b: number;
-        if (language) {
-          if (direction === '') kind = LANG;
-          else if (direction === 'ltr') kind = LANG_LTR;
-          else if (direction === 'rtl') kind = LANG_RTL;
-          else throw new InvalidInputError('invalid literal direction');
-          a = this.add(term.value);
-          b = this.units;
-          this.add(language);
-          c = this.units;
-        } else {
+        if (!language) {
           if (direction) throw new InvalidInputError('direction requires a language');
-          // the datatype by its IRI alone, as `encodeTerm` reads it
-          const datatype = term.datatype?.value ?? XSD_STRING;
-          if (typeof datatype !== 'string') throw new TypeError('Expected an RDF/JS term');
-          c = this.iri(datatype);
-          a = this.add(term.value);
-          b = this.units;
+          return this.typedLiteral(term.value, term.datatype?.value ?? XSD_STRING);
         }
+        const key = term.value + '\u0000@' + language + '\u0000' + direction;
+        const known = this.tagged.get(key);
+        if (known !== undefined) return (known | HANDLE_BIT) >>> 0;
+        let kind: number;
+        if (direction === '') kind = LANG;
+        else if (direction === 'ltr') kind = LANG_LTR;
+        else if (direction === 'rtl') kind = LANG_RTL;
+        else throw new InvalidInputError('invalid literal direction');
+        const a = this.add(term.value);
+        const b = this.units;
+        this.add(language);
         const h = this.handle(key.length);
-        const e = this.entry(kind, h, a, b, c);
-        if (h) this.literals.set(key, h);
+        const e = this.entry(kind, h, a, b, this.units);
+        if (h) this.tagged.set(key, h);
         return e;
       }
       case 'BlankNode': {

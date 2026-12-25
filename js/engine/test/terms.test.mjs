@@ -371,3 +371,28 @@ test('hasAll stays correct with more distinct terms than the table keeps', async
   assert.equal(await ds.has(quads[69998]), true);
   assert.equal(await ds.has(quads[69999]), false);
 });
+
+test('literals that share a lexical form keep numbers of their own', async () => {
+  const ds = Dataset.memory();
+  try {
+    const object = [
+      f.literal('1'),
+      f.literal('1', n('int')),
+      f.literal('1', n('other')),
+      f.literal('1', 'en'),
+      f.literal('1', 'de'),
+      f.literal('1', { language: 'en', direction: 'ltr' }),
+      f.literal('1', { language: 'en', direction: 'rtl' }),
+      n('1'),
+    ];
+    const quads = object.map((o) => f.quad(n('s'), n('p'), o));
+    for (let i = 0; i < quads.length; i++) {
+      await ds.add(quads[i]);
+      // twice, since the second request sends the terms by number
+      for (let round = 0; round < 2; round++)
+        for (let j = 0; j < quads.length; j++) assert.equal(await ds.has(quads[j]), j <= i);
+    }
+  } finally {
+    await ds.close();
+  }
+});
