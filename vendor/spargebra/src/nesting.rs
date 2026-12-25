@@ -329,6 +329,8 @@ impl<'a> Scanner<'a> {
                 self.operator(1, false, true)?;
             }
             b'^' if self.starts_with(b"^^") => {
+                // the datatype that follows ends the term
+                self.literal_goes_on();
                 self.i += 2;
                 self.operand();
             }
@@ -370,6 +372,8 @@ impl<'a> Scanner<'a> {
                     self.i += 1;
                 }
                 self.operand();
+                self.literal_goes_on();
+                self.term();
             }
             b'0'..=b'9' => {
                 self.number();
@@ -515,6 +519,16 @@ impl<'a> Scanner<'a> {
                 Place::Predicate => Place::Object,
                 place => place,
             };
+        }
+    }
+
+    /// A `^^` or a language tag: the string before it did not end its term. That matters for
+    /// a subject, after which the scan expects a predicate.
+    fn literal_goes_on(&mut self) {
+        let after_subject = |top: &&mut Level| top.place == Place::Path;
+        if let Some(top) = self.triples().filter(after_subject) {
+            top.place = Place::Subject;
+            top.parts.start = top.parts.start.saturating_sub(top.parts.subject);
         }
     }
 

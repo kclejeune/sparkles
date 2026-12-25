@@ -45,24 +45,34 @@ fn a_path_repeated_for_each_object_is_admitted_before_it_is_parsed() {
         let objects: Vec<_> = (0..n).map(|i: usize| i.to_string()).collect();
         objects.join(", ")
     };
-    // RAND() makes the engine refuse the query once it is parsed, so that none runs.
-    let text = format!(
-        "PREFIX l: <urn:{}/> CONSTRUCT {{ ?resource l:p 1 }} \
-         WHERE {{ ?resource {} {} . BIND(RAND() AS ?r) }}",
-        "n".repeat(500),
-        path(300),
-        objects(300)
-    );
     let budget = 32 << 20;
-    let (error, measured) = refusal(&text, None);
-    assert!(
-        error.to_string().contains("deterministic CONSTRUCT"),
-        "{error:?}"
-    );
-    assert!(measured.peak > budget, "{} bytes", measured.peak);
-    let (error, measured) = refusal(&text, Some(budget as u64));
-    assert!(matches!(error, Error::BudgetExceeded(_)), "{error:?}");
-    assert!(measured.peak < 4 << 20, "{} bytes", measured.peak);
+    // the datatype or the language tag of a subject is not the predicate
+    for subject in ["?resource", "\"x\"^^<urn:type>", "\"x\"@en"] {
+        // RAND() makes the engine refuse the query once it is parsed, so that none runs.
+        let text = format!(
+            "PREFIX l: <urn:{}/> CONSTRUCT {{ ?resource l:p 1 }} \
+             WHERE {{ {subject} {} {} . BIND(RAND() AS ?r) }}",
+            "n".repeat(500),
+            path(300),
+            objects(300)
+        );
+        let (error, measured) = refusal(&text, None);
+        assert!(
+            error.to_string().contains("deterministic CONSTRUCT"),
+            "{subject}: {error:?}"
+        );
+        assert!(measured.peak > budget, "{subject}: {} bytes", measured.peak);
+        let (error, measured) = refusal(&text, Some(budget as u64));
+        assert!(
+            matches!(error, Error::BudgetExceeded(_)),
+            "{subject}: {error:?}"
+        );
+        assert!(
+            measured.peak < 4 << 20,
+            "{subject}: {} bytes",
+            measured.peak
+        );
+    }
 }
 
 /// A malformed text that nests deeper than the parser goes is refused with bounded scratch

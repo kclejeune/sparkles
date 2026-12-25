@@ -378,6 +378,8 @@ fn objects_of_a_property_path_are_refused_not_overflowed() {
             ("in a collection", "ASK { ?a ?b (1 [ <urn:p>* $ ]) }"),
             ("with a blank node subject", "ASK { [ ?a ?b ] <urn:p>* $ }"),
             ("with a collection subject", "ASK { (1 2) <urn:p>* $ }"),
+            ("with a typed subject", "ASK { \"x\"^^<urn:t> <urn:p>* $ }"),
+            ("with a tagged subject", "ASK { \"x\"@en <urn:p>* $ }"),
             ("with a comment", "ASK { ?s <urn:p># , . ;\n* $ }"),
         ] {
             let list = format!("1{}", rep(" , 1", 100_000));
@@ -412,6 +414,15 @@ fn repeated_parts_of_triples_are_counted() {
         ("[ <p> 1, 2 ] <q> 3, 4", 4),
         ("(1 2 3) <q> 3, 4", 2),
         ("<<( <s> <p> <o> )>> <q> 1, 2", 6),
+        // a datatype or a language tag belongs to the literal before it
+        ("\"x\"^^<t> <p>|<q> 1, 2, 3", 12),
+        ("'x' ^^ x:t <p>|<q> 1, 2, 3", 12),
+        ("\"\"\"x\"\"\"@en-GB <p>|<q> 1, 2, 3", 10),
+        ("'x' @en--ltr <p>|<q> 1, 2, 3", 10),
+        ("\"x\"^^<t> <p> 1 ; <q> 2, 3", 7),
+        ("?s <p>|<q> \"x\"^^<t>, 'y'@en, 3", 8),
+        ("<<( \"x\"^^<t> <p> <o> )>> <q> 1, 2", 8),
+        ("?s <p> \"x\"^^<t> ~ <r>", 5),
         // a reifier copies its triple
         ("?s <p> 1 ~ <r> ~ <t>", 6),
         ("?s <p> 1, 2 {| <q> 3 |}", 5),
