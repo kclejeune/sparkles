@@ -14,7 +14,8 @@ use super::reader::{
     exists_term, iri, iri_arg, local_name, parse, parse_iri,
 };
 use super::render::{self, Prefixes, Terms};
-use super::span::{Renditions, SpanCheck, check_span, parse_span};
+use super::span::{Renditions, SpanCheck, check_span};
+use super::stored::StoredTerms;
 use super::write_helpers::{
     check_if_head, dry_run_options, elapsed_ms, number, preview_json, restricted_validation_failed,
     validate_dry_run_changes, validation_json,
@@ -42,8 +43,12 @@ pub const MAX_KEY_CHARS: usize = 128;
 const MAX_LOOKUPS: usize = 2000;
 /// Unknown IRIs that get suggestions from the steps of `link_entities`.
 const MAX_SUGGESTED: usize = 20;
-/// Old values one call reads for `mode: "replace"`.
+/// Old values one query reads for `mode: "replace"`, and citations of a source one call
+/// reads for `retractStale`. A call that needs more is refused, since a plan made from
+/// part of them would leave old values behind or retract a fact that still has support.
 const MAX_OLD_VALUES: usize = 10_000;
+/// Renditions of one source that `retractStale` reads.
+const MAX_RENDITIONS: usize = 1000;
 /// Candidates per new entity in the duplicate check.
 const DUPLICATE_K: usize = 5;
 
@@ -966,10 +971,11 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
         superseded: Vec::new(),
         retracted,
     };
-    plan_replacements(&r, &mut plan, writable_scope, &writable).map_err(eng)?;
+    plan_replacements(&r, &mut plan, writable_scope, &writable, &ctx)?;
     let asserted = asserted_in(&r, &plan.facts, &graph).map_err(eng)?;
     // the update
     let principal = host.principal_name();
+    let mut stored = StoredTerms::default();
     let text = build_update(
         &plan,
         &asserted,
@@ -983,7 +989,9 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
             message: message.as_deref(),
             key: a.idempotency_key.as_deref(),
         },
+        &mut stored,
     );
+    opts.initial_bindings = stored.bindings();
     // the write, as sparql_update makes it
     let key = a.idempotency_key.is_some();
     let (act, g, ifh) = (activity.clone(), graph.clone(), a.if_head);
@@ -1187,7 +1195,7 @@ fn stale_retractions(
     };
     let g1 = std::slice::from_ref(graph);
     let q = format!(
-        "SELECT DISTINCT ?other WHERE {{ {} }} LIMIT 1000",
+        "SELECT DISTINCT ?other WHERE {{ {} }}",
         r.quads(
             &format!(
                 "?rend <{PROV}wasDerivedFrom> ?src . ?other <{PROV}wasDerivedFrom> ?src ; a <{SPK}TextRendition>"
@@ -1195,8 +1203,27 @@ fn stale_retractions(
             g1
         )
     );
-    let others: HashSet<String> = r
-        .rows(&q, vec![("rend".into(), rend.clone().into())])?
+    let too_many = |what: String| {
+        Problem::new(
+            "too-many-citations",
+            format!("{what}, more than retractStale reads: retract the stale facts with retract"),
+        )
+        .at("retractStale")
+    };
+    let read = r.rows_capped(
+        &q,
+        vec![("rend".into(), rend.clone().into())],
+        MAX_RENDITIONS,
+    )?;
+    if read.truncated {
+        errors.push(too_many(format!(
+            "the source of <{}> has over {MAX_RENDITIONS} renditions",
+            rend.as_str()
+        )));
+        return Ok(());
+    }
+    let others: HashSet<String> = read
+        .rows
         .into_iter()
         .filter_map(|row| match row.into_iter().next() {
             Some(Some(Term::NamedNode(n))) => Some(n.as_str().to_string()),
@@ -1217,30 +1244,40 @@ fn stale_retractions(
         );
         return Ok(());
     }
+    // each triple with the renditions of this source that its live reifiers cite
+    let mut renditions: Vec<&String> = others.iter().collect();
+    renditions.sort();
+    let values: Vec<String> = renditions
+        .iter()
+        .map(|o| Literal::new_simple_literal(o.as_str()).to_string())
+        .collect();
     let q = format!(
-        "SELECT ?t ?span WHERE {{ {} }} LIMIT {MAX_OLD_VALUES}",
+        "SELECT DISTINCT ?t ?of WHERE {{ {} VALUES ?of {{ {} }} }}",
         r.quads(
             &format!(
-                "?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }}"
+                "?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && REGEX(STR(?span), \"#char=[0-9]+,[0-9]+$\")) FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} BIND(STRBEFORE(STR(?span), \"#char=\") AS ?of)"
             ),
             g1
-        )
+        ),
+        values.join(" ")
     );
+    let read = r.rows_capped(&q, Vec::new(), MAX_OLD_VALUES)?;
+    if read.truncated {
+        errors.push(too_many(format!(
+            "over {MAX_OLD_VALUES} facts of graph <{}> cite this source",
+            graph.as_str()
+        )));
+        return Ok(());
+    }
     let mut cites: HashMap<String, (Triple, bool, bool)> = HashMap::new();
-    for row in r.rows(&q, Vec::new())? {
-        let [Some(Term::Triple(t)), Some(Term::NamedNode(span))] = row.as_slice() else {
+    for row in read.rows {
+        let [Some(Term::Triple(t)), Some(Term::Literal(of))] = row.as_slice() else {
             continue;
         };
-        let Some((of, _, _)) = parse_span(span.as_str()) else {
-            continue;
-        };
-        if !others.contains(of) {
-            continue;
-        }
         let e = cites
             .entry(t.to_string())
             .or_insert_with(|| ((**t).clone(), false, false));
-        if of == rend.as_str() {
+        if of.value() == rend.as_str() {
             e.1 = true;
         } else {
             e.2 = true;
@@ -1717,13 +1754,14 @@ fn is_asserted(r: &Reader, q: &Quad) -> Result<bool, Error> {
     if !matches!(q.s, Term::NamedNode(_) | Term::BlankNode(_)) {
         return Ok(false);
     }
-    let pattern = format!("{} {} {}", nt(&q.s), q.p, nt(&q.o));
+    let mut terms = StoredTerms::default();
+    let pattern = terms.statement(&q.s, &q.p, &q.o);
     r.ask(
         &format!(
             "ASK {{ {} }}",
             r.quads(&pattern, std::slice::from_ref(&q.g))
         ),
-        Vec::new(),
+        terms.bindings(),
     )
 }
 
@@ -1732,7 +1770,9 @@ fn plan_replacements(
     plan: &mut Plan,
     writable_scope: bool,
     writable: &dyn Fn(&NamedNode) -> bool,
-) -> Result<(), Error> {
+    ctx: &ErrorContext,
+) -> Result<(), ToolError> {
+    let eng = |e: Error| ctx.engine(e);
     let mut wanted: BTreeMap<(String, String), (Vec<Term>, usize)> = BTreeMap::new();
     let mut pairs: Vec<(Term, NamedNode)> = Vec::new();
     for (i, f) in plan.facts.iter().enumerate() {
@@ -1761,11 +1801,22 @@ fn plan_replacements(
             .map(|(s, p)| format!("({} {p})", nt(s)))
             .collect();
         let q = format!(
-            "SELECT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p) {{ {} }} {} }} LIMIT {MAX_OLD_VALUES}",
+            "SELECT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p) {{ {} }} {} }}",
             values.join(" "),
             r.quads("?s ?p ?o", &graphs)
         );
-        for row in r.rows(&q, Vec::new())? {
+        let read = r.rows_capped(&q, Vec::new(), MAX_OLD_VALUES).map_err(eng)?;
+        if read.truncated {
+            return Err(ToolError::new(
+                "too-many-values",
+                422,
+                format!(
+                    "the subjects and predicates of the facts with mode \"replace\" have over {MAX_OLD_VALUES} values to supersede; nothing was written"
+                ),
+            )
+            .hint("replace fewer facts per call, or delete the old values with sparql_update first"));
+        }
+        for row in read.rows {
             let [
                 Some(s),
                 Some(Term::NamedNode(p)),
@@ -1801,7 +1852,7 @@ fn plan_replacements(
         } else if !writable(&q.g) {
             plan.conflicts.push((q, "not-writable"));
         } else if !plan.superseded.iter().any(|(x, _, _)| *x == q) {
-            let rs = live_reifiers(r, &q)?;
+            let rs = live_reifiers(r, &q).map_err(eng)?;
             plan.superseded.push((q, rs, Some(idx)));
         }
     }
@@ -1845,17 +1896,17 @@ fn g_is_inferred(g: &NamedNode) -> bool {
 }
 
 fn live_reifiers(r: &Reader, q: &Quad) -> Result<Vec<NamedNode>, Error> {
+    let mut terms = StoredTerms::default();
     let pattern = format!(
-        "?r <{RDF_REIFIES}> <<( {} {} {} )>> FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} FILTER(isIRI(?r))",
-        nt(&q.s),
-        q.p,
-        nt(&q.o)
+        "?r <{RDF_REIFIES}> <<( {} )>> FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} FILTER(isIRI(?r))",
+        terms.statement(&q.s, &q.p, &q.o)
     );
+    // without a cap: a reifier left out would stay live for a triple that is gone
     let qtext = format!(
-        "SELECT DISTINCT ?r WHERE {{ {} }} LIMIT 100",
+        "SELECT DISTINCT ?r WHERE {{ {} }}",
         r.quads(&pattern, std::slice::from_ref(&q.g))
     );
-    Ok(r.rows(&qtext, Vec::new())?
+    Ok(r.rows(&qtext, terms.bindings())?
         .into_iter()
         .filter_map(|row| match row.into_iter().next() {
             Some(Some(Term::NamedNode(n))) => Some(n),
@@ -2001,7 +2052,13 @@ struct UpdateMetadata<'a> {
     key: Option<&'a str>,
 }
 
-fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>) -> String {
+/// The update text of `plan`, which needs the bindings that `stored` collects.
+fn build_update(
+    plan: &Plan,
+    asserted: &HashSet<usize>,
+    meta: UpdateMetadata<'_>,
+    stored: &mut StoredTerms,
+) -> String {
     let UpdateMetadata {
         minter,
         now,
@@ -2014,13 +2071,11 @@ fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>
     } = meta;
     let at = literal(&date_time(now), XSD_DATETIME);
     let act = &plan.activity;
-    let mut ins: BTreeMap<String, (NamedNode, String)> = BTreeMap::new();
+    let mut ins: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |g: &NamedNode, line: String| {
-        let e = ins
-            .entry(g.as_str().to_string())
-            .or_insert_with(|| (g.clone(), String::new()));
-        e.1.push_str(&line);
-        e.1.push('\n');
+        let e = ins.entry(g.as_str().to_string()).or_default();
+        e.push_str(&line);
+        e.push('\n');
     };
     let g = &plan.graph;
     let mut reifiers: Vec<NamedNode> = Vec::with_capacity(plan.facts.len());
@@ -2091,7 +2146,7 @@ fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>
             format!("{s} <{RDFS_LABEL}> {} .", Literal::new_simple_literal(t)),
         );
     }
-    let mut del: BTreeMap<String, (NamedNode, String)> = BTreeMap::new();
+    let mut del: BTreeMap<String, String> = BTreeMap::new();
     let mut n = 0usize;
     let gone = plan
         .superseded
@@ -2099,11 +2154,11 @@ fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>
         .map(|(q, rs, i)| (q, rs, *i))
         .chain(plan.retracted.iter().map(|(q, rs)| (q, rs, None)));
     for (q, rs, by) in gone {
-        let triple = format!("{} {} {}", nt(&q.s), q.p, nt(&q.o));
-        let e = del
-            .entry(q.g.as_str().to_string())
-            .or_insert_with(|| (q.g.clone(), String::new()));
-        e.1.push_str(&format!("{triple} .\n"));
+        let triple = stored.statement(&q.s, &q.p, &q.o);
+        let _ = writeln!(
+            del.entry(q.g.as_str().to_string()).or_default(),
+            "{triple} ."
+        );
         let mut olds: Vec<NamedNode> = rs.clone();
         if olds.is_empty() {
             let rf = minter.mint("invalidated", &n.to_string());
@@ -2123,17 +2178,10 @@ fn build_update(plan: &Plan, asserted: &HashSet<usize>, meta: UpdateMetadata<'_>
     }
     let mut text = String::new();
     if !del.is_empty() {
-        text.push_str("DELETE DATA {\n");
-        for (graph, body) in del.values() {
-            text.push_str(&graph_block(graph, body));
-        }
-        text.push_str("} ;\n");
+        text.push_str(&stored.delete(&del));
+        text.push_str(" ;\n");
     }
-    text.push_str("INSERT DATA {\n");
-    for (graph, body) in ins.values() {
-        text.push_str(&graph_block(graph, body));
-    }
-    text.push('}');
+    text.push_str(&stored.insert(&ins));
     text
 }
 

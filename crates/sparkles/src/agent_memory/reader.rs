@@ -37,6 +37,14 @@ pub enum ReaderSource {
     },
 }
 
+/// The rows of [`Reader::rows_capped`].
+#[must_use = "a truncated read is not the whole answer"]
+pub struct Capped {
+    pub rows: Vec<Vec<Option<Term>>>,
+    /// whether the query has more rows than the cap
+    pub truncated: bool,
+}
+
 /// One snapshot or bound evidence view read as the caller: the call's query options
 /// (the caller's view, its budgets and deadline) and whether materialized inferences
 /// take part.
@@ -187,6 +195,20 @@ impl Reader {
         self.rows_with(q, opts)
     }
 
+    /// [`rows`](Self::rows) of `q`, which ends without a `LIMIT`, cut to `limit` rows. It
+    /// reads one row more, so the caller learns whether the cap left rows out.
+    pub fn rows_capped(
+        &self,
+        q: &str,
+        bindings: Vec<(String, Term)>,
+        limit: usize,
+    ) -> Result<Capped, Error> {
+        let mut rows = self.rows(&format!("{q} LIMIT {}", limit.saturating_add(1)), bindings)?;
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok(Capped { rows, truncated })
+    }
+
     /// A FILTER or VALUES join outside a property function runs after its
     /// top-k. Narrow the input dataset before either ranking starts.
     pub fn search_rows(
@@ -274,6 +296,21 @@ pub fn values_term(t: &Term) -> Option<String> {
         Term::Literal(l) => Some(l.to_string()),
         _ => None,
     }
+}
+
+/// `text` as a literal part of a SPARQL `REGEX` pattern.
+pub fn regex_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `VALUES ?v { … }` of IRIs.

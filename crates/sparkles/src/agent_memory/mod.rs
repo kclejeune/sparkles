@@ -28,6 +28,8 @@ pub mod recall;
 pub mod render;
 #[doc(hidden)]
 pub mod span;
+#[doc(hidden)]
+pub mod stored;
 #[cfg(feature = "shacl")]
 #[doc(hidden)]
 pub mod template;
@@ -234,6 +236,9 @@ impl Operation {
         Ok(out.into_json_value())
     }
 }
+
+#[cfg(test)]
+mod stored_tests;
 
 #[cfg(test)]
 mod tests {

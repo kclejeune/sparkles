@@ -15,6 +15,7 @@ use super::reader::{
 };
 use super::render::{self, Prefixes, Terms, escape_into};
 use super::span::parse_span;
+use super::stored::{asserting_graphs, triple_key};
 use super::text::plain_query;
 use crate::error::Error;
 use oxrdf::{Literal, NamedNode, Term};
@@ -71,7 +72,8 @@ impl Status {
 
 /// The factor of seeds whose facts are all unreviewed.
 const UNREVIEWED_WEIGHT: f64 = 0.7;
-/// Triples whose other graphs one status query looks up.
+/// Facts whose status `link_entities` and `entity_timeline` look up at a time. What a
+/// lookup keeps counts against the memory limit until it ends.
 pub(super) const STATUS_TRIPLES: usize = 500;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -1358,37 +1360,20 @@ pub(super) fn fact_statuses(
     facts: &[Fact],
     agent: &dyn Fn(&NamedNode) -> bool,
 ) -> Result<Vec<Status>, Error> {
-    let triple = |f: &Fact| format!("{} {} {}", f.s, f.p, f.o);
+    let triple = |f: &Fact| triple_key(&f.s, &f.p, &f.o);
     let mut reviewed: HashSet<String> = facts.iter().filter(|f| !agent(&f.g)).map(triple).collect();
-    let mut rows: Vec<String> = Vec::new();
-    let mut asked: HashSet<String> = HashSet::new();
-    for f in facts {
+    let open: Vec<&Fact> = facts
+        .iter()
+        .filter(|f| !reviewed.contains(&triple(f)))
+        .collect();
+    let asserted = asserting_graphs(r, open.iter().map(|f| (&f.s, &f.p, &f.o)))?;
+    for f in open {
         let t = triple(f);
-        if reviewed.contains(&t) || rows.len() >= STATUS_TRIPLES || !asked.insert(t) {
-            continue;
-        }
-        if let (Some(s), Some(o)) = (values_term(&f.s), values_term(&f.o)) {
-            rows.push(format!("({s} {} {o})", f.p));
-        }
-    }
-    if !rows.is_empty() {
-        let q = format!(
-            "SELECT DISTINCT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p ?o) {{ {} }} {} }} LIMIT {}",
-            rows.join(" "),
-            r.quads("?s ?p ?o", &[]),
-            rows.len() * 8
-        );
-        for row in r.rows(&q, Vec::new())? {
-            if let [
-                Some(s),
-                Some(Term::NamedNode(p)),
-                Some(o),
-                Some(Term::NamedNode(g)),
-            ] = row.as_slice()
-                && !agent(g)
-            {
-                reviewed.insert(format!("{s} {p} {o}"));
-            }
+        if asserted
+            .graphs(&t)
+            .is_some_and(|gs| gs.iter().any(|g| !agent(&iri(g))))
+        {
+            reviewed.insert(t);
         }
     }
     Ok(facts
@@ -1416,34 +1401,14 @@ pub(super) fn mark_proposed<H: MemoryHost + ?Sized>(
     let Some(r) = host.main_reader_for_proposed(ds, deadline, ctx)? else {
         return Ok(());
     };
-    let triple = |f: &Fact| format!("{} {} {}", f.s, f.p, f.o);
-    let mut rows: Vec<String> = Vec::new();
-    let mut asked: HashSet<String> = HashSet::new();
-    for f in facts {
-        if rows.len() < STATUS_TRIPLES
-            && asked.insert(triple(f))
-            && let (Some(s), Some(o)) = (values_term(&f.s), values_term(&f.o))
-        {
-            rows.push(format!("({s} {} {o})", f.p));
-        }
-    }
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let q = format!(
-        "SELECT DISTINCT ?s ?p ?o WHERE {{ VALUES (?s ?p ?o) {{ {} }} {} }}",
-        rows.join(" "),
-        r.quads("?s ?p ?o", &[]),
-    );
-    let mut on_main: HashSet<String> = HashSet::new();
-    for row in r.rows(&q, Vec::new()).map_err(|e| ctx.engine(e))? {
-        if let [Some(s), Some(p), Some(o)] = row.as_slice() {
-            on_main.insert(format!("{s} {p} {o}"));
-        }
-    }
+    let on_main = asserting_graphs(&r, facts.iter().map(|f| (&f.s, &f.p, &f.o)))
+        .map_err(|e| ctx.engine(e))?;
     for (f, s) in facts.iter().zip(status.iter_mut()) {
-        let t = triple(f);
-        if asked.contains(&t) && !on_main.contains(&t) {
+        // a fact that could not be looked up on main keeps the status it has
+        if on_main
+            .graphs(&triple_key(&f.s, &f.p, &f.o))
+            .is_some_and(|gs| gs.is_empty())
+        {
             *s = Status::Proposed;
         }
     }
