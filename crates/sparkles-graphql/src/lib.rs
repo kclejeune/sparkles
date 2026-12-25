@@ -484,9 +484,10 @@ fn run(
     let parsed = started.elapsed();
     let plan = plan::Planner::new(c, &doc, &vars, limits).plan(op)?;
     let times = Times {
-        started,
         parsed,
         planned: started.elapsed(),
+        deadline: opts.query.timeout.map(|t| started + t),
+        work: Default::default(),
     };
     // the snapshot: the cursors' commit, which `at` must agree with, or `at`, or the head
     let snap = match plan.commit {
@@ -519,13 +520,14 @@ fn run(
     answer(c, &doc, op, &vars, &plan, snap, opts, times, &J::Null, resp)
 }
 
-/// When a request started to read, and how long its parsing, and that with its planning,
-/// took.
-#[derive(Clone, Copy)]
+/// How long a request's parsing took, and that with its planning, and the budgets that
+/// all of its reads share.
 struct Times {
-    started: Instant,
     parsed: Duration,
     planned: Duration,
+    deadline: Option<Instant>,
+    /// the rows produced so far
+    work: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Run a plan's groups on a snapshot and assemble the response, with the members of
@@ -547,9 +549,8 @@ fn answer(
     let max_nodes = opts.limits.with(&c.config.limits).max_nodes;
     let mut qopts = c.data_options(&opts.query);
     // one row count for every group of the request
-    qopts.work = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
-    let deadline = qopts.timeout.map(|t| times.started + t);
-    let data = exec::run_groups(c, plan, snap.clone(), &qopts, deadline, opts.explain)?;
+    qopts.work = Some(times.work.clone());
+    let data = exec::run_groups(c, plan, snap.clone(), &qopts, times.deadline, opts.explain)?;
     let ran = reading.elapsed();
     resp.groups = data.iter().filter(|d| !d.skipped).count();
     let (out, errors, _nodes) =

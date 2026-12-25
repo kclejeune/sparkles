@@ -9,9 +9,9 @@ use crate::cursor::{self, Cursor};
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, RootKind, Target};
 use crate::scalars::{RDF_TYPE, parse_id};
-use apollo_compiler::ast::Value;
+use apollo_compiler::ast::{Type, Value};
 use apollo_compiler::collections::{HashSet as AHashSet, IndexMap};
-use apollo_compiler::executable::{Field, Operation, Selection};
+use apollo_compiler::executable::{Field, Operation, Selection, SelectionSet};
 use apollo_compiler::response::JsonMap;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::{ExecutableDocument, Name};
@@ -299,6 +299,152 @@ pub fn arguments(f: &Field, vars: &JsonMap) -> Map<String, J> {
         }
     }
     out
+}
+
+/// Check the arguments of every field an operation may resolve, as the executor coerces
+/// them. The executor runs after a mutation has committed, which is too late to refuse a
+/// null or absent variable where the schema needs a value. Fragments are checked whether
+/// or not their type condition holds for a node.
+pub(crate) fn check_arguments(
+    c: &Compiled,
+    doc: &ExecutableDocument,
+    op: &Operation,
+    vars: &JsonMap,
+) -> Result<(), GqlError> {
+    let mut check = ArgumentCheck {
+        c,
+        doc,
+        vars,
+        fragments: AHashSet::default(),
+        path: Vec::new(),
+    };
+    check.selections(&op.selection_set)
+}
+
+struct ArgumentCheck<'a> {
+    c: &'a Compiled,
+    doc: &'a ExecutableDocument,
+    vars: &'a JsonMap,
+    /// the fragments checked so far, which each need one check
+    fragments: AHashSet<&'a Name>,
+    /// the response keys down to the current field
+    path: Vec<J>,
+}
+
+impl<'a> ArgumentCheck<'a> {
+    fn selections(&mut self, set: &'a SelectionSet) -> Result<(), GqlError> {
+        for sel in &set.selections {
+            if eval_if(sel, "skip", self.vars).unwrap_or(false)
+                || !eval_if(sel, "include", self.vars).unwrap_or(true)
+            {
+                continue;
+            }
+            match sel {
+                Selection::Field(f) => {
+                    self.path.push(f.response_key().as_str().into());
+                    self.field(f).map_err(|e| {
+                        let mut e = bad_input(e, f, self.doc);
+                        e.path.clone_from(&self.path);
+                        e
+                    })?;
+                    self.selections(&f.selection_set)?;
+                    self.path.pop();
+                }
+                Selection::FragmentSpread(s) => {
+                    if self.fragments.insert(&s.fragment_name)
+                        && let Some(fragment) = self.doc.fragments.get(&s.fragment_name)
+                    {
+                        self.selections(&fragment.selection_set)?;
+                    }
+                }
+                Selection::InlineFragment(i) => self.selections(&i.selection_set)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn field(&self, f: &Field) -> Result<(), String> {
+        for def in &f.definition.arguments {
+            let given = f
+                .arguments
+                .iter()
+                .find(|a| a.name == def.name)
+                .map(|a| a.value.as_ref())
+                // an argument whose variable has no value is one that is not given
+                .filter(
+                    |v| !matches!(v, Value::Variable(n) if !self.vars.contains_key(n.as_str())),
+                );
+            match given {
+                Some(v) => self.value(&format_args!("argument {}", def.name), &def.ty, v)?,
+                None if def.ty.is_non_null() && def.default_value.is_none() => {
+                    return Err(format!("argument {} needs a value", def.name));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a value of the document. A variable's value was coerced to the variable's
+    /// type, which validation compared with this place, so only its nullness is open.
+    fn value(&self, what: &std::fmt::Arguments<'_>, ty: &Type, v: &Value) -> Result<(), String> {
+        let null = match v {
+            Value::Null => Some("null"),
+            Value::Variable(n) => match self.vars.get(n.as_str()) {
+                None => Some("a variable without a value"),
+                Some(v) if v.is_null() => Some("a null variable"),
+                Some(_) => return Ok(()),
+            },
+            _ => None,
+        };
+        if let Some(null) = null {
+            return if ty.is_non_null() {
+                Err(format!("{what} is {ty}, so it does not take {null}"))
+            } else {
+                Ok(())
+            };
+        }
+        let name = match ty {
+            Type::List(item) | Type::NonNullList(item) => {
+                return match v {
+                    Value::List(l) => l.iter().try_for_each(|v| self.value(what, item, v)),
+                    // GraphQL takes a single value where a list is expected
+                    v => self.value(what, item, v),
+                };
+            }
+            Type::Named(n) | Type::NonNullNamed(n) => n,
+        };
+        match (self.c.api.types.get(name), v) {
+            (Some(ExtendedType::InputObject(t)), Value::Object(o)) => {
+                let given: HashMap<&Name, &Value> =
+                    o.iter().map(|(k, v)| (k, v.as_ref())).collect();
+                for (k, def) in &t.fields {
+                    let what = format_args!("input field {name}.{k}");
+                    match given.get(k) {
+                        Some(v) => self.value(&what, &def.ty, v)?,
+                        None if def.ty.is_non_null() && def.default_value.is_none() => {
+                            return Err(format!("{what} needs a value"));
+                        }
+                        None => {}
+                    }
+                }
+                Ok(())
+            }
+            (Some(ExtendedType::InputObject(_)), _) => {
+                Err(format!("{what} takes an input object of type {name}"))
+            }
+            (_, Value::Int(n)) => number(what, n.as_str()),
+            (_, Value::Float(n)) => number(what, n.as_str()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The executor refuses a number that JSON cannot hold.
+fn number(what: &std::fmt::Arguments<'_>, n: &str) -> Result<(), String> {
+    n.parse::<serde_json::Number>()
+        .map(drop)
+        .map_err(|_| format!("{what}: {n} is out of range"))
 }
 
 fn eval_if(sel: &Selection, directive: &str, vars: &JsonMap) -> Option<bool> {

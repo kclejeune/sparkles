@@ -910,6 +910,305 @@ fn concurrent_creates_of_one_node() {
     assert_eq!(n, 1);
 }
 
+/// A refused mutation with variables: its codes, and nothing committed.
+fn refused_with(c: &Compiled, s: &Store, q: &str, vars: J) -> Vec<String> {
+    let (head, quads) = (s.snapshot().commit, s.snapshot().len());
+    let req = Request {
+        query: q.into(),
+        variables: vars.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let r = mutate(c, s, &req, &Options::default(), Default::default()).unwrap();
+    assert!(r.receipt.is_none(), "{q}: {:#}", r.body);
+    assert!(r.body.get("data").is_none(), "{q}: {:#}", r.body);
+    assert_eq!((s.snapshot().commit, s.snapshot().len()), (head, quads));
+    codes(&r.body)
+}
+
+#[test]
+fn missing_and_null_arguments_are_refused_before_the_write() {
+    let sdl = SDL.replace("label: String @rdf", "tag: RDFTerm label: LangString @rdf");
+    let (c, s) = (writable(&sdl), store());
+    // a variable with a default may stand where a value is needed, and still be null
+    for q in [
+        "mutation($v: PersonCreateInput = {}) { createPerson(input: $v) { id } }",
+        r#"mutation($v: PersonUpdateInput = {}) { updatePerson(id: "ex:p1", input: $v) { id } }"#,
+        r#"mutation($v: ID = "ex:p1") { deletePerson(id: $v) }"#,
+        r#"mutation($v: String = "x") { updatePerson(id: "ex:p1", input: { label: { value: $v, language: "en" } }) { id } }"#,
+        r#"mutation($v: String = "x") { createPerson(input: { id: "ex:n", tag: { kind: "LITERAL", value: $v } }) { id } }"#,
+        r#"mutation($v: String = "x") { updatePerson(id: "ex:p1", input: { email: { set: ["a", $v] } }) { id } }"#,
+        // a field before the one at fault is not written either
+        r#"mutation($v: ID = "ex:p1") { createOrg(input: { id: "ex:first" }) { id } ... on Mutation { deletePerson(id: $v) } }"#,
+    ] {
+        assert_eq!(
+            refused_with(&c, &s, q, json!({ "v": null })),
+            ["BAD_USER_INPUT"],
+            "{q}"
+        );
+    }
+    // the same requests run with their defaults
+    let b = change(
+        &c,
+        &s,
+        r#"mutation($v: String = "Annie") { updatePerson(id: "ex:p1", input: { label: { value: $v, language: "en" } }) { id } }"#,
+    );
+    data(&b);
+    assert!(ask(&s, r#"ex:p1 rdfs:label "Annie"@en"#));
+}
+
+#[test]
+fn ids_are_strings_and_single_fields_take_one_value() {
+    let (c, s) = (writable(SDL), store());
+    for q in [
+        // `ID` admits integers, which name no node
+        "createPerson(input: { id: 5 }) { id }",
+        r#"updatePerson(id: 5, input: { name: "x" }) { id }"#,
+        "deletePerson(id: 5)",
+        "createPerson(input: { worksFor: 5 }) { id }",
+        // `Integer` is a custom scalar, which passes validation with any value
+        r#"updateOrg(id: "ex:o1", input: { population: [] }) { id }"#,
+        r#"updateOrg(id: "ex:o1", input: { population: [1, 2] }) { id }"#,
+        r#"updateOrg(id: "ex:o1", input: { population: [1] }) { id }"#,
+        "createOrg(input: { population: [1, 2] }) { id }",
+    ] {
+        assert_eq!(
+            refused(&c, &s, &format!("mutation {{ {q} }}")),
+            ["BAD_USER_INPUT"],
+            "{q}"
+        );
+    }
+    let q = "mutation($v: Integer) { updateOrg(id: \"ex:o1\", input: { population: $v }) { id } }";
+    assert_eq!(
+        refused_with(&c, &s, q, json!({ "v": [1, 2] })),
+        ["BAD_USER_INPUT"]
+    );
+    assert!(ask(&s, "ex:o1 ex:population 3000000000"));
+}
+
+#[test]
+fn a_removed_value_does_not_stay_in_another_graph() {
+    let store = || {
+        let s = Store::in_memory(StoreOptions::default());
+        s.load(&[Source::from_bytes(
+            br#"@prefix ex: <http://example.org/> .
+ex:g { ex:p1 a ex:Person ; ex:name "Ann" ; ex:email "a", "b" ; ex:knows ex:p2 . ex:p2 a ex:Person }
+ex:h { ex:p1 ex:name "Ann" ; ex:email "b" ; ex:knows ex:p2 }"#
+                .to_vec(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+        s
+    };
+    let c = writable_in(SDL, Some("union"), Some("http://example.org/g"));
+    let q = |input: &str| {
+        format!(
+            r#"mutation {{ updatePerson(id: "ex:p1", input: {{ {input} }}) {{ name email }} }}"#
+        )
+    };
+    // the write graph and the other one have the same value
+    let s = store();
+    for input in [
+        r#"name: "Anna""#,
+        "name: null",
+        r#"email: { remove: ["b"] }"#,
+        r#"email: { add: ["c"], remove: ["b"] }"#,
+        r#"email: { set: ["a"] }"#,
+        "email: { set: [] }",
+        "email: null",
+        r#"knows: { remove: ["ex:p2"] }"#,
+    ] {
+        assert_eq!(refused(&c, &s, &q(input)), ["CONFLICT"], "{input}");
+    }
+    let inverse = r#"mutation { updatePerson(id: "ex:p2", input: { knownBy: null }) { id } }"#;
+    assert_eq!(refused(&c, &s, inverse), ["CONFLICT"]);
+    // a value that stays, and one of the write graph alone
+    for (input, emails) in [
+        (
+            r#"name: "Ann", email: { set: ["b", "a"] }"#,
+            json!(["a", "b"]),
+        ),
+        (r#"email: { remove: ["a", "none"] }"#, json!(["b"])),
+        (r#"email: { set: ["b", "c"] }"#, json!(["b", "c"])),
+    ] {
+        let b = change(&c, &store(), &q(input));
+        assert_eq!(
+            data(&b)["updatePerson"],
+            json!({ "name": "Ann", "email": emails }),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn a_mutation_stays_within_its_memory() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::{BudgetKind, Error};
+    let (c, s) = (writable(SDL), store());
+    let head = s.snapshot().commit;
+    let grant = Arc::new(QueryPool::new(1 << 30).empty_grant());
+    let mut opts = Options::default();
+    opts.query.max_memory_bytes = Some(4 << 20);
+    opts.query.grant = Some(grant.clone());
+    let emails = |n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("{i}{}", "x".repeat(1 << 16)))
+            .collect()
+    };
+    let req = |n: usize| Request {
+        query:
+            r#"mutation($e: [String!]) { createPerson(input: { id: "ex:big", email: $e }) { id } }"#
+                .into(),
+        variables: json!({ "e": emails(n) }).as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    // 8 MiB of values
+    match mutate(&c, &s, &req(128), &opts, Default::default()) {
+        Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory),
+        r => panic!("{:?}", r.map(|r| r.body)),
+    }
+    assert_eq!(s.snapshot().commit, head);
+    assert_eq!(grant.used(), 0);
+    let r = mutate(&c, &s, &req(8), &opts, Default::default()).unwrap();
+    assert!(r.receipt.is_some_and(|r| r.committed), "{:#}", r.body);
+    assert_eq!(grant.used(), 0);
+
+    // a delete does not decode the values it removes
+    let long = "y".repeat(2 << 20);
+    sparkles_core::sparql::update::update(
+        &s,
+        &format!("PREFIX ex: <http://example.org/> INSERT DATA {{ ex:big ex:email \"{long}\" }}"),
+        &Default::default(),
+    )
+    .unwrap();
+    opts.query.max_memory_bytes = Some(1 << 20);
+    let req = Request {
+        query: r#"mutation { deletePerson(id: "ex:big") }"#.into(),
+        ..Default::default()
+    };
+    let r = mutate(&c, &s, &req, &opts, Default::default()).unwrap();
+    assert_eq!(data(&r.body)["deletePerson"], "http://example.org/big");
+    assert!(!ask(&s, "ex:big ?p ?o"));
+    assert_eq!(grant.used(), 0);
+}
+
+#[test]
+fn a_mutation_stops_when_it_is_cancelled() {
+    use sparkles_core::Error;
+    use sparkles_core::guard::{Precondition, WriteOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (c, s) = (writable(SDL), store());
+    let (head, quads) = (s.snapshot().commit, s.snapshot().len());
+    // while the values are prepared, before the one that is no id
+    let mut ids: Vec<String> = (0..2000).map(|i| format!("ex:n{i}")).collect();
+    ids.push("no id".into());
+    let q = format!(
+        r#"mutation {{ updatePerson(id: "ex:p1", input: {{ knows: {{ add: {ids:?} }} }}) {{ id }} }}"#
+    );
+    assert_eq!(refused(&c, &s, &q), ["BAD_USER_INPUT"]);
+    let cancelled = WriteOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        change_as(&c, &s, &q, cancelled),
+        Err(Error::Cancelled)
+    ));
+    // once the transaction is open
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = flag.clone();
+    let w = WriteOptions {
+        cancel: Some(flag.clone()),
+        precondition: Some(Precondition::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let q = r#"mutation { updatePerson(id: "ex:p1", input: { email: { set: ["z"] } }) { id }
+                          deletePerson(id: "ex:p2") }"#;
+    assert!(matches!(change_as(&c, &s, q, w), Err(Error::Cancelled)));
+    assert!(flag.load(Ordering::SeqCst));
+    assert_eq!((s.snapshot().commit, s.snapshot().len()), (head, quads));
+}
+
+#[test]
+fn write_access_is_checked_before_the_writer_lock() {
+    use sparkles_core::Error;
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use sparkles_core::guard::{Precondition, WriteOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (c, s) = (writable(SDL), store());
+    let admitted = Arc::new(AtomicBool::new(false));
+    let seen = admitted.clone();
+    let w = WriteOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(Graphs::All, Graphs::none()))),
+        precondition: Some(Precondition::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    // the node does not exist, which a caller who cannot write is not told
+    let e = change_as(&c, &s, r#"mutation { deletePerson(id: "ex:none") }"#, w);
+    match e {
+        Err(Error::NotPermitted(m)) => assert!(m.contains("write access"), "{m}"),
+        r => panic!("{:?}", r.map(|r| r.body)),
+    }
+    assert!(!admitted.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_mutation_has_one_deadline_and_one_row_count() {
+    let c = writable(SDL);
+    let req = |q: &str| Request {
+        query: q.into(),
+        ..Default::default()
+    };
+    let rename =
+        r#"mutation { updatePerson(id: "ex:p1", input: { name: "Zoe", email: { add: ["z"] } })"#;
+    let nested = "{ id name email knows { name email knows { name email } } }";
+    let q = format!("{rename} {nested} }}");
+    // without a deadline of its own, the write has that of the request's reads
+    let s = store();
+    let head = s.snapshot().commit;
+    let mut opts = Options::default();
+    opts.query.timeout = Some(Duration::ZERO);
+    assert!(matches!(
+        mutate(&c, &s, &req(&q), &opts, Default::default()),
+        Err(sparkles_core::Error::Timeout)
+    ));
+    assert_eq!(s.snapshot().commit, head);
+
+    // the fewest rows with which a request succeeds
+    let fewest = |run: &dyn Fn(&Options) -> bool| {
+        (1..5000)
+            .find(|n| {
+                let mut opts = Options::default();
+                opts.query.max_rows_produced = Some(*n);
+                run(&opts)
+            })
+            .expect("a limit that is enough")
+    };
+    let clean = |r: sparkles_core::Result<Response>| r.is_ok_and(|r| r.body["errors"].is_null());
+    let changed = store();
+    change(&c, &changed, &format!("{rename} {{ id }} }}"));
+    let selection = req(&format!(r#"{{ person(id: "ex:p1") {nested} }}"#));
+    let read = fewest(&|o| clean(Ok(execute_on(&c, changed.snapshot(), &selection, o))));
+    let short = req(&format!("{rename} {{ id }} }}"));
+    let write = fewest(&|o| clean(mutate(&c, &store(), &short, o, Default::default())));
+    let both = fewest(&|o| clean(mutate(&c, &store(), &req(&q), o, Default::default())));
+    assert!(both > read.max(write), "{both} rows for {read} and {write}");
+    // the rows run out in the selections, after the commit
+    let s = store();
+    let mut opts = Options::default();
+    opts.query.max_rows_produced = Some(both - 1);
+    let r = mutate(&c, &s, &req(&q), &opts, Default::default()).unwrap();
+    assert_eq!(codes(&r.body), ["BUDGET_EXCEEDED"], "{:#}", r.body);
+    assert!(r.receipt.is_some_and(|r| r.committed));
+    assert!(ask(&s, r#"ex:p1 ex:name "Zoe""#));
+}
+
 #[test]
 fn a_config_without_mutations_keeps_format_1() {
     let dir = tempfile::tempdir().unwrap();

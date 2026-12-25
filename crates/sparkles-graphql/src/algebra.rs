@@ -601,7 +601,12 @@ fn in_graph(graph: Option<&NamedNode>, p: P) -> P {
 }
 
 /// The nodes of `ids` that belong to one of `types`, or with `any` that some triple names.
-pub fn nodes_of(m: &Mapping, types: &[String], any: bool, ids: &[Term]) -> NodeRead {
+pub fn nodes_of(
+    m: &Mapping,
+    types: &[String],
+    any: bool,
+    ids: &[impl std::borrow::Borrow<Term>],
+) -> NodeRead {
     let n = var("n");
     let mut fresh = Fresh::default();
     let mut bindings = Vec::new();
