@@ -482,7 +482,7 @@ impl Sq8Table {
 pub(crate) fn dot_u8_i16(codes: &[u8], q: &[i16]) -> i32 {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was verified at run time.
+        // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
         return unsafe { x86::dot_u8_i16(codes, q) };
     }
     dot_u8_i16_portable(codes, q)
@@ -512,7 +512,7 @@ fn dot_u8_i16_portable(codes: &[u8], q: &[i16]) -> i32 {
 pub(crate) fn l2sq_u8_f32(codes: &[u8], min: f32, scale: f32, q: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2 and FMA were verified at run time.
+        // SAFETY: runtime detection confirmed that the CPU supports `avx2` and `fma`.
         return unsafe { x86::l2sq_u8_f32(codes, min, scale, q) };
     }
     l2sq_u8_f32_portable(codes, min, scale, q)
@@ -541,6 +541,7 @@ fn l2sq_u8_f32_portable(codes: &[u8], min: f32, scale: f32, q: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
+    use bytemuck::must_cast;
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -565,38 +566,30 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     pub fn dot_u8_i16(codes: &[u8], q: &[i16]) -> i32 {
         let n = codes.len().min(q.len());
-        let pc = codes.as_ptr();
-        let pq = q.as_ptr();
+        let (cc, rc) = codes[..n].as_chunks::<16>();
+        let (cq, rq) = q[..n].as_chunks::<16>();
+        let (qc, cc) = cc.as_chunks::<4>();
+        let (qq, cq) = cq.as_chunks::<4>();
+        let step = |acc: __m256i, c: &[u8; 16], y: &[i16; 16]| {
+            let vc = _mm256_cvtepu8_epi16(must_cast(*c));
+            _mm256_add_epi32(acc, _mm256_madd_epi16(vc, must_cast(*y)))
+        };
         let mut acc = [_mm256_setzero_si256(); 4];
-        let mut i = 0;
-        while i + 64 <= n {
-            for (k, c) in acc.iter_mut().enumerate() {
-                let o = i + 16 * k;
-                // SAFETY: `o + 16 <= n`, inside `codes`.
-                let vc = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(pc.add(o).cast()) });
-                // SAFETY: `o + 16 <= n`, inside `q`.
-                let vq = unsafe { _mm256_loadu_si256(pq.add(o).cast()) };
-                let prod = _mm256_madd_epi16(vc, vq);
-                *c = _mm256_add_epi32(*c, prod);
+        for (c, y) in qc.iter().zip(qq) {
+            for k in 0..4 {
+                acc[k] = step(acc[k], &c[k], &y[k]);
             }
-            i += 64;
         }
-        while i + 16 <= n {
-            // SAFETY: `i + 16 <= n`, inside `codes`.
-            let vc = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(pc.add(i).cast()) });
-            // SAFETY: `i + 16 <= n`, inside `q`.
-            let vq = unsafe { _mm256_loadu_si256(pq.add(i).cast()) };
-            acc[0] = _mm256_add_epi32(acc[0], _mm256_madd_epi16(vc, vq));
-            i += 16;
+        for (c, y) in cc.iter().zip(cq) {
+            acc[0] = step(acc[0], c, y);
         }
         let v = _mm256_add_epi32(
             _mm256_add_epi32(acc[0], acc[1]),
             _mm256_add_epi32(acc[2], acc[3]),
         );
         let mut sum = hsum_i32(v);
-        while i < n {
-            sum += (codes[i] as i32) * (q[i] as i32);
-            i += 1;
+        for (&c, &y) in rc.iter().zip(rq) {
+            sum += (c as i32) * (y as i32);
         }
         sum
     }
@@ -605,43 +598,33 @@ mod x86 {
     #[target_feature(enable = "avx2,fma")]
     pub fn l2sq_u8_f32(codes: &[u8], min: f32, scale: f32, q: &[f32]) -> f32 {
         let n = codes.len().min(q.len());
-        let pc = codes.as_ptr();
-        let pq = q.as_ptr();
+        let (cc, rc) = codes[..n].as_chunks::<8>();
+        let (cq, rq) = q[..n].as_chunks::<8>();
+        let (qc, cc) = cc.as_chunks::<4>();
+        let (qq, cq) = cq.as_chunks::<4>();
         let vmin = _mm256_set1_ps(min);
         let vscale = _mm256_set1_ps(scale);
-        let mut acc = [_mm256_setzero_ps(); 4];
-        let mut i = 0;
-        while i + 32 <= n {
-            for (k, c) in acc.iter_mut().enumerate() {
-                let o = i + 8 * k;
-                // SAFETY: `o + 8 <= n`, inside `codes`.
-                let raw8 = unsafe { _mm_loadl_epi64(pc.add(o).cast()) };
-                let vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
-                let vx = _mm256_fmadd_ps(vf, vscale, vmin);
-                // SAFETY: `o + 8 <= n`, inside `q`.
-                let vq = unsafe { _mm256_loadu_ps(pq.add(o)) };
-                let diff = _mm256_sub_ps(vx, vq);
-                *c = _mm256_fmadd_ps(diff, diff, *c);
-            }
-            i += 32;
-        }
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`, inside `codes`.
-            let raw8 = unsafe { _mm_loadl_epi64(pc.add(i).cast()) };
+        let step = |acc: __m256, c: &[u8; 8], y: &[f32; 8]| {
+            let raw8 = _mm_cvtsi64_si128(i64::from_le_bytes(*c));
             let vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
             let vx = _mm256_fmadd_ps(vf, vscale, vmin);
-            // SAFETY: `i + 8 <= n`, inside `q`.
-            let vq = unsafe { _mm256_loadu_ps(pq.add(i)) };
-            let diff = _mm256_sub_ps(vx, vq);
-            acc[0] = _mm256_fmadd_ps(diff, diff, acc[0]);
-            i += 8;
+            let diff = _mm256_sub_ps(vx, must_cast(*y));
+            _mm256_fmadd_ps(diff, diff, acc)
+        };
+        let mut acc = [_mm256_setzero_ps(); 4];
+        for (c, y) in qc.iter().zip(qq) {
+            for k in 0..4 {
+                acc[k] = step(acc[k], &c[k], &y[k]);
+            }
+        }
+        for (c, y) in cc.iter().zip(cq) {
+            acc[0] = step(acc[0], c, y);
         }
         let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
         let mut sum = hsum_f32(v);
-        while i < n {
-            let d = (min + scale * codes[i] as f32) - q[i];
+        for (&c, &y) in rc.iter().zip(rq) {
+            let d = (min + scale * c as f32) - y;
             sum += d * d;
-            i += 1;
         }
         sum
     }

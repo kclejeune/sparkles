@@ -283,7 +283,7 @@ fn lanes(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if a.len() == b.len() && a.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was verified at run time and `a.len() == b.len()`.
+        // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
         return unsafe { exact_x86::dot(a, b) };
     }
     lanes(a, b, |x, y| x * y)
@@ -293,7 +293,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) fn l2sq(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if a.len() == b.len() && a.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was verified at run time and `a.len() == b.len()`.
+        // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
         return unsafe { exact_x86::l2sq(a, b) };
     }
     lanes(a, b, |x, y| (x - y) * (x - y))
@@ -301,6 +301,7 @@ pub(crate) fn l2sq(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod exact_x86 {
+    use bytemuck::must_cast;
     use std::arch::x86_64::*;
 
     /// Share each query load across four independent rows. Each accumulator
@@ -311,12 +312,9 @@ mod exact_x86 {
         let parts = rows.map(|row| row.as_chunks::<8>());
         let mut acc = [_mm256_setzero_ps(); 4];
         for (i, block) in blocks.iter().enumerate() {
-            // SAFETY: Every block is an array of eight f32s. Loads are unaligned.
-            let q = unsafe { _mm256_loadu_ps(block.as_ptr()) };
+            let q: __m256 = must_cast(*block);
             for r in 0..4 {
-                let row = &parts[r].0[i];
-                // SAFETY: The row block also has exactly eight elements.
-                let v = unsafe { _mm256_loadu_ps(row.as_ptr()) };
+                let v: __m256 = must_cast(parts[r].0[i]);
                 let product = if L2 {
                     let d = _mm256_sub_ps(q, v);
                     _mm256_mul_ps(d, d)
@@ -327,9 +325,7 @@ mod exact_x86 {
             }
         }
         std::array::from_fn(|r| {
-            let mut out = [0f32; 8];
-            // SAFETY: The output array has eight writable elements.
-            unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc[r]) };
+            let mut out: [f32; 8] = must_cast(acc[r]);
             for (l, (&x, &y)) in tail.iter().zip(parts[r].1).enumerate() {
                 out[l] += if L2 { (x - y) * (x - y) } else { x * y };
             }
@@ -337,50 +333,36 @@ mod exact_x86 {
         })
     }
 
-    /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction).
+    /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction). It pairs blocks and
+    /// tails as [`super::lanes`] does, so operands of different lengths stay in bounds.
     #[target_feature(enable = "avx2")]
     pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-        let n = a.len();
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
         let mut acc = _mm256_setzero_ps();
-        let mut i = 0;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
-            let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
-            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
-            let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(vx, vy));
-            i += 8;
+        for (x, y) in ca.iter().zip(cb) {
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(must_cast(*x), must_cast(*y)));
         }
-        let mut out = [0f32; 8];
-        // SAFETY: `out` has 8 elements.
-        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc) };
-        for (l, (x, y)) in a[i..].iter().zip(&b[i..]).enumerate() {
+        let mut out: [f32; 8] = must_cast(acc);
+        for (l, (x, y)) in ra.iter().zip(rb).enumerate() {
             out[l] += *x * *y;
         }
         ((out[0] + out[4]) + (out[1] + out[5])) + ((out[2] + out[6]) + (out[3] + out[7]))
     }
 
-    /// Bit-identical 8-lane IEEE-754 squared Euclidean distance (no FMA contraction).
+    /// Bit-identical 8-lane IEEE-754 squared Euclidean distance (no FMA contraction),
+    /// paired as in [`dot`].
     #[target_feature(enable = "avx2")]
     pub fn l2sq(a: &[f32], b: &[f32]) -> f32 {
-        let n = a.len();
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
         let mut acc = _mm256_setzero_ps();
-        let mut i = 0;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
-            let vx = unsafe { _mm256_loadu_ps(pa.add(i)) };
-            // SAFETY: `i + 8 <= n == a.len() == b.len()`.
-            let vy = unsafe { _mm256_loadu_ps(pb.add(i)) };
-            let d = _mm256_sub_ps(vx, vy);
+        for (x, y) in ca.iter().zip(cb) {
+            let d = _mm256_sub_ps(must_cast(*x), must_cast(*y));
             acc = _mm256_add_ps(acc, _mm256_mul_ps(d, d));
-            i += 8;
         }
-        let mut out = [0f32; 8];
-        // SAFETY: `out` has 8 elements.
-        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), acc) };
-        for (l, (x, y)) in a[i..].iter().zip(&b[i..]).enumerate() {
+        let mut out: [f32; 8] = must_cast(acc);
+        for (l, (x, y)) in ra.iter().zip(rb).enumerate() {
             let d = *x - *y;
             out[l] += d * d;
         }
@@ -425,7 +407,7 @@ pub(crate) mod fast {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            // SAFETY: the CPU has the features the function is compiled for.
+            // SAFETY: runtime detection confirmed that the CPU supports `avx2` and `fma`.
             return unsafe { x86::dot(a, b) };
         }
         portable(a, b, |x, y| x * y)
@@ -462,7 +444,7 @@ pub(crate) mod fast {
     pub fn to_f16(src: &[f32], dst: &mut [u16]) {
         #[cfg(target_arch = "x86_64")]
         if f16_fast() {
-            // SAFETY: the CPU has the features the function is compiled for.
+            // SAFETY: `f16_fast()` confirmed that the CPU supports `avx2`, `fma` and `f16c`.
             return unsafe { x86::to_f16(src, dst) };
         }
         for (d, &x) in dst.iter_mut().zip(src) {
@@ -568,6 +550,7 @@ pub(crate) mod fast {
 
     #[cfg(target_arch = "x86_64")]
     mod x86 {
+        use bytemuck::must_cast;
         use std::arch::x86_64::*;
 
         #[target_feature(enable = "avx2,fma")]
@@ -588,27 +571,24 @@ pub(crate) mod fast {
             tail: impl Fn(f32, f32) -> f32,
         ) -> f32 {
             let n = a.len().min(b.len());
-            let (pa, pb) = (a.as_ptr(), b.as_ptr());
-            // SAFETY: every load reads 8 values below `n`, inside both slices.
-            let load = |p: *const f32, o: usize| unsafe { _mm256_loadu_ps(p.add(o)) };
+            let (ca, ra) = a[..n].as_chunks::<8>();
+            let (cb, rb) = b[..n].as_chunks::<8>();
+            let (qa, ca) = ca.as_chunks::<4>();
+            let (qb, cb) = cb.as_chunks::<4>();
+            let load = |x: &[f32; 8]| -> __m256 { must_cast(*x) };
             let mut acc = [_mm256_setzero_ps(); 4];
-            let mut i = 0;
-            while i + 32 <= n {
-                for (k, c) in acc.iter_mut().enumerate() {
-                    let o = i + 8 * k;
-                    *c = step(*c, load(pa, o), load(pb, o));
+            for (x, y) in qa.iter().zip(qb) {
+                for k in 0..4 {
+                    acc[k] = step(acc[k], load(&x[k]), load(&y[k]));
                 }
-                i += 32;
             }
-            while i + 8 <= n {
-                acc[0] = step(acc[0], load(pa, i), load(pb, i));
-                i += 8;
+            for (x, y) in ca.iter().zip(cb) {
+                acc[0] = step(acc[0], load(x), load(y));
             }
             let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
             let mut s = hsum(v);
-            while i < n {
-                s += tail(a[i], b[i]);
-                i += 1;
+            for (&x, &y) in ra.iter().zip(rb) {
+                s += tail(x, y);
             }
             s
         }
@@ -634,18 +614,13 @@ pub(crate) mod fast {
         #[target_feature(enable = "avx2,fma,f16c")]
         pub fn to_f16(src: &[f32], dst: &mut [u16]) {
             let n = src.len().min(dst.len());
-            let mut i = 0;
-            while i + 8 <= n {
-                // SAFETY: reads and writes 8 values below `n`, inside both slices.
-                unsafe {
-                    let v = _mm256_loadu_ps(src.as_ptr().add(i));
-                    let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
-                    _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), h);
-                }
-                i += 8;
+            let (cs, rs) = src[..n].as_chunks::<8>();
+            let (cd, rd) = dst[..n].as_chunks_mut::<8>();
+            for (x, h) in cs.iter().zip(cd) {
+                *h = must_cast(_mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(must_cast(*x)));
             }
-            for j in i..n {
-                dst[j] = super::f16_of(src[j]);
+            for (&x, h) in rs.iter().zip(rd) {
+                *h = super::f16_of(x);
             }
         }
 
@@ -659,30 +634,24 @@ pub(crate) mod fast {
             tail: impl Fn(f32, f32) -> f32,
         ) -> f32 {
             let n = a.len().min(b.len());
-            let (pa, pb) = (a.as_ptr(), b.as_ptr());
-            let load = |p: *const u16, o: usize| {
-                // SAFETY: every call satisfies `o + 8 <= n`, so 8 `u16` values (16 bytes)
-                // are in bounds of the slice; `_mm_loadu_si128` permits unaligned loads.
-                _mm256_cvtph_ps(unsafe { _mm_loadu_si128(p.add(o).cast()) })
-            };
+            let (ca, ra) = a[..n].as_chunks::<8>();
+            let (cb, rb) = b[..n].as_chunks::<8>();
+            let (qa, ca) = ca.as_chunks::<4>();
+            let (qb, cb) = cb.as_chunks::<4>();
+            let load = |x: &[u16; 8]| _mm256_cvtph_ps(must_cast(*x));
             let mut acc = [_mm256_setzero_ps(); 4];
-            let mut i = 0;
-            while i + 32 <= n {
-                for (k, c) in acc.iter_mut().enumerate() {
-                    let o = i + 8 * k;
-                    *c = step(*c, load(pa, o), load(pb, o));
+            for (x, y) in qa.iter().zip(qb) {
+                for k in 0..4 {
+                    acc[k] = step(acc[k], load(&x[k]), load(&y[k]));
                 }
-                i += 32;
             }
-            while i + 8 <= n {
-                acc[0] = step(acc[0], load(pa, i), load(pb, i));
-                i += 8;
+            for (x, y) in ca.iter().zip(cb) {
+                acc[0] = step(acc[0], load(x), load(y));
             }
             let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
             let mut s = hsum(v);
-            while i < n {
-                s += tail(super::f32_of(a[i]), super::f32_of(b[i]));
-                i += 1;
+            for (&x, &y) in ra.iter().zip(rb) {
+                s += tail(super::f32_of(x), super::f32_of(y));
             }
             s
         }
@@ -752,7 +721,7 @@ fn score_four(
         && rows.iter().all(|row| row.len() == query.len())
         && std::arch::is_x86_feature_detected!("avx2")
     {
-        // SAFETY: The processor supports AVX2 and the dimensions agree.
+        // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
         let raw = unsafe {
             if m == Metric::Euclidean {
                 exact_x86::four::<true>(query, rows)
@@ -896,6 +865,31 @@ mod tests {
                 lanes(&x, &y, |u, v| (u - v) * (u - v)).to_bits(),
                 "l2sq bit-exact len={n}"
             );
+        }
+    }
+
+    /// The AVX2 scoring kernels are safe functions, so an operand shorter than the other
+    /// must bound the loads.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn exact_kernels_stop_at_the_shorter_operand() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let long: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin()).collect();
+        for n in [0, 8, 16] {
+            let short: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
+            // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
+            let got = unsafe {
+                [
+                    exact_x86::dot(&long, &short),
+                    exact_x86::dot(&short, &long),
+                    exact_x86::l2sq(&long, &short),
+                    exact_x86::l2sq(&short, &long),
+                ]
+            };
+            let (d, l) = (dot(&long[..n], &short), l2sq(&long[..n], &short));
+            assert_eq!(got.map(f32::to_bits), [d, d, l, l].map(f32::to_bits), "{n}");
         }
     }
 

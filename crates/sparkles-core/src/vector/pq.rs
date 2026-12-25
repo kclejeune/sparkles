@@ -570,7 +570,7 @@ impl PqTable {
         }
         #[cfg(target_arch = "x86_64")]
         if self.fast_scan() {
-            // SAFETY: runtime AVX2 dispatch, with exactly eight valid rows.
+            // SAFETY: `fast_scan()` confirmed that the CPU supports `avx2`.
             return Some(unsafe { self.lookup8(q, ids) });
         }
         None
@@ -578,7 +578,8 @@ impl PqTable {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn lookup8(&self, q: &PqQuery, ids: &[u32]) -> [f32; 8] {
+    fn lookup8(&self, q: &PqQuery, ids: &[u32]) -> [f32; 8] {
+        use bytemuck::must_cast;
         use std::arch::x86_64::*;
         let rows: [&[u8]; 8] = std::array::from_fn(|i| self.row(ids[i]));
         let mut acc = [_mm256_setzero_ps(); 4];
@@ -589,13 +590,7 @@ impl PqTable {
             let key = _mm256_set1_epi64x(codes as i64);
             // Each shuffle selects one byte per node from each 128-bit
             // lane. Reassemble the floats before summing in scalar ADC order.
-            // SAFETY: the two unaligned loads span exactly the 64-byte plane.
-            let (lo, hi) = unsafe {
-                (
-                    _mm256_loadu_si256(plane.as_ptr().cast()),
-                    _mm256_loadu_si256(plane.as_ptr().add(32).cast()),
-                )
-            };
+            let [lo, hi]: [__m256i; 2] = must_cast(*plane);
             let a = _mm256_shuffle_epi8(lo, key);
             let b = _mm256_shuffle_epi8(hi, key);
             let pair =
@@ -618,10 +613,7 @@ impl PqTable {
         if self.metric == Metric::Cosine {
             sum = _mm256_add_ps(_mm256_set1_ps(1.0), sum);
         }
-        let mut out = [0.0; 8];
-        // SAFETY: out has eight f32 slots.
-        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sum) };
-        out
+        must_cast(sum)
     }
 
     /// Prefetch node `x`'s `m` PQ code bytes into L1 cache.
