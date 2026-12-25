@@ -206,12 +206,12 @@ pub const MAX_HANDOFF_RECIPIENTS: usize = 16;
 /// The boundary class excludes exactly Unicode `White_Space` and C0/C1 control
 /// characters (`char::is_whitespace() || char::is_control()` in Rust), avoiding
 /// ECMAScript `\s`'s inclusion of U+FEFF (which Rust `str::trim()` preserves).
-pub const PRINCIPAL_ID_PATTERN: &str = r"^(local|anonymous|(user|token|oidc|proxy):([^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\u0000-\u001f\u007f-\u009f]*[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]))$";
+pub const PRINCIPAL_ID_PATTERN: &str = r"^(local|anonymous|(user|token|oidc|proxy|cert):([^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]|[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000][^\u0000-\u001f\u007f-\u009f]*[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]))$";
 
 /// Canonical `Principal::id` validation for scratch-branch handoff recipients.
 ///
 /// Accepts `"local"`, `"anonymous"`, or `"<kind>:<identity>"` where `<kind>` is one of
-/// `"user"`, `"token"`, `"oidc"`, or `"proxy"` and `<identity>` is non-empty, has no
+/// `"user"`, `"token"`, `"oidc"`, `"proxy"`, or `"cert"` and `<identity>` is non-empty, has no
 /// leading/trailing whitespace, and contains no control characters (total length <= 200).
 pub fn is_valid_principal_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 200 || id.chars().any(|c| c.is_control()) {
@@ -223,7 +223,9 @@ pub fn is_valid_principal_id(id: &str) -> bool {
     let Some((kind, rest)) = id.split_once(':') else {
         return false;
     };
-    matches!(kind, "user" | "token" | "oidc" | "proxy") && !rest.is_empty() && rest.trim() == rest
+    matches!(kind, "user" | "token" | "oidc" | "proxy" | "cert")
+        && !rest.is_empty()
+        && rest.trim() == rest
 }
 
 impl Scratch {
@@ -249,7 +251,7 @@ impl Scratch {
             let trimmed = entry.trim();
             if !is_valid_principal_id(trimmed) {
                 return Err(format!(
-                    "invalid principal id {entry:?}: expected user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local (1 to 200 non-control characters)"
+                    "invalid principal id {entry:?}: expected user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local (1 to 200 non-control characters)"
                 ));
             }
             out.push(trimmed.to_string());

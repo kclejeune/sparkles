@@ -907,7 +907,8 @@ fn mint(
     }
     let now = auth.now();
     let expires = now + ttl;
-    // a token (or a session opened with one) mints children that die no later than it;
+    // a token (or a session opened with one) or a client certificate mints tokens that
+    // die no later than it;
     // a person's session does not bound the tokens they mint
     let parent_expiry = match p.kind {
         Kind::Token => p
@@ -916,6 +917,7 @@ fn mint(
             .as_deref()
             .and_then(|id| auth.tokens.get(id))
             .map(|t| t.expires_at()),
+        Kind::Cert => p.info.expires,
         _ => None,
     };
     if parent_expiry.is_some_and(|e| expires > e) {

@@ -1365,7 +1365,7 @@ pub fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
                     "to",
                     arr(s().len(1, 200).pattern(sparkles::branch::PRINCIPAL_ID_PATTERN))
                         .max_items(MAX_HANDOFF_RECIPIENTS as u64)
-                        .desc("Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."),
+                        .desc("Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16) to share the scratch branch with (replaces the current handoff list). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 length limit (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`."),
                 )
                 .p("note", s().max_len(1024).desc("Optional handoff note recorded on the branch"))
                 .b("keep", "Optional keep flag to protect the branch from scratch expiry while awaiting review"),

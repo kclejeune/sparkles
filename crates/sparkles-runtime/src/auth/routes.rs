@@ -1173,6 +1173,24 @@ fn cross_origin(h: &HeaderMap, allowed: impl Fn(&str) -> bool, public_url: Optio
     origin.is_some_and(|o| !own_origin(o, h, public_url))
 }
 
+/// Whether a browser may have sent the request. A browser attaches a client certificate
+/// by itself, so its requests need the CSRF token, while a program that chose to present
+/// one does not. No page can remove all of these headers from its requests.
+fn from_browser(h: &HeaderMap) -> bool {
+    [
+        header::ORIGIN.as_str(),
+        header::REFERER.as_str(),
+        header::COOKIE.as_str(),
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-dest",
+    ]
+    .iter()
+    .any(|n| h.contains_key(*n))
+        || h.get(header::USER_AGENT)
+            .is_some_and(|v| v.as_bytes().starts_with(b"Mozilla/"))
+}
+
 /// Whether a request of `method` that needs `need` passes the origin gate only when it
 /// comes from the server's own pages (or an allowed origin): unsafe methods, and
 /// anything needing `write`, `admin` or `server-admin`.
@@ -1651,8 +1669,8 @@ pub async fn middleware(State(st): State<Arc<AppState>>, req: Request, next: Nex
         let peer = req
             .extensions()
             .get::<axum::extract::ConnectInfo<super::Peer>>()
-            .map(|c| c.0);
-        let Some(spki) = peer.and_then(|p| p.client_spki_sha256()) else {
+            .map(|c| c.0.clone());
+        let Some(spki) = peer.as_ref().and_then(super::Peer::client_spki_sha256) else {
             let mut r = json_error(
                 StatusCode::UNAUTHORIZED,
                 "replication requires an authenticated peer client certificate",
@@ -1806,7 +1824,17 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<super::Peer>>()
-        .map(|c| c.0);
+        .map(|c| c.0.clone());
+    // a rostered replication peer's certificate stands for the peer, whatever names the
+    // `[tls]` table would read from it
+    let rostered = peer
+        .as_ref()
+        .and_then(super::Peer::client_spki_sha256)
+        .and_then(|spki| st.replication.lookup_peer(&spki));
+    let auth_peer = match &rostered {
+        Some(_) => peer.as_ref().map(super::Peer::without_cert),
+        None => peer.clone(),
+    };
     let admission = req
         .extensions()
         .get::<crate::ratelimit::Admission>()
@@ -1878,7 +1906,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
         let result = auth
             .authenticate(
                 req.headers(),
-                peer.as_ref(),
+                auth_peer.as_ref(),
                 admission.as_ref(),
                 client.as_ref(),
                 resource.as_deref(),
@@ -2004,8 +2032,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     // certificate whose leaf SPKI SHA-256 is in the hot-reloadable peer roster, bind a
     // read-only `replication`-endpoint principal for the peer's allowed datasets.
     let base_principal = if authed.principal.is_anonymous()
-        && let Some(spki) = peer.and_then(|p| p.client_spki_sha256())
-        && let Some(matched_peer) = st.replication.lookup_peer(&spki)
+        && let Some(matched_peer) = rostered
     {
         Principal::mtls_peer(&matched_peer.node_id, &matched_peer.datasets)
     } else {
@@ -2064,6 +2091,7 @@ async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next:
     }
     if (!safe(&method) || writes_on_read(&route, req.uri()))
         && p.is_ambient()
+        && (p.kind != super::Kind::Cert || from_browser(req.headers()))
         && !cli_grant_route(&route)
     {
         let sent = req

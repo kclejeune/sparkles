@@ -50,7 +50,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     let a = "change-requests";
     let members = |what: &str| {
         strings().desc(&format!(
-            "The {what}: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64."
+            "The {what}: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64."
         ))
     };
     let roles = || array(string_enum(&["editor", "reviewer", "approver"]));

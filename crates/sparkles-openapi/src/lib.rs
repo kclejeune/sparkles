@@ -1007,7 +1007,7 @@ fn security_schemes() -> J {
         },
         "csrfToken": {
             "type": "apiKey", "in": "header", "name": "X-Sparkles-CSRF",
-            "description": "The `csrfToken` of `/$/whoami`. Session and proxy principals send it on unsafe requests.",
+            "description": "The `csrfToken` of `/$/whoami`. Session, proxy and certificate principals send it on unsafe requests.",
         },
         "cloudflareAccess": {
             "type": "apiKey", "in": "header", "name": "Cf-Access-Jwt-Assertion",
@@ -1025,7 +1025,7 @@ credentials, and every caller may do everything. With it, each operation lists t
 schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, \
 `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a \
 server permission (`metrics`, `federate`, `server-admin`). A caller without a level on a \
-dataset gets `404`, as for a missing dataset. Session and proxy principals send \
+dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send \
 `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from \
 configured proxies and are not listed as schemes.
 

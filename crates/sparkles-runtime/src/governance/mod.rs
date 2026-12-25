@@ -1188,7 +1188,7 @@ pub fn identity(p: &Principal) -> Option<String> {
     Owner::of(p).map(|o| o.key())
 }
 
-/// Whether a member string is well formed: `user:`, `oidc:`, `proxy:`, `group:` or
+/// Whether a member string is well formed: `user:`, `oidc:`, `proxy:`, `cert:`, `group:` or
 /// `role:` and a name, or `local`.
 pub fn valid_member(m: &str) -> bool {
     if m == "local" {
@@ -1197,7 +1197,7 @@ pub fn valid_member(m: &str) -> bool {
     let Some((kind, name)) = m.split_once(':') else {
         return false;
     };
-    matches!(kind, "user" | "oidc" | "proxy" | "group" | "role")
+    matches!(kind, "user" | "oidc" | "proxy" | "cert" | "group" | "role")
         && !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(char::is_control)

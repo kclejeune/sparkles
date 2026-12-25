@@ -22,6 +22,7 @@ sparkles-alloc = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
 sparkles-graphql = { workspace = true, optional = true }
 sparkles-client = { workspace = true, optional = true }
+sparkles-tls.workspace = true
 sparkles-modelstore.workspace = true
 sparkles-embed = { workspace = true, optional = true }
 sparkles-memory-import = { workspace = true, optional = true }

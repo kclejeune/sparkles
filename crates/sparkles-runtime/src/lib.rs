@@ -64,6 +64,9 @@ pub mod vector;
 pub mod watches;
 pub mod write_validation;
 
+pub use sparkles_tls;
+pub use sparkles_tls::client::ambient_config as client_tls;
+
 use anyhow::{Context, Result};
 
 /// Stack size for worker threads running deeply nested SPARQL, reasoning, or validation work.

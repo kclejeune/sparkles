@@ -1,5 +1,6 @@
 //! Native TLS for `serve --tls-cert FILE --tls-key FILE` (rustls with the aws-lc-rs
-//! provider; TLS 1.2 and 1.3; HTTP/2 and HTTP/1.1 negotiated through ALPN).
+//! provider; the versions, key exchange and cipher suites of a [`Profile`]; HTTP/2 and
+//! HTTP/1.1 negotiated through ALPN).
 //!
 //! Most deployments terminate TLS at a reverse proxy; this is for those that do not.
 //! The certificate chain and key are PEM files. They are read again on SIGHUP and when
@@ -11,14 +12,16 @@
 //! [`MAX_HANDSHAKES`] at once and each for at most [`HANDSHAKE_TIMEOUT`], and finished
 //! connections reach the server through a channel.
 
+use crate::auth::Peer;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig};
 use rustls::sign::CertifiedKey;
+use sparkles_tls::Profile;
+use sparkles_tls::client_auth::{ClientAuth, VerifiedCert};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,12 +39,9 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(60);
 /// Finished handshakes waiting for the server to take them.
 const QUEUE: usize = 256;
 
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-}
-
-/// Read a PEM certificate chain and private key, and check that they belong together.
-pub fn load_pair(cert: &Path, key: &Path) -> Result<CertifiedKey> {
+/// Read a PEM certificate chain and private key, and check that they belong together and
+/// fit `profile`.
+pub fn load_pair(profile: Profile, cert: &Path, key: &Path) -> Result<CertifiedKey> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("reading the TLS certificate {}", cert.display()))?
         .collect::<Result<_, _>>()
@@ -51,12 +51,21 @@ pub fn load_pair(cert: &Path, key: &Path) -> Result<CertifiedKey> {
     }
     let key = PrivateKeyDer::from_pem_file(key)
         .with_context(|| format!("reading the TLS private key {}", key.display()))?;
-    CertifiedKey::from_der(chain, key, &provider()).map_err(|e| {
+    let pair = CertifiedKey::from_der(chain, key, &profile.provider()).map_err(|e| {
         anyhow::anyhow!(
             "the TLS key does not fit the certificate {}: {e}",
             cert.display()
         )
-    })
+    })?;
+    if let Some(scheme) = profile.required_signature()
+        && pair.key.choose_scheme(&[scheme]).is_none()
+    {
+        bail!(
+            "{}: the TLS profile {profile} needs a certificate with a {scheme:?} key",
+            cert.display()
+        );
+    }
+    Ok(pair)
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -66,6 +75,7 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 /// The certificate the server presents, swapped whole when the files change.
 #[derive(Debug)]
 pub struct Certs {
+    profile: Profile,
     cert: PathBuf,
     key: PathBuf,
     current: ArcSwap<CertifiedKey>,
@@ -75,10 +85,11 @@ pub struct Certs {
 
 impl Certs {
     /// Load the pair (an error stops the server before it binds).
-    pub fn open(cert: &Path, key: &Path) -> Result<Arc<Certs>> {
+    pub fn open(profile: Profile, cert: &Path, key: &Path) -> Result<Arc<Certs>> {
         let stamp = (mtime(cert), mtime(key));
-        let pair = load_pair(cert, key)?;
+        let pair = load_pair(profile, cert, key)?;
         Ok(Arc::new(Certs {
+            profile,
             cert: cert.to_path_buf(),
             key: key.to_path_buf(),
             current: ArcSwap::from_pointee(pair),
@@ -89,7 +100,7 @@ impl Certs {
     /// Read the files again; on error the pair in use stays.
     pub fn reload(&self) -> Result<()> {
         let stamp = (mtime(&self.cert), mtime(&self.key));
-        let pair = load_pair(&self.cert, &self.key)?;
+        let pair = load_pair(self.profile, &self.cert, &self.key)?;
         self.current.store(Arc::new(pair));
         *self.stamp.lock() = stamp;
         Ok(())
@@ -110,6 +121,16 @@ impl Certs {
         Some(r)
     }
 
+    /// The size of an RSA key too small for CNSA (`None`: the key is large enough or of
+    /// another algorithm).
+    pub fn weak_rsa_bits(&self) -> Option<usize> {
+        let pair = self.current.load();
+        sparkles_tls::x509::Certificate::parse(pair.cert.first()?)
+            .ok()?
+            .rsa_bits
+            .filter(|b| *b < sparkles_tls::client_auth::DEFAULT_MIN_RSA_BITS)
+    }
+
     /// The end-entity certificate in use (tests).
     #[cfg(test)]
     pub fn leaf(&self) -> CertificateDer<'static> {
@@ -123,139 +144,59 @@ impl ResolvesServerCert for Certs {
     }
 }
 
-/// The rustls configuration: the certificates of `certs`, ALPN `h2` then `http/1.1`.
-#[cfg(test)]
-pub fn server_config(certs: Arc<Certs>) -> Result<Arc<ServerConfig>> {
-    server_config_with_client_ca(certs, None)
+/// What the HTTPS listener serves with.
+#[derive(Clone)]
+pub struct ServerTls {
+    config: Arc<ServerConfig>,
+    client_auth: Option<Arc<ClientAuth>>,
 }
 
-/// The rustls configuration with optional client certificate verification (`--tls-client-ca`)
-/// for static mutual TLS replication peers (spec F10 §4.8).
-///
-/// Uses `allow_unauthenticated()` so ordinary clients and bearer-token callers share the
-/// same HTTPS listener while peers presenting a certificate signed by `client_ca` get
-/// verified and have their leaf SPKI SHA-256 attached to [`crate::auth::Peer::Tls`].
-pub fn server_config_with_client_ca(
-    certs: Arc<Certs>,
-    client_ca: Option<&Path>,
-) -> Result<Arc<ServerConfig>> {
-    let builder = ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .context("TLS protocol versions")?;
-    let mut c = if let Some(ca_path) = client_ca {
-        let mut roots = rustls::RootCertStore::empty();
-        let mut count = 0usize;
-        for cert in CertificateDer::pem_file_iter(ca_path)
-            .with_context(|| format!("reading TLS client CA bundle {}", ca_path.display()))?
-        {
-            let cert =
-                cert.with_context(|| format!("{}: invalid PEM certificate", ca_path.display()))?;
-            roots
-                .add(cert)
-                .with_context(|| format!("{}: invalid CA certificate", ca_path.display()))?;
-            count += 1;
+impl ServerTls {
+    /// The certificates of `certs` under their profile, ALPN `h2` then `http/1.1`, and
+    /// client certificates verified by `client_auth`.
+    pub fn new(certs: Arc<Certs>, client_auth: Option<Arc<ClientAuth>>) -> Result<ServerTls> {
+        let profile = certs.profile;
+        let builder = ServerConfig::builder_with_provider(profile.provider())
+            .with_protocol_versions(profile.versions())
+            .context("TLS protocol versions")?;
+        let mut c = match &client_auth {
+            Some(auth) => builder.with_client_cert_verifier(auth.clone()),
+            None => builder.with_no_client_auth(),
         }
-        if count == 0 {
-            bail!("{}: no CA certificates found", ca_path.display());
+        .with_cert_resolver(certs);
+        if client_auth.is_some() {
+            // a resumed session would skip the certificate and its revocation check
+            c.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            c.send_tls13_tickets = 0;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            provider(),
-        )
-        .allow_unauthenticated()
-        .build()
-        .context("building TLS client certificate verifier")?;
-        builder
-            .with_client_cert_verifier(verifier)
-            .with_cert_resolver(certs)
-    } else {
-        builder.with_no_client_auth().with_cert_resolver(certs)
-    };
-    c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::new(c))
-}
-
-type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
-
-/// Parse one ASN.1 DER TLV element from `buf`, returning `(tag, full_tlv, value, rest)`.
-fn der_tlv(buf: &[u8]) -> Option<DerTlv<'_>> {
-    let &tag = buf.first()?;
-    let &first_len = buf.get(1)?;
-    let (len, hdr_len) = if first_len < 0x80 {
-        (first_len as usize, 2usize)
-    } else {
-        let num_bytes = (first_len & 0x7f) as usize;
-        if num_bytes == 0 || num_bytes > 4 || buf.len() < 2 + num_bytes {
-            return None;
-        }
-        let mut len = 0usize;
-        for &b in &buf[2..2 + num_bytes] {
-            len = (len << 8) | (b as usize);
-        }
-        (len, 2 + num_bytes)
-    };
-    let end = hdr_len.checked_add(len)?;
-    if end > buf.len() {
-        return None;
+        c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(ServerTls {
+            config: Arc::new(c),
+            client_auth,
+        })
     }
-    Some((tag, &buf[..end], &buf[hdr_len..end], &buf[end..]))
 }
 
-/// Extract the SHA-256 digest of the DER-encoded `SubjectPublicKeyInfo` from an X.509
-/// certificate (RFC 5280 §4.1, RFC 7469).
+/// The SHA-256 of a certificate's `SubjectPublicKeyInfo` (RFC 5280 §4.1, RFC 7469),
+/// which names a replication peer in the static roster.
 pub fn extract_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    // Certificate ::= SEQUENCE { tbsCertificate TBSCertificate, ... }
-    let (cert_tag, _, cert_val, _) = der_tlv(cert_der)?;
-    if cert_tag != 0x30 {
-        return None;
-    }
-    // TBSCertificate ::= SEQUENCE {
-    //   version [0] EXPLICIT Version DEFAULT v1,
-    //   serialNumber CertificateSerialNumber,
-    //   signature AlgorithmIdentifier,
-    //   issuer Name,
-    //   validity Validity,
-    //   subject Name,
-    //   subjectPublicKeyInfo SubjectPublicKeyInfo,
-    //   ...
-    // }
-    let (tbs_tag, _, mut rem, _) = der_tlv(cert_val)?;
-    if tbs_tag != 0x30 {
-        return None;
-    }
-    // Optional [0] EXPLICIT version (tag 0xA0).
-    let (tag0, _, _, after0) = der_tlv(rem)?;
-    if tag0 == 0xA0 {
-        rem = after0;
-    }
-    // Skip serialNumber, signature, issuer, validity, subject (5 elements).
-    for _ in 0..5 {
-        let (_, _, _, next) = der_tlv(rem)?;
-        rem = next;
-    }
-    // Next element is SubjectPublicKeyInfo (SEQUENCE, tag 0x30).
-    let (spki_tag, spki_tlv, _, _) = der_tlv(rem)?;
-    if spki_tag != 0x30 {
-        return None;
-    }
-    Some(Sha256::digest(spki_tlv).into())
+    sparkles_tls::x509::spki_sha256(cert_der)
 }
 
 /// A TCP listener whose connections are TLS sessions. It implements axum's `Listener`,
 /// so `axum::serve` runs over it unchanged.
 pub struct TlsListener {
-    rx: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    rx: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, Peer)>,
     local: SocketAddr,
 }
 
 impl TlsListener {
     /// Accept on `tcp` and run handshakes in the background. The background task ends
     /// when the listener is dropped (the server stopped accepting).
-    pub fn new(tcp: TcpListener, config: Arc<ServerConfig>) -> Result<TlsListener> {
+    pub fn new(tcp: TcpListener, tls: ServerTls) -> Result<TlsListener> {
         let local = tcp.local_addr()?;
         let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
-        let acceptor = TlsAcceptor::from(config);
+        let acceptor = TlsAcceptor::from(tls.config);
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
         tokio::spawn(async move {
             let mut tcp = tcp;
@@ -269,12 +210,18 @@ impl TlsListener {
                     () = tx.closed() => return,
                 };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                let client_auth = tls.client_auth.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                        Ok(Ok(tls)) => {
-                            let _ = tx.send((tls, addr)).await;
-                        }
+                        Ok(Ok(tls)) => match peer(&tls, addr, client_auth) {
+                            Some(peer) => {
+                                let _ = tx.send((tls, peer)).await;
+                            }
+                            None => {
+                                tracing::debug!(target: "sparkles::tls", "unreadable client certificate from {addr}")
+                            }
+                        },
                         Ok(Err(e)) => {
                             tracing::debug!(target: "sparkles::tls", "TLS handshake with {addr} failed: {e}")
                         }
@@ -289,9 +236,26 @@ impl TlsListener {
     }
 }
 
+/// The peer of a finished handshake; `None` when its verified certificate cannot be read,
+/// which must not turn into a connection without one.
+fn peer(
+    tls: &TlsStream<TcpStream>,
+    addr: SocketAddr,
+    client_auth: Option<Arc<ClientAuth>>,
+) -> Option<Peer> {
+    let chain = tls.get_ref().1.peer_certificates().unwrap_or_default();
+    if chain.is_empty() {
+        return Some(Peer::Tls(addr, None));
+    }
+    Some(Peer::Tls(
+        addr,
+        Some(VerifiedCert::new(chain, client_auth?)?),
+    ))
+}
+
 impl axum::serve::Listener for TlsListener {
     type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
+    type Addr = Peer;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.rx.recv().await {
@@ -301,23 +265,14 @@ impl axum::serve::Listener for TlsListener {
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Ok(self.local)
+    fn local_addr(&self) -> std::io::Result<Peer> {
+        Ok(Peer::Tls(self.local, None))
     }
 }
 
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
-    for crate::auth::Peer
-{
-    fn connect_info(s: axum::serve::IncomingStream<'_, TlsListener>) -> crate::auth::Peer {
-        let spki = s
-            .io()
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .and_then(|leaf| extract_spki_sha256(leaf.as_ref()));
-        crate::auth::Peer::Tls(*s.remote_addr(), spki)
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
+    fn connect_info(s: axum::serve::IncomingStream<'_, TlsListener>) -> Peer {
+        s.remote_addr().clone()
     }
 }
 
@@ -334,22 +289,30 @@ pub async fn mark_https(mut req: axum::extract::Request) -> axum::extract::Reque
     req
 }
 
-/// Reload the certificate and key on SIGHUP, and when their files change.
-pub fn spawn_reload(certs: Arc<Certs>) {
-    let watched = certs.clone();
+fn report(what: &str, result: Result<()>) {
+    match result {
+        Ok(()) => tracing::info!(target: "sparkles::tls", "{what} reloaded"),
+        Err(e) => tracing::error!(target: "sparkles::tls", "{what} not reloaded: {e:#}"),
+    }
+}
+
+const CERTIFICATE: &str = "TLS certificate";
+const CRLS: &str = "client certificate revocation lists";
+
+/// Reload the certificate, the key and the CRLs on SIGHUP, and when their files change.
+pub fn spawn_reload(certs: Arc<Certs>, client_auth: Option<Arc<ClientAuth>>) {
+    let client_auth = client_auth.filter(|a| a.has_crls());
+    let watched = (certs.clone(), client_auth.clone());
     tokio::spawn(async move {
         let mut t = tokio::time::interval(WATCH_INTERVAL);
         t.tick().await;
         loop {
             t.tick().await;
-            match watched.reload_if_changed() {
-                Some(Ok(())) => {
-                    tracing::info!(target: "sparkles::tls", "TLS certificate reloaded (the files changed)")
-                }
-                Some(Err(e)) => {
-                    tracing::error!(target: "sparkles::tls", "TLS certificate not reloaded: {e:#}")
-                }
-                None => {}
+            if let Some(r) = watched.0.reload_if_changed() {
+                report(CERTIFICATE, r);
+            }
+            if let Some(r) = watched.1.as_ref().and_then(|a| a.reload_if_changed()) {
+                report(CRLS, r.map_err(Into::into));
             }
         }
     });
@@ -363,11 +326,9 @@ pub fn spawn_reload(certs: Arc<Certs>) {
             return;
         };
         while hup.recv().await.is_some() {
-            match certs.reload() {
-                Ok(()) => tracing::info!(target: "sparkles::tls", "TLS certificate reloaded"),
-                Err(e) => {
-                    tracing::error!(target: "sparkles::tls", "TLS certificate not reloaded: {e:#}")
-                }
+            report(CERTIFICATE, certs.reload());
+            if let Some(a) = &client_auth {
+                report(CRLS, a.reload().map_err(Into::into));
             }
         }
     });
@@ -401,14 +362,16 @@ mod tests {
             write(d.path(), "a.key", KEY_A),
         );
         let kb = write(d.path(), "b.key", KEY_B);
-        load_pair(&ca, &ka).unwrap();
-        let e = load_pair(&ca, &kb).unwrap_err().to_string();
+        load_pair(Profile::default(), &ca, &ka).unwrap();
+        let e = load_pair(Profile::default(), &ca, &kb)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("does not fit"), "{e}");
         let empty = write(d.path(), "empty.pem", "");
-        assert!(load_pair(&empty, &ka).is_err());
-        assert!(load_pair(&d.path().join("missing.pem"), &ka).is_err());
+        assert!(load_pair(Profile::default(), &empty, &ka).is_err());
+        assert!(load_pair(Profile::default(), &d.path().join("missing.pem"), &ka).is_err());
         // a certificate where the key belongs
-        assert!(load_pair(&ca, &ca).is_err());
+        assert!(load_pair(Profile::default(), &ca, &ca).is_err());
     }
 
     #[test]
@@ -416,7 +379,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cert = write(d.path(), "c.pem", CERT_A);
         let key = write(d.path(), "k.pem", KEY_A);
-        let certs = Certs::open(&cert, &key).unwrap();
+        let certs = Certs::open(Profile::default(), &cert, &key).unwrap();
         assert_eq!(certs.leaf(), der(CERT_A));
         assert!(certs.reload_if_changed().is_none());
         // a renewal caught halfway: the new certificate with the old key
@@ -429,17 +392,15 @@ mod tests {
     }
 
     /// A server over TLS on 127.0.0.1 answering `/` with the HTTP version it saw.
-    async fn serve(certs: Arc<Certs>) -> SocketAddr {
+    async fn serve(certs: Arc<Certs>, auth: Option<Arc<ClientAuth>>) -> SocketAddr {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let l = TlsListener::new(tcp, server_config(certs).unwrap()).unwrap();
+        let l = TlsListener::new(tcp, ServerTls::new(certs, auth).unwrap()).unwrap();
         let addr = l.local;
         let app = axum::Router::new()
             .route(
                 "/",
                 axum::routing::get(
-                    |axum::extract::ConnectInfo(p): axum::extract::ConnectInfo<
-                        crate::auth::Peer,
-                    >,
+                    |axum::extract::ConnectInfo(p): axum::extract::ConnectInfo<Peer>,
                      req: axum::extract::Request| async move {
                         format!(
                             "{:?} {} {}",
@@ -453,14 +414,19 @@ mod tests {
                     },
                 ),
             )
+            .route(
+                "/cert",
+                axum::routing::get(
+                    |axum::extract::ConnectInfo(p): axum::extract::ConnectInfo<Peer>| async move {
+                        p.client_cert().map_or("none".into(), |c| c.cert.subject())
+                    },
+                ),
+            )
             .layer(axum::middleware::map_request(mark_https));
         tokio::spawn(async move {
-            axum::serve(
-                l,
-                app.into_make_service_with_connect_info::<crate::auth::Peer>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(l, app.into_make_service_with_connect_info::<Peer>())
+                .await
+                .unwrap()
         });
         addr
     }
@@ -491,8 +457,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cert = write(d.path(), "c.pem", CERT_A);
         let key = write(d.path(), "k.pem", KEY_A);
-        let certs = Certs::open(&cert, &key).unwrap();
-        let addr = serve(certs.clone()).await;
+        let certs = Certs::open(Profile::default(), &cert, &key).unwrap();
+        let addr = serve(certs.clone(), None).await;
         let url = format!("https://localhost:{}/", addr.port());
         let r = client(false).get(&url).send().await.unwrap();
         assert_eq!(r.version(), reqwest::Version::HTTP_11);
@@ -519,11 +485,12 @@ mod tests {
     async fn a_stalled_handshake_does_not_block_others() {
         let d = tempfile::tempdir().unwrap();
         let certs = Certs::open(
+            Profile::default(),
             &write(d.path(), "c.pem", CERT_A),
             &write(d.path(), "k.pem", KEY_A),
         )
         .unwrap();
-        let addr = serve(certs).await;
+        let addr = serve(certs, None).await;
         // connections that never send a ClientHello
         let mut idle = Vec::new();
         for _ in 0..8 {
@@ -539,6 +506,52 @@ mod tests {
         .expect("a handshake waited for idle connections")
         .unwrap();
         assert!(r.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn a_client_certificate_reaches_the_request() {
+        use sparkles_tls::client_auth::ClientAuthOptions;
+        let data = |f: &str| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../sparkles-tls/testdata/{f}"))
+        };
+        let certs = Certs::open(
+            Profile::default(),
+            &data("server.pem"),
+            &data("server-key.pem"),
+        )
+        .unwrap();
+        let open = |required| {
+            let options = ClientAuthOptions {
+                required,
+                ..ClientAuthOptions::new(data("ca.pem"))
+            };
+            ClientAuth::open(options, Profile::default().provider()).unwrap()
+        };
+        let client = |identity: Option<&str>| {
+            let tls = sparkles_tls::ClientOptions {
+                ca: Some(data("ca.pem")),
+                identity: identity.map(data),
+                ..Default::default()
+            };
+            reqwest::Client::builder()
+                .tls_backend_preconfigured(tls.load().unwrap().config())
+                .build()
+                .unwrap()
+        };
+        let get = async |c: reqwest::Client, addr: SocketAddr| {
+            let url = format!("https://localhost:{}/cert", addr.port());
+            c.get(url).send().await?.text().await
+        };
+        let optional = serve(certs.clone(), Some(open(false))).await;
+        assert_eq!(get(client(None), optional).await.unwrap(), "none");
+        let subject = get(client(Some("card.pem")), optional).await.unwrap();
+        assert!(subject.contains("DOE.JANE.Q.1234567890"), "{subject}");
+        let required = serve(certs, Some(open(true))).await;
+        assert!(get(client(None), required).await.is_err());
+        assert_eq!(
+            get(client(Some("software.pem")), required).await.unwrap(),
+            "CN=jane"
+        );
     }
 
     #[test]

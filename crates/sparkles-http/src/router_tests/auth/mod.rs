@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 mod algo_view;
 mod audit;
 mod branches;
+mod certs;
 mod cli_grants;
 #[cfg(feature = "reasoning")]
 mod derived_table_cache;

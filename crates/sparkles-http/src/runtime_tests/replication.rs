@@ -1672,9 +1672,18 @@ endpoints = ["replication"]
     let st = Arc::new(st);
     st.create("ds", DbType::Persistent).unwrap();
 
-    let certs = sparkles_runtime::tls::Certs::open(&cert_a_path, &key_a_path).unwrap();
-    let tls_cfg =
-        sparkles_runtime::tls::server_config_with_client_ca(certs, Some(&ca_path)).unwrap();
+    let certs = sparkles_runtime::tls::Certs::open(
+        sparkles_runtime::sparkles_tls::Profile::default(),
+        &cert_a_path,
+        &key_a_path,
+    )
+    .unwrap();
+    let client_auth = sparkles_runtime::sparkles_tls::client_auth::ClientAuth::open(
+        sparkles_runtime::sparkles_tls::client_auth::ClientAuthOptions::new(&ca_path),
+        sparkles_runtime::sparkles_tls::Profile::default().provider(),
+    )
+    .unwrap();
+    let tls_cfg = sparkles_runtime::tls::ServerTls::new(certs, Some(client_auth)).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
     let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg).unwrap();
@@ -1874,9 +1883,18 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     let st = Arc::new(st);
     st.create("ds", DbType::Persistent).unwrap();
 
-    let certs = sparkles_runtime::tls::Certs::open(&cert_a_path, &key_a_path).unwrap();
-    let tls_cfg =
-        sparkles_runtime::tls::server_config_with_client_ca(certs, Some(&ca_path)).unwrap();
+    let certs = sparkles_runtime::tls::Certs::open(
+        sparkles_runtime::sparkles_tls::Profile::default(),
+        &cert_a_path,
+        &key_a_path,
+    )
+    .unwrap();
+    let client_auth = sparkles_runtime::sparkles_tls::client_auth::ClientAuth::open(
+        sparkles_runtime::sparkles_tls::client_auth::ClientAuthOptions::new(&ca_path),
+        sparkles_runtime::sparkles_tls::Profile::default().provider(),
+    )
+    .unwrap();
+    let tls_cfg = sparkles_runtime::tls::ServerTls::new(certs, Some(client_auth)).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
     let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg).unwrap();

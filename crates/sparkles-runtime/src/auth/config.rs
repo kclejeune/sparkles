@@ -635,7 +635,7 @@ fn default_algorithms() -> Vec<String> {
     vec!["RS256".into(), "ES256".into()]
 }
 
-/// Admission and role mapping of OIDC and proxy identities.
+/// Admission and role mapping of OIDC, proxy and certificate identities.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalCfg {
@@ -738,6 +738,31 @@ pub fn proxy_preset(name: &str) -> Option<(&'static str, &'static str, Option<&'
     })
 }
 
+/// Principals from the client certificates that `--tls-client-ca` verifies.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsCfg {
+    /// the parts of a client certificate that can name its principal, in order
+    pub principal: Vec<String>,
+    #[serde(default)]
+    pub required_ekus: Vec<String>,
+    #[serde(default)]
+    pub required_policies: Vec<String>,
+    /// certificate names that have a configured user's grants
+    #[serde(default)]
+    pub client_users: Vec<ClientUserCfg>,
+}
+
+/// One `[[tls.client_users]]` entry.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientUserCfg {
+    /// the principal's name, as `tls.principal` reads it from the certificate
+    pub name: String,
+    /// a name of `[[users]]`
+    pub user: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -766,6 +791,9 @@ pub struct FileConfig {
     pub proxy: Option<ProxyCfg>,
     #[serde(default)]
     pub cloudflare_access: Option<CloudflareAccessCfg>,
+    /// client certificates as principals
+    #[serde(default)]
+    pub tls: Option<TlsCfg>,
     #[serde(default)]
     pub cors: CorsCfg,
     #[serde(default)]
@@ -1132,6 +1160,14 @@ impl FileConfig {
                 bail!("proxy.verified_email_header: '{h}' is not a header name");
             }
         }
+        if let Some(t) = &self.tls {
+            let policy = super::cert::CertPolicy::from_config(t)?;
+            for user in policy.users.values() {
+                if !self.users.iter().any(|u| u.name == *user) {
+                    bail!("tls.client_users: no user '{user}' is configured");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1208,6 +1244,16 @@ impl FileConfig {
                  as their audience, distinct from the UI client's ID tokens"
                     .into(),
             );
+        }
+        if self.tls.is_some()
+            && ext.allowed_users.is_empty()
+            && ext.allowed_groups.is_empty()
+            && !ext.default_roles.is_empty()
+        {
+            w.push(format!(
+                "every client certificate that passes [tls] gets the roles {:?}",
+                ext.default_roles
+            ));
         }
         if (self.oidc.is_some() || self.proxy.is_some() || self.cloudflare_access.is_some())
             && ext.allowed_users.is_empty()

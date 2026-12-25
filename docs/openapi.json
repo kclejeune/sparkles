@@ -4427,11 +4427,11 @@
                 "type": "boolean"
               },
               "sharedWith": {
-                "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
+                "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
                 "items": {
                   "maxLength": 200,
                   "minLength": 1,
-                  "pattern": "^(local|anonymous|(user|token|oidc|proxy):([^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]))$",
+                  "pattern": "^(local|anonymous|(user|token|oidc|proxy|cert):([^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]))$",
                   "type": "string"
                 },
                 "maxItems": 16,
@@ -4559,11 +4559,11 @@
             "type": "boolean"
           },
           "sharedWith": {
-            "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+            "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
             "items": {
               "maxLength": 200,
               "minLength": 1,
-              "pattern": "^(local|anonymous|(user|token|oidc|proxy):([^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]))$",
+              "pattern": "^(local|anonymous|(user|token|oidc|proxy|cert):([^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u0020\\u007f-\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]))$",
               "type": "string"
             },
             "maxItems": 16,
@@ -39121,7 +39121,7 @@
         },
         "properties": {
           "approvers": {
-            "description": "The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "description": "The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
             "items": {
               "type": "string"
             },
@@ -39132,7 +39132,7 @@
             "type": "string"
           },
           "editors": {
-            "description": "The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "description": "The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
             "items": {
               "type": "string"
             },
@@ -39153,7 +39153,7 @@
             "type": "integer"
           },
           "reviewers": {
-            "description": "The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "description": "The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
             "items": {
               "type": "string"
             },
@@ -39439,7 +39439,7 @@
             "type": "boolean"
           },
           "csrfToken": {
-            "description": "Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests.",
+            "description": "Session, proxy and certificate principals send it as `X-Sparkles-CSRF` on unsafe requests.",
             "type": "string"
           },
           "datasets": {
@@ -39462,7 +39462,8 @@
               "basic",
               "bearer",
               "session",
-              "proxy"
+              "proxy",
+              "mtls"
             ],
             "type": "string"
           },
@@ -39484,7 +39485,8 @@
                   "user",
                   "token",
                   "oidc",
-                  "proxy"
+                  "proxy",
+                  "cert"
                 ],
                 "type": "string"
               },
@@ -39597,7 +39599,7 @@
         "type": "apiKey"
       },
       "csrfToken": {
-        "description": "The `csrfToken` of `/$/whoami`. Session and proxy principals send it on unsafe requests.",
+        "description": "The `csrfToken` of `/$/whoami`. Session, proxy and certificate principals send it on unsafe requests.",
         "in": "header",
         "name": "X-Sparkles-CSRF",
         "type": "apiKey"
@@ -39621,7 +39623,7 @@
     "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md"
   },
   "info": {
-    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session and proxy principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
+    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
     "license": {
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"
@@ -41057,8 +41059,6 @@
         "x-sparkles-permission": "public"
       }
     },
-    "/$/auth/oidc/login": {
-      "get": {
     "/$/auth/oidc/frontchannel-logout": {
       "get": {
         "description": "OpenID Connect Front-Channel Logout 1.0: a page of the provider embeds this address in a frame, which ends the session with that `sid`. An unknown `sid` gets the same answer.",
@@ -41127,6 +41127,8 @@
         "x-sparkles-permission": "public"
       }
     },
+    "/$/auth/oidc/login": {
+      "get": {
         "description": "Redirects to the identity provider (authorization code flow with PKCE).",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#web-ui-sign-in-and-sessions"

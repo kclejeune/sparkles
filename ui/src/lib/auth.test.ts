@@ -125,6 +125,14 @@ describe('principals', () => {
     expect(methodBadge(sso)).toBe('SSO');
     const tok = { ...bob, principal: { kind: 'token' as const, name: 'tok_x', owner: 'oidc:a@x' } };
     expect(displayName(tok)).toBe('a@x');
+    const card = {
+      ...bob,
+      method: 'mtls' as const,
+      principal: { kind: 'cert' as const, name: '1234567890' },
+    };
+    expect(displayName(card)).toBe('1234567890');
+    expect(methodBadge(card)).toBe('certificate');
+    expect(interactive(card)).toBe(true);
     expect(methodBadge(open)).toBeNull();
     expect(signedIn(bob)).toBe(true);
     expect(signedIn(open)).toBe(false);

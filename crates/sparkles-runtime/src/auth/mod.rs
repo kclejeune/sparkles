@@ -23,6 +23,8 @@ pub mod proxy;
 pub mod routes;
 
 #[cfg(feature = "auth")]
+mod cert;
+#[cfg(feature = "auth")]
 pub mod cli;
 #[cfg(feature = "auth")]
 pub mod config;
@@ -670,6 +672,8 @@ pub enum Kind {
     Oidc,
     /// trusted headers from a forward-auth proxy
     Proxy,
+    /// a client certificate (`[tls]`)
+    Cert,
 }
 
 impl Kind {
@@ -681,6 +685,7 @@ impl Kind {
             Kind::Token => "token",
             Kind::Oidc => "oidc",
             Kind::Proxy => "proxy",
+            Kind::Cert => "cert",
         }
     }
 }
@@ -778,7 +783,7 @@ pub struct PrincipalInfo {
     pub idp_token: bool,
     /// Unix seconds at which the credential (token or session) expires
     pub expires: Option<i64>,
-    /// the CSRF token an ambient principal (session or proxy) must send
+    /// the CSRF token an ambient principal (session, proxy or certificate) must send
     pub csrf: Option<String>,
     /// digest of the session id (sessions only)
     pub session: Option<[u8; 32]>,
@@ -786,6 +791,9 @@ pub struct PrincipalInfo {
     /// its access's scopes), for the scope challenges of `/$/mcp`; `None` when the
     /// token is not limited by scopes
     pub oauth_scopes: Option<Vec<String>>,
+    /// the client certificate in use, which revocation or expiry can end before the
+    /// connection does
+    pub cert: Option<Arc<sparkles_tls::client_auth::VerifiedCert>>,
 }
 
 /// How a principal's grants limit one dataset (`whoami`).
@@ -985,9 +993,11 @@ impl Principal {
         }
     }
 
-    /// Session and proxy principals: the browser attaches their credential by itself.
+    /// Session, proxy and certificate principals: the browser attaches their credential
+    /// by itself. A replication peer's certificate is not a browser's.
     pub fn is_ambient(&self) -> bool {
         matches!(self.scheme, Scheme::Session | Scheme::Proxy)
+            || self.kind == Kind::Cert && self.scheme == Scheme::Mtls
     }
 
     /// Only an interactive principal may approve CLI logins.

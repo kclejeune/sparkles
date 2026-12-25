@@ -21,6 +21,7 @@ sparkles = { workspace = true, features = ["zstd", "brotli", "bundled-roots"] }
 sparkles-runtime.workspace = true
 sparkles-http.workspace = true
 sparkles-openapi.workspace = true
+sparkles-tls.workspace = true
 sparkles-lsp = { workspace = true, optional = true }
 sparkles-mcp = { workspace = true, optional = true }
 sparkles-assist = { workspace = true, optional = true }
@@ -97,7 +98,7 @@ sparkles-client = { workspace = true, features = ["blocking"] }
 rustix.workspace = true
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
+default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "pkcs11", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
 # SQLite connections of R2RML and RML mappings (`sparkles map`, `--connection`, the
 # `connections` settings kind); bundles SQLite's C sources
 mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite", "sparkles-http/mapping-sqlite"]
@@ -138,6 +139,8 @@ auth = [
 ]
 # native TLS: `serve --tls-cert FILE --tls-key FILE`
 tls = ["sparkles-runtime/tls", "sparkles-http/tls"]
+# client keys on smart cards: --tls-pkcs11-module (the module is loaded at run time)
+pkcs11 = ["sparkles-tls/pkcs11"]
 # Model Context Protocol server for LLM agents (`sparkles mcp` on stdio, `serve --mcp`)
 mcp = ["dep:sparkles-mcp", "dep:sparkles-assist", "sparkles-runtime/mcp", "sparkles-http/mcp"]
 # `sparkles memory`: import coding agents' memory and instruction files, sync them, and

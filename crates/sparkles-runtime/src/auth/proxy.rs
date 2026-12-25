@@ -5,31 +5,49 @@
 use super::config::{ProxyCfg, proxy_preset};
 #[cfg(feature = "auth")]
 use axum::http::HeaderMap;
+use sparkles_tls::client_auth::VerifiedCert;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 /// Where a connection came from: a TCP address (plain or TLS, optionally with a verified
-/// client certificate's leaf SPKI SHA-256), or the Unix socket (`--unix-socket`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// client certificate), or the Unix socket (`--unix-socket`).
+#[derive(Clone, Debug)]
 pub enum Peer {
     Tcp(SocketAddr),
-    Tls(SocketAddr, Option<[u8; 32]>),
+    Tls(SocketAddr, Option<Arc<VerifiedCert>>),
     Unix,
 }
 
 impl Peer {
     /// TCP socket address of the peer, if any.
-    pub fn tcp_addr(self) -> Option<SocketAddr> {
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
         match self {
-            Peer::Tcp(a) | Peer::Tls(a, _) => Some(a),
+            Peer::Tcp(a) | Peer::Tls(a, _) => Some(*a),
             Peer::Unix => None,
         }
     }
 
-    /// Verified client certificate leaf SPKI SHA-256 digest when authenticated by mTLS.
-    pub fn client_spki_sha256(self) -> Option<[u8; 32]> {
+    /// The client certificate that the TLS handshake verified.
+    pub fn client_cert(&self) -> Option<&Arc<VerifiedCert>> {
         match self {
-            Peer::Tls(_, spki) => spki,
+            Peer::Tls(_, cert) => cert.as_ref(),
             Peer::Tcp(_) | Peer::Unix => None,
+        }
+    }
+
+    /// The SPKI SHA-256 of the client certificate, unless it expired or was revoked
+    /// since the handshake.
+    pub fn client_spki_sha256(&self) -> Option<[u8; 32]> {
+        self.client_cert()
+            .filter(|c| c.valid())
+            .map(|c| c.cert.spki_sha256)
+    }
+
+    /// The same peer without its client certificate.
+    pub fn without_cert(&self) -> Peer {
+        match self {
+            Peer::Tls(a, _) => Peer::Tls(*a, None),
+            p => p.clone(),
         }
     }
 }

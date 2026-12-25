@@ -6249,7 +6249,7 @@ export interface components {
             scratch?: {
                 creator?: string;
                 keep?: boolean;
-                /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. */
+                /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. */
                 sharedWith?: string[];
             } | null;
             storage: {
@@ -6291,7 +6291,7 @@ export interface components {
              * @enum {boolean}
              */
             scratch?: false;
-            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`. */
+            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`. */
             sharedWith?: string[];
         };
         /** @description What a review branch proposes and retracts, its new entities and the text of the sources it cites. */
@@ -16633,11 +16633,11 @@ export interface components {
         };
         /** @description A governed vocabulary's settings. */
         VocabularyPut: {
-            /** @description The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            /** @description The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
             approvers?: string[];
             /** @description The protected release branch. Required when the vocabulary is created, and it cannot change. */
             branch?: string;
-            /** @description The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            /** @description The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
             editors?: string[];
             /** @description The graphs of the release branch that hold the vocabulary, as absolute IRIs. At most 64. */
             graphs?: string[];
@@ -16646,7 +16646,7 @@ export interface components {
              * @default 1
              */
             requiredApprovals: number;
-            /** @description The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            /** @description The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `cert:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
             reviewers?: string[];
             /** @description 1 to 256 bytes. The id when absent. */
             title?: string;
@@ -16744,7 +16744,7 @@ export interface components {
             /** @description The branch used to evaluate dataset grants. */
             branch?: string;
             canMintTokens?: boolean;
-            /** @description Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests. */
+            /** @description Session, proxy and certificate principals send it as `X-Sparkles-CSRF` on unsafe requests. */
             csrfToken?: string;
             /** @description The caller's level on each existing dataset it may use. */
             datasets: {
@@ -16754,12 +16754,12 @@ export interface components {
             expires?: string;
             logout?: boolean;
             /** @enum {string} */
-            method?: "none" | "basic" | "bearer" | "session" | "proxy";
+            method?: "none" | "basic" | "bearer" | "session" | "proxy" | "mtls";
             principal: {
                 displayName?: string;
                 groups?: string[];
                 /** @enum {string} */
-                kind: "local" | "anonymous" | "user" | "token" | "oidc" | "proxy";
+                kind: "local" | "anonymous" | "user" | "token" | "oidc" | "proxy" | "cert";
                 name?: string;
                 /** @description Tokens: the owner, such as `oidc:alice@example.org`. */
                 owner?: string;

@@ -179,15 +179,15 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "branch": string() => "The branch used to evaluate dataset grants.",
         *"authEnabled": boolean(),
         *"principal": obj_schema! {
-            *"kind": string_enum(&["local", "anonymous", "user", "token", "oidc", "proxy"]),
+            *"kind": string_enum(&["local", "anonymous", "user", "token", "oidc", "proxy", "cert"]),
             "name": string(),
             "displayName": string(),
             "groups": strings(),
             "owner": string() => "Tokens: the owner, such as `oidc:alice@example.org`.",
         },
-        "method": string_enum(&["none", "basic", "bearer", "session", "proxy"]),
+        "method": string_enum(&["none", "basic", "bearer", "session", "proxy", "mtls"]),
         "expires": date_time(),
-        "csrfToken": string() => "Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests.",
+        "csrfToken": string() => "Session, proxy and certificate principals send it as `X-Sparkles-CSRF` on unsafe requests.",
         "tokenId": string(),
         *"server": array(string_enum(&["metrics", "federate", "server-admin"])),
         *"datasets": map_of(sref("Level")) => "The caller's level on each existing dataset it may use.",
@@ -519,7 +519,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
                 "creator": string(),
                 "keep": boolean(),
                 "sharedWith": array(shared_with_items()).max_items(inputs.max_handoff_recipients)
-                    => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
+                    => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16). Stored sorted and deduplicated after trimming outer whitespace; each trimmed ID is at most 200 UTF-8 bytes (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`.",
             }) => "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
         *"storage": obj_schema! {
             "linked": boolean() => "The branch still reads its upstream's index files.",
@@ -597,7 +597,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "note": nullable("string"),
         "scratch": boolean().extra("enum", json!([false])) => "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch.",
         "sharedWith": array(shared_with_items()).max_items(inputs.max_handoff_recipients)
-            => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+            => "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, cert:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). The server trims outer whitespace, deduplicates, and sorts entries, and enforces a 200-byte UTF-8 limit per ID (`maxLength: 200` bounds Unicode characters) with no C0/C1 control characters or leading/trailing whitespace in `<identity>`. Creator or branch `admin` only; cannot be combined with `scratch: false`.",
     }};
     let entailment_dry_run_props = || {
         props! {

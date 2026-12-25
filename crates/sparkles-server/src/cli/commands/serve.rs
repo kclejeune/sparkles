@@ -1,6 +1,7 @@
 //! `sparkles serve`: run the Fuseki-compatible HTTP/SPARQL server with web UI and optional
 //! MCP, GraphQL, TLS, replication, and OpenTelemetry services.
 
+mod listener;
 pub(crate) mod plan;
 use super::{shex as shex_cmd, vector as vector_cmd};
 #[cfg(feature = "backup")]
@@ -428,33 +429,8 @@ pub struct ServeArgs {
         help_heading = "Datasets and storage"
     )]
     pub backup_config: Option<PathBuf>,
-    /// Serve HTTPS with this PEM certificate chain (the server's certificate first;
-    /// with --tls-key). HTTP/2 and HTTP/1.1 are negotiated through ALPN, and the files
-    /// are read again on SIGHUP and when they change. Most deployments terminate TLS
-    /// at a reverse proxy instead
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "tls_key",
-        help_heading = "Authentication and access"
-    )]
-    pub tls_cert: Option<PathBuf>,
-    /// The PEM private key of --tls-cert (PKCS#8, PKCS#1 or SEC1)
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "tls_cert",
-        help_heading = "Authentication and access"
-    )]
-    pub tls_key: Option<PathBuf>,
-    /// PEM CA bundle verifying optional mutual-TLS client certificates (static peer roster)
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "tls_cert",
-        help_heading = "Authentication and access"
-    )]
-    pub tls_client_ca: Option<PathBuf>,
+    #[command(flatten, next_help_heading = "Authentication and access")]
+    pub tls: listener::ListenerArgs,
     /// Static peer allowlist (TOML/JSON) mapping leaf SPKI SHA-256 to replication peers
     #[arg(long, value_name = "FILE", help_heading = "Replication")]
     pub peer_roster_file: Option<PathBuf>,
@@ -1033,9 +1009,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         backup_max_tasks,
         unix_socket,
         watch_config,
-        tls_cert,
-        tls_key,
-        tls_client_ca,
+        tls: tls_args,
         peer_roster_file,
         replica_of,
         replicate,
@@ -1092,21 +1066,19 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     if let Some(addr) = &metrics_addr {
         exposure::check_metrics_addr(addr, auth_config.is_some(), allow_open_network)?;
     }
-    if tls_cert.is_some() && unix_socket.is_some() {
+    if tls_args.tls_cert.is_some() && unix_socket.is_some() {
         bail!("--tls-cert applies to the TCP listener, not to --unix-socket");
     }
     // a certificate that does not load stops the server before it binds
-    #[cfg(feature = "tls")]
-    let certs = match (&tls_cert, &tls_key) {
-        (Some(c), Some(k)) => Some(tls::Certs::open(c, k)?),
-        _ => None,
-    };
-    #[cfg(not(feature = "tls"))]
-    if tls_cert.is_some() || tls_key.is_some() {
-        bail!("--tls-cert: built without native TLS (cargo feature \"tls\")");
-    }
+    #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
+    let listener = tls_args.open()?;
     let bound = if unix_socket.is_some() { "unix" } else { &host };
-    let auth = auth::load(auth_config.as_deref(), &data, bound, tls_cert.is_some())?;
+    let auth = auth::load(
+        auth_config.as_deref(),
+        &data,
+        bound,
+        tls_args.tls_cert.is_some(),
+    )?;
     if let Some(o) = cors_origin.iter().find(|o| !exposure::valid_origin(o)) {
         bail!("--cors-origin '{o}': expected scheme://host[:port]");
     }
@@ -1231,7 +1203,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     };
     let (rep_cfg, peer_roster) = sparkles_runtime::reload::replication(&replication_args)?;
     let peer_auth_enforced =
-        tls_client_ca.is_some() || peer_roster_file.is_some() || !rep_cfg.peers.is_empty();
+        tls_args.tls_client_ca.is_some() || peer_roster_file.is_some() || !rep_cfg.peers.is_empty();
     let rep_mgr = replication::ReplicationManager::new(rep_cfg, peer_roster);
     rep_mgr.set_peer_auth_enforced(peer_auth_enforced);
     let auth_bytes = auth_config.as_deref().and_then(|p| std::fs::read(p).ok());
@@ -1706,7 +1678,11 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         if unix_socket.is_some() {
             bail!("--unix-socket needs a Unix platform");
         }
-        let scheme = if tls_cert.is_some() { "https" } else { "http" };
+        let scheme = if tls_args.tls_cert.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let addr = if let Some(listener) = &tcp {
             // Recognise SERVICE calls to the actual socket address.
             let bound = listener
@@ -1847,13 +1823,17 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         // over TLS the connection's handshakes run beside the accept loop, and
         // requests say they came over https
         #[cfg(feature = "tls")]
-        let (tls, tcp) = match (certs, tcp) {
-            (Some(c), Some(l)) => {
-                tls::spawn_reload(c.clone());
+        let (tls, tcp) = match (listener, tcp) {
+            (Some((certs, client_auth)), Some(l)) => {
+                if let Some(bits) = certs.weak_rsa_bits() {
+                    tracing::warn!(target: "sparkles::tls",
+                        "the server certificate has an RSA key of {bits} bits; CNSA needs at least 3072");
+                }
+                tls::spawn_reload(certs.clone(), client_auth.clone());
                 (
                     Some(tls::TlsListener::new(
                         l,
-                        tls::server_config_with_client_ca(c, tls_client_ca.as_deref())?,
+                        tls::ServerTls::new(certs, client_auth)?,
                     )?),
                     None,
                 )

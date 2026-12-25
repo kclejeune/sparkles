@@ -193,7 +193,7 @@ pub(crate) async fn websocket(
         .extensions()
         .get::<ConnectInfo<sparkles_runtime::auth::Peer>>()
     {
-        request.extensions_mut().insert(*peer);
+        request.extensions_mut().insert(peer.clone());
     }
     let conn = Connection {
         st,

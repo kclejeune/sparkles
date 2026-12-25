@@ -6448,6 +6448,7 @@ dependencies = [
  "sparkles-reasoner",
  "sparkles-shacl",
  "sparkles-shex",
+ "sparkles-tls",
  "subtle",
  "tempfile",
  "tokio",
@@ -6536,6 +6537,7 @@ dependencies = [
  "sparkles-runtime",
  "sparkles-shacl",
  "sparkles-shex",
+ "sparkles-tls",
  "tempfile",
  "tokio",
  "toml",
@@ -6640,17 +6642,17 @@ dependencies = [
 name = "sparkles-tls"
 version = "0.1.0"
 dependencies = [
+ "libloading 0.9.0",
  "reqwest",
  "rustls",
- "libloading 0.9.0",
  "rustls-native-certs",
- "tempfile",
- "webpki-root-certs",
  "rustls-platform-verifier",
  "sha2",
+ "tempfile",
+ "webpki-root-certs",
+ "zeroize",
 ]
 
- "zeroize",
 [[package]]
 name = "spin"
 version = "0.9.9"

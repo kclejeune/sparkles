@@ -1,5 +1,6 @@
 //! The loaded policy, the auth state of the server, and authentication of requests.
 
+use super::cert::CertPolicy;
 use super::config::{self, FileConfig};
 use super::jwt::{self, CloudflareAccess, JwtError};
 use super::proxy::{Peer, ProxySettings};
@@ -16,6 +17,7 @@ use axum::http::{HeaderMap, header};
 use base64::Engine;
 use parking_lot::Mutex;
 use sparkles::access::authority::AuthorityUpdate;
+use sparkles_tls::client_auth::VerifiedCert;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,6 +130,8 @@ pub struct Policy {
     pub token_login: bool,
     pub oidc: Option<config::OidcCfg>,
     pub proxy: Option<ProxySettings>,
+    /// `None`: client certificates name no principals
+    pub cert: Option<CertPolicy>,
     pub cloudflare: Option<config::CloudflareAccessCfg>,
     pub cors_origins: Vec<String>,
     /// verified in place of the hash of an unknown user, so timing reveals no names
@@ -389,6 +393,7 @@ impl Policy {
             token_login: cfg.session.token_login,
             oidc: cfg.oidc.clone(),
             proxy: cfg.proxy.as_ref().map(ProxySettings::from_config),
+            cert: cfg.tls.as_ref().map(CertPolicy::from_config).transpose()?,
             cloudflare: cfg.cloudflare_access.clone(),
             cors_origins: cfg.cors.origins.clone(),
             dummy_hash,
@@ -408,8 +413,8 @@ impl Policy {
         !self.users.is_empty()
     }
 
-    /// Admission of an OIDC or proxy identity: with both lists empty everyone is
-    /// admitted; otherwise the name or one of the groups must be listed.
+    /// Admission of an OIDC, proxy or certificate identity: with both lists empty everyone
+    /// is admitted; otherwise the name or one of the groups must be listed.
     pub fn admitted(&self, name: &str, groups: &[String]) -> bool {
         let x = &self.external;
         (x.allowed_users.is_empty() && x.allowed_groups.is_empty())
@@ -422,12 +427,22 @@ impl Policy {
         self.users.get(name).and_then(|u| u.email.as_deref())
     }
 
+    /// The configured user whose grants the certificate named `name` has.
+    fn mapped_user(&self, name: &str) -> Option<&String> {
+        self.cert.as_ref()?.users.get(name)
+    }
+
     /// The grants of an identity under this policy; `None` when it no longer exists or
     /// is no longer admitted.
     pub fn identity_grants(&self, who: &Identity) -> Option<Grants> {
         match who.kind {
             Kind::User => self.users.get(&who.name).map(|u| u.grants.clone()),
-            Kind::Oidc | Kind::Proxy => {
+            // without `[tls]` no certificate is a principal, nor are the tokens it minted
+            Kind::Cert if self.cert.is_none() => None,
+            Kind::Cert if let Some(user) = self.mapped_user(&who.name) => {
+                self.users.get(user).map(|u| u.grants.clone())
+            }
+            Kind::Oidc | Kind::Proxy | Kind::Cert => {
                 if !self.admitted(&who.name, &who.groups) {
                     return None;
                 }
@@ -573,7 +588,7 @@ impl Failure {
 }
 
 /// Metric label `scheme` of failures.
-pub const FAILURE_SCHEMES: [&str; 5] = ["basic", "bearer", "session", "oidc", "proxy"];
+pub const FAILURE_SCHEMES: [&str; 6] = ["basic", "bearer", "session", "oidc", "proxy", "mtls"];
 
 /// A failed authentication: the scheme tried (`FAILURE_SCHEMES`) and why it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,7 +608,7 @@ pub struct Authenticated {
 #[derive(Default)]
 pub struct AuthMetrics {
     /// `[scheme][reason]` (`FAILURE_SCHEMES` × `Failure::ALL`)
-    pub failures: [[AtomicU64; 9]; 5],
+    pub failures: [[AtomicU64; 9]; 6],
     /// `routes::Denied::ALL`
     pub denied: [AtomicU64; 6],
     /// `[method][result]`: oidc, password, token × ok, denied, error
@@ -1060,7 +1075,7 @@ impl Auth {
         {
             return false;
         }
-        true
+        p.info.cert.as_ref().is_none_or(|c| c.valid())
     }
 
     /// The configured user `name` as a principal, without a credential, for work the
@@ -1116,8 +1131,9 @@ impl Auth {
     }
 
     /// The first applicable source wins: `Authorization`, the session cookie, trusted
-    /// proxy headers, anonymous. Invalid `Authorization` is an error, never anonymous;
-    /// an invalid session cookie is ignored (and cleared).
+    /// proxy headers, the client certificate, anonymous. Invalid `Authorization` and a
+    /// certificate that `[tls]` refuses are errors, never anonymous; an invalid session
+    /// cookie is ignored (and cleared).
     ///
     /// `admission`: the request's standing under the pre-authentication limit, charged
     /// before a password is verified; `client`: the network of the client, whose
@@ -1217,10 +1233,66 @@ impl Auth {
                 }
             }
         }
+        if let Some(rules) = &policy.cert
+            && let Some(cert) = peer.and_then(Peer::client_cert)
+        {
+            return self
+                .certificate_principal(&policy, rules, cert)
+                .map(|principal| Authenticated {
+                    principal,
+                    clear_cookie,
+                });
+        }
         Ok(Authenticated {
             principal: self.anonymous(&policy),
             clear_cookie,
         })
+    }
+
+    /// The holder of a verified client certificate, admitted and mapped to roles like an
+    /// identity of the provider without groups.
+    fn certificate_principal(
+        &self,
+        policy: &Policy,
+        rules: &CertPolicy,
+        cert: &Arc<VerifiedCert>,
+    ) -> Result<Principal, AuthError> {
+        let refused = |failure, why: &dyn std::fmt::Display| {
+            tracing::info!(target: "sparkles::auth::policy",
+                subject = cert.cert.subject(), "client certificate refused: {why}");
+            AuthError {
+                scheme: "mtls",
+                failure,
+            }
+        };
+        if !cert.valid() {
+            let why = "it expired, or its CRL refuses it";
+            return Err(refused(Failure::Expired, &why));
+        }
+        let name = rules
+            .name(cert)
+            .map_err(|e| refused(Failure::NotAllowed, &e))?;
+        let who = Identity {
+            kind: Kind::Cert,
+            name,
+            groups: Vec::new(),
+            display_name: None,
+        };
+        let grants = policy
+            .identity_grants(&who)
+            .ok_or_else(|| refused(Failure::NotAllowed, &"[external] does not admit its name"))?;
+        let csrf = self.keys.csrf(&who.log_name());
+        Ok(
+            Principal::new(Kind::Cert, &who.name, Scheme::Mtls, Access::of(grants)).with_info(
+                PrincipalInfo {
+                    expires: Some(cert.cert.not_after),
+                    owner: Some(who.clone()),
+                    csrf: Some(csrf),
+                    cert: Some(cert.clone()),
+                    ..Default::default()
+                },
+            ),
+        )
     }
 
     async fn authorization(

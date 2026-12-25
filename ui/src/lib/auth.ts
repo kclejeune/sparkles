@@ -23,14 +23,14 @@ export type AuthConfig = {
 export type Whoami = {
   authEnabled: boolean;
   principal: {
-    kind: 'local' | 'anonymous' | 'user' | 'token' | 'oidc' | 'proxy';
+    kind: 'local' | 'anonymous' | 'user' | 'token' | 'oidc' | 'proxy' | 'cert';
     name?: string;
     displayName?: string;
     groups?: string[];
     /** Tokens: the identity they act for, e.g. `oidc:alice@example.org`. */
     owner?: string;
   };
-  method: 'none' | 'basic' | 'bearer' | 'session' | 'proxy';
+  method: 'none' | 'basic' | 'bearer' | 'session' | 'proxy' | 'mtls';
   expires?: string;
   /** Present for session and proxy principals; sent as `X-Sparkles-CSRF`. */
   csrfToken?: string;
@@ -133,7 +133,7 @@ export function signedIn(who: Whoami | null | undefined): boolean {
 
 /** A browser principal that may approve CLI logins. */
 export function interactive(who: Whoami | null | undefined): boolean {
-  return !!who && (who.method === 'session' || who.method === 'proxy');
+  return !!who && (who.method === 'session' || who.method === 'proxy' || who.method === 'mtls');
 }
 
 /** The name shown for the caller. */
@@ -152,6 +152,8 @@ export function methodBadge(who: Whoami | null | undefined): string | null {
       return 'SSO';
     case 'proxy':
       return 'proxy';
+    case 'cert':
+      return 'certificate';
     case 'token':
       return 'token';
     case 'user':

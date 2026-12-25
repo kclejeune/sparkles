@@ -729,7 +729,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         exposure::check_metrics_addr(addr, a.auth_config.is_some(), a.allow_open_network)?;
     }
     ensure!(
-        a.tls_cert.is_none() || a.unix_socket.is_none(),
+        a.tls.tls_cert.is_none() || a.unix_socket.is_none(),
         "TLS requires TCP"
     );
     for (name, value) in [
@@ -763,15 +763,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     {
         ensure!(n <= u64::MAX >> 20, "memory limit overflows");
     }
-    #[cfg(feature = "tls")]
-    if let (Some(cert), Some(key)) = (&a.tls_cert, &a.tls_key) {
-        tls::Certs::open(cert, key)?;
-    }
-    #[cfg(not(feature = "tls"))]
-    ensure!(
-        a.tls_cert.is_none() && a.tls_key.is_none(),
-        "TLS unavailable"
-    );
+    a.tls.open()?;
     ensure!(
         a.cors_origin.iter().all(|s| exposure::valid_origin(s)),
         "invalid CORS origin"
