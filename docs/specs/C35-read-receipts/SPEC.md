@@ -204,7 +204,12 @@ Phase 2 is built for SPARQL queries, stored-query runs and Graph Store reads.
 * The engine records a failure that `SERVICE SILENT` hid, which makes the answer
   `partial`. `timedOut` is not produced, because a query that runs out of time fails.
 * Callers with restricted grants get no `commitsSince`, and callers who cannot read the
-  inferred graph get no statement about inferences.
+  inferred graph get no statement about inferences. The `Sparkles-Inferences` header and
+  the plan's reasons under `reasoning=auto` follow the same rules.
+* The profile and freshness of a past state's inferences are `unknown`, because the
+  dataset keeps only the record of its last materialization.
+* A DESCRIBE derives facts while its answer is written. The engine marks such a query when
+  it opens, so its receipt names the derivation before the answer has ended.
 * A materialization that is published while a query opens can make the receipt and the
   `Sparkles-Inferences` header differ, because each reads the reasoning record once.
 * `sparkles query --receipt` prints the receipt of a remote query on standard error, and

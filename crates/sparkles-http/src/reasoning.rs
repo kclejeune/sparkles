@@ -702,9 +702,17 @@ pub(super) async fn reason_diagnostics() -> ApiResult {
 }
 
 /// Add `Sparkles-Inferences` to a read of commit `seq` that `included` the inferred
-/// graph, when those inferences are not known to be fresh.
-pub(super) fn with_inferences(mut r: Response, ds: &Dataset, included: bool, seq: u64) -> Response {
-    if included && let Some(v) = sparkles_runtime::reasoning::inferences_header(ds, seq) {
+/// graph, when those inferences are not known to be fresh. `restricted` says that the
+/// caller's grants hide part of the dataset.
+pub(super) fn with_inferences(
+    mut r: Response,
+    ds: &Dataset,
+    included: bool,
+    seq: u64,
+    restricted: bool,
+) -> Response {
+    if included && let Some(v) = sparkles_runtime::reasoning::inferences_header(ds, seq, restricted)
+    {
         r.headers_mut()
             .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, v);
     }

@@ -241,11 +241,12 @@ ex:C rdfs:subClassOf ex:B . ex:x a ex:C .";
     assert_eq!(receipt["effectiveReasoning"]["freshness"], "stale");
     assert_eq!(receipt["effectiveReasoning"]["commitsSince"], 1);
 
-    // the record describes the head, so a past state's inferences are of unknown age
+    // the record describes the head, so a past state's inferences are of an unknown run
     let past = format!("/t/sparql?receipt=true&at={materialized}&query={}", enc(B));
     let (r, h) = send_h(&app, empty_req("GET", &past)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let reasoning = header_receipt(&h).unwrap()["effectiveReasoning"].clone();
+    assert_eq!(reasoning["profile"], "unknown");
     assert_eq!(reasoning["freshness"], "unknown");
     assert!(reasoning.get("commitsSince").is_none());
 
@@ -253,4 +254,131 @@ ex:C rdfs:subClassOf ex:B . ex:x a ex:C .";
     let receipt = header_receipt(&h).unwrap();
     assert_eq!(receipt["evidenceSource"], "asserted");
     assert_eq!(receipt["effectiveReasoning"]["profile"], "none");
+}
+
+/// A dataset `t` whose class hierarchy makes `ex:x` an instance of `ex:B`, with its
+/// materialization when `run` is set.
+#[cfg(feature = "reasoning")]
+fn classes(run: bool) -> (tempfile::TempDir, Arc<AppState>, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open_app_state(dir.path(), StoreOptions::default(), |_| {});
+    st.create("t", DbType::Persistent).unwrap();
+    let ds = st.get("t").unwrap();
+    let data = "@prefix ex: <http://ex.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:C rdfs:subClassOf ex:B . ex:x a ex:C .";
+    load_rdf(&ds.store, data, oxrdfio::RdfFormat::Turtle);
+    if run {
+        let request = sparkles::reasoning::ReasonRequest::default();
+        ds.dataset.reasoning().run(&request).unwrap();
+    }
+    let app = router(st.clone());
+    (dir, st, app)
+}
+
+/// A dataset clause or a protocol dataset replaces the default graph that the inferences
+/// join, so neither the receipt nor `Sparkles-Inferences` mentions them.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn a_named_dataset_leaves_the_inferences_out() {
+    let (_dir, st, app) = classes(true);
+    // the inferences are stale, which the header says when a read includes them
+    let more = "<http://ex.org/y> a <http://ex.org/C> .";
+    let ds = st.get("t").unwrap();
+    load_rdf(&ds.store, more, oxrdfio::RdfFormat::Turtle);
+    let ask = "ASK { ?s ?p ?o }";
+    let other = enc("http://ex.org/g");
+    let inferred = enc("urn:x-sparkles:inferred");
+    let union = enc("urn:x-arq:UnionGraph");
+    for (params, query, source) in [
+        (String::new(), ask, "materialized"),
+        (
+            String::new(),
+            "ASK FROM <http://ex.org/g> { ?s ?p ?o }",
+            "asserted",
+        ),
+        (
+            String::new(),
+            "ASK FROM <urn:x-sparkles:inferred> { ?s ?p ?o }",
+            "materialized",
+        ),
+        (format!("default-graph-uri={other}"), ask, "asserted"),
+        (format!("named-graph-uri={other}"), ask, "asserted"),
+        (format!("default-graph-uri={inferred}"), ask, "materialized"),
+        (format!("default-graph-uri={union}"), ask, "materialized"),
+        (
+            format!("default-graph-uri={union}&reasoning=false"),
+            ask,
+            "asserted",
+        ),
+    ] {
+        let params = format!("receipt=true&{params}");
+        let (_, h) = read(&app, "/t/sparql", &params, query, JSON).await;
+        let receipt = header_receipt(&h).unwrap();
+        assert_eq!(receipt["evidenceSource"], source, "{params} {query}");
+        assert_eq!(
+            h.contains_key("sparkles-inferences"),
+            source == "materialized",
+            "{params} {query}"
+        );
+    }
+}
+
+/// The vocabulary keeps the inferred graph's IRI after the graph is cleared, and a triple
+/// can mention it, so only the graph's quads make a read one of inferences.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn an_absent_inferred_graph_is_no_evidence() {
+    const NAMED: &str = "SELECT * { GRAPH ?g { ?s ?p ?o } }";
+    async fn source(app: &Router, query: &str) -> J {
+        let (_, h) = read(app, "/t/sparql", "receipt=true", query, JSON).await;
+        header_receipt(&h).unwrap()["evidenceSource"].clone()
+    }
+    let (_dir, st, app) = classes(false);
+    let ds = st.get("t").unwrap();
+    ds.dataset
+        .update("INSERT DATA { <urn:s> <urn:p> <urn:x-sparkles:inferred> }")
+        .unwrap();
+    assert_eq!(source(&app, NAMED).await, "asserted");
+
+    let request = sparkles::reasoning::ReasonRequest::default();
+    ds.dataset.reasoning().run(&request).unwrap();
+    assert_eq!(source(&app, NAMED).await, "materialized");
+    assert_eq!(source(&app, "ASK { ?s ?p ?o }").await, "materialized");
+    let export = "/t/data?graph=union&receipt=true";
+    let (_, h) = send_h(&app, empty_req("GET", export)).await;
+    assert_eq!(
+        header_receipt(&h).unwrap()["evidenceSource"],
+        "materialized"
+    );
+
+    // the record outlives the graph's quads
+    ds.dataset
+        .update("CLEAR GRAPH <urn:x-sparkles:inferred>")
+        .unwrap();
+    assert!(ds.dataset.reasoning().record().is_some());
+    for query in [NAMED, "ASK { ?s ?p ?o }"] {
+        assert_eq!(source(&app, query).await, "asserted", "{query}");
+    }
+    let (_, h) = send_h(&app, empty_req("GET", export)).await;
+    assert_eq!(header_receipt(&h).unwrap()["evidenceSource"], "asserted");
+}
+
+/// A DESCRIBE derives while its answer is written, which is after the receipt is made.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn a_described_resource_counts_its_derived_facts() {
+    let (_dir, _st, app) = classes(false);
+    let params = "receipt=true&reasoning=demand&reasoningProfile=rdfs-simple";
+    let query = "DESCRIBE <http://ex.org/x>";
+    for execution in ["auto", "streaming"] {
+        let params = format!("{params}&execution={execution}");
+        let (r, h) = read(&app, "/t/sparql", &params, query, "application/n-triples").await;
+        assert!(r.text().contains("<http://ex.org/B>"), "{}", r.text());
+        let receipt = header_receipt(&h).unwrap();
+        assert_eq!(receipt["evidenceSource"], "derived", "{execution}");
+        assert_eq!(receipt["effectiveReasoning"]["profile"], "rdfs-simple");
+        let (r, _) = read(&app, "/t/sparql", &params, query, NATIVE).await;
+        assert_eq!(r.json()["meta"]["readReceipt"], receipt, "{execution}");
+    }
 }

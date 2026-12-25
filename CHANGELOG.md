@@ -537,6 +537,11 @@
 - Added `sparkles query --receipt` for remote queries, `read_receipt` options and
   `ResponseMeta::read_receipt` in the Rust client, and a badge on the web UI's query page
   that opens, copies and downloads the receipt.
+- The `Sparkles-Inferences` header of a caller with a restricted grant no longer counts
+  commits, and a caller who may not read the inferred graph gets no header. The plan's
+  reasons under `reasoning=auto` and the ontology routes' `inferences` leave out the same
+  details. A query whose `FROM` clause or protocol dataset leaves the inferences out no
+  longer has the header.
 - **Read receipt envelope version 1 (C35 Phase 1).** Added `sparkles::read_receipt`, the
   OpenAPI schemas `ReadReceiptV1`, `EffectiveReasoning` and `ReadCaps` with their
   TypeScript client types, and the web UI's shared receipt reader and read states.

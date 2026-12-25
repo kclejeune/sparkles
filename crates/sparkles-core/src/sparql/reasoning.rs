@@ -628,9 +628,20 @@ pub struct Applied {
     pub materialization: Materialization,
     /// under `auto`, the intensional patterns that read the materialized inferences
     pub read: u64,
+    /// a DESCRIBE derives facts of its resources while it describes them, after `report`
+    /// of an open query was made
+    pub describes: bool,
 }
 
 impl Applied {
+    /// Whether the query's answer can hold facts that query-time reasoning derived. The
+    /// answer is the same before and after a DESCRIBE has described its resources.
+    pub fn derives(&self) -> bool {
+        self.describes
+            || self.report.tables > 0
+            || (!self.reads_inferred() && !self.nodes.is_empty())
+    }
+
     /// The value of the `Sparkles-Reasoning` response header: present when the query
     /// derived facts for a pattern, which under `demand` is every query (spec F17 §2.3).
     pub fn header(&self) -> Option<String> {
@@ -1493,6 +1504,7 @@ fn apply_derive(
             auto,
             materialization,
             read,
+            describes: !scans.is_empty(),
         }));
         return Ok(());
     }
@@ -1630,6 +1642,7 @@ fn apply_derive(
     }
     ctx.local_facts = view.has_locals();
     ctx.reasoning_memory.append(&mut view.leases);
+    let describes = !scans.is_empty();
     if scans.is_empty() {
         ctx.snap = view.finish();
     } else {
@@ -1654,6 +1667,7 @@ fn apply_derive(
         auto,
         materialization,
         read,
+        describes,
     }));
     Ok(())
 }

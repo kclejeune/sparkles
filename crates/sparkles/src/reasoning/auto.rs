@@ -55,6 +55,20 @@ impl AutoReasoner {
     /// F17 §4.1 and §4.2).
     fn materialization(&self, req: &SessionRead) -> Result<(Materialization, Option<ReadWarning>)> {
         let derive = |reason: String| Ok((Materialization::Derive { reason }, None));
+        // The reason reaches the caller in the plan, so these checks come before the
+        // record, of which a caller who may not read the inferences learns nothing.
+        // Bounded proofs can be missing even for a fresh input union. A
+        // support mask proves soundness, never completeness. Derive from
+        // this caller's masked inputs even when stale reads are allowed.
+        if req.readable.as_ref().is_some_and(|a| a.requires_support()) {
+            return derive("the caller requires visible inference support".into());
+        }
+        // a caller whose protections hide the inferences cannot read the graph (C12b)
+        if let Some(readable) = &req.readable
+            && !readable.allows_named_iri(crate::reasoning::INFERRED_GRAPH)
+        {
+            return derive("the caller cannot read the inferred graph".to_string());
+        }
         let Some(record) = self.dataset.reasoning_record_with(&*req.stop)? else {
             return derive("no materialization".to_string());
         };
@@ -81,18 +95,6 @@ impl AutoReasoner {
         if let Some(why) = self.inner.mixing_hazard() {
             return derive(why);
         }
-        // Bounded proofs can be missing even for a fresh input union. A
-        // support mask proves soundness, never completeness. Derive from
-        // this caller's masked inputs even when stale reads are allowed.
-        if req.readable.as_ref().is_some_and(|a| a.requires_support()) {
-            return derive("the caller requires visible inference support".into());
-        }
-        // a caller whose protections hide the inferences cannot read the graph (C12b)
-        if let Some(readable) = &req.readable
-            && !readable.allows_named_iri(crate::reasoning::INFERRED_GRAPH)
-        {
-            return derive("the caller cannot read the inferred graph".to_string());
-        }
         // Stale reads require a readable materialization on this exact view.
         if record.storage.is_some()
             && (record.storage.as_deref() != Some("layer")
@@ -110,7 +112,8 @@ impl AutoReasoner {
                 } else {
                     "the freshness of the materialization is unknown".to_string()
                 };
-                if let Some(why) = &f.reason {
+                // the detail counts commits, some of which a restricted caller cannot see
+                if let Some(why) = f.reason.as_ref().filter(|_| req.readable.is_none()) {
                     reason.push_str(&format!(" ({why})"));
                 }
                 if self.stale_allow {
@@ -887,6 +890,50 @@ mod tests {
     use super::*;
     use crate::reasoning::{QuerySetting, ReasonRequest, ReasoningMode};
     use sparkles_reasoner::ProfileRequest;
+
+    #[test]
+    fn a_restricted_reason_tells_of_no_hidden_commit_or_record() {
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        let ds = Dataset::memory();
+        let load = |text: &str| ds.load_str(text, crate::io::RdfFormat::Turtle).unwrap();
+        load("<urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .");
+        let reason = |graphs: Option<&[&str]>| {
+            let reasoner =
+                QueryReasoner::new(Profile::Rdfs, &Extras::default(), Inputs::default()).unwrap();
+            let req = SessionRequest {
+                snap: ds.snapshot(),
+                readable: graphs.map(|names| {
+                    let read = Graphs::Only(GraphRule::new(names, &[]));
+                    Arc::new(GraphAccess::graphs(read, Graphs::none()))
+                }),
+                stop: Arc::new(|| Ok(())),
+                max_memory: None,
+                memory_parent: None,
+                no_cache: true,
+            };
+            let auto = AutoReasoner::new(reasoner, ds.clone(), true);
+            match auto.materialization(&SessionRead::from(&req)).unwrap().0 {
+                Materialization::Derive { reason } | Materialization::StaleRead { reason } => {
+                    reason
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let hidden = reason(Some(&["default"]));
+        ds.reasoning().run(&ReasonRequest::default()).unwrap();
+        load("<urn:x> a <urn:A> .");
+        assert_eq!(
+            reason(None),
+            "the materialization is stale (1 commit since materialization)"
+        );
+        assert_eq!(
+            reason(Some(&["default", crate::reasoning::INFERRED_GRAPH])),
+            "the materialization is stale"
+        );
+        // the same before and after the run
+        assert_eq!(hidden, "the caller cannot read the inferred graph");
+        assert_eq!(reason(Some(&["default"])), hidden);
+    }
 
     #[test]
     fn query_auto_profile_prefers_fresh_materialization_for_ql_rl_overlap_and_rewrites_ql_outside_rl()

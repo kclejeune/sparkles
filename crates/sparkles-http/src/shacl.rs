@@ -272,7 +272,7 @@ pub(super) async fn shacl(
         } else {
             has_inferred && use_inferred
         };
-        Ok(with_inferences(resp, &ds, inferences, snap.commit))
+        Ok(with_inferences(resp, &ds, inferences, snap.commit, false))
     })
     .await
 }

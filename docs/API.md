@@ -2242,7 +2242,8 @@ document of the page, as `text/owl-functional`. When `inferences=true` is also g
 `format=ofn`, the response carries a `Sparkles-Inferences` header (`none`,
 `fresh; profile=P`, `stale; profile=P` with optional `; commits-since=N`, or
 `unknown; profile=P`, with `; reason=…` when present) so document-format clients can
-report materialization freshness without a second request.
+report materialization freshness without a second request. A caller with a restricted
+grant gets neither the count nor the reason, in the header or in `inferences`.
 
 With `assertions=true`, the first unfiltered asserted JSON page includes
 `unmapped`, the number of triples the ontology reader could not map, and
@@ -6235,9 +6236,13 @@ defines each value. The server fills them in as follows.
 
 * `evidenceSource` is `external` when the query text has a `SERVICE` call to an endpoint,
   whether or not the call ran. Otherwise it follows the inferences that the read
-  included, even when no row depends on one.
-* `freshness` is `unknown` for materialized inferences of a past state, because their
-  record describes the head. `profile` is `unknown` when the inferred graph has no record.
+  included, even when no row depends on one. A `FROM` clause or a protocol dataset
+  replaces the default graph that the inferences join, so a read of other graphs is
+  `asserted`. An inferred graph without quads is no evidence, unless the last run found
+  nothing to infer.
+* `profile` and `freshness` are `unknown` for materialized inferences of a past state,
+  because their record describes the head. `profile` is also `unknown` when the inferred
+  graph has no record or a later run replaced it.
 * `completionStatus` is `partial` when a `SERVICE SILENT` call failed. It is `truncated`
   when `send` or a DESCRIBE limit stopped the answer. An answer that ends exactly at the
   limit can also be `truncated`, since the server does not look for a further row. A
@@ -6248,7 +6253,7 @@ defines each value. The server fills them in as follows.
   timeout.
 * A caller with a restricted grant gets no `commitsSince`, which would count commits that
   the grant hides. A caller who may not read the inferred graph gets a receipt that
-  mentions no inferences.
+  mentions no inferences. The `Sparkles-Inferences` header follows the same rules.
 
 ### The commit timeline
 
@@ -11109,7 +11114,10 @@ A run materializes in full, and the status's `run.fallback` says why, when:
 inferences are not fresh at the snapshot it read carries a `Sparkles-Inferences` header.
 Its value is `stale; commits-since=3`, `stale` when the count is unknown, or `unknown`.
 Fresh inferences send no header. The body is unchanged. The header is exposed to
-cross-origin clients.
+cross-origin clients. A caller with a restricted grant gets `stale` without the count,
+which would tell of commits that the grant hides, and a caller who may not read the
+inferred graph gets no header. A query whose `FROM` clause or protocol dataset leaves the
+inferences out has no header either.
 
 **Automatic re-runs** are off by default.
 `sparkles serve --auto-reason SECS [--auto-reason-max-delay SECS]` re-runs the recorded

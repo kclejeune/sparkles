@@ -15,7 +15,7 @@ use sparkles::read_receipt::{
     ReasoningFreshness,
 };
 use sparkles::sparql::CursorStats;
-use sparkles::sparql::evidence::{Sources, sources};
+use sparkles::sparql::evidence::{Sources, holds_inferences, sources};
 use sparkles::sparql::reasoning::{Applied, Materialization, ReadWarning};
 use sparkles::store::{INFERRED_GRAPH, Snapshot};
 
@@ -36,8 +36,12 @@ pub(super) struct Draft {
     historical: bool,
     restricted: bool,
     sources: Sources,
-    /// the caller reads the inferred graph as part of the default graph
+    /// the options add the inferred graph to the store's default graph
     overlay: bool,
+    /// the caller may read the inferred graph
+    readable: bool,
+    /// the snapshot has materialized inferences that the query can reach
+    present: bool,
     rdfs: bool,
     describe_triples: Option<u64>,
     bytes: Option<u64>,
@@ -79,18 +83,18 @@ impl Draft {
         if !wanted {
             return None;
         }
-        let parsed = parse_cache::parsed(query, opts).ok()?;
-        let union = ds.store.options().union_default_graph;
-        let mut sources =
-            sparkles::sparql::depth::with_stack(parsed.depth(), || sources(&parsed, opts, union));
+        let sources = query_sources(ds, query, opts)?;
         let access = opts.graphs.as_deref();
-        sources.inferred_graph &= holds_inferences(snapshot, access);
+        let readable = may_read_inferences(access);
+        let reached = sources.inferred_graph || sources.store_default;
         Some(Draft {
             commit: snapshot.commit,
             historical: resolved.is_some_and(|r| r.historical),
             restricted: restricted(access),
             sources,
-            overlay: !opts.default_graph_extra.is_empty() && may_read_inferences(access),
+            overlay: !opts.default_graph_extra.is_empty(),
+            readable,
+            present: readable && reached && has_inferences(snapshot),
             rdfs: opts.rdfs.is_some(),
             describe_triples: opts.describe.max_triples,
             bytes,
@@ -111,10 +115,15 @@ impl Draft {
             applied,
             warning,
         } = opened;
-        // the query-time reasoner decides whether the query reads the overlay
-        let overlay = applied.map_or(self.overlay, Applied::reads_inferred);
-        let stored = (overlay || self.sources.inferred_graph).then(|| {
-            let mut stored = Stored::at(ds, self.commit, self.historical);
+        // the query-time reasoner decides whether the query reads the overlay, which joins
+        // no other default graph than the store's
+        let overlay =
+            self.sources.store_default && applied.map_or(self.overlay, Applied::reads_inferred);
+        let reached = self.readable && (overlay || self.sources.inferred_graph);
+        let stored = reached
+            .then(|| Stored::at(ds, self.commit, self.historical, self.present, overlay))
+            .flatten();
+        let stored = stored.map(|mut stored| {
             if let Some(a) = applied
                 && a.reads_inferred()
             {
@@ -139,8 +148,9 @@ impl Draft {
         });
         let derived = match applied {
             Some(a) => {
-                let derives = a.report.tables > 0 || (!a.reads_inferred() && !a.nodes.is_empty());
-                derives.then(|| a.profile.clone().unwrap_or_else(|| UNRECORDED.into()))
+                // a DESCRIBE derives while it is written, after this
+                a.derives()
+                    .then(|| a.profile.clone().unwrap_or_else(|| UNRECORDED.into()))
             }
             None => self.rdfs.then(|| "rdfs".to_string()),
         };
@@ -210,10 +220,11 @@ pub(super) fn of_export(
     access: Option<&GraphAccess>,
     bytes: Option<u64>,
 ) -> ReadReceiptV1 {
-    let stored = (inferred && holds_inferences(snapshot, access)).then(|| {
-        let historical = resolved.is_some_and(|r| r.historical);
-        Stored::at(ds, snapshot.commit, historical)
-    });
+    let present = inferred && may_read_inferences(access) && has_inferences(snapshot);
+    let historical = resolved.is_some_and(|r| r.historical);
+    let stored = present
+        .then(|| Stored::at(ds, snapshot.commit, historical, present, false))
+        .flatten();
     let derived = opts.rdfs.is_some().then(|| "rdfs".to_string());
     let mut receipt = receipt(
         ds,
@@ -253,26 +264,44 @@ struct Stored {
 }
 
 impl Stored {
-    /// The dataset's inferences as `Sparkles-Inferences` describes them at `commit`. The
-    /// record describes the head's inferences, so those of a past state are unknown.
-    fn at(ds: &Dataset, commit: u64, historical: bool) -> Stored {
-        let reasoning = ds.dataset.reasoning();
-        let profile = reasoning
-            .record()
-            .map_or_else(|| UNRECORDED.to_string(), |record| record.profile);
-        let known = (!historical)
-            .then(|| reasoning.freshness_at(commit))
+    /// The dataset's inferences as `Sparkles-Inferences` describes them at `commit`, or
+    /// `None` when the read had none. `present` says whether the inferred graph has a
+    /// quad. An `overlay` of a run that inferred nothing still counts, since a later run
+    /// could infer more.
+    ///
+    /// The record describes the head's inferences, so the profile and freshness of those of
+    /// a past state are unknown. One read of it answers for both.
+    fn at(
+        ds: &Dataset,
+        commit: u64,
+        historical: bool,
+        present: bool,
+        overlay: bool,
+    ) -> Option<Stored> {
+        let record = (!historical)
+            .then(|| ds.dataset.reasoning().record())
             .flatten();
+        let empty_run = overlay && record.as_ref().is_some_and(|r| r.inferred == 0);
+        if !present && !empty_run {
+            return None;
+        }
+        let known = record
+            .as_ref()
+            .map(|r| sparkles::reasoning::freshness(r, &ds.store, commit));
+        // a run that finished after the read's commit did not write what the read saw
+        let profile = record
+            .filter(|r| r.commit.is_none_or(|c| c <= commit))
+            .map_or_else(|| UNRECORDED.to_string(), |r| r.profile);
         let (freshness, commits_since) = match known.map(|f| (f.stale, f.commits_since)) {
             Some((Some(false), _)) => (ReasoningFreshness::Fresh, None),
             Some((Some(true), since)) => (ReasoningFreshness::Stale, since),
             _ => (ReasoningFreshness::Unknown, None),
         };
-        Stored {
+        Some(Stored {
             profile,
             freshness,
             commits_since,
-        }
+        })
     }
 }
 
@@ -317,17 +346,28 @@ fn receipt(
     receipt
 }
 
-fn restricted(access: Option<&GraphAccess>) -> bool {
+/// What the text of `query` can reach, or `None` when it does not parse.
+pub(super) fn query_sources(ds: &Dataset, query: &str, opts: &QueryOptions) -> Option<Sources> {
+    let parsed = parse_cache::parsed(query, opts).ok()?;
+    let union = ds.store.options().union_default_graph;
+    Some(sparkles::sparql::depth::with_stack(parsed.depth(), || {
+        sources(&parsed, opts, union)
+    }))
+}
+
+/// Whether the caller's grants hide part of the dataset.
+pub(super) fn restricted(access: Option<&GraphAccess>) -> bool {
     access.is_some_and(|a| !a.reads_everything())
 }
 
-fn may_read_inferences(access: Option<&GraphAccess>) -> bool {
+pub(super) fn may_read_inferences(access: Option<&GraphAccess>) -> bool {
     access.is_none_or(|a| a.read.allows_named_iri(INFERRED_GRAPH))
 }
 
-/// Whether `snapshot` has a graph of materialized inferences that the caller may read.
-fn holds_inferences(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
-    may_read_inferences(access) && snapshot.lookup_iri(INFERRED_GRAPH).is_some()
+/// Whether `snapshot` has materialized inferences. An index that cannot be read counts as
+/// having them, since the receipt then claims less.
+fn has_inferences(snapshot: &Snapshot) -> bool {
+    holds_inferences(snapshot).unwrap_or(true)
 }
 
 fn clamp(n: u64) -> u64 {

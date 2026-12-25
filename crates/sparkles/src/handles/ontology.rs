@@ -302,8 +302,10 @@ pub struct Inferences {
     /// `Some(true)` when a commit since the materialization changed a graph it read,
     /// `None` when that is unknown
     pub stale: Option<bool>,
+    /// the commits since the materialization, absent for a caller with restricted grants
     pub commits_since: Option<u64>,
-    /// why the inferences are stale, or why their freshness is unknown
+    /// why the inferences are stale, or why their freshness is unknown, absent for a
+    /// caller with restricted grants
     pub reason: Option<String>,
 }
 
@@ -2366,12 +2368,14 @@ impl Ontologies {
             snapshot,
             &|| check(opts),
         )?;
+        // the count, which the reason repeats, tells of commits that grants can hide
+        let whole = opts.graphs.as_ref().is_none_or(|a| a.reads_everything());
         Ok(Some(Inferences {
             profile: record.profile.clone(),
             graph: n as u32,
             stale: f.stale,
-            commits_since: f.commits_since,
-            reason: f.reason,
+            commits_since: f.commits_since.filter(|_| whole),
+            reason: f.reason.filter(|_| whole),
         }))
     }
 

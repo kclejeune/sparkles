@@ -105,6 +105,7 @@ struct OpenMeta {
     resolved: Option<sparkles::history::Resolved>,
     derived: Option<Arc<sparkles::sparql::reasoning::Applied>>,
     warning: Option<sparkles::sparql::reasoning::ReadWarning>,
+    inferences: QueryInferences,
     algorithmic: bool,
     fmt: ResolvedFormat,
     receipt: Option<read_receipt::Open>,
@@ -360,7 +361,6 @@ fn finish_serialized_response(
     uri: &Uri,
     guard: Registration,
     timeout: Option<std::time::Duration>,
-    inferences: QueryInferences,
     meta: OpenMeta,
     quick: Option<(u64, Instant)>,
     serialized: ApiResult<stream::Serialized>,
@@ -420,7 +420,7 @@ fn finish_serialized_response(
         ds,
         params,
         uri,
-        inferences,
+        meta.inferences,
         meta.seq,
         meta.resolved.as_ref(),
         meta.derived.as_deref(),
@@ -539,6 +539,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
             let warning = cursor.read_warning();
             #[cfg(all(test, feature = "reasoning"))]
             crate::router_tests::reasoning::change_on_read(&open_ds, true);
+            let inferences = inferences.of_query(&open_ds, &query, &options);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
@@ -574,6 +575,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                     resolved,
                     derived,
                     warning,
+                    inferences,
                     algorithmic,
                     fmt,
                     receipt: receipt.clone(),
@@ -633,7 +635,6 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
         &uri,
         guard,
         timeout,
-        inferences,
         meta,
         None,
         serialized,
@@ -730,6 +731,7 @@ pub(super) async fn run_auto_pool(
             let warning = cursor.read_warning();
             #[cfg(all(test, feature = "reasoning"))]
             crate::router_tests::reasoning::change_on_read(&open_ds, true);
+            let inferences = inferences.of_query(&open_ds, &query, &options);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
@@ -765,6 +767,7 @@ pub(super) async fn run_auto_pool(
                     resolved,
                     derived,
                     warning,
+                    inferences,
                     algorithmic,
                     fmt,
                     receipt: receipt.clone(),
@@ -831,7 +834,6 @@ pub(super) async fn run_auto_pool(
         uri,
         guard,
         timeout,
-        inferences,
         meta,
         quick,
         serialized,
@@ -976,6 +978,7 @@ async fn run_in_place_mode(
         let warning = execution.read_warning();
         #[cfg(all(test, feature = "reasoning"))]
         crate::router_tests::reasoning::change_on_read(&run_ds, true);
+        let inferences = inferences.of_query(&run_ds, &query, &options);
         let algorithmic = execution.uses_algorithms();
         let kind = execution.kind();
         let selected = match formats {
@@ -1017,6 +1020,7 @@ async fn run_in_place_mode(
             resolved,
             derived,
             warning,
+            inferences,
             algorithmic,
             fmt,
             receipt,
@@ -1311,7 +1315,7 @@ async fn run_in_place_mode(
                 &ds,
                 params,
                 uri,
-                inferences,
+                meta.inferences,
                 meta.seq,
                 meta.resolved.as_ref(),
                 meta.derived.as_deref(),
@@ -1459,7 +1463,6 @@ async fn run_in_place_mode(
                 uri,
                 guard,
                 timeout,
-                inferences,
                 meta,
                 quick,
                 serialized,
@@ -1485,7 +1488,7 @@ async fn run_in_place_mode(
                     prefixes: prefix_map,
                     io,
                     timeout,
-                    inferences,
+                    inferences: meta.inferences,
                     receipt: meta.receipt,
                     t0: meta.t0,
                     quick: Some((quick_key, meta.quick_began)),
@@ -1612,12 +1615,12 @@ pub(super) async fn serve(
         &uri,
         guard,
         timeout,
-        inferences,
         OpenMeta {
             seq,
             resolved,
             derived,
             warning,
+            inferences,
             algorithmic,
             fmt,
             receipt,

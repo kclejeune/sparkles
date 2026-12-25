@@ -6,6 +6,9 @@ use super::ctx::UNION_GRAPH_IRI;
 use super::walk::{Algebra, Visit, visit_algebra_controlled};
 use super::{ParsedQuery, QueryOptions};
 use crate::INFERRED_GRAPH;
+use crate::error::Result;
+use crate::index::Perm;
+use crate::store::{Chunk, Snapshot};
 use oxrdf::NamedNode;
 use spargebra::algebra::GraphPattern as GP;
 use spargebra::term::NamedNodePattern;
@@ -21,6 +24,9 @@ pub struct Sources {
     /// default graph that is the union of the named graphs. The overlay that
     /// [`QueryOptions::default_graph_extra`] adds is not counted.
     pub inferred_graph: bool,
+    /// the default graph is the store's, which [`QueryOptions::default_graph_extra`]
+    /// joins. A dataset clause or a protocol dataset replaces it.
+    pub store_default: bool,
 }
 
 /// The sources that `parsed` reaches under `opts`. `store_union` is the store's setting
@@ -32,8 +38,12 @@ pub fn sources(parsed: &ParsedQuery, opts: &QueryOptions, store_union: bool) -> 
     let (default, named) = if protocol {
         let has = |iris: &[String], iri: &str| iris.iter().any(|i| i == iri);
         (
-            has(&opts.default_graph_uris, INFERRED_GRAPH)
-                || has(&opts.default_graph_uris, UNION_GRAPH_IRI),
+            // the union replaces the other graphs named beside it
+            if has(&opts.default_graph_uris, UNION_GRAPH_IRI) {
+                !opts.exclude_inferred_from_union
+            } else {
+                has(&opts.default_graph_uris, INFERRED_GRAPH)
+            },
             has(&opts.named_graph_uris, INFERRED_GRAPH),
         )
     } else if let Some(d) = dataset {
@@ -45,6 +55,7 @@ pub fn sources(parsed: &ParsedQuery, opts: &QueryOptions, store_union: bool) -> 
     };
     let mut found = Sources {
         inferred_graph: default,
+        store_default: !protocol && dataset.is_none(),
         ..Default::default()
     };
     let walked = visit_algebra_controlled(Algebra::Pattern(pattern), |item| {
@@ -83,6 +94,24 @@ pub fn sources(parsed: &ParsedQuery, opts: &QueryOptions, store_union: bool) -> 
         Ok(()) => found,
         Err(never) => match never {},
     }
+}
+
+/// Whether the graph of materialized inferences has a quad in `snap`. The vocabulary keeps
+/// the graph's IRI after the graph is cleared, and a triple can mention it, so the IRI alone
+/// says nothing.
+pub fn holds_inferences(snap: &Snapshot) -> Result<bool> {
+    let Some(graph) = snap.lookup_iri(INFERRED_GRAPH) else {
+        return Ok(false);
+    };
+    let mut any = false;
+    snap.scan(Perm::Gspo, &[graph.0], |chunk| {
+        any = match chunk {
+            Chunk::Block(_, start, end) => start < end,
+            Chunk::Row(_) => true,
+        };
+        Ok(!any)
+    })?;
+    Ok(any)
 }
 
 /// Whether the engine answers a `SERVICE` of this name itself, from the dataset's commit.
@@ -198,5 +227,55 @@ mod tests {
             ..Default::default()
         };
         assert!(of_with(plain, &union, false).2);
+        let asserted_union = QueryOptions {
+            exclude_inferred_from_union: true,
+            ..union
+        };
+        assert!(!of_with(plain, &asserted_union, true).2);
+    }
+
+    #[test]
+    fn a_dataset_replaces_the_stores_default_graph() {
+        let joins = |query: &str, opts: &QueryOptions| {
+            let parsed = ParsedQuery::parse(query, None, &[]).unwrap();
+            sources(&parsed, opts, false).store_default
+        };
+        let plain = "SELECT * { ?s ?p ?o }";
+        let opts = QueryOptions::default();
+        assert!(joins(plain, &opts));
+        assert!(!joins("SELECT * FROM <http://e/g> { ?s ?p ?o }", &opts));
+        assert!(!joins(
+            "SELECT * FROM NAMED <http://e/g> { ?s ?p ?o }",
+            &opts
+        ));
+        for opts in [
+            QueryOptions {
+                default_graph_uris: vec!["http://e/g".into()],
+                ..Default::default()
+            },
+            QueryOptions {
+                named_graph_uris: vec!["http://e/g".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(!joins(plain, &opts));
+        }
+    }
+
+    #[test]
+    fn inferences_are_quads_and_not_a_mention() {
+        use crate::store::{Store, StoreOptions};
+        let store = Store::in_memory(StoreOptions::default());
+        let holds = || holds_inferences(&store.snapshot()).unwrap();
+        let update = |text: &str| {
+            crate::sparql::update::update(&store, text, &QueryOptions::default()).unwrap();
+        };
+        assert!(!holds());
+        update("INSERT DATA { <urn:s> <urn:p> <urn:x-sparkles:inferred> }");
+        assert!(!holds());
+        update("INSERT DATA { GRAPH <urn:x-sparkles:inferred> { <urn:s> <urn:p> <urn:o> } }");
+        assert!(holds());
+        update("DELETE DATA { GRAPH <urn:x-sparkles:inferred> { <urn:s> <urn:p> <urn:o> } }");
+        assert!(!holds());
     }
 }
