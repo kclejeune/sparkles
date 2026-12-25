@@ -1,11 +1,14 @@
 //! `sparkles algo`: graph algorithms on a database directory (F14). `run` computes an
 //! algorithm and prints its rows or summary, or writes the results back in batched
-//! commits. `projections` manages the named projections of `algo.json`.
+//! commits. `export` writes a projection as Arrow files, and `projections` manages the
+//! named projections of `algo.json`.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use sparkles::algo::catalog::{Catalog, PredicateDef, ProjectionDef};
+use sparkles::history::At;
 use sparkles::sparql::QueryOptions;
+use sparkles::sparql::algoexport::{ExportRequest, ExportTable};
 use sparkles::sparql::algorun::{AlgoRequest, ProjectionRef, WriteMode, WriteSpec};
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::store::StoreOptions;
@@ -18,6 +21,8 @@ use std::time::Duration;
 pub enum AlgoCmd {
     /// Run an algorithm and print its rows, or write them back to a graph
     Run(RunArgs),
+    /// Write a projection as Arrow IPC streams, nodes.arrows and edges.arrows
+    Export(ExportArgs),
     /// The named projections of a database
     Projections {
         #[command(subcommand)]
@@ -71,6 +76,44 @@ pub struct RunArgs {
     /// One commit for the whole write
     #[arg(long, requires = "write_graph")]
     atomic: bool,
+}
+
+#[derive(clap::Args)]
+pub struct ExportArgs {
+    #[arg(long)]
+    loc: PathBuf,
+    /// The directory of the two files, created when it is missing
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// A named projection
+    #[arg(long, conflicts_with_all = ["predicate", "direction", "node_class", "weight", "default_weight", "aggregate"])]
+    projection: Option<String>,
+    /// A predicate whose triples are edges (repeatable); every predicate but rdf:type by default
+    #[arg(long)]
+    predicate: Vec<String>,
+    /// forward (the default), backward or undirected
+    #[arg(long)]
+    direction: Option<String>,
+    /// A class whose instances are the nodes (repeatable)
+    #[arg(long)]
+    node_class: Vec<String>,
+    /// The property of an edge's reifier that holds its weight
+    #[arg(long)]
+    weight: Option<String>,
+    /// The weight of an edge without that property
+    #[arg(long, requires = "weight")]
+    default_weight: Option<f64>,
+    /// What becomes of parallel edges: none (the default) keeps each, sum, max or count
+    #[arg(long)]
+    aggregate: Option<String>,
+    /// Read this named graph instead of the default graph
+    #[arg(long, value_name = "IRI")]
+    graph: Option<String>,
+    /// Read a past state: a commit number, a time or snapshot:NAME
+    #[arg(long)]
+    at: Option<String>,
+    #[arg(long)]
+    timeout: Option<f64>,
 }
 
 #[derive(clap::Subcommand)]
@@ -203,6 +246,63 @@ fn open_catalog(loc: &Path) -> Result<Catalog> {
     Ok(Catalog::open(Some(loc))?)
 }
 
+fn export_request(a: &ExportArgs) -> ExportRequest {
+    let projection = match &a.projection {
+        Some(name) => ProjectionRef::Named(name.clone()),
+        None => ProjectionRef::Inline(ProjectionDef {
+            predicates: (!a.predicate.is_empty()).then(|| {
+                a.predicate
+                    .iter()
+                    .map(|p| PredicateDef::new(p, None))
+                    .collect()
+            }),
+            direction: a.direction.clone(),
+            node_classes: a.node_class.clone(),
+            weight: a.weight.clone(),
+            default_weight: a.default_weight,
+            aggregate: a.aggregate.clone(),
+        }),
+    };
+    ExportRequest {
+        projection: Some(projection),
+        graph: a.graph.clone(),
+    }
+}
+
+/// Write both tables of a projection to files, each replaced as a whole, and print what
+/// they hold.
+fn export(a: &ExportArgs, opts: StoreOptions, out: &mut impl Write) -> Result<()> {
+    let at: Option<At> = a.at.as_deref().map(str::parse).transpose()?;
+    let ds = open_dataset(&a.loc, opts)?;
+    let qopts = QueryOptions {
+        timeout: a.timeout.map(Duration::from_secs_f64),
+        ..Default::default()
+    };
+    let snapshot = match &at {
+        None => ds.snapshot(),
+        Some(at) => ds.store().snapshot_at(at, &Default::default())?.0,
+    };
+    let export = ds.algorithms().export_of(
+        snapshot,
+        &export_request(a),
+        &ds.with_query_defaults(&qopts),
+    )?;
+    std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
+    for table in ExportTable::ALL {
+        let path = a.out.join(format!("{}.arrows", table.name()));
+        sparkles::fsutil::write_atomic_with(&path, |file| {
+            export
+                .write_ipc(table, file)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
+        .with_context(|| format!("writing {}", path.display()))?;
+    }
+    serde_json::to_writer_pretty(&mut *out, export.info())?;
+    writeln!(out)?;
+    Ok(())
+}
+
 pub fn run(cmd: AlgoCmd, opts: StoreOptions) -> Result<()> {
     let mut out = std::io::stdout().lock();
     match cmd {
@@ -239,6 +339,7 @@ pub fn run(cmd: AlgoCmd, opts: StoreOptions) -> Result<()> {
                 }
             }
         }
+        AlgoCmd::Export(a) => export(&a, opts, &mut out)?,
         AlgoCmd::Projections { cmd } => match cmd {
             ProjectionsCmd::List { loc } => {
                 for (name, s) in open_catalog(&loc)?.list() {
