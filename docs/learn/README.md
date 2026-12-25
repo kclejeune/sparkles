@@ -54,4 +54,5 @@ SPARQL.
   and ontology workbench.
 - [Core concepts](../CONCEPTS.md) explains how Sparkles organizes datasets, commits and
   indexes.
-- [Choose a learning path](../LEARN.md) lists exercises by the question they answer.
+- [First dataset over HTTP](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui)
+  moves from local files to a running server and the web UI.

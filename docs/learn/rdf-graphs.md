@@ -35,13 +35,17 @@ flowchart LR
     frangipane -->|"ex:hasIngredient"| almond["ex:almondFlour"]
 ```
 
-## The three kinds of node
+## The four kinds of term
+
+RDF 1.2 builds every triple from four kinds of term. Subjects are IRIs or blank nodes,
+predicates are IRIs, and objects can be any of the four.
 
 | Term | Example | Use |
 |---|---|---|
 | IRI | `ex:croissant` | A global name. Two datasets that use the same IRI are talking about the same thing. |
 | Literal | `"2026-03-01"^^xsd:date` | A value such as text, a number or a date. |
 | Blank node | `[ ex:grams 40 ]` or `_:b1` | A thing without a global name. Its label has meaning only inside one document. |
+| Triple term | `<<( ex:frangipane ex:hasIngredient ex:butter )>>` | A triple used as the object of another triple, which lets a graph describe its own statements. |
 
 **IRIs** make merging cheap. `ex:croissant` expands to
 `https://bakery.example/croissant`, so a supplier, a shop and an agent can publish facts
@@ -57,9 +61,13 @@ spelled differently but compare as equal numbers.
 line of a recipe. An IRI is the better choice for anything that another file, query or
 person will mention.
 
+**Triple terms** carry evidence and other details about a statement.
+[Statements about statements](#statements-about-statements) shows one in use.
+
 ## Named graphs
 
-A named graph groups triples under an IRI. The resulting statement has four parts and is
+A named graph pairs a set of triples with a name, which is an IRI or a blank node. An IRI
+lets other files and queries refer to the graph. A triple together with its graph name is
 called a quad. Named graphs commonly separate facts by source, tenant or review status.
 RDF leaves the meaning of the grouping to the application.
 
@@ -112,8 +120,7 @@ chocolate that the shop does not. Both gaps matter on the next pages.
 Real knowledge needs evidence. The `{| … |}` block in the frangipane recipe annotates one
 triple with the document behind it and the date somebody checked it.
 
-RDF 1.2 models this with a **triple term**, written `<<( s p o )>>`, which lets a triple
-appear as the object of another triple. The annotation above is shorthand for the
+RDF 1.2 models this with a triple term, written `<<( s p o )>>`. The annotation above is shorthand for the
 following statements.
 
 ```turtle

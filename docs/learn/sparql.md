@@ -20,8 +20,9 @@ declare each one, as in `PREFIX ex: <https://bakery.example/>`.
 
 ## Match a pattern
 
-Each line of a `WHERE` block is a triple pattern. Patterns that share a variable join on
-it, so there is no `JOIN` keyword and no foreign key to remember.
+A triple pattern is a triple that can hold variables. Patterns that share a variable join
+on it, so there is no `JOIN` keyword and no foreign key to remember. A `WHERE` block
+combines triple patterns with clauses such as `OPTIONAL` and `FILTER`.
 
 ```sparql
 SELECT ?name ?price WHERE {
@@ -85,7 +86,7 @@ any change to it.
 | `SELECT` | A table of variable bindings | Reports and application code |
 | `ASK` | True or false | Checks and guards |
 | `CONSTRUCT` | A new graph built from a template | Exports, views and context for an agent |
-| `DESCRIBE` | A graph about one resource | Exploration |
+| `DESCRIBE` | A graph about one or more resources | Exploration |
 
 This `CONSTRUCT` turns the path query into direct links from each product to the kinds of
 ingredient inside it.
