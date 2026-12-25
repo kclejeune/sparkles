@@ -308,6 +308,31 @@ fn templates_with_mappings_and_without_headers() {
     );
 }
 
+/// Every element that a WHERE clause can start with sees the row, ARQ's included.
+#[test]
+fn template_elements_see_the_row() {
+    let want = [
+        "<http://e/1> <http://e/p> \"1\"",
+        "<http://e/2> <http://e/p> \"2\"",
+    ];
+    let iri = "IRI(CONCAT('http://e/', ?id))";
+    for w in [
+        format!("BIND({iri} AS ?s)"),
+        format!("LET(?s := {iri})"),
+        "UNFOLD(STRDT(CONCAT('[<http://e/', ?id, '>]'), <http://w3id.org/awslabs/neptune/SPARQL-CDTs/List>) AS ?s)".to_string(),
+        format!("LATERAL {{ BIND({iri} AS ?s) }}"),
+        format!("SEMIJOIN {{ VALUES ?id {{ '1' '2' }} }} BIND({iri} AS ?s)"),
+        format!("ANTIJOIN {{ VALUES ?id {{ '3' }} }} LET(?s := {iri})"),
+        format!("MINUS {{ VALUES ?id {{ '3' }} }} LET(?t := {iri}) BIND(?t AS ?s)"),
+    ] {
+        let q = format!("CONSTRUCT {{ ?s <http://e/p> ?id }} WHERE {{ {w} }}");
+        assert_eq!(run("id\n1\n2\n", &template(&q, None)).unwrap(), want, "{q}");
+    }
+    // a nested group is evaluated on its own, as after a VALUES block
+    let q = format!("CONSTRUCT {{ ?s <http://e/p> ?id }} WHERE {{ {{ BIND({iri} AS ?s) }} }}");
+    assert!(run("id\n1\n", &template(&q, None)).unwrap().is_empty());
+}
+
 /// Blank nodes of a template are new per row, also across batches.
 #[test]
 fn template_blank_nodes_per_row() {

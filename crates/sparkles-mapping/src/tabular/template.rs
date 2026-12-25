@@ -18,7 +18,14 @@ use std::sync::Arc;
 /// Tarql's namespace.
 pub const TARQL: &str = "http://tarql.github.io/tarql#";
 
-/// A parsed and checked CONSTRUCT template: one or more queries.
+/// The variable of the `VALUES` block that each query is parsed with, which marks where
+/// the rows go. The parser puts the block first in the WHERE clause's own group. The
+/// algebra alone does not show that place, since a nested group becomes the same
+/// operators as the group around it.
+const ROWS: &str = "__sparkles_rows";
+
+/// A parsed and checked CONSTRUCT template: one or more queries, each with the [`ROWS`]
+/// block at the start of its WHERE clause.
 pub struct Template {
     queries: Vec<Query>,
     prefixes: Vec<(String, String)>,
@@ -86,7 +93,12 @@ impl Template {
     }
 
     fn parse_one(text: &str, base: Option<&str>) -> Result<Query> {
-        let query = sparkles_core::sparql::parse_query(text, base, &[])?;
+        let mut query = sparkles_core::sparql::parse_query_listed(
+            text,
+            base,
+            &[],
+            &[(ROWS.to_string(), Vec::new())],
+        )?;
         let refuse = |what: &str| {
             Err(Error::invalid(format!(
                 "a CSV template cannot use {what}: rows are mapped in batches, one solution per row"
@@ -97,7 +109,7 @@ impl Template {
             pattern,
             graph_templates,
             ..
-        } = &query
+        } = &mut query
         else {
             return Err(Error::invalid("a CSV template must be a CONSTRUCT query"));
         };
@@ -112,23 +124,27 @@ impl Template {
                 "a CSV template cannot use FROM or FROM NAMED: it reads the table only",
             ));
         }
-        let mut top = pattern;
-        loop {
-            match top {
-                GraphPattern::OrderBy { .. } => return refuse("ORDER BY"),
-                GraphPattern::Slice { .. } => return refuse("LIMIT or OFFSET"),
-                GraphPattern::Group { .. } => return refuse("GROUP BY or an aggregate"),
-                GraphPattern::Distinct { inner }
-                | GraphPattern::Reduced { inner }
-                | GraphPattern::Project { inner, .. } => top = inner,
-                _ => break,
-            }
-        }
         if uses_service(pattern) {
             return Err(Error::invalid(
                 "a CSV template cannot use SERVICE: an import does not reach other endpoints",
             ));
         }
+        // a modifier between the query and its rows would see one batch at a time; one of
+        // a subquery does not stand there
+        let mut at = &mut *pattern;
+        loop {
+            match at {
+                GraphPattern::OrderBy { .. } => return refuse("ORDER BY"),
+                GraphPattern::Slice { .. } => return refuse("LIMIT or OFFSET"),
+                GraphPattern::Group { .. } => return refuse("GROUP BY or an aggregate"),
+                _ => {}
+            }
+            match toward_rows(at) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        join_triples(pattern);
         Ok(query)
     }
 
@@ -148,42 +164,25 @@ impl Template {
 
     /// Query `i` with `values` at the start of its WHERE clause.
     fn with_values(&self, i: usize, values: GraphPattern) -> Query {
-        match &self.queries[i] {
-            Query::Construct {
-                template,
-                graph_templates,
-                dataset,
-                pattern,
-                base_iri,
-            } => Query::Construct {
-                template: template.clone(),
-                graph_templates: graph_templates.clone(),
-                dataset: dataset.clone(),
-                // the parser projects a CONSTRUCT's pattern onto the WHERE clause's
-                // variables: the values go inside that projection, with their own
-                // variables, which the template may use without the WHERE clause naming
-                // them: they are projected too
-                pattern: match pattern {
-                    GraphPattern::Project { inner, variables } => {
-                        let mut variables = variables.clone();
-                        if let GraphPattern::Values { variables: vs, .. } = &values {
-                            for v in vs {
-                                if !variables.contains(v) {
-                                    variables.push(v.clone());
-                                }
-                            }
-                        }
-                        GraphPattern::Project {
-                            inner: Box::new(prepend((**inner).clone(), values)),
-                            variables,
-                        }
+        let mut query = self.queries[i].clone();
+        let Query::Construct { pattern, .. } = &mut query else {
+            unreachable!("checked by parse")
+        };
+        // the parser projects a CONSTRUCT's pattern onto the WHERE clause's variables: the
+        // rows' variables, which the template may use without the WHERE clause naming them,
+        // are projected too
+        if let GraphPattern::Project { variables, .. } = pattern {
+            variables.retain(|v| v.as_str() != ROWS);
+            if let GraphPattern::Values { variables: vs, .. } = &values {
+                for v in vs {
+                    if !variables.contains(v) {
+                        variables.push(v.clone());
                     }
-                    p => prepend(p.clone(), values),
-                },
-                base_iri: base_iri.clone(),
-            },
-            _ => unreachable!("checked by parse"),
+                }
+            }
         }
+        put_rows(pattern, values);
+        query
     }
 }
 
@@ -339,60 +338,57 @@ pub fn lookup_id(node: &oxrdf::BlankNode) -> Option<sparkles_core::id::Id> {
     sparkles_core::store::parse_bnode_label(rest)
 }
 
-/// Put `values` before the first element of the group `p`: the leftmost operand of the
-/// joins, left joins, minuses, filters and extensions that SPARQL's translation of a
-/// group builds from left to right.
-fn prepend(p: GraphPattern, values: GraphPattern) -> GraphPattern {
-    match p {
-        GraphPattern::Join { left, right } => GraphPattern::Join {
-            left: Box::new(prepend(*left, values)),
-            right,
-        },
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } => GraphPattern::LeftJoin {
-            left: Box::new(prepend(*left, values)),
-            right,
-            expression,
-        },
-        GraphPattern::Minus { left, right } => GraphPattern::Minus {
-            left: Box::new(prepend(*left, values)),
-            right,
-        },
-        GraphPattern::Filter { expr, inner } => GraphPattern::Filter {
-            expr,
-            inner: Box::new(prepend(*inner, values)),
-        },
-        GraphPattern::Extend {
-            inner,
-            variable,
-            expression,
-        } => GraphPattern::Extend {
-            inner: Box::new(prepend(*inner, values)),
-            variable,
-            expression,
-        },
-        GraphPattern::Bgp { patterns } if patterns.is_empty() => values,
-        other => GraphPattern::Join {
-            left: Box::new(values),
-            right: Box::new(other),
-        },
+/// Put `values` in the place of the [`ROWS`] block of `p`.
+fn put_rows(p: &mut GraphPattern, values: GraphPattern) {
+    if is_rows(p) {
+        *p = values;
+    } else if let Some(next) = toward_rows(p) {
+        put_rows(next, values);
     }
 }
 
-fn uses_service(p: &GraphPattern) -> bool {
+/// Make the triples of the WHERE clause's group that only FILTERs separate one basic graph
+/// pattern, as the parser does without a leading block. It joins the block with the group's
+/// first triples, and the later ones then stand in joins of their own, where a blank node
+/// that both name would no longer join them.
+fn join_triples(p: &mut GraphPattern) {
+    if let Some(next) = toward_rows(p) {
+        join_triples(next);
+    }
+    if let GraphPattern::Join { left, right } = p
+        && let GraphPattern::Bgp { patterns: later } = &mut **right
+        && let GraphPattern::Join {
+            left: block,
+            right: first,
+        } = &mut **left
+        && is_rows(block)
+        && let GraphPattern::Bgp { patterns } = &mut **first
+    {
+        patterns.append(later);
+        let joined = std::mem::take(&mut **left);
+        *p = joined;
+    }
+}
+
+fn is_rows(p: &GraphPattern) -> bool {
+    matches!(p, GraphPattern::Values { variables, .. }
+        if matches!(variables.as_slice(), [v] if v.as_str() == ROWS))
+}
+
+/// The operand of `p` that starts with the [`ROWS`] block when `p` does: the left or the
+/// inner one of each operator that the parser builds from left to right over the elements
+/// of a group, and the operand of a solution modifier. The other operators are elements of
+/// a group, which stand after the block. The match has no wildcard arm, so that a new
+/// operator is placed before this compiles.
+fn toward_rows(p: &mut GraphPattern) -> Option<&mut GraphPattern> {
     match p {
-        GraphPattern::Service { .. } => true,
-        GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::SemiJoin { left, right }
-        | GraphPattern::AntiJoin { left, right } => uses_service(left) || uses_service(right),
+        GraphPattern::Join { left, .. }
+        | GraphPattern::LeftJoin { left, .. }
+        | GraphPattern::Lateral { left, .. }
+        | GraphPattern::Minus { left, .. }
+        | GraphPattern::SemiJoin { left, .. }
+        | GraphPattern::AntiJoin { left, .. } => Some(left),
         GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
         | GraphPattern::Extend { inner, .. }
         | GraphPattern::Assign { inner, .. }
         | GraphPattern::Unfold { inner, .. }
@@ -401,9 +397,23 @@ fn uses_service(p: &GraphPattern) -> bool {
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. } => uses_service(inner),
-        _ => false,
+        | GraphPattern::Group { inner, .. } => Some(inner),
+        GraphPattern::Bgp { .. }
+        | GraphPattern::Path { .. }
+        | GraphPattern::Union { .. }
+        | GraphPattern::Graph { .. }
+        | GraphPattern::Service { .. }
+        | GraphPattern::Values { .. } => None,
     }
+}
+
+/// Whether `p` uses SERVICE anywhere, the patterns inside its expressions included.
+fn uses_service(p: &GraphPattern) -> bool {
+    sparkles_core::sparql::visit_graph_patterns(p, |p| match p {
+        GraphPattern::Service { .. } => Err(()),
+        _ => Ok(()),
+    })
+    .is_err()
 }
 
 fn declared_prefixes(text: &str) -> Vec<(String, String)> {
@@ -477,6 +487,9 @@ mod tests {
             "CONSTRUCT { ?s ?p ?o } WHERE { BIND(1 AS ?o) } LIMIT 10",
             "CONSTRUCT { ?s ?p ?o } WHERE { BIND(1 AS ?o) } ORDER BY ?o",
             "CONSTRUCT { ?s ?p ?o } WHERE { SERVICE <http://e/sparql> { ?s ?p ?o } }",
+            "CONSTRUCT { ?s ?p ?o } WHERE { BIND(1 AS ?o) } GROUP BY ?o",
+            "CONSTRUCT { ?s ?p ?o } WHERE { BIND(1 AS ?o) } GROUP BY ?o HAVING(COUNT(*) > 1)",
+            "CONSTRUCT { ?s ?p ?o } WHERE { BIND(1 AS ?o) } GROUP BY ?o VALUES ?o { 1 }",
         ] {
             assert!(Template::parse(q, None).is_err(), "{q}");
         }
@@ -492,6 +505,142 @@ mod tests {
                 (String::new(), "http://d/".to_string())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod walker_tests {
+    use super::*;
+
+    /// SERVICE is refused in every operator and every expression position.
+    #[test]
+    fn service_is_refused_wherever_it_stands() {
+        let s = "{ SERVICE SILENT <http://e/sparql> { ?a ?b ?c } }";
+        for w in [
+            s.to_string(),
+            format!("OPTIONAL {s}"),
+            format!("OPTIONAL {{ ?x ?y ?z FILTER EXISTS {s} }}"),
+            format!("{{}} UNION {s}"),
+            format!("MINUS {s}"),
+            format!("LATERAL {s}"),
+            format!("SEMIJOIN {s}"),
+            format!("ANTIJOIN {s}"),
+            format!("GRAPH ?g {s}"),
+            format!("FILTER EXISTS {s}"),
+            format!("FILTER(1 IN (2, IF(NOT EXISTS {s}, 1, 2)))"),
+            format!("FILTER EXISTS {{ FILTER EXISTS {s} }}"),
+            format!("BIND(EXISTS {s} AS ?x)"),
+            format!("LET(?x := EXISTS {s})"),
+            format!("UNFOLD(COALESCE(EXISTS {s}) AS ?x)"),
+            format!("{{ SELECT ?a {s} LIMIT 1 }}"),
+            format!("{{ SELECT ?a {{ ?a ?b ?c }} ORDER BY (EXISTS {s}) }}"),
+            format!("{{ SELECT (SUM(IF(EXISTS {s}, 1, 0)) AS ?n) {{ ?a ?b ?c }} }}"),
+            format!("{{ SELECT (FOLD(?a, EXISTS {s}) AS ?n) {{ ?a ?b ?c }} }}"),
+            format!("{{ SELECT (FOLD(?a ORDER BY EXISTS {s}) AS ?n) {{ ?a ?b ?c }} }}"),
+            format!("{{ SELECT ?a {{ ?a ?b ?c }} GROUP BY ?a HAVING(EXISTS {s}) }}"),
+        ] {
+            let q = format!("CONSTRUCT {{ <urn:s> <urn:p> ?o }} WHERE {{ BIND(1 AS ?o) {w} }}");
+            let e = Template::parse(&q, None).err().expect(&q).to_string();
+            assert!(e.contains("SERVICE"), "{q}: {e}");
+        }
+    }
+
+    /// The rows stand where a VALUES block written first in the WHERE clause stands: the
+    /// two queries are the same, but for the basic graph patterns that such a block splits.
+    #[test]
+    fn rows_stand_where_a_leading_values_block_does() {
+        let block = "VALUES ?id { \"1\" \"2\" }";
+        // the parser names an aggregate's variable at random
+        let random = regex::Regex::new("name: \"[0-9a-f]{20,32}\"").unwrap();
+        for w in [
+            "",
+            "?s ?p ?id",
+            "?s ?p ?id . FILTER(?id > 1) BIND(1 AS ?x)",
+            "?s <urn:p>+ ?id",
+            "BIND(?id AS ?x)",
+            "LET(?x := ?id)",
+            "UNFOLD(?id AS ?x)",
+            "UNFOLD(?id AS ?x, ?y) LET(?z := ?y) BIND(?z AS ?w)",
+            "LATERAL { BIND(?id AS ?x) }",
+            "SEMIJOIN { ?id ?p ?o }",
+            "ANTIJOIN { ?id ?p ?o } BIND(?id AS ?x)",
+            "MINUS { ?id ?p ?o } LET(?x := ?id)",
+            "OPTIONAL { ?id ?p ?o FILTER(?o > ?id) } LATERAL { ?o ?q ?r }",
+            "{ BIND(?id AS ?x) }",
+            "{ LET(?x := ?id) } LATERAL { BIND(?id AS ?y) }",
+            "{ BIND(?id AS ?x) } UNION { BIND(?id AS ?x) }",
+            "GRAPH ?g { ?id ?p ?o }",
+            "{ SELECT ?id (COUNT(*) AS ?n) { ?id ?p ?o } GROUP BY ?id ORDER BY ?n LIMIT 3 }",
+            "VALUES ?x { 1 } FILTER(?x < ?id) FILTER EXISTS { ?id ?p ?x }",
+        ] {
+            let t = Template::parse(&format!("CONSTRUCT {{ ?x ?y ?id }} WHERE {{ {w} }}"), None)
+                .unwrap_or_else(|e| panic!("{w}: {e}"));
+            let written = format!("CONSTRUCT {{ ?x ?y ?id }} WHERE {{ {block} {w} }}");
+            let written = sparkles_core::sparql::parse_query(&written, None, &[]).unwrap();
+            let mut values = None;
+            let Query::Construct { pattern, .. } = &written else {
+                panic!("a CONSTRUCT")
+            };
+            sparkles_core::sparql::visit_graph_patterns(pattern, |p| {
+                if let GraphPattern::Values { variables, .. } = p
+                    && variables[0].as_str() == "id"
+                {
+                    values = Some(p.clone());
+                }
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            let sorted = |mut q: Query| {
+                if let Query::Construct {
+                    pattern: GraphPattern::Project { variables, .. },
+                    ..
+                } = &mut q
+                {
+                    variables.sort();
+                }
+                q
+            };
+            let shown = |q: Query| {
+                let q = format!("{:?}", sorted(q));
+                random.replace_all(&q, "name: random").into_owned()
+            };
+            assert_eq!(
+                shown(t.with_values(0, values.unwrap())),
+                shown(written),
+                "{w}"
+            );
+        }
+    }
+
+    /// Triples on both sides of a FILTER stay one basic graph pattern, which their blank
+    /// nodes are scoped to.
+    #[test]
+    fn the_rows_do_not_split_a_basic_graph_pattern() {
+        let t = Template::parse(
+            "CONSTRUCT { ?s ?p ?id } WHERE { ?s ?p _:b FILTER(?s != ?p) _:b ?q ?id FILTER(?p != ?q) ?id ?r _:b }",
+            None,
+        )
+        .unwrap();
+        let q = t.with_values(
+            0,
+            GraphPattern::Values {
+                variables: vec![Variable::new_unchecked("id")],
+                bindings: vec![],
+            },
+        );
+        let Query::Construct { pattern, .. } = &q else {
+            panic!("a CONSTRUCT")
+        };
+        let mut sizes = Vec::new();
+        sparkles_core::sparql::visit_graph_patterns(pattern, |p| {
+            if let GraphPattern::Bgp { patterns } = p {
+                sizes.push(patterns.len());
+            }
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(sizes, [3]);
+        assert!(!format!("{q:?}").contains(ROWS));
     }
 }
 

@@ -373,8 +373,9 @@ WHERE {
 
 The query is refused before any row is read if it is not a CONSTRUCT, if it has a
 `FROM` or `FROM NAMED` clause, `ORDER BY`, `LIMIT`, `OFFSET`, `GROUP BY` or an aggregate
-at its top level, or if it uses `SERVICE`. Each of those would either reach outside the
-import or depend on more than one row, and rows are processed in batches (§5.2).
+at its top level, or if it uses `SERVICE` anywhere, `EXISTS` patterns included. Each of
+those would either reach outside the import or depend on more than one row, and rows are
+processed in batches (§5.2).
 Tarql's extension functions, such as `tarql:expandPrefix` and `apf:strSplit`, are not
 provided. SPARQL's string functions, `IRI`, `ENCODE_FOR_URI` and the XSD casts cover the
 usual mappings.
@@ -386,7 +387,9 @@ the same in its algebra. It parses the query once, then for each batch of 10,000
 puts a `VALUES` table of the batch at the start of the WHERE clause's group, joined
 before the group's first element, and runs the query with the engine's evaluator. A
 `BIND` or `FILTER` of the group therefore sees the row's variables, exactly as if the
-`VALUES` block had been written first inside the braces.
+`VALUES` block had been written first inside the braces. ARQ's `LET`, `UNFOLD`,
+`LATERAL`, `SEMIJOIN` and `ANTIJOIN` elements see them in the same way. A nested group or
+a subquery is evaluated on its own first, so an expression inside it does not see them.
 
 Each batch runs with the query budgets of the caller: the memory and row budgets of
 [C01](C01-observability-and-budgets.md) on the server, and none on the CLI. A batch that
