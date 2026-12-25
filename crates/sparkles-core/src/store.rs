@@ -147,12 +147,11 @@ pub(crate) mod staged;
 mod staged_load;
 #[cfg(test)]
 mod stored_nodes_tests;
+#[cfg(test)]
+mod test_support;
 pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
-// the geometry tests are the only users
-#[cfg(all(test, feature = "geo"))]
-mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::flat_options;
 mod vector;
