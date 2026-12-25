@@ -170,7 +170,8 @@ RULES = [
     (["ui/*"], ["base", "ui"]),
     # The Python tests also read Jena's patch fixtures from sparkles-core.
     (["crates/sparkles-py/*", "scripts/py-test.sh", "crates/sparkles-core/tests/patch/*"], ["base", "py"]),
-    (["crates/sparkles-ffi/*", "jvm/*", "scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py"],
+    # The JVM tests compile and run the Jena client checks.
+    (["crates/sparkles-ffi/*", "jvm/*", "testsuite/jena-clients/*", "scripts/jvm-native.sh", "scripts/jvm-gradle.sh", "scripts/with-lock.py"],
      ["base", "jvm"]),
     ([
         "crates/sparkles-node/*", "js/*", "scripts/node-native.sh",

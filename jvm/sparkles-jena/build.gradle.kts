@@ -347,6 +347,10 @@ tasks.named<KotlinCompile>("compileFfiKotlin") {
     }
 }
 
+// The HTTP client checks of `mise run test:jena-clients`, which JenaClientsTest runs
+// against Jena's Fuseki over a Sparkles dataset.
+sourceSets.test { java.srcDir(repoRoot.resolve("testsuite/jena-clients")) }
+
 dependencies {
     "ffiImplementation"(libs.jna)
     api(libs.jena.arq)

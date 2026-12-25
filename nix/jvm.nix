@@ -106,11 +106,13 @@ let
       )
     );
 
-    # jvm/ with the project's license beside it, which the jar carries
+    # jvm/ with the project's license beside it, which the jar carries, and the HTTP client
+    # checks that its tests compile
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
         ../LICENSE
+        ../testsuite/jena-clients
         (lib.fileset.difference ../jvm (
           lib.fileset.unions [
             (lib.fileset.maybeMissing ../jvm/build)

@@ -39,6 +39,7 @@ on:
       - "crates/sparkles-ffi/examples/**"
       - "vendor/**"
       - "jvm/**"
+      - "testsuite/jena-clients/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"

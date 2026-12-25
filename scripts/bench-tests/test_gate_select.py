@@ -167,6 +167,7 @@ class Selection(unittest.TestCase):
             "crates/sparkles-py/src/lib.rs": ["py:lint", "py:test"],
             "scripts/py-test.sh": ["py:lint", "py:test"],
             "jvm/sparkles-jena/src/main/kotlin/A.kt": ["jvm:lint", "jvm:rust-test", "jvm:test"],
+            "testsuite/jena-clients/JenaClients.java": ["jvm:lint", "jvm:rust-test", "jvm:test"],
             "crates/sparkles-ffi/src/lib.rs": ["jvm:lint", "jvm:rust-test", "jvm:test"],
             "js/client/src/x.ts": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
             "crates/sparkles-node/src/lib.rs": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],

@@ -9,6 +9,9 @@
 // The server must be open (no --auth-config) and empty, and serve direct Graph Store
 // naming (--gsp-direct-naming). Every check prints PASS or FAIL; the exit status is the
 // number of failures (capped at 100).
+//
+// The JVM binding's tests compile this file too and run its protocol checks against
+// Jena's Fuseki over a Sparkles dataset, so it keeps to Java 17 and to Jena's own classes.
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -108,12 +111,7 @@ public class JenaClients {
 
         adminFuseki();
         String ds = server + "/jc";
-        queries(ds);
-        updates(ds);
-        gsp(ds);
-        datasetProtocol(ds);
-        connections(ds);
-        compression(ds);
+        protocols(ds);
         directNaming(ds);
         shacl(ds);
         patches();
@@ -126,6 +124,26 @@ public class JenaClients {
         for ( String f : failures )
             System.out.println("  FAIL " + f);
         System.exit(Math.min(failures.size(), 100));
+    }
+
+    /**
+     * The checks of the SPARQL and Graph Store protocols, which need nothing of Sparkles'
+     * own server. JenaClientsTest of the JVM binding runs them against Jena's Fuseki.
+     */
+    static void protocols(String ds) {
+        queries(ds);
+        updates(ds);
+        gsp(ds);
+        datasetProtocol(ds);
+        connections(ds);
+        compression(ds);
+    }
+
+    /** Starts over against another server whose dataset is {@code /jc}. */
+    static void reset(String base) {
+        server = base;
+        passed = 0;
+        failures.clear();
     }
 
     // ---------------------------------------------------------------- harness ----
@@ -305,6 +323,35 @@ public class JenaClients {
             Resp r = send("POST", "/$/datasets", "text/turtle", utf8(cfg));
             expectStatus(400, r, "assembler with text:TextDataset");
             expect(r.body().contains("text:TextDataset") || r.body().contains("TextDataset"), "the error names the type: " + r.body());
+        });
+        check("admin: an assembler with a text index, reported by a dry run and then created", () -> {
+            String cfg = """
+                @prefix fuseki: <http://jena.apache.org/fuseki#> .
+                @prefix tdb2: <http://jena.apache.org/2016/tdb#> .
+                @prefix text: <http://jena.apache.org/text#> .
+                @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                <#service> a fuseki:Service ; fuseki:name "jt" ;
+                    fuseki:endpoint [ fuseki:operation fuseki:query ] ;
+                    fuseki:endpoint [ fuseki:operation fuseki:update ] ;
+                    fuseki:dataset <#text> .
+                <#text> a text:TextDataset ; text:dataset <#data> ; text:index <#index> .
+                <#data> a tdb2:DatasetTDB2 ; tdb2:location "--mem--" .
+                <#index> a text:TextIndexLucene ; text:directory "mem" ; text:entityMap <#map> .
+                <#map> a text:EntityMap ; text:entityField "uri" ; text:defaultField "label" ;
+                    text:map ( [ text:field "label" ; text:predicate rdfs:label ] ) .
+                """;
+            Resp dry = send("POST", "/$/datasets?dryRun=true", "text/turtle", utf8(cfg));
+            expectStatus(200, dry, "dry run");
+            expect(dry.json().get("accepted").getAsBoolean().value(), "accepted: " + dry.body());
+            expectStatus(404, get("/$/datasets/jt"), "a dry run creates nothing");
+            expect2xx(send("POST", "/$/datasets", "text/turtle", utf8(cfg)), "create jt");
+            UpdateExecHTTP.service(server + "/jt").update("PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
+                + "INSERT DATA { <http://example.org/r> rdfs:label \"red bicycle\" }").execute();
+            try ( QueryExec qe = QueryExecHTTP.service(server + "/jt")
+                    .query("PREFIX text: <http://jena.apache.org/text#> SELECT ?s { ?s text:query \"bicycle\" }").build() ) {
+                expectEq(1, count(qe.select()), "text:query rows");
+            }
+            expect2xx(send("DELETE", "/$/datasets/jt", null, null), "delete jt");
         });
         check("admin: GET /$/server describes datasets the Fuseki way", () -> {
             Resp r = get("/$/server");
