@@ -1,0 +1,155 @@
+# The TCK scenarios that Phase 1 of openCypher leaves out (spec F01 §12). Each line is a
+# scenario, a reason from the list in tck.rs, and a note. `#*` stands for every example of
+# an outline, and `#2` for its second one.
+
+Match8[2] writes the query writes
+Return2[14] writes the query writes
+Return2[15] writes the query writes
+Return2[16] writes the query writes
+Return2[17] writes the query writes
+With4[7] writes the query writes
+Unwind1[6] writes the query writes
+Unwind1[14] writes the query writes
+Pattern1[24] writes the query writes
+Graph3[1] writes the query writes
+Graph3[2] writes the query writes
+Graph3[3] writes the query writes
+Graph3[4] writes the query writes
+Graph7[2] writes the query writes
+Graph7[3] writes the query writes
+
+Return2[7] list-property concatenates two list properties
+Return3[2] list-property returns a list property
+Return5[5] list-property returns a list property
+WithOrderBy1[31]#* list-property sorts by a list property
+WithOrderBy1[32]#* list-property sorts by a list property
+WithOrderBy2[9]#* list-property sorts by a list property
+WithOrderBy2[10]#* list-property sorts by a list property
+
+Literals2[9] integer-overflow expects an error for a literal past 64 bits
+Literals2[10] integer-overflow expects an error for a literal past 64 bits
+Literals3[16] integer-overflow expects an error for a literal past 64 bits
+Literals3[17] integer-overflow expects an error for a literal past 64 bits
+Literals4[9] integer-overflow expects an error for a literal past 64 bits
+Literals4[10] integer-overflow expects an error for a literal past 64 bits
+
+Match4[4] setup the setup aggregates nodes
+
+Match4[5] later-phase an unbounded pattern with properties
+Match4[8] later-phase a bound list of relationships in a pattern
+Match9[6] later-phase a bound list of relationships in a pattern
+Match9[7] later-phase a bound list of relationships in a pattern
+Match6[15] later-phase an unbounded pattern that binds a path or a list
+Match6[20] later-phase an unbounded pattern that binds a path or a list
+Match7[19] later-phase an unbounded pattern that binds a path or a list
+Match7[20] later-phase an unbounded pattern that binds a path or a list
+Match9[5] later-phase an unbounded pattern that binds a path or a list
+Match9[8] later-phase an unbounded pattern that binds a path or a list
+Match9[9] later-phase an unbounded pattern that binds a path or a list
+MatchWhere1[14] later-phase an unbounded pattern that binds a path or a list
+Return6[8] later-phase an unbounded pattern that binds a path or a list
+Return6[13] later-phase an unbounded pattern that binds a path or a list
+ReturnOrderBy2[12] later-phase an unbounded pattern that binds a path or a list
+Match7[14] later-phase an unbounded pattern without a direction
+Pattern1[8] later-phase an unbounded pattern without a direction
+Pattern1[17] later-phase an unbounded pattern without a direction
+Match9[1] later-phase last()
+Return4[11] later-phase head() of a collected list
+With4[6] later-phase head() of a collected list
+Return5[1] later-phase DISTINCT over maps
+Return5[3] later-phase DISTINCT over maps
+Return5[4] later-phase DISTINCT over maps
+With5[2] later-phase DISTINCT over maps
+With6[4] later-phase an unbounded pattern that binds a path
+ReturnOrderBy1[11] later-phase UNWIND of a computed list
+ReturnOrderBy1[12] later-phase UNWIND of a computed list
+WithOrderBy1[21] later-phase UNWIND of a computed list
+WithOrderBy1[22] later-phase UNWIND of a computed list
+ReturnOrderBy4[1] later-phase a list index
+WithOrderBy1[45]#* later-phase a list comprehension
+WithOrderBy1[11] later-phase temporal values
+WithOrderBy1[12] later-phase temporal values
+WithOrderBy1[13] later-phase temporal values
+WithOrderBy1[14] later-phase temporal values
+WithOrderBy1[15] later-phase temporal values
+WithOrderBy1[16] later-phase temporal values
+WithOrderBy1[17] later-phase temporal values
+WithOrderBy1[18] later-phase temporal values
+WithOrderBy1[19] later-phase temporal values
+WithOrderBy1[20] later-phase temporal values
+WithOrderBy1[33]#* later-phase temporal values
+WithOrderBy1[34]#* later-phase temporal values
+WithOrderBy1[35]#* later-phase temporal values
+WithOrderBy1[36]#* later-phase temporal values
+WithOrderBy1[37]#* later-phase temporal values
+WithOrderBy1[38]#* later-phase temporal values
+WithOrderBy1[39]#* later-phase temporal values
+WithOrderBy1[40]#* later-phase temporal values
+WithOrderBy1[41]#* later-phase temporal values
+WithOrderBy1[42]#* later-phase temporal values
+WithOrderBy2[11]#* later-phase temporal values
+WithOrderBy2[12]#* later-phase temporal values
+WithOrderBy2[13]#* later-phase temporal values
+WithOrderBy2[14]#* later-phase temporal values
+WithOrderBy2[15]#* later-phase temporal values
+WithOrderBy2[16]#* later-phase temporal values
+WithOrderBy2[17]#* later-phase temporal values
+WithOrderBy2[18]#* later-phase temporal values
+WithOrderBy2[19]#* later-phase temporal values
+WithOrderBy2[20]#* later-phase temporal values
+Unwind1[3] later-phase UNWIND of a computed list
+Unwind1[4] later-phase UNWIND of a computed list
+Unwind1[5] later-phase UNWIND of a computed list
+Unwind1[7] later-phase UNWIND of a computed list
+Unwind1[12] later-phase UNWIND of a computed list
+Aggregation6[1]#* later-phase percentileCont and percentileDisc
+Aggregation6[2]#* later-phase percentileCont and percentileDisc
+Aggregation6[3]#* later-phase percentileCont and percentileDisc
+Aggregation6[4]#* later-phase percentileCont and percentileDisc
+Aggregation6[5] later-phase percentileCont and percentileDisc
+Comparison1[1] later-phase UNWIND of a computed list and a list index
+Comparison1[2] later-phase UNWIND of a computed list and a list index
+Comparison1[3] later-phase UNWIND of a computed list and a list index
+Comparison2[3]#* later-phase UNWIND of a computed list and a list index
+Comparison1[7]#* later-phase the equality of maps
+String4[1] later-phase split() outside RETURN
+String8[8] later-phase UNWIND of maps and other values together
+String9[8] later-phase UNWIND of maps and other values together
+String10[8] later-phase UNWIND of maps and other values together
+TypeConversion1[5]#* later-phase a list comprehension
+TypeConversion2[3] later-phase a list comprehension
+TypeConversion2[4] later-phase a list comprehension
+TypeConversion2[5] later-phase a list comprehension
+TypeConversion2[8]#* later-phase a list comprehension
+TypeConversion3[1] later-phase a list comprehension
+TypeConversion3[3] later-phase a list comprehension
+TypeConversion3[4] later-phase a list comprehension
+TypeConversion3[6]#* later-phase a list comprehension
+TypeConversion4[5] later-phase a list comprehension
+TypeConversion4[6] later-phase a list comprehension
+TypeConversion4[10]#* later-phase a list comprehension
+Graph3[6] later-phase a list index or a computed property name
+Graph3[9] later-phase a list index or a computed property name
+Graph4[5] later-phase a list index or a computed property name
+Graph4[6]#* later-phase a list index or a computed property name
+Graph6[4] later-phase a list index or a computed property name
+Graph6[8] later-phase a list index or a computed property name
+Graph7[1] later-phase a list index or a computed property name
+Graph8[1] later-phase UNWIND of keys()
+Graph8[2] later-phase UNWIND of keys()
+Graph8[3] later-phase UNWIND of keys()
+Graph8[4] later-phase UNWIND of keys()
+Graph8[5] later-phase UNWIND of keys()
+Graph8[6] later-phase UNWIND of keys()
+Graph8[7] later-phase UNWIND of keys()
+Pattern2[1] later-phase a pattern comprehension
+Pattern2[2] later-phase a pattern comprehension
+Pattern2[3] later-phase a pattern comprehension
+Pattern2[4] later-phase a pattern comprehension
+Pattern2[5] later-phase a pattern comprehension
+Pattern2[6] later-phase a pattern comprehension
+Pattern2[7] later-phase a pattern comprehension
+Pattern2[8] later-phase a pattern comprehension
+Pattern2[9] later-phase a pattern comprehension
+Pattern2[10] later-phase a pattern comprehension
+Pattern2[11] later-phase a pattern comprehension

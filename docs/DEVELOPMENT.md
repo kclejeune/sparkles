@@ -254,6 +254,7 @@ mise run test:w3c      # W3C SPARQL 1.0 / 1.1 query / 1.1 update / 1.2 suites, w
 mise run test:shacl    # W3C SHACL Core and SHACL-SPARQL suites, SHACL 1.2 list tests, SHACLC pairs
 mise run test:shex     # shexTest: syntax, negative syntax and structure, representation, ShExR, validation
 mise run test:owl      # W3C OWL 2 test cases: strict reads, round trips, DL, EL, QL and RL checks
+mise run test:tck      # openCypher TCK: the read scenarios, with their listed exclusions
 mise run test:csvw     # W3C CSV on the Web: the RDF tests, in minimal and standard mode
 mise run test:jsonld   # W3C JSON-LD 1.1: expansion, compaction, flattening, RDF conversion and framing
 mise run ui:e2e        # Playwright end-to-end tests against a real server
@@ -624,6 +625,14 @@ the profiles each case lists, and every ontology in OWL 2 DL must round-trip thr
 the forward and reverse mappings. `crates/sparkles-owl/tests/w3c_owl_known.txt` lists 31
 known differences with their reasons. Most are cases that type their entities in the
 OWL 1 way or use anonymous individuals in a profile whose grammar has none.
+
+`mise run test:tck` runs the read scenarios of the openCypher TCK from a checkout that
+`scripts/fetch-test-suites.sh` fetches and `SPARKLES_TCK_DIR` names. The harness builds each
+scenario's graph as RDF, runs the query through `sparkles-cypher` and compares the rows or
+the error. `crates/sparkles-cypher/tests/tck-exclusions.txt` lists the scenarios that
+Sparkles does not pass, each with a reason that `tests/tck.rs` knows. An excluded scenario
+that passes fails the run, so the list stays exact, and `SPARKLES_TCK_SUGGEST=1` prints an
+entry for each scenario that fails and is not listed.
 
 `mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs the 70 approved cases that list
 the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS`, or the

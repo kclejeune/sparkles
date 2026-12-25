@@ -22,6 +22,8 @@
 #                           its pinned SHA-256
 #   SPARKLES_JSONLD_SUITES  the W3C JSON-LD 1.1 API and framing suites, as the directories
 #                           json-ld-api and json-ld-framing
+#   SPARKLES_TCK_DIR        the openCypher TCK, whose `features` directory holds the
+#                           scenarios
 #
 # SPARKLES_JSONLD_TESTS, which adds the API suite to the formatter's corpus, stays opt-in
 # and is not printed.
@@ -35,6 +37,7 @@ jena_commit=b1dcba53b57c51c5a735af1b5cf1884bfb61d31a
 oxigraph_commit=e0f286b0ad0ab10f58c292377abf800b7f40301b
 json_ld_api_commit=fd4f7eb41f679fb73a54923143c473c3a1d06093
 json_ld_framing_commit=3bf782ba9a40dd1b143435abe386d38df64f2b47
+opencypher_commit=677cbafabb8c3c5eed458fd3b1ec0daec8d67d23
 owl2_tests_url=https://www.w3.org/2009/11/owl-test/approved/all.rdf
 owl2_tests_sha256=6236dab71c2264903131042808e79e4aa41afab528f7cf6e633d2e3926b89b04
 
@@ -80,6 +83,9 @@ sparse_checkout https://github.com/w3c/json-ld-api.git "$json_ld_api_commit" \
   "$jsonld/json-ld-api" tests >&2
 sparse_checkout https://github.com/w3c/json-ld-framing.git "$json_ld_framing_commit" \
   "$jsonld/json-ld-framing" tests >&2
+opencypher="$dir/opencypher/openCypher"
+sparse_checkout https://github.com/opencypher/openCypher.git "$opencypher_commit" "$opencypher" \
+  tck/features >&2
 
 # sha256 <file>: the hex digest, with sha256sum or, on macOS, shasum
 sha256() {
@@ -119,4 +125,5 @@ SPARKLES_SHEX_TESTS=$jena/jena-shex/src/test/files/spec
 SPARKLES_OXIGRAPH_DIR=$oxigraph
 SPARKLES_OWL2_TESTS=$owl2_tests
 SPARKLES_JSONLD_SUITES=$jsonld
+SPARKLES_TCK_DIR=$opencypher/tck
 EOF
