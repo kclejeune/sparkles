@@ -132,9 +132,11 @@ async fn queued_state_detail_and_other_errors() {
 /// finds the cause in the log. A failure that a caller can act on keeps its text.
 #[tokio::test]
 async fn failed_tasks_show_public_messages_only() {
+    /// Makes an error whose cause holds the given text.
+    type Failure = fn(&str) -> anyhow::Error;
     let s = server();
     let marker = "/srv/marker-secret/databases/ds";
-    let failures: [(fn(&str) -> anyhow::Error, Option<&str>); 5] = [
+    let failures: [(Failure, Option<&str>); 5] = [
         (|m| anyhow::anyhow!("open {m}"), None),
         (
             |m| anyhow::Error::new(std::io::Error::other(m.to_string())).context("reading a file"),
