@@ -537,6 +537,13 @@ async fn validation() {
     );
     assert_eq!(request.body, shapes.as_bytes());
 
+    let n3 = RdfBody::bytes(shapes, RdfFormat::N3);
+    let error = ds.shacl(n3, &ValidationOptions::new()).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Config(message) if message.contains("text/n3")),
+        "{error:?}"
+    );
+
     mock.reply(200, r#"{"conforms":true,"results":[]}"#);
     let report = ds
         .shacl_stored("guard", &ValidationOptions::new())

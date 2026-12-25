@@ -160,8 +160,16 @@ impl Dataset {
     }
 
     /// Validate a data graph against the shapes in the body (`POST /{ds}/shacl`). Data that
-    /// does not conform is a report and not an error.
+    /// does not conform is a report and not an error. Shapes in a syntax the endpoint does
+    /// not take, such as N3, are refused with [`Error::Config`].
     pub async fn shacl(&self, shapes: RdfBody, options: &ValidationOptions) -> Result<ShaclReport> {
+        if !routes::SHACL.body.contains(&shapes.media) {
+            return Err(Error::config(format!(
+                "SHACL shapes cannot be sent as {}. Use {}",
+                shapes.media,
+                routes::SHACL.body.join(", ")
+            )));
+        }
         let mut request = self.shacl_request(options)?;
         request.body(shapes.into());
         self.admin_send(request).await
