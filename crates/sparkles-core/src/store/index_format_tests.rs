@@ -338,7 +338,7 @@ fn partitioned(root: &Path, n: usize, build: BuildOptions) -> Store {
     let mut data = String::new();
     for i in 0..n {
         data.push_str(&format!(
-            "<urn:s{i:05}> <urn:p> \"value {i}\" .\n<urn:s{i:05}> <urn:q> {} <urn:g> .\n",
+            "<urn:s{i:05}> <urn:p> \"value {i}\" .\n<urn:s{i:05}> <urn:q> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:g> .\n",
             i % 9
         ));
     }
