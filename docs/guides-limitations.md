@@ -29,6 +29,7 @@ This page consolidates the current technical and operational boundaries across a
 - Function maps support every SPARQL 1.1 function except `EXISTS`, and SPARQL 1.2 functions need a CONSTRUCT template. Virtual graphs, PostgreSQL and DuckDB remain open.
 - The server keeps only the last run of a stored mapping. The run history on the Mappings page comes from the commit messages of the selected branch, so it omits runs that changed nothing or that set their own message.
 - CSVW checks support strict failure and warning modes (`--csvw-errors warn`, `csvwErrors`). Template lookups keep stored blank nodes in every loader that has them, and the Node.js and JVM bindings have no table loader.
+- [JSON-LD forms](querying/formats-and-tooling.md#json-ld-forms) build the whole document in memory, refuse RDF 1.2 triple terms, and read only registered remote contexts. The JSON-LD 1.0 processing mode and JSON-LD in HTML scripts are unsupported, and the language bindings and MCP tools do not expose the forms (item 1782).
 - Sparkles omits openCypher, [JSON query languages](specs/C24-json-query-languages.md), and standalone Datalog `?-` queries, while `sparkles queries` manages stored queries locally and remotely via `--server`.
 
 ## Reasoning and validation

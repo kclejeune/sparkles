@@ -68,6 +68,7 @@ follow Jena by default, which matters when porting a query from another engine.
 | Query another endpoint | `SERVICE` calls remote endpoints through a configurable [cache](API.md#service-cache). Response size and total transfer are [capped by default](USAGE.md#outbound-requests-service-and-load). |
 | Check a query before running it | The [command-line tools](querying/formats-and-tooling.md#command-line) and [editor support](querying/formats-and-tooling.md#formatter-and-editor-support) format, lint and explain SPARQL. The linter can check patterns [against an ontology](USAGE.md#linting). |
 | Consume results in a UI | The [native JSON format](API.md#applicationx-sparklesjson-ui-result-format) returns tables, triples or quads in collected and streamed answers. |
+| Shape JSON-LD for an application | [JSON-LD forms](querying/formats-and-tooling.md#json-ld-forms) expand, compact, flatten or frame graph answers over HTTP, in the CLI and in Rust. Remote contexts are never fetched, and each document is built in memory. |
 
 The [planner](querying/README.md#planning-and-execution) orders joins from stored statistics
 and streams results when the operators allow it. Each query has a memory budget. Large

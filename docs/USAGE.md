@@ -887,8 +887,9 @@ for the write path.
 `sparkles serve --help` lists the other options. They include `--read-only`,
 `--union-default-graph`, `--auto-reason`, `--auth-config`, `--unix-socket`,
 `--map-style-url`, the GraphQL limits ([GraphQL](#graphql)), the `--mcp-*` options
-([MCP over HTTP](#over-http)), response compression (`--http-compression`) and the
-schema limits.
+([MCP over HTTP](#over-http)), response compression (`--http-compression`), the remote
+JSON-LD contexts that requests may name (`--jsonld-context IRI=FILE`,
+[JSON-LD forms](API.md#json-ld-forms)) and the schema limits.
 
 A request that exceeds a resource budget before its response starts can return `507` with a
 JSON body that names the budget, such as `outbound-bytes` for the outbound total. A query can
@@ -1824,6 +1825,35 @@ of a nonzero status depends on the command.
 Use a command's documented result format for scripts. `query --results json` emits a
 SPARQL results document, and `check --format json` emits an integrity report. Some
 commands use the same nonzero status for an operational error and a negative result.
+
+### JSON-LD forms
+
+`convert`, `dump` and `query` write JSON-LD expanded, compacted, flattened or framed with
+`--jsonld-mode`, which selects JSON-LD as the output syntax. `query` accepts it for
+CONSTRUCT and DESCRIBE.
+
+```sh
+sparkles convert data.ttl --jsonld-mode compact                 # declare the prefixes of the data
+sparkles convert doc.jsonld --jsonld-mode expand                # expand an existing document
+sparkles dump --loc db --jsonld-mode flatten --context ctx.jsonld -o db.jsonld
+sparkles query --loc db --jsonld-mode frame --frame person.jsonld \
+  'CONSTRUCT WHERE { ?s ?p ?o }'
+sparkles convert doc.jsonld --jsonld-mode compact --context ctx.jsonld \
+  --jsonld-context https://schema.org/=schema.jsonld            # supply a remote context
+```
+
+`--context FILE` applies to `compact` and `flatten`, and `--frame FILE` is required by
+`frame`. Remote contexts are never fetched. `--jsonld-context IRI=FILE` supplies one from a
+file and can be repeated, and a document that names any other remote context is refused.
+
+`convert` transforms a single JSON-LD input as a document, without converting it to RDF.
+Several inputs, another input syntax, `--merge`, `--check` and `--lenient` go through RDF,
+where a JSON-LD document loses data that has no RDF meaning. `--count`, `--sink` and
+`--validate` cannot be combined with `--jsonld-mode`.
+
+The forms are built in memory, up to an estimated 4 GiB, while plain JSON-LD output
+streams. With `--server`, the command reads the data from the server and builds the form
+locally.
 
 ### File tools
 

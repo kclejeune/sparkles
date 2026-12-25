@@ -254,6 +254,7 @@ mise run test:shacl    # W3C SHACL Core and SHACL-SPARQL suites, SHACL 1.2 list 
 mise run test:shex     # shexTest: syntax, negative syntax and structure, representation, ShExR, validation
 mise run test:owl      # W3C OWL 2 test cases: strict reads, round trips, DL, EL, QL and RL checks
 mise run test:csvw     # W3C CSV on the Web: the RDF tests, in minimal and standard mode
+mise run test:jsonld   # W3C JSON-LD 1.1: expansion, compaction, flattening, RDF conversion and framing
 mise run ui:e2e        # Playwright end-to-end tests against a real server
 mise run test:jena-clients  # Apache Jena's own HTTP clients against a real server
 ```
@@ -560,7 +561,7 @@ Jena checkout. It looks for the checkout at `../../apache/jena`, next to this
 repository, or at `SPARKLES_W3C_DIR`. The SHACL suites come from the same checkout, or from
 `SPARKLES_SHACL_TESTS`. Without the checkout, the suites are skipped.
 `scripts/fetch-test-suites.sh DIR` fetches every suite the tests read, at the commits CI
-pins, as shallow sparse checkouts of about 35 MB, and prints the variables that point the
+pins, as shallow sparse checkouts of about 50 MB, and prints the variables that point the
 tests at them (`export $(scripts/fetch-test-suites.sh .artifacts/test-suites)`).
 `mise run test:w3c` runs each suite and each cursor batch size as its own test, and the
 tests run in parallel, since each keeps its own state and prints its summary as one line.
@@ -592,6 +593,17 @@ the text, which the W3C suites take. `SPARKLES_REFERENCE_KEEP_GOING=1` makes the
 queries report every disagreement before they fail, and `SPARKLES_REFERENCE_SKIPS=1` makes
 the seeded queries count their partial, unordered and skipped answers by reason and the
 other tests print each query they do not compare with the evaluator.
+
+`mise run test:jsonld` fetches the W3C `json-ld-api` and `json-ld-framing` suites and runs
+their expansion, compaction, flattening, RDF conversion and framing manifests, with positive
+and negative tests, against `sparkles_io::jsonld`. Remote contexts are answered from the
+checkout, so the tests make no network request. Tests of the JSON-LD 1.0 processing mode and
+specification are skipped, since only 1.1 is implemented. Framing tests that ask for the 1.0
+mode run with its two different defaults, except those that use the `@last` embed flag. The remote document and HTML manifests
+are not run, because they test HTTP content negotiation and script extraction, which the
+module does not provide. Each run prints the number of tests passed, failed and skipped.
+`crates/sparkles-io/tests/jsonld-known-failures.txt` lists known failures, and a listed test
+that passes is reported. The batch gate does not run this suite.
 
 The shexTest suite comes from the same Jena checkout (`jena-shex`). Set
 `SPARKLES_SHEX_TESTS` to use an upstream shexTest checkout instead.

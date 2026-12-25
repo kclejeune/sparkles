@@ -118,7 +118,8 @@ combining newly scoped operational work with items promoted from later tiers.
   preserve job records across clones (936) and expose branch and component rank
   detail for citations (1770). Ship asynchronous graph views (420),
   multi-threaded RDF/XML loading (669), and typed `sparkles-client` admin routes
-  with opt-in proactive rate-limit pacing from the `RateLimit` header (47).
+  with opt-in proactive rate-limit pacing from the `RateLimit` header (47). Close the remaining
+  JSON-LD 1.1 processing and framing gaps (1782).
 - **Product, AI, ontology and web workbench:** ship live query profiling and
   verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), agent memory ergonomics and

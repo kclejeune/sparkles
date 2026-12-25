@@ -1483,6 +1483,8 @@ variant names must be shell identifiers.
 * `scripts/gen-data.py N` generates a synthetic dataset for benchmarking.
 * `scripts/gen-geo.py N` generates a GeoSPARQL dataset and its queries. The data has
   points around cities, lines, polygons and an administrative hierarchy.
+* `mise run bench:jsonld [NODES] [ROUNDS]` times each JSON-LD algorithm on a synthetic
+  document and prints its throughput. It needs no database or network.
 * `scripts/bench-geo.sh N` times the GeoSPARQL queries with and without the spatial
   index, and the nearest-neighbour query with the spatial rewrites off. It first checks
   that every run gives the same answers.

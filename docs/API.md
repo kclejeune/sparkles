@@ -3512,7 +3512,8 @@ response `text/plain`, so that a browser shows it.
   gets `406`. An ASK in CSV or TSV has Jena's header row,
   `_askResult` or `?_askResult`.
 * CONSTRUCT/DESCRIBE/GSP GET: `text/turtle` (default), `application/n-triples`,
-  `application/n-quads`, `application/trig`, `application/ld+json`, `application/rdf+xml`,
+  `application/n-quads`, `application/trig`, `application/ld+json` (with optional
+  [forms](#json-ld-forms)), `application/rdf+xml`,
   and Jena's RDF Thrift (`application/rdf+thrift`), RDF Protobuf
   (`application/rdf+protobuf`), RDF/JSON (`application/rdf+json`, graphs only) and TriX
   (`application/trix+xml`, or Jena's `application/trix`).
@@ -3654,6 +3655,8 @@ Query parameters beyond the standard protocol:
 * `aggregate-errors=jena|sparkles|spec` chooses how the query's MIN, MAX, AVG and
   GROUP_CONCAT treat errors, over the dataset's setting. Any other value is a `400`. See
   [Aggregate errors](#aggregate-errors).
+* `jsonld`, `jsonld-context` and `jsonld-frame` return a graph answer as expanded, compacted,
+  flattened or framed JSON-LD. See [JSON-LD forms](#json-ld-forms).
 
 ### CSV and TSV uploads
 
@@ -3729,6 +3732,55 @@ template read from the dataset.
 curl -X PUT 'localhost:3030/ds/data?graph=http://ex.org/people&mapping=people' \
   -H 'Content-Type: text/csv' --data-binary @people.csv
 ```
+
+### JSON-LD forms
+
+A graph answer in JSON-LD can be returned expanded, compacted, flattened or framed. This
+covers CONSTRUCT and DESCRIBE queries, Graph Store reads and Linked Data documents. The form
+comes from the `profile` parameter of the `Accept` header or from URL parameters.
+
+```sh
+curl 'localhost:3030/ds/data?default' \
+  -H 'Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#flattened"'
+
+curl -G localhost:3030/ds/query \
+  --data-urlencode 'query=CONSTRUCT WHERE { ?s ?p ?o }' \
+  --data-urlencode 'jsonld-frame={"@type":"http://example.org/Person"}'
+```
+
+The profiles are `http://www.w3.org/ns/json-ld#expanded`, `#compacted`, `#flattened` and
+`#framed`. The flattened and compacted profiles can be combined.
+
+| URL parameter | Value |
+|---|---|
+| `jsonld` | One of `expand`, `compact`, `flatten` and `frame`. |
+| `jsonld-context` | The context for `compact` and `flatten`, as inline JSON or as the IRI of a registered context. Alone, it selects `compact`. |
+| `jsonld-frame` | The frame for `frame`, as inline JSON or as the IRI of a registered document. Alone, it selects `frame`. |
+
+The URL parameters select JSON-LD whatever `Accept` says. A `format` parameter that names
+another syntax takes precedence, and the answer is then written in that syntax unchanged. A
+`POST` query reads these parameters from its URL and not from its form body. A stored query
+at `/{ds}/queries/{name}` reads only the `Accept` header, since its URL parameters are the
+query's own. `compact` without a context declares the prefixes of the answer.
+
+The server never fetches a remote context. `sparkles serve --jsonld-context IRI=FILE`
+registers a document under its IRI at startup, and the option can be repeated. An inline
+context or frame can refer to registered IRIs only.
+
+A form is built in memory after the answer is complete, so it does not stream. The answer
+is buffered up to the server's result size limit, and its memory counts against the query's
+budget. Once the query starts to answer, reading and converting it may take the request's
+`timeout` again. The conversion stops when that expires or the client disconnects. The
+response has no `ETag` or `Last-Modified`, and conditional request headers are ignored.
+
+| Status | Code | Cause |
+|---|---|---|
+| `400` | `invalid-jsonld` | The mode, context or frame is invalid, or it names an unregistered IRI. |
+| `406` | `jsonld-unsupported` | The answer holds a term that JSON-LD 1.1 cannot express, such as a triple term. |
+| `507` | `jsonld-limit` | The form exceeded a processing limit. |
+
+A form that runs out of memory budget or time returns the same `507` or `408` response as
+the query itself.
 
 ### Service description
 

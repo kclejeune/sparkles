@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### JSON-LD 1.1 algorithms and framing
+
+- Added the JSON-LD 1.1 expansion, compaction, flattening, RDF conversion and framing
+  algorithms to the Rust library as `sparkles::jsonld`. Remote contexts are refused unless
+  the application supplies a loader, and depth, steps, contexts and output size are bounded.
+- CONSTRUCT, DESCRIBE, Graph Store and Linked Data responses can be expanded, compacted,
+  flattened or framed, with a JSON-LD profile in `Accept` or the `jsonld`, `jsonld-context`
+  and `jsonld-frame` URL parameters. `sparkles serve --jsonld-context IRI=FILE` registers
+  the remote contexts that requests may name.
+- Added `--jsonld-mode`, `--context`, `--frame` and `--jsonld-context` to `sparkles convert`,
+  `dump` and `query`. These forms are built in memory, while plain JSON-LD still streams.
+
 ### Internal errors
 
 - Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed

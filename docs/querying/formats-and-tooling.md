@@ -22,6 +22,47 @@ literals across graph, result, and tabular formats ([API.md](../API.md),
 - **SPARQL result formats:** JSON, XML, CSV, TSV, SPARQL Results Thrift, and native `application/x-sparkles+json` (graph answers use one array; default-graph quads use `null`).
 - **Tabular and declarative imports:** [CSV and TSV](../specs/C05-tabular-imports.md) (default rules, CSVW, Tarql) and [R2RML, RML, and YARRRML](../specs/F19-mappings-and-virtual-graphs/README.md) via `sparkles map`.
 
+## JSON-LD forms
+
+Plain JSON-LD output streams in the order of the answer. The `sparkles_io::jsonld`
+module, which the `sparkles` crate exports as `sparkles::jsonld`, also implements the
+[JSON-LD 1.1 processing algorithms](https://www.w3.org/TR/json-ld11-api/) and
+[framing](https://www.w3.org/TR/json-ld11-framing/) on Sparkles' own RDF terms. Each form
+is available over HTTP and in the `convert`, `dump` and `query` commands.
+
+| Form | Result | HTTP | CLI |
+|---|---|---|---|
+| Expanded | Every IRI is written in full and no context is needed to read the document. | `jsonld=expand` | `--jsonld-mode expand` |
+| Compacted | A context shortens IRIs and values. Without one, the prefixes of the data are declared. | `jsonld=compact` | `--jsonld-mode compact` |
+| Flattened | Each node appears once with all of its properties, and a context may compact the result. | `jsonld=flatten` | `--jsonld-mode flatten` |
+| Framed | A frame selects nodes and arranges them in the tree it describes. | `jsonld=frame` | `--jsonld-mode frame` |
+
+[API.md](../API.md#json-ld-forms) describes the media type profiles and parameters, and
+[USAGE.md](../USAGE.md#json-ld-forms) describes the command options.
+
+### Remote contexts and limits
+
+A document, context or frame can name a remote context by IRI. Sparkles does not fetch it.
+The CLI and the server read the contexts registered with `--jsonld-context IRI=FILE`, and
+any other IRI is an error. An application that embeds the library chooses a loader.
+`OfflineLoader` refuses every IRI and is the default, and `MapLoader` serves registered
+documents. `PolicyLoader` calls a fetch function that the application supplies, and only for
+the origins that its `RemotePolicy` permits. The fetch function itself must check redirects
+and resolved addresses, for which the policy provides `permits` and `is_public_address`.
+
+Each operation is bounded by nesting depth (512), distinct remote contexts (32), processing
+steps (2^30) and estimated output size (4 GiB), and an application can lower these limits
+or supply a cancellation check. JSON text read by Sparkles is also limited to 128 levels of
+nesting. Building a form holds the whole document in memory, while plain JSON-LD output
+streams. This trades memory for a shape that depends on every node of the answer.
+
+### Unsupported JSON-LD features
+
+RDF 1.2 triple terms have no JSON-LD 1.1 representation, so a form that meets one is
+refused. The JSON-LD 1.0 processing mode and the extraction of JSON-LD from HTML scripts are
+unsupported. The language bindings and the MCP tools do not expose the forms. Item 1782 in
+the [roadmap](../ROADMAP-DETAILS.md) tracks these gaps.
+
 ## Command line
 
 The `sparkles` binary combines the server,

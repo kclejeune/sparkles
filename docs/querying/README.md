@@ -28,6 +28,7 @@ and streaming modes ([conformance tests](../DEVELOPMENT.md),
 - **Jena CDTs and ARQ:** 655 composite datatype tests and all ARQ property-function tests pass.
 - **SHACL and ShEx 2.2:** 98 Core, 20 SPARQL, 8 list, 146 node-expression, and SHACLC tests pass; ShEx passes syntax and 99.9% of validation tests.
 - **GeoSPARQL 1.1 and Jena:** 37 of 44 Oxigraph GeoSPARQL tests pass (7 documented exceptions); Jena spatial and binding contract tests pass.
+- **JSON-LD 1.1:** `mise run test:jsonld` runs the W3C expansion, compaction, flattening, RDF conversion, and framing manifests against the [JSON-LD forms](formats-and-tooling.md#json-ld-forms).
 
 ## SPARQL queries and updates
 
