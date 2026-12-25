@@ -1051,10 +1051,12 @@ refuse a function.
 **Writers.** A callback in a write transaction can wait for another thread that needs the
 store's writer lock, which the transaction holds. While a query of the transaction waits for
 a callback, a fallible operation that needs the lock is therefore refused with `WriterBusy`,
-also when its wait began before the callback. This covers updates, index rebuilds and
+also when its wait began before the callback. The Node.js binding queues the writers of a
+process in front of the lock and refuses those that wait in its queue in the same way. This covers updates, index rebuilds and
 replication role changes, including those from unrelated threads, which can retry. A
 historical read that needs the lock only to learn the head takes the latest published commit
-instead. A geometry index that was built and waits to publish behind a callback reports
+instead. A refused change of the full-text configuration leaves a running recovery of the
+index as it was. A geometry index that was built and waits to publish behind a callback reports
 `building`. A replay fence that is released during the callback is settled when the
 transaction ends, by commit or rollback.
 
@@ -1069,10 +1071,11 @@ the variables. The eager and streaming executors therefore keep the same resourc
 
 **Memory.** The text of a query is limited to the P03 batch size. Before the parser starts,
 the query is charged for an estimate of the algebra that the text can produce. The estimate
-covers the subjects that object lists repeat, the namespaces of prefixed names, the variable
-lists of nested sub-selects and the copy of the prefixes. The algebra stays charged while its
-query runs, and it is freed without recursion when its patterns nest deeply. The names of
-the query's variables stay charged until the DESCRIBE ends, and a resource whose term
+covers the subjects and property paths that object lists repeat, the namespaces of prefixed
+names, the variable lists of nested sub-selects and the copy of the prefixes. The scan that
+measures the text's nesting stops at the parser's limits and has its own charge. The algebra
+stays charged while its query runs, and it is freed without recursion when its patterns nest
+deeply. The names of the query's variables stay charged until the DESCRIBE ends, and a resource whose term
 exceeds the P03 batch size fails the query. A handler that
 returns one shared query for every resource pays for the check and the charge once.
 

@@ -296,6 +296,8 @@
   `WriterBusy`, and a historical read uses the latest published commit.
 - Fixed in-memory replay states that stayed readable after their fence was released during a
   DESCRIBE callback, until the next commit. They are now settled when the transaction ends.
+- A change of the full-text configuration that is refused during a DESCRIBE callback no longer
+  cancels a running recovery of the index.
 - Concurrent geometry index rebuilds that are refused no longer overwrite each other's
   `geo.json`, and a rebuild that waits behind a callback reports `building`.
 - A DESCRIBE callback's text is charged for what the parser can build from it before it is
