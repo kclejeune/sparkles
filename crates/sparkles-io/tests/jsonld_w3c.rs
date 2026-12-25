@@ -4,9 +4,10 @@
 //! `SPARKLES_JSONLD_SUITES` names a directory that holds the two checkouts as
 //! `json-ld-api` and `json-ld-framing`. Without it the tests read
 //! `.artifacts/test-suites/w3c`, where `scripts/fetch-test-suites.sh` puts them, and are
-//! skipped when the suites are not there. With it, a missing manifest fails the run. `SPARKLES_JSONLD_FILTER=substr` restricts the run to
-//! ids such as `compact/t0001` that contain `substr`, and `SPARKLES_JSONLD_VERBOSE=1`
-//! also prints the skipped tests and the known failures.
+//! skipped when the suites are not there. With it, a missing manifest fails the run.
+//! `SPARKLES_JSONLD_FILTER=substr` restricts the run to ids such as `compact/t0001` that
+//! contain `substr`, and `SPARKLES_JSONLD_VERBOSE=1` also prints the skipped tests and the
+//! known failures.
 //!
 //! Every manifest is one test. The harness opens no connection: a loader maps the suites'
 //! own IRIs to files, and refuses the rest. What it leaves out:
@@ -19,7 +20,7 @@
 //! * `html-manifest`, which tests JSON-LD in the script elements of HTML pages.
 //!
 //! Results compare as the suites define it. The order of an array matters only in `@list`
-//! and in a JSON literal, blank nodes match up to their labels, and the datasets of
+//! and in a JSON literal, blank nodes match under a one-to-one mapping of their labels, and the datasets of
 //! `toRdf` match by RDFC-1.0 canonicalization. A compacted document does not show which of
 //! its strings are blank nodes or which arrays are ordered, so it also has to expand to
 //! what the expected document expands to. A failure that
@@ -162,7 +163,7 @@ type Produced = Result<Value, JsonLdError>;
 /// Compare an expanded result with the expected file, or an error with the expected code.
 fn check(test: &Test<'_>, produced: Produced) -> Result<(), String> {
     check_with(test, produced, |actual, expected| {
-        Ok(canonical(actual) == canonical(expected))
+        Ok(alike(actual, expected))
     })
 }
 
@@ -193,13 +194,15 @@ fn check_compacted(test: &Test<'_>, options: &Options, produced: Produced) -> Re
     check_with(test, produced, |actual, expected| {
         let expand = |v: &Value| jsonld::expand(v, options).map_err(|e| format!("expanding: {e}"));
         let (long_actual, long_expected) = (expand(actual)?, expand(expected)?);
-        if canonical(&long_actual) != canonical(&long_expected) {
+        if !alike(&long_actual, &long_expected) {
             return Err(format!(
                 "the result expands to {long_actual}\n    and not to {long_expected}"
             ));
         }
-        Ok(canonical_compacted(actual, &long_actual)
-            == canonical_compacted(expected, &long_expected))
+        Ok(alike_compacted(
+            (&long_actual, actual),
+            (&long_expected, expected),
+        ))
     })
 }
 
@@ -359,20 +362,73 @@ fn generalized_quads_keep_their_graph_and_their_literals() {
 /// The hash that stands for each blank node label.
 type Colors = BTreeMap<String, u64>;
 
-/// A text that two expanded documents share exactly when they are equal up to the order of
-/// what has none and the labels of blank nodes. Each label is replaced by a hash of what
-/// the document says about it, refined until the labels of neighbours count too. A string
-/// is a label only where an identifier stands, and never in a literal.
-fn canonical(document: &Value) -> String {
-    write(document, Place::Expanded, &recolored(&colors(document)))
+/// Whether two expanded documents are equal up to the order of what has none and the labels
+/// of blank nodes. A string is a label only where an identifier stands, and never in a
+/// literal.
+fn alike(a: &Value, b: &Value) -> bool {
+    isomorphic((a, None), (b, None), colors(a), colors(b))
 }
 
-/// The same for a compacted document, given what it expands to. The strings that are
-/// labels in the expanded document count as labels wherever they stand here, and the order
-/// of every array but that of `@list` is left out. The expanded documents have to be
-/// compared for the rest.
-fn canonical_compacted(document: &Value, expanded: &Value) -> String {
-    write(document, Place::Compacted, &recolored(&colors(expanded)))
+/// The same for two compacted documents, each after what it expands to. One mapping of the
+/// labels has to make both the expanded and the compacted documents equal. The strings that
+/// are labels in an expanded document count as labels wherever they stand in the compacted
+/// one, whose arrays but those of `@list` compare without their order.
+fn alike_compacted(a: (&Value, &Value), b: (&Value, &Value)) -> bool {
+    let with = |(long, short)| (long, Some(short));
+    isomorphic(with(a), with(b), colors(a.0), colors(b.0))
+}
+
+/// An expanded document, and a compacted form of it.
+type Pair<'a> = (&'a Value, Option<&'a Value>);
+
+/// Whether some one-to-one mapping of the labels makes two documents equal. The hashes of
+/// the labels leave few to choose from: a label maps to one of the same hash. Where several
+/// share a hash, one of them is mapped to each candidate in turn, and what follows from that
+/// choice is hashed again.
+fn isomorphic(a: Pair<'_>, b: Pair<'_>, of_a: Colors, of_b: Colors) -> bool {
+    let (groups_a, groups_b) = (groups(&of_a), groups(&of_b));
+    let sizes = |groups: &BTreeMap<u64, Vec<String>>| -> Vec<(u64, usize)> {
+        groups
+            .iter()
+            .map(|(c, labels)| (*c, labels.len()))
+            .collect()
+    };
+    if sizes(&groups_a) != sizes(&groups_b) {
+        return false;
+    }
+    let shared = groups_a
+        .iter()
+        .filter(|(_, labels)| labels.len() > 1)
+        .min_by_key(|(_, labels)| labels.len());
+    let Some((color, labels)) = shared else {
+        // every hash stands for one label on each side, which is a mapping
+        let text = |(long, short): Pair<'_>, colors: &Colors| {
+            let label = recolored(colors);
+            let short = short.map(|v| write(v, Place::Compacted, &label));
+            (write(long, Place::Expanded, &label), short)
+        };
+        return text(a, &of_a) == text(b, &of_b);
+    };
+    let choose = |document: &Value, colors: &Colors, label: &String| {
+        let mut colors = colors.clone();
+        let mut hasher = DefaultHasher::new();
+        ("chosen", color).hash(&mut hasher);
+        colors.insert(label.clone(), hasher.finish());
+        refined(document, colors)
+    };
+    let chosen = choose(a.0, &of_a, &labels[0]);
+    groups_b[color]
+        .iter()
+        .any(|candidate| isomorphic(a, b, chosen.clone(), choose(b.0, &of_b, candidate)))
+}
+
+/// The labels that share each hash.
+fn groups(colors: &Colors) -> BTreeMap<u64, Vec<String>> {
+    let mut groups: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for (label, color) in colors {
+        groups.entry(*color).or_default().push(label.clone());
+    }
+    groups
 }
 
 fn recolored(colors: &Colors) -> impl Fn(&str) -> String {
@@ -385,20 +441,28 @@ fn recolored(colors: &Colors) -> impl Fn(&str) -> String {
 fn colors(expanded: &Value) -> Colors {
     let mut labels = BTreeSet::new();
     collect_labels(expanded, &mut labels);
-    let mut colors: Colors = labels.into_iter().map(|l| (l, 0)).collect();
-    for _ in 0..4 {
+    refined(expanded, labels.into_iter().map(|l| (l, 0)).collect())
+}
+
+/// Replace the hash of each label by one of that hash and of what the document says about
+/// the label, until that tells no more labels apart.
+fn refined(expanded: &Value, mut colors: Colors) -> Colors {
+    loop {
         let mut next = BTreeMap::new();
-        for label in colors.keys() {
+        for (label, color) in &colors {
             let mut around = Vec::new();
             describe(expanded, label, &colors, &mut around);
             around.sort();
             let mut hasher = DefaultHasher::new();
-            around.hash(&mut hasher);
+            (color, around).hash(&mut hasher);
             next.insert(label.clone(), hasher.finish());
         }
+        let settled = groups(&next).len() <= groups(&colors).len();
         colors = next;
+        if settled {
+            return colors;
+        }
     }
-    colors
 }
 
 /// The entries of a map in an expanded document that can hold labels.
@@ -566,39 +630,65 @@ fn the_comparison_ignores_labels_and_order() {
     let a = parse(r#"[{"@id": "_:a", "p": [1, {"@id": "_:b"}]}, {"@id": "_:b", "q": 2.0}]"#);
     let b = parse(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:a"}, 1]}]"#);
     let c = parse(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:x"}, 1]}]"#);
-    assert_eq!(canonical(&a), canonical(&b));
-    assert_ne!(canonical(&a), canonical(&c));
-    let list = |s: &str| canonical(&parse(&format!(r#"{{"@list": {s}}}"#)));
-    assert_ne!(list("[1, 2]"), list("[2, 1]"));
+    assert!(alike(&a, &b));
+    assert!(!alike(&a, &c));
+    let list = |s: &str| parse(&format!(r#"{{"@list": {s}}}"#));
+    assert!(alike(&list("[1, 2]"), &list("[1, 2]")));
+    assert!(!alike(&list("[1, 2]"), &list("[2, 1]")));
+}
+
+/// Every node of a cycle has the same neighbourhood as every other, whatever the length.
+#[test]
+fn the_comparison_maps_labels_one_to_one() {
+    let cycles = |cycles: &[&[&str]]| -> Value {
+        let nodes = cycles.iter().flat_map(|cycle| {
+            (0..cycle.len()).map(move |i| {
+                let next = cycle[(i + 1) % cycle.len()];
+                json!({"@id": format!("_:{}", cycle[i]), "http://p/": [{"@id": format!("_:{next}")}]})
+            })
+        });
+        nodes.collect()
+    };
+    let six = cycles(&[&["a", "b", "c", "d", "e", "f"]]);
+    let other = cycles(&[&["f", "b", "d", "a", "c", "e"]]);
+    let threes = cycles(&[&["a", "b", "c"], &["d", "e", "f"]]);
+    let mixed = cycles(&[&["d", "b", "f"], &["a", "e", "c"]]);
+    assert!(alike(&six, &other));
+    assert!(alike(&threes, &mixed));
+    assert!(!alike(&six, &threes));
+    assert!(!alike(&threes, &six));
+    // a compacted document has to agree with the same mapping
+    let short = |first: &str, second: &str| json!({"x": first, "y": second});
+    let pair = cycles(&[&["a", "b"], &["c", "d"]]);
+    let (near, far) = (short("_:a", "_:b"), short("_:a", "_:c"));
+    let renamed = short("_:d", "_:c");
+    assert!(alike_compacted((&pair, &near), (&pair, &renamed)));
+    assert!(!alike_compacted((&pair, &near), (&pair, &far)));
 }
 
 #[test]
 fn the_comparison_reads_literals_as_they_are() {
-    let value = |v: Value| canonical(&json!([{"@id": "_:a", "p": [{"@value": v}]}]));
-    assert_ne!(value(json!("_:a")), value(json!("_:b")));
-    let literal =
-        |v: Value| canonical(&json!([{"@id": "_:a", "p": [{"@type": "@json", "@value": v}]}]));
-    assert_ne!(literal(json!([1, 2])), literal(json!([2, 1])));
-    assert_ne!(
-        literal(json!({"@id": "_:a"})),
-        literal(json!({"@id": "_:b"}))
-    );
-    assert_ne!(
-        literal(json!({"@list": [[1, 2]]})),
-        literal(json!({"@list": [[2, 1]]}))
-    );
-    assert_eq!(
-        literal(json!({"a": 1, "b": 2.0})),
-        literal(json!({"b": 2, "a": 1}))
-    );
+    let value = |v: Value| json!([{"@id": "_:a", "p": [{"@value": v}]}]);
+    assert!(!alike(&value(json!("_:a")), &value(json!("_:b"))));
+    let literals = |a: Value, b: Value| {
+        let literal = |v: Value| json!([{"@id": "_:a", "p": [{"@type": "@json", "@value": v}]}]);
+        alike(&literal(a), &literal(b))
+    };
+    assert!(!literals(json!([1, 2]), json!([2, 1])));
+    assert!(!literals(json!({"@id": "_:a"}), json!({"@id": "_:b"})));
+    assert!(!literals(
+        json!({"@list": [[1, 2]]}),
+        json!({"@list": [[2, 1]]})
+    ));
+    assert!(literals(json!({"a": 1, "b": 2.0}), json!({"b": 2, "a": 1})));
     // two nodes that differ only in what refers to them
     let refer = |x: &str, y: &str| {
-        canonical(&json!([
+        json!([
             {"@id": "http://a/", "p": [{"@id": x}], "q": [{"@list": [{"@id": y}, {"@id": x}]}]},
             {"@id": "http://b/", "p": [{"@id": "_:x"}]}
-        ]))
+        ])
     };
-    assert_ne!(refer("_:x", "_:y"), refer("_:y", "_:x"));
+    assert!(!alike(&refer("_:x", "_:y"), &refer("_:y", "_:x")));
 }
 
 // ----------------------------------------------------------------- the manifests ----

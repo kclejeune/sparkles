@@ -685,7 +685,18 @@ run = "mbx test -p sparkles-mapping --test csvw_conformance -- --nocapture"
 
 [tasks."test:jsonld"]
 description = "W3C JSON-LD 1.1 conformance: the expansion, compaction, flattening, toRdf, fromRdf and framing manifests of json-ld-api and json-ld-framing, with the known failures in crates/sparkles-io/tests/jsonld-known-failures.txt"
-run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_JSONLD_SUITES=') && mbx test -p sparkles-io --test jsonld_w3c -- --nocapture"
+# a plain assignment and `pipefail` stop here when the fetch fails, which `export $(...)` hides
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+suites="$(scripts/fetch-test-suites.sh | sed -n 's/^SPARKLES_JSONLD_SUITES=//p')"
+if [ -z "$suites" ]; then
+  echo "test:jsonld: scripts/fetch-test-suites.sh printed no SPARKLES_JSONLD_SUITES" >&2
+  exit 1
+fi
+export SPARKLES_JSONLD_SUITES="$suites"
+mbx test -p sparkles-io --test jsonld_w3c -- --nocapture "$@"
+'''
 
 [tasks."test:bench-scripts"]
 description = "Unit tests of the benchmark record builder and the record comparison (scripts/bench-record.py, bench-regressions.py compare), and the crash harness's own tests (scripts/crash-harness.rs)"

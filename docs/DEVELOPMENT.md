@@ -604,7 +604,7 @@ are not run, because they test HTTP content negotiation and script extraction, w
 module does not provide. Each run prints the number of tests passed, failed and skipped.
 `crates/sparkles-io/tests/jsonld-known-failures.txt` lists known failures, and a listed test
 that passes is reported. A run that sets `SPARKLES_JSONLD_SUITES`, as the task does, fails when
-a manifest is missing. The batch gate does not run this suite.
+a manifest is missing. The task also stops when the suites cannot be fetched. The batch gate does not run this suite.
 
 The shexTest suite comes from the same Jena checkout (`jena-shex`). Set
 `SPARKLES_SHEX_TESTS` to use an upstream shexTest checkout instead.
