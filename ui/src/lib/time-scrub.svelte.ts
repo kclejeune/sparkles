@@ -53,6 +53,7 @@ export class TimeScrub {
 
   #runs = new LatestRun();
   #position: Position | null = null;
+  #disposed = false;
 
   constructor(
     private reads: ScrubReads,
@@ -61,6 +62,7 @@ export class TimeScrub {
 
   /** The handle left the position it rested on: what is shown is about another commit now. */
   hold(): () => boolean {
+    if (this.#disposed) return () => false;
     const owns = this.#runs.claim('position');
     this.range = null;
     this.hierarchy = held(this.hierarchy);
@@ -74,6 +76,7 @@ export class TimeScrub {
    * until the slider names one again.
    */
   lost(e: unknown): void {
+    if (this.#disposed) return;
     this.hold();
     this.#position = null;
     this.hierarchy = this.entailments = this.shapes = scrubFailure('commit', e);
@@ -81,6 +84,7 @@ export class TimeScrub {
 
   /** The handle came to rest: read the deltas of its position. */
   async move(position: Position): Promise<void> {
+    if (this.#disposed) return;
     this.#position = { ...position };
     const owns = this.hold();
     const signal = this.#runs.signal('position');
@@ -152,7 +156,9 @@ export class TimeScrub {
     return this.refresh();
   }
 
+  /** The panel is gone: abort its reads for good. No later call starts another. */
   dispose(): void {
+    this.#disposed = true;
     this.#runs.abortAll();
   }
 }

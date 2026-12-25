@@ -374,4 +374,18 @@ describe('TimeScrub', () => {
     await move;
     expect(s.hierarchy.status).toBe('loading');
   });
+
+  it('starts no read after it is disposed', async () => {
+    const commit = vi.fn(fake().commit);
+    const s = new TimeScrub(fake({ commit }), 0);
+    await s.move(at(3));
+    commit.mockClear();
+    s.dispose();
+    await s.move(at(4));
+    await s.refresh();
+    await s.setMeaning('recorded');
+    s.lost(new Error('late'));
+    expect(commit).not.toHaveBeenCalled();
+    expect(s.hierarchy).toMatchObject({ status: 'ready', range: { from: 2, to: 3 } });
+  });
 });

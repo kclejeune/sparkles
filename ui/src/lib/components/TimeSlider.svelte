@@ -195,19 +195,23 @@
   /** The state the view last read successfully, which a refused read returns to. */
   let good = { right: 0, left: 0, compare: false, at: '', from: '' };
   const runs = new LatestRun();
+  // a reply that arrives after the slider closed names no position
+  onDestroy(() => runs.abortAll());
 
   // --- loading the commits ---------------------------------------------------------
 
-  async function load() {
-    if (given) return;
+  /** Read the commits. True when this read, not a newer one, has just placed the handles. */
+  async function load(): Promise<boolean> {
+    if (given) return false;
     const owns = runs.claim('commits');
     loading = true;
     try {
       let page = await api.commits(ds, { limit: PAGE });
+      if (!owns()) return false;
       // a history too long to list comes as buckets, which zooming refines
       if (page.head - page.firstRetained + 1 > MAX_COMMITS) {
         const tl = await api.commitTimeline(ds, { buckets: BUCKETS }).catch(() => null);
-        if (!owns()) return;
+        if (!owns()) return false;
         if (tl) {
           inBuckets = true;
           total = tl.commits;
@@ -217,7 +221,7 @@
           setTrack(buildBucketTrack(tl, { fork }));
           loadError = null;
           onresolve?.(position());
-          return;
+          return true;
         }
       }
       inBuckets = false;
@@ -233,7 +237,7 @@
         page = await api.commits(ds, { limit: PAGE, before });
         shown = mergeCommits(shown, page.commits);
       }
-      if (!owns()) return;
+      if (!owns()) return false;
       truncated = cut;
       setTrack(
         buildTrack(shown, {
@@ -245,11 +249,13 @@
       );
       loadError = null;
       onresolve?.(position());
+      return true;
     } catch (e) {
       if (owns()) {
         loadError = api.errorMessage(e);
         onloaderror?.(e);
       }
+      return false;
     } finally {
       if (owns()) loading = false;
     }
@@ -580,7 +586,8 @@
             after,
             (c) => {
               after = Math.max(after, c.seq);
-              void load().then(() => {
+              void load().then((placed) => {
+                if (!placed) return;
                 if (!ctl.signal.aborted && rightSeq !== track.head) rightSeq = track.head;
                 emit();
               });
@@ -901,7 +908,7 @@
       onclick={() => {
         onrefresh?.();
         if (given) emit();
-        else void load().then(emit);
+        else void load().then((placed) => placed && emit());
       }}
     >
       {#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={13} />{/if}

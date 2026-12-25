@@ -10,7 +10,7 @@
 //   6  reason    the inferences are materialized
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { hold, offline } from '../helpers/held';
+import { follow, hold, offline } from '../helpers/held';
 
 test.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -76,6 +76,16 @@ async function stepTo(page: Page, seq: number) {
   await expect(handle(page)).toHaveAttribute('aria-valuenow', String(seq));
   await expect(hierarchy(page)).toContainText(`commit ${seq - 1} → commit ${seq}`);
   await state(page, 'Class hierarchy', 'ready');
+}
+
+/** The reads of a commit under the handle, from now on. */
+function positionReads(page: Page): URL[] {
+  const asked: URL[] = [];
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (/^\/\$\/commits\/scrubbed\/commit:/.test(decodeURIComponent(u.pathname))) asked.push(u);
+  });
+  return asked;
 }
 
 test('the arrow keys move all three deltas from commit to commit', async ({ page }) => {
@@ -267,6 +277,62 @@ test('a catalog that cannot be read leaves the deltas unavailable, and Retry rea
   await expect(handle(page)).toHaveAttribute('aria-valuenow', '6');
   await expect(hierarchy(page)).toContainText('commit 5 → commit 6');
 });
+
+test('a refresh that cannot read the catalog does not bring the old deltas back', async ({
+  page,
+}) => {
+  await open(page);
+  await state(page, 'Class hierarchy', 'ready');
+  let down = true;
+  await page.route('**/$/commits/scrubbed?limit=500*', (r) => (down ? offline(r) : r.fallback()));
+  const asked = positionReads(page);
+  const refresh = slider(page).getByRole('button', { name: 'Refresh', exact: true });
+  await refresh.click();
+  await state(page, 'Class hierarchy', 'unavailable');
+  // longer than a handle has to rest before its commit is read
+  await page.waitForTimeout(500);
+  for (const name of ['Class hierarchy', 'Entailments', 'Shape violations'])
+    await state(page, name, 'unavailable');
+  expect(asked).toEqual([]);
+  down = false;
+  await refresh.click();
+  await state(page, 'Class hierarchy', 'ready');
+  await expect(hierarchy(page)).toContainText('commit 5 → commit 6');
+});
+
+for (const [how, leave] of [
+  [
+    'closing the scrubber',
+    (page: Page) => page.getByRole('button', { name: 'Scrub', exact: true }).click(),
+  ],
+  ['switching the branch', (page: Page) => follow(page, '/ui/datasets/scrubbed?branch=later')],
+] as const) {
+  test(`${how} while the catalog is read starts no read of its commits`, async ({
+    page,
+    request,
+  }) => {
+    const made = await request.post('/$/branches/scrubbed', { data: { name: 'later' } });
+    expect([200, 201, 409]).toContain(made.status());
+    const asked = positionReads(page);
+    const catalog = await hold(
+      page,
+      (u) =>
+        u.pathname === '/$/commits/scrubbed' &&
+        u.searchParams.get('limit') === '500' &&
+        !u.searchParams.has('branch'),
+      (r) => r.fallback(),
+    );
+    await page.goto('/ui/datasets/scrubbed');
+    await page.getByRole('button', { name: 'Scrub', exact: true }).click();
+    await catalog.asked;
+    await leave(page);
+    if (how === 'closing the scrubber') await expect(slider(page)).toHaveCount(0);
+    else await expect(page.getByRole('button', { name: 'Scrub', exact: true })).toBeVisible();
+    await catalog.release();
+    await page.waitForTimeout(500);
+    expect(asked.filter((u) => !u.searchParams.has('branch')).map(String)).toEqual([]);
+  });
+}
 
 test('entailments follow the program of the branch on screen', async ({ page, request }) => {
   const post = async (path: string, options: Parameters<typeof request.post>[1] = {}) => {
