@@ -8,6 +8,14 @@ Sparkles layers server flags, environment variables, a shared settings file and 
 settings stored inside the data directory. Resolve and inspect the effective limits before
 opening production traffic.
 
+```mermaid
+flowchart LR
+    env["Flags and env vars"] --> merge["Startup merge"]
+    file["--settings (Locked defaults and overrides)"] --> merge
+    ds["Per-dataset settings"] --> merge
+    merge --> srv["Running server (SIGHUP / watch reload)"]
+```
+
 ## Startup and reloads
 
 ### Dry run verification
@@ -62,6 +70,8 @@ shared vocabularies stable across re-imports. See
 
 Manage model provider allowlists, token budgets and rate limits through the global
 settings command or the Server Models page in the web UI.
+
+![Server Models configuration form showing a reorderable allowlist of three models and typed per-model token, temperature, timeout, structured-output, and pricing cards.](../images/models-settings.png)
 
 ```sh
 sparkles settings --global show

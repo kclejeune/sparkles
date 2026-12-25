@@ -8,6 +8,14 @@ An asynchronous replica follows one dataset's `main` branch from a primary serve
 preserves the primary's commit numbers and refuses local writes with `403`. Use replicas
 to scale read traffic or maintain a warm standby; failover requires manual promotion.
 
+```mermaid
+flowchart LR
+    pri["Primary main branch"] -->|"verified capture"| boot["Replica bootstrap"]
+    pri -->|"Async commit stream"| rep["Read replica (403 on writes)"]
+    boot --> rep
+    rep -.->|"manual promote"| fork["New UUID + forkedFrom"]
+```
+
 ## Prerequisites
 
 - A primary dataset with verified backup or capture access.

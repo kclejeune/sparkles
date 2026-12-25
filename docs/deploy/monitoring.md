@@ -8,6 +8,14 @@ Sparkles separates process liveness from dataset readiness so slow openings do n
 restart loops. Pair health probes with Prometheus metrics, OpenTelemetry exports, audit
 logs and notification channels.
 
+```mermaid
+flowchart LR
+    srv["Sparkles server"] --> probes["Liveness and readiness probes"]
+    srv --> metrics["Prometheus (/$/metrics) + OTel"]
+    srv --> logs["Access (X-Request-Id) + audit logs"]
+    srv --> alert["Webhook, ntfy and email alerts"]
+```
+
 ## Liveness and readiness probes
 
 Send liveness checks to `/$/ping`, which answers as soon as the HTTP listener binds.
@@ -65,6 +73,8 @@ collection errors, stale reviews and exhausted token budgets. Each channel maint
 independent retry queue. Use watches to send email digests when commits alter a selected
 entity or ontology subtree. See [sending notifications](../USAGE.md#sending-notifications)
 and [watches API](../API.md#watches).
+
+![Server Notifications panel showing ntfy and webhook channels, event routes, active conditions, and recent deliveries.](../images/notifications-settings.png)
 
 ## Next steps
 

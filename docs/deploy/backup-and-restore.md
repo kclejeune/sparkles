@@ -9,6 +9,14 @@ S3. A manifest cannot restore without the blobs it references. Keep an independe
 recovery key whenever repository encryption is enabled, and verify restores before
 relying on any capture or starting an upgrade.
 
+```mermaid
+flowchart LR
+    db["Live or stopped DB"] --> cap["Commit-pinned manifest + blobs"]
+    cap --> repo["Local disk or S3 repository"]
+    repo --> ver["Verify (--level restore)"]
+    ver --> dst["Restore to fresh directory"]
+```
+
 ## Backup targets
 
 Choose the capture method that matches whether the server is running and how many datasets

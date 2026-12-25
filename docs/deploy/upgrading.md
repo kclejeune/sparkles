@@ -8,6 +8,15 @@ On-disk index and metadata formats carry explicit versions, and a new build reje
 version it does not understand. Keep the matching binary, a verified backup and original
 source data whenever upgrading a database.
 
+```mermaid
+flowchart LR
+    fmt["Inspect formats + restore drill"] --> chk["migrate --check"]
+    chk -->|"supported"| mig["migrate --keep-old (Preserve previous copy)"]
+    chk -->|"unsupported"| reload["Dump and reload fresh dir"]
+    mig --> ver["sparkles check + /$/ready"]
+    ver -.->|"failure"| rb["Roll back to old build + copy"]
+```
+
 ## Pre-upgrade checks
 
 Before touching production data, confirm which formats the running server uses and verify

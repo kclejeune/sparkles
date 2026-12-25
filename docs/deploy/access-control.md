@@ -8,6 +8,14 @@ Sparkles binds loopback with full local access by default and refuses non-loopba
 unless authentication is configured or `--allow-open-network` is passed. Configure
 authentication and grants before exposing the server to shared networks.
 
+```mermaid
+flowchart LR
+    req["Caller request"] --> auth["Auth (Basic, Bearer, OIDC, mTLS)"]
+    auth --> acl["Unioned grants (dataset, graph, triple)"]
+    acl --> guard["Policy and outbound guards"]
+    guard --> eng["Query and write engine"]
+```
+
 ## Enabling authentication
 
 Pass an authentication TOML file at startup. With authentication active, anonymous callers

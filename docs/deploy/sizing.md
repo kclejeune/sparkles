@@ -8,6 +8,14 @@ Sparkles trades resident memory for query speed through decoded-block caches and
 execution while keeping large datasets within bounded RAM. Measure startup allowances with
 `--dry-run` before sizing a host or container limit.
 
+```mermaid
+flowchart LR
+    ram["Available RAM or cgroup cap"] --> cache["Caches (up to 25%)"]
+    ram --> pool["Shared query pool"]
+    pool --> spill["Bounded disk spill (--spill-dir)"]
+    cache --> ret["Retained pool (+ vector/geo)"]
+```
+
 ## Memory profiles
 
 Sparkles ships a default memory profile for ordinary hosts and a `small` profile for

@@ -8,6 +8,13 @@ Sparkles runs as a single-writer server process that holds an exclusive lock on 
 directory. Choose the packaging target that matches your host, update cadence and
 secret-management model.
 
+```mermaid
+flowchart LR
+    pkg["Docker, Helm, NixOS, or Source"] --> srv["sparkles serve (single writer)"]
+    srv --> lock["Exclusive sparkles.lock + data dir"]
+    srv -->|"async main stream"| rep["Optional read replicas"]
+```
+
 ## Selection criteria
 
 Match the target to how you operate servers and manage storage.

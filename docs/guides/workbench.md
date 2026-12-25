@@ -4,129 +4,118 @@ description: Find each feature of the Sparkles web UI, from the query editor and
 
 # Workbench and console features
 
-The web UI ships inside the server binary and opens at `/ui/` on the server's address. This
-catalog lists every surface by task and links to its guide and screenshots in the
-[UI tour](../visualization/ui-tour.md).
-
-Actions appear when the build enables the feature and the caller holds the required grant.
-For graph size and editing caps, see [workbench limits](../guides-limitations.md#web-workbench).
+The web UI ships inside the server binary at `/ui/`. Actions appear when enabled in the
+build and granted to the caller. See [workbench limits](../guides-limitations.md#web-workbench)
+for graph size and editing caps, and the [UI tour](../visualization/ui-tour.md) for the
+full screenshot gallery.
 
 ## Navigation and queries
 
 ### App shell and palette
 
-[See the shell screenshots](../visualization/ui-tour.md#app-shell-and-command-palette).
+![Command palette on the Query page listing page commands, keyboard shortcuts, and navigation entries.](../images/palette.png)
 
-- **Responsive shell:** desktop sidebars fold to an icon rail on tablets and a navigation
-  drawer on phones, keeping dataset, branch and label controls in the top bar.
-- **Display modes:** switch labels, prefixes and full IRIs in the top bar; copying always
-  keeps the full IRI.
-- **Command palette:** press `/` for search or `Ctrl+K` to jump across entities, datasets,
-  branches, saved queries and commands (see prefixes in the
-  [UI tour](../visualization/ui-tour.md#app-shell-and-command-palette)).
+- **Responsive shell:** desktop sidebar folds into a tablet icon rail and phone drawer.
+- **Display modes:** switch labels, prefixes and full IRIs; copying keeps full IRIs.
+- **Command palette:** press `/` to search or `Ctrl+K` to jump across entities, datasets,
+  branches, saved queries and commands ([UI tour](../visualization/ui-tour.md#app-shell-and-command-palette)).
 
 ### Query, pattern and profiler
 
-[See the Query screenshots](../visualization/ui-tour.md#query-and-visual-patterns).
+![Plan on pattern overlaying estimated and actual row counts beside the execution plan tree.](../images/plan-pattern.png)
 
 - **SPARQL editor:** [write and run queries](../visualization/explore-and-query.md#query-page)
-  with live formatting, lint diagnostics and phase timings.
-- **Pattern pane:** [edit the query as a graph](../USAGE.md#the-pattern-pane) synchronized
-  with the SPARQL text and a schema-fed predicate picker.
+  with live formatting, lint checks and phase timings.
+- **Pattern pane:** [edit the query as a graph](../USAGE.md#the-pattern-pane) synced with
+  SPARQL text and predicate pickers.
 - **Plan profiler:** [compare estimated and actual rows](../USAGE.md#the-plan-on-the-pattern)
-  on the pattern overlay or in the execution plan tree.
-- **Facets:** [brush values and ranges](../USAGE.md#facets-and-use-in-query) to insert
-  filters back into the query.
-- **Reasoning selector:** [pick query-time entailment](../visualization/explore-and-query.md#reasoning-selector)
-  and inspect the derived-fact count badge.
-- **Result paths:** inspect weighted shortest paths between selected result nodes.
+  on the pattern or in the plan tree.
+- **Facets and reasoning:** [brush values](../USAGE.md#facets-and-use-in-query),
+  [select entailment](../visualization/explore-and-query.md#reasoning-selector) and view
+  result shortest paths.
+
+See all [Query screenshots](../visualization/ui-tour.md#query-and-visual-patterns).
 
 ## Graph exploration and analysis
 
-[See Explore screenshots](../visualization/ui-tour.md#resource-explorer-and-graph-analysis),
-[proofs](../visualization/ui-tour.md#reasoning-and-proofs), and
-[maps](../visualization/ui-tour.md#maps-and-embeddings).
+![The WebGL graph shows Logic 101 and its students with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
 
 - **Neighbourhood graph:** [expand, filter and group](../visualization/explore-and-query.md#filter-and-expand-a-neighbourhood)
-  nodes around any resource. WebGL draws the larger graphs smoothly.
-- **Visual lenses:** [size and colour nodes](../USAGE.md#lenses-on-the-graph) by degree,
-  class or inferred edges, or apply [algorithm lenses](../USAGE.md#algorithm-lenses) such
-  as PageRank and Leiden communities.
-- **Path finder:** [trace shortest paths](../USAGE.md#finding-paths-in-explore) between two
-  resources with numbered edge overlays.
-- **Inference proofs:** [follow a derived fact](../visualization/explore-and-query.md#follow-an-inference)
-  in the Why panel, spot stale proofs, test hypotheses in Why-not and preview support removal.
-- **Maps and embeddings:** [plot GeoSPARQL points and arcs](../visualization/explore-and-query.md#maps)
-  on an offline basemap, or lasso clusters in the [embedding map](../USAGE.md#the-embedding-map).
+  nodes around a resource; WebGL renders large graphs.
+- **Lenses and paths:** [size and colour nodes](../USAGE.md#lenses-on-the-graph), run
+  [algorithm lenses](../USAGE.md#algorithm-lenses) (PageRank, Leiden) and
+  [trace shortest paths](../USAGE.md#finding-paths-in-explore).
+- **Proofs:** [trace derived facts](../visualization/explore-and-query.md#follow-an-inference)
+  in Why, test hypotheses in Why-not and preview support removal.
+- **Maps and embeddings:** [plot GeoSPARQL arcs](../visualization/explore-and-query.md#maps)
+  offline or lasso clusters in the [embedding map](../USAGE.md#the-embedding-map).
+
+See [Explore](../visualization/ui-tour.md#resource-explorer-and-graph-analysis),
+[proofs](../visualization/ui-tour.md#reasoning-and-proofs) and
+[maps](../visualization/ui-tour.md#maps-and-embeddings).
 
 ## Modelling, shapes and history
 
 ### Ontology workbench
 
-[See the ontology editor](../visualization/ui-tour.md#ontology-workbench) and
-[browser screenshots](../visualization/ui-tour.md#ontology-browser-and-inline-editing).
+![Ontology editor showing the expanded class tree beside the Manchester-syntax frame of Professor.](../images/ontology-editor.png)
 
-- **Class and property editor:** [edit classes, properties and individuals](../visualization/ontology-workbench.md#ontology-editor)
-  in Manchester frames beside OWL 2 EL inferred hierarchies and dry-run previews.
-- **Diff and DL queries:** compare asserted and inferred parents, or evaluate Manchester
-  class expressions directly.
-- **Materialized views and imports:** inspect materialized property axioms, manage import
-  closures, run bulk label replacements and read DL expressivity metrics.
-- **Ontology browser:** [read and edit definitions](../visualization/ontology-workbench.md#ontology-browser)
-  on a domain-expert view with branch-aware previews on desktop and phone.
-- **Discussions:** [review and comment](../visualization/ontology-workbench.md#ontology-review)
-  on terms before changes merge to `main`.
+- **Editor and browser:** [edit classes, properties and individuals](../visualization/ontology-workbench.md#ontology-editor)
+  with OWL 2 EL diffs and DL queries, or [browse definitions](../visualization/ontology-workbench.md#ontology-browser)
+  inline on branches.
+- **Imports and reviews:** manage import closures, bulk label replacements, metrics and
+  [term discussions](../visualization/ontology-workbench.md#ontology-review).
+
+See [editor](../visualization/ui-tour.md#ontology-workbench) and
+[browser screenshots](../visualization/ui-tour.md#ontology-browser-and-inline-editing).
 
 ### Shapes, SKOS and forms
 
-[See shapes and forms](../visualization/ui-tour.md#shacl-shapes-forms-and-validation) and
-[the thesaurus](../visualization/ui-tour.md#skos-thesaurus).
+![The Employer shape shows the path from worksFor to organization beside Targets in the SHACL shape editor.](../images/shape-editor.png)
 
-- **SHACL shape editor:** [edit shapes visually](../visualization/ontology-workbench.md#visual-shacl-shape-editor)
-  with commit-pinned RDF Patch previews before saving.
-- **SKOS thesaurus:** [manage polyhierarchical concepts](../visualization/ontology-workbench.md#thesaurus-editor),
-  multilingual labels, atomic moves and SKOS integrity checks.
-- **Editing forms:** [enter data through shapes](../USAGE.md#editing-forms), including
-  nested structures and `sh:or` choices, on a review branch.
-- **Validation overlays:** [run SHACL or ShEx](../reasoning/validation.md) across a graph,
-  inspect node badges and preview suggested fixes against write guards.
+- **SHACL and SKOS:** [edit shapes visually](../visualization/ontology-workbench.md#visual-shacl-shape-editor)
+  and [manage concept schemes](../visualization/ontology-workbench.md#thesaurus-editor) with
+  atomic moves and checks.
+- **Forms and validation:** [enter data through shapes](../USAGE.md#editing-forms) on
+  branches and [run SHACL or ShEx](../reasoning/validation.md) overlays with fix previews.
+
+See [shapes and forms](../visualization/ui-tour.md#shacl-shapes-forms-and-validation) and
+[thesaurus screenshots](../visualization/ui-tour.md#skos-thesaurus).
 
 ### History, branches and reviews
 
-[See history and branch screenshots](../visualization/ui-tour.md#history-diffs-and-branches).
+![Merge page previewing a merge of one branch into main with two per-triple conflicts and a choice of which side to take for each.](../images/merge.png)
 
-- **Time slider:** [inspect earlier commits](../USAGE.md#the-time-slider) as changed result
-  rows or ghost edges in the graph.
-- **Commit diffs:** [step through changes](../visualization/explore-and-query.md#history-and-time-travel)
-  across a single commit, a multi-commit time lapse or one entity's history with revert.
-- **Branches and merges:** [preview merges](../storage/versioning.md), resolve per-triple
-  conflicts and check required gate runs before landing on `main`.
+- **Time slider and diffs:** [read earlier commits](../USAGE.md#the-time-slider) and
+  [step through diffs](../visualization/explore-and-query.md#history-and-time-travel) per
+  commit, time lapse or entity.
+- **Branches and merges:** [preview merges](../storage/versioning.md), resolve conflicts
+  and check required gates before landing on `main`.
+
+See [history and branch screenshots](../visualization/ui-tour.md#history-diffs-and-branches).
 
 ## Ask, memory and GraphRAG
 
-[See Ask and memory screenshots](../visualization/ui-tour.md#ask-graphrag-and-agent-memory).
+![Ask shows the team query, Ana Lima and Kai Ito at commit 4, and a citation highlighting Ana’s row.](../images/ask-answer.png)
 
-- **Ask workspace and drawer:** [ask in plain language](../ai/README.md#questions-in-plain-language)
-  from the dedicated page or docked drawer (`Shift+A`), with cited rows and live query steps.
-- **Query handoff:** inspect proposed agent queries, stated assumptions and verified term checks.
-- **Agent memory:** [review saved facts](../ai/README.md#agent-memory), source quotes,
-  confidence, conflict indicators and supersession timelines.
-- **GraphRAG communities:** [browse community reports](../ai/graphrag-and-ingestion.md) as
-  packed circles in Explore or as a dataset treemap.
+- **Ask and handoff:** [ask in plain language](../ai/README.md#questions-in-plain-language)
+  from the page or drawer (`Shift+A`) and inspect cited rows and proposed queries.
+- **Memory and communities:** [review saved facts](../ai/README.md#agent-memory) with
+  supersession timelines, and read [GraphRAG reports](../ai/graphrag-and-ingestion.md) as
+  circles or treemaps.
+
+See [Ask and memory screenshots](../visualization/ui-tour.md#ask-graphrag-and-agent-memory).
 
 ## Administration
 
-[See the admin screenshots](../visualization/ui-tour.md#datasets-watches-and-administration).
+![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
-- **Datasets and activity:** upload data, tune indexes and quotas, inspect statistics and
-  cancel running queries by registration.
-- **Views, jobs and gates:** manage incremental view previews, durable jobs, reasoning
-  imports, write guards and branch override reasons.
-- **Backups:** [create, verify and restore repositories](../deploy/backup-and-restore.md).
-- **Access:** create scoped tokens and limit callers to specific datasets.
-- **Settings and notifications:** [configure models](../USAGE.md#changing-models-and-keys-at-runtime),
-  channels and delivery status ([monitoring](../deploy/monitoring.md)).
-- **Watches:** follow commits that touch a watched ontology subtree.
+- **Datasets, views and jobs:** upload data, tune quotas, cancel running queries, preview
+  incremental views and manage jobs, reasoning imports, guards and gate overrides.
+- **Backups and access:** [verify and restore repositories](../deploy/backup-and-restore.md)
+  and issue dataset-scoped tokens.
+- **Settings and watches:** [configure models](../USAGE.md#changing-models-and-keys-at-runtime),
+  [notifications](../deploy/monitoring.md) and ontology subtree watches.
 
-[Replication](../deploy/replication.md) is configured on each server process and has no
-page in the web UI.
+[Replication](../deploy/replication.md) is configured per server and has no web UI page.
+See [admin screenshots](../visualization/ui-tour.md#datasets-watches-and-administration).

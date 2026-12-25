@@ -14,6 +14,16 @@ feature), and read the nearest `.sparklesfmt.toml`.
 | Language server | Formatting, live syntax and lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, LSP editors. |
 | Formatter command | Format on save through stdin/stdout or in-place writes with ignore rules. | Format-only plugins such as conform or apheleia. |
 
+```mermaid
+flowchart LR
+    ed["Editor buffer"] --> lsp["sparkles lsp stdio"]
+    ed --> fmt["sparkles fmt --stdin-filepath"]
+    cfg[".sparklesfmt.toml"] --> lsp
+    cfg --> fmt
+    lsp --> diag["Minimal edits, diagnostics, fixes, prefixes"]
+    fmt --> out["Formatted stdout or exit 2 on syntax error"]
+```
+
 ## Language server
 
 The language server communicates over standard input and output (passing `--stdio` is a
