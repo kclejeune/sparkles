@@ -4,31 +4,53 @@ description: Format and lint SPARQL, RDF and SHACL Compact Syntax in an editor t
 
 # Editor integration
 
-Sparkles formats and lints SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax via `sparkles lsp` (stdio LSP server) or `sparkles fmt --stdin-filepath`. Both require `sparkles` on `PATH` (default `fmt` feature) and read the nearest `.sparklesfmt.toml`.
+Editors integrate with Sparkles through the stdio language server or the standalone
+formatter command. Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD
+and SHACL Compact Syntax, require `sparkles` on `PATH` (built with the default `fmt`
+feature), and read the nearest `.sparklesfmt.toml`.
 
 | Mode | Capabilities | Best for |
 |---|---|---|
-| `sparkles lsp` | Formatting, live syntax/lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, LSP editors. |
-| `sparkles fmt` | Format-on-save via stdin/stdout or `--write`, honoring `.sparklesfmtignore`. | Format-only plugins (`conform.nvim`, `apheleia`, VS Code Run on Save). |
+| Language server | Formatting, live syntax and lint diagnostics, quick fixes, prefix completion. | Neovim, Helix, LSP editors. |
+| Formatter command | Format on save through stdin/stdout or in-place writes with ignore rules. | Format-only plugins such as conform or apheleia. |
 
-## The language server
+## Language server
 
-`sparkles lsp` uses stdio (`--stdio` is a no-op) and exits `0` after `shutdown`/`exit`, or `1` on abrupt disconnect.
+The language server communicates over standard input and output (passing `--stdio` is a
+no-op). It exits cleanly after shutdown and exit, or with status 1 on an abrupt disconnect.
 
-### Capabilities
+### Server capabilities
 
-- **Formatting:** `textDocument/formatting` emits one minimal edit for changed lines (preserving undo, folds, marks) or none if formatted. `textDocument/rangeFormatting` formats the full document.
-- **Formatter diagnostics:** Published on open/change, cleared on fix/close. Syntax errors (`syntax`) block formatting without an LSP error; warnings do not. Codes: `config`, `comment-moved`, `undeclared-prefix`, `option-not-implemented`, `unsafe-format`, `unstable-format`.
-- **Linter diagnostics:** `sparkles lint` reports rules (`unused-prefix`, `cartesian-product`, etc.) using `[lint]` severities in `.sparklesfmt.toml`, including SPARQL inside `sh:select`, `sh:ask`, `sh:construct`, and `sh:update`. `undefined-prefix` supersedes `undeclared-prefix`.
-- **Quick fixes:** `unused-prefix`, `language-tag-case`, and `redundant-datatype` offer `quickfix` actions and `source.fixAll.sparkles`. Known `undefined-prefix` entries offer individual declaration inserts (excluded from `source.fixAll.sparkles`).
-- **Config and detection:** `.sparklesfmt.toml` re-reads per request; unsaved pathless buffers use defaults. Detection checks language ID (`sparql`, `turtle`, `ttl`, `trig`, `ntriples`, `nquads`, `jsonld`, `json-ld`, `shaclc`), extension, then content. Unsupported languages return `"… formatting is not available yet"`.
-- **Positions and endings:** UTF-16 by default or UTF-8 when negotiated. Accepts `\n`, `\r\n`, `\r`; outputs `\n`.
+- **Formatting:** full-document formatting emits one minimal edit for changed lines, so
+  undo history, folds and marks stay intact. Already formatted files produce no edit.
+  Range formatting formats the whole document.
+- **Formatter diagnostics:** published on open and change, and cleared on fix or close.
+  Syntax errors block formatting without an LSP error, while warnings allow formatting.
+  Diagnostic codes cover configuration, moved comments, undeclared prefixes, unimplemented
+  options, unsafe output and unstable output.
+- **Linter diagnostics:** reports rules such as unused prefixes and cartesian products,
+  respecting `[lint]` severities in `.sparklesfmt.toml`. It also checks embedded SPARQL
+  inside SHACL query predicates. An undefined prefix supersedes an undeclared-prefix
+  formatter warning.
+- **Quick fixes:** offers code actions and fix-all support for unused prefixes,
+  language-tag casing and redundant string datatypes. Known undefined prefixes offer
+  individual declaration inserts excluded from fix-all.
+- **Detection and encoding:** detects language from the editor's language ID, file
+  extension or content, and re-reads `.sparklesfmt.toml` per request. Unsaved buffers
+  without a path use defaults. Positions use UTF-16 by default or UTF-8 when negotiated;
+  all line endings are accepted and output uses `\n`.
 
 ### Prefixes
 
-In SPARQL, Turtle, and TriG, `sparkles lsp` completes known prefixes (`textDocument/completion`): full declarations after `PREFIX`/`@prefix` (adding ` .` for `@prefix`), or prefix names with auto-inserted declarations after the last `PREFIX`/`BASE`/`@prefix`/`@base` line (matching `@prefix` in Turtle/TriG, `PREFIX` otherwise). Suppressed inside IRIs, strings, comments, and `?`/`$` variables.
+In SPARQL, Turtle and TriG, the language server completes known prefixes. After `PREFIX`
+or `@prefix`, it inserts a full declaration. Inside a query or graph body, it inserts the
+prefix name and adds the missing declaration after the last prefix or base line.
+Completion stays quiet inside IRIs, strings, comments and variable names.
 
-Merge priority (later wins): (1) built-ins (`rdf`, `xsd`, `schema`, `prov`, `mem`, etc.), (2) remote `GET /$/prefixes/{dataset}` via `[lsp]`, (3) `[prefixes]` in `.sparklesfmt.toml`. `sparkles fmt` and `sparkles lint` validate both tables and otherwise ignore them:
+Sources merge from lowest to highest priority: built-in vocabularies, remote dataset
+prefixes from an optional `[lsp]` section, and explicit `[prefixes]` entries in
+`.sparklesfmt.toml`. The formatter and linter validate both tables and ignore them at
+runtime.
 
 ```toml
 [prefixes]
@@ -40,13 +62,21 @@ server = "https://sparkles.example.org"
 dataset = "slurp"
 ```
 
-Prefix names must be `""` or start with a letter followed by letters, digits, `_`, `-`, or `.` (no trailing `.`); IRIs must be absolute. Invalid entries emit `config` in LSP and fail `sparkles fmt`.
+Prefix names must be empty or start with a letter, and IRIs must be absolute. Invalid
+entries emit a configuration diagnostic in the editor and fail formatter runs.
 
-With `[lsp]`, the server fetches remote prefixes once per server/dataset in the background on open using `SPARKLES_TOKEN` or `sparkles auth login` credentials. Non-loopback `http` is refused, failed fetches log to stderr and fall back to local sources, and builds without `auth` ignore `[lsp]`. Without `[lsp]`, no network calls occur and `SPARKLES_SERVER` is ignored.
+When `[lsp]` is present, the server fetches remote prefixes once per server and dataset in
+the background using `SPARKLES_TOKEN` or saved login credentials. Plain HTTP is refused
+outside loopback addresses, failed fetches fall back to local sources, and builds without
+the `auth` feature ignore the table. Without remote configuration, no network calls occur.
 
-Lookup stops at the first `.sparklesfmt.toml` without merging: `~/.sparklesfmt.toml` is a user fallback, while a project file overrides it completely.
+Configuration lookup stops at the first `.sparklesfmt.toml` without merging. A user file
+at `~/.sparklesfmt.toml` acts as a fallback when no project file sits above the buffer.
 
-### Neovim (0.11 or later)
+### Neovim setup
+
+Neovim 0.11 and later configure the language server with `vim.lsp.config`. Add filetype
+mappings so extensions such as `.trig` and `.jsonld` resolve to the right language.
 
 ```lua
 vim.lsp.config("sparkles", {
@@ -56,18 +86,25 @@ vim.lsp.config("sparkles", {
 })
 vim.lsp.enable("sparkles")
 
--- Register extensions Neovim may not recognize and separate JSON-LD from plain JSON
 vim.filetype.add({
   extension = {
-    ru = "sparql", trig = "trig", nt = "ntriples", nq = "nquads", jsonld = "jsonld", shaclc = "shaclc",
+    ru = "sparql",
+    trig = "trig",
+    nt = "ntriples",
+    nq = "nquads",
+    jsonld = "jsonld",
+    shaclc = "shaclc",
   },
 })
 vim.treesitter.language.register("json", "jsonld")
 ```
 
-Format via `vim.lsp.buf.format()`. With `conform.nvim`, `lsp_format = "fallback"` delegates unconfigured filetypes to LSP.
+Run formatting through `vim.lsp.buf.format()`. When using `conform.nvim`, fallback LSP
+formatting delegates unconfigured filetypes to the language server.
 
-### Helix
+### Helix setup
+
+Configure the server entry and attach it to each RDF or SPARQL language block.
 
 ```toml
 [language-server.sparkles]
@@ -89,13 +126,22 @@ language-servers = ["sparkles"]
 auto-format = true
 ```
 
-Use `:format` or `auto-format = true`.
+Format manually with `:format` or let `auto-format = true` run on save.
 
 ## Formatter commands
 
-Pipe buffers through `sparkles fmt --stdin-filepath PATH` (not opened; selects language and `.sparklesfmt.toml`). `.sparklesfmtignore` matches pass through unchanged. Syntax errors write nothing to stdout, print `path:LINE:COL: error: …` to stderr, and exit `2`.
+Format-only plugins pipe buffers through the formatter using `--stdin-filepath` to select
+the language, ignore file and project configuration without opening the path. Files
+matching `.sparklesfmtignore` pass through unchanged. Syntax errors leave stdout empty,
+print a line-and-column error to stderr and exit `2`.
+
+```sh
+sparkles fmt --stdin-filepath queries/people.rq < queries/people.rq
+```
 
 ### conform.nvim
+
+Point `conform.nvim` at the formatter on standard input.
 
 ```lua
 require("conform").setup({
@@ -119,7 +165,9 @@ require("conform").setup({
 })
 ```
 
-### Helix (formatter command instead of the server)
+### Helix command formatter
+
+Use a formatter command instead of the language server when only formatting is needed.
 
 ```toml
 [[language]]
@@ -128,9 +176,12 @@ formatter = { command = "sparkles", args = ["fmt", "--language", "sparql"] }
 auto-format = true
 ```
 
-Without a filename, `sparkles fmt` searches upward from cwd for `.sparklesfmt.toml`.
+Without a filename argument, the formatter searches upward from the current working
+directory for `.sparklesfmt.toml`.
 
-### Emacs (apheleia)
+### Emacs with apheleia
+
+Register Sparkles in `apheleia-formatters` and map the SPARQL and Turtle major modes.
 
 ```elisp
 (with-eval-after-load 'apheleia
@@ -140,11 +191,13 @@ Without a filename, `sparkles fmt` searches upward from cwd for `.sparklesfmt.to
     (setf (alist-get mode apheleia-mode-alist) 'sparkles)))
 ```
 
-Enable `apheleia-mode` or `apheleia-global-mode` for format-on-save.
+Enable `apheleia-mode` or `apheleia-global-mode` to format on save.
 
-### VS Code ("Run on Save")
+### VS Code Run on Save
 
-Generic LSP extensions can run `sparkles lsp`. For command formatting, install [Run on Save](https://marketplace.visualstudio.com/items?itemName=emeraldwalk.RunOnSave) (`emeraldwalk.runonsave`):
+Generic LSP extensions can launch `sparkles lsp`. For command-only formatting, install
+[Run on Save](https://marketplace.visualstudio.com/items?itemName=emeraldwalk.RunOnSave)
+and configure an in-place rewrite rule.
 
 ```json
 {
@@ -159,8 +212,10 @@ Generic LSP extensions can run `sparkles lsp`. For command formatting, install [
 }
 ```
 
-`--write` rewrites files only on change.
+In-place writes touch files only when the formatted output differs.
 
 ## Related guides
 
-See [Formatter and editor support](querying/formats-and-tooling.md#formatter-and-editor-support), [Formatting](USAGE.md#formatting), and [Linting](USAGE.md#linting).
+- [CLI and developer tooling](guides/developer-tooling.md) covers terminal workflows and CI.
+- [Formatter and editor support](querying/formats-and-tooling.md#formatter-and-editor-support) lists syntax support.
+- [Formatting](USAGE.md#formatting) and [Linting](USAGE.md#linting) document every option and rule.
