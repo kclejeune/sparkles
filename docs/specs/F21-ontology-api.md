@@ -699,7 +699,7 @@ data consistent with an ontology matches, without running the query. `sparkles l
 and `check_query` as an [issue](C17-agent-memory.md) that Ask repairs. The analysis asks a
 `Vocabulary` for class and property axioms, so the linter reads them from files and
 `check_query` from the schema report of the caller's view. It polls the caller's deadline and
-ends at a fixed number of steps. Item 1788 covers the forms it does not read.
+ends at a fixed number of steps, which each relation read from the vocabulary counts toward. Item 1788 covers the forms it does not read.
 
 ### DL-safe SWRL rule axioms
 

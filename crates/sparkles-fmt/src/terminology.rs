@@ -44,8 +44,9 @@ const SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 const RESOURCE: &str = "http://www.w3.org/2000/01/rdf-schema#Resource";
 const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 
-/// The steps one check takes at most: the claims it reads and the classes and properties
-/// it visits. A query or an ontology past it keeps what was found until then.
+/// The steps one check takes at most: the claims it reads, the classes and properties it
+/// visits and each relation of theirs. A query or an ontology past it keeps what was found
+/// until then.
 const MAX_WORK: usize = 200_000;
 
 /// What the values of a property are.
@@ -56,15 +57,16 @@ pub enum Values {
 }
 
 /// The axioms of an ontology that a check reads. An implementation may answer a relation
-/// from either end or from both.
+/// from either end or from both. A relation calls `each` with one name at a time and
+/// returns once `each` answers `false`, so that a check bounds the relations it reads.
 pub trait Vocabulary {
     /// The named classes that `class` is a subclass of or equivalent to, as stated.
-    fn superclasses(&self, class: &str, each: &mut dyn FnMut(&str));
-    fn disjoint(&self, class: &str, each: &mut dyn FnMut(&str));
-    fn superproperties(&self, property: &str, each: &mut dyn FnMut(&str));
-    fn inverses(&self, property: &str, each: &mut dyn FnMut(&str));
-    fn domains(&self, property: &str, each: &mut dyn FnMut(&str));
-    fn ranges(&self, property: &str, each: &mut dyn FnMut(&str));
+    fn superclasses(&self, class: &str, each: &mut dyn FnMut(&str) -> bool);
+    fn disjoint(&self, class: &str, each: &mut dyn FnMut(&str) -> bool);
+    fn superproperties(&self, property: &str, each: &mut dyn FnMut(&str) -> bool);
+    fn inverses(&self, property: &str, each: &mut dyn FnMut(&str) -> bool);
+    fn domains(&self, property: &str, each: &mut dyn FnMut(&str) -> bool);
+    fn ranges(&self, property: &str, each: &mut dyn FnMut(&str) -> bool);
     /// What an object or data property's declaration says of its values.
     fn values(&self, property: &str) -> Option<Values>;
 }
@@ -330,6 +332,25 @@ impl<'q> Walk<'_, 'q> {
         Ok(())
     }
 
+    /// Pass the names that `relation` reads from the vocabulary to `each` until one of them
+    /// answers `false`, each name a step.
+    fn visit(
+        &mut self,
+        relation: impl FnOnce(&dyn Vocabulary, &mut dyn FnMut(&str) -> bool),
+        mut each: impl FnMut(&str) -> bool,
+    ) -> Result<(), Halt> {
+        let vocabulary = self.vocabulary;
+        let mut halt = None;
+        relation(vocabulary, &mut |name| match self.step() {
+            Ok(()) => each(name),
+            Err(h) => {
+                halt = Some(h);
+                false
+            }
+        });
+        halt.map_or(Ok(()), Err)
+    }
+
     fn claim(&mut self, t: &'q TermPattern, claim: Claim<'q>) -> Result<(), Halt> {
         self.step()?;
         if let Some(n) = node(t) {
@@ -411,6 +432,16 @@ impl<'q> Walk<'_, 'q> {
             | G::Reduced { inner }
             | G::Slice { inner, .. } => self.gather(inner, whole, parts),
             G::Project { inner, variables } => self.projected(inner, variables, whole),
+            // the one group of an aggregate without `GROUP BY` has a row even when nothing
+            // matches, so what its pattern requires holds nowhere else
+            G::Group {
+                inner, variables, ..
+            } if variables.is_empty() => {
+                let base = self.facts.len();
+                self.scope(inner, base, false)?;
+                self.facts.truncate(base);
+                Ok(())
+            }
             G::Group {
                 inner, variables, ..
             } => self.projected(inner, variables, whole),
@@ -541,9 +572,10 @@ impl<'q> Walk<'_, 'q> {
                 if seen.insert(q.clone()) {
                     out.push(q);
                 }
+                true
             };
-            self.vocabulary.superproperties(&p, &mut |q| add(q, turned));
-            self.vocabulary.inverses(&p, &mut |q| add(q, !turned));
+            self.visit(|v, each| v.superproperties(&p, each), |q| add(q, turned))?;
+            self.visit(|v, each| v.inverses(&p, each), |q| add(q, !turned))?;
         }
         Ok(out)
     }
@@ -610,12 +642,14 @@ impl<'q> Walk<'_, 'q> {
             for (p, turned) in self.properties(property)? {
                 start = own != turned;
                 let mut classes = Vec::new();
+                let add = |c: &str| {
+                    classes.push(c.to_string());
+                    true
+                };
                 if start {
-                    self.vocabulary
-                        .domains(&p, &mut |c| classes.push(c.to_string()));
+                    self.visit(|v, each| v.domains(&p, each), add)?;
                 } else {
-                    self.vocabulary
-                        .ranges(&p, &mut |c| classes.push(c.to_string()));
+                    self.visit(|v, each| v.ranges(&p, each), add)?;
                     match self.vocabulary.values(&p) {
                         Some(Values::Literals) => {
                             literal.get_or_insert_with(|| because.clone());
@@ -627,7 +661,6 @@ impl<'q> Walk<'_, 'q> {
                     }
                 }
                 for c in classes {
-                    self.step()?;
                     if datatype(&c) {
                         if !start {
                             literal.get_or_insert_with(|| because.clone());
@@ -680,21 +713,27 @@ impl<'q> Walk<'_, 'q> {
             if class == NOTHING {
                 return Ok(Some((ConflictKind::Empty, needs[need].clone(), None)));
             }
-            self.vocabulary.superclasses(&class, &mut |c| {
-                if let Entry::Vacant(e) = from.entry(c.to_string()) {
-                    e.insert(need);
-                    order.push((c.to_string(), need));
-                }
-            });
+            self.visit(
+                |v, each| v.superclasses(&class, each),
+                |c| {
+                    if let Entry::Vacant(e) = from.entry(c.to_string()) {
+                        e.insert(need);
+                        order.push((c.to_string(), need));
+                    }
+                    true
+                },
+            )?;
         }
         for (class, need) in &order {
             self.step()?;
             let mut other = None;
-            self.vocabulary.disjoint(class, &mut |c| {
-                if other.is_none() {
+            self.visit(
+                |v, each| v.disjoint(class, each),
+                |c| {
                     other = from.get(c).copied();
-                }
-            });
+                    other.is_none()
+                },
+            )?;
             if let Some(other) = other {
                 let (a, b) = (*need.min(&other), *need.max(&other));
                 return Ok(Some(if a == b {
@@ -817,7 +856,6 @@ impl Terminology {
     }
 
     fn group(&mut self, classes: Vec<String>) {
-        let id = self.groups.len();
         let mut group = BTreeSet::new();
         for c in classes {
             // a class listed twice is disjoint with itself
@@ -828,48 +866,57 @@ impl Terminology {
                     .insert(c.clone());
                 continue;
             }
-            self.group_of.entry(c.clone()).or_default().push(id);
             group.insert(c);
+        }
+        // a class alone in its group is disjoint with no other
+        if group.len() < 2 {
+            return;
+        }
+        let id = self.groups.len();
+        for c in &group {
+            self.group_of.entry(c.clone()).or_default().push(id);
         }
         self.groups.push(group);
     }
 }
 
-fn each_of(set: Option<&BTreeSet<String>>, each: &mut dyn FnMut(&str)) {
-    for s in set.into_iter().flatten() {
-        each(s);
-    }
+/// Call `each` with every name of `set` until it answers `false`, and answer whether it
+/// never did.
+fn each_of(set: Option<&BTreeSet<String>>, each: &mut dyn FnMut(&str) -> bool) -> bool {
+    set.into_iter().flatten().all(|s| each(s))
 }
 
 impl Vocabulary for Terminology {
-    fn superclasses(&self, class: &str, each: &mut dyn FnMut(&str)) {
+    fn superclasses(&self, class: &str, each: &mut dyn FnMut(&str) -> bool) {
         each_of(self.above.get(class), each);
     }
 
-    fn disjoint(&self, class: &str, each: &mut dyn FnMut(&str)) {
-        each_of(self.disjoint.get(class), each);
+    fn disjoint(&self, class: &str, each: &mut dyn FnMut(&str) -> bool) {
+        if !each_of(self.disjoint.get(class), each) {
+            return;
+        }
         for g in self.group_of.get(class).into_iter().flatten() {
             for c in &self.groups[*g] {
-                if c != class {
-                    each(c);
+                if c != class && !each(c) {
+                    return;
                 }
             }
         }
     }
 
-    fn superproperties(&self, property: &str, each: &mut dyn FnMut(&str)) {
+    fn superproperties(&self, property: &str, each: &mut dyn FnMut(&str) -> bool) {
         each_of(self.properties.get(property).map(|p| &p.above), each);
     }
 
-    fn inverses(&self, property: &str, each: &mut dyn FnMut(&str)) {
+    fn inverses(&self, property: &str, each: &mut dyn FnMut(&str) -> bool) {
         each_of(self.properties.get(property).map(|p| &p.inverse), each);
     }
 
-    fn domains(&self, property: &str, each: &mut dyn FnMut(&str)) {
+    fn domains(&self, property: &str, each: &mut dyn FnMut(&str) -> bool) {
         each_of(self.properties.get(property).map(|p| &p.domains), each);
     }
 
-    fn ranges(&self, property: &str, each: &mut dyn FnMut(&str)) {
+    fn ranges(&self, property: &str, each: &mut dyn FnMut(&str) -> bool) {
         each_of(self.properties.get(property).map(|p| &p.ranges), each);
     }
 

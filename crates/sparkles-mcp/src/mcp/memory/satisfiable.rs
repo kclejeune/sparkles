@@ -50,61 +50,64 @@ impl<'r> Declared<'r> {
     }
 }
 
+/// Call `each` with every name of `names` until it answers `false`, and answer whether it
+/// never did.
+fn each_of<'n>(
+    names: impl IntoIterator<Item = &'n String>,
+    each: &mut dyn FnMut(&str) -> bool,
+) -> bool {
+    names.into_iter().all(|n| each(n))
+}
+
 impl Vocabulary for Declared<'_> {
-    fn superclasses(&self, iri: &str, each: &mut dyn FnMut(&str)) {
+    fn superclasses(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
         if let Some(c) = class(self.report, iri) {
-            for s in &c.declared.super_classes {
-                each(s);
-            }
-            for s in &c.declared.equivalent_classes {
-                each(s);
+            let d = &c.declared;
+            if !each_of(d.super_classes.iter().chain(&d.equivalent_classes), each) {
+                return;
             }
         }
         for s in self.equivalents.get(iri).into_iter().flatten() {
-            each(s);
+            if !each(s) {
+                return;
+            }
         }
     }
 
-    fn disjoint(&self, iri: &str, each: &mut dyn FnMut(&str)) {
+    fn disjoint(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
         if let Some(c) = class(self.report, iri) {
-            for d in &c.declared.disjoint_with {
-                each(d);
-            }
+            each_of(&c.declared.disjoint_with, each);
         }
     }
 
-    fn superproperties(&self, iri: &str, each: &mut dyn FnMut(&str)) {
+    fn superproperties(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
         if let Some(p) = predicate(self.report, iri) {
-            for s in &p.declared.super_properties {
-                each(s);
-            }
+            each_of(&p.declared.super_properties, each);
         }
     }
 
-    fn inverses(&self, iri: &str, each: &mut dyn FnMut(&str)) {
-        if let Some(p) = predicate(self.report, iri) {
-            for i in &p.declared.inverse_of {
-                each(i);
-            }
+    fn inverses(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
+        if let Some(p) = predicate(self.report, iri)
+            && !each_of(&p.declared.inverse_of, each)
+        {
+            return;
         }
         for i in self.inverses.get(iri).into_iter().flatten() {
-            each(i);
-        }
-    }
-
-    fn domains(&self, iri: &str, each: &mut dyn FnMut(&str)) {
-        if let Some(p) = predicate(self.report, iri) {
-            for d in &p.declared.domains {
-                each(d);
+            if !each(i) {
+                return;
             }
         }
     }
 
-    fn ranges(&self, iri: &str, each: &mut dyn FnMut(&str)) {
+    fn domains(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
         if let Some(p) = predicate(self.report, iri) {
-            for r in &p.declared.ranges {
-                each(r);
-            }
+            each_of(&p.declared.domains, each);
+        }
+    }
+
+    fn ranges(&self, iri: &str, each: &mut dyn FnMut(&str) -> bool) {
+        if let Some(p) = predicate(self.report, iri) {
+            each_of(&p.declared.ranges, each);
         }
     }
 

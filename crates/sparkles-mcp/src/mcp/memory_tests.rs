@@ -353,9 +353,10 @@ ex:logic a ex:Course ; ex:name \"Logic\" .
             .starts_with("?x has to be a ex:Person by its type and a ex:Course by its type"),
         "{s}"
     );
-    // a part of the query, and a yes or no question
+    // a part of the query, a count that has a row of zero, and a yes or no question
     for q in [
         "SELECT ?x { ?x a ex:Person OPTIONAL { ?x a ex:Course } }",
+        "SELECT (COUNT(*) AS ?n) { ?x a ex:Person , ex:Course }",
         "ASK { ?x a ex:Person , ex:Course }",
     ] {
         let s = check(q).await;

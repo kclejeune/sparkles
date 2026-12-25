@@ -307,6 +307,33 @@ fn scopes() {
             "SELECT ?x (COUNT(*) AS ?n) { ?x a :Student , :Course } GROUP BY ?x",
             vec!["?x Disjoint"],
         ),
+        // an aggregate over no match still has a row, of the query and of a subquery
+        (
+            "SELECT (COUNT(*) AS ?n) { ?x a :Student , :Course }",
+            vec!["?x Disjoint in part"],
+        ),
+        (
+            "SELECT * { ?y a :Person { SELECT (COUNT(*) AS ?n) { ?x a :Student , :Course } } }",
+            vec!["?x Disjoint in part"],
+        ),
+        (
+            "SELECT * { ?y a :Person , :Course { SELECT (COUNT(*) AS ?n) { ?x a :Student , :Course } } }",
+            vec!["?x Disjoint in part", "?y Disjoint"],
+        ),
+        // what the pattern of the aggregate says of a constant need not hold
+        (
+            "SELECT * { :ada a :Student { SELECT (COUNT(*) AS ?n) { :ada a :Course } } }",
+            vec![],
+        ),
+        // a grouped query inside an aggregate, and an aggregate inside a grouped query
+        (
+            "SELECT (COUNT(*) AS ?n) { { SELECT ?x { ?x a :Student , :Course } GROUP BY ?x } }",
+            vec!["?x Disjoint in part"],
+        ),
+        (
+            "SELECT ?n { { SELECT (COUNT(*) AS ?n) { ?x a :Student , :Course } } } GROUP BY ?n",
+            vec!["?x Disjoint in part"],
+        ),
     ] {
         assert_eq!(short(&t, q), want, "{q}");
     }
@@ -352,6 +379,88 @@ fn a_large_check_ends_at_its_bound() {
     }
     q.push('}');
     assert_eq!(short(&t, &q), ["?a Empty"]);
+}
+
+/// A vocabulary with one relation that names a new class or property for as long as it is
+/// asked for one.
+struct Endless(&'static str);
+
+impl Endless {
+    fn feed(&self, relation: &str, each: &mut dyn FnMut(&str) -> bool) {
+        let mut names = (0..).map(|i| format!("http://x/{relation}{i}"));
+        if relation == self.0 {
+            while names.next().is_some_and(|n| each(&n)) {}
+        }
+    }
+}
+
+impl Vocabulary for Endless {
+    fn superclasses(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("superclasses", each);
+    }
+    fn disjoint(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("disjoint", each);
+    }
+    fn superproperties(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("superproperties", each);
+    }
+    fn inverses(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("inverses", each);
+    }
+    fn domains(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("domains", each);
+    }
+    fn ranges(&self, _: &str, each: &mut dyn FnMut(&str) -> bool) {
+        self.feed("ranges", each);
+    }
+    fn values(&self, _: &str) -> Option<Values> {
+        None
+    }
+}
+
+#[test]
+fn every_relation_is_bounded_and_can_be_stopped() {
+    let q = query("SELECT * { ?x a :A ; :p ?y }");
+    for relation in [
+        "superclasses",
+        "disjoint",
+        "superproperties",
+        "inverses",
+        "domains",
+        "ranges",
+    ] {
+        let v = Endless(relation);
+        let asked = Cell::new(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert_eq!(conflicts(pattern(&q), &v, &count), Ok(vec![]), "{relation}");
+        // asked before the first step, and then once in 256 steps up to the bound
+        assert_eq!(asked.get(), 1 + MAX_WORK / 256, "{relation}");
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        assert_eq!(conflicts(pattern(&q), &v, &stop), Err(Stopped));
+        assert_eq!(asked.get(), 3, "{relation}");
+    }
+    // a relation of a real ontology ends as early
+    let members: String = (0..500).map(|i| format!(" :c{i}")).collect();
+    let t = ontology(&format!(
+        "[] a owl:AllDisjointClasses ; owl:members ({members} ) . :c0 rdfs:subClassOf :a , :b , :c ."
+    ));
+    let mut named = 0;
+    t.disjoint("http://x/c0", &mut |_| {
+        named += 1;
+        named < 3
+    });
+    t.superclasses("http://x/c0", &mut |_| {
+        named += 1;
+        named < 5
+    });
+    assert_eq!(named, 5);
 }
 
 #[test]

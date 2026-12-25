@@ -1226,8 +1226,8 @@ recorded after Phase 1a below. Phase 2 is not built.
   finding, within the same 200 lookups, looks for a node that meets both requirements. A
   finding about the whole pattern is an error when there is none, so Ask repairs the draft
   before it runs. It is a warning when the data holds such a node, when the lookup passed its
-  budget, when it needs the class hierarchy, when only an optional part, a branch or an
-  `EXISTS` is concerned, and in an `ASK` query, which rightly answers `false`. The report
+  budget, when it needs the class hierarchy, when only an optional part, a branch, an
+  `EXISTS` or the pattern of an aggregate without `GROUP BY` is concerned, and in an `ASK` query, which rightly answers `false`. The report
   holds the disjointness that `owl:disjointWith` states between named classes, and no other
   form. The check needs the `info` endpoint and a build with the `fmt` feature.
 - `similar_queries` builds the BM25 index on each call instead of keeping one per

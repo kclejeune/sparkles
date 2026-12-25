@@ -204,7 +204,8 @@ when one of them has no instances, or when it has to be a literal and a resource
 
 What a group requires holds in its `OPTIONAL`, `UNION` and `EXISTS` parts, and what a part
 requires does not hold in the group. A subquery passes on what it says of the variables it
-projects. Patterns under `MINUS`, `NOT EXISTS` and `SERVICE` are not read, because a query may
+projects. An aggregate without `GROUP BY` passes on nothing, because it answers a row even
+when its pattern matches nothing. Patterns under `MINUS`, `NOT EXISTS` and `SERVICE` are not read, because a query may
 look for the absence of a contradiction and a remote dataset need not follow the ontology.
 Requirements that differ between the branches of a `UNION`, and those of `FILTER` and
 `VALUES`, are not combined.
@@ -212,7 +213,7 @@ Requirements that differ between the branches of a `UNION`, and those of `FILTER
 The ontology's class expressions contribute the named classes of an intersection and the
 complement of a named class. Other restrictions, property disjointness and imports are not
 read, so the rule misses some contradictions, and what it reports follows from the axioms.
-One check takes at most 200,000 steps and keeps what it found until then.
+One check takes at most 200,000 steps, among them each axiom it follows, and keeps what it found until then.
 
 ## 4. Architecture
 
