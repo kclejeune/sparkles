@@ -5,9 +5,12 @@ optional."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
+import importlib
 import json
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -282,6 +285,51 @@ def test_parquet_files_are_replaced_together(
         with pytest.raises(OSError, match="no edges"):
             write_parquet(larger, tmp_path)
     assert contents() == before
+
+    # nor are they replaced when the directory cannot be locked or synced
+    if os.name != "nt":
+        fcntl = importlib.import_module("fcntl")
+        fsync = os.fsync
+
+        def unlocked(*_: Any) -> None:
+            raise OSError(errno.ENOLCK, "no locks")
+
+        def unsynced(file: int) -> None:
+            if stat.S_ISDIR(os.fstat(file).st_mode):
+                raise OSError(errno.EIO, "no sync")
+            fsync(file)
+
+        def stuck(self: Path, target: Any) -> Path:
+            if self.suffix == ".old" and self.name.startswith(kept):
+                raise OSError(errno.EACCES, "stuck")
+            return replace(self, target)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fcntl, "flock", unlocked)
+            with pytest.raises(OSError, match="cannot be locked"):
+                write_parquet(larger, tmp_path)
+        assert contents() == before
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", unsynced)
+            with pytest.raises(OSError, match="no sync"):
+                write_parquet(larger, tmp_path)
+        assert contents() == before
+        # every file is put back that can be, and the others are kept and named
+        for kept in [(".edges",), (".nodes",), (".edges", ".nodes")]:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", unsynced)
+                patch.setattr(Path, "replace", stuck)
+                with pytest.raises(OSError, match="no sync") as raised:
+                    write_parquet(larger, tmp_path)
+            backups = sorted(p for p in tmp_path.iterdir() if p.suffix == ".old")
+            assert len(backups) == len(kept)
+            for backup in backups:
+                name = next(n for n in names if backup.name.startswith(f".{n}."))
+                assert str(backup) in str(raised.value)
+                assert backup.read_bytes() == before[name]
+                assert (tmp_path / name).read_bytes() != before[name]
+                backup.replace(tmp_path / name)
+            assert contents() == before
 
     # calls at the same time do not mix their files
     exports = [graph.algorithms.export_projection(LINKS) for _ in range(4)]

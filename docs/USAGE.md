@@ -4356,10 +4356,13 @@ the reading of a past state. A server streams both tables, one after the other, 
 
 The numbers in the tables are valid only within one export, so the two files belong
 together. The command writes and syncs both under temporary names of its own before it
-replaces the files of an earlier export. When it fails, it puts back the earlier files and
-leaves the other files of the directory alone. A crash of the machine or the process between
-the two renames can leave files of different exports. The schema metadata `sparkles.export`
-is a UUID that is the same in both files of one export, so a reader can check it.
+replaces the files of an earlier export. When it fails, also when it cannot sync the
+directory, it puts back the earlier files and leaves the other files of the directory
+alone. It replaces nothing when it cannot lock the directory on Linux or macOS, which
+keeps two exports from mixing their files. A crash of the machine or the process between
+the two renames can leave files of different exports. The schema metadata
+`sparkles.export` is a UUID that is the same in both files of one export, so a reader can
+check it.
 
 In Python the tables are read in the process, without a file:
 

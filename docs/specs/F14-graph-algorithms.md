@@ -1067,13 +1067,15 @@ without a new dependency.
   for the reader is left out of the deadline. An export of a past state resolves it with
   `Store::snapshot_for_read`, which charges the replay to the budget of the export and
   takes its time from the same timeout.
-* **Surfaces.** `Algorithms::export` and `export_of` return the export in Rust.
-  `POST /$/algo/{ds}/export` streams both tables, under Read through Query, the Query
-  limits, the memory pool and `--max-export-mb`. `sparkles algo export` writes and syncs two
-  files under exclusively created names, replaces the earlier ones together and puts them
-  back after a failure. A crash between the two renames can still leave files of different
-  exports, which their UUIDs show. Python's `export_projection` gives tables with the Arrow PyCapsule interface,
-  whose buffers point into the engine's messages.
+* **Surfaces.** `Algorithms::export` and `export_of` return the export in Rust. `POST
+  /$/algo/{ds}/export` streams both tables, under Read through Query, the Query limits,
+  the memory pool and `--max-export-mb`. `sparkles algo export` writes and syncs two files
+  under exclusively created names, replaces the earlier ones together and puts them back
+  after a failure, which includes a failed sync of the directory. Nothing is replaced when
+  the lock of the directory cannot be taken. A crash between the two renames can still
+  leave files of different exports, which their UUIDs show. Python's `export_projection`
+  gives tables with the Arrow PyCapsule interface, whose buffers point into the engine's
+  messages.
 * **Bridge.** Of the bridges that the roadmap named, the DuckDB one was built, as
   `register_duckdb` in the Python module `sparkles.projections`. `write_parquet` in the same
   module writes Parquet through pyarrow. DuckDB and pyarrow stay optional packages of the

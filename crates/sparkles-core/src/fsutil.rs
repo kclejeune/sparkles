@@ -79,6 +79,9 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 thread_local! {
     #[cfg(unix)]
     pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Whether [`replace_together`] fails to lock its directory on this thread.
+    #[cfg(unix)]
+    static FAIL_DIR_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The directories this thread synced, each with the names it held at the time, for
     /// tests of what a sync made durable. [`take_dir_syncs`] drains it.
     pub static DIR_SYNCS: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<String>)>> =
@@ -269,9 +272,13 @@ fn replaceable(path: &Path) -> io::Result<bool> {
 /// Replace the files `names` of `dir`, which belong together. `write` streams the contents
 /// of each, given its position in `names`. Every file is written and synced under a new
 /// name of its own before the first one is replaced, and a failure puts back the files that
-/// were replaced already, so an error leaves the files of before and no others. On Unix a
-/// second call for `dir` waits while the files are replaced, so that the files of two calls
-/// are not mixed. A crash between two renames can still leave files of different calls.
+/// were replaced already, so an error leaves the files of before and no others. A failure to
+/// sync `dir` after the renames counts as one. An earlier file that cannot be put back is
+/// kept under the name that the error gives.
+///
+/// On Unix a second call for `dir` waits while the files are replaced, so that the files of
+/// two calls are not mixed, and nothing is replaced when `dir` cannot be locked. A crash
+/// between two renames can still leave files of different calls.
 pub fn replace_together(
     dir: &Path,
     names: &[&str],
@@ -297,40 +304,61 @@ pub fn replace_together(
         file.sync_all()?;
     }
     #[cfg(unix)]
-    let _one = {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        let handle = File::open(dir)?;
-        // a file system without locks still gets the rest
-        let _ = handle.lock();
-        handle
+    let _one = lock_dir(dir)?;
+    // The earlier files are kept until the directory is synced, because a failed sync says
+    // that the new ones may not last.
+    let published = files
+        .iter_mut()
+        .try_for_each(Pending::publish)
+        .and_then(|()| sync_dir(dir));
+    let Err(mut failed) = published else {
+        return Ok(());
     };
-    for i in 0..files.len() {
-        let Err(mut failed) = files[i].publish() else {
-            continue;
-        };
-        for file in files[..=i].iter_mut().rev() {
-            if let Err(e) = file.restore() {
-                failed = io::Error::new(
-                    failed.kind(),
-                    format!(
-                        "{failed}; the earlier {} is kept as {}, because it could not be \
-                         put back: {e}",
-                        file.path.display(),
-                        file.old.display()
-                    ),
-                );
+    for file in files.iter_mut().rev() {
+        if let Err(e) = file.restore() {
+            failed = io::Error::new(
+                failed.kind(),
+                format!(
+                    "{failed}; the earlier {} is kept as {}, because it could not be put \
+                     back: {e}",
+                    file.path.display(),
+                    file.old.display()
+                ),
+            );
+        }
+    }
+    // The first error is the one to report, also when this sync fails as well.
+    let _ = sync_dir(dir);
+    Err(failed)
+}
+
+/// Wait for the lock of a directory, which is held until the handle is dropped.
+#[cfg(unix)]
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let path = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let lock = || {
+        #[cfg(test)]
+        if FAIL_DIR_LOCK.with(|fail| fail.get()) {
+            return Err(io::Error::other("injected directory lock failure"));
+        }
+        let handle = File::open(path)?;
+        loop {
+            match handle.lock() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                locked => return locked.map(|()| handle),
             }
         }
-        return Err(failed);
-    }
-    // the new files are in place before the ones set aside are removed
-    let synced = sync_dir(dir);
-    drop(files);
-    synced
+    };
+    lock().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("the directory {} cannot be locked: {e}", path.display()),
+        )
+    })
 }
 
 /// [`write_atomic_via`] through `path` with the extension `tmp` in place of its own
@@ -454,6 +482,44 @@ mod tests {
         assert_eq!(contents(dir.path()), before[..1]);
         std::fs::remove_dir(&taken).unwrap();
         replace(&|_| Ok(())).unwrap();
+        assert_eq!(
+            contents(dir.path()),
+            pairs(&[("a.x", "new 0"), ("b.x", "new 1")])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_or_lock_leaves_the_files_of_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let replace = || {
+            replace_together(dir.path(), &["a.x", "b.x"], |i, file| {
+                write!(file, "new {i}")
+            })
+        };
+        let sync_fails = |fail: bool| {
+            let path = fail.then(|| dir.path().to_owned());
+            FAIL_DIR_SYNC.with(|f| f.replace(path));
+        };
+        let lock_fails = |fail: bool| FAIL_DIR_LOCK.with(|f| f.set(fail));
+        // no file of before, one of them, and both
+        let before = pairs(&[("a.x", "old 0"), ("b.x", "old 1")]);
+        for kept in 0..=before.len() {
+            for (name, text) in &before[..kept] {
+                std::fs::write(dir.path().join(name), text).unwrap();
+            }
+            sync_fails(true);
+            let failed = replace().unwrap_err();
+            sync_fails(false);
+            assert!(failed.to_string().contains("directory sync"), "{failed}");
+            assert_eq!(contents(dir.path()), before[..kept]);
+            lock_fails(true);
+            let failed = replace().unwrap_err();
+            lock_fails(false);
+            assert!(failed.to_string().contains("cannot be locked"), "{failed}");
+            assert_eq!(contents(dir.path()), before[..kept]);
+        }
+        replace().unwrap();
         assert_eq!(
             contents(dir.path()),
             pairs(&[("a.x", "new 0"), ("b.x", "new 1")])

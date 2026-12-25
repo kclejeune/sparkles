@@ -45,7 +45,8 @@ def write_parquet(
     The metadata of each schema, with the commit and the definition, is kept in its file.
 
     Both tables are written and synced under names of their own before a file of an earlier
-    export is replaced. A failure keeps the earlier files and leaves no others. The
+    export is replaced. A failure keeps the earlier files and leaves no others. An earlier
+    file that cannot be put back is kept under the name that the error gives. The
     `sparkles.export` metadata of the two files is the same when they belong together."""
     pa = import_module("pyarrow")
     parquet = import_module("pyarrow.parquet")
@@ -103,24 +104,41 @@ def _publish(target: Path, files: list[tuple[Path, Path]], unique: str) -> None:
                         path.rename(old)
                 done.append((path, old))
                 new.replace(path)
-        except BaseException as error:
-            for path, old in reversed(done):
-                try:
-                    if old is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        old.replace(path)
-                        # a link to the file that never left its place is still there
-                        old.unlink(missing_ok=True)
-                except OSError as failed:
-                    raise OSError(f"{path} could not be put back from {old}: {failed}") from error
-            raise
-        try:
+            # A failed sync says that the new files may not last, so it is a failure too.
             sync()
-        finally:
-            for _, old in done:
-                if old is not None:
-                    old.unlink(missing_ok=True)
+        except BaseException as error:
+            lost = _restore(done)
+            with suppress(OSError):
+                sync()
+            if lost:
+                raise OSError("; ".join([str(error), *lost])) from error
+            raise
+        for _, old in done:
+            if old is not None:
+                old.unlink(missing_ok=True)
+
+
+def _restore(done: list[tuple[Path, Path | None]]) -> list[str]:
+    """Put back every earlier file, and tell which ones could not be."""
+    lost = []
+    for path, old in reversed(done):
+        try:
+            if old is None:
+                path.unlink(missing_ok=True)
+                continue
+            old.replace(path)
+        except OSError as error:
+            if old is None:
+                lost.append(f"the new {path} could not be removed: {error}")
+            else:
+                lost.append(
+                    f"the earlier {path} is kept as {old}, because it could not be put back: {error}"
+                )
+            continue
+        # a link to a file that never left its place is still there
+        with suppress(OSError):
+            old.unlink(missing_ok=True)
+    return lost
 
 
 # The files of one call are renamed without those of another between them.
@@ -137,9 +155,13 @@ def _locked(directory: Path) -> Iterator[Callable[[], None]]:
         return
     handle = os.open(directory, os.O_RDONLY)
     try:
-        with suppress(ImportError, OSError):
-            fcntl = import_module("fcntl")
+        fcntl = import_module("fcntl")
+        try:
             fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError as error:
+            raise OSError(
+                error.errno, f"the directory cannot be locked: {error.strerror}", str(directory)
+            ) from error
         yield lambda: os.fsync(handle)
     finally:
         os.close(handle)
