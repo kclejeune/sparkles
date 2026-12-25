@@ -93,19 +93,19 @@ the selected graph.
 
 Python, Node.js and MCP accept kept classification selectors for entity and axiom reads. A result ID pins the classification across pages. A miss does not start a classification.
 
-Item 895 has the checks of the module tableau and a measurement of settling by search, and
-the route that users get is unchanged. A finished completion graph is now
-[read as a model](#the-module-tableau-and-its-checks) before a test answers that its query
-is satisfiable, and the merge, at-most and choose rules charge their temporary buffers
-before they allocate them. The work also closes an unsound case. A nominal with an at-most
-restriction over a compound class, in a module whose nominals have tree nodes as
-neighbours, could keep undecided neighbours while their number in the graph was within the
-maximum, although the model repeats those nodes without end. The search then took an
-inconsistent module for a consistent one, and the classifier reported a complete and
-consistent answer. It now decides the class at each such neighbour, and the check refuses
-the graph where that rule is turned off. A module whose choices for the new nominals pass
-the bound on steps declines. No taxonomy of
-the 206 readable ORE 2015 DL development files changed from the one before this work.
+Item 895 has the checks of the module tableau and a measurement of settling by search,
+and the route that users get is unchanged. A finished completion graph is now [read as a
+model](#the-module-tableau-and-its-checks) before a test answers that its query is
+satisfiable, and the rules that merge, choose, count and add edges charge their
+temporary buffers before they allocate them. The work also closes an unsound case. A
+nominal with an at-most restriction over a compound class, in a module whose nominals
+have tree nodes as neighbours, could keep undecided neighbours while their number in the
+graph was within the maximum, although the model repeats those nodes without end. The
+search then took an inconsistent module for a consistent one, and the classifier
+reported a complete and consistent answer. It now decides the class at each such
+neighbour, and the check refuses the graph where that rule is turned off. A module whose
+choices for the new nominals pass the bound on steps declines. No taxonomy of the 206
+readable ORE 2015 DL development files changed from the one before this work.
 
 The measurement classifies without counting, settles the classes that this leaves open
 with the module tableau, and compares the time with that of the run without counting, S
@@ -116,46 +116,55 @@ the confirmation that item 1605 asks for.
 
 | File | Threads | Expansion | U | S | S/U | Default |
 |---|---:|---|---:|---:|---:|---:|
-| `ore_ont_6485` | 1 | cautious | 10.5 | 15.3 | 1.45 | 6.6 |
-| `ore_ont_6485` | 1 | eager | 16.0 | 20.9 | 1.31 | 6.7 |
-| `ore_ont_6485` | 4 | cautious | 15.0 | 18.7 | 1.22 | 4.3 |
-| `ore_ont_6485` | 4 | eager | 16.0 | 18.9 | 1.18 | 4.4 |
-| `ore_ont_6952` | 1 | cautious | 5,620 | declined | | 7,516 |
-| `ore_ont_6952` | 1 | eager | 3,535 | declined | | 7,491 |
-| `ore_ont_6952` | 4 | cautious | 3,308 | declined | | 2,871 |
-| `ore_ont_6952` | 4 | eager | 3,461 | declined | | 2,863 |
-| `ore_ont_10140` | 1 | cautious | 7,756 | declined | | 7,740 |
-| `ore_ont_10140` | 1 | eager | 5,676 | declined | | 7,779 |
-| `ore_ont_10140` | 4 | cautious | 5,400 | declined | | 3,072 |
-| `ore_ont_10140` | 4 | eager | 5,662 | declined | | 3,081 |
+| `ore_ont_6485` | 1 | cautious | 10.4 | 15.2 | 1.46 | 6.7 |
+| `ore_ont_6485` | 1 | eager | 15.8 | 20.8 | 1.31 | 6.7 |
+| `ore_ont_6485` | 4 | cautious | 14.6 | 17.7 | 1.20 | 4.3 |
+| `ore_ont_6485` | 4 | eager | 15.9 | 18.9 | 1.19 | 4.5 |
+| `ore_ont_6952` | 1 | cautious | 5,713 | declined | | 7,494 |
+| `ore_ont_6952` | 1 | eager | 3,520 | declined | | 7,524 |
+| `ore_ont_6952` | 4 | cautious | 3,255 | declined | | 2,875 |
+| `ore_ont_6952` | 4 | eager | 3,484 | declined | | 2,875 |
+| `ore_ont_10140` | 1 | cautious | 7,833 | declined | | 7,784 |
+| `ore_ont_10140` | 1 | eager | 5,670 | declined | | 7,774 |
+| `ore_ont_10140` | 4 | cautious | 5,420 | declined | | 3,082 |
+| `ore_ont_10140` | 4 | eager | 5,635 | declined | | 3,070 |
 
 On `ore_ont_6485` the settlement tests 22 open classes and gives the default's taxonomy,
 which Konclude and HermiT share. On the other two files the coverage pass ends at its
-bound after 2.3 and 4.5 seconds. The rows that the run without counting leaves open are
+bound after 2.4 and 4.5 seconds. The rows that the run without counting leaves open are
 then unknown, so there is nothing that a settlement could complete, and the item's target
 of twice the run without counting on all three files is not met. The default completes all
 three.
 
 One round over the other 203 readable development files, at four threads with cautious
-expansion, settles 153 of them. For 83 of these the run without counting is already
-complete, and two are inconsistent. The other 68 needed tests, and 50 of the 68 take more
-than twice their run without counting. The 151 consistent answers have the default's
-taxonomy byte for byte. Konclude has the same hierarchy on 117 of the 118 answers in the
-sweep and the named files that were small enough to compare, and HermiT on all 114 for
-which it has one, which include the file where the two reasoners differ,
-`ore_ont_9540`. The settlement declines 50 files: 25 at the tableau's bound on steps, 20
-with a module outside its fragment, three at the memory limit, one at the coverage bound
-and one at the time limit. The check accepted all 576,483 completions of the sweep, and
-none of the 1,675 joins of two summaries that it tried succeeded.
+expansion, settles 152 of them. For 70 of these the run without counting is already
+complete, and two are inconsistent. The other 80 needed tests, and 64 of the 80 take more
+than twice their run without counting. A module that holds an anonymous individual counts
+as one with individuals, so its axioms are tested even where every class has its answer.
+The 150 consistent answers have the default's taxonomy byte for byte. Konclude has the
+same hierarchy on 116 of the 117 answers in the sweep and the named files that were small
+enough to compare, and HermiT on all 113 for which it has one, which include the file
+where the two reasoners differ, `ore_ont_9540`.
 
-The check and the charges cost time. Nine interleaved pairs on `forge` compared the build
-before this work, `e2ee1656e`, with this one on the 54 development files that reach the
-tableau and classify in under five seconds. The geometric mean of the times rose to 1.077
-of the earlier build on one thread and to 1.024 on four. Ten files were slower in every
-pair on one thread and nine on four. The largest median ratio among them is 1.44, for
-`ore_ont_12141` at 26.4 against 17.9 ms, and the largest added time is 0.57 seconds, for
-`ore_ont_9151` at 3.47 against 2.90 seconds. The cost is accepted because the check guards
-the answer in release builds, and item 1801 has its recovery.
+The settlement declines the other 51 files. In 20 of them a module is outside the
+tableau's fragment. A completion graph reached its bound of 65,536 nodes in 13, the
+entries that one call may read ran out in seven, and the steps of the settlement ran out
+in two. Three files met the memory limit, one the coverage bound and one the time limit.
+In the last four a test ended without an answer while none of those bounds had run out,
+and the measurement does not tell which bound of the single test ended it. A file with
+several causes counts under the first that applies in the order of steps, entries and
+nodes. The check accepted all 618,675 completions of the sweep, and none of the 1,675
+joins of two summaries that it tried succeeded.
+
+The check and the charges cost time. Nine interleaved pairs on `forge` compared the
+build before this work, `e2ee1656e`, with this one on the 54 development files that
+reach the tableau and classify in under five seconds. The geometric mean of the times
+rose to 1.105 of the earlier build on one thread and to 1.070 on four. Fourteen files
+were slower in every pair on one thread and fifteen on four. The largest median ratio
+among them is 1.43, for `ore_ont_9786` at 130.7 against 92.1 ms, and the largest added
+time is 0.58 seconds, for `ore_ont_9151` at 3.48 against 2.90 seconds. The cost is
+accepted because the check guards the answer in release builds, and item 1801 has its
+recovery.
 
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
@@ -13198,10 +13207,12 @@ pair. `a_pseudo_model_of_a_complement_rules_out_its_own_class` records that no j
 succeeds there. What the summaries save is the repeated test of a class `D` that holds at
 every element.
 
-**Memory and steps.** A test charges its nodes, its saved states and the buffers of the
-at-most, merge and choose rules before it allocates them, and it returns the charge on
-every exit. The scans over labels, edges, pairs of neighbours and candidates for a set of
-different neighbours count steps against the call's bound, and they poll the deadline and
+**Memory and steps.** A test charges its nodes, its saved states and the temporary
+buffers of the rules that merge, choose, count and add edges before it allocates them, and
+it returns the charge on every exit. A saved choice is charged by the room that its list
+of alternatives takes and not by their number. The scans over labels, edges, pairs of
+neighbours and candidates for a set of different neighbours count steps, also for the
+entries that they pass over, against the call's bound, and they poll the deadline and
 the cancellation at most 32 entries apart. A stopped caller gets its own error, and a
 bound that ends a test gives no row.
 
