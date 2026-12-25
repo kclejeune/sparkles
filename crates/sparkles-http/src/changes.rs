@@ -133,6 +133,11 @@ struct Ask {
     graphs: Option<Arc<sparkles::access::GraphAccess>>,
     /// the one graph whose changes are listed
     graph: Option<oxrdf::GraphName>,
+    /// Stops the read of a request whose client has gone. A page that several streams
+    /// share has none, since another of them may still want it.
+    cancel: Option<Arc<AtomicBool>>,
+    /// the longest one read of a page may take
+    timeout: Duration,
 }
 
 impl Ask {
@@ -148,8 +153,9 @@ impl Ask {
         let o = ChangesOptions {
             max_commits: self.limit,
             max_quads: self.max_quads,
-            cancel: None,
-            deadline: None,
+            cancel: self.cancel.clone(),
+            // each page of a waiting request starts its own
+            deadline: Instant::now().checked_add(self.timeout),
             graphs: self.graphs.clone(),
         };
         let history = ds.dataset.history();
@@ -272,11 +278,21 @@ pub(super) async fn changes(
         max_quads: st.limits.max_rows as u64,
         graphs,
         graph,
+        cancel: None,
+        // a page that streams share is read under the server's limit, not one stream's
+        timeout: if sse {
+            st.default_timeout
+        } else {
+            timeout_param(&st, &params)
+        },
     };
     let scope = ask.scope();
     if sse {
         return Ok(event_stream(st, ds, ask, fmt, p).into_response());
     }
+    // a client that goes away stops the read
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    ask.cancel = Some(cancel);
     let caller = p;
     // subscribe before reading, so a commit made in between wakes the wait
     let mut rx = ds.store.subscribe_commits();
@@ -355,6 +371,10 @@ pub(super) async fn changes(
             "next": p.next(),
             "head": p.head,
         });
+        if scope.restricted {
+            // the head's counts cover the graphs that the caller may not read
+            super::redact_commit_json(&mut head["head"]);
+        }
         if let Some(g) = &graph_name {
             head["graph"] = super::diff::graph_json(g);
         }
@@ -1406,6 +1426,8 @@ pub(super) mod share_tests {
             max_quads,
             graphs,
             graph: None,
+            cancel: None,
+            timeout: Duration::from_secs(60),
         };
         let fmt = if patch {
             DiffFormat::Patch(sparkles::patch::MEDIA_TYPE)

@@ -288,6 +288,17 @@ async fn diffs_as_rdf_patch() {
     );
 }
 
+/// A read of the feed ends at the request's `timeout`, for the dataset and for one graph.
+#[tokio::test]
+async fn the_change_feed_keeps_its_timeout() {
+    let s = server(|_| {}).await;
+    for uri in ["/h/changes?after=0", "/h/changes?after=0&graph=default"] {
+        assert_eq!(get(&s.app, uri).await.status, StatusCode::OK);
+        let r = get(&s.app, &format!("{uri}&timeout=0.000000001")).await;
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{uri}");
+    }
+}
+
 /// The `data:` of each `commit` event a stream sends until `n` arrived, and their ids.
 async fn read_events(body: &mut axum::body::BodyDataStream, n: usize) -> Vec<(String, String)> {
     use futures_util::StreamExt;

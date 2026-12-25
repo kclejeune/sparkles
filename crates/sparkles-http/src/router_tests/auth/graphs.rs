@@ -677,6 +677,39 @@ async fn history_from_the_change_log_keeps_to_the_view() {
             .collect();
         assert_eq!(seqs, [2, 4], "{f}");
         assert!(f["commits"][0]["commit"].get("quads").is_none(), "{f}");
+        // The head's counts cover the hidden graphs, also on a page that lists nothing.
+        let counts = [
+            "inserted",
+            "deleted",
+            "quads",
+            "exact",
+            "digest",
+            "defaultGraph",
+        ];
+        for (uri, commits) in [
+            (feed("http://ex/a/2"), 2),
+            (feed("http://ex/zzz"), 0),
+            (feed(hidden), 0),
+            ("/graphs/changes?after=4".into(), 0),
+            // the feed of every graph lists commit 3, whose changes are all hidden
+            ("/graphs/changes?after=1".into(), 3),
+        ] {
+            let page = get(uri.clone(), "gra").await.json();
+            assert_eq!(page["head"]["seq"], 4, "{uri}: {page}");
+            assert_eq!(
+                page["commits"].as_array().unwrap().len(),
+                commits,
+                "{uri}: {page}"
+            );
+            for name in counts {
+                assert!(page["head"].get(name).is_none(), "{uri}: {name} in {page}");
+                for c in page["commits"].as_array().unwrap() {
+                    assert!(c["commit"].get(name).is_none(), "{uri}: {name} in {page}");
+                }
+            }
+            let full = get(uri.clone(), "gfull").await.json();
+            assert!(full["head"].get("quads").is_some(), "{uri}: {full}");
+        }
         let of = |g: &'static str, user: &'static str| {
             let r = get(feed(g), user);
             async move {
