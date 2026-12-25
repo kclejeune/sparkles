@@ -2,10 +2,20 @@
   // The panel of one element of the Pattern pane (spec U08 §2.2, §2.5): what the element
   // is, where it is in the text, and every canvas edit on it as a control. An edge changes
   // its predicate or path, turns optional on or off, or goes. A variable is renamed, gets
-  // filters, starts an edge or goes with its triples. A locked block shows its text and
+  // filters or values, starts an edge or goes with its triples. An edge also moves into a
+  // MINUS, a NOT EXISTS or a GRAPH, or gets an alternative in a UNION, and the handle of a
+  // group and a VALUES have panels of their own. A locked block shows its text and
   // goes only after a confirmation the pane asks for.
   import type { Drawing, PatternOk } from '$lib/pattern';
-  import { describe } from '$lib/pattern';
+  import {
+    describe,
+    groupLabel,
+    groupsOf,
+    isOptional,
+    last,
+    negated,
+    valuesOf,
+  } from '$lib/pattern';
   import { tick } from 'svelte';
   import { filterKeys, lockedBlocks, pathForms, type AnyEdit } from '$lib/pattern-edits';
   import { expression, formOf, formsFor, NO_VALUE, OP_LABEL, type Op } from '$lib/pattern-filters';
@@ -31,6 +41,7 @@
     onedit,
     onrename,
     onedge,
+    onedgein,
     ondeletelocked,
     onremovewaiting,
     onclose,
@@ -62,11 +73,17 @@
     onrename: (from: string, to: string) => void;
     /** start an edge from this node */
     onedge: (node: string) => void;
+    /** start an edge in the group of a handle, or in another branch of its union */
+    onedgein: (group: string, branch: boolean) => void;
     /** delete a locked block or chip, after the pane's confirmation */
     ondeletelocked: (key: string, text: string, filter: boolean) => void;
     onremovewaiting: (node: string) => void;
     onclose: () => void;
   } = $props();
+
+  /** The values of a VALUES the panel lists at most. */
+  const SHOWN_VALUES = 50;
+  const VALUE_HINT = 'ex:lyon, "text" or 42';
 
   const lineOf = (offset: number) => text.slice(0, offset).split('\n').length;
   const edge = $derived('edge' in el ? el.edge : undefined);
@@ -78,6 +95,13 @@
 
   // the predicate picker of an edge
   let newPred = $state('');
+  // the group forms of an edge: the name of a GRAPH, or the predicate of an alternative
+  let groupForm = $state<'graph' | 'or' | null>(null);
+  let graphName = $state('');
+  let otherPred = $state('');
+  // the value to add to a VALUES, or the first of a variable's new one
+  let newValue = $state('');
+  let valuesOpen = $state(false);
   // the rename field of a variable
   let newName = $state('');
   // the filter form of a variable: a new filter, or a chip being edited
@@ -92,6 +116,9 @@
     void el;
     newPred = '';
     newName = '';
+    groupForm = null;
+    graphName = otherPred = newValue = '';
+    valuesOpen = false;
     filterOpen = false;
     filterKey = null;
     if (intent === 'filter' && isVar) {
@@ -104,6 +131,31 @@
   const deletable = $derived(
     !!node && (node.kind === 'chip' || lockedBlocks(answer).some((b) => b.key === node.id)),
   );
+
+  /** The group of a handle, and the VALUES of a values node. */
+  const group = $derived(
+    node?.kind === 'group' ? groupsOf(answer).find((x) => x.key === node.id) : undefined,
+  );
+  const values = $derived(
+    node?.kind === 'values' ? valuesOf(answer).find((x) => x.key === node.id)?.values : undefined,
+  );
+  /** Whether an edge can go into a group: not from an OPTIONAL, a MINUS or a NOT EXISTS. */
+  const movable = $derived(!!triple && !negated(triple.path) && !isOptional(triple.path));
+  const inGraph = $derived(!!triple?.path.some((g) => g.graph));
+  /** An alternative makes a UNION, or a branch more beside one that holds the edge alone. */
+  const canOr = $derived(
+    movable &&
+      !!triple &&
+      (!triple.path.some((g) => g.kind === 'union') ||
+        (last(triple.path).kind === 'union-branch' && last(triple.path).items.length === 1)),
+  );
+
+  /** Open a form of the panel with its first field focused. */
+  async function openForm(open: () => void) {
+    open();
+    await tick();
+    panel?.querySelector<HTMLInputElement>('form.first input')?.focus();
+  }
 
   const dts = $derived(isVar ? datatypes(varName) : null);
   const ops = $derived(formsFor(dts));
@@ -180,14 +232,16 @@
       <span class="mono">{triple.triple.s.text} {triple.triple.p.text} {triple.triple.o.text}</span>
     </p>
     <div class="actions">
-      <button
-        class="btn sm"
-        disabled={readonly}
-        onclick={() => onedit({ kind: 'optional', edge: edge.id })}
-        aria-pressed={triple.path.length > 1}
-      >
-        {triple.path.length > 1 ? 'Required' : 'Optional'}
-      </button>
+      {#if !negated(triple.path)}
+        <button
+          class="btn sm"
+          disabled={readonly}
+          onclick={() => onedit({ kind: 'optional', edge: edge.id })}
+          aria-pressed={isOptional(triple.path)}
+        >
+          {isOptional(triple.path) ? 'Required' : 'Optional'}
+        </button>
+      {/if}
       <button
         class="btn sm danger"
         disabled={readonly}
@@ -197,6 +251,76 @@
       </button>
     </div>
     {#if !readonly}
+      <div class="actions" role="group" aria-label="Group">
+        {#if triple.path.length > 1 && !isOptional(triple.path)}
+          <button class="btn sm" onclick={() => onedit({ kind: 'move', edge: edge.id, to: 'out' })}
+            >Take out of {groupLabel(triple.path)}</button
+          >
+        {/if}
+        {#if movable}
+          <button
+            class="btn sm"
+            title="Keep only solutions without this edge, with MINUS"
+            onclick={() => onedit({ kind: 'move', edge: edge.id, to: 'minus' })}>Minus</button
+          >
+          <button
+            class="btn sm"
+            title="Keep only solutions without this edge, with FILTER NOT EXISTS"
+            onclick={() => onedit({ kind: 'move', edge: edge.id, to: 'not-exists' })}
+            >Not exists</button
+          >
+          {#if !inGraph}
+            <button
+              class="btn sm"
+              title="Match this edge in a named graph"
+              aria-expanded={groupForm === 'graph'}
+              onclick={() => openForm(() => (groupForm = 'graph'))}>Graph…</button
+            >
+          {/if}
+          {#if canOr}
+            <button
+              class="btn sm"
+              title="Match this edge or another predicate, with UNION"
+              aria-expanded={groupForm === 'or'}
+              onclick={() => openForm(() => (groupForm = 'or'))}>Or…</button
+            >
+          {/if}
+        {/if}
+      </div>
+      {#if groupForm === 'graph'}
+        <form
+          class="row first"
+          aria-label="Move into a graph"
+          onsubmit={(ev) => {
+            ev.preventDefault();
+            if (graphName.trim())
+              onedit({ kind: 'move', edge: edge.id, to: 'graph', graph: graphName });
+          }}
+        >
+          <input aria-label="Graph" placeholder="?g or an IRI" bind:value={graphName} />
+          <button class="btn sm primary" type="submit">Move</button>
+        </form>
+      {:else if groupForm === 'or'}
+        <form
+          class="row first"
+          aria-label="Add an alternative"
+          onsubmit={(ev) => {
+            ev.preventDefault();
+            if (otherPred.trim()) onedit({ kind: 'alternative', edge: edge.id, p: otherPred });
+          }}
+        >
+          <PatternPicker
+            label="Or predicate"
+            name="pattern-or"
+            bind:value={otherPred}
+            placeholder="ex:knows"
+            choices={predicates}
+            {short}
+            {note}
+          />
+          <button class="btn sm primary" type="submit">Add</button>
+        </form>
+      {/if}
       <form
         class="row"
         aria-label="Change the predicate"
@@ -253,6 +377,82 @@
         >
       </div>
     {/if}
+  {:else if group}
+    <p class="faint small">Line {lineOf(group.group.range.from)}</p>
+    {#if !readonly}
+      <div class="actions">
+        <button class="btn sm" onclick={() => onedgein(group.key, false)}>Edge in this group</button
+        >
+        {#if group.group.kind === 'union-branch'}
+          <button class="btn sm" onclick={() => onedgein(group.key, true)}>Another branch</button>
+        {/if}
+        <button
+          class="btn sm danger"
+          onclick={() => onedit({ kind: 'delete-group', group: group.key })}
+        >
+          <Icon name="trash" size={13} /> Delete the {group.group.kind === 'union-branch'
+            ? 'branch'
+            : 'group'}
+        </button>
+      </div>
+      {#if group.group.graph}
+        <form
+          class="row"
+          aria-label="Change the graph"
+          onsubmit={(ev) => {
+            ev.preventDefault();
+            if (graphName.trim())
+              onedit({ kind: 'graph-name', group: group.key, graph: graphName });
+          }}
+        >
+          <input aria-label="Graph" placeholder={group.group.graph.text} bind:value={graphName} />
+          <button class="btn sm" type="submit">Change</button>
+        </form>
+      {/if}
+    {/if}
+  {:else if values && node}
+    <p class="faint small">Line {lineOf(values.range.from)}</p>
+    <ul class="chips values" aria-label="Values of ?{values.var}">
+      {#each values.terms.slice(0, SHOWN_VALUES) as t, i (i)}
+        <li>
+          <span class="mono">{t.kind === 'iri' ? short(t.value) : t.text}</span>
+          {#if !readonly && values.terms.length > 1}
+            <button
+              class="btn sm ghost"
+              aria-label="Remove the value {t.text}"
+              onclick={() => onedit({ kind: 'values-edit', values: node.id, remove: i })}
+              ><Icon name="x" size={12} /></button
+            >
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    {#if values.terms.length > SHOWN_VALUES}
+      <p class="faint small">
+        {values.terms.length - SHOWN_VALUES} more. Edit the rest in the text editor.
+      </p>
+    {/if}
+    {#if !readonly}
+      <form
+        class="row"
+        aria-label="Add a value"
+        onsubmit={(ev) => {
+          ev.preventDefault();
+          if (newValue.trim()) onedit({ kind: 'values-edit', values: node.id, add: [newValue] });
+        }}
+      >
+        <input aria-label="Value" placeholder={VALUE_HINT} bind:value={newValue} />
+        <button class="btn sm" type="submit">Add</button>
+      </form>
+      <div class="actions">
+        <button
+          class="btn sm danger"
+          onclick={() => onedit({ kind: 'values-delete', values: node.id })}
+        >
+          <Icon name="trash" size={13} /> Delete
+        </button>
+      </div>
+    {/if}
   {:else if node}
     <p class="faint small">{node.title}</p>
     {#if node.waiting}
@@ -265,6 +465,12 @@
         {/if}
         {#if isVar && !node.waiting}
           <button class="btn sm" onclick={() => openFilter(null)}>Filter</button>
+          <button
+            class="btn sm"
+            aria-expanded={valuesOpen}
+            title="Give the variable a list of values, with VALUES"
+            onclick={() => openForm(() => (valuesOpen = true))}>Values</button
+          >
         {/if}
         {#if node.waiting}
           <button class="btn sm danger" onclick={() => onremovewaiting(node.id)}>Remove</button>
@@ -306,6 +512,20 @@
             <input aria-label="Filter value" bind:value={filterValue} required />
           {/if}
           <button class="btn sm primary" type="submit">{filterKey ? 'Change' : 'Add'}</button>
+        </form>
+      {/if}
+      {#if valuesOpen}
+        <form
+          class="row first"
+          aria-label="Add values"
+          onsubmit={(ev) => {
+            ev.preventDefault();
+            if (newValue.trim())
+              onedit({ kind: 'values-add', var: varName, terms: [newValue], own: true });
+          }}
+        >
+          <input aria-label="First value" placeholder={VALUE_HINT} bind:value={newValue} />
+          <button class="btn sm primary" type="submit">Add</button>
         </form>
       {/if}
       {#if isVar && !node.waiting}
@@ -387,6 +607,7 @@
   }
   .sheet .actions :global(.btn),
   .sheet .row :global(.btn),
+  .sheet .chips :global(.btn),
   .sheet .row input,
   .sheet .row select {
     min-height: 44px;
@@ -403,6 +624,10 @@
     gap: 2px;
     font-size: 12px;
   }
+  .chips.values {
+    max-height: 160px;
+    overflow: auto;
+  }
   .chips li {
     display: flex;
     align-items: center;
@@ -410,6 +635,8 @@
   }
   .chips .mono {
     flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .small {
     font-size: var(--fs-xs, 12px);

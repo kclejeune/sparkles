@@ -16,7 +16,7 @@
 
 use serde_json::{Value as J, json};
 use sparkles_fmt::Options;
-use sparkles_fmt::pattern::{Group, Item, Locked, Path, Pattern, PatternError, Term};
+use sparkles_fmt::pattern::{Group, GroupKind, Item, Locked, Path, Pattern, PatternError, Term};
 use sparkles_fmt::protocol::{self, Error, short_message};
 use std::ops::Range;
 use wasm_bindgen::prelude::*;
@@ -225,12 +225,19 @@ fn pattern_json(text: &str, p: &Pattern) -> J {
 }
 
 fn group_json(u: &Units, g: &Group) -> J {
-    json!({
+    let mut j = json!({
         "kind": g.kind.name(),
         "range": u.range(&g.range),
         "inner": u.range(&g.inner),
         "items": g.items.iter().map(|i| item_json(u, i)).collect::<Vec<J>>(),
-    })
+    });
+    if let Some(name) = &g.graph {
+        j["graph"] = term_json(u, name);
+    }
+    if g.kind == GroupKind::UnionBranch {
+        j["keyword"] = json!(g.keyword.as_ref().map(|r| u.range(r)));
+    }
+    j
 }
 
 fn item_json(u: &Units, i: &Item) -> J {
@@ -268,6 +275,17 @@ fn item_json(u: &Units, i: &Item) -> J {
             j["dot"] = json!(g.dot.as_ref().map(|d| u.range(d)));
             j
         }
+        Item::Values(v) => json!({
+            "type": "values",
+            "var": v.var,
+            "varRange": u.range(&v.var_range),
+            "rows": v.rows,
+            "terms": v.terms.iter().map(|t| term_json(u, t)).collect::<Vec<J>>(),
+            "text": v.text,
+            "range": u.range(&v.range),
+            "inner": u.range(&v.inner),
+            "dot": v.dot.as_ref().map(|d| u.range(d)),
+        }),
         Item::Locked(l) => {
             let mut j = locked_json(u, l);
             j["type"] = json!("locked");

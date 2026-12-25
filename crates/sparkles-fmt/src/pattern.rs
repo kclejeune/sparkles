@@ -2,15 +2,17 @@
 //! graph pattern read from the lossless syntax tree, with the byte range of every part, and
 //! the classification of §4.1 that decides what the canvas may edit.
 //!
-//! The parts the canvas edits are triple patterns, `FILTER`s and one level of `OPTIONAL`.
-//! Everything else is a [`Locked`] block, whose text the canvas never writes into. The
-//! classification is done here, from the tree, so that the browser module and the Rust
-//! tests agree on it.
+//! The parts the canvas edits are triple patterns, `FILTER`s, one level of `OPTIONAL`,
+//! `UNION` and nested groups, `GRAPH`, inline `VALUES` of one variable, and `MINUS` and
+//! `FILTER NOT EXISTS` over a basic graph pattern. Everything else is a [`Locked`] block,
+//! whose text the canvas never writes into. The classification is done here, from the
+//! tree, so that the browser module and the Rust tests agree on it.
 //!
 //! The answer is total over queries ([`pattern`] gives a pattern for every query the
 //! lossless parser accepts, even if all of it is locked), and the items of a group cover
 //! its tokens: every significant token between a group's braces is in exactly one item,
-//! apart from the `.` tokens that separate items.
+//! apart from the `.` tokens that separate items and the `UNION` keywords between the
+//! branches of a union.
 
 use crate::FormatError;
 use crate::lex::{LexMode, TokenKind, lex};
@@ -122,6 +124,17 @@ pub enum GroupKind {
     Group,
     /// an `OPTIONAL` the canvas edits
     Optional,
+    /// a `GRAPH` with an IRI or a variable
+    Graph,
+    /// a `UNION`, or a nested group, which is a union of one branch: its items are its
+    /// branches
+    Union,
+    /// one branch of a [`GroupKind::Union`]
+    UnionBranch,
+    /// a `MINUS` over a basic graph pattern
+    Minus,
+    /// a `FILTER NOT EXISTS` over a basic graph pattern
+    NotExists,
 }
 
 impl GroupKind {
@@ -129,19 +142,51 @@ impl GroupKind {
         match self {
             GroupKind::Group => "group",
             GroupKind::Optional => "optional",
+            GroupKind::Graph => "graph",
+            GroupKind::Union => "union",
+            GroupKind::UnionBranch => "union-branch",
+            GroupKind::Minus => "minus",
+            GroupKind::NotExists => "not-exists",
         }
     }
 }
 
-/// A group graph pattern: its whole range (for an `OPTIONAL`, from the keyword), the
-/// range between its braces, and its items in source order.
+/// A group graph pattern: its whole range (from the keyword of an `OPTIONAL`, `GRAPH`,
+/// `MINUS` or `FILTER NOT EXISTS`, and from the brace of a union's branch), the range
+/// between its braces, and its items in source order. A union has no braces of its own, so
+/// its `inner` is its whole range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub kind: GroupKind,
     pub range: Range<usize>,
     pub inner: Range<usize>,
     pub items: Vec<Item>,
-    /// the `.` token that follows an `OPTIONAL` in its group, if any
+    /// the IRI or variable of a `GRAPH`
+    pub graph: Option<Term>,
+    /// the `UNION` keyword before a branch, for every branch but the first
+    pub keyword: Option<Range<usize>>,
+    /// the `.` token that follows the group in the group around it, if any
+    pub dot: Option<Range<usize>>,
+}
+
+/// The most terms an inline `VALUES` holds before the canvas locks it (§4.1).
+pub const MAX_VALUES: usize = 1000;
+
+/// An inline `VALUES` of one variable, over at most [`MAX_VALUES`] IRIs and literals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Values {
+    pub var: String,
+    /// the variable's token
+    pub var_range: Range<usize>,
+    /// whether it is written `VALUES (?x) { (…) }`, with brackets around each term
+    pub rows: bool,
+    /// the terms in order; the range of a term covers its brackets
+    pub terms: Vec<Term>,
+    pub text: String,
+    pub range: Range<usize>,
+    /// between the braces of its data
+    pub inner: Range<usize>,
+    /// the `.` token that follows it in its group, if any
     pub dot: Option<Range<usize>>,
 }
 
@@ -150,6 +195,7 @@ pub enum Item {
     Triple(Triple),
     Filter(Filter),
     Group(Group),
+    Values(Values),
     Locked(Locked),
 }
 
@@ -160,6 +206,7 @@ impl Item {
             Item::Triple(t) => t.range.clone(),
             Item::Filter(f) => f.range.clone(),
             Item::Group(g) => g.range.clone(),
+            Item::Values(v) => v.range.clone(),
             Item::Locked(l) => l.range.clone(),
         }
     }
@@ -407,6 +454,33 @@ pub fn check(text: &str) -> Result<(), PatternError> {
     }
 }
 
+/// Where an element sits, which decides whether the canvas edits it.
+#[derive(Clone, Copy)]
+struct Scope {
+    kind: GroupKind,
+    in_union: bool,
+    in_graph: bool,
+}
+
+impl Scope {
+    /// Whether the group holds the whole subset, where an `OPTIONAL`, a `MINUS` and a
+    /// `FILTER NOT EXISTS` hold only part of it.
+    fn full(self) -> bool {
+        matches!(
+            self.kind,
+            GroupKind::Group | GroupKind::Graph | GroupKind::UnionBranch
+        )
+    }
+
+    fn enter(self, kind: GroupKind) -> Scope {
+        Scope {
+            kind,
+            in_union: self.in_union || kind == GroupKind::Union,
+            in_graph: self.in_graph || kind == GroupKind::Graph,
+        }
+    }
+}
+
 struct Reader<'t, 's> {
     tree: &'t Tree<'s>,
     prefixes: HashMap<String, String>,
@@ -490,7 +564,12 @@ impl<'t, 's> Reader<'t, 's> {
                         .child_nodes(n)
                         .find(|&g| t.kind(g) == K::GroupGraphPattern)
                     {
-                        p.root = Some(self.group(g, GroupKind::Group, t.range(g)));
+                        let scope = Scope {
+                            kind: GroupKind::Group,
+                            in_union: false,
+                            in_graph: false,
+                        };
+                        p.root = Some(self.group(g, scope, t.range(g)));
                     }
                 }
                 K::GroupBy => p.modifiers.push(self.locked(n, "GROUP BY")),
@@ -721,7 +800,7 @@ impl<'t, 's> Reader<'t, 's> {
     }
 
     /// The group `g` (a `GroupGraphPattern`), whose range is `range`.
-    fn group(&mut self, g: NodeId, kind: GroupKind, range: Range<usize>) -> Group {
+    fn group(&mut self, g: NodeId, scope: Scope, range: Range<usize>) -> Group {
         let t = self.tree;
         let toks = self.tokens(g);
         let inner = match (toks.first(), toks.last()) {
@@ -731,13 +810,14 @@ impl<'t, 's> Reader<'t, 's> {
         let mut items: Vec<Item> = Vec::new();
         for e in t.children(g) {
             match *e {
-                Element::Node(c) => self.item(c, kind, &mut items),
+                Element::Node(c) => self.item(c, scope, &mut items),
                 // the `.` after an element that is not a triples statement
                 Element::Token(tok) if t.token_kind(tok) == TokenKind::Dot => {
                     let r = t.token(tok).range();
                     match items.last_mut() {
                         Some(Item::Group(x)) if x.dot.is_none() => x.dot = Some(r),
                         Some(Item::Filter(x)) if x.dot.is_none() => x.dot = Some(r),
+                        Some(Item::Values(x)) if x.dot.is_none() => x.dot = Some(r),
                         Some(Item::Locked(x)) if x.dot.is_none() => x.dot = Some(r),
                         _ => {}
                     }
@@ -746,17 +826,154 @@ impl<'t, 's> Reader<'t, 's> {
             }
         }
         Group {
-            kind,
+            kind: scope.kind,
             range,
             inner,
             items,
+            graph: None,
+            keyword: None,
             dot: None,
         }
     }
 
+    /// The first `GroupGraphPattern` child of `n`.
+    fn group_of(&self, n: NodeId) -> Option<NodeId> {
+        let t = self.tree;
+        t.child_nodes(n)
+            .find(|&g| t.kind(g) == K::GroupGraphPattern)
+    }
+
+    /// Whether the group `g` is a subquery.
+    fn is_subquery(&self, g: NodeId) -> bool {
+        let t = self.tree;
+        t.child_nodes(g).any(|n| t.kind(n) == K::SubSelect)
+    }
+
+    /// The union `c`, unless a branch is a subquery.
+    fn union(&mut self, c: NodeId, scope: Scope) -> Option<Group> {
+        let t = self.tree;
+        let branches = t
+            .child_nodes(c)
+            .map(|b| self.group_of(b).filter(|&g| !self.is_subquery(g)))
+            .collect::<Option<Vec<NodeId>>>()?;
+        let range = t.range(c);
+        let inside = scope.enter(GroupKind::Union).enter(GroupKind::UnionBranch);
+        let items = t
+            .child_nodes(c)
+            .zip(branches)
+            .map(|(b, g)| {
+                let mut branch = self.group(g, inside, t.range(g));
+                branch.keyword = t.children(b).iter().find_map(|e| match *e {
+                    Element::Token(k) => Some(t.token(k).range()),
+                    Element::Node(_) => None,
+                });
+                Item::Group(branch)
+            })
+            .collect();
+        Some(Group {
+            kind: GroupKind::Union,
+            inner: range.clone(),
+            range,
+            items,
+            graph: None,
+            keyword: None,
+            dot: None,
+        })
+    }
+
+    /// The `GRAPH` `c`, unless it holds a subquery.
+    fn graph(&mut self, c: NodeId, scope: Scope) -> Option<Group> {
+        let t = self.tree;
+        let g = self.group_of(c).filter(|&g| !self.is_subquery(g))?;
+        let name = t
+            .children(c)
+            .iter()
+            .filter_map(|e| match *e {
+                Element::Token(k) => Some(k),
+                Element::Node(_) => None,
+            })
+            .nth(1)?;
+        let name = self.term(name, false)?;
+        let mut group = self.group(g, scope.enter(GroupKind::Graph), t.range(c));
+        group.graph = Some(name);
+        Some(group)
+    }
+
+    /// The `MINUS` or `FILTER NOT EXISTS` `c` around the group `g`, when `g` is a basic
+    /// graph pattern of the subset.
+    fn negated(&mut self, c: NodeId, g: NodeId, kind: GroupKind, scope: Scope) -> Option<Group> {
+        let t = self.tree;
+        let basic = t.child_nodes(g).next().is_some() && self.holds_only(g, false);
+        basic.then(|| self.group(g, scope.enter(kind), t.range(c)))
+    }
+
+    /// The group of `FILTER NOT EXISTS { … }`, through any brackets.
+    fn not_exists(&self, f: NodeId) -> Option<NodeId> {
+        let t = self.tree;
+        let mut e = self.single(f)?;
+        while let Element::Node(n) = e {
+            match t.kind(n) {
+                K::Bracketed => e = self.single(n)?,
+                K::NotExists => return self.group_of(n),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The inline `VALUES` `c`, when it binds one variable to at most [`MAX_VALUES`] IRIs
+    /// and literals.
+    fn values(&self, c: NodeId) -> Option<Values> {
+        let t = self.tree;
+        let (mut var, mut open, mut close) = (None, None, None);
+        let mut rows = false;
+        let mut terms = Vec::new();
+        for e in t.children(c) {
+            match *e {
+                Element::Token(k) => match t.token_kind(k) {
+                    TokenKind::Var1 | TokenKind::Var2 if var.is_none() => var = Some(k),
+                    TokenKind::Var1 | TokenKind::Var2 => return None,
+                    TokenKind::LBrace => open = Some(t.token(k).end()),
+                    TokenKind::RBrace => close = Some(t.token(k).start as usize),
+                    _ => {}
+                },
+                Element::Node(n) => {
+                    if terms.len() == MAX_VALUES {
+                        return None;
+                    }
+                    let mut value = n;
+                    if t.kind(n) == K::ValuesRow {
+                        rows = true;
+                        value = t.child_nodes(n).next()?;
+                    }
+                    let mut term = self.object(value)?;
+                    term.range = t.range(n);
+                    terms.push(term);
+                }
+            }
+        }
+        // an empty block says how it writes its rows by its variable alone
+        rows |= self
+            .tokens(c)
+            .get(1)
+            .is_some_and(|&k| t.token_kind(k) == TokenKind::LParen);
+        let var = var?;
+        let range = t.range(c);
+        Some(Values {
+            var: t.token_text(var)[1..].to_string(),
+            var_range: t.token(var).range(),
+            rows,
+            terms,
+            text: t.src[range.clone()].to_string(),
+            range,
+            inner: open?..close?,
+            dot: None,
+        })
+    }
+
     /// One element of a group, classified, onto `out`: a statement of several triples
     /// gives an item per triple, all with the statement's range.
-    fn item(&mut self, c: NodeId, parent: GroupKind, out: &mut Vec<Item>) {
+    fn item(&mut self, c: NodeId, scope: Scope, out: &mut Vec<Item>) {
         let t = self.tree;
         let item = match t.kind(c) {
             K::TriplesStmt => {
@@ -772,6 +989,13 @@ impl<'t, 's> Reader<'t, 's> {
             }
             K::Filter => {
                 let range = t.range(c);
+                if scope.full()
+                    && let Some(g) = self.not_exists(c)
+                    && let Some(group) = self.negated(c, g, GroupKind::NotExists, scope)
+                {
+                    out.push(Item::Group(group));
+                    return;
+                }
                 Item::Filter(Filter {
                     form: self.filter_form(c),
                     vars: self.vars(c),
@@ -782,12 +1006,9 @@ impl<'t, 's> Reader<'t, 's> {
                 })
             }
             K::Optional => {
-                let g = t
-                    .child_nodes(c)
-                    .find(|&g| t.kind(g) == K::GroupGraphPattern);
-                match g {
-                    Some(g) if parent == GroupKind::Group && self.editable_optional(g) => {
-                        Item::Group(self.group(g, GroupKind::Optional, t.range(c)))
+                match self.group_of(c) {
+                    Some(g) if scope.full() && self.holds_only(g, true) => {
+                        Item::Group(self.group(g, scope.enter(GroupKind::Optional), t.range(c)))
                     }
                     _ => {
                         // the statements inside still count
@@ -797,6 +1018,26 @@ impl<'t, 's> Reader<'t, 's> {
                 }
             }
             kind => {
+                if scope.full() {
+                    let group = match kind {
+                        K::Union if !scope.in_union => self.union(c, scope),
+                        K::GraphPattern if !scope.in_graph => self.graph(c, scope),
+                        K::Minus => self
+                            .group_of(c)
+                            .and_then(|g| self.negated(c, g, GroupKind::Minus, scope)),
+                        _ => None,
+                    };
+                    if let Some(group) = group {
+                        out.push(Item::Group(group));
+                        return;
+                    }
+                    if kind == K::InlineValues
+                        && let Some(values) = self.values(c)
+                    {
+                        out.push(Item::Values(values));
+                        return;
+                    }
+                }
                 self.skip_statements(c);
                 let name = match kind {
                     K::Minus => "MINUS",
@@ -843,8 +1084,8 @@ impl<'t, 's> Reader<'t, 's> {
         }
     }
 
-    /// Whether an `OPTIONAL`'s group holds only statements of the subset and filters.
-    fn editable_optional(&self, g: NodeId) -> bool {
+    /// Whether a group holds only statements of the subset, and filters when `filters`.
+    fn holds_only(&self, g: NodeId, filters: bool) -> bool {
         let t = self.tree;
         let mut probe = Reader {
             tree: t,
@@ -854,7 +1095,7 @@ impl<'t, 's> Reader<'t, 's> {
         };
         t.child_nodes(g).all(|c| match t.kind(c) {
             K::TriplesStmt => probe.triples(c, 0).is_some_and(|v| !v.is_empty()),
-            K::Filter => true,
+            K::Filter => filters,
             _ => false,
         })
     }
@@ -915,7 +1156,7 @@ impl<'t, 's> Reader<'t, 's> {
         Some(out)
     }
 
-    /// An `Object` node: a term, without reifiers or annotations.
+    /// An `Object` or a `DataValue` node: a term, without reifiers or annotations.
     fn object(&self, obj: NodeId) -> Option<Term> {
         let t = self.tree;
         let mut term = None;

@@ -2454,33 +2454,73 @@
             "vars": ["b", "c"]
           },
           {
-            "binds": [],
             "dot": null,
-            "end": 108,
-            "kind": "MINUS",
+            "inner": {
+              "from": 95,
+              "to": 107
+            },
+            "items": [
+              {
+                "entry": 0,
+                "entryRange": {
+                  "from": 99,
+                  "to": 106
+                },
+                "o": {
+                  "kind": "var",
+                  "range": {
+                    "from": 104,
+                    "to": 106
+                  },
+                  "text": "?d",
+                  "value": "d"
+                },
+                "oRange": {
+                  "from": 104,
+                  "to": 106
+                },
+                "object": 0,
+                "objectRange": {
+                  "from": 104,
+                  "to": 106
+                },
+                "p": {
+                  "kind": "iri",
+                  "path": null,
+                  "text": "ex:q",
+                  "value": "http://example.org/q"
+                },
+                "pRange": {
+                  "from": 99,
+                  "to": 103
+                },
+                "range": {
+                  "from": 96,
+                  "to": 106
+                },
+                "s": {
+                  "kind": "var",
+                  "range": {
+                    "from": 96,
+                    "to": 98
+                  },
+                  "text": "?a",
+                  "value": "a"
+                },
+                "sRange": {
+                  "from": 96,
+                  "to": 98
+                },
+                "stmt": 1,
+                "type": "triple"
+              }
+            ],
+            "kind": "minus",
             "range": {
               "from": 88,
               "to": 108
             },
-            "text": "MINUS { ?a ex:q ?d }",
-            "type": "locked",
-            "varRefs": [
-              {
-                "name": "a",
-                "range": {
-                  "from": 96,
-                  "to": 98
-                }
-              },
-              {
-                "name": "d",
-                "range": {
-                  "from": 104,
-                  "to": 106
-                }
-              }
-            ],
-            "vars": ["a", "d"]
+            "type": "group"
           }
         ],
         "kind": "group",
@@ -3658,6 +3698,637 @@
       }
     },
     "text": "SELECT * {\n  ?x <http://r> ?y .\n  OPTIONAL { ex:a ex:p ?o }\n}\n"
+  },
+  "phase3": {
+    "answer": {
+      "form": "select",
+      "locked": [],
+      "modifiers": [],
+      "ok": true,
+      "projection": {
+        "distinct": false,
+        "distinctRange": null,
+        "items": [],
+        "keyword": {
+          "from": 33,
+          "to": 39
+        },
+        "locked": false,
+        "range": {
+          "from": 33,
+          "to": 41
+        },
+        "star": true,
+        "starRange": {
+          "from": 40,
+          "to": 41
+        },
+        "vars": []
+      },
+      "prologue": {
+        "base": null,
+        "prefixes": [
+          {
+            "iri": "http://example.org/",
+            "prefix": "ex",
+            "range": {
+              "from": 0,
+              "to": 32
+            }
+          }
+        ]
+      },
+      "queryStart": 33,
+      "root": {
+        "inner": {
+          "from": 49,
+          "to": 280
+        },
+        "items": [
+          {
+            "dot": null,
+            "inner": {
+              "from": 63,
+              "to": 74
+            },
+            "range": {
+              "from": 52,
+              "to": 75
+            },
+            "rows": false,
+            "terms": [
+              {
+                "kind": "iri",
+                "range": {
+                  "from": 64,
+                  "to": 68
+                },
+                "text": "ex:a",
+                "value": "http://example.org/a"
+              },
+              {
+                "kind": "iri",
+                "range": {
+                  "from": 69,
+                  "to": 73
+                },
+                "text": "ex:b",
+                "value": "http://example.org/b"
+              }
+            ],
+            "text": "VALUES ?p { ex:a ex:b }",
+            "type": "values",
+            "var": "p",
+            "varRange": {
+              "from": 59,
+              "to": 61
+            }
+          },
+          {
+            "entry": 0,
+            "entryRange": {
+              "from": 81,
+              "to": 94
+            },
+            "o": {
+              "kind": "iri",
+              "range": {
+                "from": 83,
+                "to": 92
+              },
+              "text": "ex:Person",
+              "value": "http://example.org/Person"
+            },
+            "oRange": {
+              "from": 83,
+              "to": 92
+            },
+            "object": 0,
+            "objectRange": {
+              "from": 83,
+              "to": 92
+            },
+            "p": {
+              "kind": "iri",
+              "path": null,
+              "text": "a",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "pRange": {
+              "from": 81,
+              "to": 82
+            },
+            "range": {
+              "from": 78,
+              "to": 110
+            },
+            "s": {
+              "kind": "var",
+              "range": {
+                "from": 78,
+                "to": 80
+              },
+              "text": "?p",
+              "value": "p"
+            },
+            "sRange": {
+              "from": 78,
+              "to": 80
+            },
+            "stmt": 0,
+            "type": "triple"
+          },
+          {
+            "entry": 1,
+            "entryRange": {
+              "from": 95,
+              "to": 108
+            },
+            "o": {
+              "kind": "var",
+              "range": {
+                "from": 103,
+                "to": 108
+              },
+              "text": "?name",
+              "value": "name"
+            },
+            "oRange": {
+              "from": 103,
+              "to": 108
+            },
+            "object": 0,
+            "objectRange": {
+              "from": 103,
+              "to": 108
+            },
+            "p": {
+              "kind": "iri",
+              "path": null,
+              "text": "ex:name",
+              "value": "http://example.org/name"
+            },
+            "pRange": {
+              "from": 95,
+              "to": 102
+            },
+            "range": {
+              "from": 78,
+              "to": 110
+            },
+            "s": {
+              "kind": "var",
+              "range": {
+                "from": 78,
+                "to": 80
+              },
+              "text": "?p",
+              "value": "p"
+            },
+            "sRange": {
+              "from": 78,
+              "to": 80
+            },
+            "stmt": 0,
+            "type": "triple"
+          },
+          {
+            "dot": null,
+            "inner": {
+              "from": 113,
+              "to": 174
+            },
+            "items": [
+              {
+                "dot": null,
+                "inner": {
+                  "from": 114,
+                  "to": 133
+                },
+                "items": [
+                  {
+                    "entry": 0,
+                    "entryRange": {
+                      "from": 118,
+                      "to": 132
+                    },
+                    "o": {
+                      "kind": "var",
+                      "range": {
+                        "from": 130,
+                        "to": 132
+                      },
+                      "text": "?o",
+                      "value": "o"
+                    },
+                    "oRange": {
+                      "from": 130,
+                      "to": 132
+                    },
+                    "object": 0,
+                    "objectRange": {
+                      "from": 130,
+                      "to": 132
+                    },
+                    "p": {
+                      "kind": "iri",
+                      "path": null,
+                      "text": "ex:worksFor",
+                      "value": "http://example.org/worksFor"
+                    },
+                    "pRange": {
+                      "from": 118,
+                      "to": 129
+                    },
+                    "range": {
+                      "from": 115,
+                      "to": 132
+                    },
+                    "s": {
+                      "kind": "var",
+                      "range": {
+                        "from": 115,
+                        "to": 117
+                      },
+                      "text": "?p",
+                      "value": "p"
+                    },
+                    "sRange": {
+                      "from": 115,
+                      "to": 117
+                    },
+                    "stmt": 1,
+                    "type": "triple"
+                  }
+                ],
+                "keyword": null,
+                "kind": "union-branch",
+                "range": {
+                  "from": 113,
+                  "to": 134
+                },
+                "type": "group"
+              },
+              {
+                "dot": null,
+                "inner": {
+                  "from": 142,
+                  "to": 173
+                },
+                "items": [
+                  {
+                    "entry": 0,
+                    "entryRange": {
+                      "from": 146,
+                      "to": 156
+                    },
+                    "o": {
+                      "kind": "var",
+                      "range": {
+                        "from": 154,
+                        "to": 156
+                      },
+                      "text": "?o",
+                      "value": "o"
+                    },
+                    "oRange": {
+                      "from": 154,
+                      "to": 156
+                    },
+                    "object": 0,
+                    "objectRange": {
+                      "from": 154,
+                      "to": 156
+                    },
+                    "p": {
+                      "kind": "iri",
+                      "path": null,
+                      "text": "ex:owns",
+                      "value": "http://example.org/owns"
+                    },
+                    "pRange": {
+                      "from": 146,
+                      "to": 153
+                    },
+                    "range": {
+                      "from": 143,
+                      "to": 158
+                    },
+                    "s": {
+                      "kind": "var",
+                      "range": {
+                        "from": 143,
+                        "to": 145
+                      },
+                      "text": "?p",
+                      "value": "p"
+                    },
+                    "sRange": {
+                      "from": 143,
+                      "to": 145
+                    },
+                    "stmt": 2,
+                    "type": "triple"
+                  },
+                  {
+                    "entry": 0,
+                    "entryRange": {
+                      "from": 162,
+                      "to": 172
+                    },
+                    "o": {
+                      "kind": "var",
+                      "range": {
+                        "from": 170,
+                        "to": 172
+                      },
+                      "text": "?z",
+                      "value": "z"
+                    },
+                    "oRange": {
+                      "from": 170,
+                      "to": 172
+                    },
+                    "object": 0,
+                    "objectRange": {
+                      "from": 170,
+                      "to": 172
+                    },
+                    "p": {
+                      "kind": "iri",
+                      "path": null,
+                      "text": "ex:size",
+                      "value": "http://example.org/size"
+                    },
+                    "pRange": {
+                      "from": 162,
+                      "to": 169
+                    },
+                    "range": {
+                      "from": 159,
+                      "to": 172
+                    },
+                    "s": {
+                      "kind": "var",
+                      "range": {
+                        "from": 159,
+                        "to": 161
+                      },
+                      "text": "?o",
+                      "value": "o"
+                    },
+                    "sRange": {
+                      "from": 159,
+                      "to": 161
+                    },
+                    "stmt": 3,
+                    "type": "triple"
+                  }
+                ],
+                "keyword": {
+                  "from": 135,
+                  "to": 140
+                },
+                "kind": "union-branch",
+                "range": {
+                  "from": 141,
+                  "to": 174
+                },
+                "type": "group"
+              }
+            ],
+            "kind": "union",
+            "range": {
+              "from": 113,
+              "to": 174
+            },
+            "type": "group"
+          },
+          {
+            "dot": null,
+            "graph": {
+              "kind": "var",
+              "range": {
+                "from": 183,
+                "to": 185
+              },
+              "text": "?g",
+              "value": "g"
+            },
+            "inner": {
+              "from": 187,
+              "to": 206
+            },
+            "items": [
+              {
+                "entry": 0,
+                "entryRange": {
+                  "from": 191,
+                  "to": 205
+                },
+                "o": {
+                  "kind": "var",
+                  "range": {
+                    "from": 201,
+                    "to": 205
+                  },
+                  "text": "?doc",
+                  "value": "doc"
+                },
+                "oRange": {
+                  "from": 201,
+                  "to": 205
+                },
+                "object": 0,
+                "objectRange": {
+                  "from": 201,
+                  "to": 205
+                },
+                "p": {
+                  "kind": "iri",
+                  "path": null,
+                  "text": "ex:source",
+                  "value": "http://example.org/source"
+                },
+                "pRange": {
+                  "from": 191,
+                  "to": 200
+                },
+                "range": {
+                  "from": 188,
+                  "to": 205
+                },
+                "s": {
+                  "kind": "var",
+                  "range": {
+                    "from": 188,
+                    "to": 190
+                  },
+                  "text": "?o",
+                  "value": "o"
+                },
+                "sRange": {
+                  "from": 188,
+                  "to": 190
+                },
+                "stmt": 4,
+                "type": "triple"
+              }
+            ],
+            "kind": "graph",
+            "range": {
+              "from": 177,
+              "to": 207
+            },
+            "type": "group"
+          },
+          {
+            "dot": null,
+            "inner": {
+              "from": 217,
+              "to": 238
+            },
+            "items": [
+              {
+                "entry": 0,
+                "entryRange": {
+                  "from": 221,
+                  "to": 237
+                },
+                "o": {
+                  "kind": "literal",
+                  "range": {
+                    "from": 231,
+                    "to": 237
+                  },
+                  "text": "\"left\"",
+                  "value": "\"left\""
+                },
+                "oRange": {
+                  "from": 231,
+                  "to": 237
+                },
+                "object": 0,
+                "objectRange": {
+                  "from": 231,
+                  "to": 237
+                },
+                "p": {
+                  "kind": "iri",
+                  "path": null,
+                  "text": "ex:status",
+                  "value": "http://example.org/status"
+                },
+                "pRange": {
+                  "from": 221,
+                  "to": 230
+                },
+                "range": {
+                  "from": 218,
+                  "to": 237
+                },
+                "s": {
+                  "kind": "var",
+                  "range": {
+                    "from": 218,
+                    "to": 220
+                  },
+                  "text": "?p",
+                  "value": "p"
+                },
+                "sRange": {
+                  "from": 218,
+                  "to": 220
+                },
+                "stmt": 5,
+                "type": "triple"
+              }
+            ],
+            "kind": "minus",
+            "range": {
+              "from": 210,
+              "to": 239
+            },
+            "type": "group"
+          },
+          {
+            "dot": null,
+            "inner": {
+              "from": 261,
+              "to": 278
+            },
+            "items": [
+              {
+                "entry": 0,
+                "entryRange": {
+                  "from": 265,
+                  "to": 277
+                },
+                "o": {
+                  "kind": "var",
+                  "range": {
+                    "from": 275,
+                    "to": 277
+                  },
+                  "text": "?q",
+                  "value": "q"
+                },
+                "oRange": {
+                  "from": 275,
+                  "to": 277
+                },
+                "object": 0,
+                "objectRange": {
+                  "from": 275,
+                  "to": 277
+                },
+                "p": {
+                  "kind": "iri",
+                  "path": null,
+                  "text": "ex:blocks",
+                  "value": "http://example.org/blocks"
+                },
+                "pRange": {
+                  "from": 265,
+                  "to": 274
+                },
+                "range": {
+                  "from": 262,
+                  "to": 277
+                },
+                "s": {
+                  "kind": "var",
+                  "range": {
+                    "from": 262,
+                    "to": 264
+                  },
+                  "text": "?p",
+                  "value": "p"
+                },
+                "sRange": {
+                  "from": 262,
+                  "to": 264
+                },
+                "stmt": 6,
+                "type": "triple"
+              }
+            ],
+            "kind": "not-exists",
+            "range": {
+              "from": 242,
+              "to": 279
+            },
+            "type": "group"
+          }
+        ],
+        "kind": "group",
+        "range": {
+          "from": 48,
+          "to": 281
+        }
+      }
+    },
+    "text": "PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  VALUES ?p { ex:a ex:b }\n  ?p a ex:Person ; ex:name ?name .\n  { ?p ex:worksFor ?o } UNION { ?p ex:owns ?o . ?o ex:size ?z }\n  GRAPH ?g { ?o ex:source ?doc }\n  MINUS { ?p ex:status \"left\" }\n  FILTER NOT EXISTS { ?p ex:blocks ?q }\n}\n"
   },
   "relative-base": {
     "answer": {

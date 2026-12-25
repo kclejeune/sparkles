@@ -104,6 +104,7 @@
     const lit = cssVar('--literal');
     const bnode = cssVar('--bnode');
     const spark = cssVar('--spark');
+    const danger = cssVar('--danger');
     const font = cssVar('--font-ui').replace(/["']/g, '');
     const mono = cssVar('--font-mono').replace(/["']/g, '');
     return [
@@ -171,6 +172,40 @@
           'text-max-width': '260px',
         },
       },
+      {
+        selector: 'node[kind = "values"]',
+        style: {
+          'border-color': lit,
+          'font-family': mono,
+          'font-size': 10,
+          'text-max-width': '260px',
+        },
+      },
+      // the handle that names a group, in the group's colour
+      {
+        selector: 'node[kind = "group"]',
+        style: {
+          shape: 'round-rectangle',
+          'background-color': spark,
+          'background-opacity': 0.16,
+          'border-width': 1,
+          'border-color': spark,
+          'font-size': 9,
+          'font-weight': 600,
+        },
+      },
+      {
+        selector: 'node[kind = "group"][gk = "graph"]',
+        style: { 'background-color': iri, 'border-color': iri },
+      },
+      {
+        selector: 'node[kind = "group"][gk = "minus"], node[kind = "group"][gk = "not-exists"]',
+        style: { 'background-color': danger, 'border-color': danger },
+      },
+      {
+        selector: ':parent[?odd] > node[kind = "group"]',
+        style: { 'background-color': bnode, 'border-color': bnode },
+      },
       // a node that waits for an edge, and a block that uses what nothing binds; both also
       // say so in text
       {
@@ -199,6 +234,20 @@
           padding: '12px',
         },
       },
+      // the hulls of the other groups; the lanes of a union alternate
+      {
+        selector: ':parent[hull = "graph"]',
+        style: { 'background-color': iri, 'border-color': iri, 'border-style': 'solid' },
+      },
+      {
+        selector: ':parent[hull = "minus"], :parent[hull = "not-exists"]',
+        style: { 'background-color': danger, 'border-color': danger },
+      },
+      { selector: ':parent[hull = "union-branch"]', style: { 'border-style': 'solid' } },
+      {
+        selector: ':parent[?odd]',
+        style: { 'background-color': bnode, 'border-color': bnode },
+      },
       {
         selector: 'edge',
         style: {
@@ -222,6 +271,23 @@
       {
         selector: 'edge[?optional]',
         style: { 'line-style': 'dashed', 'line-dash-pattern': [6, 3] },
+      },
+      // an edge has the colour of its group, since both its ends may sit outside the hull
+      {
+        selector: 'edge[gk = "graph"]',
+        style: { 'line-color': iri, 'target-arrow-color': iri },
+      },
+      {
+        selector: 'edge[gk = "union-branch"]',
+        style: { 'line-color': spark, 'target-arrow-color': spark },
+      },
+      {
+        selector: 'edge[?odd]',
+        style: { 'line-color': bnode, 'target-arrow-color': bnode },
+      },
+      {
+        selector: 'edge[?negated]',
+        style: { 'line-color': danger, 'target-arrow-color': danger },
       },
       {
         selector: 'edge[style = "dotted"]',
@@ -302,6 +368,7 @@
       waiting: !!n.waiting,
       warn: !!n.warn,
       owarn: !!overlay?.nodes[n.id]?.warn,
+      ...(n.groupKind ? { gk: n.groupKind } : {}),
       ...size(label, n.kind),
       ...(n.parent ? { parent: n.parent } : {}),
     };
@@ -316,6 +383,9 @@
       label: o ? `${e.label}\n${o.text}${o.hot ? ' ●' : ''}` : e.label,
       style: e.style,
       optional: e.optional,
+      negated: e.group?.kind === 'minus' || e.group?.kind === 'not-exists',
+      gk: e.group?.kind ?? '',
+      odd: (e.group?.lane ?? 0) % 2 === 1,
       ...(o ? { ow: o.width, owarn: o.warn } : {}),
     };
   }
@@ -332,6 +402,7 @@
             .map((e) => [e.label, e.source, e.target, e.optional])
         : [],
       hulls: d ? d.hulls.length : 0,
+      groups: d ? d.hulls.map((h) => h.kind) : [],
       locked: d ? d.nodes.filter((n) => n.locked).map((n) => n.locked!.text) : [],
     });
     const o = overlay;
@@ -436,7 +507,16 @@
     const want = new Map<string, ElementDefinition>();
     if (d) {
       for (const h of d.hulls)
-        want.set(h.id, { group: 'nodes', data: { id: h.id, label: h.label } });
+        want.set(h.id, {
+          group: 'nodes',
+          data: {
+            id: h.id,
+            label: h.label,
+            hull: h.kind,
+            odd: (h.lane ?? 0) % 2 === 1,
+            ...(h.parent ? { parent: h.parent } : {}),
+          },
+        });
       for (const n of d.nodes) want.set(n.id, { group: 'nodes', data: nodeData(n) });
       for (const e of d.edges)
         want.set(e.id, {
@@ -449,7 +529,8 @@
       cy!.elements().forEach((el) => {
         if (!want.has(el.id())) el.remove();
       });
-      // a node whose hull changed is added again (Cytoscape moves no node between parents)
+      // a node or hull whose hull changed is added again (Cytoscape moves no node between
+      // parents), and a hull that goes takes its children with it, which are added again too
       for (const [id, def] of want) {
         const el = cy!.getElementById(id);
         if (
@@ -859,8 +940,8 @@
   <p class="sr-only" id="pattern-keys">
     Tab moves through the pattern in text order, arrow keys move to the nearest element, Shift with
     an arrow moves a node, Enter opens its panel, Delete removes it, O toggles optional, N adds a
-    node, E adds an edge from the focused node, F adds a filter on the focused variable, and Escape
-    returns to the editor.{overlay
+    node, E adds an edge from the focused node or in the focused group, F adds a filter on the
+    focused variable, and Escape returns to the editor.{overlay
       ? ' With the plan on the pattern, J moves through the joins in the order they run, and T switches between rows and time.'
       : ''}
   </p>

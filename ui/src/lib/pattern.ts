@@ -86,18 +86,49 @@ export type Locked = {
   dot?: Range | null;
 };
 
+/** The groups the canvas edits. A `union` holds its branches, and a nested group is a
+ * union of one branch. */
+export type GroupKind =
+  | 'group'
+  | 'optional'
+  | 'graph'
+  | 'union'
+  | 'union-branch'
+  | 'minus'
+  | 'not-exists';
+
 export type Group = {
-  kind: 'group' | 'optional';
+  kind: GroupKind;
   range: Range;
-  /** between the braces */
+  /** between the braces (a union has none of its own, so its whole range) */
   inner: Range;
   items: Item[];
+  /** the IRI or variable of a GRAPH */
+  graph?: Term;
+  /** the `UNION` before a branch, null for the first */
+  keyword?: Range | null;
+};
+
+/** An inline `VALUES` of one variable. */
+export type Values = {
+  type: 'values';
+  var: string;
+  varRange: Range;
+  /** written `VALUES (?x) { (…) }`: the range of a term covers its brackets */
+  rows: boolean;
+  terms: Term[];
+  text: string;
+  range: Range;
+  /** between the braces of its data */
+  inner: Range;
+  dot?: Range | null;
 };
 
 export type Item =
   | Triple
   | Filter
   | (Group & { type: 'group'; dot?: Range | null })
+  | Values
   | (Locked & { type: 'locked' });
 
 export type PatternOk = {
@@ -158,49 +189,166 @@ export type Placed = {
   order: number;
 };
 
+/** Visit every item of the pattern in text order, with the groups around it. */
+export function walk(p: PatternOk, visit: (item: Item, path: Group[], index: number) => void) {
+  const into = (g: Group, path: Group[]) => {
+    const here = [...path, g];
+    g.items.forEach((item, index) => {
+      visit(item, here, index);
+      if (item.type === 'group') into(item, here);
+    });
+  };
+  if (p.root) into(p.root, []);
+}
+
+/** The group a path ends in. */
+export const last = (path: Group[]): Group => path[path.length - 1];
+
+/** Whether a path is inside a `MINUS` or a `NOT EXISTS`, which bind nothing outside. */
+export const negated = (path: Group[]): boolean =>
+  path.some((g) => g.kind === 'minus' || g.kind === 'not-exists');
+
+/** Whether a path ends in an `OPTIONAL`. */
+export const isOptional = (path: Group[]): boolean => last(path).kind === 'optional';
+
 /** Every triple of the pattern in text order, with its groups. */
 export function triplesOf(p: PatternOk): Placed[] {
   const out: Placed[] = [];
-  const walk = (g: Group, path: Group[]) => {
-    g.items.forEach((item, index) => {
-      if (item.type === 'triple')
-        out.push({
-          triple: item,
-          path: [...path, g],
-          index,
-          order: out.length,
-        });
-      else if (item.type === 'group') walk(item, [...path, g]);
-    });
-  };
-  if (p.root) walk(p.root, []);
+  walk(p, (item, path, index) => {
+    if (item.type === 'triple') out.push({ triple: item, path, index, order: out.length });
+  });
   return out;
 }
 
-/** Every locked block of the pattern's groups in text order, with the kind of its group. */
-export function lockedOf(p: PatternOk): Locked[] {
-  const out: Locked[] = [];
-  const walk = (g: Group) => {
-    for (const item of g.items) {
-      if (item.type === 'locked') out.push(item);
-      else if (item.type === 'group') walk(item);
-    }
-  };
-  if (p.root) walk(p.root);
+/** Every locked block of the pattern's groups in text order, with its groups. */
+export function lockedPlaced(
+  p: PatternOk,
+): { block: Locked & { type: 'locked' }; path: Group[] }[] {
+  const out: { block: Locked & { type: 'locked' }; path: Group[] }[] = [];
+  walk(p, (item, path) => {
+    if (item.type === 'locked') out.push({ block: item, path });
+  });
   return out;
 }
 
-/** Every filter of the pattern in text order, with its group. */
-export function filtersOf(p: PatternOk): { filter: Filter; group: Group }[] {
-  const out: { filter: Filter; group: Group }[] = [];
-  const walk = (g: Group) => {
-    for (const item of g.items) {
-      if (item.type === 'filter') out.push({ filter: item, group: g });
-      else if (item.type === 'group') walk(item);
-    }
-  };
-  if (p.root) walk(p.root);
+/** Every locked block of the pattern's groups in text order. */
+export const lockedOf = (p: PatternOk): Locked[] => lockedPlaced(p).map((x) => x.block);
+
+/** Every filter of the pattern in text order, with its group and the groups around it. */
+export function filtersOf(p: PatternOk): { filter: Filter; group: Group; path: Group[] }[] {
+  const out: { filter: Filter; group: Group; path: Group[] }[] = [];
+  walk(p, (item, path) => {
+    if (item.type === 'filter') out.push({ filter: item, group: last(path), path });
+  });
   return out;
+}
+
+/** Every inline `VALUES` in text order, with its key: its variable and its index among the
+ * blocks of that variable, so an edit of its terms keeps its place. */
+export function valuesOf(p: PatternOk): { key: string; values: Values; path: Group[] }[] {
+  const out: { key: string; values: Values; path: Group[] }[] = [];
+  const seen = new Map<string, number>();
+  walk(p, (item, path) => {
+    if (item.type !== 'values') return;
+    const n = seen.get(item.var) ?? 0;
+    seen.set(item.var, n + 1);
+    out.push({ key: `vs:${item.var}:${n}`, values: item, path });
+  });
+  return out;
+}
+
+export type PlacedGroup = {
+  key: string;
+  group: Group & { type: 'group'; dot?: Range | null };
+  /** the groups from the root to this one */
+  path: Group[];
+};
+
+/** Every group inside the root in text order, with its key: its kind and its index among
+ * the groups of that kind. */
+export function groupsOf(p: PatternOk): PlacedGroup[] {
+  const out: PlacedGroup[] = [];
+  const seen = new Map<string, number>();
+  walk(p, (item, path) => {
+    if (item.type !== 'group') return;
+    const n = seen.get(item.kind) ?? 0;
+    seen.set(item.kind, n + 1);
+    out.push({ key: `g:${item.kind}:${n}`, group: item, path: [...path, item] });
+  });
+  return out;
+}
+
+/** The kinds of the groups around an item, with the name of each GRAPH: `graph(?g)/minus`.
+ * Two branches of a union have the same place. */
+export const placeOf = (path: Group[]): string =>
+  path
+    .slice(1)
+    .map((g) => (g.graph ? `${g.kind}(${g.graph.text})` : g.kind))
+    .join('/');
+
+/** What a group is called on the canvas: `GRAPH ex:g`, `UNION · 1 of 2`, `MINUS`. */
+export function groupLabel(path: Group[]): string {
+  const g = last(path);
+  switch (g.kind) {
+    case 'graph':
+      return `GRAPH ${g.graph!.text}`;
+    case 'union-branch': {
+      const union = path[path.length - 2];
+      return union.items.length === 1
+        ? 'GROUP'
+        : `UNION · ${union.items.indexOf(g as Item) + 1} of ${union.items.length}`;
+    }
+    case 'not-exists':
+      return 'NOT EXISTS';
+    default:
+      return g.kind.toUpperCase();
+  }
+}
+
+/**
+ * The group each variable, IRI and blank node label belongs to, by its key: where its node
+ * is drawn, and where a new triple or filter on it goes. It is the innermost group around
+ * all of its uses. A term of two branches of a union belongs to the group around the union,
+ * and one that only several OPTIONALs use belongs to the first of them. A use in a `MINUS`
+ * or a `NOT EXISTS` counts only when there is no other, and so does a locked block's.
+ */
+export function owners(p: PatternOk): Map<string, Group[]> {
+  const strong = new Map<string, Group[][]>();
+  const weak = new Map<string, Group[][]>();
+  const blocks = new Map<string, Group[][]>();
+  const add = (to: Map<string, Group[][]>, key: string, path: Group[]) => {
+    const list = to.get(key);
+    if (list) list.push(path);
+    else to.set(key, [path]);
+  };
+  walk(p, (item, path) => {
+    const to = negated(path) ? weak : strong;
+    if (item.type === 'triple') {
+      for (const t of [item.s, item.o]) if (t.kind !== 'literal') add(to, termKey(t), path);
+      if (item.p.kind === 'var') add(to, `v:${item.p.value}`, path);
+    } else if (item.type === 'values') add(to, `v:${item.var}`, path);
+    else if (item.type === 'group' && item.graph?.kind === 'var')
+      add(to, termKey(item.graph), path);
+    else if (item.type === 'locked')
+      for (const v of item.binds ?? item.vars) add(blocks, `v:${v}`, path);
+  });
+  const out = new Map<string, Group[]>();
+  for (const from of [strong, blocks, weak])
+    for (const [key, uses] of from) if (!out.has(key)) out.set(key, common(uses));
+  return out;
+}
+
+/** The innermost group around the uses of a term, as `owners` says. */
+function common(uses: Group[][]): Group[] {
+  let left = uses;
+  for (let depth = 1; ; depth++) {
+    const at = left.find((u) => u.length === depth);
+    if (at) return at;
+    const same = left.filter((u) => u[depth] === left[0][depth]);
+    if (same.length < left.length && left[0][depth - 1].kind === 'union')
+      return left[0].slice(0, depth - 1);
+    left = same;
+  }
 }
 
 // ------------------------------------------------------------- identity (§4.4) ------
@@ -246,7 +394,17 @@ export function lockedKeys(blocks: Locked[]): string[] {
 
 // --------------------------------------------------------------- the drawing ------
 
-export type PNodeKind = 'var' | 'iri' | 'literal' | 'bnode' | 'locked' | 'chip';
+export type PNodeKind =
+  | 'var'
+  | 'iri'
+  | 'literal'
+  | 'bnode'
+  | 'locked'
+  | 'chip'
+  /** an inline VALUES */
+  | 'values'
+  /** the handle of a GRAPH, a branch of a UNION, a MINUS or a NOT EXISTS in its hull */
+  | 'group';
 
 export type PNode = {
   /** the layout key */
@@ -257,7 +415,7 @@ export type PNode = {
   subtitle: string[];
   /** the full name, for the panel and the screen reader */
   title: string;
-  /** an OPTIONAL hull it sits in, when only the optional part binds it */
+  /** the hull it sits in, when only that group holds it */
   parent?: string;
   /** where the element starts in the text, for text order */
   at: number;
@@ -271,6 +429,8 @@ export type PNode = {
   waiting?: boolean;
   /** a locked block that uses a variable nothing binds now (§4.2 rule 4) */
   warn?: boolean;
+  /** the kind of the group a handle stands for */
+  groupKind?: GroupKind;
 };
 
 export type PEdge = {
@@ -281,11 +441,23 @@ export type PEdge = {
   /** a variable predicate is dashed, a link to a locked block dotted */
   style: 'solid' | 'dashed' | 'dotted';
   optional: boolean;
+  /** the GRAPH, union branch, MINUS or NOT EXISTS around it, innermost first */
+  group?: { kind: GroupKind; label: string; lane?: number };
   triple?: Placed;
   at: number;
 };
 
-export type PHull = { id: string; label: string; at: number };
+export type PHull = {
+  id: string;
+  /** `OPTIONAL`; empty for a group whose handle names it */
+  label: string;
+  at: number;
+  kind: GroupKind;
+  /** a branch's place in its union, for the tints of its lanes */
+  lane?: number;
+  /** the hull around it */
+  parent?: string;
+};
 
 export type Drawing = {
   nodes: PNode[];
@@ -340,11 +512,29 @@ const first = (s: string, n = 60) => {
   return line.length > n ? line.slice(0, n - 1) + '…' : line;
 };
 
+/** The place of the branch a path ends in among those of its union. */
+const laneOf = (path: Group[]): { lane?: number } =>
+  last(path).kind === 'union-branch'
+    ? { lane: path[path.length - 2].items.indexOf(last(path) as Item) }
+    : {};
+
+/** A `VALUES` block's terms in a line: the first three, and how many more there are. */
+function valuesText(v: Values, prefixes: Prefixes): string {
+  if (!v.terms.length) return 'no values';
+  const some = v.terms
+    .slice(0, 3)
+    .map((t) => first(t.kind === 'iri' ? compact(t.value, prefixes) : t.text, 24))
+    .join(', ');
+  return v.terms.length > 3 ? `${some} and ${v.terms.length - 3} more` : some;
+}
+
 /**
  * The drawing of a pattern (§2.1): a node per variable, IRI, blank node label and
  * literal, an edge per triple, classes as subtitles, understood filters as chips on
- * their variable, other filters and locked blocks as boxes joined to the variables they
- * share, and a hull per OPTIONAL around the nodes only it binds.
+ * their variable, other filters, VALUES and locked blocks as boxes joined to the variables
+ * they share, and a hull per OPTIONAL, GRAPH, union branch, MINUS and NOT EXISTS around the
+ * nodes only it holds. The hulls beyond OPTIONAL also hold a handle, a node that names the
+ * group, so that a group whose nodes all sit outside it is still drawn and can be chosen.
  */
 export function drawing(p: PatternOk): Drawing {
   const prefixes = p.prologue.prefixes;
@@ -352,28 +542,35 @@ export function drawing(p: PatternOk): Drawing {
   const edges: PEdge[] = [];
   const hulls: PHull[] = [];
   const placed = triplesOf(p);
-  const optionalOf = (t: Placed) => t.path.length > 1;
-  // which nodes the required part binds: the rest of an optional's nodes go in its hull
-  const required = new Set<string>();
-  const literalCount = new Map<string, number>();
-  const keyOf = new Map<Triple, { s: string; o: string }>();
-  for (const t of placed) {
-    const s = termKey(t.triple.s);
-    let o: string;
-    if (t.triple.o.kind === 'literal') {
-      const base = `${s}|${t.triple.p.value}`;
-      const n = literalCount.get(base) ?? 0;
-      literalCount.set(base, n + 1);
-      o = `l:${base}|${n}`;
-    } else o = termKey(t.triple.o);
-    keyOf.set(t.triple, { s, o });
-    if (!optionalOf(t)) {
-      required.add(s);
-      required.add(o);
+  const owner = owners(p);
+  const groups = groupsOf(p);
+  // the nearest hull around the items of each group; an OPTIONAL without a triple has none
+  // of its own
+  const hullOf = new Map<Group, string | undefined>();
+  const own = new Set<Group>();
+  for (const { group, path } of groups) {
+    const around = hullOf.get(path[path.length - 2]);
+    if (
+      group.kind === 'union' ||
+      (group.kind === 'optional' && !group.items.some((i) => i.type === 'triple'))
+    ) {
+      hullOf.set(group, around);
+      continue;
     }
+    const id = `h:${hulls.length}`;
+    hulls.push({
+      id,
+      label: group.kind === 'optional' ? 'OPTIONAL' : '',
+      at: group.range.from,
+      kind: group.kind,
+      ...laneOf(path),
+      ...(around ? { parent: around } : {}),
+    });
+    hullOf.set(group, id);
+    own.add(group);
   }
-  const hullOf = new Map<Group, string>();
-  const ensure = (key: string, term: Term, at: number, hull?: string) => {
+  const literalCount = new Map<string, number>();
+  const ensure = (key: string, term: Term, at: number, path: Group[]) => {
     if (nodes.has(key)) return nodes.get(key)!;
     const label =
       term.kind === 'var'
@@ -383,6 +580,7 @@ export function drawing(p: PatternOk): Drawing {
           : term.kind === 'bnode'
             ? `_:${term.value}`
             : term.text;
+    const hull = hullOf.get(last(owner.get(key) ?? path));
     const n: PNode = {
       id: key,
       kind: term.kind,
@@ -390,7 +588,7 @@ export function drawing(p: PatternOk): Drawing {
       subtitle: [],
       title: term.kind === 'iri' ? term.value : label,
       at,
-      ...(hull && !required.has(key) ? { parent: hull } : {}),
+      ...(hull ? { parent: hull } : {}),
     };
     nodes.set(key, n);
     return n;
@@ -398,34 +596,71 @@ export function drawing(p: PatternOk): Drawing {
   const classes = new Map<string, string[]>();
   // the edges between the same two nodes with the same predicate, for the edge ids
   const seen = new Map<string, number>();
-  for (const t of placed) {
-    const { triple } = t;
-    const { s, o } = keyOf.get(triple)!;
-    let hull: string | undefined;
-    if (optionalOf(t)) {
-      const g = t.path[t.path.length - 1];
-      hull = hullOf.get(g);
-      if (!hull) {
-        hull = `h:${hullOf.size}`;
-        hullOf.set(g, hull);
-        hulls.push({ id: hull, label: 'OPTIONAL', at: g.range.from });
-      }
+  // the nodes that a VALUES or a GRAPH names, until a triple uses them too
+  const named = new Set<string>();
+  // the ends of the triples of each group that has a handle
+  const ends = new Map<Group, Set<string>>();
+  const valueKeys = new Map(valuesOf(p).map((x) => [x.values, x.key]));
+  let order = 0;
+  walk(p, (item, path) => {
+    if (item.type === 'values') {
+      const v = `v:${item.var}`;
+      const text = `?${item.var}`;
+      if (!nodes.has(v)) named.add(v);
+      ensure(
+        v,
+        { kind: 'var', text, value: item.var, range: item.varRange },
+        item.varRange.from,
+        path,
+      );
+      const id = valueKeys.get(item)!;
+      const hull = hullOf.get(last(path));
+      nodes.set(id, {
+        id,
+        kind: 'values',
+        label: `VALUES ${text}`,
+        subtitle: [valuesText(item, prefixes)],
+        title: item.text,
+        at: item.range.from,
+        ...(hull ? { parent: hull } : {}),
+      });
+      edges.push(dotted(id, v, item.range.from));
+      return;
     }
+    if (item.type === 'group' && item.graph?.kind === 'var') {
+      const g = termKey(item.graph);
+      if (!nodes.has(g)) named.add(g);
+      ensure(g, item.graph, item.graph.range.from, path);
+      return;
+    }
+    if (item.type !== 'triple') return;
+    const triple = item;
+    const t = placed[order++];
+    const s = termKey(triple.s);
+    let o: string;
+    if (triple.o.kind === 'literal') {
+      const base = `${s}|${triple.p.value}`;
+      const n = literalCount.get(base) ?? 0;
+      literalCount.set(base, n + 1);
+      o = `l:${base}|${n}`;
+    } else o = termKey(triple.o);
+    named.delete(s);
+    named.delete(o);
     // `?x a C` in the required part: a class under the node, not an edge
     if (
-      !hull &&
+      path.length === 1 &&
       triple.p.kind === 'iri' &&
       triple.p.value === RDF_TYPE &&
       triple.o.kind === 'iri'
     ) {
-      ensure(s, triple.s, triple.sRange.from);
+      ensure(s, triple.s, triple.sRange.from, path);
       const list = classes.get(s) ?? [];
       list.push(compact(triple.o.value, prefixes));
       classes.set(s, list);
-      continue;
+      return;
     }
-    ensure(s, triple.s, triple.sRange.from, hull);
-    ensure(o, triple.o, triple.oRange.from, hull);
+    ensure(s, triple.s, triple.sRange.from, path);
+    ensure(o, triple.o, triple.oRange.from, path);
     const label =
       triple.p.kind === 'iri'
         ? compact(triple.p.value, prefixes)
@@ -435,30 +670,50 @@ export function drawing(p: PatternOk): Drawing {
     const occurrence = `${s}|${triple.p.text}|${o}`;
     const n = seen.get(occurrence) ?? 0;
     seen.set(occurrence, n + 1);
+    // the innermost group with a handle
+    let k = path.length - 1;
+    while (k > 0 && (path[k].kind === 'optional' || path[k].kind === 'union')) k--;
+    for (const g of path) {
+      const list = ends.get(g) ?? new Set();
+      ends.set(g, list.add(s).add(o));
+    }
     edges.push({
       id: `e:${occurrence}|${n}`,
       source: s,
       target: o,
       label,
       style: triple.p.kind === 'var' ? 'dashed' : 'solid',
-      optional: !!hull,
+      optional: isOptional(path),
+      ...(k > 0
+        ? {
+            group: {
+              kind: path[k].kind,
+              label: groupLabel(path.slice(0, k + 1)),
+              ...laneOf(path.slice(0, k + 1)),
+            },
+          }
+        : {}),
       triple: t,
       at: triple.pRange.from,
     });
-  }
+  });
   for (const [k, list] of classes) nodes.get(k)!.subtitle.push(...list);
   const varNode = (v: string) => nodes.get(`v:${v}`);
-  const inner = lockedOf(p);
+  const placedBlocks = lockedPlaced(p);
+  const inner = placedBlocks.map((x) => x.block);
   // the blocks of the WHERE group, then FROM, a CONSTRUCT template and DESCRIBE's terms
   const blocks = [...inner, ...p.locked];
   lockedKeys(blocks).forEach((id, i) => {
     const b = blocks[i];
+    const hull = i < inner.length ? hullOf.get(last(placedBlocks[i].path)) : undefined;
     // a block that binds variables (a BIND, a subquery, VALUES …) gets nodes for them, so
     // the reader sees where `?y` comes from; a MINUS binds nothing outside itself, and a
     // clause outside the WHERE group only uses the variables drawn already
     if (b.kind !== 'MINUS' && i < inner.length)
       for (const v of b.vars)
-        if (!varNode(v))
+        if (!varNode(v)) {
+          const home = owner.get(`v:${v}`);
+          const around = home ? hullOf.get(last(home)) : hull;
           nodes.set(`v:${v}`, {
             id: `v:${v}`,
             kind: 'var',
@@ -467,7 +722,9 @@ export function drawing(p: PatternOk): Drawing {
             title: `?${v}`,
             at: b.range.from,
             fromLocked: true,
+            ...(around ? { parent: around } : {}),
           });
+        }
     nodes.set(id, {
       id,
       kind: 'locked',
@@ -476,18 +733,9 @@ export function drawing(p: PatternOk): Drawing {
       title: b.text,
       at: b.range.from,
       locked: b,
+      ...(hull ? { parent: hull } : {}),
     });
-    for (const v of b.vars)
-      if (varNode(v))
-        edges.push({
-          id: `d:${id}|${v}`,
-          source: id,
-          target: `v:${v}`,
-          label: '',
-          style: 'dotted',
-          optional: false,
-          at: b.range.from,
-        });
+    for (const v of b.vars) if (varNode(v)) edges.push(dotted(id, `v:${v}`, b.range.from, v));
   });
   // filters: a chip on the node, or a chip node joined to every variable it mentions. A
   // filter keeps its scope: it goes on a variable only when the variable sits in the same
@@ -501,9 +749,11 @@ export function drawing(p: PatternOk): Drawing {
     filterSeen.set(fh, fn + 1);
     const key = `f:${fh}:${fn}`;
     const optional = group.kind === 'optional';
-    const hull = optional ? hullOf.get(group) : undefined;
+    const hull = hullOf.get(group);
+    // an OPTIONAL without a hull has nothing of its own to hold the chip
+    const loose = optional && !own.has(group);
     const n = filter.expr ? varNode(filter.expr.var) : undefined;
-    if (filter.expr && n && !n.fromLocked && n.parent === hull && (hull || !optional)) {
+    if (filter.expr && n && !n.fromLocked && n.parent === hull && !loose) {
       n.subtitle.push(chipText(filter.expr));
       (n.filters ??= []).push(key);
       continue;
@@ -516,7 +766,7 @@ export function drawing(p: PatternOk): Drawing {
     nodes.set(id, {
       id,
       kind: 'chip',
-      label: optional && !hull ? `OPTIONAL · ${label}` : label,
+      label: loose ? `OPTIONAL · ${label}` : label,
       subtitle: [],
       title: filter.text,
       at: filter.range.from,
@@ -530,44 +780,100 @@ export function drawing(p: PatternOk): Drawing {
       },
     });
     for (const v of filter.vars)
-      if (varNode(v))
-        edges.push({
-          id: `d:${id}|${v}`,
-          source: id,
-          target: `v:${v}`,
-          label: '',
-          style: 'dotted',
-          optional: false,
-          at: filter.range.from,
-        });
+      if (varNode(v)) edges.push(dotted(id, `v:${v}`, filter.range.from, v));
+  }
+  // the handles: a group whose nodes all sit outside it is joined to them, and a GRAPH to
+  // the variable that names it
+  const held = new Set([...nodes.values()].map((n) => n.parent));
+  for (const { key, group, path } of groups) {
+    if (!own.has(group) || group.kind === 'optional') continue;
+    const hull = hullOf.get(group)!;
+    const label = groupLabel(path);
+    nodes.set(key, {
+      id: key,
+      kind: 'group',
+      label,
+      subtitle: [],
+      title: label,
+      at: group.range.from,
+      parent: hull,
+      groupKind: group.kind,
+      // a filter that the plan may name, as its chip was before the group was drawn
+      ...(group.kind === 'not-exists' ? { filters: [key] } : {}),
+    });
+    const to = new Set(held.has(hull) ? [] : (ends.get(group) ?? []));
+    if (group.graph?.kind === 'var') to.add(termKey(group.graph));
+    for (const x of to) if (nodes.has(x)) edges.push(dotted(key, x, group.range.from));
   }
   // an OPTIONAL whose nodes the required part binds has no hull: its edges stay dashed
   const used = new Set([...nodes.values()].map((n) => n.parent));
+  for (const h of [...hulls].reverse()) if (used.has(h.id)) used.add(h.parent);
   return {
     nodes: [...nodes.values()],
     edges,
     hulls: hulls.filter((h) => used.has(h.id)),
-    parts: parts(
-      // a variable only a locked block binds is drawn beside it, not as a part of its own
-      [...nodes.values()].filter((n) => n.kind !== 'locked' && n.kind !== 'chip' && !n.fromLocked),
-      edges.filter((e) => e.style !== 'dotted'),
-    ),
+    parts: parts(p, nodes, owner, named, edges),
     triples: placed.length,
   };
 }
 
-/** The number of connected parts of a graph. */
-function parts(nodes: PNode[], edges: PEdge[]): number {
-  const up = new Map(nodes.map((n) => [n.id, n.id]));
+/** A dotted link from a box to a node it uses. */
+function dotted(source: string, target: string, at: number, name = target): PEdge {
+  return {
+    id: `d:${source}|${name}`,
+    source,
+    target,
+    label: '',
+    style: 'dotted',
+    optional: false,
+    at,
+  };
+}
+
+/**
+ * The number of separate parts whose solutions multiply. Boxes and the variables that only a
+ * box names are not parts of their own, and neither is what a `MINUS` or a `NOT EXISTS`
+ * holds. The branches of a union are alternatives, so they count as one part, and the
+ * variable of a GRAPH joins everything inside it.
+ */
+function parts(
+  p: PatternOk,
+  nodes: Map<string, PNode>,
+  owner: Map<string, Group[]>,
+  named: Set<string>,
+  edges: PEdge[],
+): number {
+  const up = new Map<string, string>();
   const root = (k: string): string => {
     let r = k;
-    while (up.get(r) !== r) r = up.get(r)!;
+    while ((up.get(r) ?? r) !== r) r = up.get(r)!;
     up.set(k, r);
     return r;
   };
+  const join = (a: string, b: string) => up.set(root(a), root(b));
   for (const e of edges)
-    if (up.has(e.source) && up.has(e.target)) up.set(root(e.source), root(e.target));
-  return new Set(nodes.map((n) => root(n.id))).size;
+    if (e.triple && !negated(e.triple.path)) {
+      join(e.source, e.target);
+      for (const g of e.triple.path) if (g.graph?.kind === 'var') join(e.source, termKey(g.graph));
+    }
+  walk(p, (item) => {
+    if (item.type !== 'group' || item.kind !== 'union') return;
+    const firsts = item.items
+      .map((branch) => edges.find((e) => e.triple?.path.includes(branch as Group))?.source)
+      .filter((x) => x !== undefined);
+    for (const x of firsts.slice(1)) join(firsts[0], x);
+  });
+  const out = new Set<string>();
+  for (const n of nodes.values()) {
+    if (['locked', 'chip', 'values', 'group'].includes(n.kind)) continue;
+    if (n.fromLocked || named.has(n.id)) continue;
+    const home = owner.get(n.id);
+    if (home && negated(home)) continue;
+    // a literal belongs to the triple it is the object of
+    if (n.kind === 'literal') continue;
+    out.add(root(n.id));
+  }
+  return out.size;
 }
 
 /** The elements of a drawing in text order, for the keyboard and the list (§2.5). */
@@ -584,7 +890,7 @@ export function describe(el: { node: PNode } | { edge: PEdge }, d: Drawing): str
   if ('edge' in el) {
     const e = el.edge;
     const label = (id: string) => d.nodes.find((n) => n.id === id)?.label ?? id;
-    return `edge ${e.label} from ${label(e.source)} to ${label(e.target)}${e.optional ? ', optional' : ''}`;
+    return `edge ${e.label} from ${label(e.source)} to ${label(e.target)}${e.optional ? ', optional' : ''}${e.group ? `, in ${e.group.label}` : ''}`;
   }
   const n = el.node;
   const tail = n.waiting ? ', waiting for an edge' : '';
@@ -597,6 +903,10 @@ export function describe(el: { node: PNode } | { edge: PEdge }, d: Drawing): str
       return `variable ${n.label}${n.subtitle.length ? `, ${n.subtitle.join(', ')}` : ''}${tail}`;
     case 'literal':
       return `literal ${n.label}`;
+    case 'values':
+      return `values ${n.label.slice(7)}: ${n.subtitle[0]}`;
+    case 'group':
+      return `group ${n.label}`;
     case 'bnode':
       return `blank node ${n.label}`;
     default:
@@ -608,7 +918,7 @@ export function describe(el: { node: PNode } | { edge: PEdge }, d: Drawing): str
  * A variable renamed in the editor (§4.4): when exactly one variable key disappeared and
  * one appeared, and the two have the same incident edges (by predicate and the keys of
  * the other ends), every key that moves: the variable's, and those of the literals it is
- * the subject of, whose keys hold the subject's (`l:v:x|…`). Null when there is no rename.
+ * the subject of, whose keys hold the subject's (`l:v:x|…`), and those of its VALUES. Null when there is no rename.
  */
 export function renamed(before: Drawing, after: Drawing): [string, string][] | null {
   const r = renamedVar(before, after);
@@ -619,6 +929,9 @@ export function renamed(before: Drawing, after: Drawing): [string, string][] | n
   for (const x of before.nodes)
     if (x.id.startsWith(`l:${o}|`)) {
       const moved = `l:${n}|${x.id.slice(o.length + 3)}`;
+      if (have.has(moved)) out.push([x.id, moved]);
+    } else if (x.id.startsWith(`vs:${o.slice(2)}:`)) {
+      const moved = `vs:${n.slice(2)}:${x.id.slice(o.length + 2)}`;
       if (have.has(moved)) out.push([x.id, moved]);
     }
   return out;
@@ -704,24 +1017,49 @@ export function bindsOf(s: Term, p: { kind: string; value: string }, o: Term): S
   return v;
 }
 
+/** Every variable an item mentions. */
+function varsOf(item: Item): string[] {
+  switch (item.type) {
+    case 'triple':
+      return [...bindsOf(item.s, item.p, item.o)];
+    case 'values':
+      return [item.var];
+    case 'group':
+      return [
+        ...(item.graph?.kind === 'var' ? [item.graph.value] : []),
+        ...item.items.flatMap(varsOf),
+      ];
+    default:
+      return item.vars;
+  }
+}
+
 /**
  * Where a new item goes in group `g` (§4.2 rule 2): after the last editable item, and
- * after any locked block that follows it and uses a variable the new item binds. The
+ * after any locked block that follows it and uses a variable the new item binds. A `MINUS`
+ * counts as a locked block here, since it takes away from what stands before it. The
  * items of `skip` (being moved away) do not count. Returns the item it follows, or null
  * for the start of the group.
  */
 export function anchor(g: Group, binds: Set<string>, skip: Set<Item> = new Set()): Item | null {
   const items = g.items.filter((i) => !skip.has(i));
-  let last = -1;
+  const fixed = (i: Item) => i.type === 'locked' || (i.type === 'group' && i.kind === 'minus');
+  let end = -1;
   items.forEach((i, n) => {
-    if (i.type !== 'locked') last = n;
+    if (!fixed(i)) end = n;
   });
-  let at = last;
-  for (let n = last + 1; n < items.length; n++) {
-    const i = items[n] as Locked;
-    if (i.vars.some((v) => binds.has(v))) at = n;
-  }
+  let at = end;
+  for (let n = end + 1; n < items.length; n++)
+    if (varsOf(items[n]).some((v) => binds.has(v))) at = n;
   return at >= 0 ? items[at] : null;
+}
+
+/** Whether an item is a triples statement, editable or locked, without its `.`. */
+function undotted(text: string, item: Item | undefined): boolean {
+  if (!item || !(item.type === 'triple' || (item.type === 'locked' && item.kind === 'triples')))
+    return false;
+  const end = item.type === 'locked' ? (item.end ?? item.range.to) : item.range.to;
+  return !text.slice(item.range.from, end).trimEnd().endsWith('.');
 }
 
 /**
@@ -743,10 +1081,9 @@ export function insertItem(
     let end = itemRange(after).to;
     if (after.type === 'triple' || (after.type === 'locked' && after.kind === 'triples')) {
       // a statement that ends without its `.` (which it holds), before a triple statement
-      const last = after.type === 'locked' ? (after.end ?? end) : end;
-      const dotted = text.slice(after.range.from, last).trimEnd().endsWith('.');
-      if (!dotted && isTriple) {
-        if (last === end) changes.push({ from: end, to: end, insert: ' .' });
+      const token = after.type === 'locked' ? (after.end ?? end) : end;
+      if (isTriple && undotted(text, after)) {
+        if (token === end) changes.push({ from: end, to: end, insert: ' .' });
         // a locked statement's range runs over its trailing comment, which no byte may be
         // written into, so the `.` opens the new item's line instead
         else fragment = `. ${fragment}`;
@@ -823,6 +1160,8 @@ export type AddTriple = {
   o: string;
   /** PREFIX lines to add first, for prefixed names the query does not declare */
   declare?: { prefix: string; iri: string }[];
+  /** the key of the group it goes in, instead of its subject's */
+  group?: string;
 };
 
 /** The edit that deletes a triple, or toggles OPTIONAL on it. The triple is named by the
@@ -1022,10 +1361,11 @@ export function resolveTerm(t: string, p: PatternOk, extra: Prefixes = []): Term
  * The changes an edit makes to `text`, whose pattern is `p`:
  *
  * - `add` puts `s p o .` on a new line in the group that holds the subject's patterns
- *   (the root when none does), after the last editable item and after a following locked
+ *   (the root when none does), or in the group it names, after the last editable item and after a following locked
  *   block that uses a variable it binds (§4.2 rule 2);
  * - `delete` removes the triple from its statement: the object of a `,` list, the entry
- *   of a `;` list, or the statement with its line;
+ *   of a `;` list, or the statement with its line. A GRAPH, a branch of a UNION, a MINUS
+ *   or a NOT EXISTS goes with its last triple, since an empty one means something else;
  * - `optional` moves the triple into `OPTIONAL { s p o . }` in its group, placed like a
  *   new triple, or back out of its OPTIONAL into the group around it, deleting the
  *   OPTIONAL when nothing else is left in it.
@@ -1046,8 +1386,7 @@ export function edit(text: string, p: PatternOk, e: Edit): Change[] {
         throw new EditError(`The prefix "${prefix}:" is not declared`);
     const subject = resolveTerm(s, p, declare);
     const binds = bindsOf(subject, resolveTerm(pr, p, declare), resolveTerm(o, p, declare));
-    const home = homeOf(p, s, declare);
-    const g = home ? home.path[home.path.length - 1] : p.root;
+    const g = last(targetOf(p, s, declare, e.group));
     const changes = insertItem(text, g, anchor(g, binds), statement(s, pr, o), true);
     for (const { prefix, iri } of declare)
       changes.push({ from: 0, to: 0, insert: `PREFIX ${prefix}: <${iri}>\n` });
@@ -1056,34 +1395,146 @@ export function edit(text: string, p: PatternOk, e: Edit): Change[] {
   const placed = resolveEdit(p, e.edge);
   if (!placed) throw new EditError('The pattern changed. Select the edge again');
   const { triple, path } = placed;
-  const g = path[path.length - 1];
-  const removal = removalRange(text, placed);
-  const del: Change = { from: removal.from, to: removal.to, insert: '' };
-  if (e.kind === 'delete') return [del];
+  const g = last(path);
+  if (e.kind === 'delete') return removeTriple(text, placed);
+  if (g.kind === 'optional') return moveOut(text, placed);
+  if (negated(path)) throw new EditError(`Take the edge out of the ${groupLabel(path)} first`);
   const binds = bindsOf(triple.s, triple.p, triple.o);
   const words = statement(triple.s.text, triple.p.text, triple.o.text);
-  if (g.kind === 'group') {
-    // into an OPTIONAL at the end of its group; the statement may be the anchor
-    const alone = g.items.filter((i) => i.type === 'triple' && i.stmt === triple.stmt).length === 1;
-    const skip = new Set<Item>(alone ? [triple] : []);
-    // a statement that keeps other triples can be the anchor: the OPTIONAL follows it
-    const after = anchor(g, binds, skip);
-    const changes = insertItem(text, g, after, `OPTIONAL { ${words} }`, false);
-    return merge(del, changes);
-  }
-  // out of its OPTIONAL into the group around it
-  const parent = path[path.length - 2];
-  const optItem = parent.items.find((i) => i.type === 'group' && i.range.from === g.range.from)!;
-  const empty = g.items.length === 1;
-  const skip = new Set<Item>(empty ? [optItem] : []);
-  const after = anchor(parent, binds, skip);
-  const changes = insertItem(text, parent, after, words, true);
-  if (empty) {
-    const dot = optItem.type === 'group' ? optItem.dot : null;
-    return merge(optionalRemoval(text, optItem.range, dot), changes);
-  }
-  return merge(del, changes);
+  // into an OPTIONAL at the end of its group
+  return replaceIn(text, placed, binds, `OPTIONAL { ${words} }`);
 }
+
+/** Move a triple out of the statement that holds it into `fragment`, an element of the same
+ * group placed as a new item is, or after every item with `atEnd`. */
+export function replaceIn(
+  text: string,
+  placed: Placed,
+  binds: Set<string>,
+  fragment: string,
+  atEnd = false,
+): Change[] {
+  const { triple, path } = placed;
+  const g = last(path);
+  // the statement may be the anchor: one that keeps other triples can be followed
+  const alone = g.items.filter((i) => i.type === 'triple' && i.stmt === triple.stmt).length === 1;
+  const skip = new Set<Item>(alone ? [triple] : []);
+  const after = atEnd
+    ? (g.items.filter((i) => !skip.has(i)).at(-1) ?? null)
+    : anchor(g, binds, skip);
+  return merge(removeTriple(text, placed, g), insertItem(text, g, after, fragment, false));
+}
+
+/** Move a triple out of its group into the one around it (around the union, for a branch),
+ * with the group when nothing else is left in it. */
+export function moveOut(text: string, placed: Placed): Change[] {
+  const { triple, path } = placed;
+  const parentPath = path.slice(0, last(path).kind === 'union-branch' ? -2 : -1);
+  const parent = last(parentPath);
+  const child = path[parentPath.length] as Item & { type: 'group' };
+  const empty = path.slice(parentPath.length).every((g) => g.items.length === 1);
+  const binds = bindsOf(triple.s, triple.p, triple.o);
+  const after = anchor(parent, binds, new Set<Item>(empty ? [child] : []));
+  const words = statement(triple.s.text, triple.p.text, triple.o.text);
+  const changes = insertItem(text, parent, after, words, true);
+  const dels = empty ? dropItem(text, parent, child, after) : removeTriple(text, placed, parent);
+  return merge(dels, changes);
+}
+
+// -------------------------------------------------------------- removals ------
+
+/** An item that is not a triple. */
+type Element = Exclude<Item, Triple>;
+
+/**
+ * The deletions that remove an element from its group: its range, with its line when it is
+ * alone on it, and the `.` after it. A statement before it that has no `.` gets one when a
+ * statement follows, unless `after`, the item an insertion of the same edit follows, is
+ * that statement.
+ */
+export function dropItem(text: string, g: Group, item: Element, after?: Item | null): Change[] {
+  const out = optionalRemoval(text, item.range, item.dot);
+  const k = g.items.indexOf(item);
+  const prev = g.items[k - 1];
+  const next = g.items[k + 1];
+  const statementNext =
+    next && (next.type === 'triple' || (next.type === 'locked' && next.kind === 'triples'));
+  if (statementNext && undotted(text, prev) && prev !== after) {
+    const to = prev.range.to;
+    // no byte is written into a locked statement's range, which may end in a comment
+    if (prev.type === 'locked' && (prev.end ?? to) !== to)
+      out.push({ from: next.range.from, to: next.range.from, insert: '. ' });
+    else out.unshift({ from: to, to, insert: ' .' });
+  }
+  return out;
+}
+
+/** The deletions that remove a branch from a union that keeps others, with the `UNION`
+ * between it and its neighbour. Comments around the keyword stay. */
+function dropBranch(text: string, union: Group, branch: Group): Change[] {
+  const k = union.items.indexOf(branch as Item);
+  const blank = (a: number, b: number) => /^\s*$/.test(text.slice(a, b));
+  if (k > 0) {
+    const word = branch.keyword!;
+    const prev = union.items[k - 1].range.to;
+    const from = blank(prev, word.from) ? prev : word.from;
+    if (blank(word.to, branch.range.from)) return [{ from, to: branch.range.to, insert: '' }];
+    return [
+      { from, to: word.to, insert: '' },
+      { ...branch.range, insert: '' },
+    ];
+  }
+  const next = union.items[1] as Group;
+  const word = next.keyword!;
+  const to = blank(word.to, next.range.from) ? next.range.from : word.to;
+  if (blank(branch.range.to, word.from)) return [{ from: branch.range.from, to, insert: '' }];
+  return [
+    { ...branch.range, insert: '' },
+    { from: word.from, to, insert: '' },
+  ];
+}
+
+/** The groups that go with their last item: an empty one is not neutral, since
+ * `NOT EXISTS { }` never holds and an empty branch or GRAPH has solutions of its own. */
+const HOLLOW: ReadonlySet<GroupKind> = new Set([
+  'graph',
+  'union',
+  'union-branch',
+  'minus',
+  'not-exists',
+]);
+
+/** The deletions `own` that remove the item of the group `path` ends in, or those that
+ * remove the group when the item is its last. The group `keep` stays. */
+function removeFrom(text: string, path: Group[], own: () => Change[], keep?: Group): Change[] {
+  const g = last(path);
+  return g.items.length === 1 && g !== keep && HOLLOW.has(g.kind)
+    ? removeGroup(text, path, keep)
+    : own();
+}
+
+/** The deletions that remove the group a path ends in, with the groups it leaves empty. */
+export function removeGroup(text: string, path: Group[], keep?: Group): Change[] {
+  const around = path.slice(0, -1);
+  const g = last(path);
+  return removeFrom(
+    text,
+    around,
+    () =>
+      g.kind === 'union-branch'
+        ? dropBranch(text, last(around), g)
+        : dropItem(text, last(around), g as Element),
+    keep,
+  );
+}
+
+/** The deletions that remove an element, with the groups it leaves empty. */
+export const removeElement = (text: string, path: Group[], item: Element): Change[] =>
+  removeFrom(text, path, () => dropItem(text, last(path), item));
+
+/** The deletions that remove a triple, with the groups it leaves empty but `keep`. */
+export const removeTriple = (text: string, placed: Placed, keep?: Group): Change[] =>
+  removeFrom(text, placed.path, () => [{ ...removalRange(text, placed), insert: '' }], keep);
 
 /** The PREFIX lines an add makes: its declarations the query lacks, each prefix once. */
 export function declarations(p: PatternOk, e: { declare?: Prefixes }): Prefixes {
@@ -1100,8 +1551,8 @@ export function declarations(p: PatternOk, e: { declare?: Prefixes }): Prefixes 
 /**
  * Whether an edge id taken from drawing `before` still names the same triple in `after`,
  * the drawing of the text after typing: the id must be in both, unambiguous in both (its
- * occurrence number moves when another copy of the same triple changes), and on the same
- * side of an OPTIONAL. Otherwise the selection is dropped and an edit is refused.
+ * occurrence number moves when another copy of the same triple changes), and in the same
+ * kind of group. Otherwise the selection is dropped and an edit is refused.
  */
 export function stillNames(before: Drawing, after: Drawing, edge: string): boolean {
   const base = edge.slice(0, edge.lastIndexOf('|') + 1);
@@ -1109,18 +1560,34 @@ export function stillNames(before: Drawing, after: Drawing, edge: string): boole
   const a = copies(before);
   const b = copies(after);
   if (a.length !== 1 || b.length !== 1) return false;
-  return a[0].id === edge && b[0].id === edge && a[0].optional === b[0].optional;
+  const place = (x: PEdge) => placeOf(x.triple!.path);
+  return a[0].id === edge && b[0].id === edge && place(a[0]) === place(b[0]);
 }
 
 /**
- * The first triple that mentions the subject of an add, whose group the add goes in. A
- * term matches when it is written the same way, which needs no resolution and so holds
- * even for a prefix only the add declares, or when it resolves to the same term.
+ * The group an add goes in, as the path to it: the one that owns its subject (`owners`),
+ * or null when nothing mentions it. A term matches when it resolves to the same term, or
+ * when it is written the same way, which needs no resolution and so holds even for a
+ * prefix only the add declares.
  */
-export function homeOf(p: PatternOk, s: string, declare: Prefixes): Placed | undefined {
-  const key = termKey(resolveTerm(s, p, declare));
-  const same = (t: Term) => (t.kind !== 'literal' && t.text === s) || termKey(t) === key;
-  return triplesOf(p).find((t) => same(t.triple.s) || same(t.triple.o));
+export function homeOf(p: PatternOk, s: string, declare: Prefixes): Group[] | null {
+  const own = owners(p);
+  const home = own.get(termKey(resolveTerm(s, p, declare)));
+  if (home) return home;
+  for (const { triple } of triplesOf(p))
+    for (const t of [triple.s, triple.o])
+      if (t.kind !== 'literal' && t.text === s) return own.get(termKey(t)) ?? null;
+  return null;
+}
+
+/** The group a new triple goes in: the one an edit names, else its subject's, else the
+ * root. */
+export function targetOf(p: PatternOk, s: string, declare: Prefixes, group?: string): Group[] {
+  if (group === undefined) return homeOf(p, s, declare) ?? [p.root!];
+  const named = groupsOf(p).find((x) => x.key === group);
+  if (!named || named.group.kind === 'union')
+    throw new EditError('The pattern changed. Select the group again');
+  return named.path;
 }
 
 /** The triple whose edge has this id in the drawing of `p`. */
@@ -1176,55 +1643,92 @@ export function signature(s: { text: string }, p: { text: string }, o: { text: s
   return `${s.text} ${p.text} ${o.text}`;
 }
 
+/** The items of `a` beyond those of `b`, counting repeats. */
+export function minus(a: string[], b: string[]): string[] {
+  const left = new Map<string, number>();
+  for (const x of b) left.set(x, (left.get(x) ?? 0) + 1);
+  const out: string[] = [];
+  for (const x of a) {
+    const n = left.get(x) ?? 0;
+    if (n > 0) left.set(x, n - 1);
+    else out.push(x);
+  }
+  return out;
+}
+
+/** The triples of a pattern as `s p o|place`, for comparing two parses. With `exact`, the
+ * place is the key of the group, which tells two branches of a union apart and stays the
+ * same under an edit that adds or removes no group. */
+export function tripleBag(p: PatternOk, exact = false): string[] {
+  const keys = new Map(exact ? groupsOf(p).map((x) => [x.group as Group, x.key]) : []);
+  return triplesOf(p)
+    .map(({ triple: t, path }) => {
+      const at = exact ? (keys.get(last(path)) ?? '') : placeOf(path);
+      return `${signature(t.s, t.p, t.o)}|${at}`;
+    })
+    .sort();
+}
+
+/** The groups inside the root by their places. */
+export const groupBag = (p: PatternOk): string[] =>
+  groupsOf(p)
+    .map((x) => placeOf(x.path))
+    .sort();
+
+/** The key of the group a path ends in, or `''` for the root. */
+export const keyOfPath = (p: PatternOk, path: Group[]): string =>
+  groupsOf(p).find((x) => x.group === last(path))?.key ?? '';
+
 /**
  * Whether the parse after an edit agrees with the edit (R3): after `add` exactly one more
- * triple, with the edit's terms; after `delete` exactly that triple fewer; after
- * `optional` the same triples with that one moved in or out of an OPTIONAL. The pane
- * refuses an edit whose result does not agree.
+ * triple, with the edit's terms, in the group it goes in; after `delete` exactly that
+ * triple fewer; after `optional` the same triples with that one moved in or out of an
+ * OPTIONAL. The pane refuses an edit whose result does not agree.
  */
 export function agrees(before: PatternOk, e: Edit, after: PatternOk): boolean {
-  const bag = (q: PatternOk) => {
-    const m = new Map<string, number>();
-    for (const t of triplesOf(q)) {
-      const k = `${signature(t.triple.s, t.triple.p, t.triple.o)}|${t.path.length > 1}`;
-      m.set(k, (m.get(k) ?? 0) + 1);
-    }
-    return m;
-  };
-  const a = bag(before);
-  const b = bag(after);
-  const diff = (x: Map<string, number>, y: Map<string, number>) => {
-    const out: string[] = [];
-    for (const [k, n] of x) for (let i = y.get(k) ?? 0; i < n; i++) out.push(k);
-    return out;
-  };
-  const added = diff(b, a);
-  const removed = diff(a, b);
   if (e.kind === 'add') {
     const s = e.s.trim();
     const want = signature({ text: s }, { text: e.p.trim() }, { text: e.o.trim() });
-    // on the side of an OPTIONAL its subject's patterns are on (§2.2)
-    const home = homeOf(before, s, declarations(before, e));
-    const optional = !!home && home.path.length > 1;
-    return removed.length === 0 && added.length === 1 && added[0] === `${want}|${optional}`;
+    const target = targetOf(before, s, declarations(before, e), e.group);
+    const a = tripleBag(before, true);
+    const b = tripleBag(after, true);
+    const added = minus(b, a);
+    return (
+      minus(a, b).length === 0 &&
+      added.length === 1 &&
+      added[0] === `${want}|${keyOfPath(before, target)}` &&
+      groupBag(before).join() === groupBag(after).join()
+    );
   }
   const placed = resolveEdit(before, e.edge);
   if (!placed) return false;
+  const a = tripleBag(before);
+  const b = tripleBag(after);
+  const added = minus(b, a);
+  const removed = minus(a, b);
   const sig = signature(placed.triple.s, placed.triple.p, placed.triple.o);
-  const opt = placed.path.length > 1;
-  if (e.kind === 'delete')
-    return added.length === 0 && removed.length === 1 && removed[0] === `${sig}|${opt}`;
+  const place = placeOf(placed.path);
+  if (removed.length !== 1 || removed[0] !== `${sig}|${place}`) return false;
+  const grown = minus(groupBag(after), groupBag(before));
+  if (e.kind === 'delete') return added.length === 0 && grown.length === 0;
+  const optional = isOptional(placed.path);
+  const now = optional
+    ? placeOf(placed.path.slice(0, -1))
+    : place
+      ? `${place}/optional`
+      : 'optional';
   return (
-    removed.length === 1 &&
-    added.length === 1 &&
-    removed[0] === `${sig}|${opt}` &&
-    added[0] === `${sig}|${!opt}`
+    added.length === 1 && added[0] === `${sig}|${now}` && grown.join() === (optional ? '' : now)
   );
 }
 
+/** The nodes and edges of a drawing, as an announcement ends. */
+export const countsOf = (d: Drawing): string =>
+  `${d.nodes.filter((n) => n.kind !== 'chip' && n.kind !== 'group').length} nodes, ${d.edges.filter((x) => x.style !== 'dotted').length} edges`;
+
 /** What an edit is announced as: "Added ?person ex:worksFor ?org, 3 nodes, 2 edges". */
 export function announcement(e: Edit, p: PatternOk, after: Drawing): string {
-  const counts = `${after.nodes.filter((n) => n.kind !== 'chip').length} nodes, ${after.edges.filter((x) => x.style !== 'dotted').length} edges`;
+  const counts = countsOf(after);
   if (e.kind === 'add') return `Added ${e.s.trim()} ${e.p.trim()} ${e.o.trim()}, ${counts}`;
   const t = resolveEdit(p, e.edge)?.triple;
   const words = t ? `${t.s.text} ${t.p.text} ${t.o.text}` : 'the triple';

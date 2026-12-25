@@ -153,10 +153,24 @@ SELECT * WHERE {
     assert_eq!(form.args, ["2000"]);
 }
 
+fn shape(i: &Item) -> String {
+    match i {
+        Item::Triple(_) => "t".to_string(),
+        Item::Filter(f) => format!("f{}", f.form.as_ref().map_or("", |f| f.op.as_str())),
+        Item::Values(_) => "v".to_string(),
+        Item::Group(g) => {
+            let inside: Vec<String> = g.items.iter().map(shape).collect();
+            format!("{}({})", g.kind.name(), inside.join(" "))
+        }
+        Item::Locked(l) => l.kind.clone(),
+    }
+}
+
 #[test]
 fn every_construct_of_the_subset_table() {
     // (query, the kinds of the root's items: a triple `t`, a filter `f` with or
-    // without a form, an optional group `o`, or a locked block's kind)
+    // without a form, `v` for VALUES, a group's kind around its items, or a locked block's
+    // kind)
     let cases: &[(&str, &[&str])] = &[
         ("SELECT * { ?s ?p ?o }", &["t"]),
         ("SELECT * { ?s a <http://x/C> }", &["t"]),
@@ -242,14 +256,14 @@ fn every_construct_of_the_subset_table() {
         ),
         ("SELECT * { ?s ?p ?o FILTER(?o = ?s) }", &["t", "f"]),
         (
-            "SELECT * { ?s ?p ?o FILTER NOT EXISTS { ?o ?p ?s } }",
+            "SELECT * { ?s ?p ?o FILTER EXISTS { ?o ?p ?s } }",
             &["t", "f"],
         ),
         ("SELECT * { ?s ?p ?o FILTER(STRLEN(?o) > 2) }", &["t", "f"]),
         // one level of OPTIONAL with triples and filters
         (
             "SELECT * { ?s ?p ?o OPTIONAL { ?o ?q ?r FILTER(?r > 1) } }",
-            &["t", "o"],
+            &["t", "optional(t f>)"],
         ),
         (
             "SELECT * { ?s ?p ?o OPTIONAL { ?o ?q ?r OPTIONAL { ?r ?x ?y } } }",
@@ -263,20 +277,104 @@ fn every_construct_of_the_subset_table() {
             "SELECT * { ?s ?p ?o OPTIONAL { ?o ?q [] } }",
             &["t", "OPTIONAL"],
         ),
-        // everything else is locked
+        // MINUS and FILTER NOT EXISTS over a basic graph pattern
         (
-            "SELECT * { ?s ?p ?o MINUS { ?s a <http://x/C> } }",
+            "SELECT * { ?s ?p ?o MINUS { ?s a <http://x/C> . ?s ?q ?r } }",
+            &["t", "minus(t t)"],
+        ),
+        (
+            "SELECT * { ?s ?p ?o MINUS { ?s ?q ?r FILTER(?r > 1) } }",
             &["t", "MINUS"],
         ),
-        ("SELECT * { { ?s ?p ?o } UNION { ?o ?p ?s } }", &["UNION"]),
-        ("SELECT * { { ?s ?p ?o } }", &["group"]),
-        ("SELECT * { GRAPH ?g { ?s ?p ?o } }", &["GRAPH"]),
+        (
+            "SELECT * { ?s ?p ?o MINUS { ?s ?q ?r OPTIONAL { ?r ?x ?y } } }",
+            &["t", "MINUS"],
+        ),
+        ("SELECT * { ?s ?p ?o MINUS { ?s ?q [] } }", &["t", "MINUS"]),
+        ("SELECT * { ?s ?p ?o MINUS { } }", &["t", "MINUS"]),
+        (
+            "SELECT * { ?s ?p ?o FILTER NOT EXISTS { ?o ?p ?s } }",
+            &["t", "not-exists(t)"],
+        ),
+        (
+            "SELECT * { ?s ?p ?o FILTER(NOT EXISTS { ?o ?p ?s }) }",
+            &["t", "not-exists(t)"],
+        ),
+        (
+            "SELECT * { ?s ?p ?o FILTER NOT EXISTS { ?o ?p ?s FILTER(?p > 1) } }",
+            &["t", "f"],
+        ),
+        ("SELECT * { ?s ?p ?o FILTER NOT EXISTS { } }", &["t", "f"]),
+        (
+            "SELECT * { ?s ?p ?o FILTER(NOT EXISTS { ?o ?p ?s } && ?o > 1) }",
+            &["t", "f"],
+        ),
+        // UNION and nested groups, one level deep
+        (
+            "SELECT * { { ?s ?p ?o } UNION { ?o ?p ?s } }",
+            &["union(union-branch(t) union-branch(t))"],
+        ),
+        ("SELECT * { { ?s ?p ?o } }", &["union(union-branch(t))"]),
+        (
+            "SELECT * { { ?s ?p ?o BIND(1 AS ?k) } UNION { ?o ?p ?s FILTER(?s > 1) OPTIONAL { ?s ?q ?r } MINUS { ?s a ?c } } UNION { } }",
+            &["union(union-branch(t BIND) union-branch(t f> optional(t) minus(t)) union-branch())"],
+        ),
+        (
+            "SELECT * { { { ?s ?p ?o } UNION { ?o ?p ?s } } UNION { ?s ?p ?o } }",
+            &["union(union-branch(UNION) union-branch(t))"],
+        ),
+        (
+            "SELECT * { { GRAPH ?g { { ?s ?p ?o } UNION { ?o ?p ?s } } } }",
+            &["union(union-branch(graph(UNION)))"],
+        ),
+        (
+            "SELECT * { { ?s ?p ?o } UNION { SELECT ?s { ?s ?p ?o } } }",
+            &["UNION"],
+        ),
+        // GRAPH, one level deep
+        ("SELECT * { GRAPH ?g { ?s ?p ?o } }", &["graph(t)"]),
+        (
+            "SELECT * { GRAPH <http://x/g> { { ?s ?p ?o } UNION { ?o ?p ?s } VALUES ?s { 1 } } }",
+            &["graph(union(union-branch(t) union-branch(t)) v)"],
+        ),
+        (
+            "SELECT * { GRAPH ?g { ?s ?p ?o GRAPH ?h { ?s ?p ?o } } }",
+            &["graph(t GRAPH)"],
+        ),
+        (
+            "SELECT * { GRAPH ?g { SELECT ?s { ?s ?p ?o } } }",
+            &["GRAPH"],
+        ),
+        // the groups an OPTIONAL holds lock it
+        (
+            "SELECT * { ?s ?p ?o OPTIONAL { ?o ?q ?r MINUS { ?r ?x ?y } } }",
+            &["t", "OPTIONAL"],
+        ),
+        (
+            "SELECT * { ?s ?p ?o OPTIONAL { ?o ?q ?r FILTER NOT EXISTS { ?r ?x ?y } } }",
+            &["t", "optional(t f)"],
+        ),
+        (
+            "SELECT * { ?s ?p ?o OPTIONAL { VALUES ?o { 1 } } }",
+            &["t", "OPTIONAL"],
+        ),
+        // inline VALUES of one variable over terms
+        ("SELECT * { VALUES ?x { 1 'a'@en <http://x/a> } }", &["v"]),
+        ("SELECT * { VALUES (?x) { (1) (true) } }", &["v"]),
+        ("SELECT * { VALUES ?x { } }", &["v"]),
+        ("SELECT * { VALUES ?x { 1 UNDEF } }", &["VALUES"]),
+        (
+            "SELECT * { VALUES ?x { <<( <http://a> <http://b> 1 )>> } }",
+            &["VALUES"],
+        ),
+        ("SELECT * { VALUES (?x ?y) { (1 2) } }", &["VALUES"]),
+        ("SELECT * { VALUES () { () } }", &["VALUES"]),
+        // everything else is locked
         (
             "SELECT * { SERVICE <http://x/s> { ?s ?p ?o } }",
             &["SERVICE"],
         ),
         ("SELECT * { BIND(1 AS ?x) }", &["BIND"]),
-        ("SELECT * { VALUES ?x { 1 2 } }", &["VALUES"]),
         ("SELECT * { { SELECT ?s { ?s ?p ?o } } }", &["subquery"]),
         ("SELECT * { SELECT ?s { ?s ?p ?o } }", &["subquery"]),
         (
@@ -286,18 +384,7 @@ fn every_construct_of_the_subset_table() {
     ];
     for (q, want) in cases {
         let p = ok(q);
-        let got: Vec<String> = items(&p)
-            .iter()
-            .map(|i| match i {
-                Item::Triple(_) => "t".to_string(),
-                Item::Filter(f) => format!("f{}", f.form.as_ref().map_or("", |f| f.op.as_str())),
-                Item::Group(g) => {
-                    assert_eq!(g.kind, GroupKind::Optional);
-                    "o".to_string()
-                }
-                Item::Locked(l) => l.kind.clone(),
-            })
-            .collect();
+        let got: Vec<String> = items(&p).iter().map(shape).collect();
         assert_eq!(got, *want, "{q}");
     }
 }
@@ -465,7 +552,7 @@ fn the_strict_check_adds_the_server_parser() {
 
 #[test]
 fn ranges_for_the_edits_of_phase_2() {
-    let q = "PREFIX ex: <http://x/>\nSELECT DISTINCT ?a (COUNT(?b) AS ?n) WHERE {\n  ?a ex:p ?b .\n  FILTER(?b > 1 && ?a != ?b)\n  BIND(?b + 1 AS ?c)\n  VALUES ?v { 1 }\n  MINUS { ?a ex:q ?d }\n}\nORDER BY ?a";
+    let q = "PREFIX ex: <http://x/>\nSELECT DISTINCT ?a (COUNT(?b) AS ?n) WHERE {\n  ?a ex:p ?b .\n  FILTER(?b > 1 && ?a != ?b)\n  BIND(?b + 1 AS ?c)\n  VALUES (?v ?w) { (1 2) }\n  MINUS { ?a ex:q [] }\n}\nORDER BY ?a";
     let p = ok(q);
     assert_eq!(&q[p.query_start..p.query_start + 6], "SELECT");
     let pr = p.projection.as_ref().unwrap();
@@ -503,7 +590,7 @@ fn ranges_for_the_edits_of_phase_2() {
         _ => panic!(),
     };
     assert_eq!(binds(2), ["c"]);
-    assert_eq!(binds(3), ["v"]);
+    assert_eq!(binds(3), ["v", "w"]);
     assert!(binds(4).is_empty());
     let Item::Locked(b) = &its[2] else { panic!() };
     assert_eq!(b.var_refs.len(), 2);
@@ -518,6 +605,82 @@ fn unicode_ranges_are_bytes() {
     let ts = triples(items(&p));
     assert_eq!(at(q, &ts[0].o.range), "\"é😀\"");
     assert_eq!(at(q, &ts[1].o.range), "?o");
+}
+
+fn group_at(items: &[Item], i: usize) -> &Group {
+    match &items[i] {
+        Item::Group(g) => g,
+        other => panic!("not a group: {other:?}"),
+    }
+}
+
+#[test]
+fn ranges_for_the_edits_of_phase_3() {
+    let q = "PREFIX ex: <http://x/>\nSELECT * {\n  { ?a ex:p ?b } # one\n  UNION { ?a ex:q ?b . } .\n  GRAPH ex:g { ?a ex:r ?c }\n  FILTER(NOT EXISTS { ?a ex:s ?d }) .\n  VALUES (?a) { (ex:x) ( \"é\"@en ) } .\n  VALUES $b { 1 ex:y }\n}";
+    let p = ok(q);
+    let its = items(&p);
+    let union = group_at(its, 0);
+    assert_eq!(union.kind, GroupKind::Union);
+    assert_eq!(
+        at(q, &union.range),
+        "{ ?a ex:p ?b } # one\n  UNION { ?a ex:q ?b . }"
+    );
+    assert_eq!(union.inner, union.range);
+    assert!(union.dot.is_some());
+    let (one, two) = (group_at(&union.items, 0), group_at(&union.items, 1));
+    assert_eq!(at(q, &one.range), "{ ?a ex:p ?b }");
+    assert!(one.keyword.is_none());
+    assert_eq!(at(q, &two.range), "{ ?a ex:q ?b . }");
+    assert_eq!(at(q, &two.inner), " ?a ex:q ?b . ");
+    assert_eq!(at(q, two.keyword.as_ref().unwrap()), "UNION");
+    let graph = group_at(its, 1);
+    assert_eq!(at(q, &graph.range), "GRAPH ex:g { ?a ex:r ?c }");
+    let name = graph.graph.as_ref().unwrap();
+    assert_eq!(
+        (at(q, &name.range), name.value.as_str()),
+        ("ex:g".into(), "http://x/g")
+    );
+    let not = group_at(its, 2);
+    assert_eq!(at(q, &not.range), "FILTER(NOT EXISTS { ?a ex:s ?d })");
+    assert_eq!(at(q, &not.inner), " ?a ex:s ?d ");
+    assert!(not.dot.is_some());
+    let values = |i: usize| match &its[i] {
+        Item::Values(v) => v,
+        other => panic!("{other:?}"),
+    };
+    let v = values(3);
+    assert_eq!((v.var.as_str(), v.rows), ("a", true));
+    assert_eq!(v.terms[0].value, "http://x/x");
+    assert_eq!(at(q, &v.terms[1].range), "( \"é\"@en )");
+    assert_eq!(v.terms[1].text, "\"é\"@en");
+    assert_eq!(at(q, &v.inner), " (ex:x) ( \"é\"@en ) ");
+    assert!(v.dot.is_some());
+    let v = values(4);
+    assert_eq!((at(q, &v.var_range).as_str(), v.rows), ("$b", false));
+    assert_eq!(at(q, &v.terms[1].range), "ex:y");
+    // the statements of every group are numbered apart
+    let mut stmts = Vec::new();
+    fn walk(items: &[Item], out: &mut Vec<usize>) {
+        for i in items {
+            match i {
+                Item::Triple(t) => out.push(t.stmt),
+                Item::Group(g) => walk(&g.items, out),
+                _ => {}
+            }
+        }
+    }
+    walk(its, &mut stmts);
+    assert_eq!(stmts, [0, 1, 2, 3]);
+}
+
+#[test]
+fn values_beyond_the_cap_are_locked() {
+    use sparkles_fmt::pattern::MAX_VALUES;
+    let q = |n: usize| format!("SELECT * {{ VALUES ?x {{ {}}} }}", "1 ".repeat(n));
+    assert!(
+        matches!(&items(&ok(&q(MAX_VALUES)))[0], Item::Values(v) if v.terms.len() == MAX_VALUES)
+    );
+    assert!(matches!(&items(&ok(&q(MAX_VALUES + 1)))[0], Item::Locked(l) if l.kind == "VALUES"));
 }
 
 // ------------------------------------------------------------ the corpus (A3) ------
@@ -578,20 +741,40 @@ fn group(name: &str, text: &str, sig: &[(usize, usize, TokenKind)], g: &Group) {
             }
             Item::Filter(f) => assert_eq!(&text[f.range.clone()], f.text, "{name}"),
             Item::Group(inner) => group(name, text, sig, inner),
+            Item::Values(v) => {
+                assert_eq!(&text[v.range.clone()], v.text, "{name}");
+                assert_eq!(&text[v.var_range.clone()][1..], v.var, "{name}");
+                for t in &v.terms {
+                    assert!(
+                        v.inner.start <= t.range.start && t.range.end <= v.inner.end,
+                        "{name}"
+                    );
+                    assert!(text[t.range.clone()].contains(&t.text), "{name}");
+                }
+            }
             Item::Locked(l) => assert_eq!(&text[l.range.clone()], l.text, "{name}"),
         }
         assert!(r.start >= end, "{name}: items overlap at {r:?}");
         end = r.end;
         covered.push((r.start, r.end));
     }
-    // every significant token between the braces is in one item, or is a `.`
+    // every significant token between the braces is in one item, or is a `.`, or the
+    // `UNION` between two branches
+    let keywords: Vec<usize> = g
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Group(b) => b.keyword.as_ref().map(|k| k.start),
+            _ => None,
+        })
+        .collect();
     for &(s, e, k) in sig
         .iter()
         .filter(|(s, _, _)| *s >= g.inner.start && *s < g.inner.end)
     {
         let inside = covered.iter().any(|&(a, b)| a <= s && e <= b);
         assert!(
-            inside || k == TokenKind::Dot,
+            inside || k == TokenKind::Dot || keywords.contains(&s),
             "{name}: token {:?} at {s} is in no item",
             &text[s..e]
         );
@@ -617,7 +800,7 @@ fn a3_every_positive_query_has_a_pattern() {
                     Item::Locked(_) => *l += 1,
                     Item::Triple(_) => *t += 1,
                     Item::Group(g) => count(&g.items, l, t),
-                    Item::Filter(_) => {}
+                    Item::Filter(_) | Item::Values(_) => {}
                 }
             }
         }

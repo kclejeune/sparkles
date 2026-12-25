@@ -251,7 +251,7 @@ describe.skipIf(!existsSync(built))('matching a plan with the pattern', async ()
       node('IndexScan', 5, 5, { patterns: [{ ...pat('?p', 'name', '?n'), graph: `<${EX}g>` }] }),
     ]);
     const o = overlay(a, d, plan, true);
-    // a pattern inside GRAPH draws no edge, so it is listed with its graph
+    // a pattern inside GRAPH is not the triple outside it, so it is listed with its graph
     expect(o.unmatched.map((u) => [u.pattern.p, u.pattern.graph])).toEqual([
       [`<${EX}rewritten>`, undefined],
       [`<${EX}name>`, `<${EX}g>`],
@@ -259,15 +259,57 @@ describe.skipIf(!existsSync(built))('matching a plan with the pattern', async ()
     expect(o.edges.get(edge(d, 'ex:name'))!.est).toBe(10);
   });
 
-  it('lists the patterns of a GRAPH block, which draws no edges', () => {
-    const a = ok(`${P}SELECT * WHERE { GRAPH ?g { ?s ex:p ?o OPTIONAL { ?s ex:q ?v } } }`);
+  it('matches the patterns of a GRAPH by its name, counted apart from the others', () => {
+    const a = ok(
+      `${P}SELECT * WHERE { ?s ex:p ?o . GRAPH ?g { ?s ex:p ?o OPTIONAL { ?s ex:q ?v } } GRAPH ex:g { ?s ex:p ?o } }`,
+    );
     const d = drawing(a);
-    const plan = node('OptionalJoin', 1, 1, { joinVars: ['s', 'g'] }, [
-      node('IndexScan', 5, 5, { patterns: [{ ...pat('?s', 'p', '?o'), graph: '?g' }] }),
-      node('IndexScan', 6, 6, { patterns: [{ ...pat('?s', 'q', '?v'), graph: '?g' }] }),
+    const at = (p: string, o: string, graph: string) => ({ ...pat('?s', p, o), graph });
+    const plan = node('Join', 1, 1, {}, [
+      node('IndexScan', 4, 4, { patterns: [pat('?s', 'p', '?o')] }),
+      node('IndexScan', 5, 5, { patterns: [at('p', '?o', '?g')] }),
+      node('IndexScan', 6, 6, { patterns: [at('q', '?v', '?g')] }),
+      node('IndexScan', 7, 7, { patterns: [at('p', '?o', `<${EX}g>`)] }),
+      node('IndexScan', 8, 8, { patterns: [at('p', '?o', '?other')] }),
     ]);
     const o = overlay(a, d, plan, true);
-    expect(o.unmatched.map((u) => u.pattern.p)).toEqual([`<${EX}p>`, `<${EX}q>`]);
+    const drawn = d.edges
+      .filter((e) => e.triple)
+      .map((e) => [e.group?.label, e.label, o.edges.get(e.id)?.est]);
+    expect(drawn).toEqual([
+      [undefined, 'ex:p', 4],
+      ['GRAPH ?g', 'ex:p', 5],
+      ['GRAPH ?g', 'ex:q', 6],
+      ['GRAPH ex:g', 'ex:p', 7],
+    ]);
+    expect(o.unmatched.map((u) => u.pattern.graph)).toEqual(['?other']);
+  });
+
+  it('counts the patterns of a NOT EXISTS after the rest of its group', () => {
+    const a = ok(`${P}SELECT * WHERE { ?s ex:q ?t FILTER NOT EXISTS { ?s ex:p ?o } ?s ex:p ?o . }`);
+    const d = drawing(a);
+    const plan = node('Filter', 9, 9, { filterVars: ['s', 'o'] }, [
+      node('IndexScan', 4, 4, { patterns: [pat('?s', 'p', '?o', 0)] }),
+      node('IndexScan', 5, 5, { patterns: [pat('?s', 'p', '?o', 1)] }),
+    ]);
+    const o = overlay(a, d, plan, true);
+    const est = (inside: boolean) =>
+      o.edges.get(d.edges.find((e) => e.label === 'ex:p' && !!e.group === inside)!.id)!.est;
+    expect([est(false), est(true)]).toEqual([4, 5]);
+    // its handle takes the filter's numbers
+    expect(o.filters.get('g:not-exists:0')).toMatchObject({ reached: 9, passed: 9 });
+  });
+
+  it('gives the only MINUS and the only UNION their operators', () => {
+    const a = ok(`${P}SELECT * WHERE { { ?s ex:p ?o } UNION { ?s ex:q ?o } MINUS { ?s ex:r ?o } }`);
+    const plan = node('Minus', 3, 3, {}, [node('Union', 7, 7)]);
+    const o = overlay(a, drawing(a), plan, true);
+    expect([...o.locked].map(([id, n]) => [id, n.est])).toEqual([
+      ['g:union-branch:0', 7],
+      ['g:minus:0', 3],
+    ]);
+    const two = ok(`${P}SELECT * WHERE { ?s ex:p ?o MINUS { ?s ex:q ?o } MINUS { ?s ex:r ?o } }`);
+    expect(overlay(two, drawing(two), plan, true).locked.size).toBe(0);
   });
 
   it('matches an inverse of a modified path with its ends swapped', () => {

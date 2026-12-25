@@ -15,12 +15,14 @@ import { planOf, type CursorPlan, type PlanNode } from './api';
 import { fmtCompact, fmtInt, fmtMs } from './format';
 import {
   filtersOf,
+  groupsOf,
   hash,
   normalized,
   resolveIri,
   termKey,
   triplesOf,
   type Drawing,
+  type Group,
   type PathExpr,
   type PatternOk,
   type Placed,
@@ -307,7 +309,7 @@ const numbers = (op: Op, executed: boolean): Numbers => ({
 
 const keyOf = (p: PlanPattern) => `${p.s} ${p.p} ${p.o}`;
 
-/** The operator that evaluates a locked block of each kind (U04 §11.2). */
+/** The operator that evaluates a locked block or a group of each kind (U04 §11.2). */
 const LOCKED_OPERATOR: Record<string, string> = {
   BIND: 'Bind',
   MINUS: 'Minus',
@@ -319,6 +321,32 @@ const LOCKED_OPERATOR: Record<string, string> = {
   SEMIJOIN: 'SemiJoin',
   ANTIJOIN: 'AntiJoin',
 };
+
+/** The triples in the order the server counts equal patterns in: text order, with those of
+ * a `FILTER NOT EXISTS` after the rest of its group, as the algebra holds them. */
+function planOrder(a: PatternOk): Placed[] {
+  const place = new Map(triplesOf(a).map((t) => [t.triple, t]));
+  const out: Placed[] = [];
+  const into = (g: Group) => {
+    for (const last of [false, true])
+      for (const item of g.items) {
+        if (last !== (item.type === 'group' && item.kind === 'not-exists')) continue;
+        if (item.type === 'triple') out.push(place.get(item)!);
+        else if (item.type === 'group') into(item);
+      }
+  };
+  if (a.root) into(a.root);
+  return out;
+}
+
+/** The variables a `NOT EXISTS` mentions. */
+function varsIn(g: Group): string[] {
+  const out = new Set<string>();
+  for (const item of g.items)
+    if (item.type === 'triple')
+      for (const t of [item.s, item.p, item.o]) if (t.kind === 'var') out.add(t.value);
+  return [...out];
+}
 
 /** The plan's numbers matched with a drawing of the same query text. */
 export function overlay(
@@ -332,8 +360,7 @@ export function overlay(
   const byPattern = new Map<string, { op: Op; pattern: PlanPattern }[]>();
   for (const op of ops)
     for (const pattern of op.node.patterns ?? []) {
-      // a pattern inside GRAPH is in a locked block, which draws no edge for it: its key
-      // names the graph so that it never matches, and it is listed with the unmatched
+      // a pattern inside GRAPH matches the triples of a GRAPH of that name alone
       const g = pattern.graph ? ` @${pattern.graph}` : '';
       const k = `${keyOf(pattern)}${g} #${pattern.occurrence}`;
       const list = byPattern.get(k) ?? [];
@@ -346,11 +373,14 @@ export function overlay(
   const opsOfTriple = new Map<string, Op[]>();
   const placeOf = (t: Triple) => `${t.stmt}:${t.entry}:${t.object}`;
   const seen = new Map<string, number>();
-  for (const t of triplesOf(a)) {
+  for (const t of planOrder(a)) {
     const steps = stepsOf(t, a);
     if (!steps) continue;
+    const graph = t.path.findLast((g) => g.graph)?.graph;
+    const at = graph ? ` @${termNt(graph, a)}` : '';
     const found: Op[] = [];
-    for (const step of steps) {
+    for (const s of steps) {
+      const step = `${s}${at}`;
       const n = seen.get(step) ?? 0;
       seen.set(step, n + 1);
       const k = `${step} #${n}`;
@@ -404,6 +434,9 @@ export function overlay(
     if (!filter.vars.length || group.range.from !== a.root?.range.from) continue;
     chips.push({ key: `f:${fh}:${fn}`, vars: filter.vars });
   }
+  // a NOT EXISTS of the root group is a filter too, drawn as a handle
+  for (const { key, group, path } of groupsOf(a))
+    if (group.kind === 'not-exists' && path.length === 2) chips.push({ key, vars: varsIn(group) });
   const reserved = new Set(chips.map((c) => varsKey(c.vars)));
   const used = new Set<Op>();
   const chosen = new Map<string, Op>();
@@ -458,14 +491,22 @@ export function overlay(
       vars: op.node.joinVars!,
       drawnVars: op.node.joinVars!.filter((v) => varIds.has(`v:${v}`)),
     }));
-  // a locked block maps to one operator when it is the only block of its kind and the
-  // plan has one operator of the matching name
+  // a locked block, a MINUS or a UNION maps to one operator when it is the only one of its
+  // kind and the plan has one operator of the matching name
   const locked = new Map<string, Numbers>();
-  const blocks = d.nodes.filter((n) => n.kind === 'locked' && n.locked);
+  const blocks: { id: string; kind: string }[] = d.nodes.flatMap((n) =>
+    n.kind === 'locked' && n.locked ? [{ id: n.id, kind: n.locked.kind }] : [],
+  );
+  const handles = groupsOf(a);
+  for (const { key, group } of handles)
+    if (group.kind === 'minus') blocks.push({ id: key, kind: 'MINUS' });
+    else if (group.kind === 'union' && group.items.length > 1)
+      // the handle of its first branch stands for the union
+      blocks.push({ id: handles.find((x) => x.group === group.items[0])!.key, kind: 'UNION' });
   for (const n of blocks) {
-    const name = LOCKED_OPERATOR[n.locked!.kind];
+    const name = LOCKED_OPERATOR[n.kind];
     if (!name) continue;
-    if (blocks.filter((b) => b.locked!.kind === n.locked!.kind).length !== 1) continue;
+    if (blocks.filter((b) => b.kind === n.kind).length !== 1) continue;
     const named = ops.filter((o) => o.node.operator === name);
     if (named.length === 1) locked.set(n.id, numbers(named[0], executed));
   }

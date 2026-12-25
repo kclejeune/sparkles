@@ -310,16 +310,19 @@ export function brushRefusal(p: PatternOk, v: string, parse?: Parse): string | n
 
 /**
  * Whether a triple of the group, or of a plain group nested in it, binds `v` in every row.
- * A locked block such as an `OPTIONAL`, a subquery, `BIND` or `VALUES` may leave its
- * variables unbound in some rows, where the brush's triple would bind them to other
- * entities, so only triples count. A nested plain group is a locked block of kind
- * `group`, whose text `parse` reads again to find its triples.
+ * An `OPTIONAL`, a subquery, `BIND` or `VALUES` may leave its variables unbound in some
+ * rows, where the brush's triple would bind them to other entities, and a `UNION`, a
+ * `GRAPH` or a `MINUS` changes what the counts are of, so only triples count. A plain group
+ * inside another is a locked block of kind `group`, whose text `parse` reads again to find
+ * its triples.
  */
 function bindsAlways(g: Group, v: string, parse?: Parse, depth = 0): boolean {
   return g.items.some((it) => {
     if (it.type === 'triple')
       return [it.s, it.p, it.o].some((t) => t.kind === 'var' && t.value === v);
-    if (it.type === 'group' && it.kind === 'group') return bindsAlways(it, v, parse, depth);
+    // a nested plain group is a union of one branch
+    if (it.type === 'group' && it.kind === 'union' && it.items.length === 1)
+      return bindsAlways(it.items[0] as Group, v, parse, depth);
     if (it.type === 'locked' && it.kind === 'group' && parse && depth < 8) {
       if (!(it.binds ?? it.vars).includes(v)) return false;
       const a = parse(`SELECT * WHERE ${it.text}`);

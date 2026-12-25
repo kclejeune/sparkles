@@ -34,6 +34,8 @@
   // Phase 2 adds the edits of §2.2. **+ Node** puts a waiting node on the canvas, which
   // only the pane holds until an edge uses it, since SPARQL has no free variables.
   // **+ Edge** writes a triple, with `?x a C` first when an end is a waiting class node.
+  // Phase 3 adds the groups. A GRAPH, a branch of a UNION, a MINUS and a NOT EXISTS each have
+  // a handle, a node that names the group and whose panel holds its edits.
   // The panel of an element holds its edits, and the strip under the canvas holds the
   // projection, DISTINCT, LIMIT, OFFSET and **Count matches**.
   import { onDestroy, onMount, tick, untrack } from 'svelte';
@@ -57,14 +59,22 @@
     applyChanges,
     checkTerm,
     compact,
+    countsOf,
     describe,
     effectivePrefixes,
     drawing as drawingOf,
     EditError,
+    groupLabel,
+    groupsOf,
+    isOptional,
+    keyOfPath,
     lockedOf,
     MAX_TEXT,
     missingPrefixes,
+    negated,
     overCaps,
+    placeOf,
+    prefixesIn,
     RDF_TYPE,
     renamed,
     resolveTerm,
@@ -72,6 +82,7 @@
     termKey,
     textOrder,
     triplesOf,
+    valuesOf,
     type Change,
     type Drawing,
     type PatternAnswer,
@@ -97,6 +108,7 @@
     unboundUses,
     type AnyEdit,
     type Phase2Edit,
+    type Phase3Edit,
     type Words,
   } from '$lib/pattern-edits';
   import { kept, type Layout } from '$lib/pattern-layout';
@@ -218,6 +230,9 @@
   let edgeP = $state('');
   let edgeO = $state('');
   let edgeError = $state<string | null>(null);
+  /** the group the form's edge goes in, or the union it adds a branch to, when it was opened
+   * from a handle */
+  let edgeIn = $state<{ group: string; branch: boolean; label: string } | null>(null);
   // the node form
   let nodeOpen = $state(false);
   let nodeText = $state('');
@@ -524,6 +539,19 @@
       // a variable renamed in the editor keeps its place, with its literals
       for (const [from, to] of renamed(drawn, next) ?? []) layouts.rename(tab, from, to);
     }
+    // the key of a group counts the groups before it, so another group may take it over
+    const moved = !!answer && groupShape(answer) !== groupShape(a);
+    if (moved && edgeIn) {
+      closeForms();
+      live = 'The pattern changed. Select the group again';
+    }
+    if (
+      selected &&
+      'node' in selected &&
+      ((moved && selected.node.kind === 'group') ||
+        (selected.node.kind === 'values' && valuesShape(answer) !== valuesShape(a)))
+    )
+      selected = null;
     // the open panel follows its element by id, or closes when it is gone
     if (selected) {
       const id = 'node' in selected ? selected.node.id : selected.edge.id;
@@ -542,6 +570,18 @@
     drawnText = text;
     timing = { parseMs, drawMs: performance.now() - t0 };
   }
+
+  /** The groups of a pattern in text order, as far as their keys depend on them. */
+  const groupShape = (p: PatternOk) =>
+    groupsOf(p)
+      .map((x) => placeOf(x.path))
+      .join('\n');
+  const valuesShape = (p: PatternOk | null) =>
+    p
+      ? valuesOf(p)
+          .map((x) => `${x.key} ${placeOf(x.path)}`)
+          .join('\n')
+      : '';
 
   async function parse(raw: string) {
     const mine = ++seq;
@@ -616,31 +656,31 @@
 
   /** The edge or node an edit names, which must still be there after typing. */
   function named(e: AnyEdit): { edge?: string; node?: string } {
-    if (e.kind === 'delete' || e.kind === 'optional' || e.kind === 'predicate')
-      return { edge: e.edge };
+    if ('edge' in e) return { edge: e.edge };
     if (e.kind === 'delete-node') return { node: e.node };
     return {};
   }
 
-  /** What a filter's or a locked block's key names in a pattern: its text and where it
-   * sits, so a key that typing moved onto another copy is noticed. */
+  /** What the key of a filter, a group, a VALUES or a locked block names in a pattern: its
+   * text and where it sits, so a key that typing moved onto another copy is noticed. */
   function keyed(p: PatternOk, e: AnyEdit): string | null | undefined {
     if (e.kind === 'filter-edit' || e.kind === 'filter-delete') {
       const f = filterKeys(p).find((x) => x.key === e.filter);
       if (!f) return null;
-      const depth = triplesOf(p).find((t) => t.path.at(-1) === f.group)?.path.length ?? 1;
-      return `${f.filter.text}|${f.group.kind}|${depth}`;
+      return `${f.filter.text}|${f.group.kind}|${keyOfPath(p, f.path)}`;
     }
+    if ('group' in e && e.group !== undefined) {
+      const g = groupsOf(p).find((x) => x.key === e.group);
+      return g ? `${groupLabel(g.path)}|${groupShape(p)}` : null;
+    }
+    if (e.kind === 'values-edit' || e.kind === 'values-delete')
+      return valuesOf(p).find((x) => x.key === e.values)?.values.text ?? null;
     if (e.kind === 'delete-locked') {
       const b = lockedBlocks(p).find((x) => x.key === e.block);
       return b ? `${b.block.text}|${b.block.range.from - (p.root?.range.from ?? 0)}` : null;
     }
     return undefined;
   }
-
-  /** The nodes and edges of a drawing, as an announcement ends. */
-  const counts = (d: Drawing) =>
-    `${d.nodes.filter((n) => n.kind !== 'chip').length} nodes, ${d.edges.filter((x) => x.style !== 'dotted').length} edges`;
 
   /** Make an edit: the changes go to the editor, which the pane then redraws from. */
   function apply(e: AnyEdit, refuse: (why: string) => void = (why) => (live = why)): boolean {
@@ -702,7 +742,7 @@
     live =
       e.kind === 'add' || e.kind === 'delete' || e.kind === 'optional'
         ? announcement(e, before, after)
-        : `${describeEdit(e as Phase2Edit)}, ${counts(after)}`;
+        : `${describeEdit(e as Phase2Edit | Phase3Edit)}, ${countsOf(after)}`;
     selected = null;
     intent = null;
     return true;
@@ -815,6 +855,7 @@
   function closeForms() {
     edgeOpen = nodeOpen = false;
     edgeError = nodeError = null;
+    edgeIn = null;
     tapEdge = null;
   }
 
@@ -825,6 +866,14 @@
     nodeClass = false;
     await tick();
     root?.querySelector<HTMLInputElement>('input[name="pattern-node"]')?.focus();
+  }
+
+  /** Open the edge form for a group, or for another branch of the union it belongs to. */
+  function openEdgeIn(group: string, branch: boolean) {
+    const g = answer && groupsOf(answer).find((x) => x.key === group);
+    if (!g) return;
+    void openEdge();
+    edgeIn = { group, branch, label: groupLabel(g.path) };
   }
 
   /** Open the edge form, from a node when one is given, to one when given too. */
@@ -914,14 +963,20 @@
     }
     const words = triples.flatMap((x) => [x.s, x.p, x.o]);
     const declare = answer ? missingPrefixes(words, answer, prefixes) : [];
-    const e: AnyEdit =
-      triples.length === 1
-        ? { kind: 'add', s, p, o, ...(declare.length ? { declare } : {}) }
-        : { kind: 'add-many', triples, ...(declare.length ? { declare } : {}) };
+    const extra = {
+      ...(declare.length ? { declare } : {}),
+      ...(edgeIn ? { group: edgeIn.group } : {}),
+    };
+    const e: AnyEdit = edgeIn?.branch
+      ? { kind: 'branch', triples, ...extra, group: edgeIn.group }
+      : triples.length === 1
+        ? { kind: 'add', s, p, o, ...extra }
+        : { kind: 'add-many', triples, ...extra };
     if (apply(e, fail)) {
       // the ends are written now, so they wait no longer, even before the redraw
       waiting = waiting.filter((w) => w.text !== s && w.text !== o);
       edgeOpen = false;
+      edgeIn = null;
       edgeError = null;
       edgeS = edgeP = edgeO = '';
       void tick().then(() => canvas?.focus());
@@ -934,11 +989,17 @@
   function withDeclare(e: AnyEdit): AnyEdit {
     if (!answer) return e;
     const terms =
-      e.kind === 'predicate'
+      e.kind === 'predicate' || e.kind === 'alternative'
         ? pathPrefixes(e.p)
         : e.kind === 'filter-add' || e.kind === 'filter-edit'
           ? pathPrefixes(e.expr)
-          : [];
+          : 'graph' in e
+            ? prefixesIn(e.graph.trim())
+            : e.kind === 'values-add'
+              ? e.terms.flatMap((t) => prefixesIn(t.trim()))
+              : 'add' in e
+                ? e.add.flatMap((t) => prefixesIn(t.trim()))
+                : [];
     const declared = new Set(answer.prologue.prefixes.map((x) => x.prefix));
     const declare = [...new Set(terms)]
       .filter((x) => !declared.has(x) && prefixes[x])
@@ -1171,6 +1232,12 @@
           node.locked.text,
           node.kind === 'chip',
         );
+      } else if (node?.kind === 'group') {
+        e.preventDefault();
+        apply({ kind: 'delete-group', group: node.id });
+      } else if (node?.kind === 'values') {
+        e.preventDefault();
+        apply({ kind: 'values-delete', values: node.id });
       } else if (
         node &&
         (node.kind === 'var' || node.kind === 'iri' || node.kind === 'bnode') &&
@@ -1187,7 +1254,8 @@
       void openNode();
     } else if (k === 'e') {
       e.preventDefault();
-      void openEdge(node && ends.some((x) => x.id === node.id) ? node.id : undefined);
+      if (node?.kind === 'group') openEdgeIn(node.id, false);
+      else void openEdge(node && ends.some((x) => x.id === node.id) ? node.id : undefined);
     } else if (k === 'f' && node?.kind === 'var' && !node.fromLocked && !node.waiting) {
       e.preventDefault();
       selected = { node };
@@ -1430,6 +1498,9 @@
   {#if edgeOpen && canEdit}
     <form class="add" class:full={phone} onsubmit={addEdge} aria-label="Add an edge">
       {#if phone}<strong class="formtitle">New edge</strong>{/if}
+      {#if edgeIn}
+        <span class="where">{edgeIn.branch ? 'In a new branch' : `In ${edgeIn.label}`}</span>
+      {/if}
       <PatternPicker
         label="From"
         name="pattern-s"
@@ -1620,6 +1691,7 @@
               onedit={(e) => apply(withDeclare(e))}
               onrename={rename}
               onedge={(id) => openEdge(id)}
+              onedgein={openEdgeIn}
               ondeletelocked={deleteLocked}
               onremovewaiting={removeWaiting}
               onclose={() => {
@@ -1644,9 +1716,11 @@
             >
               <span class="desc">{describe(row, shown)}{said ? `, ${said}` : ''}</span>
               {#if triple && canEdit}
-                <button class="btn sm" onclick={() => apply({ kind: 'optional', edge })}
-                  >{triple.path.length > 1 ? 'Required' : 'Optional'}</button
-                >
+                {#if !negated(triple.path)}
+                  <button class="btn sm" onclick={() => apply({ kind: 'optional', edge })}
+                    >{isOptional(triple.path) ? 'Required' : 'Optional'}</button
+                  >
+                {/if}
                 <button
                   class="btn sm danger"
                   aria-label="Delete {triple.triple.s.text} {triple.triple.p.text} {triple.triple.o
@@ -1758,6 +1832,11 @@
     min-width: 0;
     font-family: var(--font-mono);
     font-size: 12px;
+  }
+  .add .where {
+    flex-basis: 100%;
+    font-size: 12px;
+    color: var(--text-2);
   }
   .add .err {
     flex-basis: 100%;

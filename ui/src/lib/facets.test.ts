@@ -28,7 +28,7 @@ import {
   yearOf,
   type Brush,
 } from './facets';
-import { applyChanges, filtersOf, lockedOf, triplesOf, type PatternAnswer } from './pattern';
+import { applyChanges, filtersOf, triplesOf, valuesOf, type PatternAnswer } from './pattern';
 import type { AnyEdit } from './pattern-edits';
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
@@ -342,7 +342,7 @@ SELECT ?s WHERE {
       'WHERE {\n  VALUES ?person { <http://ex/a> <http://ex/b> }\n  ?person a ex:Person',
     );
     const p = ok(out);
-    expect(lockedOf(p).some((b) => b.text.startsWith('VALUES ?person'))).toBe(true);
+    expect(valuesOf(p).map((v) => v.values.var)).toEqual(['person']);
     // a long selection breaks into lines
     const many = Array.from({ length: 14 }, (_, i) => `<http://ex/p${i}>`);
     const long = applyChanges(

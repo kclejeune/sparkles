@@ -101,6 +101,11 @@ const QUERIES: &[(&str, &str)] = &[
         "literal-renamed",
         "SELECT * { ?someone <http://name> \"Ana\" ; <http://knows> ?other }",
     ),
+    // the constructs of Phase 3
+    (
+        "phase3",
+        "PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  VALUES ?p { ex:a ex:b }\n  ?p a ex:Person ; ex:name ?name .\n  { ?p ex:worksFor ?o } UNION { ?p ex:owns ?o . ?o ex:size ?z }\n  GRAPH ?g { ?o ex:source ?doc }\n  MINUS { ?p ex:status \"left\" }\n  FILTER NOT EXISTS { ?p ex:blocks ?q }\n}\n",
+    ),
 ];
 
 #[test]
