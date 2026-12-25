@@ -15,7 +15,7 @@ use sparkles::store::StoreOptions;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(clap::Subcommand)]
 pub enum AlgoCmd {
@@ -59,8 +59,9 @@ pub struct RunArgs {
     /// Output format: text, json, xml, csv or tsv
     #[arg(long, default_value = "text")]
     format: String,
-    #[arg(long)]
-    timeout: Option<f64>,
+    /// Stop after this many seconds
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    timeout: Option<Duration>,
     /// Write the results to this graph in batched commits
     #[arg(long, value_name = "IRI")]
     write_graph: Option<String>,
@@ -112,8 +113,9 @@ pub struct ExportArgs {
     /// Read a past state: a commit number, a time or snapshot:NAME
     #[arg(long)]
     at: Option<String>,
-    #[arg(long)]
-    timeout: Option<f64>,
+    /// Stop after this many seconds
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    timeout: Option<Duration>,
 }
 
 #[derive(clap::Subcommand)]
@@ -269,35 +271,43 @@ fn export_request(a: &ExportArgs) -> ExportRequest {
     }
 }
 
-/// Write both tables of a projection to files, each replaced as a whole, and print what
+/// The value of `--timeout`.
+fn seconds(text: &str) -> Result<Duration, String> {
+    text.parse()
+        .ok()
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .filter(|&timeout| Instant::now().checked_add(timeout).is_some())
+        .ok_or_else(|| "expected a finite, representable number of nonnegative seconds".into())
+}
+
+/// Write both tables of a projection to files, which are replaced together, and print what
 /// they hold.
 fn export(a: &ExportArgs, opts: StoreOptions, out: &mut impl Write) -> Result<()> {
     let at: Option<At> = a.at.as_deref().map(str::parse).transpose()?;
     let ds = open_dataset(&a.loc, opts)?;
     let qopts = QueryOptions {
-        timeout: a.timeout.map(Duration::from_secs_f64),
+        timeout: a.timeout,
         ..Default::default()
     };
+    let mut qopts = ds.with_query_defaults(&qopts).into_owned();
     let snapshot = match &at {
         None => ds.snapshot(),
-        Some(at) => ds.store().snapshot_at(at, &Default::default())?.0,
+        // reading the past state takes from the timeout and the budgets of the export
+        Some(at) => ds.store().snapshot_for_read(None, at, &mut qopts)?.0,
     };
-    let export = ds.algorithms().export_of(
-        snapshot,
-        &export_request(a),
-        &ds.with_query_defaults(&qopts),
-    )?;
+    let export = ds
+        .algorithms()
+        .export_of(snapshot, &export_request(a), &qopts)?;
     std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
-    for table in ExportTable::ALL {
-        let path = a.out.join(format!("{}.arrows", table.name()));
-        sparkles::fsutil::write_atomic_with(&path, |file| {
-            export
-                .write_ipc(table, file)
-                .map(|_| ())
-                .map_err(std::io::Error::other)
-        })
-        .with_context(|| format!("writing {}", path.display()))?;
-    }
+    let names = ExportTable::ALL.map(|table| format!("{}.arrows", table.name()));
+    let names = names.each_ref().map(String::as_str);
+    sparkles::fsutil::replace_together(&a.out, &names, |i, file| {
+        export
+            .write_ipc(ExportTable::ALL[i], file)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    })
+    .with_context(|| format!("writing the tables to {}", a.out.display()))?;
     serde_json::to_writer_pretty(&mut *out, export.info())?;
     writeln!(out)?;
     Ok(())
@@ -310,7 +320,7 @@ pub fn run(cmd: AlgoCmd, opts: StoreOptions) -> Result<()> {
             let req = request(&a)?;
             let ds = open_dataset(&a.loc, opts)?;
             let qopts = QueryOptions {
-                timeout: a.timeout.map(Duration::from_secs_f64),
+                timeout: a.timeout,
                 ..Default::default()
             };
             let algo = ds.algorithms();

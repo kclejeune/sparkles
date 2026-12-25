@@ -70,3 +70,101 @@ fn export_writes_both_tables() {
     // a refused export leaves the files of the last one
     assert!(contains(&read("nodes.arrows"), "http://ex.org/x"));
 }
+
+/// A database in `dir` with one commit.
+fn load(dir: &std::path::Path) {
+    std::fs::write(dir.join("data.trig"), DATA).unwrap();
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+}
+
+#[test]
+fn export_keeps_the_other_files_of_its_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    load(dir);
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    for name in ["nodes.tmp", "edges.tmp", "nodes.arrows.tmp"] {
+        std::fs::write(out.join(name), "mine").unwrap();
+    }
+    let export = || sparkles(dir, &["algo", "export", "--loc", "db", "--out", "out"]);
+    let names = || {
+        let mut names: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let o = export();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let all = [
+        "edges.arrows",
+        "edges.tmp",
+        "nodes.arrows",
+        "nodes.arrows.tmp",
+        "nodes.tmp",
+    ];
+    assert_eq!(names(), all);
+    for name in ["nodes.tmp", "edges.tmp", "nodes.arrows.tmp"] {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), b"mine");
+    }
+    // both tables name the export that the command printed
+    let info: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = info["export"].as_str().unwrap();
+    for name in ["nodes.arrows", "edges.arrows"] {
+        assert!(contains(&std::fs::read(out.join(name)).unwrap(), id));
+    }
+
+    // when the edges cannot be written the nodes stay those of the last export
+    let nodes = std::fs::read(out.join("nodes.arrows")).unwrap();
+    std::fs::remove_file(out.join("edges.arrows")).unwrap();
+    std::fs::create_dir(out.join("edges.arrows")).unwrap();
+    let o = export();
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("not a regular file"), "{}", err(&o));
+    assert_eq!(std::fs::read(out.join("nodes.arrows")).unwrap(), nodes);
+    assert_eq!(names(), all);
+}
+
+#[test]
+fn export_refuses_a_timeout_that_is_no_duration() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    load(dir);
+    // a commit after the one that is read as a past state
+    let insert = "INSERT DATA { <http://ex.org/c> <http://ex.org/p> <http://ex.org/d> }";
+    let o = sparkles(dir, &["update", "--loc", "db", insert]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let run = |command: &[&str], timeout: &str| {
+        let timeout = format!("--timeout={timeout}");
+        let mut args = vec!["algo"];
+        args.extend(command);
+        args.extend(["--loc", "db", &timeout]);
+        sparkles(dir, &args)
+    };
+    let export = ["export", "--out", "out"];
+    for timeout in ["nan", "inf", "-1", "1e300", "1e19", "soon"] {
+        for command in [&export[..], &["run", "wcc"]] {
+            let o = run(command, timeout);
+            assert_eq!(o.status.code(), Some(2), "{timeout}: {}", err(&o));
+            assert!(err(&o).contains("nonnegative seconds"), "{}", err(&o));
+        }
+    }
+    // the timeout covers the head and the reading of a past state
+    for at in [
+        &["export", "--out", "out"][..],
+        &["export", "--out", "out", "--at", "1"],
+    ] {
+        let o = run(at, "0");
+        assert_ne!(o.status.code(), Some(0));
+        assert!(!err(&o).contains("panicked"), "{}", err(&o));
+        assert!(!dir.join("out").exists(), "nothing is written");
+        let o = run(at, "60");
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        let info: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(info["edges"], if at.len() == 3 { 3 } else { 2 }, "{info}");
+        std::fs::remove_dir_all(dir.join("out")).unwrap();
+    }
+}

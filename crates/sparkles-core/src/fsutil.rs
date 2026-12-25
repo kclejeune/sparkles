@@ -10,7 +10,7 @@ pub mod windows;
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Write a file and flush its contents to stable storage.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -192,6 +192,147 @@ pub fn replace_with(
     written
 }
 
+/// A file of [`replace_together`]. Its temporary files are removed when it is dropped.
+struct Pending {
+    path: PathBuf,
+    /// the new contents, until they are renamed to `path`
+    new: PathBuf,
+    /// what `path` was before, once it has been set aside
+    old: PathBuf,
+    published: bool,
+    keep_old: bool,
+}
+
+impl Pending {
+    /// Put the new file at `path`, and keep the one that was there at `old`.
+    fn publish(&mut self) -> io::Result<()> {
+        if replaceable(&self.path)? {
+            match std::fs::hard_link(&self.path, &self.old) {
+                Ok(()) => {}
+                // a file system without hard links leaves the name free for a moment
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                    std::fs::rename(&self.path, &self.old)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // from here on `path` has to be put back when a later step fails
+        self.published = true;
+        std::fs::rename(&self.new, &self.path)
+    }
+
+    /// Put back what `path` was before [`publish`](Self::publish).
+    fn restore(&mut self) -> io::Result<()> {
+        if !self.published {
+            return Ok(());
+        }
+        self.published = false;
+        match std::fs::rename(&self.old, &self.path) {
+            // nothing was set aside, so there was no file
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match std::fs::remove_file(&self.path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                }
+            }
+            restored => {
+                // the only copy of the earlier file stays when it cannot be put back
+                self.keep_old = restored.is_err();
+                restored
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.new);
+        if !self.keep_old {
+            let _ = std::fs::remove_file(&self.old);
+        }
+    }
+}
+
+/// Whether there is a file at `path` to replace. Anything but a regular file is refused.
+fn replaceable(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replace the files `names` of `dir`, which belong together. `write` streams the contents
+/// of each, given its position in `names`. Every file is written and synced under a new
+/// name of its own before the first one is replaced, and a failure puts back the files that
+/// were replaced already, so an error leaves the files of before and no others. On Unix a
+/// second call for `dir` waits while the files are replaced, so that the files of two calls
+/// are not mixed. A crash between two renames can still leave files of different calls.
+pub fn replace_together(
+    dir: &Path,
+    names: &[&str],
+    mut write: impl FnMut(usize, &mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    for name in names {
+        replaceable(&dir.join(name))?;
+    }
+    let id = uuid::Uuid::new_v4().simple();
+    let mut files = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let new = dir.join(format!(".{name}.{id}.tmp"));
+        // Only a file that this call created is removed when the call fails.
+        let mut file = File::create_new(&new)?;
+        files.push(Pending {
+            path: dir.join(name),
+            new,
+            old: dir.join(format!(".{name}.{id}.old")),
+            published: false,
+            keep_old: false,
+        });
+        write(i, &mut file)?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    let _one = {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let handle = File::open(dir)?;
+        // a file system without locks still gets the rest
+        let _ = handle.lock();
+        handle
+    };
+    for i in 0..files.len() {
+        let Err(mut failed) = files[i].publish() else {
+            continue;
+        };
+        for file in files[..=i].iter_mut().rev() {
+            if let Err(e) = file.restore() {
+                failed = io::Error::new(
+                    failed.kind(),
+                    format!(
+                        "{failed}; the earlier {} is kept as {}, because it could not be \
+                         put back: {e}",
+                        file.path.display(),
+                        file.old.display()
+                    ),
+                );
+            }
+        }
+        return Err(failed);
+    }
+    // the new files are in place before the ones set aside are removed
+    let synced = sync_dir(dir);
+    drop(files);
+    synced
+}
+
 /// [`write_atomic_via`] through `path` with the extension `tmp` in place of its own
 /// (`CURRENT.tmp`, `dataset.tmp`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -225,6 +366,120 @@ mod tests {
         let tmp = dir.path().join("taken.tmp");
         assert!(write_atomic_via(&path, &tmp, b"x").is_err());
         assert!(!tmp.exists());
+    }
+
+    /// The files of `dir` with their contents, sorted by name.
+    fn contents(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                (name, std::fs::read_to_string(&path).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn pairs(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(name, text)| (name.to_string(), text.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn files_are_replaced_together_and_others_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        // names that a fixed temporary file would take
+        std::fs::write(dir.path().join("a.tmp"), "mine").unwrap();
+        std::fs::write(dir.path().join("b.tmp"), "mine").unwrap();
+        for text in ["one", "two"] {
+            replace_together(dir.path(), &["a.x", "b.x"], |i, file| {
+                write!(file, "{text} {i}")
+            })
+            .unwrap();
+            assert_eq!(
+                contents(dir.path()),
+                pairs(&[
+                    ("a.tmp", "mine"),
+                    ("a.x", format!("{text} 0").as_str()),
+                    ("b.tmp", "mine"),
+                    ("b.x", format!("{text} 1").as_str()),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_leaves_the_files_of_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let replace = |fail: &dyn Fn(usize) -> io::Result<()>| {
+            replace_together(dir.path(), &["a.x", "b.x"], |i, file| {
+                write!(file, "new {i}")?;
+                fail(i)
+            })
+        };
+        let second_fails = |i| match i {
+            0 => Ok(()),
+            _ => Err(io::Error::other("the second table fails")),
+        };
+        // without files of before there are none afterwards
+        assert!(replace(&second_fails).is_err());
+        assert!(contents(dir.path()).is_empty());
+        // a directory takes the second name after it was checked, so its rename fails
+        // when the first file is in place already
+        let taken = dir.path().join("b.x");
+        let name_is_taken = |i| match i {
+            0 => Ok(()),
+            _ => std::fs::create_dir(&taken),
+        };
+        assert!(replace(&name_is_taken).is_err());
+        assert!(contents(dir.path()).is_empty());
+        std::fs::remove_dir(&taken).unwrap();
+
+        let before = pairs(&[("a.x", "old 0"), ("b.x", "old 1")]);
+        for (name, text) in &before {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        assert!(replace(&second_fails).is_err());
+        assert_eq!(contents(dir.path()), before);
+        std::fs::remove_file(&taken).unwrap();
+        assert!(replace(&name_is_taken).is_err());
+        assert_eq!(contents(dir.path()), before[..1]);
+        // a name that is not a file is refused before anything is written
+        assert!(replace(&|_| panic!("nothing is written")).is_err());
+        assert_eq!(contents(dir.path()), before[..1]);
+        std::fs::remove_dir(&taken).unwrap();
+        replace(&|_| Ok(())).unwrap();
+        assert_eq!(
+            contents(dir.path()),
+            pairs(&[("a.x", "new 0"), ("b.x", "new 1")])
+        );
+    }
+
+    #[test]
+    fn files_of_two_calls_are_not_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for call in 0..4 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        replace_together(dir, &["a.x", "b.x"], |_, file| {
+                            write!(file, "{call} {round}")
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let files = contents(dir.path());
+        assert_eq!(files.len(), 2, "{files:?}");
+        #[cfg(unix)]
+        assert_eq!(files[0].1, files[1].1);
     }
 
     #[cfg(unix)]
