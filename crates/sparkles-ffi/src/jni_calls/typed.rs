@@ -47,22 +47,26 @@ pub struct JniEnv<'l> {
 /// Invariant: `raw` is null or a local reference to an object of the kind `K` that is valid
 /// for `'l` on the current thread.
 #[repr(transparent)]
-#[derive(Clone, Copy)]
 pub struct JRef<'l, K> {
     raw: jobject,
     kind: PhantomData<(&'l (), K)>,
 }
 
+// Implemented by hand, since a derive would ask for `K: Copy`, which generic code over the
+// kinds does not have. `K` is only a marker.
+impl<K> Clone for JRef<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for JRef<'_, K> {}
+
 /// The kinds of Java object that the entry points take and return.
-#[derive(Clone, Copy)]
 pub enum Class {}
-#[derive(Clone, Copy)]
 pub enum ByteArray {}
-#[derive(Clone, Copy)]
 pub enum LongArray {}
-#[derive(Clone, Copy)]
 pub enum ObjectArray {}
-#[derive(Clone, Copy)]
 pub enum ByteBuffer {}
 
 pub type JClass<'l> = JRef<'l, Class>;
