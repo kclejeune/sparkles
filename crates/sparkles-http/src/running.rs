@@ -1,11 +1,12 @@
 //! Query inventory, cancellation and live progress (U04). The inventory never holds query
 //! text or bindings. A query that was asked for its progress keeps its plan, which names
-//! terms of the query and which only its owner and server administrators can read.
+//! terms of the query. Only its owner and server administrators can read it, and only
+//! while they may read everything that the query could.
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use serde::Serialize;
 use sparkles::sparql::progress::{NodeProgress, Outcome, Progress, ProgressSnapshot};
-use sparkles_runtime::state::running::{Query, may_read};
+use sparkles_runtime::state::running::{Query, Watch, may_read_progress};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::watch;
@@ -18,6 +19,9 @@ const EVERY: Duration = Duration::from_millis(250);
 const WAIT_FOR_QUERY: Duration = Duration::from_secs(5);
 /// The time between two looks for a query or plan that is not there yet.
 const LOOK: Duration = Duration::from_millis(20);
+/// The caller may no longer read everything that the query could when it was sent.
+const ACCESS_CHANGED: &str = "access-changed";
+const CHANGED: &str = "the access policy or the caller's credential changed";
 
 /// The progress a request asks for with `Sparkles-Progress: true`.
 pub(super) fn requested(headers: &HeaderMap) -> ApiResult<Option<Arc<Progress>>> {
@@ -55,7 +59,7 @@ fn snapshot(q: &Query) -> J {
 
 /// The inventory entry of `q` with its operators. The plan is written as the text it is
 /// kept as, since a parsed plan may nest deeper than a server thread's stack.
-fn detailed(q: &Query, progress: &Progress) -> ApiResult {
+fn detailed(q: &Query, watch: &Watch) -> ApiResult {
     #[derive(Serialize)]
     struct Detailed {
         #[serde(flatten)]
@@ -67,12 +71,12 @@ fn detailed(q: &Query, progress: &Progress) -> ApiResult {
     if let Some(fields) = query.as_object_mut() {
         // the progress has the time the query took, once it has ended
         fields.remove("elapsedMs");
-        if *q.ended().borrow() {
+        if *watch.ended().borrow() {
             fields.insert("state".into(), "ended".into());
             fields.insert("memoryBytes".into(), 0.into());
         }
     }
-    let progress = progress.snapshot();
+    let progress = watch.progress.snapshot();
     Ok(Json(Detailed { query, progress }).into_response())
 }
 
@@ -160,9 +164,10 @@ pub(super) async fn one(
         return stream(st, p, &id, &params).await;
     }
     let q = active_or_ended(&st, &p, &id, &params)?.ok_or_else(unknown)?;
-    match &q.progress {
-        Some(progress) => detailed(&q, progress),
-        None => Ok(Json(snapshot(&q)).into_response()),
+    match &q.watch {
+        Some(watch) if may_read_progress(&p, &q) => detailed(&q, watch),
+        // its owner still sees and cancels a query whose plan it may no longer read
+        _ => Ok(Json(snapshot(&q)).into_response()),
     }
 }
 
@@ -180,15 +185,19 @@ async fn stream(st: Arc<AppState>, p: Principal, id: &str, params: &Params) -> A
         }
         tokio::time::sleep(LOOK).await;
     };
-    let Some(progress) = query.progress.clone() else {
+    let Some(watch) = &query.watch else {
         return Err(err_code(
             StatusCode::CONFLICT,
             "no-progress",
             "the query was sent without Sparkles-Progress: true",
         ));
     };
+    if !may_read_progress(&p, &query) {
+        return Err(err_code(StatusCode::FORBIDDEN, ACCESS_CHANGED, CHANGED));
+    }
+    let (ended, progress) = (watch.ended(), watch.progress.clone());
     let watched = Watched {
-        ended: query.ended(),
+        ended,
         st,
         p,
         query,
@@ -250,12 +259,9 @@ impl Watched {
                 || tokio::time::timeout(wait, self.ended.wait_for(|ended| *ended))
                     .await
                     .is_ok();
-            if !self.st.access_current(&self.p) || !may_read(&self.p, &self.query) {
+            if !self.st.access_current(&self.p) || !may_read_progress(&self.p, &self.query) {
                 self.next = Next::Nothing;
-                let data = json!({
-                    "error": "the access policy or the caller's credential changed",
-                    "code": "access-changed",
-                });
+                let data = json!({ "error": CHANGED, "code": ACCESS_CHANGED });
                 return Some((Ok(event("error", &data)), self));
             }
             if ended {

@@ -10,7 +10,10 @@ const SLOW: &str =
     "SELECT ?s ?o WHERE { ?s <urn:n> ?o FILTER(<http://jena.apache.org/ARQ/function#wait>(5)) }";
 
 fn server(rows: usize) -> AuthServer {
-    let s = auth_server();
+    filled(auth_server(), rows)
+}
+
+fn filled(s: AuthServer, rows: usize) -> AuthServer {
     let data: String = (0..rows)
         .map(|n| format!("<urn:s{n}> <urn:n> {n} ."))
         .collect();
@@ -24,7 +27,11 @@ fn server(rows: usize) -> AuthServer {
 
 /// Send `query` as bob under `id`.
 async fn ask(app: &Router, id: &str, query: &str, more: &[(&str, &str)]) -> R {
-    let auth = b("bob");
+    ask_as(app, "bob", id, query, more).await
+}
+
+async fn ask_as(app: &Router, user: &str, id: &str, query: &str, more: &[(&str, &str)]) -> R {
+    let auth = b(user);
     let mut headers = vec![
         ("authorization", auth.as_str()),
         ("x-request-id", id),
@@ -104,7 +111,7 @@ async fn a_stream_opened_first_follows_the_query_to_its_end() {
     assert_eq!(nodes[0]["rows"], 200);
     assert!(nodes.iter().all(|n| n["state"] == "done"), "{nodes:#?}");
     // the executed plan has the same counts
-    assert_eq!(end["plan"]["actualRows"], 200);
+    assert_eq!(end["plan"]["operator"]["actualRows"], 200);
     let hot = &end["hotspots"][0];
     assert_eq!(hot["hot"], true, "{end:#}");
     assert!(hot["share"].as_f64().unwrap() > 0.5);
@@ -287,4 +294,94 @@ async fn every_end_is_told() {
     // a value that is neither true nor false
     let r = ask(&s.app, "odd", "ASK {}", &[("sparkles-progress", "yes")]).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// The policy with dan, who reads all of `wiki` or only the graph `urn:g`.
+fn with_dan(narrow: bool) -> Fixture {
+    let grants = if narrow {
+        "[[users.grants]]\ndataset = \"wiki\"\nlevel = \"read\"\ngraphs = [\"urn:g\"]\n"
+    } else {
+        "datasets = { wiki = \"read\" }\n"
+    };
+    let password = hash_password_with("dan-pw", 8, 1, 1).unwrap();
+    Fixture {
+        extra: format!("[[users]]\nname = \"dan\"\npassword = \"{password}\"\n{grants}"),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_narrowed_caller_does_not_read_plans_of_wider_queries() {
+    let s = filled(build(with_dan(false)), 2000);
+    let watch = [("sparkles-progress", "true")];
+    let dan = b("dan");
+    let small = "SELECT ?s { ?s <urn:n> 7 }";
+    let r = ask_as(&s.app, "dan", "before", small, &watch).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = get_as(&s.app, "/$/running/before", Some(&dan)).await;
+    assert_eq!(r.json()["outcome"], "ok", "{}", r.text());
+
+    let app = s.app.clone();
+    let query = tokio::spawn(async move {
+        ask_as(&app, "dan", "wide", SLOW, &[("sparkles-progress", "true")]).await
+    });
+    let uri = "/$/running/wide";
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = get_as(&s.app, uri, Some(&dan)).await;
+        if r.status == StatusCode::OK && r.json()["plan"].is_object() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", r.text());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let app = s.app.clone();
+    let stream = tokio::spawn(async move { events(&app, "wide", "dan").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    s.write_config(&with_dan(true));
+    s.auth().reload().unwrap();
+
+    // the open stream ends without another count
+    let events = stream.await.unwrap();
+    let (name, last) = events.last().unwrap();
+    assert_eq!(name, "error", "{last:#}");
+    assert_eq!(last["code"], "access-changed");
+    // the query is still dan's to see and cancel, without its plan and counts
+    let entry = get_as(&s.app, uri, Some(&dan)).await;
+    assert_eq!(entry.status, StatusCode::OK, "{}", entry.text());
+    let entry = entry.json();
+    assert_eq!(entry["state"], "running");
+    for field in ["plan", "nodes", "hotspots", "rowsSent"] {
+        assert!(entry.get(field).is_none(), "{field} in {entry:#}");
+    }
+    let headers = [
+        ("authorization", dan.as_str()),
+        ("accept", "text/event-stream"),
+    ];
+    let r = call(&s.app, "GET", uri, &headers, "").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json()["code"], "access-changed");
+    let admin = b("alice");
+    assert!(get_as(&s.app, uri, Some(&admin)).await.json()["plan"].is_object());
+    assert_eq!(
+        delete_as(&s.app, uri, &dan).await.status,
+        StatusCode::ACCEPTED
+    );
+    query.await.unwrap();
+
+    // neither query's end is dan's to read, and both are an administrator's
+    for id in ["before", "wide"] {
+        let uri = format!("/$/running/{id}");
+        let r = get_as(&s.app, &uri, Some(&dan)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{id}: {}", r.text());
+        let r = get_as(&s.app, &uri, Some(&admin)).await;
+        assert!(r.json()["plan"].is_object(), "{id}: {}", r.text());
+    }
+    // a query of the narrowed view is
+    let r = ask_as(&s.app, "dan", "after", small, &watch).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = get_as(&s.app, "/$/running/after", Some(&dan)).await;
+    assert_eq!(r.json()["outcome"], "ok", "{}", r.text());
+    assert!(r.json()["plan"].is_object());
 }

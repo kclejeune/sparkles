@@ -1074,6 +1074,16 @@ impl GraphAccess {
         format!("{:?}", self.read)
     }
 
+    /// The key of everything that a caller's reads depend on: its graphs, and the
+    /// protections of triples it keeps (C12 and C12b). Two callers with the same graphs
+    /// but different lifted protections read different data, so both parts are in the key.
+    pub fn view_key(&self) -> String {
+        match self.triples.as_ref().filter(|t| t.hides()) {
+            Some(t) => format!("{}\u{1f}{}", self.read_key(), t.read_key()),
+            None => self.read_key(),
+        }
+    }
+
     /// Legacy unbudgeted helper returning `snap` with the quads its protections hide
     /// taken out (see [`triples`]), or `snap` itself when nothing is hidden. Deduplicates
     /// concurrent live callers on `snap` without retaining the masked snapshot after its
