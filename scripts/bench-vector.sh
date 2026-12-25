@@ -15,10 +15,14 @@
 # (RUNS runs after WARMUP), which includes curl's own start-up. Results go to
 # WORKDIR/<N>x<DIM>/results/ (build.json, recall.json, hyperfine.json) and summary.md.
 #
+# data-params.json records N, DIM, QUERIES, CLUSTERS and SEED once the data is complete.
+# A run with other values, or over data without that record, generates the data again and
+# loads it, and with SKIP_LOAD=1 it stops instead of replacing the store.
+#
 # Env: QUERIES (default 1000), EFS (default "16 32 64 128 256"), K (default 10), RUNS
 # (default 20), WARMUP (default 3), M (default 16), EFC (efConstruction, default 128),
 # CLUSTERS (default 1000), SEED (default 42), PORT (default 4800), SKIP_LOAD=1 to reuse
-# the store and index of an earlier run, SPARKLES (the binary, default
+# the store and index of an earlier run, which must hold the same data, SPARKLES (the binary, default
 # target/release/sparkles), EXECUTION (eager, streaming or auto; empty by default) for the
 # `execution` parameter of every query request. results/fingerprint.json holds a digest of
 # the exact answers and of each EFS value's answers, which runs of other builds or modes
@@ -54,8 +58,15 @@ cd "$WORK"
 echo "== vector benchmark: $N x $DIM in $WORK"
 
 # ---------------------------------------------------------------------------- data
-if [ ! -s data.nt ] || [ ! -s queries.jsonl ]; then
+PARAMS=("n=$N" "dim=$DIM" "queries=$QUERIES" "clusters=$CLUSTERS" "seed=$SEED")
+if [ ! -s data.nt ] || [ ! -s queries.jsonl ] ||
+  ! python3 -I "$ROOT/scripts/data_params.py" check data-params.json "${PARAMS[@]}"; then
+  if [ -n "${SKIP_LOAD:-}" ] && [ -d db ]; then
+    echo "bench-vector.sh: $WORK/db was not loaded from the data of ${PARAMS[*]}, so SKIP_LOAD=1 cannot reuse it" >&2
+    exit 1
+  fi
   echo "-- generating data"
+  rm -rf data-params.json db
   python3 - "$N" "$DIM" "$QUERIES" "$SEED" "$CLUSTERS" "$PRED" << 'EOF'
 import sys
 import numpy as np
@@ -77,7 +88,7 @@ with open("queries.jsonl", "w") as f:
     for row in points(nq):
         f.write("[" + fmt % tuple(row) + "]\n")
 EOF
-  rm -rf db
+  python3 -I "$ROOT/scripts/data_params.py" write data-params.json "${PARAMS[@]}"
 fi
 du -m data.nt | awk '{print "data.nt: " $1 " MB"}'
 
