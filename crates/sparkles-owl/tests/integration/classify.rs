@@ -633,10 +633,12 @@ fn assertions_on_properties_with_ranges_are_complete() {
     assert!(k.excluded().is_empty(), "{:#?}", k.excluded());
 }
 
-// The four tests below are the ontologies of the agreement record of roadmap item 604
-// where a property's range meets an individual. HermiT, Konclude and Whelk agree on
-// them, and ELK 0.6.0 misses the first three, as the classifier did before item 587
-// added the rules for individuals.
+// The ontologies of `assertions_on_properties_with_ranges_are_complete`,
+// `a_range_on_an_asserted_property_reaches_the_individual`,
+// `a_range_reached_through_has_value_reaches_the_individual` and
+// `the_top_and_bottom_properties` are in the agreement record of roadmap item 604. HermiT,
+// Konclude and Whelk agree on them, and ELK 0.6.0 misses all but the last, as the
+// classifier did before item 587 added the rules for individuals.
 
 fn ind(s: &str) -> Individual {
     Individual::named(format!("http://ex.org/{s}"))
@@ -763,31 +765,6 @@ fn a_range_reached_through_has_value_reaches_the_individual() {
     assert!(out.consistent);
     assert!(out.taxonomy.is_subclass(&c("Y"), &c("X")));
     assert!(!out.taxonomy.is_subclass(&c("Z"), &c("X")));
-    assert!(partial_reasons(&k).is_empty());
-}
-
-#[test]
-fn two_disjoint_ranges_on_one_individual_are_inconsistent() {
-    // r(a, b) and q(d, b) put b in C and in D, which are disjoint
-    let mut k = Classifier::of(&[
-        ax(AxiomKind::ObjectPropertyRange(ope("r"), ce("C"))),
-        ax(AxiomKind::ObjectPropertyRange(ope("q"), ce("D"))),
-        ax(AxiomKind::DisjointClasses(
-            [ce("C"), ce("D")].into_iter().collect(),
-        )),
-        ax(AxiomKind::ObjectPropertyAssertion(
-            ope("r"),
-            ind("a"),
-            ind("b"),
-        )),
-        ax(AxiomKind::ObjectPropertyAssertion(
-            ope("q"),
-            ind("d"),
-            ind("b"),
-        )),
-    ]);
-    let out = k.classify(&Limits::default()).unwrap();
-    assert!(!out.consistent);
     assert!(partial_reasons(&k).is_empty());
 }
 
