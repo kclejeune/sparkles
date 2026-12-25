@@ -214,6 +214,7 @@ pub fn classify(
     }
     match r {
         "/{ds}/sparql"
+        | "/{ds}/cypher"
         | "/{ds}/query"
         | "/{ds}/get"
         | "/{ds}/explain"

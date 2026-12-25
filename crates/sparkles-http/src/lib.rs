@@ -42,6 +42,8 @@ mod changes;
 mod commit_graph;
 pub use sparkles_runtime::http::conditional;
 pub mod cursor;
+#[cfg(feature = "cypher")]
+mod cypher;
 pub mod describe;
 mod diff;
 mod dry_run;
@@ -631,6 +633,9 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     // the GraphQL endpoint (`/{ds}/graphql`, `/$/graphql`)
     #[cfg(feature = "graphql")]
     let app = app.merge(graphql::routes());
+    // read-only openCypher (`/{ds}/cypher`, `/$/cypher`)
+    #[cfg(feature = "cypher")]
+    let app = app.merge(cypher::routes());
     // Fuseki's admin routes that Sparkles has no route of its own for
     let app = app.merge(fuseki::routes());
     // automatic compaction (`/$/compaction`)

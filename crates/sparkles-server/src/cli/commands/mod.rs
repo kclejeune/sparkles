@@ -10,6 +10,8 @@ pub mod compact;
 pub mod compaction;
 pub mod config;
 pub mod csv;
+#[cfg(feature = "cypher")]
+pub mod cypher;
 pub mod dataset;
 pub mod describe;
 pub mod diff;

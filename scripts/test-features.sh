@@ -76,7 +76,7 @@ build_selection() {
     [ -n "$f" ] || continue
     add_unique qualified_features "sparkles-server/$f"
     case "$f" in
-      mapping-sqlite | mapping-parquet | reasoning | ontology | shacl | shex | text | text-cjk-dict | geo | geo-epsg | auth | tls | embed-local | backup | backup-encryption | fmt | graphql | mimalloc | otel | mcp)
+      mapping-sqlite | mapping-parquet | reasoning | ontology | shacl | shex | text | text-cjk-dict | geo | geo-epsg | auth | tls | embed-local | backup | backup-encryption | fmt | graphql | cypher | mimalloc | otel | mcp)
         add_unique qualified_features "sparkles-runtime/$f"
         add_unique qualified_features "sparkles-http/$f"
         ;;

@@ -45948,6 +45948,295 @@
         "x-sparkles-permission": "admin"
       }
     },
+    "/$/cypher/{ds}": {
+      "get": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#cypher"
+        },
+        "operationId": "getCypherSettings",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The Cypher settings of a dataset.",
+                  "properties": {
+                    "languages": {
+                      "description": "Language tags in order of preference.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "maxPathLength": {
+                      "description": "The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "multiValued": {
+                      "description": "What a property with several values gives.",
+                      "enum": [
+                        "first",
+                        "error"
+                      ],
+                      "type": "string"
+                    },
+                    "names": {
+                      "additionalProperties": false,
+                      "description": "Names that stand for IRIs, for each role.",
+                      "properties": {
+                        "keys": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "labels": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "types": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "namespace": {
+                      "description": "The namespace of names without a prefix.",
+                      "format": "uri",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The settings in effect."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get the Cypher settings",
+        "tags": [
+          "Cypher"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "description": "Replaces the settings. A member the body leaves out takes its default. The change makes no commit.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#cypher"
+        },
+        "operationId": "putCypherSettings",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "The Cypher settings of a dataset.",
+                "properties": {
+                  "languages": {
+                    "description": "Language tags in order of preference.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "maxPathLength": {
+                    "description": "The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`.",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "multiValued": {
+                    "description": "What a property with several values gives.",
+                    "enum": [
+                      "first",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "names": {
+                    "additionalProperties": false,
+                    "description": "Names that stand for IRIs, for each role.",
+                    "properties": {
+                      "keys": {
+                        "additionalProperties": {
+                          "format": "uri",
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "labels": {
+                        "additionalProperties": {
+                          "format": "uri",
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      "types": {
+                        "additionalProperties": {
+                          "format": "uri",
+                          "type": "string"
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "namespace": {
+                    "description": "The namespace of names without a prefix.",
+                    "format": "uri",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "description": "The Cypher settings of a dataset.",
+                  "properties": {
+                    "languages": {
+                      "description": "Language tags in order of preference.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "maxPathLength": {
+                      "description": "The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "multiValued": {
+                      "description": "What a property with several values gives.",
+                      "enum": [
+                        "first",
+                        "error"
+                      ],
+                      "type": "string"
+                    },
+                    "names": {
+                      "additionalProperties": false,
+                      "description": "Names that stand for IRIs, for each role.",
+                      "properties": {
+                        "keys": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "labels": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "types": {
+                          "additionalProperties": {
+                            "format": "uri",
+                            "type": "string"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "namespace": {
+                      "description": "The namespace of names without a prefix.",
+                      "format": "uri",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The settings in effect."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Replace the Cypher settings",
+        "tags": [
+          "Cypher"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
     "/$/datasets": {
       "get": {
         "description": "The datasets the caller may read.",
@@ -81847,6 +82136,810 @@
         "x-sparkles-permission": "write"
       }
     },
+    "/{ds}/cypher": {
+      "get": {
+        "description": "Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#cypher"
+        },
+        "operationId": "cypherGet",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/defaultGraphUri"
+          },
+          {
+            "$ref": "#/components/parameters/format"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/queryReasoning"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "$ref": "#/components/parameters/nocache"
+          },
+          {
+            "$ref": "#/components/parameters/memoryMb"
+          },
+          {
+            "$ref": "#/components/parameters/spillMb"
+          },
+          {
+            "$ref": "#/components/parameters/maxRows"
+          },
+          {
+            "$ref": "#/components/parameters/maxRowsProduced"
+          },
+          {
+            "$ref": "#/components/parameters/maxResultMb"
+          },
+          {
+            "description": "Language tags in order of preference, separated by commas, for a property with several strings.",
+            "in": "query",
+            "name": "languages",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What a property with several values gives: its least value with a notification, or a `422`.",
+            "in": "query",
+            "name": "multi-valued",
+            "schema": {
+              "enum": [
+                "first",
+                "error"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The namespace of names without a prefix, in place of the dataset's.",
+            "in": "query",
+            "name": "namespace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Refuse a query whose answer could differ from openCypher's.",
+            "in": "query",
+            "name": "strict",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The Cypher query.",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The query's parameters as a JSON object.",
+            "in": "query",
+            "name": "parameters",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Cypher JSON. A node is `{elementId, labels, properties}`, a relationship `{elementId, type, startNodeElementId, endNodeElementId, properties}`, and a path an array that alternates them. `EXPLAIN` answers with `sparql`, `algebra`, `plan` and `notifications` alone, and `PROFILE` adds the first three.",
+                  "properties": {
+                    "algebra": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "properties": {
+                        "fields": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "values": {
+                          "items": {
+                            "items": {},
+                            "type": "array"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "fields",
+                        "values"
+                      ],
+                      "type": "object"
+                    },
+                    "meta": {
+                      "type": "object"
+                    },
+                    "notifications": {
+                      "items": {
+                        "description": "A warning, such as `unknown-name`, `multi-valued-property`, `path-multiplicity` or `hint-ignored`.",
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "position": {
+                            "properties": {
+                              "column": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "line": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "line",
+                              "column"
+                            ],
+                            "type": "object"
+                          },
+                          "severity": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "severity",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "plan": {
+                      "$ref": "#/components/schemas/PlanNode"
+                    },
+                    "sparql": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "notifications"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/sparql-results+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparqlResults"
+                }
+              },
+              "application/sparql-results+xml": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/x-sparkles+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparklesResult"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/tab-separated-values": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The rows, or the plan of `EXPLAIN`.",
+            "headers": {
+              "Sparkles-Branch": {
+                "description": "The branch, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Branch-Id": {
+                "description": "The branch's id, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Commit": {
+                "description": "The commit a read saw, or a write produced.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Dataset-Id": {
+                "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A refused query. `code` is stable, `openCypher` names the error as the openCypher TCK does, and `feature` or `candidates` add to some codes.",
+                      "properties": {
+                        "candidates": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "feature": {
+                          "type": "string"
+                        },
+                        "openCypher": {
+                          "properties": {
+                            "detail": {
+                              "type": "string"
+                            },
+                            "type": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "detail"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A malformed request, or a query that is refused."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "406": {
+            "description": "No acceptable result format."
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A refused query. `code` is stable, `openCypher` names the error as the openCypher TCK does, and `feature` or `candidates` add to some codes.",
+                      "properties": {
+                        "candidates": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "feature": {
+                          "type": "string"
+                        },
+                        "openCypher": {
+                          "properties": {
+                            "detail": {
+                              "type": "string"
+                            },
+                            "type": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "detail"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A property has several values under `multi-valued=error` (`cypher-multi-valued-property`)."
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Run a Cypher query (GET)",
+        "tags": [
+          "Cypher"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "post": {
+        "description": "Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#cypher"
+        },
+        "operationId": "cypherPost",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/defaultGraphUri"
+          },
+          {
+            "$ref": "#/components/parameters/format"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/queryReasoning"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "$ref": "#/components/parameters/nocache"
+          },
+          {
+            "$ref": "#/components/parameters/memoryMb"
+          },
+          {
+            "$ref": "#/components/parameters/spillMb"
+          },
+          {
+            "$ref": "#/components/parameters/maxRows"
+          },
+          {
+            "$ref": "#/components/parameters/maxRowsProduced"
+          },
+          {
+            "$ref": "#/components/parameters/maxResultMb"
+          },
+          {
+            "description": "Language tags in order of preference, separated by commas, for a property with several strings.",
+            "in": "query",
+            "name": "languages",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What a property with several values gives: its least value with a notification, or a `422`.",
+            "in": "query",
+            "name": "multi-valued",
+            "schema": {
+              "enum": [
+                "first",
+                "error"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The namespace of names without a prefix, in place of the dataset's.",
+            "in": "query",
+            "name": "namespace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Refuse a query whose answer could differ from openCypher's.",
+            "in": "query",
+            "name": "strict",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "properties": {
+                  "parameters": {
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "query": {
+                    "description": "The Cypher query.",
+                    "type": "string"
+                  },
+                  "statement": {
+                    "description": "Another name of `query`.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "additionalProperties": true,
+                "properties": {
+                  "parameters": {
+                    "description": "The query's parameters as a JSON object.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The query and its parameters.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Cypher JSON. A node is `{elementId, labels, properties}`, a relationship `{elementId, type, startNodeElementId, endNodeElementId, properties}`, and a path an array that alternates them. `EXPLAIN` answers with `sparql`, `algebra`, `plan` and `notifications` alone, and `PROFILE` adds the first three.",
+                  "properties": {
+                    "algebra": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "properties": {
+                        "fields": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "values": {
+                          "items": {
+                            "items": {},
+                            "type": "array"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "fields",
+                        "values"
+                      ],
+                      "type": "object"
+                    },
+                    "meta": {
+                      "type": "object"
+                    },
+                    "notifications": {
+                      "items": {
+                        "description": "A warning, such as `unknown-name`, `multi-valued-property`, `path-multiplicity` or `hint-ignored`.",
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "position": {
+                            "properties": {
+                              "column": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "line": {
+                                "minimum": 1,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "line",
+                              "column"
+                            ],
+                            "type": "object"
+                          },
+                          "severity": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "severity",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "plan": {
+                      "$ref": "#/components/schemas/PlanNode"
+                    },
+                    "sparql": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "notifications"
+                  ],
+                  "type": "object"
+                }
+              },
+              "application/sparql-results+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparqlResults"
+                }
+              },
+              "application/sparql-results+xml": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/x-sparkles+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparklesResult"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/tab-separated-values": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The rows, or the plan of `EXPLAIN`.",
+            "headers": {
+              "Sparkles-Branch": {
+                "description": "The branch, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Branch-Id": {
+                "description": "The branch's id, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Commit": {
+                "description": "The commit a read saw, or a write produced.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Dataset-Id": {
+                "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A refused query. `code` is stable, `openCypher` names the error as the openCypher TCK does, and `feature` or `candidates` add to some codes.",
+                      "properties": {
+                        "candidates": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "feature": {
+                          "type": "string"
+                        },
+                        "openCypher": {
+                          "properties": {
+                            "detail": {
+                              "type": "string"
+                            },
+                            "type": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "detail"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A malformed request, or a query that is refused."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "406": {
+            "description": "No acceptable result format."
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "description": "A refused query. `code` is stable, `openCypher` names the error as the openCypher TCK does, and `feature` or `candidates` add to some codes.",
+                      "properties": {
+                        "candidates": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "feature": {
+                          "type": "string"
+                        },
+                        "openCypher": {
+                          "properties": {
+                            "detail": {
+                              "type": "string"
+                            },
+                            "type": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "detail"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A property has several values under `multi-valued=error` (`cypher-multi-valued-property`)."
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Run a Cypher query (POST)",
+        "tags": [
+          "Cypher"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/{ds}/data": {
       "delete": {
         "description": "Deletes the graph. With a `text/csv` or `text/tab-separated-values` body and `mapping` or `base`, removes the mapped triples from the graph instead.",
@@ -91529,6 +92622,13 @@
         "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
       },
       "name": "GraphQL"
+    },
+    {
+      "description": "Read-only openCypher over a dataset, and its settings.",
+      "externalDocs": {
+        "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#cypher"
+      },
+      "name": "Cypher"
     },
     {
       "description": "Branches of a dataset and merges between them.",

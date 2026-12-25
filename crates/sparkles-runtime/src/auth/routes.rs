@@ -459,6 +459,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/graphql/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/graphql/{ds}/versions", &["GET"]),
     ("/$/graphql/{ds}/draft", &["GET"]),
+    // openCypher queries and their settings (feature `cypher`)
+    ("/{ds}/cypher", &["GET", "POST"]),
+    ("/$/cypher/{ds}", &["GET", "PUT"]),
     // Graph Store direct naming (`serve --gsp-direct-naming`)
     ("/{ds}/{*graph}", &["*"]),
 ];
@@ -803,6 +806,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/validation/{ds}/results"
         | "/$/validation/{ds}/introduced"
         | "/{ds}/geo"
+        | "/{ds}/cypher"
         | "/{ds}/graphql"
         | "/{ds}/graphql/schema"
         | "/$/graphql/{ds}/versions"
@@ -826,6 +830,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/quota/{ds}"
         | "/$/compaction/{ds}"
         | "/$/graphql/{ds}"
+        | "/$/cypher/{ds}"
         | "/{ds}/prefixes"
             if get =>
         {
@@ -879,6 +884,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/validation/{ds}"
         | "/$/validation/{ds}/backfill"
         | "/$/graphql/{ds}"
+        | "/$/cypher/{ds}"
         | "/$/rdfs/{ds}"
         | "/$/describe/{ds}"
         | "/$/service-cache/{ds}"
@@ -1039,6 +1045,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Endpoint::Update,
+        "/{ds}/cypher" => Endpoint::Query,
         "/{ds}/graphql" | "/{ds}/graphql/schema" => Endpoint::Graphql,
         "/{ds}/update"
         | "/{ds}/facts"

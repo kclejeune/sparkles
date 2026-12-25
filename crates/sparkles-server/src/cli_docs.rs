@@ -11,7 +11,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Server and SPARQL",
         &[
-            "serve", "ping", "query", "update", "queries", "views", "graphql",
+            "serve", "ping", "query", "update", "queries", "views", "graphql", "cypher",
         ],
     ),
     (

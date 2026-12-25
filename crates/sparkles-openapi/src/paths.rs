@@ -581,6 +581,7 @@ pub(super) fn add_all(p: &mut Paths) {
     admin::mappings(p);
     admin::algorithms(p);
     admin::graphql(p);
+    admin::cypher(p);
     history::history(p);
     history::branches(p);
     history::search(p);

@@ -222,7 +222,7 @@ pub(super) const SPARKLES_GRAPH_SCOPE: &str = "sparkles-graph-scope";
 
 /// A commit does not pin the store's union setting. Bind it and the protocol
 /// dataset to every result format without echoing arbitrary graph IRIs in headers.
-fn graph_scope(ds: &Dataset, opts: &QueryOptions) -> header::HeaderValue {
+pub(super) fn graph_scope(ds: &Dataset, opts: &QueryOptions) -> header::HeaderValue {
     use sha2::{Digest, Sha256};
 
     let union = opts

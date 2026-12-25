@@ -348,11 +348,13 @@ pub enum Op {
     Mcp,
     /// a GraphQL request (`/{ds}/graphql`)
     Graphql,
+    /// a Cypher query (`/{ds}/cypher`)
+    Cypher,
     Other,
 }
 
 impl Op {
-    pub const ALL: [Op; 12] = [
+    pub const ALL: [Op; 13] = [
         Op::Query,
         Op::Update,
         Op::Gsp,
@@ -364,6 +366,7 @@ impl Op {
         Op::Admin,
         Op::Mcp,
         Op::Graphql,
+        Op::Cypher,
         Op::Other,
     ];
 
@@ -380,6 +383,7 @@ impl Op {
             Op::Admin => "admin",
             Op::Mcp => "mcp",
             Op::Graphql => "graphql",
+            Op::Cypher => "cypher",
             Op::Other => "other",
         }
     }
@@ -528,6 +532,7 @@ fn route_op(route: Option<&str>, req: &Request) -> Op {
         "/{ds}/shex" => Op::Shex,
         "/{ds}/explain" => Op::Explain,
         "/{ds}/graphql" | "/{ds}/graphql/schema" => Op::Graphql,
+        "/{ds}/cypher" => Op::Cypher,
         "/{ds}" => {
             let q = req.uri().query().unwrap_or("");
             let has = |k: &str| form_urlencoded::parse(q.as_bytes()).any(|(a, _)| a == k);

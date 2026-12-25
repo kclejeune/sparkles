@@ -20,6 +20,7 @@ sparkles-shex = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true, features = ["json"] }
 sparkles-graphql = { workspace = true, optional = true }
+sparkles-cypher = { workspace = true, optional = true }
 oxrdf.workspace = true
 oxrdfio.workspace = true
 spargebra.workspace = true
@@ -79,7 +80,7 @@ clap = { workspace = true, features = ["env"] }
 rustix.workspace = true
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
+default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "cypher", "embed-local", "mapping-sqlite", "mapping-parquet"]
 mcp = ["sparkles-runtime/mcp"]
 failpoints = ["sparkles-runtime/failpoints"]
 # Dev-only test fixture feature (opt-in via downstream `[dev-dependencies]`, never in default/production builds).
@@ -106,6 +107,7 @@ backup = ["dep:sparkles-backup", "sparkles/backup", "sparkles-runtime/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption"]
 fmt = ["sparkles/fmt", "dep:sparkles-fmt", "sparkles-runtime/fmt"]
 graphql = ["dep:sparkles-graphql", "sparkles/graphql", "sparkles-runtime/graphql"]
+cypher = ["dep:sparkles-cypher", "sparkles/cypher", "sparkles-runtime/cypher"]
 mimalloc = ["sparkles-runtime/mimalloc"]
 otel = ["sparkles-runtime/otel"]
 

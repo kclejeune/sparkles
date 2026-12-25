@@ -265,6 +265,17 @@ pub struct ServeArgs {
     #[cfg(feature = "graphql")]
     #[command(flatten, next_help_heading = "Optional services and models")]
     pub graphql: graphql::GraphqlServeArgs,
+    /// Greatest upper bound of a variable-length Cypher pattern such as `*1..5`. A
+    /// dataset's maxPathLength setting can only lower it
+    #[cfg(feature = "cypher")]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..=256),
+        help_heading = "Optional services and models"
+    )]
+    pub cypher_max_path_length: u32,
     // what the imports of a ShEx schema may read
     #[command(flatten, next_help_heading = "Search, reasoning, and validation")]
     pub shex_imports: shex_cmd::ImportArgs,
@@ -960,6 +971,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         schema_statistics_above,
         #[cfg(feature = "graphql")]
         graphql,
+        #[cfg(feature = "cypher")]
+        cypher_max_path_length,
         shex_imports,
         gsp_direct_naming,
         no_access_log,
@@ -1303,6 +1316,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     #[cfg(feature = "graphql")]
     {
         st.graphql_limits = graphql.limits();
+    }
+    #[cfg(feature = "cypher")]
+    {
+        st.cypher_max_path_length = cypher_max_path_length;
     }
     st.gsp_direct_naming = state::GspDirectNaming::layered(&config_direct, &gsp_direct_naming)
         .map_err(|e| anyhow::anyhow!(e))?;

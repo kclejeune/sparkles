@@ -21,6 +21,7 @@ sparkles-shex = { workspace = true, optional = true }
 sparkles-alloc = { workspace = true, optional = true }
 sparkles-backup = { workspace = true, optional = true }
 sparkles-graphql = { workspace = true, optional = true }
+sparkles-cypher = { workspace = true, optional = true }
 sparkles-client = { workspace = true, optional = true }
 sparkles-tls.workspace = true
 sparkles-modelstore.workspace = true
@@ -88,7 +89,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 aws-lc-rs.workspace = true
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "embed-local", "mapping-sqlite", "mapping-parquet"]
+default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "backup", "backup-encryption", "fmt", "tls", "graphql", "cypher", "embed-local", "mapping-sqlite", "mapping-parquet"]
 # Marker feature forwarded when `sparkles-mcp` is compiled in (enables `sparkles-memory-import`
 # and runtime `assistant`, `state`, and `evidence` hooks under `--no-default-features`).
 mcp = ["dep:sparkles-memory-import"]
@@ -120,6 +121,7 @@ backup = ["dep:sparkles-backup", "dep:zeroize", "sparkles/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption"]
 fmt = ["sparkles/fmt", "dep:sparkles-lsp"]
 graphql = ["dep:sparkles-graphql", "sparkles/graphql"]
+cypher = ["dep:sparkles-cypher", "sparkles/cypher"]
 mimalloc = ["dep:sparkles-alloc"]
 otel = [
     "dep:opentelemetry",

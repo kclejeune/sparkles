@@ -770,6 +770,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/cypher/{ds}": {
+        parameters: EmptyParameters;
+        /** Get the Cypher settings */
+        get: operations["getCypherSettings"];
+        /**
+         * Replace the Cypher settings
+         * @description Replaces the settings. A member the body leaves out takes its default. The change makes no commit.
+         */
+        put: operations["putCypherSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/datasets": {
         parameters: EmptyParameters;
         /**
@@ -4883,6 +4899,25 @@ export interface paths {
          * @description Needs `write` on the dataset or branch through the update endpoint, update grants on each claim's graph, and update and read grants on the output graph and read grants on the decisions and supports graphs of every review policy. Counts as an update. Records a withdrawal with `prov:invalidatedAtTime` in each claim's graph as one commit of the evidence owner, without making a contrary claim. The claims' supports stop being live, and each projected triple left without a live support leaves its output graph. A claim that is already withdrawn is answered as `existing`. Refusals write nothing: `400`, `403`, `409 head-changed`, `409 target-changed`, `409 idempotency-conflict`, `422 evidence-unavailable`, `503 projection-unavailable` and `503 authority-changed`. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["withdrawClaims"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/{ds}/cypher": {
+        parameters: EmptyParameters;
+        /**
+         * Run a Cypher query (GET)
+         * @description Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.
+         */
+        get: operations["cypherGet"];
+        put?: never;
+        /**
+         * Run a Cypher query (POST)
+         * @description Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.
+         */
+        post: operations["cypherPost"];
         delete?: never;
         options?: never;
         head?: never;
@@ -20083,6 +20118,147 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getCypherSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings in effect. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Language tags in order of preference. */
+                        languages?: string[];
+                        /** @description The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`. */
+                        maxPathLength?: number;
+                        /**
+                         * @description What a property with several values gives.
+                         * @enum {string}
+                         */
+                        multiValued?: "first" | "error";
+                        /** @description Names that stand for IRIs, for each role. */
+                        names?: {
+                            keys?: {
+                                [key: string]: string;
+                            };
+                            labels?: {
+                                [key: string]: string;
+                            };
+                            types?: {
+                                [key: string]: string;
+                            };
+                        };
+                        /**
+                         * Format: uri
+                         * @description The namespace of names without a prefix.
+                         */
+                        namespace?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putCypherSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Language tags in order of preference. */
+                    languages?: string[];
+                    /** @description The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`. */
+                    maxPathLength?: number;
+                    /**
+                     * @description What a property with several values gives.
+                     * @enum {string}
+                     */
+                    multiValued?: "first" | "error";
+                    /** @description Names that stand for IRIs, for each role. */
+                    names?: {
+                        keys?: {
+                            [key: string]: string;
+                        };
+                        labels?: {
+                            [key: string]: string;
+                        };
+                        types?: {
+                            [key: string]: string;
+                        };
+                    };
+                    /**
+                     * Format: uri
+                     * @description The namespace of names without a prefix.
+                     */
+                    namespace?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The settings in effect. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Language tags in order of preference. */
+                        languages?: string[];
+                        /** @description The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`. */
+                        maxPathLength?: number;
+                        /**
+                         * @description What a property with several values gives.
+                         * @enum {string}
+                         */
+                        multiValued?: "first" | "error";
+                        /** @description Names that stand for IRIs, for each role. */
+                        names?: {
+                            keys?: {
+                                [key: string]: string;
+                            };
+                            labels?: {
+                                [key: string]: string;
+                            };
+                            types?: {
+                                [key: string]: string;
+                            };
+                        };
+                        /**
+                         * Format: uri
+                         * @description The namespace of names without a prefix.
+                         */
+                        namespace?: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     listDatasets: {
         parameters: EmptyParameters;
         requestBody?: never;
@@ -35083,6 +35259,309 @@ export interface operations {
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cypherGet: {
+        parameters: {
+            query: {
+                /** @description The graphs of the default graph (SPARQL Protocol). */
+                "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
+                /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
+                format?: components["parameters"]["format"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoning"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description Bypass the query result cache. */
+                nocache?: components["parameters"]["nocache"];
+                /** @description A lower memory budget, in MiB. */
+                "memory-mb"?: components["parameters"]["memoryMb"];
+                /** @description A lower budget of the disk this query's spill files may reserve, in MiB. */
+                "spill-mb"?: components["parameters"]["spillMb"];
+                /** @description A lower budget of intermediate rows. */
+                "max-rows"?: components["parameters"]["maxRows"];
+                /** @description A budget of the rows all operators produce. */
+                "max-rows-produced"?: components["parameters"]["maxRowsProduced"];
+                /** @description A lower budget of the serialized result, in MiB. */
+                "max-result-mb"?: components["parameters"]["maxResultMb"];
+                /** @description Language tags in order of preference, separated by commas, for a property with several strings. */
+                languages?: string;
+                /** @description What a property with several values gives: its least value with a notification, or a `422`. */
+                "multi-valued"?: "first" | "error";
+                /** @description The namespace of names without a prefix, in place of the dataset's. */
+                namespace?: string;
+                /** @description Refuse a query whose answer could differ from openCypher's. */
+                strict?: boolean;
+                /** @description The Cypher query. */
+                query: string;
+                /** @description The query's parameters as a JSON object. */
+                parameters?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rows, or the plan of `EXPLAIN`. */
+            200: {
+                headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        algebra?: string;
+                        data?: {
+                            fields: string[];
+                            values: unknown[][];
+                        };
+                        meta?: Record<string, never>;
+                        notifications: {
+                            code: string;
+                            message: string;
+                            position?: {
+                                column: number;
+                                line: number;
+                            };
+                            severity: string;
+                        }[];
+                        plan?: components["schemas"]["PlanNode"];
+                        sparql?: string;
+                    };
+                    "application/sparql-results+json": components["schemas"]["SparqlResults"];
+                    "application/sparql-results+xml": string;
+                    "application/x-sparkles+json": components["schemas"]["SparklesResult"];
+                    "text/csv": string;
+                    "text/tab-separated-values": string;
+                };
+            };
+            /** @description A malformed request, or a query that is refused. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"] & {
+                        candidates?: string[];
+                        code?: string;
+                        feature?: string;
+                        openCypher?: {
+                            detail: string;
+                            type: string;
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No acceptable result format. */
+            406: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            413: components["responses"]["PayloadTooLarge"];
+            /** @description A property has several values under `multi-valued=error` (`cypher-multi-valued-property`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"] & {
+                        candidates?: string[];
+                        code?: string;
+                        feature?: string;
+                        openCypher?: {
+                            detail: string;
+                            type: string;
+                        };
+                    };
+                };
+            };
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cypherPost: {
+        parameters: {
+            query?: {
+                /** @description The graphs of the default graph (SPARQL Protocol). */
+                "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
+                /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
+                format?: components["parameters"]["format"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoning"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description Bypass the query result cache. */
+                nocache?: components["parameters"]["nocache"];
+                /** @description A lower memory budget, in MiB. */
+                "memory-mb"?: components["parameters"]["memoryMb"];
+                /** @description A lower budget of the disk this query's spill files may reserve, in MiB. */
+                "spill-mb"?: components["parameters"]["spillMb"];
+                /** @description A lower budget of intermediate rows. */
+                "max-rows"?: components["parameters"]["maxRows"];
+                /** @description A budget of the rows all operators produce. */
+                "max-rows-produced"?: components["parameters"]["maxRowsProduced"];
+                /** @description A lower budget of the serialized result, in MiB. */
+                "max-result-mb"?: components["parameters"]["maxResultMb"];
+                /** @description Language tags in order of preference, separated by commas, for a property with several strings. */
+                languages?: string;
+                /** @description What a property with several values gives: its least value with a notification, or a `422`. */
+                "multi-valued"?: "first" | "error";
+                /** @description The namespace of names without a prefix, in place of the dataset's. */
+                namespace?: string;
+                /** @description Refuse a query whose answer could differ from openCypher's. */
+                strict?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The query and its parameters. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    parameters?: Record<string, never> | null;
+                    /** @description The Cypher query. */
+                    query?: string;
+                    /** @description Another name of `query`. */
+                    statement?: string;
+                } & {
+                    [key: string]: unknown;
+                };
+                "application/x-www-form-urlencoded": {
+                    /** @description The query's parameters as a JSON object. */
+                    parameters?: string;
+                    query: string;
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description The rows, or the plan of `EXPLAIN`. */
+            200: {
+                headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        algebra?: string;
+                        data?: {
+                            fields: string[];
+                            values: unknown[][];
+                        };
+                        meta?: Record<string, never>;
+                        notifications: {
+                            code: string;
+                            message: string;
+                            position?: {
+                                column: number;
+                                line: number;
+                            };
+                            severity: string;
+                        }[];
+                        plan?: components["schemas"]["PlanNode"];
+                        sparql?: string;
+                    };
+                    "application/sparql-results+json": components["schemas"]["SparqlResults"];
+                    "application/sparql-results+xml": string;
+                    "application/x-sparkles+json": components["schemas"]["SparklesResult"];
+                    "text/csv": string;
+                    "text/tab-separated-values": string;
+                };
+            };
+            /** @description A malformed request, or a query that is refused. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"] & {
+                        candidates?: string[];
+                        code?: string;
+                        feature?: string;
+                        openCypher?: {
+                            detail: string;
+                            type: string;
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No acceptable result format. */
+            406: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            /** @description A property has several values under `multi-valued=error` (`cypher-multi-valued-property`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"] & {
+                        candidates?: string[];
+                        code?: string;
+                        feature?: string;
+                        openCypher?: {
+                            detail: string;
+                            type: string;
+                        };
+                    };
+                };
+            };
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

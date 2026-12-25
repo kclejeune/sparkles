@@ -21,6 +21,8 @@ mod audit;
 mod branches;
 mod certs;
 mod cli_grants;
+#[cfg(feature = "cypher")]
+mod cypher;
 #[cfg(feature = "reasoning")]
 mod derived_table_cache;
 #[cfg(feature = "reasoning")]

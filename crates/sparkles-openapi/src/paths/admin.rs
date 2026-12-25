@@ -1,5 +1,5 @@
 //! Server, replication, datasets, Fuseki, schema, admin, algorithms, stored queries/views,
-//! stored mappings, and GraphQL routes.
+//! stored mappings, GraphQL and Cypher routes.
 
 use super::{
     DELETE, GET, POST, PUT, RDF, analysis_params, binary, commit_headers, license_task, media,
@@ -1085,5 +1085,134 @@ pub(super) fn graphql(p: &mut Paths) {
                 ("application/json", any_obj().open_obj()),
             ])))
             .errors(&[400]);
+    }}
+}
+
+fn cypher_answer() -> J {
+    let position = || obj_schema! { *"line": int1(), *"column": int1() };
+    let answer = obj_schema! {
+        "data": obj_schema! {
+            *"fields": strings(),
+            *"values": array(array(any())),
+        },
+        *"notifications": array(obj_schema! {
+            *"code": string(),
+            *"severity": string(),
+            *"message": string(),
+            "position": position(),
+        }.desc("A warning, such as `unknown-name`, `multi-valued-property`, `path-multiplicity` or `hint-ignored`.")),
+        "sparql": string(),
+        "algebra": string(),
+        "plan": sref("PlanNode"),
+        "meta": any_obj(),
+    }
+    .desc("Cypher JSON. A node is `{elementId, labels, properties}`, a relationship `{elementId, type, startNodeElementId, endNodeElementId, properties}`, and a path an array that alternates them. `EXPLAIN` answers with `sparql`, `algebra`, `plan` and `notifications` alone, and `PROFILE` adds the first three.");
+    media_content([
+        ("application/json", answer),
+        ("application/sparql-results+json", sref("SparqlResults")),
+        ("application/x-sparkles+json", sref("SparklesResult")),
+        ("application/sparql-results+xml", string()),
+        ("text/csv", string()),
+        ("text/tab-separated-values", string()),
+    ])
+}
+
+fn cypher_error() -> J {
+    json_media(all_of([
+        sref("Error"),
+        obj_schema! {
+            "code": string(),
+            "openCypher": obj_schema! { *"type": string(), *"detail": string() },
+            "feature": string(),
+            "candidates": strings(),
+        }
+        .desc("A refused query. `code` is stable, `openCypher` names the error as the openCypher TCK does, and `feature` or `candidates` add to some codes."),
+    ]))
+}
+
+fn cypher_settings() -> J {
+    let names = || map_of(uri());
+    closed_schema! {
+        "namespace": uri() => "The namespace of names without a prefix.",
+        "names": closed_schema! {
+            "labels": names(),
+            "types": names(),
+            "keys": names(),
+        } => "Names that stand for IRIs, for each role.",
+        "languages": strings() => "Language tags in order of preference.",
+        "multiValued": string_enum(&["first", "error"]) => "What a property with several values gives.",
+        "maxPathLength": int1() => "The greatest upper bound of a variable-length pattern, at most the server's `--cypher-max-path-length`.",
+    }
+    .desc("The Cypher settings of a dataset.")
+}
+
+pub(super) fn cypher(p: &mut Paths) {
+    for (m, id, summary) in [
+        (GET, "cypherGet", "Run a Cypher query (GET)"),
+        (POST, "cypherPost", "Run a Cypher query (POST)"),
+    ] {
+        let mut o = op(m.clone(), "/{ds}/cypher", id, "Cypher", summary)
+            .doc("Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.")
+            .see("cypher")
+            .params(&[
+                "defaultGraphUri",
+                "format",
+                "timeout",
+                "queryReasoning",
+                "reasoningProfile",
+                "maxDerived",
+                "at",
+                "nocache",
+                "memoryMb",
+                "spillMb",
+                "maxRows",
+                "maxRowsProduced",
+                "maxResultMb",
+            ])
+            .q_str("languages", "Language tags in order of preference, separated by commas, for a property with several strings.")
+            .q_enum("multi-valued", &["first", "error"], "What a property with several values gives: its least value with a notification, or a `422`.")
+            .q_str("namespace", "The namespace of names without a prefix, in place of the dataset's.")
+            .q_bool("strict", "Refuse a query whose answer could differ from openCypher's.");
+        if m == GET {
+            o = o
+                .q_req_str("query", "The Cypher query.")
+                .q_str("parameters", "The query's parameters as a JSON object.");
+        } else {
+            let json = open_schema! {
+                "query": string() => "The Cypher query.",
+                "statement": string() => "Another name of `query`.",
+                "parameters": nullable("object"),
+            };
+            let form = open_schema! {
+                *"query": string(),
+                "parameters": string() => "The query's parameters as a JSON object.",
+            };
+            o = o.body(
+                true,
+                "The query and its parameters.",
+                media_content([
+                    ("application/json", json),
+                    ("application/x-www-form-urlencoded", form),
+                ]),
+            );
+        }
+        let o = o
+            .resp_h("200", "The rows, or the plan of `EXPLAIN`.", Some(cypher_answer()), commit_headers())
+            .resp("400", "A malformed request, or a query that is refused.", Some(cypher_error()))
+            .resp("422", "A property has several values under `multi-valued=error` (`cypher-multi-valued-property`).", Some(cypher_error()))
+            .resp("406", "No acceptable result format.", None)
+            .errors(&[408, 410, 413, 503, 507]);
+        p.add(if m == POST { o.errors(&[415]) } else { o });
+    }
+
+    routes! { p, tag = "Cypher", see = "cypher" => {
+        GET "/$/cypher/{ds}" => "getCypherSettings", "Get the Cypher settings"
+            .ok_inline("The settings in effect.", cypher_settings());
+
+        PUT "/$/cypher/{ds}" => "putCypherSettings", "Replace the Cypher settings"
+            .doc("Replaces the settings. A member the body leaves out takes its default. The change makes no commit.")
+            .json_inline_body(true, "", cypher_settings())
+            .ok_inline("The settings in effect.", cypher_settings())
+            .errors(&[400, 409]);
     }}
 }

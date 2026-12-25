@@ -99,7 +99,7 @@ sparkles-client = { workspace = true, features = ["blocking"] }
 rustix = { workspace = true, features = ["pty"] }
 
 [features]
-default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "pkcs11", "graphql", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
+default = ["reasoning", "ontology", "shacl", "shex", "mimalloc", "text", "text-cjk-dict", "geo", "geo-epsg", "otel", "auth", "mcp", "memory", "backup", "backup-encryption", "fmt", "tls", "pkcs11", "graphql", "cypher", "pdf", "pdf-ocr", "office", "embed-local", "mapping-sqlite", "mapping-parquet"]
 # SQLite connections of R2RML and RML mappings (`sparkles map`, `--connection`, the
 # `connections` settings kind); bundles SQLite's C sources
 mapping-sqlite = ["sparkles/mapping-sqlite", "sparkles-runtime/mapping-sqlite", "sparkles-http/mapping-sqlite"]
@@ -178,6 +178,8 @@ fmt = [
 ]
 # the GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
 graphql = ["sparkles/graphql", "sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp?/graphql", "sparkles-assist?/graphql"]
+# read-only openCypher: `/{ds}/cypher`, `/$/cypher/{ds}`, `sparkles cypher`
+cypher = ["sparkles/cypher", "sparkles-runtime/cypher", "sparkles-http/cypher"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead
 mimalloc = ["dep:sparkles-alloc", "sparkles-runtime/mimalloc", "sparkles-http/mimalloc"]

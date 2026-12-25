@@ -29,6 +29,7 @@ server=(
   fmt
   tls
   graphql
+  cypher
   pdf
   pdf-ocr
   office

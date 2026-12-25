@@ -39,6 +39,7 @@ A machine-readable description of this API is served at `/$/openapi.json`. See
 * [Stored queries](#stored-queries)
 * [Temporal select](#temporal-select)
 * [GraphQL](#graphql)
+* [Cypher](#cypher)
 * [`application/x-sparkles+json` (UI result format)](#applicationx-sparklesjson-ui-result-format)
 * [Explain](#explain)
 * [Compression](#compression)
@@ -290,7 +291,7 @@ of the request carries it.
 
 * `dataset`, or `$none`.
 * `operation`: `query`, `update`, `gsp`, `upload`, `patch`, `shacl`, `shex`, `explain`,
-  `admin`, `mcp`, `graphql` or `other`.
+  `admin`, `mcp`, `graphql`, `cypher` or `other`.
 * `status`.
 * `outcome`: `ok`, `client_error`, `error`, `timeout`, `cancelled`, `budget`,
   `rate_limited`, `denied` or `rejected`. `rejected` is a write refused by write-time
@@ -471,7 +472,7 @@ Fuseki's other meters come from Micrometer's JVM and system binders, and Sparkle
 equivalent for them. They are the `jvm_*` memory, garbage collector, thread and class
 loader gauges, `process_files_*`, `process_cpu_usage`, `system_cpu_usage`,
 `system_load_average_1m`, `disk_free_bytes` and `disk_total_bytes`. `/{ds}/shex`,
-`/{ds}/explain`, `/{ds}/graphql`, `/{ds}/prefixes` and the `/$/` routes have no Fuseki
+`/{ds}/explain`, `/{ds}/graphql`, `/{ds}/cypher`, `/{ds}/prefixes` and the `/$/` routes have no Fuseki
 endpoint, so only the Sparkles names count them.
 
 #### Metrics listener
@@ -650,7 +651,7 @@ each request class per client:
 | Class | Requests |
 |-------|----------|
 | `auth` | Every path under `/$/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
-| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/export/{ds}`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
+| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/cypher`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/export/{ds}`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
 | `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, GraphQL mutations (which also count as `query`), `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
 | `admin` | `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
 | `preauth` | Every request, before authentication. Counts failed credential checks per client address and per IPv6 /48. Has no per-dataset form. |
@@ -2174,7 +2175,7 @@ drawn from graphs it may have left out.
 in-memory dataset, it stays registered after a restart but starts empty. The clone
 validates its writes and runs stored queries as the source did when the snapshot was
 taken, and later changes to either dataset's settings stay there. Stored mappings, named
-projections, the GraphQL configuration and gate settings are not copied. A source whose
+projections, the GraphQL configuration, the Cypher settings and gate settings are not copied. A source whose
 stored queries cannot be read refuses an in-memory clone. An in-memory dataset can be
 cloned too, into either type. Its write-time validation and stored queries reach an
 in-memory clone but not a persistent one.
@@ -6171,6 +6172,182 @@ Every `403`, including that of a graph or triple the caller may not change and o
 read-only server, is a plain JSON object with `error` rather than a GraphQL response. The
 command line, the language bindings and the MCP tool `graphql_query` run queries only.
 
+## Cypher
+
+A dataset answers read-only [openCypher](specs/F01-cypher.md) queries at `/{ds}/cypher`.
+Nothing has to be installed or copied. The query reads the dataset as a property graph
+and compiles to the SPARQL algebra that `/{ds}/sparql` runs, so the planner, the indexes,
+budgets, access control, reasoning and past states apply as they do there. The default-on
+Cargo feature `cypher` provides the endpoint.
+
+```sh
+curl localhost:3030/books/cypher -H 'Content-Type: application/json' -d '{
+  "query": "MATCH (p:Person)-[:knows]->(f) WHERE p.age > $min RETURN p.name AS name, f",
+  "parameters": { "min": 30 }
+}'
+```
+
+### The property-graph view
+
+| Property graph | RDF |
+|---|---|
+| Node | An IRI or blank node that is the subject of a triple, or the object of a relationship. |
+| Label | The class of an `rdf:type` triple. `rdfs:Resource` is never a label. |
+| Property | A triple with a literal object, except `rdf:type`. |
+| Relationship | An asserted triple between two resources, except `rdf:type` and `rdf:reifies`. |
+| Relationship properties | The literal-valued triples of an RDF 1.2 reifier of the triple. |
+
+A triple with reifiers is one relationship for each reifier, so parallel relationships
+keep their own properties. A triple without a reifier is one relationship without
+properties. A reified triple that is not asserted is not a relationship. A reifier is a
+resource too, so a pattern `(n)` without a label or property also matches reifiers.
+
+### Names
+
+A name in a query is an IRI in backticks (`` `<http://example.org/Person>` ``), a prefixed
+name (`ex::Person`, or `` `ex:Person` `` in backticks), or a bare name (`Person`). A `PREFIX`
+line before the query declares a prefix, and the dataset's prefixes are known without one.
+A bare name takes the first of these meanings.
+
+1. The IRI that the dataset's settings give the name as a label, type or key.
+2. The dataset's `namespace` followed by the name.
+3. The one IRI in use whose local name is the name. Several candidates are the error
+   `cypher-ambiguous-name`, which lists them.
+4. Nothing. The pattern matches no rows, the property is null, and the response carries
+   the notification `unknown-name`.
+
+Case is never folded. Results write each IRI as the shortest name that resolves back to it.
+
+### Requests
+
+| Method | Path | Access | What it does |
+|---|---|---|---|
+| GET, POST | `/{ds}/cypher` | `read` through the `query` endpoint | Runs a query. `POST` takes `application/json` or a form. |
+| GET | `/$/cypher/{ds}` | `read` | The dataset's settings. |
+| PUT | `/$/cypher/{ds}` | `admin` | Replaces the settings. A member that the body leaves out takes its default. |
+
+The query is `query` or `statement`, and `parameters` is an object, which a form or a
+query string gives as JSON text. The parameters of `/{ds}/sparql` apply in the query
+string or the JSON body: `at`, `timeout`, `reasoning`, `nocache`, `default-graph-uri`,
+`format` and the budget overrides. Four more belong to Cypher.
+
+| Parameter | Values | Default |
+|---|---|---|
+| `languages` | Language tags in order of preference, such as `en,de`. | The dataset's setting, otherwise none. |
+| `multi-valued` | `first` or `error`. | The dataset's setting, otherwise `first`. |
+| `namespace` | An IRI in place of the dataset's namespace. | The dataset's setting. |
+| `strict` | `true` refuses a query whose answer could differ from openCypher's. | `false` |
+
+A property can have several values in RDF. A condition in `WHERE` or in a pattern's
+property map holds when one of the values meets it. Elsewhere `n.p` is the least value in
+SPARQL's order, with the notification `multi-valued-property`, and `multi-valued=error`
+fails the query with `422` instead. A returned node or relationship lists all the values.
+
+### Supported Cypher
+
+- **Clauses:** `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN`, `ORDER BY`, `SKIP`,
+  `LIMIT`, `UNWIND`, `UNION`, `UNION ALL`, `DISTINCT`, and `EXPLAIN` or `PROFILE` before
+  the query.
+- **Variable-length patterns:** `-[:T*1..5]->` gives one row for each path that uses no
+  relationship twice, up to the limit of `serve --cypher-max-path-length` (10). An
+  unbounded pattern such as `-[:T*]->` gives each reachable node once, with the
+  notification `path-multiplicity`. It needs a direction, a lower bound of 0 or 1, and
+  neither a variable nor properties, and otherwise fails with `cypher-unbounded-path`.
+- **Expressions:** arithmetic, comparisons, three-valued logic, `IN` with a constant list,
+  the string operators, `=~`, `CASE`, `coalesce`, pattern predicates in `WHERE`, and the
+  scalar, string, numeric, conversion, node, relationship and path functions of openCypher 9.
+  `lang(x)`, `datatype(x)` and `iri(n)` are additions for RDF.
+- **Aggregates:** `count`, `sum`, `avg`, `min`, `max`, `stDev`, `stDevP` and `collect`.
+
+Values follow SPARQL where the two languages differ. Numbers are equal by value across
+datatypes, and a string with a language tag equals only a string with the same tag. A type
+error at run time and integer division by zero are null, integers have no 64-bit limit,
+and `DISTINCT` and grouping keep the datatypes of numbers apart. `id(n)` is a string, the
+same one as `elementId(n)`.
+
+Write clauses, `LOAD CSV`, `CALL`, `USE`, `START`, `SHOW` and `shortestPath` fail with
+`cypher-unsupported` before any data is read. So do list comprehensions, indexes and
+functions, `UNWIND` and `IN` of a computed list, pattern comprehensions,
+`percentileCont`, `percentileDisc` and the constructors of temporal values. A map or
+`properties(n)` can stand only in the final `RETURN`.
+
+### Responses
+
+`Accept` or `format` selects the format. The default, `application/json`, is modelled on
+the plain JSON of Neo4j's Query API:
+
+```json
+{
+  "data": {
+    "fields": ["name", "f"],
+    "values": [["Alice", { "elementId": "http://example.org/bob",
+                           "labels": ["Person"],
+                           "properties": { "name": ["Bob", "Robert"], "age": 41 } }]]
+  },
+  "notifications": [],
+  "meta": { "commit": 42, "timing": { "compileMs": 0.3, "execMs": 4.1, "totalMs": 5.0 } }
+}
+```
+
+A relationship is `{elementId, type, startNodeElementId, endNodeElementId, properties}`,
+and a path is an array of alternating nodes and relationships. The SPARQL result formats
+(JSON, XML, CSV and TSV) carry exact RDF terms, with a relationship as a triple term. A
+node's `elementId` is its IRI or blank-node label, and `WHERE elementId(n) = $id` finds the
+node again. `application/x-sparkles+json` adds the plan, the SPARQL text and the
+notifications to the SPARQL JSON body.
+
+`EXPLAIN` returns `{sparql, algebra, plan, notifications}` without running the query, and
+`PROFILE` runs it and adds the rows and the actual counts and times.
+
+### Settings
+
+```json
+{
+  "namespace": "http://example.org/",
+  "names": {
+    "labels": { "Person": "http://xmlns.com/foaf/0.1/Person" },
+    "types": { "KNOWS": "http://xmlns.com/foaf/0.1/knows" },
+    "keys": { "name": "http://xmlns.com/foaf/0.1/name" }
+  },
+  "languages": ["en"],
+  "multiValued": "first",
+  "maxPathLength": 10
+}
+```
+
+The settings are configuration, so a change makes no commit. They are kept as
+`cypher.json` in the database directory, and backups, branches and persistent clones carry
+them. A replica does not follow them and needs its own. `maxPathLength` cannot exceed the
+server's limit.
+
+### Cypher errors
+
+An error has the members of every Sparkles error, a `code`, the line and column, and an
+`openCypher` object with the error type and detail that openCypher names, such as
+`{"type": "SyntaxError", "detail": "UndefinedVariable"}`.
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | `cypher-syntax` | The query does not parse. |
+| `400` | `cypher-semantic` | An undefined variable, a conflict of types, a misplaced aggregate or another error of analysis. |
+| `400` | `cypher-unsupported` | A feature that Sparkles does not support, which `feature` names. |
+| `400` | `cypher-ambiguous-name`, `cypher-unknown-prefix` | A name with several candidates, or with a prefix that nothing declares. |
+| `400` | `cypher-unbounded-path`, `cypher-path-too-long` | A variable-length pattern without a supported bound. |
+| `400` | `cypher-parameter` | A parameter that is missing or has the wrong type. |
+| `422` | `cypher-multi-valued-property` | `multi-valued=error` met a node with several values. |
+| `406` | | No acceptable result format. |
+| `408`, `503`, `507` | | The timeout, a cancellation and the budgets, as for SPARQL. |
+
+**Limits and access.** The rows of the answer and the lookups that build its nodes, maps
+and lists count against `max-rows-produced`, and the response against `max-result-mb`.
+Both parts share one deadline. Names resolve against what the caller may read, so an error
+or a notification never names a hidden class or predicate. Requests use the `query` class of
+rate limits and are logged with `operation=cypher`.
+
+`sparkles cypher` runs the same queries on a database directory or a server (see
+[Usage](USAGE.md#cypher)). The Rust API is the crate `sparkles-cypher` and
+`Dataset::cypher()` of the `sparkles` crate.
+
 ## `application/x-sparkles+json` (UI result format)
 
 This result format is modelled on QLever's `qlever-json`. The UI uses it to render results
@@ -8653,8 +8830,9 @@ it uses saved credentials and waits for the task unless `--no-wait` is set.
 * the settings of the full-text, spatial and vector indexes (`text.json`, `geo.json`,
   `vector.json`), dataset index policy overrides (`index-settings.json`), `origin.json`,
   the write-time validation configuration (`validation.json`, `validation-shapes.ttl`
-  and the ShEx schema files), the stored queries (`queries.json`) and the GraphQL
-  configuration (`graphql.json`), when the dataset has them
+  and the ShEx schema files), the stored queries (`queries.json`), the GraphQL
+  configuration (`graphql.json`) and the Cypher settings (`cypher.json`), when the dataset
+  has them
 * `reasoning.json`, unless its inferences were made at a later commit than the captured
   one
 * the view definitions (`views/{name}/view.json`), read under the writer lock with the
@@ -14589,14 +14767,14 @@ without the permission is a `403` before any connection or file is opened, even 
 | `/$/algo/{ds}/projections/{name}` | PUT, DELETE | Dataset `admin`. |
 | `/$/metrics` | GET | `metrics` |
 | `/$/datasets` | POST | `server-admin` |
-| `/$/datasets/{ds}`, `/$/stats/{ds}`, `/$/schema/{ds}…`, `/$/queries/{ds}…` (GET), `/$/prefixes/{ds}`, `/$/commits/{ds}…`, `/$/ready/{ds}`, `/$/reason/{ds}` (GET), `/$/reason/{ds}/query` (GET), `/$/reason/{ds}/diagnostics`, `/$/text/{ds}` (GET), `/$/geo/{ds}` (GET), `/$/vector/{ds}`, `/$/vector/{ds}/{name}` (GET), `/$/snapshots/{ds}…` (GET), `/$/history/{ds}` (GET), `/$/validation/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/describe/{ds}` (GET), `/$/quota/{ds}` (GET), `/$/compaction/{ds}` (GET), `/$/graphql/{ds}…` (GET), `/{ds}/prefixes` (GET) | GET | `read`. `POST /$/vector/{ds}/{name}/recall` and both methods of `/$/vector/{ds}/{name}/projection` need `read` too. |
-| `/$/datasets/{ds}` (DELETE), `/$/datasets/{ds}/clone`, `/$/compact/{ds}`, `/$/backup/{ds}`, `/$/cache/clear/{ds}`, `/$/reason/{ds}` (POST, DELETE), `/$/reason/{ds}/auto`, `/$/reason/{ds}/query` (PUT, DELETE), `/$/text/{ds}` (PUT, DELETE), `/$/text/{ds}/rebuild`, `/$/geo/{ds}` (PUT, DELETE), `/$/geo/{ds}/rebuild`, `/$/vector/{ds}/{name}` (PUT, DELETE), `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/snapshots/{ds}` (POST), `/$/snapshots/{ds}/{name}` (DELETE), `/$/history/{ds}` (PUT), `/$/validation/{ds}`, `/$/rdfs/{ds}`, `/$/describe/{ds}`, `/$/compaction/{ds}` and `/$/graphql/{ds}` (PUT, DELETE), `/$/queries/{ds}/{name}` (PUT, DELETE) | | `admin` |
+| `/$/datasets/{ds}`, `/$/stats/{ds}`, `/$/schema/{ds}…`, `/$/queries/{ds}…` (GET), `/$/prefixes/{ds}`, `/$/commits/{ds}…`, `/$/ready/{ds}`, `/$/reason/{ds}` (GET), `/$/reason/{ds}/query` (GET), `/$/reason/{ds}/diagnostics`, `/$/text/{ds}` (GET), `/$/geo/{ds}` (GET), `/$/vector/{ds}`, `/$/vector/{ds}/{name}` (GET), `/$/snapshots/{ds}…` (GET), `/$/history/{ds}` (GET), `/$/validation/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/describe/{ds}` (GET), `/$/quota/{ds}` (GET), `/$/compaction/{ds}` (GET), `/$/graphql/{ds}…` (GET), `/$/cypher/{ds}` (GET), `/{ds}/prefixes` (GET) | GET | `read`. `POST /$/vector/{ds}/{name}/recall` and both methods of `/$/vector/{ds}/{name}/projection` need `read` too. |
+| `/$/datasets/{ds}` (DELETE), `/$/datasets/{ds}/clone`, `/$/compact/{ds}`, `/$/backup/{ds}`, `/$/cache/clear/{ds}`, `/$/reason/{ds}` (POST, DELETE), `/$/reason/{ds}/auto`, `/$/reason/{ds}/query` (PUT, DELETE), `/$/text/{ds}` (PUT, DELETE), `/$/text/{ds}/rebuild`, `/$/geo/{ds}` (PUT, DELETE), `/$/geo/{ds}/rebuild`, `/$/vector/{ds}/{name}` (PUT, DELETE), `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/snapshots/{ds}` (POST), `/$/snapshots/{ds}/{name}` (DELETE), `/$/history/{ds}` (PUT), `/$/validation/{ds}`, `/$/rdfs/{ds}`, `/$/describe/{ds}`, `/$/compaction/{ds}` and `/$/graphql/{ds}` (PUT, DELETE), `/$/cypher/{ds}` (PUT), `/$/queries/{ds}/{name}` (PUT, DELETE) | | `admin` |
 | `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}` | GET | `read`. A backup of another dataset is `404`. |
 | `/$/backups/{ds}` (POST), `/$/backups/{ds}/{repo}/{backup}` (DELETE), `…/restore`, `…/verify` | | `admin`. A restore also needs it on its target name. |
 | `/$/repositories` | GET | Any caller. `server-admin` gets the full list, callers with `admin` on some dataset get names and types, and other callers get an empty list. |
 | `/$/repositories…` (other routes), `/$/backup-policies…` | | `server-admin` |
 | `/$/quota/{ds}` | PUT, DELETE | `server-admin`. The quota limits what the dataset's own admins can store. |
-| `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/get`, `/{ds}/text`, `/{ds}/diff`, `/{ds}/changes`, `/{ds}/geo`, `/{ds}/graphql`, `/{ds}/graphql/schema`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/data` (GET, HEAD) | | `read` |
+| `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/get`, `/{ds}/text`, `/{ds}/diff`, `/{ds}/changes`, `/{ds}/geo`, `/{ds}/cypher`, `/{ds}/graphql`, `/{ds}/graphql/schema`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/data` (GET, HEAD) | | `read` |
 | `/{ds}/update`, `/{ds}/upload`, `/{ds}/patch` (POST, PATCH), `/{ds}/data` (other methods), `/{ds}/prefixes` (other methods) | | `write` |
 | `/{ds}` | any | Depends on the operation. `update=`, `application/sparql-update` and a patch need `write`, queries and GET need `read`, and other writes need `write`. |
 | `/$/mcp` | any | Any caller. Each tool call needs `read` on its dataset, and `sparql_update` needs `write`. An anonymous caller that can read no dataset gets `401`. See [HTTP endpoint](#http-endpoint-mcp). |
@@ -14669,7 +14847,7 @@ server_models = true
 
 | Endpoint | Requests |
 |---|---|
-| `query` | SPARQL queries on `/{ds}/sparql`, `/{ds}/query` and `/{ds}`, stored-query runs on `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/text`, `/{ds}/geo`, read-only algorithm runs and summaries on `POST /$/algo/{ds}/run`, projection exports on `POST /$/algo/{ds}/export`, and the MCP tools that query |
+| `query` | SPARQL queries on `/{ds}/sparql`, `/{ds}/query` and `/{ds}`, stored-query runs on `/{ds}/queries/{name}`, Cypher queries on `/{ds}/cypher`, `/{ds}/explain`, `/{ds}/text`, `/{ds}/geo`, read-only algorithm runs and summaries on `POST /$/algo/{ds}/run`, projection exports on `POST /$/algo/{ds}/export`, and the MCP tools that query |
 | `update` | SPARQL Update on `/{ds}/update` and `/{ds}`, algorithm write-back on `POST /$/algo/{ds}/run`, and the MCP tool `sparql_update` |
 | `gsp-r` | Graph Store reads (`GET` and `HEAD` on `/{ds}/data`, `/{ds}/get` and `/{ds}`) |
 | `gsp-rw` | Graph Store reads and writes |

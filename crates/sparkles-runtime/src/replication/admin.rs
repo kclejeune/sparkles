@@ -615,6 +615,7 @@ fn is_dataset_read_route(
         | "/{ds}/queries/{name}"
         | "/{ds}/explain"
         | "/{ds}/text"
+        | "/{ds}/cypher"
         | "/{ds}/graphql" => safe || *method == Method::POST,
         "/{ds}/get"
         | "/{ds}/data"

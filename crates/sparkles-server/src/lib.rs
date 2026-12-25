@@ -200,6 +200,8 @@ unsafe fn run() -> Result<ExitCode> {
                 cmd: commands::git::GitCmd::Export { .. } | commands::git::GitCmd::WriteTree { .. },
             }
     );
+    #[cfg(feature = "cypher")]
+    let branch_capable = branch_capable || matches!(&cli.cmd, Cmd::Cypher(_));
     #[cfg(feature = "backup")]
     let branch_capable = branch_capable
         || matches!(
@@ -385,6 +387,8 @@ fn run_command(
         Cmd::Queries(cmd) => commands::queries::run(cmd, opts),
         #[cfg(feature = "graphql")]
         Cmd::Graphql(args) => graphql::run(args, opts),
+        #[cfg(feature = "cypher")]
+        Cmd::Cypher(args) => commands::cypher::run(args, opts, cli.branch.as_deref()),
         Cmd::Diff(args) => commands::diff::run(args, opts),
         Cmd::History(args) => commands::history::run(args, opts),
         #[cfg(any(feature = "shacl", feature = "shex"))]

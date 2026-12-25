@@ -16,6 +16,8 @@ mod cli_branch_ops;
 mod cli_branch_relink;
 mod cli_clone_transfer;
 mod cli_config;
+#[cfg(feature = "cypher")]
+mod cli_cypher;
 mod cli_dataset;
 #[cfg(feature = "reasoning")]
 mod cli_derived_table_cache;

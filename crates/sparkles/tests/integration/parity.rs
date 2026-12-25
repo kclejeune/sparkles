@@ -940,6 +940,18 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("liveQueryWebSocket", "live", |ds| {
             ds.live("q", &Default::default());
         }),
+        op_if!("cypher", "getCypherSettings", "cypher.settings", |ds| {
+            ds.cypher().settings();
+        }),
+        op_if!("cypher", "putCypherSettings", "cypher.set_settings", |ds| {
+            ds.cypher().set_settings(any());
+        }),
+        op_if!("cypher", "cypherGet", "cypher.query", |ds| {
+            ds.cypher().query("q", &any(), &Default::default());
+        }),
+        op_if!("cypher", "cypherPost", "cypher.query", |ds| {
+            ds.cypher().query("q", &any(), &Default::default());
+        }),
         op_if!("graphql", "getGraphqlConfig", "graphql.config.get", |ds| {
             ds.graphql().get(None);
         }),

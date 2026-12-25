@@ -525,6 +525,9 @@ pub(crate) enum Cmd {
     /// the mapping schema
     #[cfg(feature = "graphql")]
     Graphql(graphql::GraphqlArgs),
+    /// Run a read-only openCypher query over a database or a server's dataset
+    #[cfg(feature = "cypher")]
+    Cypher(commands::cypher::CypherArgs),
     /// Merge updates into a freshly built index generation
     Compact(commands::compact::CompactArgs),
     /// Manage backups. Without a subcommand, write a compressed

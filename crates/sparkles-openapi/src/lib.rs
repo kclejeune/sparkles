@@ -1122,6 +1122,11 @@ fn tags() -> J {
             "graphql",
         ),
         (
+            "Cypher",
+            "Read-only openCypher over a dataset, and its settings.",
+            "cypher",
+        ),
+        (
             "Branches",
             "Branches of a dataset and merges between them.",
             "branches-and-merges",

@@ -599,6 +599,10 @@ pub struct AppState {
     /// the ceilings of GraphQL requests (`--graphql-max-depth` and the like)
     #[cfg(feature = "graphql")]
     pub graphql_limits: sparkles_graphql::plan::Limits,
+    /// the greatest upper bound of a variable-length Cypher pattern
+    /// (`--cypher-max-path-length`)
+    #[cfg(feature = "cypher")]
+    pub cypher_max_path_length: u32,
     /// Per-request budgets.
     pub limits: Limits,
     /// Optional test-only override for ontology pattern evaluation limits and response
@@ -1494,6 +1498,8 @@ impl AppState {
             shex_import_limits: Default::default(),
             #[cfg(feature = "graphql")]
             graphql_limits: Default::default(),
+            #[cfg(feature = "cypher")]
+            cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
             limits: Limits::default(),
             access_log: true,
             metrics: crate::obs::Metrics::new(true, 100),
@@ -1593,6 +1599,8 @@ impl AppState {
             shex_import_limits: Default::default(),
             #[cfg(feature = "graphql")]
             graphql_limits: Default::default(),
+            #[cfg(feature = "cypher")]
+            cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
             limits: Limits::default(),
             access_log: false,
             metrics: crate::obs::Metrics::new(false, 100),
