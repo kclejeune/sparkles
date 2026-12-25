@@ -3287,7 +3287,8 @@ response `text/plain`, so that a browser shows it.
 Graph Store writes and uploads read the same syntaxes, and Jena's N3 media types
 (`text/rdf+n3`, `text/n3`, `application/n3`) as Turtle. RDF Thrift and RDF Protobuf bodies
 may use prefix names, values (`valInteger`, `valDecimal`, `valDouble`) and triple terms,
-as Jena writes them. An upload takes them by the file name extensions `.rt`, `.trdf`,
+as Jena writes them. A `valDecimal` whose scale is outside ±1000 is refused, since its plain
+form would have a digit for each unit of the scale. An upload takes them by the file name extensions `.rt`, `.trdf`,
 `.rpb`, `.pbrdf`, `.rj` and `.trix`, compressed or not (`data.trix.gz`).
 
 TriX follows Jena's reader and writer. A `<graph>` without a name holds triples of the
@@ -12621,11 +12622,13 @@ planner builds. The limits are fixed:
   brackets around it. Chains are the operators of an expression such as
   `?a || ?b || …` or `1 + 2 + …`, the steps and operators of a property path, and the
   elements of a group: OPTIONAL, MINUS, UNION, FILTER, BIND, VALUES, a nested group, or a
-  triple with a property path. Each IRI after `DESCRIBE` counts as an element too. The
+  triple with a property path. Each further object of a property path, as in
+  `?s <p>* 1, 2, 3`, is a triple of its own and counts once per step of the path, while
+  the objects of a plain predicate add no level. Each IRI after `DESCRIBE` counts as an element too. The
   count is made on the text and errs on the high side, so a chain of a little under 1024
   elements can already be refused. The error reads `nested deeper than 1024 levels,
-  counting each operator of an expression, step of a property path, element of a group
-  and IRI after DESCRIBE as a level`.
+  counting each operator of an expression, step or object of a property path, element of a
+  group and IRI after DESCRIBE as a level`.
 * A query or update plan nests at most 4000 levels. The planner balances wide
   basic graph patterns, so their width alone does not determine the depth.
   Property paths still count the joins and sorts of their expanded steps. A
@@ -12643,6 +12646,10 @@ planner builds. The limits are fixed:
   and N3. A JSON-LD document nests at most 256 arrays and objects, and an RDF/XML
   document at most 1024 elements. Blank nodes (`[ … ]`) and collections (`( … )`) have no
   limit. The error names the limit that was passed.
+* A ShEx schema in ShExC or ShExR nests at most 128 shape expressions and parenthesized
+  triple expressions. The ShExC error reads `schema expressions nested deeper than 128
+  levels`, with the line and column. A ShExJ schema nests at most 128 JSON arrays and
+  objects.
 * An update cannot store a triple term nested deeper than 256 levels. Without this check,
   an update such as `INSERT { ?s ?p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }`, run again and
   again, would add a level each time.

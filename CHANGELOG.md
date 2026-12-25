@@ -85,6 +85,18 @@
   and memory with measured, partial, estimate-only, unavailable and stale states. The
   arrow keys walk the plan tree.
 
+### Parser, decoder and serializer fixes
+
+- **Nesting limits.** ShExC schemas nested deeper than 128 levels, and SPARQL object lists
+  that repeat a property path past the algebra limit of 1024 levels, are refused with a
+  `400`. Both overflowed the stack and aborted the server.
+- **RDF Thrift and RDF Protobuf.** A `valDecimal` with a scale outside ±1000 is refused
+  instead of allocating a digit per unit of the scale. The entries of a skipped Thrift map
+  of booleans are read, so a declared count cannot keep the reader busy without input, and
+  a Thrift field id outside 16 bits is an error.
+- **`SERVICE` arithmetic.** The query text sent to a remote endpoint keeps the grouping of
+  arithmetic, so `(?v + 1) * 2` is no longer sent as `?v + 1 * 2`.
+
 ### Performance recovery
 
 - **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`
