@@ -992,6 +992,19 @@
   instead of failing or minting another one. The guard signal of a fact with a blank node
   is `unchecked`.
 
+### Damaged and crafted files
+
+- **Text dictionaries.** Loading a compiled `.sdict` file checks the size of its
+  connection matrix, the number of its character categories and every node of its word
+  index, so a crafted file is refused instead of causing a panic or a large allocation.
+- **Korean compounds.** A compound whose dictionary entry lists more parts than the word
+  covers no longer gives empty tokens, and no longer causes a panic at the end of a text.
+  An index with such tokens drops them when it is rebuilt.
+- **Datum grids.** An NTv2 or `.lla` grid whose header declares more subgrids or nodes
+  than the file can hold is refused before memory is allocated for them.
+- **`sparkles check`.** A block offset or first key length near the 64-bit limit is
+  reported as damage instead of stopping the check with a panic.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an
