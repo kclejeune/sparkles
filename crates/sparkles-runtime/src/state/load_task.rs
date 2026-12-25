@@ -151,6 +151,8 @@ impl Inner {
             cancel: cancel.clone(),
             branches: vec![self.branch.clone()],
             dataset_id: Some(self.dataset_id),
+            branch_epoch: None,
+            starter: None,
         });
         TaskHandle {
             state: self.state.clone(),

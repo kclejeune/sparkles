@@ -2819,11 +2819,15 @@ impl AppState {
             finished_at: None,
             message: None,
             progress: Some(0.0),
+            phase: None,
+            estimated_remaining_ms: None,
             cancellable: true,
             detail: None,
             cancel: cancel.clone(),
             branches: vec![branch],
             dataset_id: Some(dataset_id),
+            branch_epoch: None,
+            starter: None,
         });
         Ok(ExportTask {
             tasks: self.tasks.clone(),
