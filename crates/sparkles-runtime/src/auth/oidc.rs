@@ -440,13 +440,13 @@ impl Oidc {
 
     /// Validate a back-channel logout token (OpenID Connect Back-Channel Logout 1.0,
     /// section 2.6): the signature, `iss`, `aud` naming this client, a recent `iat`, the
-    /// logout event, `sid` or `sub`, no `nonce`, and a `jti` not seen before. Returns
-    /// `(sid, sub)`.
+    /// logout event, `sid` or `sub`, no `nonce`, and a `jti` not seen before, which
+    /// this call remembers.
     pub async fn verify_logout_token(
         &self,
         token: &str,
         now: i64,
-    ) -> Result<(Option<String>, Option<String>), JwtError> {
+    ) -> Result<LogoutToken, JwtError> {
         let m = self
             .metadata()
             .await
@@ -501,8 +501,13 @@ impl Oidc {
         if seen.len() >= MAX_SEEN_JTI {
             return Err(JwtError::Unavailable("too many logout tokens".into()));
         }
-        seen.insert(jti, now);
-        Ok((sid, sub))
+        seen.insert(jti.clone(), now);
+        Ok(LogoutToken { sid, sub, jti })
+    }
+
+    /// Accept a verified logout token again, after its logout could not be stored.
+    pub fn forget_logout_token(&self, jti: &str) {
+        self.seen_jti.lock().remove(jti);
     }
 
     /// Where to send the browser after a local logout, when the provider supports
@@ -510,6 +515,13 @@ impl Oidc {
     pub fn end_session_endpoint(&self) -> Option<String> {
         self.metadata.get()?.end_session_endpoint.clone()
     }
+}
+
+/// A verified back-channel logout token: the sessions it ends, by `sid`, `sub` or both.
+pub struct LogoutToken {
+    pub sid: Option<String>,
+    pub sub: Option<String>,
+    pub jti: String,
 }
 
 /// A verified access token of the provider.

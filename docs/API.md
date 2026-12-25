@@ -15296,7 +15296,9 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   logout event, a `jti` not seen before, `sid` or `sub`, and no `nonce`. A token with
   `sid` ends the session the provider opened under that id. A token with only `sub` ends
   every session of that subject. The answer is `200` with `Cache-Control: no-store`, or
-  `400 {"error":"invalid_request"}`. API tokens minted from those sessions stay valid,
+  `400 {"error":"invalid_request"}`. When the server cannot write its session store, the
+  answer is `500` as for a logout, and the server accepts the same token again, so that
+  the provider can repeat the request. API tokens minted from those sessions stay valid,
   because they belong to the account rather than the session. Sessions opened by an
   older version of the server recorded no `sid` or `sub`, so the provider cannot end
   them.

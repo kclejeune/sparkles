@@ -448,8 +448,18 @@ async fn backchannel_logout_ends_sessions() {
 
     // by sid: that session only
     let t = m.sign(&good);
+    // a logout that cannot be stored ends the session in this process only, and the
+    // provider may send the same token again, which then stores it
+    let blocker = block_session_writes(&s);
+    let r = backchannel(&s, &t).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    assert_eq!(session_kind(&s, &c1).await, "anonymous");
+    std::fs::remove_dir(blocker).unwrap();
+    let stored = || std::fs::read_to_string(s.dir.path().join("auth/sessions.json")).unwrap();
+    assert!(stored().contains("sid-1"));
     let r = backchannel(&s, &t).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(!stored().contains("sid-1"));
     assert_eq!(r.header("cache-control"), "no-store");
     assert_eq!(session_kind(&s, &c1).await, "anonymous");
     assert_eq!(session_kind(&s, &c2).await, "oidc");

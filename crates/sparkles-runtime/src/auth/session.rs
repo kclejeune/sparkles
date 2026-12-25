@@ -539,14 +539,15 @@ impl SessionStore {
     }
 
     /// Record the groups an identity has now in its sessions (an OIDC login refreshed
-    /// them). Returns how many sessions changed.
+    /// them). Returns how many sessions changed. On an error they have the new groups in
+    /// this process but not in the file, and the next call writes the store again.
     pub fn refresh_groups(&self, who: &Identity) -> Result<usize> {
         if !self.inner.lock().values().any(|session| {
             session.principal.kind == who.kind
                 && session.principal.name == who.name
                 && session.principal.groups != who.groups
         }) {
-            return Ok(0);
+            return self.retry_save().map(|()| 0);
         }
         let _update = self.authority.begin_update();
         let mut map = self.inner.lock();
@@ -703,6 +704,32 @@ mod tests {
             let reopened = SessionStore::open(path, 110).unwrap();
             assert!(!reopened.contains(&digest), "{name}: the session came back");
         }
+    }
+
+    #[test]
+    fn a_group_refresh_that_could_not_be_stored_is_stored_by_the_next_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let sessions = SessionStore::open(path.clone(), 0).unwrap();
+        let mut who = Identity {
+            kind: Kind::Oidc,
+            name: "ana".into(),
+            groups: vec!["admins".into()],
+            display_name: None,
+        };
+        let (_, digest) = sessions
+            .create(Method::Oidc, who.clone(), None, 100, 1000)
+            .unwrap();
+        who.groups.clear();
+        let groups = |s: &SessionStore| s.get(&digest, 110, None).unwrap().principal.groups;
+        assert!(unwritable(&path, || sessions.refresh_groups(&who)).is_err());
+        // the lost group no longer counts here although the file still has it
+        assert!(groups(&sessions).is_empty());
+        // the retry finds nothing to change, and still fails while the file is unwritable
+        assert!(unwritable(&path, || sessions.refresh_groups(&who)).is_err());
+        assert_eq!(sessions.refresh_groups(&who).unwrap(), 0);
+        let reopened = SessionStore::open(path, 110).unwrap();
+        assert!(groups(&reopened).is_empty(), "the lost group came back");
     }
 
     #[test]

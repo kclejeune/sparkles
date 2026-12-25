@@ -55,6 +55,14 @@ mod tokens;
 pub(super) mod triples;
 mod views;
 
+/// Make every write of the session store fail until the returned directory, which takes
+/// the name of its temporary file, is removed.
+fn block_session_writes(s: &AuthServer) -> std::path::PathBuf {
+    let blocker = s.dir.path().join("auth/sessions.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    blocker
+}
+
 fn open_state(
     dir: &std::path::Path,
     config: &std::path::Path,

@@ -739,7 +739,7 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
     let Some(token) = form.get("logout_token").and_then(J::as_str) else {
         return refused("missing logout_token");
     };
-    let (sid, sub) = match client.verify_logout_token(token, auth.now()).await {
+    let logout = match client.verify_logout_token(token, auth.now()).await {
         Ok(x) => x,
         Err(super::jwt::JwtError::Unavailable(e)) => {
             tracing::warn!(target: "sparkles::auth::handlers", "back-channel logout: {e}");
@@ -757,7 +757,10 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
             return refused("invalid logout_token");
         }
     };
-    match auth.sessions.end_oidc(sid.as_deref(), sub.as_deref()) {
+    match auth
+        .sessions
+        .end_oidc(logout.sid.as_deref(), logout.sub.as_deref())
+    {
         Ok(n) => {
             tracing::info!(
                 target: "sparkles::audit",
@@ -767,6 +770,8 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
             no_store(StatusCode::OK.into_response())
         }
         Err(e) => {
+            // the provider may send the token again, which writes the store again
+            client.forget_logout_token(&logout.jti);
             tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout")
         }
