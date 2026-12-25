@@ -11,8 +11,8 @@ pushes live diffs over SSE and WebSocket
 
 Asynchronous table views are core complete across branches, inferred data, provenance,
 MCP, language bindings, and the web UI. Graph views, `onFailure: reject`, and
-`declassify: true` return `unsupported-option`; commit-time triggers and window witnesses
-remain open; the shared worker pool serializes independent datasets across rounds; and
+`declassify: true` return `unsupported-option`. Commit-time triggers and window witnesses
+remain open. The shared worker pool serializes independent datasets across rounds, and
 backups or clones restore views suspended
 ([capability matrix](../CAPABILITIES.md#capability-status),
 [limits](../guides-limitations.md#querying)).
@@ -36,13 +36,16 @@ Unsupported operators fall back to whole-query recomputation with exact multiset
 
 - **Sharing and recovery:** unrelated commits skip the pass, identical queries under identical grants share one circuit, and state checkpoints to the change log.
 - **Aggregates:** `MIN`, `MAX`, `GROUP_CONCAT`, and `SAMPLE` keep ordered multisets (16 bytes per distinct value), preserving ordering and stable sample values.
-- **Transports and bindings:** live queries run over SSE, WebSocket, `SERVICE view:read`, `sparkles views`, and Rust, Python, Node.js, and JVM APIs. Embedded `views.read` returns one counted document; stream large reads with `view:read`.
+- **Transports and bindings:** live queries and views run over SSE, WebSocket, `SERVICE view:read`, `sparkles views`, and Rust, Python, Node.js, and JVM APIs (including CLI `query --live`). Embedded reads return one counted document; stream large reads with `view:read`.
 - **MCP and inference:** MCP view tools check caller grants and end with their session; oversized events close the resource. Unrestricted circuits compile RDFS rewrites at snapshot time and refresh on schema changes.
 
 SSE and WebSocket streams deliver one page per read (up to 10,000 rows or 1 MiB, or one
-wide row up to 8 MiB), rechecking access on every page. Connections bind to the authorized
-branch name and UUID, so renaming a branch closes them. Active subscriptions count toward
-per-principal limits (or the global limit without authentication).
+wide row up to 8 MiB), rechecking access on every page. A diff that cannot fit atomically
+triggers a reset. If the replacement answer also cannot fit, the stream ends with an error
+and the client reconnects from its last complete answer (or repeats the original request if
+no event ID has arrived). Connections bind to the authorized branch name and UUID, so
+renaming a branch ends them even when the original name is restored. Active subscriptions
+count toward per-principal limits (or the global limit without authentication).
 
 ### WebSocket subscriptions
 
@@ -61,7 +64,12 @@ sequenceDiagram
     C->>S: Subscribe (id, query, optional after / Last-Event-ID)
     S-->>C: Snapshot or reset pages (event + data, version pinned)
     Note over C,S: Client replaces prior answer only on final page
-    S-->>C: Incremental diff (or reset if diff exceeds page limit)
+    alt Update fits page limit
+        S-->>C: Incremental diff (or reset if diff exceeds page limit)
+    else Replacement cannot fit
+        S-->>C: End stream with error
+        Note over C,S: Reconnect from last complete ID (or repeat request if none)
+    end
     C->>S: Unsubscribe {id, unsubscribe: true} or disconnect
     Note over C,S: On disconnect, discard partial pages and resume from last complete ID
 ```

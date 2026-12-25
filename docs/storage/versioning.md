@@ -6,12 +6,12 @@ description: Numbered commits, point-in-time AS OF queries, retention and named 
 
 Curated graphs and agent memories break silently when edits overwrite past states without a
 record. Every committed write in Sparkles advances a gap-free commit sequence so callers
-can query prior states, diff revisions, and merge isolated branches. History, snapshots,
-and branches are core complete; Git export and import are partial without server-to-server
-sync. Expired commit metadata can remain in the catalog, historical text search needs
-`text: true` pins, clones omit snapshot text indexes and `git-sync.json`, direct Rust
-branch mutations check conflicts only on the calling thread, and change requests cover
-governed vocabularies only ([capability matrix](../CAPABILITIES.md#capability-status),
+can query prior states, diff revisions, and merge isolated branches. History, snapshots, and branches are core complete. Git export and import are partial
+without server-to-server sync. Expired commit metadata can remain in the catalog, and
+historical text search needs `text: true` pins. Clones omit snapshot text indexes and
+`git-sync.json`. Direct Rust branch mutations check conflicts only on the calling thread,
+and change requests cover governed vocabularies only
+([capability matrix](../CAPABILITIES.md#capability-status),
 [limits](../architecture-limitations.md#versioning-and-branches)).
 
 See [storage](README.md) for WAL durability and compaction.
@@ -57,16 +57,24 @@ Writable servers run automatic history upkeep every minute; read-only servers sk
 States reconstruct from sparse WAL anchors, expired commits return `HistoryGone`, and
 `Dataset::history()` enforces memory, cancellation, and deadline limits. Indexed snapshots
 keep their RDF generation readable while text indexing runs, and backups with history
-restore each pin's text configuration. Rebasing a pin compacts both the pin and live
-dataset via `sparkles snapshot rebase`.
+restore each pin's text configuration.
 
-To inspect history, diffs, and branches in the browser instead of the CLI, start the
-server and open `http://localhost:3030/ui/datasets?demo=ops-demo`
-([time slider](../USAGE.md#the-time-slider),
-[UI tour](../visualization/ui-tour.md#history-diffs-and-branches)).
+Rebasing a pin rebuilds it as a base generation and compacts the live dataset as well, so
+the disk needs room for both builds. Existing leases and other pins can keep the old
+generation on disk:
 
 ```sh
-sparkles serve --data ./data
+sparkles snapshot rebase --loc DB NAME
+```
+
+To inspect history, diffs, and branches interactively in a separate browser demo (with the
+optional UI build), start the server and open
+`http://localhost:3030/ui/datasets?demo=ops-demo` to open the **Load a demo dataset**
+dialog, then click **Load demo data** ([time slider](../USAGE.md#the-time-slider),
+[UI tour](../visualization/ui-tour.md#history-diffs-and-branches)):
+
+```sh
+sparkles serve --data ./ops-demo-data
 ```
 
 ## Diffs, change feeds and history queries
@@ -89,16 +97,21 @@ commits, snapshots, guards, locks, and stable blank-node labels.
 flowchart TD
     main["main head"] --> fork["Fork branch (zero-copy base)"]
     fork --> edits["Isolated branch commits"]
-    edits --> preview["Three-way merge preview (base / ours / theirs)"]
-    preview -->|"conflicts"| resolve["Apply policy or resolve cells"]
-    resolve --> gate["Check protected-branch gates"]
+    edits --> diverge{"Target diverged?"}
+    diverge -->|"no (fast-forward)"| gate["Check protected-branch gates"]
+    diverge -->|"yes"| preview["Three-way merge preview (base / ours / theirs)"]
+    preview -->|"conflicts (default onConflict: fail -> 409)"| resolve["Leave target unchanged, or apply policy / resolve cells"]
+    resolve --> gate
     preview -->|"clean"| gate
     gate -->|"pass"| publish["Publish merge commit"]
     gate -->|"fail"| abort["Keep target head"]
 ```
 
-Reverts and cherry-picks run as single-commit merges. Protected branches enforce SHACL,
-ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus
+By default, merges use `onConflict: "fail"` and return HTTP 409 leaving the target branch
+unchanged when conflicts remain. Fast-forward merges advance the target directly when no
+target commits diverge. Reverts and cherry-picks run as single-commit merges. Protected
+branches enforce SHACL, ShEx, diagnostic, and query
+[gate suites](../API.md#required-gate-suites) plus
 [change requests](../API.md#change-requests). `governance.json` tracks branch IDs across
 renames and deletions and records merge intents for crash recovery.
 

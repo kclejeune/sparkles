@@ -7,9 +7,9 @@ description: Compressed columnar permutation indexes, MVCC write-ahead log and g
 RDF workloads mix large analytical scans with small transactional edits that must stay
 durable on crash. Sparkles keeps immutable, compressed base generations beneath a WAL-backed
 delta overlay so reads stay lock-free and writes acknowledge only after durability sync.
-Durable commits are complete; storage, loading, and compaction are core complete. Format 5
-is the default, Format 6 and Unix-only Format 7 are opt-in, server tiering remains open,
-NFS and read-only mounts are unsupported, FSST is off by default, and live indexes,
+Durable commits are complete. Storage, loading, and compaction are core complete. Format 5
+is the default, Format 6 and Unix-only Format 7 are opt-in, and server tiering remains
+open. NFS and read-only mounts are unsupported. FSST is off by default, and live indexes,
 vocabulary, and WAL stay unencrypted on disk
 ([capability matrix](../CAPABILITIES.md#capability-status),
 [limits](../architecture-limitations.md#storage-and-durability)).
@@ -34,11 +34,16 @@ formats trade reader compatibility for layout efficiency.
 
 A virtual Format 6 base stays virtual across default-only partial compaction; the first
 named-graph write stays in the delta until a full rebuild writes physical GSPO. Format 7
-writes net changes into linked immutable runs, merging the two oldest runs before adding a
-fifth, and falls back to a full build on cold/tier-bound seeds, run-budget overflows, or
-exhausted vocabulary gaps. Partitioned full builds need at least 128 MiB in the builder
-plan. Disabling either opt-in writer keeps the reader floor required by retained
-generations, and readers open existing Format 6 or 7 datasets without the setting.
+writes net changes into linked immutable runs and merges the two oldest runs before adding
+a fifth. Generations with runs stay local, and the pre-compaction history check assumes
+independent copies of all members, so it can defer a flush that would fit with hard links.
+Permission masks and metered overlays copy edited leaves into private storage, and old
+snapshots keep their rows alive until released, so requests can use more memory. Format 7
+falls back to a full build on cold, tier-bound, or linked seeds, run-budget overflows,
+exhausted vocabulary gaps, or a binding build-memory limit. Partitioned full builds need at
+least 128 MiB in the builder plan. Disabling either opt-in writer keeps the reader floor
+required by retained generations, and readers open existing Format 6 or 7 datasets without
+the setting.
 
 With a server memory pool, a bulk builder reserves its working set before reading sources
 (usually at most half the pool, minimum 128 MiB), reusing that reservation across parsing,
@@ -101,7 +106,9 @@ previous head intact on failure.
 ## Transactions and durability
 
 The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes each write
-between transactional delta staging and bulk generation rebuilds.
+between transactional delta staging and bulk generation rebuilds. Multi-operation updates,
+open write transactions, source loads restricted to particular graphs, and patches
+containing any delete row (even for an absent triple) always stay transactional.
 
 ```mermaid
 flowchart TD

@@ -7,9 +7,9 @@ description: RDF 1.2 and SPARQL serialization formats, CLI database and file too
 Teams sharing RDF and SPARQL across servers, scripts, and editors need consistent parsing,
 formatting, and diagnostics. Sparkles shares one format stack, formatter, and linter across
 the server, CLI, browser workbench, and bindings. CLI and LSP checks for SPARQL are
-complete; embedded queries have narrower editor support, and the linter refuses inputs
-above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes,
-and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×
+complete, while embedded queries have narrower editor support. The linter refuses inputs
+above `--max-bytes` and skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank
+nodes. It also skips JSON-LD `@index` queries, files over 8 MiB, and expansions above 4×
 ([limits](../guides-limitations.md#querying)).
 
 ## RDF 1.2 and result formats
@@ -35,10 +35,10 @@ The `sparkles` binary combines the server,
 | Reasoning and schemas | `infer`, `shacl`, `shex`, `validation`, `schema`, `queries`, `graphql`, `index` | `index vector` supports remote targets. |
 | File and protocol tools | `convert` (`riot`), `qparse`, `uparse`, `compare` (`rdfdiff`), `rsparql`, `rupdate`, `rset`, `rdfpatch` | `iri` and `langtag` validate identifiers; `completions` and `man` generate shell docs. |
 
-Remote commands read `SPARKLES_SERVER` and saved logins. On `sparkles update`, `--loc`
-overrides the environment variable, rejects mixing local and remote flags (exit status 2),
-checks branch agreement on qualified names like `ds@review`, and previews local writes
-with dry-run mode ([USAGE.md](../USAGE.md#previewing-a-write)).
+Remote commands read `SPARKLES_SERVER` and saved logins. For target selection,
+`sparkles update` lets `--loc` override the environment variable, rejects mixing local and
+remote flags (exit status 2), checks branch agreement on qualified names like `ds@review`,
+and previews local writes with dry-run mode ([USAGE.md](../USAGE.md#previewing-a-write)).
 
 ```sh
 sparkles query --loc ./data/org 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'

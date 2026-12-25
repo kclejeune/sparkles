@@ -4,10 +4,10 @@ description: SPARQL 1.0–1.2 queries and updates, Jena ARQ extensions, federate
 
 # Querying
 
-Applications running RDF graphs need standards-compliant SPARQL with predictable memory
+Applications querying RDF graphs need standards-compliant SPARQL with predictable memory
 use. Sparkles compiles SPARQL 1.0–1.2 and Jena ARQ queries through one planner to eager or
-streaming execution over compressed quad indexes. The listed W3C SPARQL suites pass;
-streaming and disk spill are partial (eligible operators only), and Sparkles omits
+streaming execution over compressed quad indexes. The listed W3C SPARQL suites pass.
+Streaming and disk spill are partial (eligible operators only), and Sparkles omits
 selected ARQ JavaScript and legacy extensions, JSON queries, and `shortest(…)` syntax
 ([capability matrix](../CAPABILITIES.md#capability-status),
 [limits](../guides-limitations.md#querying)).
@@ -106,9 +106,10 @@ ordering for larger groups. Groups above 128 inputs split along shared keys with
 [plan depth limit](../API.md#nesting-limits) ([optimizations](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
 
 A single pull executor serves collected and streamed answers using shared hash/merge join,
-grouping, and serialization kernels. Automatic mode streams with a cursor (including
-initial bindings) when all plan operators support streaming. Whole-answer consumers collect
-eagerly, and write transactions reject explicit automatic or streaming requests
+grouping, and serialization kernels. Automatic mode (`execution=auto`) streams with a
+cursor, including initial bindings, when all plan operators support streaming. When no
+explicit mode is set, whole-answer consumers collect eagerly. Write transactions collect
+eagerly and reject explicit automatic or streaming requests
 ([policy.rs](../../crates/sparkles-core/src/sparql/policy.rs)).
 
 ```mermaid
@@ -124,7 +125,7 @@ flowchart TD
     cursor --> results
 ```
 
-Under streaming mode, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text,
+Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-silent `SERVICE`, full-text,
 history, GeoSPARQL, paths, and path search stream under memory credit and cancel on
 disconnect ([spec](../specs/X14-unified-executor/SPEC.md#outcome)). **Facets** in the UI
 brushes values into filters.

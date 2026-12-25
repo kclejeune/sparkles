@@ -6,16 +6,17 @@ description: How a Sparkles query and write pass through access control, the eng
 
 A query, a validation check, and a reasoning run agree only when they evaluate the same
 graph state. Sparkles executes them in one process over one versioned store, so each
-operation sees a fixed commit. Storage, durability, and SPARQL execution are implemented;
-server tiering and some derived features remain partial (see the
+operation sees a fixed commit. Storage, durability, and SPARQL execution are implemented.
+Server tiering remains open, and some derived features remain partial (see the
 [capability matrix](../CAPABILITIES.md)).
 
 ![Applications and the server use the same query engine over versioned RDF](../images/architecture-overview.svg)
 
 ## Commits, writes, and reads
 
-A dataset holds a default graph and named graphs. Each accepted write creates a new commit,
-while readers hold the commit they started with and branches fork from any commit to
+A dataset holds a default graph and named graphs. Each accepted write that changes a
+dataset creates a new commit, while a no-op write creates no commit and returns the current
+head. Readers hold the commit they started with, and branches fork from any commit to
 isolate edits before merge.
 
 ```mermaid
@@ -23,7 +24,7 @@ flowchart TD
     w["Write request"] --> guard["Single writer + validation guards"]
     guard -->|"dry run"| prev["Return preview (no commit)"]
     guard -->|"reject"| abort["Keep prior head"]
-    guard -->|"accept"| wal["Sync WAL + append delta overlay"]
+    guard -->|"accepted change"| wal["Sync WAL + append delta overlay"]
     wal --> head["Advance branch head"]
     head -.->|"background"| compact["Compact into new base generation"]
     r["Query / read"] --> view["Apply caller access view"]

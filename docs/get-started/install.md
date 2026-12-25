@@ -152,8 +152,9 @@ export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-To try a seeded graph immediately, start the server and open
-`http://localhost:3030/ui/datasets?demo=ops-demo`.
+With the optional UI build enabled, start the server and open
+`http://localhost:3030/ui/datasets?demo=ops-demo` to open the **Load a demo dataset**
+dialog, then click **Load demo data**.
 
 ```sh
 sparkles serve --data ./data
