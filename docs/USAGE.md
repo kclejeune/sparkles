@@ -3755,6 +3755,9 @@ warnings.
   Opening the store can truncate a final transaction with missing terms or
   no records. The catalog can catch up from the log. Losing history before
   the generation is an error.
+- An older generation whose log cannot be read makes the open fail when the
+  catalog does not record that generation's commits. A generation newer than
+  `CURRENT` with such a log is set aside. Neither is removed.
 - The server can rebuild a damaged spatial index or catch up a stale text
   index. Full spatial checks also verify the data checksums of `geo/rtree.spkg`
   and `geo/column.spkg`. Missing expected pattern or reifier files and

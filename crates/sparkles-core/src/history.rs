@@ -2415,7 +2415,7 @@ pub fn retained_offline(
         } else {
             match recs.iter().rev().find(|c| c.generation == no) {
                 Some(c) => c.seq.max(base.seq),
-                None => crate::store::try_wal_end(&dir, &base)?,
+                None => crate::store::wal_end(&dir, &base)?,
             }
         };
         h.gens.insert(
@@ -2507,12 +2507,10 @@ pub fn reconstructable_offline(root: &Path, dataset_id: uuid::Uuid) -> Result<Ve
         }
         let dir = root.join(&name);
         // a generation whose commits a compaction carried over has none of its own
-        let end = recs
-            .iter()
-            .rev()
-            .find(|c| c.generation == no)
-            .map(|c| c.seq.max(base.seq))
-            .unwrap_or_else(|| crate::store::wal_end(&dir, &base));
+        let end = match recs.iter().rev().find(|c| c.generation == no) {
+            Some(c) => c.seq.max(base.seq),
+            None => crate::store::wal_end(&dir, &base)?,
+        };
         h.gens.insert(
             no,
             GenEntry {
@@ -2566,8 +2564,9 @@ thread_local! {
 /// dataset written by a release before commit metadata keeps its generations. A complete
 /// build of this dataset that a power loss kept `CURRENT` from switching to counts as
 /// well when neither its base commit nor any commit in its log is past `head`, the head
-/// recovered from the current generation, so it holds nothing the store lacks. Every other
-/// case may be data that a wrong or restored `CURRENT` hides.
+/// recovered from the current generation, so it holds nothing the store lacks. A log that
+/// cannot be read may hold such a commit, so it does not count. Every other case may
+/// be data that a wrong or restored `CURRENT` hides.
 fn unfinished(
     dir: &Path,
     dataset_id: uuid::Uuid,
@@ -2604,7 +2603,8 @@ fn unfinished(
         Ok(b) if blank(&b) => Ok(()),
         Ok(_) => match commit::read_gen_commit(dir) {
             Ok(Some((id, c, _))) if id == dataset_id => {
-                let end = crate::store::wal_end(dir, &c);
+                let end = crate::store::wal_end(dir, &c)
+                    .map_err(|e| format!("its log cannot be read: {e}"))?;
                 if c.seq <= head && end <= head {
                     Ok(())
                 } else {

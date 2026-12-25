@@ -17088,9 +17088,12 @@ fn open_history(
         let end = if no == current {
             head
         } else {
-            catalog
-                .last_in_generation(no)
-                .map_or_else(|| wal_end(&dir, &base), |e| e.max(base.seq))
+            // an unreadable log fails the open: a guess at its end could make the
+            // collection below remove a generation that a pin or the retention needs
+            match catalog.last_in_generation(no) {
+                Some(e) => e.max(base.seq),
+                None => wal_end(&dir, &base)?,
+            }
         };
         let bytes = if no == current { 0 } else { dir_size(&dir) };
         h.gens.insert(
@@ -17228,47 +17231,51 @@ fn delta_ids_end<'a>(quads: impl IntoIterator<Item = &'a [Id; 4]>) -> u64 {
         .unwrap_or(0)
 }
 
-/// The last commit in a generation's WAL, from its commit records alone, or the base's
-/// when the log cannot be read.
-pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> u64 {
-    try_wal_end(dir, base).unwrap_or(base.seq)
-}
-
-/// [`wal_end`], with an error for a log that is there and cannot be read.
-pub(crate) fn try_wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
+/// The last commit in a generation's WAL, from its commit records alone: the base commit
+/// for a missing log or one without commits. Damage that a later record proves durable is
+/// told from a torn tail by the rule of [`replay_wal`] (see [`wal_torn_from`]). A log that
+/// cannot be read, whose version this build does not read, or that is damaged before its
+/// tail is an error. It may hold commits, and callers decide from the end which
+/// generations nothing needs, so an unreadable log must not pass for an empty one.
+pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
     let path = dir.join("wal.log");
     let buf = match std::fs::read(&path) {
         Ok(buf) => buf,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base.seq),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into());
+        }
     };
     let recs = buf.as_chunks::<WAL_REC>().0;
     let version = wal::committed_version_of(&buf, &path)?;
     let (mut end, mut txn_start) = (base.seq, 0usize);
     for (i, rec) in recs.iter().enumerate() {
         match rec[0] {
-            WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => {}
-            WAL_HEADER if i == 0 => txn_start = 1,
-            WAL_COMMIT => {
-                match commit::open_wal_commit(rec, &buf[txn_start * WAL_REC..i * WAL_REC]) {
-                    Some(Ok((seq, _, _, flags))) => {
-                        if wal::configuration_records(
-                            &buf[txn_start * WAL_REC..i * WAL_REC],
-                            version,
-                            flags,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                        end = seq;
-                    }
-                    Some(Err(())) | None => break,
-                }
-                txn_start = i + 1;
+            WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => continue,
+            WAL_HEADER if i == 0 => {
+                txn_start = 1;
+                continue;
             }
-            _ => break,
+            WAL_COMMIT => {
+                let data = &buf[txn_start * WAL_REC..i * WAL_REC];
+                if let Some(Ok((seq, _, _, flags))) = commit::open_wal_commit(rec, data) {
+                    // a sealed malformed binding is corruption, as it is to the replay
+                    wal::configuration_records(data, version, flags)?;
+                    end = seq;
+                    txn_start = i + 1;
+                    continue;
+                }
+            }
+            _ => {}
         }
+        if wal_torn_from(&buf, i, end + 1) {
+            break;
+        }
+        return Err(Error::Corrupt(format!(
+            "{}: damaged record at byte {}, before the last commit",
+            path.display(),
+            i * WAL_REC
+        )));
     }
     Ok(end)
 }

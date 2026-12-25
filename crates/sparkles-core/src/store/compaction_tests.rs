@@ -2210,6 +2210,196 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json(
 
 for_each_layout!(open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json);
 
+/// The ways a generation's log can be unreadable in the tests below.
+const UNREADABLE_LOGS: [&str; 4] = [
+    "I/O error",
+    "damaged header",
+    "future version",
+    "damage before the last commit",
+];
+
+/// Make the log at `path` unreadable in the way `case` names.
+fn make_log_unreadable(path: &Path, case: &str) {
+    let mut b = std::fs::read(path).unwrap();
+    match case {
+        // reading a directory fails for every user, unlike a file without permissions
+        "I/O error" => {
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("records"), b).unwrap();
+            return;
+        }
+        "damaged header" => b[1] ^= 0xff,
+        "future version" => b[8..12].copy_from_slice(&u32::MAX.to_le_bytes()),
+        // the later commits prove that the damaged first one was durable
+        "damage before the last commit" => b[WAL_REC + 1] ^= 0xff,
+        _ => unreachable!("{case}"),
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+/// The file names in `dir`, for comparing a generation before and after an open.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+fn open_keeps_a_newer_generation_whose_log_cannot_be_read(options: fn() -> StoreOptions) {
+    // CURRENT was restored to the generation before the newest one, so the base of the
+    // newest is the head and only its log shows that it holds later commits. An open that
+    // cannot read the log must not take it for one without commits and remove the only
+    // copy of them.
+    for case in UNREADABLE_LOGS {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, older, _, _) = compacted(dir.path(), options);
+        let saved = dir.path().join("saved");
+        copy_dir(&root.join(&older), &saved);
+        let s = Store::open(&root, options()).unwrap();
+        s.compact().unwrap();
+        for i in 4..8 {
+            churn(&s, i);
+        }
+        drop(s);
+        let cur = current(&root);
+        if !root.join(&older).exists() {
+            copy_dir(&saved, &root.join(&older));
+        }
+        let log = root.join(&cur).join("wal.log");
+        make_log_unreadable(&log, case);
+        let files = file_names(&root.join(&cur));
+        std::fs::write(root.join("CURRENT"), &older).unwrap();
+        if let Err(e) = Store::open(&root, options()) {
+            // the check of log versions, which runs before anything is settled, refuses a
+            // header that cannot be read or that names a version of a later release
+            assert!(
+                matches!(case, "I/O error" | "future version"),
+                "{case}: {e}"
+            );
+            assert_eq!(file_names(&root.join(&cur)), files, "{case}");
+            continue;
+        }
+        let aside = set_aside(&root);
+        assert_eq!(aside.len(), 1, "{case}: {:?}", gens(&root));
+        assert!(
+            aside[0].starts_with(&format!("{cur}.set-aside-")),
+            "{case}: {aside:?}"
+        );
+        assert_eq!(file_names(&root.join(&aside[0])), files, "{case}");
+    }
+}
+
+for_each_layout!(open_keeps_a_newer_generation_whose_log_cannot_be_read);
+
+fn an_unreadable_log_has_no_end(options: fn() -> StoreOptions) {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, cur, _, _) = compacted(dir.path(), options);
+    let s = Store::open(&root, options()).unwrap();
+    churn(&s, 4);
+    let head = s.head_commit().seq;
+    drop(s);
+    let (_, base, _) = commit::read_gen_commit(&root.join(&cur)).unwrap().unwrap();
+    assert!(base.seq < head);
+    assert_eq!(wal_end(&root.join(&cur), &base).unwrap(), head);
+    for case in UNREADABLE_LOGS {
+        let copy = dir.path().join(case.replace('/', "-"));
+        copy_dir(&root.join(&cur), &copy);
+        make_log_unreadable(&copy.join("wal.log"), case);
+        let e = wal_end(&copy, &base).expect_err(case);
+        assert!(e.to_string().contains("wal.log"), "{case}: {e}");
+    }
+    // a torn last commit was never acknowledged, so the log ends before it
+    let copy = dir.path().join("torn");
+    copy_dir(&root.join(&cur), &copy);
+    let log = copy.join("wal.log");
+    let mut b = std::fs::read(&log).unwrap();
+    let last = b
+        .as_chunks::<WAL_REC>()
+        .0
+        .iter()
+        .rposition(|r| r[0] == WAL_COMMIT);
+    b[last.unwrap() * WAL_REC + 9] ^= 0xff;
+    std::fs::write(&log, b).unwrap();
+    assert_eq!(wal_end(&copy, &base).unwrap(), head - 1);
+    // and a log that was never created holds no commit
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(wal_end(&copy, &base).unwrap(), base.seq);
+}
+
+for_each_layout!(an_unreadable_log_has_no_end);
+
+fn open_refuses_an_older_generation_whose_log_cannot_be_read(options: fn() -> StoreOptions) {
+    // Without the commit catalog, the log alone says which commits an older generation
+    // holds. Taking an unreadable one for empty makes the pinned commit look unheld, and
+    // the collection at open then removes its generation.
+    for case in UNREADABLE_LOGS {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let s = Store::open(&root, options()).unwrap();
+        s.load(&[nt(100, 0)]).unwrap();
+        for i in 0..4 {
+            churn(&s, i);
+        }
+        let pinned = s.head_commit().seq;
+        let state = dump(&s);
+        s.create_snapshot("old", &At::Commit(pinned), None).unwrap();
+        let holder = current(&root);
+        // the base record of the current generation is all that a rebuilt catalog knows of
+        // older ones, and it names the generation before, so the holder is two back
+        for c in 4..6 {
+            churn(&s, c);
+            s.compact().unwrap();
+        }
+        drop(s);
+        assert!(gens(&root).contains(&holder), "{:?}", gens(&root));
+        let catalog = std::fs::read(root.join("commits.bin")).unwrap();
+        std::fs::remove_file(root.join("commits.bin")).unwrap();
+
+        // a readable log keeps the generation, and the pinned commit reads again once the
+        // catalog is back
+        let control = dir.path().join("control");
+        copy_dir(&root, &control);
+        drop(Store::open(&control, options()).unwrap());
+        assert!(gens(&control).contains(&holder), "{:?}", gens(&control));
+        std::fs::write(control.join("commits.bin"), &catalog).unwrap();
+        let s = Store::open(&control, options()).unwrap();
+        assert_eq!(dump_at(&s, pinned), state);
+        drop(s);
+
+        make_log_unreadable(&root.join(&holder).join("wal.log"), case);
+        let files = file_names(&root.join(&holder));
+        let opened = Store::open(&root, options()).err();
+        assert!(gens(&root).contains(&holder), "{case}: {:?}", gens(&root));
+        assert_eq!(file_names(&root.join(&holder)), files, "{case}");
+        let e = opened.unwrap_or_else(|| panic!("{case}: the open succeeded"));
+        // the check of log versions reports the failed read of a header without its path
+        assert!(
+            case == "I/O error" || e.to_string().contains("wal.log"),
+            "{case}: {e}"
+        );
+        // and check does not advise removing the generation
+        let report = crate::check::check(&root, &Default::default()).unwrap();
+        let notes: Vec<&str> = report
+            .checks
+            .iter()
+            .flat_map(|c| &c.issues)
+            .map(|i| i.message.as_str())
+            .collect();
+        assert!(
+            notes.iter().any(|l| l.contains("leave it in place"))
+                && !notes
+                    .iter()
+                    .any(|l| l.contains("old generation") && l.contains("safe to remove")),
+            "{case}: {notes:?}"
+        );
+    }
+}
+
+for_each_layout!(open_refuses_an_older_generation_whose_log_cannot_be_read);
+
 fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence(
     options: fn() -> StoreOptions,
 ) {

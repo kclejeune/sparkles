@@ -1103,6 +1103,10 @@
   retired-generation directory reclamation, pager/compaction/bulk retry semantics,
   caller-visible disk reserve checks and branch residency unload races, and wired the
   `windows-storage` storage, catalog and backup job into `.github/workflows/ci.yml`.
+- **Unreadable logs of other generations.** Opening a dataset no longer takes a generation
+  log that it cannot read for one without commits, which could remove a complete
+  generation. A newer generation is set aside, and an older one whose commits the catalog
+  does not record makes the open fail.
 - **Pre-`0.1.0` binding and workspace hygiene.** Reused shared export publish and close
   helpers across bindings, mirrored lints, consolidated workspace dependency pins, added
   crate repository metadata, pruned unused dependencies, removed the legacy incremental
