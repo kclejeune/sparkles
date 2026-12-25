@@ -643,12 +643,13 @@ cursors, the memory charge and how long it lasts, the measuring of a plan withou
 allocation, an end that does not change, operators that register after the end, limited
 views and cached results. The router tests in `router_tests/auth/progress.rs` cover the
 event stream, the JSON snapshot, other callers, narrowed grants, cancellation, ended
-queries, failed responses and refused requests. Those in `router_tests/handoff.rs` cover a client that leaves before the cursor
-opens or before it reads the answer, and the memory of an unread answer. Those in
-`stream_idle_tests.rs` cover an answer that times out while its body is neither read nor
-dropped. The tests of `state/running.rs` cover the bounds of the ended queries, the order in
-which a disconnect is settled and the end of an aborted transfer. `progress.test.ts` covers
-the merging of events, reconnection, the marks and the stop.
+queries, failed responses and refused requests. Those in `router_tests/handoff.rs` cover a
+client that leaves before the cursor opens or before it reads the answer, and the memory of
+an unread answer. Those in `stream_idle_tests.rs` cover an answer that times out while its
+body is neither read nor dropped. The tests of `state/running.rs` cover the bounds of the
+ended queries, the order in which a disconnect is settled, the end of an aborted transfer,
+a body dropped during its abort and the memory of an evicted query whose body is still
+held. `progress.test.ts` covers the merging of events, reconnection, the marks and the stop.
 `ui/tests/mock/live-plan.spec.ts` drives the query page, A18 and the server page with a
 scripted stream, and `ui/tests/e2e/live-plan.spec.ts` runs A1 and A7 against a
 server.

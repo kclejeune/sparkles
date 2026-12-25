@@ -866,8 +866,10 @@ async fn the_first_end_of_a_body_decides_between_timeout_and_cancelled() {
         let state = shared.state.lock();
         if dropped_first {
             assert!(matches!(state.failure, Some(sparkles::Error::Cancelled)));
+            assert_eq!(shared.abort.cause(), Some(Outcome::Cancelled));
         } else {
             assert!(matches!(state.failure, Some(sparkles::Error::Timeout)));
+            assert_eq!(shared.abort.cause(), Some(Outcome::Timeout));
         }
     }
 }
@@ -899,7 +901,9 @@ fn an_abort_tells_the_outcome_of_the_first_failure() {
             Shared::remember(&mut shared.state.lock(), first);
         }
         let action = shared.abort_locked(&mut shared.state.lock(), &sparkles::Error::Timeout);
-        assert!(heard.lock().is_empty());
+        // a body that goes now, before anyone is told, already finds the cause
+        assert!(heard.lock().is_empty() && !shared.abort.is_aborted());
+        assert_eq!(shared.abort.cause(), Some(outcome));
         shared.complete_abort(action);
         assert_eq!(*heard.lock(), [outcome]);
         shared.abandoned();

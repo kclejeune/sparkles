@@ -79,10 +79,13 @@ impl Shared {
         // The observer reads this if the body is dropped before `complete_abort` runs its
         // callback. A drop that it has already recorded stays the first end.
         self.abort.latch_failure();
+        let outcome = Outcome::of(state.failure.as_ref().unwrap_or(error));
+        // before the body's owner can drop it, which would tell of a client that left
+        self.abort.record(outcome);
         Some(AbortAction {
             receiver: state.receiver.take(),
             waker: state.waker.take(),
-            outcome: Outcome::of(state.failure.as_ref().unwrap_or(error)),
+            outcome,
         })
     }
     fn complete_abort(&self, action: Option<AbortAction>) {

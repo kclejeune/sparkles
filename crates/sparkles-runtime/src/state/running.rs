@@ -9,6 +9,7 @@ use crate::obs::CancelOnDrop;
 use sparkles::sparql::progress::{Outcome, Progress};
 use sparkles::sparql::{QueryOptions, QueryTelemetry};
 use std::collections::VecDeque;
+use std::sync::Weak;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -136,8 +137,11 @@ impl Ended {
 pub struct Registration {
     registry: Arc<RunningQueries>,
     key: (String, String),
-    /// The query, when it was asked for its progress.
-    watched: Option<Arc<Query>>,
+    /// The query, when it was asked for its progress. The registry holds it until its end
+    /// and as long as it keeps ended queries, which a held body must not extend.
+    watched: Option<Weak<Query>>,
+    /// What aborts the transfer of a watched query's answer.
+    abort: Option<StreamAbort>,
     /// Whether the client still waits for something, so that a drop means that it went
     /// away.
     waiting: bool,
@@ -188,22 +192,23 @@ impl Registration {
     /// know.
     pub fn answered(&mut self, failure: Option<Outcome>) {
         self.waiting = false;
-        if let Some(outcome) = failure
-            && let Some(progress) = self.progress()
-        {
-            progress.conclude(outcome);
+        if let Some(outcome) = failure {
+            self.conclude(outcome);
         }
     }
 
     /// End a watched query as soon as its transfer is aborted, with the outcome of the
     /// transfer's first failure. The connection of a client that stopped reading may
     /// neither poll nor drop the body, so the end cannot wait for this registration.
-    pub fn end_on(&self, abort: &StreamAbort) {
+    pub fn end_on(&mut self, abort: &StreamAbort) {
         let Some(query) = self.watched.clone() else {
             return;
         };
+        self.abort = Some(abort.clone());
         let (registry, key) = (self.registry.clone(), self.key.clone());
         abort.bind_registration(move |outcome| {
+            // it is gone when it ended with its body before
+            let Some(query) = query.upgrade() else { return };
             if let Some(watch) = &query.watch {
                 watch.progress.conclude(outcome);
             }
@@ -211,9 +216,15 @@ impl Registration {
         });
     }
 
-    fn progress(&self) -> Option<&Progress> {
-        let watch = self.watched.as_ref()?.watch.as_ref()?;
-        Some(&watch.progress)
+    fn progress(&self) -> Option<Arc<Progress>> {
+        let query = self.watched.as_ref()?.upgrade()?;
+        Some(query.watch.as_ref()?.progress.clone())
+    }
+
+    fn conclude(&self, outcome: Outcome) {
+        if let Some(progress) = self.progress() {
+            progress.conclude(outcome);
+        }
     }
 
     /// The client went away before it had the whole answer.
@@ -227,11 +238,21 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        // The abort can be under way and not have told of its cause yet, which came before
+        // this drop.
+        if let Some(outcome) = self.abort.as_ref().and_then(StreamAbort::cause) {
+            self.conclude(outcome);
+        }
         if self.waiting {
             self.gone();
         }
         match &self.watched {
-            Some(query) => self.registry.end(&self.key, query),
+            // the registry lets go of it only after its end
+            Some(query) => {
+                if let Some(query) = query.upgrade() {
+                    self.registry.end(&self.key, &query);
+                }
+            }
             None => drop(self.registry.entries.lock().remove(&self.key)),
         }
     }
@@ -307,12 +328,13 @@ impl RunningQueries {
             telemetry,
             watch,
         });
-        let watched = query.watch.is_some().then(|| query.clone());
+        let watched = query.watch.is_some().then(|| Arc::downgrade(&query));
         entries.insert(key.clone(), query);
         Registration {
             registry: self.clone(),
             key,
             watched,
+            abort: None,
             waiting: false,
             disconnect,
         }
@@ -419,7 +441,8 @@ mod tests {
         let registration = Registration {
             registry: registry.clone(),
             key,
-            watched: Some(query),
+            watched: Some(Arc::downgrade(&query)),
+            abort: None,
             waiting: false,
             disconnect: CancelOnDrop(cancel),
         };
@@ -518,8 +541,8 @@ mod tests {
         for late in [false, true] {
             let registry = Arc::new(RunningQueries::default());
             let (mut held, progress) = registered(&registry, "stalled");
-            let ended = held.watched.as_ref().unwrap().watch.as_ref().unwrap();
-            let ended = ended.ended();
+            let query = held.watched.as_ref().unwrap().upgrade().unwrap();
+            let ended = query.watch.as_ref().unwrap().ended();
             progress.conclude(Outcome::Ok);
             let abort = StreamAbort::default();
             if late {
@@ -552,6 +575,76 @@ mod tests {
         abort.fire(Outcome::Timeout);
         assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
         assert_eq!(ids(&registry.ended.lock()), ["left"]);
+    }
+
+    #[test]
+    fn a_held_body_does_not_keep_an_evicted_query() {
+        for aborted in [true, false] {
+            let registry = Arc::new(RunningQueries::default());
+            let (mut held, progress) = registered(&registry, "stalled");
+            let query = held.watched.clone().unwrap();
+            let profile = Arc::downgrade(&progress);
+            drop(progress);
+            let abort = StreamAbort::default();
+            held.end_on(&abort);
+            held.answering();
+            // either the body or the signal outlives the end
+            let held = if aborted {
+                abort.fire(Outcome::Timeout);
+                Some(held)
+            } else {
+                drop(held);
+                None
+            };
+            assert_eq!(ids(&registry.ended.lock()), ["stalled"]);
+            assert!(query.upgrade().is_some());
+
+            let gone = registry
+                .ended
+                .lock()
+                .keep(self::query("big"), MAX_ENDED_BYTES);
+            assert_eq!(gone.len(), 1);
+            drop(gone);
+            assert!(query.upgrade().is_none());
+            assert!(profile.upgrade().is_none());
+            drop(held);
+            abort.fire(Outcome::Timeout);
+            assert_eq!(ids(&registry.ended.lock()), ["big"]);
+        }
+    }
+
+    #[test]
+    fn a_body_dropped_during_its_abort_keeps_the_cause() {
+        // while the abort is announced
+        let registry = Arc::new(RunningQueries::default());
+        let (mut held, progress) = registered(&registry, "announced");
+        progress.conclude(Outcome::Ok);
+        let abort = StreamAbort::default();
+        held.end_on(&abort);
+        held.answering();
+        let (end, during) = (progress.clone(), Arc::new(Mutex::new(None)));
+        let seen = during.clone();
+        abort.bind_admission(move || {
+            drop(held);
+            *seen.lock() = end.snapshot().outcome;
+        });
+        abort.fire(Outcome::Timeout);
+        assert_eq!(*during.lock(), Some(Outcome::Timeout));
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        assert_eq!(ids(&registry.ended.lock()), ["announced"]);
+
+        // and once it is decided, before it is announced
+        let (mut held, progress) = registered(&registry, "decided");
+        progress.conclude(Outcome::Ok);
+        let abort = StreamAbort::default();
+        held.end_on(&abort);
+        held.answering();
+        abort.record(Outcome::Timeout);
+        drop(held);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        abort.fire(Outcome::Cancelled);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        assert_eq!(ids(&registry.ended.lock()), ["announced", "decided"]);
     }
 
     fn ids(ended: &Ended) -> Vec<&str> {

@@ -386,7 +386,7 @@ fn finish_serialized_response(
     ds: &Arc<Dataset>,
     params: &Params,
     uri: &Uri,
-    guard: Registration,
+    mut guard: Registration,
     timeout: Option<std::time::Duration>,
     meta: OpenMeta,
     quick: Option<(u64, Instant)>,

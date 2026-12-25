@@ -31,8 +31,10 @@ enum End {
 struct SignalState {
     /// Recorded before the callbacks run, so that a drop between the two finds it.
     end: Option<End>,
-    /// Why the body ended, from its first failure, once it was aborted.
-    aborted: Option<Outcome>,
+    /// The outcome of the body's first failure, from the moment that the abort is decided.
+    cause: Option<Outcome>,
+    /// The abort is announced, which is after the body gave up its buffers.
+    aborted: bool,
     admission_bound: bool,
     observation_bound: bool,
     admission: Option<Callback>,
@@ -46,7 +48,18 @@ pub struct Abort(Arc<Mutex<SignalState>>);
 
 impl Abort {
     pub fn is_aborted(&self) -> bool {
-        self.0.lock().aborted.is_some()
+        self.0.lock().aborted
+    }
+
+    /// Settle why the body is aborted, before [`fire`](Self::fire) announces it. The first
+    /// cause stays.
+    pub fn record(&self, outcome: Outcome) {
+        self.0.lock().cause.get_or_insert(outcome);
+    }
+
+    /// Why the body is aborted, also while the abort is still being announced.
+    pub fn cause(&self) -> Option<Outcome> {
+        self.0.lock().cause
     }
 
     /// Record that the body failed. Returns whether it did so before the client dropped it.
@@ -91,7 +104,7 @@ impl Abort {
     /// now if it already was.
     pub fn bind_registration(&self, callback: impl FnOnce(Outcome) + Send + 'static) {
         let mut state = self.0.lock();
-        if let Some(outcome) = state.aborted {
+        if let Some(outcome) = state.cause.filter(|_| state.aborted) {
             drop(state);
             finalize_callback("registration", Box::new(move || callback(outcome)));
             return;
@@ -125,7 +138,7 @@ impl Abort {
             };
             assert!(!*bound, "body lifetime callback registered twice");
             *bound = true;
-            if state.aborted.is_some() {
+            if state.aborted {
                 Some(callback)
             } else {
                 let slot = if admission {
@@ -150,18 +163,20 @@ impl Abort {
         }
     }
 
-    /// Announce that the body was aborted, with the outcome of its first failure. Only the
-    /// first call has an effect.
+    /// Announce that the body was aborted, with `outcome` as the cause unless one was
+    /// [recorded](Self::record). Only the first call has an effect.
     pub fn fire(&self, outcome: Outcome) {
-        let (callbacks, registration) = {
+        let (callbacks, registration, outcome) = {
             let mut state = self.0.lock();
-            if state.aborted.is_some() {
+            if state.aborted {
                 return;
             }
-            state.aborted = Some(outcome);
+            state.aborted = true;
+            let outcome = *state.cause.get_or_insert(outcome);
             (
                 [state.admission.take(), state.observation.take()],
                 state.registration.take(),
+                outcome,
             )
         };
         for (kind, callback) in ["admission", "observation"].into_iter().zip(callbacks) {
