@@ -4,7 +4,9 @@
 //!
 //! A run evaluates two queries on the snapshot. The first looks for a fact that the metric
 //! cannot aggregate, and the second computes the values. Both are compiled from the stored
-//! text, so the same version gives the same answer on the same commit.
+//! text, whose facts are the same on every evaluation of one commit
+//! ([`check_stable`]), so the check holds for the values and the same version gives the
+//! same answer on the same commit.
 
 use crate::Dataset;
 use crate::error::Result;
@@ -12,7 +14,7 @@ use crate::incr::ViewState;
 use crate::incr::views::ViewMode;
 use crate::sparql::{QueryOptions, QueryResult};
 use crate::store::Snapshot;
-use crate::stored::metric::{Metric, Source, error};
+use crate::stored::metric::{Metric, Source, check_stable, error};
 use crate::stored::{Bindings, Stored};
 use oxrdf::Term;
 use serde_json::{Map, Value, json};
@@ -87,8 +89,11 @@ fn usable_view<'m>(
     holds.then_some(name)
 }
 
-/// The rows of a SELECT result as terms by variable name.
-fn rows(r: &QueryResult) -> Result<Vec<Vec<(String, Term)>>> {
+/// The terms of one result row by variable name.
+type Row = Vec<(String, Term)>;
+
+/// The rows of a SELECT result.
+fn rows(r: &QueryResult) -> Result<Vec<Row>> {
     let decoded = r.rows()?;
     Ok(decoded
         .iter()
@@ -113,6 +118,88 @@ fn count(row: &[(String, Term)], name: &str) -> u64 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once between the check and the values of the next evaluation.
+    static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A metric's run with its dimensions and limit resolved.
+struct Evaluation<'a> {
+    run: &'a Run<'a>,
+    metric: &'a Metric,
+    by: Vec<&'a str>,
+    limit: usize,
+    snap: &'a Arc<Snapshot>,
+    opts: &'a QueryOptions,
+}
+
+impl Evaluation<'_> {
+    fn compiled(&self, text: Option<String>) -> Result<String> {
+        text.ok_or_else(|| {
+            crate::Error::invalid(format!("the metric '{}' does not compile", self.run.name))
+        })
+    }
+
+    /// Check the facts of `source` and compute the values from them, one row past the
+    /// limit when there are more.
+    fn values(&self, source: Source<'_>) -> Result<Vec<Row>> {
+        let query = &self.run.stored.definition.query;
+        let check = self.compiled(self.metric.check_query(query, source, &self.by))?;
+        let found = crate::sparql::query(self.snap.clone(), &check, self.opts)?;
+        if let Some(row) = rows(&found)?.first() {
+            return Err(unusable(self.run.name, self.metric, &self.by, row));
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CHECK.with_borrow_mut(Option::take) {
+            hook();
+        }
+        let values =
+            self.compiled(
+                self.metric
+                    .value_query(query, source, &self.by, self.limit + 1),
+            )?;
+        rows(&crate::sparql::query(
+            self.snap.clone(),
+            &values,
+            self.opts,
+        )?)
+    }
+
+    /// The name of the metric's view and the values read from it, or `None` when the
+    /// facts must come from the query.
+    ///
+    /// Each read resolves the view by its name, so the reads count only when no view
+    /// changed from before its definition was checked until after the last read. A view
+    /// that was replaced, removed or suspended in between is left for the query, which
+    /// needs nothing outside the snapshot.
+    fn view_values(&self, ds: &Dataset) -> Result<Option<(&str, Vec<Row>)>> {
+        let query = &self.run.stored.definition.query;
+        let usable = || usable_view(ds, self.snap, self.metric, query, self.opts);
+        // looking a view up can bring its settings up to date, which counts as a change
+        if usable().is_none() {
+            return Ok(None);
+        }
+        let views = ds.views();
+        let epoch = views.definition_epoch();
+        let Some(name) = usable() else {
+            return Ok(None);
+        };
+        match self.values(Source::View(name)) {
+            Ok(found) if views.definition_epoch() == epoch => Ok(Some((name, found))),
+            // the query would run past the same limits
+            Err(
+                e @ (crate::Error::Timeout
+                | crate::Error::Cancelled
+                | crate::Error::BudgetExceeded(_)),
+            ) => Err(e),
+            // a refusal is repeated by the query if the facts deserve it
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+}
+
 /// Evaluate `run` on `snap` with the options `opts` of the caller, which carry its view of
 /// the dataset, its budgets and the dataset's query defaults.
 pub fn evaluate(
@@ -128,6 +215,8 @@ pub fn evaluate(
             run.name
         )));
     };
+    // a stored file can predate the rule, and a run can bring functions of its own
+    check_stable(&def.query, opts.extensions.as_deref()).map_err(crate::Error::invalid)?;
     let by = metric.dimensions_of(run.by)?;
     let limit = run.limit.clamp(1, MAX_ROWS);
     let mut opts = opts.clone();
@@ -143,28 +232,26 @@ pub fn evaluate(
     }
     opts.work.get_or_insert_with(Default::default);
 
-    let view = usable_view(ds, snap, metric, &def.query, &opts);
-    let source = view.map_or(Source::Facts, Source::View);
-    let compiled = |text: Option<String>| {
-        text.ok_or_else(|| {
-            crate::Error::invalid(format!("the metric '{}' does not compile", run.name))
-        })
+    let evaluation = Evaluation {
+        run,
+        metric,
+        by,
+        limit,
+        snap,
+        opts: &opts,
     };
-    let check = compiled(metric.check_query(&def.query, source, &by))?;
-    let found = crate::sparql::query(snap.clone(), &check, &opts)?;
-    if let Some(row) = rows(&found)?.first() {
-        return Err(unusable(run.name, metric, &by, row));
-    }
-    let values = compiled(metric.value_query(&def.query, source, &by, limit + 1))?;
-    let result = crate::sparql::query(snap.clone(), &values, &opts)?;
-    let mut found = rows(&result)?;
+    let (view, mut found) = match evaluation.view_values(ds)? {
+        Some((name, found)) => (Some(name), found),
+        None => (None, evaluation.values(Source::Facts)?),
+    };
+    let by = &evaluation.by;
     let truncated = found.len() > limit;
     found.truncate(limit);
 
     let mut out = Vec::with_capacity(found.len());
     for row in &found {
         let mut dimensions = Map::new();
-        for d in &by {
+        for d in by {
             dimensions.insert(
                 (*d).to_string(),
                 cell(row, d).map_or(Value::Null, crate::sparql::results::term_json),
@@ -208,10 +295,7 @@ pub fn evaluate(
         "by": by,
         "rows": out,
         "truncated": truncated,
-        "source": match source {
-            Source::Facts => "facts",
-            Source::View(_) => "view",
-        },
+        "source": if view.is_some() { "view" } else { "facts" },
         // the value of a caller that reads some graphs only is of those graphs
         "restricted": opts.graphs.is_some(),
     });
@@ -229,7 +313,7 @@ pub fn evaluate(
     }
     Ok(Answer {
         json: j,
-        query: compiled(metric.value_query(&def.query, Source::Facts, &by, limit))?,
+        query: evaluation.compiled(metric.value_query(&def.query, Source::Facts, by, limit))?,
     })
 }
 

@@ -70,6 +70,23 @@ impl StoredQueries {
         self.ds.state().queries.put(name, def, change, v)
     }
 
+    /// [`put_as`](Self::put_as) for a caller whose stable identity is `account`. A caller
+    /// has one account whichever of its credentials it used, and an independent review
+    /// of a metric compares accounts.
+    pub fn put_by(
+        &self,
+        name: &str,
+        def: Definition,
+        change: Change,
+        v: Viewer<'_>,
+        account: Option<String>,
+    ) -> Result<Saved> {
+        self.ds
+            .state()
+            .queries
+            .put_by(name, def, change, v, account)
+    }
+
     /// Why `queries.json` could not be read, if it could not. The catalog is then empty
     /// and refuses changes, so the file is never overwritten.
     pub fn error(&self) -> Option<String> {

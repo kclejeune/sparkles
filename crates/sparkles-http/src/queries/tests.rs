@@ -27,10 +27,15 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_with(|_| {})
+}
+
+fn server_with(change: impl FnOnce(&mut AppState)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let state = Arc::new(
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
-    );
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    change(&mut state);
+    let state = Arc::new(state);
     let ds = state.create("t", DbType::Persistent).unwrap();
     ds.store
         .load(&[Source::from_bytes(
@@ -738,4 +743,35 @@ async fn a_metric_refuses_a_fact_it_would_count_twice() {
     let r = get(&s.app, &format!("/t/queries/ages?at={before}"), "*/*").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["commit"], before);
+}
+
+#[tokio::test]
+async fn a_metric_keeps_to_the_result_byte_limit() {
+    let s = server();
+    put(&s.app, "ages", ages("approved"), &[]).await;
+    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let size = r.body.len();
+    for (limit, status) in [
+        (size, StatusCode::OK),
+        (size - 1, StatusCode::INSUFFICIENT_STORAGE),
+    ] {
+        let s = server_with(|st| st.limits.max_result_bytes = Some(limit as u64));
+        put(&s.app, "ages", ages("approved"), &[]).await;
+        // a request lowers the server's limit and never raises it
+        for uri in ["/t/queries/ages", "/t/queries/ages?max-result-mb=1"] {
+            let r = get(&s.app, uri, "*/*").await;
+            assert_eq!(r.status, status, "{uri}: {}", r.body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metric_with_volatile_facts_is_not_stored() {
+    let s = server();
+    let mut def = ages("approved");
+    def["query"] = "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age ?knows WHERE { ?p ex:age ?a BIND(?a * RAND() AS ?age) BIND(true AS ?knows) }".into();
+    let r = put(&s.app, "ages", def, &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("the same facts"), "{}", r.body);
 }

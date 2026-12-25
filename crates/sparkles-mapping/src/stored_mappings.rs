@@ -335,6 +335,7 @@ impl Catalog {
             parent: (have > 0).then_some(have),
             created: sparkles_core::builder::now_rfc3339(),
             author: change.author,
+            author_identity: None,
             message: change.message,
             dataset_commit: change.dataset_commit,
             digest: digest(current.as_ref().map(|c| c.version.digest.as_str()), &def),

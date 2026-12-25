@@ -119,8 +119,14 @@ impl Tools<'_> {
         let read = self.read_pin(&ds, at_commit, at.as_ref(), deadline)?;
         let mode = Self::reasoning_mode(&ds, None)?;
         let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
+        // The defaults come from `ds`, which is the branch that the call names. Its name
+        // is the one of main, whose views and inferences are of other data.
+        let mut defaults = ds.dataset.query_options();
+        ds.dataset
+            .stored_inference_view(reasoning)
+            .apply(&mut defaults);
         let mut opts = self
-            .query_options(&ds.name, Endpoint::Query, reasoning, deadline, &prefix_map)
+            .query_options_with_defaults(&ds.name, Endpoint::Query, defaults, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
         self.apply_demand(&ds, mode, None, None, &mut opts)?;
         let mut answer = sparkles::metric::evaluate(
@@ -137,6 +143,7 @@ impl Tools<'_> {
         )
         .map_err(|e| ctx.engine(e))?;
         answer.json["dataset"] = ds.name.clone().into();
+        super::tools::evidence_bytes(&answer.json, self.cfg().max_bytes, &ctx)?;
         Ok(answer)
     }
 }

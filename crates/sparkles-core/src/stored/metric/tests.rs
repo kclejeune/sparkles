@@ -293,3 +293,98 @@ fn an_independent_review_needs_a_second_author() {
         2
     );
 }
+
+#[test]
+fn an_independent_review_compares_accounts() {
+    let c = Catalog::open(None).unwrap();
+    let admin = Viewer {
+        name: Some("token:tok_1"),
+        admin: true,
+        owner: None,
+        trusted: false,
+    };
+    let put = |m: Value, author: &str, account: Option<&str>| {
+        c.put_by(
+            "revenue",
+            revenue(m),
+            change(author),
+            admin,
+            account.map(str::to_string),
+        )
+    };
+    let draft = json!({ "review": "independent" });
+    let approved = json!({ "review": "independent", "status": "approved" });
+    // two credentials of one account have different author names
+    put(draft.clone(), "tok_1", Some("user:ann")).unwrap();
+    for (author, account) in [
+        ("tok_2", Some("user:ann")),
+        ("ann", Some("user:ann")),
+        ("tok_3", None),
+    ] {
+        assert_eq!(
+            code(put(approved.clone(), author, account)),
+            "metric-review",
+            "{author}"
+        );
+    }
+    // a name that is not backed by an account does not count for an untrusted caller
+    assert_eq!(
+        code(c.put("revenue", revenue(approved.clone()), change("bo"), admin)),
+        "metric-review"
+    );
+    let saved = put(approved.clone(), "tok_1", Some("user:bo")).unwrap();
+    assert_eq!(saved.stored.version.version, 2);
+    // a draft of a caller without an account has nobody to be independent of
+    let c = Catalog::open(None).unwrap();
+    c.put("revenue", revenue(draft), change("cfg"), admin)
+        .unwrap();
+    assert_eq!(
+        code(c.put_by(
+            "revenue",
+            revenue(approved),
+            change("bo"),
+            admin,
+            Some("user:bo".into())
+        )),
+        "metric-review"
+    );
+}
+
+#[test]
+fn facts_that_can_change_between_evaluations_are_refused() {
+    let query = |body: &str| {
+        with(
+            json!({ "dimensions": null }),
+            json!({ "query": format!(
+                "PREFIX ex: <http://ex.org/> SELECT ?order ?amount WHERE {{ ?order ex:amount ?a {body} }}"
+            ) }),
+        )
+    };
+    for body in [
+        "BIND(RAND() AS ?amount)",
+        "BIND(IF(RAND() < 0.5, ?a, 0) AS ?amount)",
+        "BIND(SECONDS(NOW()) AS ?amount)",
+        "BIND(?a AS ?amount) FILTER(STRLEN(STRUUID()) > 0)",
+        "BIND(?a AS ?amount) BIND(UUID() AS ?u)",
+        "BIND(?a AS ?amount) BIND(BNODE() AS ?b)",
+        "BIND(?a AS ?amount) FILTER EXISTS { ?order ex:until ?t FILTER(?t > NOW()) }",
+        "BIND(?a AS ?amount) MINUS { ?order ex:x ?x FILTER(RAND() < 0.5) }",
+        "{ SELECT ?order (?r AS ?amount) WHERE { ?order ex:b ?b BIND(RAND() AS ?r) } }",
+        "{ SELECT ?order ?amount WHERE { ?order ex:b ?amount } LIMIT 5 }",
+        "{ SELECT ?order (SAMPLE(?b) AS ?amount) WHERE { ?order ex:b ?b } GROUP BY ?order }",
+        "BIND(<http://ex.org/fn>(?a) AS ?amount)",
+        "BIND(<http://jena.apache.org/ARQ/function#now>() AS ?amount)",
+    ] {
+        let e = query(body).check().unwrap_err();
+        assert!(e.to_string().contains("the same facts"), "{body}: {e}");
+    }
+    for body in [
+        "BIND(ABS(?a) AS ?amount)",
+        "BIND(?a AS ?amount) FILTER NOT EXISTS { ?order ex:void true }",
+        "{ SELECT ?order (COUNT(?l) AS ?amount) WHERE { ?order ex:line ?l } GROUP BY ?order }",
+    ] {
+        query(body)
+            .check()
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+}

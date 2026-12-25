@@ -5358,6 +5358,12 @@ The query projects every variable that the metric names. It has no `FROM` clause
 `SERVICE` and no outer `LIMIT` or `OFFSET`. The definition is visible to the dataset and
 sets no `results`. Its parameters bind single values, and none of them is called `by`.
 
+A run evaluates the query more than once, so the query must return the same facts each
+time on one commit. A definition is refused with `400` when it uses the clock, random
+values, fresh identifiers such as `UUID()` and `BNODE()`, an extension function other than
+a cast, full-text search or another computed property. A subquery cannot have a `LIMIT`
+or an `OFFSET`, and `COUNT` is the only aggregate that it can use.
+
 **Approval.** A run without `version` uses the newest approved version, so storing a draft
 changes no answer. A metric without an approved version answers `409` with the code
 `metric-not-approved`, and one that was deprecated after its last approval answers
@@ -5366,9 +5372,17 @@ lets a reviewer check a draft, and the answer reports the status.
 
 With `review: "independent"` a version is approved in two steps. One administrator stores
 the draft, and another stores the same definition with `status: "approved"`. The server
-answers `409 metric-review` when the two have the same author, when either has none or
-when the approved text differs from the draft. The rule stays in force while a kept
-version of the name has it, so a new version cannot lift it.
+answers `409 metric-review` when one account stored both, when either caller has no
+account or when the approved text differs from the draft. The rule stays in force while a
+kept version of the name has it, so a new version cannot lift it.
+
+The accounts are compared and not the credentials. A password, a session and every token
+that a user minted count as that user, although `author` names the token. A token of the
+configuration file belongs to no account, so it can neither draft nor approve under this
+rule. Accounts of different sign-in methods, such as `user:ann` and
+`oidc:ann@example.org`, count as two, so one person should not hold both as an
+administrator. The CLI and the libraries open the dataset directly and are trusted with
+the author that they name.
 
 **Running a metric.** `GET` or `POST /{ds}/queries/{name}?by=country` groups the value by
 the listed dimensions. `by` can be repeated, hold names separated by commas, or be an
@@ -5393,7 +5407,9 @@ is always JSON.
 and `at` repeats a run on an earlier commit. `value` is the lexical form of the number.
 It is `null` when an average, a least or a greatest value has no facts. `facts` counts the
 facts of the row, and an allocated fact counts in each of its groups. A run returns at
-most 10,000 rows in the order of the dimensions, and `truncated` reports a cut. The run
+most 10,000 rows in the order of the dimensions, and `truncated` reports a cut. The answer
+counts against `--max-result-mb` and `max-result-mb`, or against `--max-bytes` over MCP,
+and a larger one is refused. The run
 applies the caller's graph view, and `restricted` is `true` when the caller reads only
 some graphs, since the value then covers those graphs. `parameters` lists the bound
 values of a definition with parameters.
@@ -5419,7 +5435,8 @@ The check and the aggregation each evaluate the stored query, and `allocate` eva
 a third time. A `view` avoids that work. A run reads the view when the caller has no access
 restriction, the run reads the head under the dataset's default settings, and the view is
 maintained, belongs to no principal and has the same query text. Any other run evaluates
-the query. `source` reports `facts` or `view`. A metric with a `view` takes no parameters.
+the query. A run whose view is replaced, removed or suspended before it has read the values
+also starts again from the query. `source` reports `facts` or `view`. A metric with a `view` takes no parameters.
 
 **Private definitions.** A definition with `visibility: "private"` belongs to the caller
 that stores it, and any caller with `read` through the `query` endpoint keeps private

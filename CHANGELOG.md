@@ -162,7 +162,10 @@
 - A run that would count a fact twice answers `422 metric-fan-out`, or splits the fact over
   its groups with `fanOut: "allocate"`.
 - Runs use the newest approved version, so a draft changes no answer.
-  `review: "independent"` requires a second administrator to approve the exact draft.
+  `review: "independent"` requires a second administrator to approve the exact draft. The
+  review compares accounts, so two credentials of one administrator count once.
+- The query of a metric must return the same facts on every evaluation of a commit. Clocks,
+  random values and other unstable constructs are refused when the metric is stored.
 - MCP offers each approved metric as a tool. Ask answers a question that names one, by its
   name, an alias or an example question, without calling a model.
 - A metric can name an incremental view that holds its facts, which unrestricted runs at

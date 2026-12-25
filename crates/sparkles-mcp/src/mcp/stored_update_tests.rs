@@ -625,3 +625,87 @@ fn every_governed_outcome_is_audited_once() {
         assert!(!f.to_string().contains("ex.org"), "{f}");
     }
 }
+
+const AGES: &str =
+    "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age WHERE { ?p a ex:Person ; ex:age ?age }";
+
+fn put_ages(s: &McpServer, view: Option<&str>) {
+    let mut metric = json!({
+        "aggregate": "sum", "measure": "age", "grain": ["p"], "dimensions": ["p"],
+        "status": "approved"
+    });
+    if let Some(v) = view {
+        metric["view"] = v.into();
+    }
+    s.state
+        .get("t")
+        .unwrap()
+        .queries
+        .put(
+            "ages",
+            serde_json::from_value(json!({ "query": AGES, "metric": metric })).unwrap(),
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
+        .unwrap();
+}
+
+/// A branch has the view of `main` by the same name, over its own data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metric_on_a_branch_reads_the_view_of_the_branch() {
+    let s = writable();
+    let main = s.state.get("t").unwrap();
+    let mut def = sparkles::incr::ViewDef::table(AGES);
+    def.branches = vec!["*".into()];
+    main.dataset.views().put("ages", def).unwrap();
+    put_ages(&s, Some("ages"));
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    let insert = "PREFIX ex: <http://ex.org/> INSERT DATA { ex:cy a ex:Person ; ex:age 100 }";
+    dev.dataset.update(insert).unwrap();
+    // the two heads have the same number, so a commit cannot tell them apart
+    main.dataset
+        .update("PREFIX ex: <http://ex.org/> INSERT DATA { ex:di a ex:Person ; ex:age 1 }")
+        .unwrap();
+    for ds in [&main, &dev] {
+        ds.dataset
+            .views()
+            .wait_built("ages", std::time::Duration::from_secs(10))
+            .unwrap();
+    }
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    for (args, sum) in [
+        (json!({}), "56"),
+        (json!({ "branch": "dev" }), "155"),
+        (json!({ "branch": "main" }), "56"),
+    ] {
+        let out = run(&s, &reader, "t__ages", args.clone()).await.unwrap();
+        assert_eq!(out["rows"][0]["value"], sum, "{args}: {out}");
+        assert_eq!(out["source"], "view", "{args}: {out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metric_keeps_to_the_result_byte_limit() {
+    let mut s = writable();
+    put_ages(&s, None);
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    let args = json!({ "by": ["p"] });
+    let out = run(&s, &reader, "t__ages", args.clone()).await.unwrap();
+    let size = out.to_string().len();
+    for (limit, fits) in [(size, true), (size - 1, false)] {
+        s = McpServer::new(
+            s.state.clone(),
+            McpConfig {
+                max_bytes: limit,
+                ..McpConfig::default()
+            },
+        );
+        match run(&s, &reader, "t__ages", args.clone()).await {
+            Ok(_) => assert!(fits, "{limit}"),
+            Err(e) => {
+                assert!(!fits, "{limit}: {}", e.message);
+                assert_eq!(&*e.code, "budget-result-bytes", "{}", e.message);
+            }
+        }
+    }
+}

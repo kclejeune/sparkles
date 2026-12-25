@@ -1003,6 +1003,14 @@ impl Principal {
         self.stored_owner.as_deref()
     }
 
+    /// The account behind this caller, such as `user:bob`. A minted token and a session
+    /// have the account of the user they belong to, so two credentials of one user are
+    /// one account. `None` for a token of the configuration file, the anonymous caller
+    /// and the local one, which belong to nobody that the server knows.
+    pub fn account(&self) -> Option<String> {
+        self.info.owner.as_ref().map(Identity::log_name)
+    }
+
     /// This caller as the stored-query catalog sees it on dataset `ds`, naming the
     /// private queries of `owner` when given.
     pub fn viewer<'a>(&'a self, ds: &str, owner: Option<&'a str>) -> sparkles::stored::Viewer<'a> {

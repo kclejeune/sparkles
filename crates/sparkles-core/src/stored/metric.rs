@@ -10,7 +10,7 @@
 //! The aggregation is compiled to SPARQL around the stored text. The caller's request
 //! chooses among declared names only and never contributes query text.
 
-use super::{Change, DefKind, Definition, Stored, mentions, parse, valid_name, valid_param_name};
+use super::{DefKind, Definition, Stored, mentions, parse, valid_name, valid_param_name};
 use crate::error::{ComponentError, Error, Result};
 use serde::{Deserialize, Serialize};
 use spargebra::Query;
@@ -249,6 +249,27 @@ const OPENINGS: &[&str] = &[
     "give me",
 ];
 
+/// Check that `query` gives the same set of facts each time it runs on one snapshot. A run
+/// evaluates it once to look for a fact that would count twice and again for the values,
+/// so a clock or a random number could pass the first and change the second. `extensions`
+/// are the functions that a run would call by name.
+pub fn check_stable(
+    query: &str,
+    extensions: Option<&crate::sparql::extensions::ExtensionRegistry>,
+) -> std::result::Result<(), String> {
+    let registered = extensions.is_some_and(|r| match parse(query) {
+        Ok(Query::Select { pattern, .. }) => r.references(&pattern),
+        _ => true,
+    });
+    if registered || !crate::sparql::stable::query_is_stable(query) {
+        return Err(
+            "the query of a metric must give the same facts each time it runs on a commit, so it cannot use the clock, random values, fresh identifiers, extension functions, full-text or other computed properties, a LIMIT or OFFSET in a subquery, or a subquery aggregate other than COUNT"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 impl Metric {
     /// Check the metric of `def`, whose text parses.
     pub(super) fn check(&self, def: &Definition) -> std::result::Result<(), String> {
@@ -274,6 +295,7 @@ impl Metric {
         crate::sparql::check_no_service(&parsed).map_err(|e| e.to_string())?;
         let columns = projected(pattern)
             .ok_or("the query of a metric must return every fact, without LIMIT or OFFSET")?;
+        check_stable(&def.query, None)?;
         if let Some(name) = GENERATED.iter().find(|n| mentions(&def.query, n)) {
             return Err(format!(
                 "the variable ?{name} is reserved for compiled metrics"
@@ -598,12 +620,13 @@ pub fn match_question<'a>(
 
 /// Check that `change` may store `def` after `versions`, the kept history of the name. An
 /// independent review stays in force once a version had it: an approved version must equal
-/// the draft before it, and another author must store it.
+/// the draft before it, and another account must store it. The author's name does not
+/// count, since each credential of one account can have its own.
 pub(super) fn check_review(
     name: &str,
     versions: &[Stored],
     def: &Definition,
-    change: &Change,
+    account: Option<&str>,
 ) -> Result<()> {
     let Some(m) = &def.metric else {
         return Ok(());
@@ -627,10 +650,10 @@ pub(super) fn check_review(
     let Some(current) = versions.last().filter(|s| s.definition == draft) else {
         return refuse("store the same definition as a draft first");
     };
-    match (&current.version.author, &change.author) {
+    match (current.version.author_identity.as_deref(), account) {
         (Some(a), Some(b)) if a != b => Ok(()),
         (Some(_), Some(_)) => refuse("the author of the draft cannot approve it"),
-        _ => refuse("the draft and the approval each need an author"),
+        _ => refuse("the draft and the approval each need an identified administrator"),
     }
 }
 

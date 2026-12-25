@@ -51,6 +51,16 @@ fn owner_param(params: &Params) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The metadata of a version as JSON. The account behind the author stays on the server,
+/// since `author` is all that a reader of the dataset may learn about the caller.
+fn version_json(v: &sparkles::stored::Version) -> J {
+    let mut j = serde_json::to_value(v).unwrap_or_default();
+    if let Some(o) = j.as_object_mut() {
+        o.remove("authorIdentity");
+    }
+    j
+}
+
 /// A stored version as JSON: the definition's fields, its name, kind and version.
 pub fn stored_json(ds: &Dataset, name: &str, s: &Stored) -> J {
     let mut j = serde_json::to_value(&s.definition).unwrap_or_default();
@@ -61,10 +71,7 @@ pub fn stored_json(ds: &Dataset, name: &str, s: &Stored) -> J {
             o.insert("kind".into(), json!(kind));
         }
         o.insert("mcp".into(), s.definition.mcp.into());
-        o.insert(
-            "version".into(),
-            serde_json::to_value(&s.version).unwrap_or_default(),
-        );
+        o.insert("version".into(), version_json(&s.version));
     }
     j
 }
@@ -156,7 +163,10 @@ pub(super) async fn versions(
         .dataset
         .queries()
         .versions_visible(&name, p.viewer(&ds.name, owner.as_deref()))
-        .ok_or_else(|| not_found(&ds.name, &name))?;
+        .ok_or_else(|| not_found(&ds.name, &name))?
+        .iter()
+        .map(version_json)
+        .collect::<Vec<_>>();
     Ok(Json(
         json!({ "dataset": ds.name, "name": name, "versions": v }),
     ))
@@ -284,11 +294,12 @@ pub(super) async fn put_query(
             dataset_commit: Some(ds.store.snapshot().commit),
             if_version,
         };
-        let saved = ds.dataset.queries().put_as(
+        let saved = ds.dataset.queries().put_by(
             &name,
             def,
             change,
             p.viewer(&ds.name, owner.as_deref()),
+            p.account(),
         )?;
         let status = if saved.created {
             StatusCode::CREATED

@@ -528,7 +528,10 @@ web console does not show or edit the new fields, which is item 1796.
 - **Definition.** `Definition` gains `metric` with `aggregate`, `measure`, `unit`, `grain`,
   `fanOut`, `dimensions`, `aliases`, `review`, `status` and `view`. The stored text is a
   SELECT of facts, and `Metric::check` requires it to project every variable that the
-  metric names. The field belongs to format 3 of `queries.json`, which no release had
+  metric names. The query may use only constructs that give the same rows on every
+  evaluation of one snapshot, because the check and the values are separate evaluations.
+  `check_stable` applies the rule when a definition is stored and again when it runs. The
+  field belongs to format 3 of `queries.json`, which no release had
   written before.
 - **Compilation.** `Metric::check_query` and `Metric::value_query` wrap the stored text in
   SPARQL. A caller chooses among declared dimensions and never contributes query text. Both
@@ -538,13 +541,16 @@ web console does not show or edit the new fields, which is item 1796.
   divides a fact by the number of its groups and still refuses several measures.
 - **Approval.** `Catalog::approved_metric` resolves a run without a version to the newest
   approved one. `check_review` requires an approved version under `independent` review to
-  repeat the preceding draft with another author, and reads the rule from every kept
-  version.
+  repeat the preceding draft from another account, and reads the rule from every kept
+  version. A version keeps the account behind its author in `authorIdentity`, which HTTP
+  does not return, so two credentials of one administrator do not satisfy the review.
 - **Provenance.** Each answer carries the version, digest, status and commit, and says
   whether the caller's grants restricted the facts.
 - **View backing.** A run reads an F13 `table` view of the same text through
   `urn:x-sparkles:view#read` when the caller and the run have the view's reading of the
-  data. The answer names the source, and every other run evaluates the query.
+  data. Each read resolves the view by name, so the run compares the definition epoch of
+  the views before and after its reads and starts again from the query when it moved. The
+  answer names the source, and every other run evaluates the query.
 - **Surfaces.** `sparkles::metric::evaluate` serves HTTP, MCP, the CLI and Ask. The routing
   of questions is in the [C18 outcome](C18-natural-language-questions-and-ingest/OUTCOME.md#governed-metrics-item-1328).
 

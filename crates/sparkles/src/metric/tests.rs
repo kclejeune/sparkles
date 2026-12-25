@@ -267,3 +267,90 @@ SELECT ?order ?amount ?region WHERE { ?order ex:amount ?amount ; ex:region ?regi
     assert_eq!(j["source"], "facts", "{j}");
     assert_eq!(values(&j).len(), 2);
 }
+
+/// A view that is replaced between the check and the values holds other facts than the
+/// ones that were checked, so the run computes both from the query.
+#[test]
+fn a_view_replaced_during_a_run_is_not_read() {
+    const SIMPLE: &str = "PREFIX ex: <http://ex.org/>
+SELECT ?order ?amount ?region WHERE { ?order ex:amount ?amount ; ex:region ?region }";
+    let ds = dataset();
+    ds.update(
+        "PREFIX ex: <http://ex.org/> INSERT DATA { ex:o1 ex:cost 1, 2 . ex:o2 ex:cost 3 . ex:o3 ex:cost 4 }",
+    )
+    .unwrap();
+    let build = |query: &str| {
+        ds.views().put("facts", ViewDef::table(query)).unwrap();
+        ds.views()
+            .wait_built("facts", Duration::from_secs(10))
+            .unwrap();
+    };
+    build(SIMPLE);
+    let metric = json!({ "view": "facts", "dimensions": ["region"] });
+    ds.queries()
+        .put("revenue", definition(SIMPLE, metric), Change::default())
+        .unwrap();
+    assert_eq!(run(&ds, &[]).unwrap()["source"], "view");
+
+    let other = ds.clone();
+    AFTER_CHECK.set(Some(Box::new(move || {
+        other
+            .views()
+            .put(
+                "facts",
+                ViewDef::table(SIMPLE.replace("ex:amount", "ex:cost")),
+            )
+            .unwrap();
+        other
+            .views()
+            .wait_built("facts", Duration::from_secs(10))
+            .unwrap();
+    })));
+    let j = run(&ds, &[]).unwrap();
+    assert!(AFTER_CHECK.take().is_none(), "the view was replaced");
+    assert_eq!(j["source"], "facts", "{j}");
+    assert_eq!(values(&j), [row("-", 60.0, 3)]);
+
+    // so does a run whose view is dropped, which fails the read of the values
+    build(SIMPLE);
+    assert_eq!(run(&ds, &[]).unwrap()["source"], "view");
+    let other = ds.clone();
+    AFTER_CHECK.set(Some(Box::new(move || {
+        other.views().delete("facts").unwrap();
+    })));
+    let j = run(&ds, &[]).unwrap();
+    assert_eq!(j["source"], "facts", "{j}");
+    assert_eq!(values(&j), [row("-", 60.0, 3)]);
+}
+
+#[test]
+fn a_volatile_definition_does_not_run() {
+    let ds = dataset();
+    put(&ds, json!({}));
+    let mut stored = ds.queries().get("revenue", None).unwrap();
+    // a file written by hand can hold what a put refuses
+    stored.definition.query = FACTS.replace(
+        "?order ex:amount ?amount",
+        "?order ex:amount ?a BIND(?a * RAND() AS ?amount) ?order ex:region ?x",
+    );
+    assert!(
+        ds.queries()
+            .put("volatile", stored.definition.clone(), Change::default())
+            .is_err()
+    );
+    let bindings = ds.queries().bind_stored(&stored, &BTreeMap::new()).unwrap();
+    let e = evaluate(
+        &ds,
+        &ds.store().snapshot(),
+        &Run {
+            name: "revenue",
+            stored: &stored,
+            by: &[],
+            bindings: &bindings,
+            limit: MAX_ROWS,
+        },
+        &ds.query_options(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("the same facts"), "{e}");
+}

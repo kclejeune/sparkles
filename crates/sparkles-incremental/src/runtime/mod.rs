@@ -536,6 +536,19 @@ impl Runtime {
         self.host_seq.load(Ordering::Acquire)
     }
 
+    /// A value that changes whenever a view of this runtime is defined, replaced, removed or
+    /// attached again, or is evaluated under other settings. Two reads that see the same
+    /// value before the first and after the second read one definition of each view.
+    pub fn definition_epoch(&self) -> (u64, u64, u64) {
+        // every change of an entry empties the decisions with the registry locked
+        let _reg = self.reg.lock();
+        (
+            self.auth.generation(),
+            self.mode_gen.load(Ordering::Acquire),
+            self.host_seq(),
+        )
+    }
+
     /// Invalidate the published mode after changing the installed host's settings.
     /// Timed view reads wait for a fresh publication before accepting cached rows.
     pub fn mode_changed(&self) {

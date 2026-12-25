@@ -1176,6 +1176,11 @@ pub struct Version {
     pub created: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// The account behind `author`, such as `user:bob`. Every credential of an account
+    /// has the same value here, while `author` may name the credential. It is absent
+    /// when the caller had no account. Only an independent review of a metric reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// The dataset's head commit when the version was saved.
@@ -1697,12 +1702,27 @@ impl Catalog {
     /// private query publishes it with its history, and one with `"private"` on a
     /// dataset-visible query (by an admin) moves it under the admin's name. Every move
     /// into an owner's set counts against [`MAX_PER_OWNER`].
-    pub fn put(
+    ///
+    /// The change has no account unless `v` is the trusted caller, whose `author` is
+    /// taken at its word. [`put_by`](Self::put_by) names the account of another caller.
+    pub fn put(&self, name: &str, def: Definition, change: Change, v: Viewer<'_>) -> Result<Saved> {
+        let account = change
+            .author
+            .as_ref()
+            .filter(|_| v.trusted)
+            .map(|a| format!("local:{a}"));
+        self.put_by(name, def, change, v, account)
+    }
+
+    /// [`put`](Self::put) for a caller whose stable identity is `account`, whichever of
+    /// its credentials it used.
+    pub fn put_by(
         &self,
         name: &str,
         mut def: Definition,
         change: Change,
         v: Viewer<'_>,
+        account: Option<String>,
     ) -> Result<Saved> {
         if !valid_name(name) {
             return Err(invalid(format!(
@@ -1841,12 +1861,13 @@ impl Catalog {
             .as_ref()
             .and_then(|s| Self::entry(&doc, name, s))
             .map_or(&[][..], |e| e.versions.as_slice());
-        metric::check_review(name, history, &def, &change)?;
+        metric::check_review(name, history, &def, account.as_deref())?;
         let version = Version {
             version: have + 1,
             parent: (have > 0).then_some(have),
             created: crate::builder::now_rfc3339(),
             author: change.author,
+            author_identity: account,
             message: change.message,
             dataset_commit: change.dataset_commit,
             digest: digest(current.as_ref().map(|c| c.version.digest.as_str()), &def),

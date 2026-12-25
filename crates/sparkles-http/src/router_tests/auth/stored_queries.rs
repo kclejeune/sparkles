@@ -766,6 +766,69 @@ async fn an_author_does_not_approve_an_independent_metric() {
     assert!(r.text().contains("metric-review"), "{}", r.text());
 }
 
+async fn put_with(app: &Router, uri: &str, authorization: &str, body: &str) -> R {
+    call(
+        app,
+        "PUT",
+        uri,
+        &[
+            ("authorization", authorization),
+            ("content-type", "application/json"),
+        ],
+        body,
+    )
+    .await
+}
+
+/// Every credential of one administrator is one identity, whatever name it is logged as.
+#[tokio::test]
+async fn two_credentials_of_one_administrator_are_one_reviewer() {
+    let s = server();
+    let uri = "/$/queries/wiki/subjects";
+    let mut tokens = Vec::new();
+    for name in ["ci", "laptop"] {
+        let r = super::tokens::mint_as(
+            &s.app,
+            &[("authorization", &b("carol"))],
+            &format!(r#"{{"name":"{name}","datasets":{{"wiki":"admin"}},"expiresIn":"7d"}}"#),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        tokens.push(bearer(r.json()["token"].as_str().unwrap()));
+    }
+    let credentials = [b("carol"), tokens[0].clone(), tokens[1].clone()];
+    let approved = count("approved", "independent");
+    for (i, author) in credentials.iter().enumerate() {
+        // another unit makes each round a new draft
+        let unit = |text: &str| {
+            let mut j: J = serde_json::from_str(text).unwrap();
+            j["metric"]["unit"] = format!("unit {i}").into();
+            j.to_string()
+        };
+        let draft = unit(&count("draft", "independent"));
+        let r = put_with(&s.app, uri, author, &draft).await;
+        assert!(r.status.is_success(), "{}", r.text());
+        assert!(
+            r.json()["version"].get("authorIdentity").is_none(),
+            "{}",
+            r.text()
+        );
+        for reviewer in &credentials {
+            let r = put_with(&s.app, uri, reviewer, &unit(&approved)).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+            assert_eq!(r.json()["code"], "metric-review", "{}", r.text());
+        }
+        // another administrator approves it
+        let r = put_with(&s.app, uri, &b("alice"), &unit(&approved)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    // the account behind a token stays on the server
+    let r = get_as(&s.app, &format!("{uri}/versions"), Some(&b("bob"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("author"), "{}", r.text());
+    assert!(!r.text().contains("authorIdentity"), "{}", r.text());
+}
+
 #[test]
 fn a_refused_governed_update_is_audited() {
     let rt = tokio::runtime::Builder::new_current_thread()

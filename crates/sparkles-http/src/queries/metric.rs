@@ -2,11 +2,10 @@
 //! with a metric answers one JSON document with the values, the version of the definition
 //! and the commit they were computed on.
 
-use super::{J, SPARKLES_QUERY_DIGEST, SPARKLES_QUERY_VERSION};
+use super::{J, with_definition};
 use crate::{ApiError, ApiResult, Params, blocking, err, history};
-use axum::Json;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::IntoResponse;
 use sparkles::stored::Stored;
 use sparkles::stored::metric::BY;
 use sparkles_runtime::auth::{Endpoint, Principal};
@@ -80,7 +79,9 @@ pub(super) async fn run(
     let bindings = ds.dataset.queries().bind_stored(&stored, &given)?;
     let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     crate::query_reasoning(&st, &ds, &params, &mut opts)?;
-    crate::budgets::Overrides::parse(&params)?.apply(&mut opts);
+    let asked = crate::budgets::Overrides::parse(&params)?;
+    asked.apply(&mut opts);
+    let max_bytes = asked.result_limit(st.limits.max_result_bytes);
     let at = history::at_param(&params)?;
     // a client that disconnects drops this future, which stops the run
     let (cancel, guard) = crate::cancel_on_drop();
@@ -109,16 +110,21 @@ pub(super) async fn run(
         )?;
         let mut body = answer.json;
         body["dataset"] = ds.name.clone().into();
-        let mut r: Response = Json(body).into_response();
-        for (header, value) in [
-            (SPARKLES_QUERY_VERSION, stored.version.version.to_string()),
-            (SPARKLES_QUERY_DIGEST, stored.version.digest.clone()),
-        ] {
-            if let Ok(v) = HeaderValue::from_str(&value) {
-                r.headers_mut().insert(header, v);
-            }
+        // the answer is held to the result-byte limit of a query's
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(limit) = max_bytes
+            && body.len() as u64 > limit
+        {
+            return Err(sparkles::Error::BudgetExceeded(sparkles::Budget {
+                kind: sparkles::BudgetKind::ResultBytes,
+                limit,
+                requested: body.len() as u64,
+            })
+            .into());
         }
-        let r = crate::with_commit(r, &ds, commit);
+        let r = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+        let r = crate::with_commit(with_definition(r, &stored), &ds, commit);
         let r = if resolved.is_none() {
             crate::with_inferences(r, &ds, !opts.default_graph_extra.is_empty(), commit)
         } else {

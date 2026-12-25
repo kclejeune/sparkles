@@ -356,6 +356,12 @@ impl Views {
         self.rt().list_readable(&self.ds.inner.store, access)
     }
 
+    /// A value that changes whenever a view is defined, replaced, removed or attached
+    /// again. A caller that reads one view several times compares it before and after.
+    pub(crate) fn definition_epoch(&self) -> (u64, u64, u64) {
+        self.rt().definition_epoch()
+    }
+
     /// View `name` with its state, or `None`.
     pub fn get(&self, name: &str) -> Option<ViewInfo> {
         self.rt().get(&self.ds.inner.store, name).ok()
