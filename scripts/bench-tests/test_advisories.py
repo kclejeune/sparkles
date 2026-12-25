@@ -265,13 +265,14 @@ class Advisories(unittest.TestCase):
             with self.assertRaisesRegex(advisories.ScanError, "unexpected architectures"):
                 scan(current, packages)
 
-    def images(self, **docs):
-        """The findings of one grype document for each architecture."""
+    def images(self, packages=None, **docs):
+        """The findings of one grype document for each architecture. PACKAGES replaces the
+        packages of some of them."""
         with tempfile.TemporaryDirectory() as d:
             for i, (arch, doc) in enumerate(docs.items(), 1):
                 status = {"built": f"2026-12-0{i}T00:00:00Z", "valid": True}
                 (pathlib.Path(d) / f"{arch}.json").write_text(json.dumps(
-                    {"packages": [f"libssl3 1 {arch}"], "grype": {**doc, "descriptor": {"db": {"status": status}}}}))
+                    {"packages": (packages or {}).get(arch, [f"libssl3 1 {arch}"]), "grype": {**doc, "descriptor": {"db": {"status": status}}}}))
             return advisories.scan_image(ROOT, pathlib.Path("unused"), pathlib.Path(d))
 
     def test_a_fix_for_one_architecture_fails_the_scan(self):
@@ -306,6 +307,18 @@ class Advisories(unittest.TestCase):
         self.assertIn("    needs: image\n", scan)
         self.assertRegex(scan, r"advisories\.py --images \S+\n")
 
+    def test_a_mislabeled_inventory_is_refused(self):
+        for packages, why in (
+            (["adduser 3.134 all", "libssl3 1 amd64"], "arm64.json holds packages for amd64"),
+            (["libssl3 1 amd64", "zlib1g 1 arm64"], "unexpected architectures: amd64, arm64"),
+            (["adduser 3.134 all"], "unexpected architectures: none"),
+            ([], "unexpected architectures: none"),
+            (None, "cannot read the inventory arm64.json"),
+            ([7], "cannot read the inventory arm64.json"),
+        ):
+            with self.subTest(packages), self.assertRaisesRegex(advisories.ScanError, why):
+                self.images({"arm64": packages}, amd64=debian(), arm64=debian())
+
     def test_an_exception_for_another_architecture_is_not_stale(self):
         text = POLICY + EXCEPTION.replace("RUSTSEC-2026-0001", "CVE-2026-10001").replace("Cargo.lock", "Dockerfile")
         policy = self.policy(text)
@@ -318,7 +331,7 @@ class Advisories(unittest.TestCase):
         with mock.patch.dict(advisories.os.environ, {**settings, "KEPT": "yes"}):
             code = "import json, os; print(json.dumps(dict(os.environ)))"
             env = json.loads(advisories.run([sys.executable, "-c", code], ROOT, "x", env={"GRYPE_DB_CACHE_DIR": "db"}))
-        self.assertEqual({k for k in env if k.upper().startswith(("GRYPE_", "NPM_", "PNPM_"))}, {"GRYPE_DB_CACHE_DIR"})
+        self.assertEqual({k for k in env if k.upper().startswith(("GRYPE_", "NPM_CONFIG_", "PNPM_CONFIG_"))}, {"GRYPE_DB_CACHE_DIR"})
         self.assertEqual(env["KEPT"], "yes")
 
         calls = []
@@ -336,9 +349,19 @@ class Advisories(unittest.TestCase):
             for _, cwd, env in calls:
                 self.assertEqual((cwd, env), (home, {"CARGO_HOME": str(home)}))
             calls.clear()
+            # settings that an earlier run or the host left there are removed
+            home = pathlib.Path(d) / "pnpm-home"
+            (home / "pnpm").mkdir(parents=True)
+            for rc in ("npmrc", "pnpm/rc"):
+                (home / rc).write_text("production=true\n")
             advisories.scan_npm(ROOT, pathlib.Path(d))
-        for command, _, _ in calls:
+            self.assertEqual([p.name for p in home.iterdir()], ["npmrc"])
+            self.assertEqual((home / "npmrc").read_text(), "")
+        self.assertEqual(len(calls), len(advisories.NPM) + len(advisories.BUNDLED))
+        for command, _, env in calls:
             self.assertEqual(command[command.index("--audit-level") + 1], "low")
+            # the user's .npmrc, and the directory of pnpm's global rc file
+            self.assertEqual(env, {"NPM_CONFIG_USERCONFIG": str(home / "npmrc"), "XDG_CONFIG_HOME": str(home)})
 
     def test_every_cargo_scan_fetches_the_database(self):
         # cargo-audit names the database's commit and date only in a scan that fetches it

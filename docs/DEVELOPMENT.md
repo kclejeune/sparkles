@@ -1580,13 +1580,16 @@ so it sees the packages that a release would install at that moment. Every image
 that stage and adds no Debian packages, which a test checks. Debian can publish a fixed
 package for one architecture before the other, so the workflow scans the amd64 and arm64
 images on a native runner each, with `--image-only`. Its last job reads both inventories
-with `--images` and stops when one is missing. A finding names its architectures, and it
-fails when Debian has fixed it in either. A local run scans only the architecture that its
-host builds, so it does not replace the workflow before a release.
+with `--images` and stops when one is missing or holds the packages of another
+architecture. A finding names its architectures, and it fails when Debian has fixed it
+in either. A local run scans only the architecture that its host builds, so it does not
+replace the workflow before a release.
 
 The settings of the host do not change the result. The script removes the environment
 variables that configure `grype` and `pnpm`, gives `grype` an empty configuration and
-`cargo-audit` an empty Cargo home, and sets the audit level of `pnpm` itself.
+`cargo-audit` an empty Cargo home, and sets the audit level of `pnpm` itself. `pnpm` does not
+read the user's `.npmrc` or its global `rc` file, so a registry or proxy set there does not
+apply to the scan.
 
 The scan exits with status 1 when a finding needs a decision and with status 2 when a
 scanner could not run, so an unreachable registry never counts as a clean result.

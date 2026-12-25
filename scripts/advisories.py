@@ -436,10 +436,19 @@ def scan_cargo(root, out):
 
 def scan_npm(root, out):
     findings, sources = [], {}
+    # A setting such as `production=true` in the user's .npmrc or in pnpm's global rc file
+    # makes the audit skip the development dependencies, so both are looked up in a
+    # directory that holds no settings. HOME stays, since a version manager can need it.
+    home = out / "pnpm-home"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    (home / "npmrc").touch()
+    env = {"NPM_CONFIG_USERCONFIG": str(home / "npmrc"), "XDG_CONFIG_HOME": str(home)}
     for lock in NPM:
         def audit(name, *args):
             # the level is explicit, since an .npmrc can raise it
-            text = run(["pnpm", "audit", *args, "--audit-level", "low", "--json"], (root / lock).parent, lock)
+            text = run(["pnpm", "audit", *args, "--audit-level", "low", "--json"], (root / lock).parent, lock,
+                       env=env)
             (out / raw_name(name)).write_text(text)
             return npm_findings(parse_json(text, lock), lock)
 
@@ -451,6 +460,15 @@ def scan_npm(root, out):
         findings += found
         sources[lock] = {"scanner": scanner, "queriedAt": now()}
     return findings, sources
+
+
+def image_architecture(packages):
+    """The one architecture of the PACKAGES of an image, beside those for `all`."""
+    # the packages are asked, because an engine can build for another architecture than its host's
+    names = {p.split()[-1] for p in packages if p.strip()} - {"all"}
+    if len(names) != 1 or not names <= set(IMAGE_ARCHITECTURES):
+        raise ScanError(f"{IMAGE}: packages of unexpected architectures: {', '.join(sorted(names)) or 'none'}")
+    return names.pop()
 
 
 def image_inventory(root, out):
@@ -481,11 +499,7 @@ def image_inventory(root, out):
         archive.unlink(missing_ok=True)
         image_id.unlink(missing_ok=True)
         subprocess.run([engine, "rmi", image], capture_output=True, check=False)
-    # the image is asked, because the engine can build for another architecture than the host's
-    names = {p.split()[-1] for p in packages} - {"all"}
-    if len(names) != 1 or not names <= set(IMAGE_ARCHITECTURES):
-        raise ScanError(f"{IMAGE}: packages of unexpected architectures: {', '.join(sorted(names))}")
-    path = out / "images" / f"{names.pop()}.json"
+    path = out / "images" / f"{image_architecture(packages)}.json"
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps({"packages": packages, "grype": parse_json(text, IMAGE)}) + "\n")
     return path
@@ -500,8 +514,11 @@ def image_findings(paths):
             inventory = parse_json(path.read_text(), path.name)
             doc, packages[path.stem] = inventory["grype"], inventory["packages"]
             status = doc["descriptor"]["db"]["status"]
-        except (OSError, KeyError, TypeError) as e:
+            architecture = image_architecture(packages[path.stem])
+        except (OSError, KeyError, TypeError, AttributeError) as e:
             raise ScanError(f"{IMAGE}: cannot read the inventory {path.name}: {e!r}") from e
+        if architecture != path.stem:
+            raise ScanError(f"{IMAGE}: the inventory {path.name} holds packages for {architecture}")
         if not status.get("built") or not status.get("valid"):
             raise ScanError(f"{IMAGE}: grype names no valid database")
         databases.append({"last-updated": status["built"], "from": status.get("from")})
