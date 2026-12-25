@@ -704,7 +704,7 @@ mod tests {
             (Selector::Email, "jane.doe@example.mil"),
             (Selector::Upn, "1234567890@mil"),
             (Selector::Kerberos, "jdoe@EXAMPLE.MIL"),
-            (Selector::FascN, "97000001092446011234567890112232"),
+            (Selector::FascN, "97000001092446011234567890197001"),
             (Selector::Edipi, "1234567890"),
             (
                 Selector::Uri,
