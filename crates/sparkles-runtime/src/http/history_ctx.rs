@@ -72,7 +72,13 @@ pub fn snapshot_for_limited(
     };
     let o = HistoryOptions {
         cancel: opts.cancel.clone(),
-        deadline: opts.timeout.map(|t| std::time::Instant::now() + t),
+        // the earlier of the request's own deadline and its timeout from now
+        deadline: opts
+            .timeout
+            .and_then(|t| std::time::Instant::now().checked_add(t))
+            .into_iter()
+            .chain(opts.deadline)
+            .min(),
     };
     let (snap, r, retained) = match max_memory_bytes {
         Some(cap) => match ds.store.snapshot_at_limited_bytes(at, &o, cap) {
@@ -119,6 +125,23 @@ pub fn snapshot_for_read(
     let main = ds.main();
     let main = main.as_ref().map(|main| &*main.store);
     let (snap, resolved) = ds.store.snapshot_for_read(main, at, opts)?;
+    Ok((snap, Some(resolved)))
+}
+
+/// Like [`snapshot_for`] on the memory account and the stop controls of a request. The
+/// charge of a past state stays with the snapshot and returns when its last copy drops,
+/// and `preparation.used()` says what it took.
+pub fn snapshot_for_controlled(
+    ds: &Dataset,
+    at: Option<&At>,
+    preparation: &sparkles::access::Preparation,
+) -> sparkles::Result<(Arc<Snapshot>, Option<Resolved>)> {
+    let Some(at) = at else {
+        return Ok((ds.store.snapshot(), None));
+    };
+    let main = ds.main();
+    let main = main.as_ref().map(|main| &*main.store);
+    let (snap, resolved) = ds.store.resolve_controlled(main, at, preparation)?;
     Ok((snap, Some(resolved)))
 }
 
