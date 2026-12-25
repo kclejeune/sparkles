@@ -200,6 +200,10 @@
   /** The reads after a commit, and how many of them the page shows. */
   const refreshes = new Generation();
   let refreshed = 0;
+  /** The signal of the read after a commit that has no answer yet. */
+  let refreshing: AbortSignal | null = null;
+  /** Whether the newest read of the hierarchy has no answer yet, or was given up. */
+  let treePending = false;
   let piece = $state<GraphPiece | null>(null);
   /** The header of the graph's ontology or scheme, for the breadcrumbs and the infobox. */
   let termHead = $state<{ head: OntologyHead; scheme: boolean } | null>(null);
@@ -247,6 +251,8 @@
       term = null;
       tree = null;
       treeError = null;
+      treePending = false;
+      refreshing = null;
       piece = null;
       reuse = { checked: [], found: [], loading: false };
     }
@@ -258,7 +264,8 @@
       if (keepForms && term) {
         toasts.error('Could not refresh the entity names', e);
         // the refresh gave up the reads of the entity that were still in flight
-        if (treeKind && !tree && !treeError) void loadTree(t, s, treeKind, i, signal);
+        if (refreshing?.aborted) void refresh();
+        else if (treeKind && treePending) void loadTree(t, s, treeKind, i, signal);
         if (reuse.loading || !reuse.checked.length) void loadReuse(i, signal);
         return;
       }
@@ -269,6 +276,8 @@
       return;
     }
     if (signal.aborted) return;
+    // this read started after the one it interrupted, and stands in for it
+    if (refreshing?.aborted) refreshing = null;
     // an answer asked for before a commit does not replace the one read after it
     if (keepForms && term && refreshed !== before) got = term;
     term = got;
@@ -293,6 +302,7 @@
   function setTreeKind(kind: TreeKind | null) {
     if (kind !== treeKind) {
       treeRuns.bump();
+      treePending = false;
       tree = null;
       treeError = null;
     }
@@ -312,14 +322,17 @@
   ) {
     const run = treeRuns.bump();
     const owns = () => !signal?.aborted && treeRuns.isCurrent(run);
+    treePending = true;
     treeError = null;
     try {
       const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 }, signal);
       if (!owns()) return;
+      treePending = false;
       tree = h;
       if (piece) piece = mergePieces(piece, lineagePiece(h));
     } catch (e) {
       if (!owns()) return;
+      treePending = false;
       treeError = api.errorMessage(e);
       if (tree && piece) piece = mergePieces(piece, lineagePiece(tree));
     }
@@ -912,10 +925,12 @@
     // another entity or label language aborts it, and its own read starts after the commit
     const signal = termSignal;
     const run = refreshes.bump();
+    refreshing = signal ?? null;
     const owns = () => !signal?.aborted && refreshes.isCurrent(run);
     try {
       const got = await fetchTerm(t, s, i, {}, signal);
       if (!owns()) return;
+      refreshing = null;
       term = got;
       termTarget = t;
       refreshed++;
@@ -923,7 +938,9 @@
       setTreeKind(kind);
       if (kind) await loadTree(t, s, kind, i, signal);
     } catch (e) {
-      if (owns()) toasts.error('Could not read the entity again', e);
+      if (!owns()) return;
+      refreshing = null;
+      toasts.error('Could not read the entity again', e);
     }
   }
 

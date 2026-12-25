@@ -293,6 +293,22 @@ test('a late poll does not replace the reasoning status of a retry', async ({ pa
   await expect(panel).toContainText('next run in');
 });
 
+test('a late save of the automatic re-runs does not replace a newer status', async ({ page }) => {
+  const { panel } = await reasoningPanel(page);
+  const late = await hold(page, '**/$/reason/org/auto', (r) =>
+    r.fulfill({
+      json: { ...planned, auto: { ...planned.auto, enabled: false, scheduledAt: null } },
+    }),
+  );
+  await panel.getByRole('button', { name: 'Turn auto re-run off' }).click();
+  await late.asked;
+  // the poll reads the status that another writer set meanwhile
+  await page.waitForResponse('**/$/reason/org');
+  await late.release();
+  await expect(panel.getByRole('button', { name: 'Turn auto re-run off' })).toBeEnabled();
+  await expect(panel).toContainText('next run in');
+});
+
 test('a failed refresh of the names leaves the Hierarchy card as it was', async ({ page }) => {
   await page.goto(term('Professor'));
   const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
@@ -353,6 +369,47 @@ test('a retry of the hierarchy does not replace the one read after a commit', as
     await request.delete(`/$/branches/uni/${branch}?force=true`);
   }
 });
+
+for (const what of ['term', 'hierarchy']) {
+  test(`a failed refresh of the names reads the ${what} after a commit that it interrupted`, async ({
+    page,
+    request,
+  }) => {
+    const branch = `interrupted-${what}`;
+    const made = await request.post('/$/branches/uni', { data: { name: branch } });
+    expect(made.status()).toBe(201);
+    try {
+      await page.goto(`${term('Professor')}&branch=${branch}&edit=1`);
+      const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
+      await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByRole('button', { name: 'Preview' }).first()).toBeVisible();
+      const late = await hold(page, new RegExp(`/ontology/uni[^/]*/${what}\\?`), (r) =>
+        r.fallback(),
+      );
+      const written = await request.post(`/uni@${branch}/update`, {
+        headers: { 'Content-Type': 'application/sparql-update' },
+        data: `INSERT DATA { <${UNI}Emeritus> a <http://www.w3.org/2002/07/owl#Class> ; <http://www.w3.org/2000/01/rdf-schema#subClassOf> <${UNI}Professor> }`,
+      });
+      expect(written.ok()).toBe(true);
+      await late.asked;
+      // only the refresh of the names fails
+      let failed = false;
+      await page.route(/\/ontology\/uni[^/]*\/term\?/, (route) => {
+        if (failed) return route.fallback();
+        failed = true;
+        return offline(route);
+      });
+      await languages(page, 'fr, en');
+      await expect(
+        page.locator('.toast').filter({ hasText: 'Could not refresh the entity names' }),
+      ).toBeVisible();
+      await expect(card.locator('a[href*="Emeritus"]')).toBeVisible();
+      await late.release();
+    } finally {
+      await request.delete(`/$/branches/uni/${branch}?force=true`);
+    }
+  });
+}
 
 test('a label search that fails does not offer the hits of the one before', async ({ page }) => {
   await page.goto('/ui/explore?ds=foaf');

@@ -264,6 +264,42 @@ test('the watch button does not act on the watches of the entity before', async 
   }
 });
 
+test('a watch from an earlier visit leaves the dialog of the newer one alone', async ({
+  page,
+  request,
+}) => {
+  expect((await request.delete('/$/watches')).status()).toBe(204);
+  const posts = (u: URL) => u.pathname === '/$/watches' && !u.search;
+  const at = (name: string) => ontologyUrl({ ds: 'uni', iri: UNI + name });
+  try {
+    await page.goto(at('Professor'));
+    const button = page.getByRole('button', { name: 'Watch', exact: true });
+    await expect(button).toHaveAttribute('aria-pressed', 'false', { timeout: 30_000 });
+    await button.click();
+    const dialog = page.getByRole('dialog', { name: 'Watch this entity' });
+    const watch = dialog.getByRole('button', { name: 'Watch', exact: true });
+    const early = await hold(page, posts, offline);
+    await watch.click();
+    await early.asked;
+    for (const name of ['Student', 'Professor']) {
+      await follow(page, at(name));
+      await expect(dialog.locator('.iri')).toHaveText(UNI + name);
+      await expect(watch).toBeEnabled();
+    }
+    const newer = await hold(page, posts, (r) => r.fallback());
+    await watch.click();
+    await newer.asked;
+    await early.release();
+    await expect(watch).toBeDisabled();
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await newer.release();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Watching', exact: true })).toBeVisible();
+  } finally {
+    await request.delete('/$/watches');
+  }
+});
+
 test('a label search does not list its hits under an IRI pasted after it', async ({ page }) => {
   await page.goto(`/ui/explore?ds=foaf`);
   await expect(page.getByPlaceholder('Find a resource in foaf by label or IRI')).toBeEnabled();

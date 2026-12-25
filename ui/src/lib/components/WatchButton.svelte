@@ -18,7 +18,7 @@
     type WatchMail,
     type WatchScope,
   } from '$lib/watches';
-  import { LatestRun } from '$lib/supersede';
+  import { Generation, LatestRun } from '$lib/supersede';
   import { watchCount } from '$lib/watch-count.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
@@ -45,7 +45,16 @@
   /** Whether `mine` is what the server holds for the entity shown, read without a failure. */
   let known = $state(false);
   const runs = new LatestRun();
-  /** The entity, branch and graph shown, which a write that ends later compares with its own. */
+  /**
+   * The writes and the changes of entity, of which only the newest owns the dialog's state. A
+   * write is not the newest after leaving its entity, even once the page is back on it.
+   */
+  const writes = new Generation();
+  function claimWrite(): () => boolean {
+    const run = writes.bump();
+    return () => writes.isCurrent(run);
+  }
+  /** The entity, branch and graph shown, whose watches are read again after a write to them. */
   const shown = $derived(JSON.stringify([dataset, branch, graph, entity]));
   let was = '';
 
@@ -74,6 +83,7 @@
     if (shown !== was) {
       // nothing of the entity before stays, neither its watches nor the state of its writes
       was = shown;
+      writes.bump();
       mine = [];
       known = false;
       loadError = null;
@@ -89,6 +99,7 @@
   async function watch() {
     if (parsed === 'invalid' || !known) return;
     const at = shown;
+    const owns = claimWrite();
     busy = true;
     error = null;
     try {
@@ -100,17 +111,18 @@
         scope === 'entity' ? 'Watching this entity' : 'Watching this entity and its subtree',
         'Open Watches to see changes or stop watching.',
       );
-      if (at === shown) open = false;
+      if (owns()) open = false;
     } catch (e) {
-      if (at === shown) error = errorMessage(e);
+      if (owns()) error = errorMessage(e);
       else toasts.error('Could not watch the entity', e);
     } finally {
-      if (at === shown) busy = false;
+      if (owns()) busy = false;
     }
   }
 
   async function unwatch(w: Watch) {
     const at = shown;
+    const owns = claimWrite();
     busy = true;
     error = null;
     try {
@@ -118,10 +130,10 @@
       if (at === shown) await load();
       void watchCount.refresh();
     } catch (e) {
-      if (at === shown) error = errorMessage(e);
+      if (owns()) error = errorMessage(e);
       else toasts.error('Could not stop watching the entity', e);
     } finally {
-      if (at === shown) busy = false;
+      if (owns()) busy = false;
     }
   }
 </script>

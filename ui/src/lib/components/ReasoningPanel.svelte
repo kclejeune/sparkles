@@ -82,17 +82,23 @@
   /** Turn the dataset's own automatic re-runs on or off, or (null) follow the server. */
   async function setAuto(enabled: boolean | null) {
     const t = target;
+    // a read in flight may have seen the setting before this write
+    const run = statusRuns.bump();
     savingAuto = true;
     try {
       const saved =
         enabled == null ? await api.clearAutoReasoning(t) : await api.setAutoReasoning(t, enabled);
-      if (t !== target) return;
-      // a read still in flight may have seen the setting before this write
-      statusRuns.bump();
-      status = saved;
-      statusError = null;
+      if (statusRuns.isCurrent(run)) {
+        status = saved;
+        statusError = null;
+      } else if (t === target) {
+        // a read overlapped the write, and only another one tells which of them is newer
+        await loadStatus();
+      }
     } catch (e) {
       toasts.error('Could not change automatic re-runs', e);
+      // the write gave up the read that was in flight
+      if (t === target) void loadStatus();
     } finally {
       savingAuto = false;
     }
