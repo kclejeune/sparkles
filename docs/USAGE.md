@@ -64,8 +64,10 @@ The server and CLI use the [mimalloc](https://github.com/microsoft/mimalloc) all
 through the default `mimalloc` Cargo feature of `sparkles-server`. A build with
 `--no-default-features --features reasoning,shacl` uses the system allocator and
 `malloc_trim` instead. `sparkles serve` returns free heap memory to the operating system
-once no request has been active for one second, so a server that is steadily busy keeps
-its heap.
+once no request has been active for one second. While requests run, mimalloc returns pages
+about 250 ms after they are freed instead of its default of one second, which holds less
+memory resident and faults more pages back in. `MIMALLOC_PURGE_DELAY` sets another delay in
+milliseconds.
 
 The `sparkles` library leaves the allocator to the application that embeds it. The Python
 extension and the JVM library use mimalloc for their own allocations by default, and the

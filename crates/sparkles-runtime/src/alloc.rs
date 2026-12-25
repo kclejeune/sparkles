@@ -9,6 +9,9 @@
 //! The release wakes every query worker thread, and the memory it returns has to be
 //! faulted in again by the next request, so it waits for a whole quiet interval: requests
 //! that arrive one after another, even with gaps between them, never meet it.
+//!
+//! A server that stays busy never meets it either. [`limit_retention`] shortens the time
+//! mimalloc holds freed pages between its own purges.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +41,22 @@ fn now_ms() -> u64 {
 /// so that a first request after a quiet start counts the time since then.
 pub fn start_clock() {
     epoch();
+}
+
+/// How long mimalloc holds freed pages of a busy server, in milliseconds. Its own default
+/// of one second keeps what sixteen concurrent queries freed in that second resident on
+/// top of what they use. A shorter delay faults more pages back in.
+#[cfg(feature = "mimalloc")]
+const PURGE_DELAY_MS: u16 = 250;
+
+/// Shorten the time freed memory stays resident while requests run. An operator's
+/// `MIMALLOC_PURGE_DELAY` stays in force. Does nothing with the system allocator.
+pub fn limit_retention() {
+    #[cfg(feature = "mimalloc")]
+    {
+        let ms = sparkles_alloc::set_purge_delay(PURGE_DELAY_MS);
+        tracing::debug!(target: "sparkles::alloc", "freed pages are purged after {ms} ms");
+    }
 }
 
 /// Requests in flight, each until its response body has ended.

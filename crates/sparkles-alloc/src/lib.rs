@@ -79,6 +79,25 @@ pub fn collect() {
     unsafe { sys::mi_collect(true) }
 }
 
+/// Position of mimalloc's `purge_delay` in its option list, which `libmimalloc-sys` does
+/// not name. It is the same in versions 2 and 3.
+const PURGE_DELAY: sys::mi_option_t = 15;
+
+/// Have mimalloc return freed pages to the system about `ms` milliseconds after they are
+/// freed, unless `MIMALLOC_PURGE_DELAY` sets the delay. Returns the delay in force.
+/// mimalloc 3 waits a second by default, and purges only when later allocations run.
+pub fn set_purge_delay(ms: u16) -> std::ffi::c_long {
+    // SAFETY: the calls read and write one word of a static table, which has an entry at
+    // this position. Another thread that frees memory meanwhile uses the old delay or the
+    // new one. Reading first applies the environment, after which the default call leaves
+    // a set option alone.
+    unsafe {
+        sys::mi_option_get(PURGE_DELAY);
+        sys::mi_option_set_default(PURGE_DELAY, ms.into());
+        sys::mi_option_get(PURGE_DELAY)
+    }
+}
+
 /// The usable size of a block that mimalloc allocated, which is its size class.
 ///
 /// # Safety
@@ -93,6 +112,34 @@ pub unsafe fn usable_size(ptr: *const u8) -> usize {
 mod tests {
     use super::{Mimalloc, usable_size};
     use std::alloc::{GlobalAlloc, Layout};
+
+    /// The option the position names is the purge delay: a value from the environment
+    /// stays in force, and otherwise the default changes.
+    #[test]
+    fn the_purge_delay_yields_to_the_environment() {
+        const CHILD: &str = "SPARKLES_ALLOC_PURGE_CHILD";
+        if let Ok(want) = std::env::var(CHILD) {
+            assert_eq!(
+                super::set_purge_delay(250),
+                want.parse::<std::ffi::c_long>().unwrap()
+            );
+            return;
+        }
+        for (set, want) in [(None, "250"), (Some("40"), "40")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "tests::the_purge_delay_yields_to_the_environment",
+                ])
+                .env_remove("MIMALLOC_PURGE_DELAY")
+                .env(CHILD, want);
+            if let Some(ms) = set {
+                child.env("MIMALLOC_PURGE_DELAY", ms);
+            }
+            assert!(child.status().unwrap().success(), "{set:?}");
+        }
+    }
 
     /// A word-aligned buffer of a power-of-two size keeps its size class. Through the
     /// aligned calls, a full block column of 256 KiB took 320 KiB.
