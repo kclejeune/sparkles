@@ -41,7 +41,7 @@ pub use sparkles::agent_memory::reader::{
     ReaderSource, SKOS_ALT, SKOS_EXACT, SPK, age_days, exists_term, graphs_arg, iri, iri_arg,
     is_vector, local_name, regex_text, score_json, values_iris,
 };
-pub use sparkles::agent_memory::stored::{Asserted, StoredTerms, triple_key};
+pub use sparkles::agent_memory::stored::{Asserted, StoredTerms, keep_line, triple_key};
 
 impl Tools<'_> {
     /// The reader of a call: the snapshot it names, the caller's query options for the

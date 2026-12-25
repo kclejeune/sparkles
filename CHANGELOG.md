@@ -906,7 +906,8 @@
 - **Facts without a reifier.** The inbox, the count of open items, consolidation and
   retention read the facts that no reifier describes, which a filter had hidden. Retention
   also keeps a graph for an unreviewed fact whose object is a triple term or whose reifiers
-  are all invalidated. The prefix line of a brief counts toward `maxChars`.
+  are all invalidated. Every line of a brief counts toward `maxChars`,
+  so a long scope is cut and review lines that do not fit are left out.
 - **Writes from a cut plan.** `mode: "replace"` with more than 10,000 old values,
   `retractStale` with more citations than it reads and a relink of more than 10,000
   triples are refused with `422` (`too-many-values`, `too-many-citations` and

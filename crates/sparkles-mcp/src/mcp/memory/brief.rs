@@ -435,9 +435,23 @@ impl Tools<'_> {
             &self.call.principal,
             self.call.grant.clone(),
         );
-        let mut review_lines = review
-            .as_ref()
-            .map_or(String::new(), super::pending::brief_lines);
+        // what stands above the facts fits maxChars too: a long name or scope is cut, and
+        // then as many whole lines follow as there is room for
+        let head = |dataset: &str, scope: &str, shown: usize| {
+            format!(
+                "{FIRST_LINE}\n# dataset={dataset} commit={commit} scope={scope} {status_word} facts={matched} shown={shown}\n"
+            )
+        };
+        let room = max_chars.saturating_sub(head("", "", 0).chars().count());
+        let name = fit_escaped(&ds.name, room);
+        let sc = fit_escaped(&label, room.saturating_sub(name.chars().count()));
+        let used = head(&name, &sc, 0).chars().count();
+        let mut review_lines = review.as_ref().map_or(String::new(), |v| {
+            whole_lines(
+                &super::pending::brief_lines(v),
+                max_chars.saturating_sub(used),
+            )
+        });
         // the caller's scratch branches that expire within the warning window (C17 §5.7),
         // read from the dataset's main, which owns the branch table, also when the brief
         // reads a branch
@@ -457,17 +471,7 @@ impl Tools<'_> {
             .filter(|v| v["expiring"].as_array().is_some_and(|a| !a.is_empty()));
         if let Some(v) = &expiring {
             // the lines take what `maxChars` leaves after the header and the review lines
-            let mut sc = String::new();
-            escape_into(&mut sc, &label);
-            let used = FIRST_LINE.chars().count()
-                + 1
-                + format!(
-                    "# dataset={} commit={commit} scope={sc} {status_word} facts={matched} shown=0\n",
-                    ds.name
-                )
-                .chars()
-                .count()
-                + review_lines.chars().count();
+            let used = used + review_lines.chars().count();
             review_lines.push_str(&crate::mcp::branches::brief_lines(
                 v,
                 max_chars.saturating_sub(used),
@@ -501,19 +505,7 @@ impl Tools<'_> {
         };
         // the reports count toward maxChars: the lowest rated go first until the header
         // without facts fits (round 1, finding 7)
-        let fixed = {
-            let mut sc = String::new();
-            escape_into(&mut sc, &label);
-            FIRST_LINE.chars().count()
-                + 1
-                + format!(
-                    "# dataset={} commit={commit} scope={sc} {status_word} facts={matched} shown=0\n",
-                    ds.name
-                )
-                .chars()
-                .count()
-                + review_lines.chars().count()
-        };
+        let fixed = used + review_lines.chars().count();
         while !communities.is_empty()
             && fixed + community_lines(&communities).chars().count() > max_chars
         {
@@ -522,14 +514,7 @@ impl Tools<'_> {
         review_lines.push_str(&community_lines(&communities));
         // as many facts as fit
         let header = |shown: usize| {
-            let mut h = String::from(FIRST_LINE);
-            h.push('\n');
-            let mut sc = String::new();
-            escape_into(&mut sc, &label);
-            h.push_str(&format!(
-                "# dataset={} commit={commit} scope={sc} {status_word} facts={matched} shown={shown}\n",
-                ds.name
-            ));
+            let mut h = head(&name, &sc, shown);
             h.push_str(&review_lines);
             h
         };
@@ -1123,6 +1108,43 @@ fn expand_term(t: &str, prefixes: &BTreeMap<String, String>) -> String {
         return format!("{ns}{l}");
     }
     t.to_string()
+}
+
+/// `s` escaped for a line of the brief, cut to `max` characters with an ellipsis when it
+/// is longer. An escape is never cut apart.
+fn fit_escaped(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    escape_into(&mut out, s);
+    if out.chars().count() <= max {
+        return out;
+    }
+    out.clear();
+    if max == 0 {
+        return out;
+    }
+    let mut used = 1;
+    for c in s.chars() {
+        let mut escaped = String::new();
+        escape_into(&mut escaped, &c.to_string());
+        used += escaped.chars().count();
+        if used > max {
+            break;
+        }
+        out.push_str(&escaped);
+    }
+    out.push('…');
+    out
+}
+
+/// The first lines of `text` that fit whole in `max` characters.
+fn whole_lines(text: &str, max: usize) -> String {
+    let mut used = 0;
+    text.split_inclusive('\n')
+        .take_while(|line| {
+            used += line.chars().count();
+            used <= max
+        })
+        .collect()
 }
 
 /// The last line of a brief, which names the prefixes it uses.

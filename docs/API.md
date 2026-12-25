@@ -16840,7 +16840,7 @@ scope, as plain text a session start hook can print:
 | `scope` | `project` (with `projectKey`), `entity` (with `entity`, an IRI or a label that must link exactly) or `session` (with `query`). |
 | `includeProjectAliases` | Include readable imports under both the project key and its redacted alias in a project brief. The default is false. |
 | `includeUnreviewed` | Adds unreviewed facts, each marked `(unreviewed)`. By default the brief holds reviewed facts only. |
-| `maxChars`, `maxFacts` | The bounds, 8000 characters and 60 facts by default. The brief stops at whichever comes first. Every line counts toward `maxChars`, the one that names the prefixes too. |
+| `maxChars`, `maxFacts` | The bounds, 8000 characters and 60 facts by default. The brief stops at whichever comes first. Every line counts toward `maxChars`, so a long scope is cut and review lines that do not fit are left out. |
 | `halfLifeDays`, `unreviewedWeight` | The ranking: a fact's weight halves every 90 days by default, grows with the number of graphs that assert it, and is multiplied by 0.7 when it is unreviewed. |
 
 The project scope reads the import graphs of that project for every principal the
@@ -17137,9 +17137,10 @@ that of its newest `xsd:dateTime` under a `prov:`, `mem:`, `dcterms:modified` or
 `dcterms:created` predicate. A graph older than `after` is deleted with
 `DROP SILENT GRAPH`, one commit per graph, unless `requireConsolidated` is on and one of
 its facts appears in no reviewed graph. A fact counts whether or not a reifier describes
-it. Only the records that memory keeps about its own sources, activities and agents do
-not count. The result lists each graph with `delete: true`
-or the reason it stays: `recent`, `no-time`, `unconsolidated` or `too-many-facts` (more
+it. Only the statements and types of the `prov:` and `spk:` vocabularies, and what memory
+records about its own sources, activities and agents, do not count. The title that
+`assert_facts` gives a source counts, since it is an ordinary label. The result lists
+each graph with `delete: true` or the reason it stays: `recent`, `no-time`, `unconsolidated` or `too-many-facts` (more
 than 5,000, or more reifiers than the pass reads). `truncated` says that more agent
 graphs match, on `main` or on the review branch, than the 5,000 a pass looks at. Each
 deletion holds only while the dataset is as the pass read it. After

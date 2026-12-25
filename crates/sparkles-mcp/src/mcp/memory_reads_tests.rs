@@ -531,7 +531,8 @@ async fn relink_counts_a_self_reference_once() {
 }
 
 /// Retention keeps every old session with a fact no reviewed graph asserts, also when no
-/// live reifier describes the fact and more graphs are reviewed than it reads.
+/// live reifier describes the fact, when the fact is about something that provenance
+/// names, and when more graphs are reviewed than it reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn retention_keeps_unconsolidated_facts_without_a_live_reifier() {
     let old = "\"2001-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
@@ -540,12 +541,38 @@ async fn retention_keeps_unconsolidated_facts_without_a_live_reifier() {
             "<{BASE}kc/sessions/{name}> {{ {fact} . <urn:act-{name}> a prov:Activity ; prov:startedAtTime {old} }}\n"
         )
     };
+    let label = "<http://www.w3.org/2000/01/rdf-schema#label>";
     let nested = "<urn:a> <urn:says> <<( <urn:x> <urn:y> <urn:z> )>>";
     let invalidated = "<urn:a> <urn:was> <urn:b> . <urn:r> rdf:reifies <<( <urn:a> <urn:was> <urn:b> )>> ; prov:wasInvalidatedBy <urn:act>";
     let trig = format!(
-        "{TRIG}{}<urn:consolidated> {{ <urn:a> <urn:known> <urn:b> }}\n{}{}{}{}{}",
+        "{TRIG}{}<urn:consolidated> {{ <urn:a> <urn:known> <urn:b> }}\n{}{}{}{}{}{}{}{}{}",
         graphs("urn:reviewed:", 5001),
         session("known", "<urn:a> <urn:known> <urn:b>"),
+        // a book that a translation derives from, a reifier with a comment, and a meeting
+        // are not records of the server
+        session(
+            "derived",
+            &format!(
+                "<urn:translation> prov:wasDerivedFrom <urn:book> . <urn:book> {label} \"Book\""
+            )
+        ),
+        session(
+            "commented",
+            &format!(
+                "{} <urn:r2> {label} \"doubtful\"",
+                reified("urn:r2", "<urn:a> <urn:known> <urn:b>")
+            )
+        ),
+        session(
+            "meeting",
+            &format!(
+                "<urn:meeting> a prov:Activity ; prov:wasAssociatedWith <urn:ana> ; {label} \"Meeting\""
+            )
+        ),
+        session(
+            "described",
+            "<urn:book> spk:note \"n\" ; <http://purl.org/dc/terms/title> \"t\""
+        ),
         session("plain", "<urn:a> <urn:open> <urn:b>"),
         session(
             "titled",
@@ -566,9 +593,9 @@ async fn retention_keeps_unconsolidated_facts_without_a_live_reifier() {
         "{v}"
     );
     let kept = v["graphs"].as_array().unwrap();
-    assert_eq!(kept.len(), 5, "{v}");
+    assert_eq!(kept.len(), 9, "{v}");
     let open = kept.iter().filter(|g| g["kept"] == "unconsolidated");
-    assert_eq!(open.count(), 4, "{v}");
+    assert_eq!(open.count(), 8, "{v}");
 }
 
 /// The inbox lists the facts no reifier describes, and not what memory records about its
@@ -580,10 +607,10 @@ async fn the_inbox_lists_plain_facts_without_bookkeeping() {
         "{TRIG}@prefix dct: <http://purl.org/dc/terms/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
         <{g}> {{
           <{g}> dct:title \"session\" ; rdfs:label \"session\" .
-          <urn:src> a prov:Entity ; spk:contentDigest \"d\" ; spk:rendition <urn:rend> ; dct:title \"source\" ; dct:format \"text/plain\" ; rdfs:label \"source\" .
+          <urn:src> a prov:Entity ; spk:contentDigest \"d\" ; spk:rendition <urn:rend> ; dct:title \"source\" ; dct:format \"text/plain\" .
           <urn:rend> a spk:TextRendition ; prov:wasDerivedFrom <urn:src> .
-          <urn:act> a prov:Activity ; rdfs:label \"a commit\" ; <urn:decided> \"yes\" .
-          <urn:agent> a prov:SoftwareAgent ; rdfs:label \"agent\" .
+          <urn:act> a prov:Activity ; prov:wasAssociatedWith <urn:x-sparkles:principal:ana> ; rdfs:label \"a commit\" ; <urn:decided> \"yes\" .
+          <urn:agent> a prov:SoftwareAgent ; prov:actedOnBehalfOf <urn:x-sparkles:principal:ana> ; rdfs:label \"agent\" .
           <urn:book> a <urn:Book> ; dct:title \"book\" ; rdfs:label \"book\"
         }}"
     );
@@ -648,4 +675,51 @@ async fn the_guard_signal_of_a_blank_node_is_unchecked() {
             assert_eq!(f["passes"], false, "{f}");
         }
     }
+}
+
+/// The lines above the facts of a brief fit `maxChars` too, whatever the length of the
+/// scope and the number of open reviews.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_without_facts_fits_its_bound() {
+    let (server, app) = writable("").await;
+    let brief = |key: &str| {
+        json!({"scope": "project", "projectKey": key, "includeUnreviewed": true, "maxChars": 500})
+            .to_string()
+    };
+    // the second key doubles when it is escaped
+    for key in ["k".repeat(500), "\"".repeat(500)] {
+        let (s, v) = send(&app, "POST", "/org/memory/brief", &brief(&key)).await;
+        assert_eq!(s, 200, "{v}");
+        let text = v["text"].as_str().unwrap();
+        let chars = text.chars().count();
+        assert!(chars <= 500, "{chars} chars: {text}");
+        assert!(
+            text.contains("… with-unreviewed facts=0 shown=0\n"),
+            "{text}"
+        );
+        assert_eq!(v["scope"], format!("project:{key}"));
+    }
+    for i in 0..5 {
+        let name = format!("review.{}{i}", "x".repeat(50));
+        branch(&server, &name);
+        update(
+            &server,
+            Some(&name),
+            &format!(
+                "INSERT DATA {{ GRAPH <urn:g> {{ {} }} }}",
+                reified(&format!("urn:r{i}"), &format!("<urn:s{i}> <urn:p> <urn:o>")),
+            ),
+        );
+    }
+    let (s, v) = send(&app, "POST", "/org/memory/brief", &brief("shop")).await;
+    assert_eq!(s, 200, "{v}");
+    let text = v["text"].as_str().unwrap();
+    let chars = text.chars().count();
+    assert!(chars <= 500, "{chars} chars: {text}");
+    // whole lines only, and the count says what the text leaves out
+    assert!(
+        text.contains("# review: ") && text.ends_with('\n'),
+        "{text}"
+    );
+    assert_eq!(v["review"]["branches"].as_array().unwrap().len(), 5, "{v}");
 }

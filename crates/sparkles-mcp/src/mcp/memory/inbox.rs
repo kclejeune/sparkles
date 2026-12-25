@@ -10,7 +10,9 @@
 
 use super::ingest::{Renditions, SpanCheck, check_span, parse_span, read_rendition};
 use super::link::{Mention, default_labels};
-use super::{Asserted, Kept, PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri};
+use super::{
+    Asserted, Kept, PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri, keep_line,
+};
 use crate::auth::on_branch;
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::render::{LABEL_PREDICATES, Prefixes, Terms};
@@ -321,9 +323,14 @@ pub fn asserted_facts(
 }
 
 /// The triples of `graphs` that pass `extra`, except memory bookkeeping: what describes
-/// the graph itself or a reifier, the statements and types of the memory vocabularies,
-/// the labels of activities, agents, projects and cited sources, and the title, format
-/// and modification time of what the memory vocabulary describes.
+/// the graph itself, the statements and types of the memory vocabularies, and what the
+/// server and the importer write in other vocabularies about their own records. Those
+/// records are told by what only the server and the importer write about them, so that
+/// no ordinary fact is left out: a label belongs to a commit's activity when a principal
+/// of the server is associated with it, to an agent when it acts for such a principal,
+/// and to a project of the importer. A title and format belong to a source with a content
+/// digest, and a modification time to a memory with its file. The label `assert_facts`
+/// gives a source reads like any other label, so it counts as a fact.
 fn statements(
     r: &Reader,
     graphs: &[NamedNode],
@@ -341,10 +348,11 @@ fn statements(
             && !STRSTARTS(STR(?p), \"{PROV}\") && !STRSTARTS(STR(?p), \"{SPK}\")
             && !(?p = <{RDF_TYPE}> && isIRI(?o) && (STRSTARTS(STR(?o), \"{PROV}\") || STRSTARTS(STR(?o), \"{SPK}\"))))
           {extra}
-          FILTER NOT EXISTS {{ ?s <{RDF_REIFIES}> ?any }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; a ?c FILTER(?p = <{RDFS_LABEL}> && ?c IN (<{PROV}Activity>, <{PROV}SoftwareAgent>, <{SPK}mem:Project>)) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o . ?cites <{PROV}wasDerivedFrom> ?s FILTER(?p = <{RDFS_LABEL}>) }}
-          FILTER NOT EXISTS {{ ?s ?p ?o ; ?about ?x FILTER(?p IN (<{DCT}title>, <{DCT}format>, <{DCT}modified>) && STRSTARTS(STR(?about), \"{SPK}\")) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{PROV}Activity> ; <{PROV}wasAssociatedWith> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{PROV}SoftwareAgent> ; <{PROV}actedOnBehalfOf> ?who FILTER(?p = <{RDFS_LABEL}> && STRSTARTS(STR(?who), \"{SPK}principal:\")) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; a <{SPK}mem:Project> FILTER(?p = <{RDFS_LABEL}>) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; <{SPK}contentDigest> ?digest FILTER(?p IN (<{DCT}title>, <{DCT}format>)) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; <{SPK}mem:file> ?file FILTER(?p = <{DCT}modified>) }}
         }} FILTER(?s != ?g) }} LIMIT {limit}",
         super::values_iris("g", graphs)
     );
@@ -1445,13 +1453,9 @@ impl Tools<'_> {
                        g: &NamedNode,
                        (s, p, o): (&Term, &NamedNode, &Term)|
          -> Result<(), Error> {
-            let line = stored.statement(s, p, o);
-            // the lines of the graph, the operation around them and the final text
-            kept.keep_text(line.len().saturating_mul(3))?;
-            let body = to.entry(g.as_str().to_string()).or_default();
-            body.push_str(&line);
-            body.push_str(" .\n");
-            Ok(())
+            let mut line = stored.statement(s, p, o);
+            line.push_str(" .");
+            keep_line(kept, to, g, &line)
         };
         let mut read = 0usize;
         r.each_row(&q, bind(), &mut kept, |kept, row| {
