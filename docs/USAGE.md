@@ -4717,8 +4717,8 @@ to 500 nodes with one in flight, so its cost follows the picture and not the dat
 validates the first 1,500 drawn nodes. With the guard as its source and the graph at the
 head, the overlay reads the nodes' results from the guard's
 [data quality history](API.md#data-quality-history) and validates nothing. It validates the
-nodes when the history does not have the head, or has only one of several results that it
-does not tell apart.
+nodes when the history does not have the head, has only one of several results that it
+does not tell apart, or cannot tell which of them remains.
 
 While the lens is on, the **Shapes** picker under the menu's channels chooses where the
 shapes come from. The write-time guard is the default, and a ShEx guard validates with

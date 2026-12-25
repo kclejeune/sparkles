@@ -11850,7 +11850,10 @@ shape under ShEx. An anonymous property shape is identified by the shape with th
 its component and its path, so its results keep their identity across restarts. The
 `shape` of a group is empty when that shape is anonymous too. Results of anonymous shapes
 that these parts do not tell apart share a key, and the `count` of a listed result says how
-many there are. Their messages can differ, and `result` is one of them. The first validated state is the start of the record, and its
+many there are. Their messages can differ, and `result` is one of them. When some of them are
+resolved, the next validation that covers the rest replaces `result` with one of those that
+remain. A validation that covers only part of them cannot tell which ones remain, so the
+result has `stale: true` until a later one does. The first validated state is the start of the record, and its
 results are *older than the record*.
 
 A changed data graph, shapes text or shape map starts a new comparison. Its entry has
@@ -11869,7 +11872,7 @@ resolved results themselves, for at most 1,000 entries of up to 1,000 results ea
 
 ```json
 { "dataset": "q", "language": "shacl", "head": 3, "current": true,
-  "firstCommit": 0, "recordedFrom": 0, "more": false,
+  "revision": "18a3f0c2d4e5b600-2", "firstCommit": 0, "recordedFrom": 0, "more": false,
   "groups": [{ "shape": "http://ex.org/PersonShape",
                "component": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
                "path": "http://ex.org/name" }],
@@ -11882,7 +11885,9 @@ resolved results themselves, for at most 1,000 entries of up to 1,000 results ea
 ```
 
 `firstCommit` is the first recorded or backfilled commit, whatever the range, and
-`recordedFrom` is where the record of the validated writes begins. A `to` beyond the head
+`recordedFrom` is where the record of the validated writes begins. `revision` is an opaque
+text that differs after every change of the record, also when a new configuration is
+recorded for the same commit, and after a restart. A `to` beyond the head
 of the branch ends at the head.
 
 A `group` is a position in `groups`. `base` names the commit an entry is compared with
@@ -11902,7 +11907,10 @@ the results of those nodes and takes the same terms as `target` of
 [SHACL validation](#shacl-validation). `limit` is 10,000 at most. A listed result has its
 `key`, the commit that introduced it, and the result as a validation report gives it.
 `POST` takes the same parameters as a form. The answer carries the `Sparkles-Commit`
-header, and a commit without recorded results is a `404` with the code `not-recorded`.
+header, and a commit without recorded results is a `404` with the code `not-recorded`. The
+head counts as one while the record only has its results under an earlier configuration,
+which a crash can cause. Earlier commits keep the results of the configuration they were
+validated with.
 
 **Backfill.** The body is `{ "from"?, "to"?, "every"?, "language"? }`, and an empty body
 takes every readable commit before the first recorded one. Each commit is validated in full
@@ -11932,19 +11940,30 @@ a backfill in `validation-backfill-shacl.jsonl` or `validation-backfill-shex.jso
 line is written after its commit is durable and is not synced. A crash can therefore lose
 the last lines, and the next validated write is then validated in full and compared with
 the last recorded state. When either file of a language is in a format the server does not
-know, both are left alone and nothing is recorded. A restore refuses a backup with such a
+know, both are left alone and nothing is recorded. The same holds for a backfill file whose
+last line has no end, because a backfill is only ever replaced as a whole. A restore refuses a backup with such a
 file before it publishes the dataset.
 
+A configuration with `"record": false` takes effect even when the files of the old record
+cannot be removed. The server logs the failure and tries again when the dataset opens.
+Until the files are gone, a configuration that turns the record on again is refused and
+the installed one stays in force.
+
 The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB,
-which counts equal results and the text of the focus nodes. A write is measured against
+which counts equal results. The size of a result is that of its JSON, its focus node, and
+the names of its shapes, its component and its path. The names count for every result,
+although results share them in memory, so long shape IRIs use up the limit sooner. A write is measured against
 both limits before it is recorded. Beyond either limit an entry has its counts and groups
-with `truncated: true`, and the results are not followed one by one. An entry lists the 200
+with `truncated: true`, and the results are not followed one by one. The groups are left out
+too when their names alone pass 32 MiB. An entry lists the 200
 largest groups. The record keeps the last 10,000 commits and is rewritten when it passes
 20,000 lines. It is also rewritten past 32 MiB, and then keeps the newer half of its
 entries when the 10,000 commits do not fit.
 
 A request replays the record within `timeout`, and what it holds counts against
-`--query-memory-mb`. The groups, entries and results of an answer count against
+`--query-memory-mb`. A line of the record counts with five times its length before it is
+read, which covers its text and what it is parsed into, so a record with a large state
+needs a budget of several times its size. The groups, entries and results of an answer count against
 `--max-result-bytes`.
 
 Backups include the record. A persistent branch takes the part up to the commit it starts

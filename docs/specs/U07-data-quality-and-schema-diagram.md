@@ -549,7 +549,10 @@ browser against a real server, and `ui/tests/mock/quality.spec.ts` the error sta
 
 **Memory and cost.** Recording keeps the results of the head in memory, which the guard did
 not do before. The bound is 50,000 results or 32 MiB for each guard, and larger states are
-recorded as counts. Incremental writes add the grouping and hashing of the results they
+recorded as counts. A result counts with its JSON, its focus node and the names of its
+shapes, component and path. Results share those names in memory, so the bound is
+conservative, and a state with long names is recorded as counts sooner than its memory
+requires. Incremental writes add the grouping and hashing of the results they
 already have and one appended line. In strict mode a full validation adds a comparison with
 the state in memory. The write-path cost has not been measured, and item 1767 holds the
 measurement. `record: false` avoids the cost.
@@ -567,7 +570,9 @@ measurement. `record: false` avoids the cost.
    The record never names a commit that was lost, because opening it drops lines later than
    the head.
 3. **A versioned header.** The first line gives format 1. A record in a later format is
-   neither read nor overwritten, and the guard then records nothing.
+   neither read nor overwritten, and the guard then records nothing. A torn last line is
+   what a crash leaves of the append-only record, so it is cut off there. A backfill is
+   replaced as a whole, so a torn one is refused like a later format.
 4. **Commits outside the guard's graphs** have no entry. The next entry or a compaction
    notes the last commit the state holds for.
    A result found after commits that were not observed keeps the last observed commit
@@ -580,7 +585,9 @@ measurement. `record: false` avoids the cost.
    target, the component, the path and the severity stand for it. Two anonymous shapes that
    these do not tell apart share keys, and a key carries the number of its results. The
    overlay validates the nodes when a key stands for more than one result, because their
-   messages can differ.
+   messages can differ. When results of a key are resolved, the record replaces the details
+   it keeps by those of a result that remains, or marks them as `stale` when the write
+   validated only part of the results. The overlay validates the nodes of a stale result.
 7. **Trimming.** The record keeps the last 10,000 commits and is rewritten when it passes
    20,000 lines or 32 MiB. A rewrite for size can keep fewer, since it drops the older
    half of the entries when the 10,000 commits do not fit. It does not follow the retention window, because entries are
@@ -604,6 +611,17 @@ measurement. `record: false` avoids the cost.
     `at=`, and the chart marks that commit.
 14. **Setup.** The setup form offers **Validate past commits after saving**, because a
     backfill needs the guard's configuration.
+15. **A lost configuration line.** The configuration file is durable before the state line
+    of a new configuration, which is not synced. After a crash between the two, the record
+    has the head's results under the earlier configuration only. The routes then answer
+    `not-recorded` for the head, and the next validated write is validated in full.
+16. **Turning the record off.** The new guard is published together with its configuration
+    file, and the old record's files are removed on a best-effort basis. Leftover files are
+    removed when the store opens. A configuration that turns the record on again is refused
+    while they exist, so a new record never continues an old one.
+17. **`revision`.** The timeline carries a text that differs after every change of the
+    record. The card polls it, because two configurations at one commit can have equal
+    counts.
 
 The first validated write after an upgrade runs a full validation once for each guard,
 because the record needs the results of the head and not only their counts.
