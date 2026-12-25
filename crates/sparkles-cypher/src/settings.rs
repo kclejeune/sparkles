@@ -42,8 +42,11 @@ impl MultiValued {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct NameMap {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub types: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<String, String>,
 }
 
@@ -198,14 +201,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = Catalog::open(Some(dir.path())).unwrap();
         assert_eq!(*c.get(), Settings::default());
-        let s: Settings = serde_json::from_value(serde_json::json!({
+        let given = serde_json::json!({
             "namespace": "http://example.org/",
             "names": {"types": {"KNOWS": "http://xmlns.com/foaf/0.1/knows"}},
             "languages": ["en"],
             "multiValued": "error",
             "maxPathLength": 4
-        }))
-        .unwrap();
+        });
+        let s: Settings = serde_json::from_value(given.clone()).unwrap();
+        // the maps without names are left out, as every setting without a value is
+        assert_eq!(serde_json::to_value(&s).unwrap(), given);
         c.set(s.clone()).unwrap();
         assert_eq!(*Catalog::open(Some(dir.path())).unwrap().get(), s);
 
