@@ -37,9 +37,11 @@ fn refusal(text: &str, budget: Option<u64>) -> (Error, Measurement) {
 /// take many times the memory of its own terms.
 #[test]
 fn a_path_repeated_for_each_object_is_admitted_before_it_is_parsed() {
+    // A negated set is one path operator, however many IRIs it holds. Alternatives would be
+    // plan levels for each object, and the limit on those would refuse the query first.
     let path = |n| {
         let steps: Vec<_> = (0..n).map(|i| format!("l:p{i}")).collect();
-        steps.join(" | ")
+        format!("!({})", steps.join(" | "))
     };
     let objects = |n| {
         let objects: Vec<_> = (0..n).map(|i: usize| i.to_string()).collect();
