@@ -762,6 +762,28 @@ impl Cli {
         self.rt.block_on(f)
     }
 
+    /// Run `work`, which blocks its thread, on another thread with a runtime of its own,
+    /// while this one keeps servicing Ctrl-C. A library call that drives its own runtime
+    /// needs this. The work gets this runtime's cancellation and progress.
+    fn on_worker<T: Send>(
+        &self,
+        work: impl FnOnce(&Cli, &sparkles::task::Control) -> Result<T> + Send,
+    ) -> Result<T> {
+        let ctl = self.ctl().control();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let result = Cli::with_cancel(ctl.cancel.flag()).and_then(|cli| work(&cli, &ctl));
+                let _ = send.send(result);
+            });
+            let result = self.block_on(receive);
+            worker
+                .join()
+                .map_err(|_| anyhow!("the backup worker failed"))?;
+            result?
+        })
+    }
+
     /// Cancellation, and the progress that the bar draws.
     fn ctl(&self) -> Ctl {
         Ctl {
@@ -2681,14 +2703,17 @@ fn restore_data(
 ) -> Result<()> {
     let catalog = sparkles::Catalog::open(data, a.opts.into())?;
     let cli = Cli::with_bar(quiet)?;
-    let repo = cli.open_forbidden(cfg, false, &[data.to_path_buf()])?;
     let req = sparkles_backup::RestoreRequest {
         target: as_name,
         identity: a.identity,
         check: a.check,
         ..Default::default()
     };
-    let (dataset, report) = catalog.restore_report(&repo, &a.name, &req, &cli.ctl().control())?;
+    // The catalog blocks on the restore, so the repository is opened and used on a worker.
+    let (dataset, report) = cli.on_worker(|worker, ctl| {
+        let repo = worker.open_forbidden(cfg, false, &[data.to_path_buf()])?;
+        Ok(catalog.restore_report(&repo, &a.name, &req, ctl)?)
+    })?;
     cli.bar.finish();
     let root = dataset.store().root().expect("persistent restore");
     print_restore(&report, root, dataset.name(), out)
@@ -3263,6 +3288,33 @@ fn create_catalog(
 mod tests {
     use super::*;
     use clap::{Parser, error::ErrorKind};
+
+    /// The runtime that listens for Ctrl-C has one thread. It must run while the library
+    /// blocks, or a cancellation arrives only after the work.
+    #[test]
+    fn a_worker_leaves_the_signal_runtime_running() {
+        let cli = Cli::with_cancel(Arc::new(AtomicBool::new(false))).unwrap();
+        let (started, start) = tokio::sync::oneshot::channel::<()>();
+        let cancel = cli.cancel.clone();
+        // stands for the Ctrl-C listener
+        cli.rt.spawn(async move {
+            start.await.unwrap();
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let error = cli
+            .on_worker(|_, ctl| {
+                started.send(()).unwrap();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while std::time::Instant::now() < end {
+                    ctl.check()?;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        let error = error.downcast_ref::<sparkles::Error>();
+        assert!(matches!(error, Some(sparkles::Error::Cancelled)));
+    }
 
     #[test]
     fn closed_backup_preserves_the_reasoning_format_at_the_capture_commit() {
