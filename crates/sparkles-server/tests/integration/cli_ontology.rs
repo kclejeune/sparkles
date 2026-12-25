@@ -2147,7 +2147,12 @@ fn guards_print_shapes_that_validate_data() {
     for source in [["--loc", "db"], ["--file", "o.ttl"]] {
         let o = sparkles(dir, &[&["ontology", "guards"][..], &source[..]].concat());
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-        assert!(out(&o).contains("sh:maxCount 1"), "{}", out(&o));
+        // the values of an object property that are individuals are counted
+        assert!(
+            out(&o).contains("sh:qualifiedMaxCount 1") && out(&o).contains("sh:BlankNodeOrIRI"),
+            "{}",
+            out(&o)
+        );
         assert!(
             err(&o).contains("1 shapes enforce 1 axioms") && err(&o).contains("Dean"),
             "{}",
