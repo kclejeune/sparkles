@@ -264,6 +264,13 @@ validation:
   into the same `Join`, `LeftJoin`, `Minus` and `Extend` operators as its enclosing
   group, and a `SELECT *` projection is fixed before then.
 
+- **Update serialization that parses back.** In `src/update.rs`, the SPARQL form of
+  `GraphUpdateOperation::DeleteInsert` writes `DELETE { }` when both templates are empty,
+  because an update operation needs one of the two clauses. It writes the dataset of
+  `WITH <g>` (one default graph and `named: None`) as `WITH <g>`. 0.4.8 wrote
+  `USING <g>`, which parses back with no named graphs, so a `GRAPH ?x` in the WHERE clause
+  matched nothing.
+
 Five smaller changes complete the list:
 
 - **Hexadecimal digits in escapes.** `read_hex_char` requires a hexadecimal digit in every

@@ -251,7 +251,12 @@ impl fmt::Display for GraphUpdateOperation {
                 using,
                 pattern,
             } => {
-                if !delete.is_empty() {
+                let with = with_graph(delete, insert, using.as_ref());
+                if let Some(with) = with {
+                    writeln!(f, "WITH {with}")?;
+                }
+                // one of the two templates has to be there, though it may be empty
+                if !delete.is_empty() || insert.is_empty() {
                     writeln!(f, "DELETE {{")?;
                     for quad in delete {
                         writeln!(f, "\t{quad} .")?;
@@ -265,7 +270,7 @@ impl fmt::Display for GraphUpdateOperation {
                     }
                     writeln!(f, "}}")?;
                 }
-                if let Some(using) = using {
+                if let Some(using) = using.as_ref().filter(|_| with.is_none()) {
                     for g in &using.default {
                         writeln!(f, "USING {g}")?;
                     }
@@ -319,6 +324,33 @@ impl fmt::Display for GraphUpdateOperation {
             }
         }
     }
+}
+
+/// The graph of the `WITH` clause that gives this dataset. `WITH <g>` without `USING`
+/// makes `<g>` the default graph and leaves the named graphs as they are, while `USING <g>`
+/// leaves none. The parser writes the graph of `WITH` into the templates, so a template
+/// with a quad of the default graph did not come from `WITH`, which would move that quad.
+fn with_graph<'a>(
+    delete: &[GroundQuadPattern],
+    insert: &[QuadPattern],
+    using: Option<&'a QueryDataset>,
+) -> Option<&'a NamedNode> {
+    let QueryDataset {
+        default,
+        named: None,
+    } = using?
+    else {
+        return None;
+    };
+    let [graph] = default.as_slice() else {
+        return None;
+    };
+    let default_graph = delete
+        .iter()
+        .map(|q| &q.graph_name)
+        .chain(insert.iter().map(|q| &q.graph_name))
+        .any(|g| *g == GraphNamePattern::DefaultGraph);
+    (!default_graph).then_some(graph)
 }
 
 fn serialize_quads(quads: &[Quad], f: &mut fmt::Formatter<'_>) -> fmt::Result {

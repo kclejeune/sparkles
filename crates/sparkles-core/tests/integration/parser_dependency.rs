@@ -1,7 +1,7 @@
 //! The local parser's safety and registration APIs survive dependency refreshes.
 
 use oxrdf::NamedNode;
-use spargebra::SparqlParser;
+use spargebra::{GraphUpdateOperation, SparqlParser};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -151,4 +151,131 @@ fn displayed_arithmetic_chains_stay_flat() {
         let (_, text) = reformatted(chain);
         assert!(text.contains(&format!("FILTER({chain})")), "{text}");
     }
+}
+
+/// Whether two operations are the same. The text of a WHERE clause is a `SELECT *`, so the
+/// pattern that is read back may have a projection around it.
+fn same_operation(a: &GraphUpdateOperation, b: &GraphUpdateOperation) -> bool {
+    use spargebra::algebra::GraphPattern;
+    let (
+        GraphUpdateOperation::DeleteInsert {
+            delete,
+            insert,
+            using,
+            pattern,
+        },
+        GraphUpdateOperation::DeleteInsert {
+            delete: d,
+            insert: i,
+            using: u,
+            pattern: p,
+        },
+    ) = (a, b)
+    else {
+        return a == b;
+    };
+    let same_pattern =
+        p == pattern || matches!(&**p, GraphPattern::Project { inner, .. } if **inner == **pattern);
+    (delete, insert, using) == (d, i, u) && same_pattern
+}
+
+/// The text of a parsed update parses back to the same operations.
+#[test]
+fn update_text_parses_back_to_the_same_update() {
+    let parse = |text: &str| {
+        SparqlParser::new()
+            .parse_update(text)
+            .unwrap_or_else(|e| panic!("{e}\n{text}"))
+    };
+    let check = |text: &str| {
+        let update = parse(text);
+        let shown = update.to_string();
+        let again = parse(&shown);
+        assert!(
+            update.operations.len() == again.operations.len()
+                && update
+                    .operations
+                    .iter()
+                    .zip(&again.operations)
+                    .all(|(a, b)| same_operation(a, b)),
+            "{text}\n{shown}\n{update:?}\n{again:?}"
+        );
+    };
+    let clauses = [
+        "DELETE {}",
+        "INSERT {}",
+        "DELETE {} INSERT {}",
+        "DELETE { ?s ?p ?o }",
+        "INSERT { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o } INSERT {}",
+        "DELETE {} INSERT { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o . GRAPH ?x { ?s ?p ?o } } INSERT { GRAPH <urn:h> { ?s ?p ?o } ?o ?p _:b }",
+    ];
+    let datasets = [
+        "",
+        "USING <urn:u>",
+        "USING NAMED <urn:n>",
+        "USING <urn:u> USING <urn:v> USING NAMED <urn:n>",
+    ];
+    let patterns = [
+        "{}",
+        "{ ?s ?p ?o }",
+        "{ GRAPH ?x { ?s ?p ?o } }",
+        "{ ?s ?p ?o OPTIONAL { ?s <urn:q> ?x } FILTER(?o > 1) }",
+        "{ SELECT ?s ?p ?o ?x { ?s ?p ?o BIND(1 AS ?x) } LIMIT 3 }",
+    ];
+    for with in ["", "WITH <urn:g>"] {
+        for clause in clauses {
+            for dataset in datasets {
+                for pattern in patterns {
+                    check(&format!("{with} {clause} {dataset} WHERE {pattern}"));
+                }
+            }
+        }
+    }
+    for text in [
+        "DELETE WHERE { ?s ?p ?o . GRAPH <urn:g> { ?s ?p ?x } }",
+        "INSERT DATA { <urn:a> <urn:b> 1 . GRAPH <urn:g> { <urn:a> <urn:b> _:c } }",
+        "DELETE DATA { <urn:a> <urn:b> \"x\"@en . GRAPH <urn:g> { <urn:a> <urn:b> <urn:c> } }",
+        "LOAD SILENT <urn:a> INTO GRAPH <urn:g> ; LOAD <urn:a>",
+        "CLEAR SILENT GRAPH <urn:g> ; CLEAR DEFAULT ; DROP NAMED ; DROP SILENT ALL",
+        "CREATE SILENT GRAPH <urn:g> ; CREATE GRAPH <urn:h>",
+        "COPY <urn:a> TO <urn:b> ; MOVE DEFAULT TO <urn:b> ; ADD <urn:a> TO DEFAULT",
+    ] {
+        check(text);
+    }
+}
+
+/// `WITH` leaves the named graphs as they are, and `USING` hides them.
+#[test]
+fn with_is_written_as_with() {
+    let update = SparqlParser::new()
+        .parse_update("WITH <urn:g> DELETE { ?s ?p ?o } WHERE { GRAPH ?x { ?s ?p ?o } }")
+        .unwrap();
+    let shown = update.to_string();
+    let again = SparqlParser::new().parse_update(&shown).unwrap();
+    assert!(
+        same_operation(&update.operations[0], &again.operations[0]),
+        "{shown}"
+    );
+    assert!(!shown.contains("USING"), "{shown}");
+}
+
+/// `WITH` would move a quad of the default graph, so a dataset built by hand that has one
+/// keeps `USING`.
+#[test]
+fn a_default_graph_quad_is_never_written_under_with() {
+    let mut update = SparqlParser::new()
+        .parse_update("INSERT { <urn:a> <urn:b> 1 } WHERE {}")
+        .unwrap();
+    let GraphUpdateOperation::DeleteInsert { using, .. } = &mut update.operations[0] else {
+        panic!("a DELETE/INSERT");
+    };
+    *using = Some(spargebra::algebra::QueryDataset {
+        default: vec![NamedNode::new_unchecked("urn:g")],
+        named: None,
+    });
+    let shown = update.to_string();
+    assert!(!shown.contains("WITH"), "{shown}");
+    assert!(shown.contains("USING <urn:g>"), "{shown}");
 }
