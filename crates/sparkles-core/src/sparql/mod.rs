@@ -2568,10 +2568,10 @@ fn prepare_query_input_policy(
     }
     let parsed = rewritten.as_ref().map_or(parsed, |r| &r.rewritten.query);
     let (pattern, _, _) = split(parsed);
-    if matches!(parsed, Query::Describe { .. }) && ctx.describe_handler.is_some() {
-        ctx.use_cache = false;
-    }
     ctx.configure_extensions(pattern);
+    if matches!(parsed, Query::Describe { .. }) {
+        ctx.configure_describe(&opts.describe.mode);
+    }
     if let Some(provider) = &opts.reasoning {
         reasoning::apply(
             &mut ctx,
@@ -2942,10 +2942,10 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         }
         let parsed = rewritten.as_ref().map_or(&parsed, |r| &r.rewritten.query);
         let (pattern, _, _) = split(parsed);
-        if matches!(parsed, Query::Describe { .. }) && ctx.describe_handler.is_some() {
-            ctx.use_cache = false;
-        }
         ctx.configure_extensions(pattern);
+        if matches!(parsed, Query::Describe { .. }) {
+            ctx.configure_describe(&opts.describe.mode);
+        }
         if let Some(provider) = &opts.reasoning {
             reasoning::apply(
                 &mut ctx,

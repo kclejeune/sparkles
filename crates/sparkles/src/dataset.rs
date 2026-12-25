@@ -122,6 +122,11 @@ impl crate::sparql::describe::DescribeHandler for LazyDescribe {
             .get_or_init(|| handler)
             .construct(mode, resource)
     }
+
+    // The stored query is looked up in the dataset the DESCRIBE reads.
+    fn reads_dataset(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

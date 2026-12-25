@@ -184,6 +184,15 @@ impl<'a> Layout<'a> {
         })
     }
 
+    /// The slots and the text of a list of triple patterns.
+    pub(super) fn triples(&mut self, triples: &[TriplePattern]) -> Result<()> {
+        self.slice(triples)?;
+        for triple in triples {
+            self.triple(triple)?;
+        }
+        Ok(())
+    }
+
     fn triple(&mut self, triple: &TriplePattern) -> Result<()> {
         self.term_pattern(&triple.subject)?;
         self.named_pattern(&triple.predicate)?;
@@ -288,13 +297,7 @@ impl<'a> Layout<'a> {
     fn pattern_item(&mut self, pattern: &GraphPattern) -> Result<()> {
         use GraphPattern as P;
         match pattern {
-            P::Bgp { patterns } => {
-                self.slice(patterns)?;
-                for pattern in patterns {
-                    self.triple(pattern)?;
-                }
-                Ok(())
-            }
+            P::Bgp { patterns } => self.triples(patterns),
             P::Path {
                 subject,
                 path,

@@ -2184,16 +2184,40 @@ impl Ctx {
                 .is_some_and(|f| f.lock().is_some())
     }
 
+    /// Record who a callback of this query answers to: the dataset families it may not
+    /// open an operation on, and the writers and outer callbacks its failure aborts.
+    fn capture_callback_owners(&mut self) {
+        self.extension_failure = Some(Default::default());
+        self.extension_families = super::extensions::captured_families(self.snap.dataset_id);
+        self.extension_writers = super::extensions::captured_writers();
+        self.extension_ancestors = super::extensions::captured_ancestors();
+    }
+
+    /// Prepare a DESCRIBE that runs a handler. Its queries are not cached. A handler
+    /// never adds a call to the query's own pattern, so `calls_extensions`, which turns
+    /// optimizations off, keeps what [`configure_extensions`](Self::configure_extensions)
+    /// found, and the DESCRIBE reads the failure of a callback itself.
+    pub(crate) fn configure_describe(&mut self, mode: &super::describe::DescribeMode) {
+        let Some(handler) = &self.describe_handler else {
+            return;
+        };
+        if !matches!(mode, super::describe::DescribeMode::Query(_)) {
+            return;
+        }
+        let engine_owned = handler.reads_dataset();
+        self.use_cache = false;
+        if !engine_owned && self.extension_failure.is_none() {
+            self.capture_callback_owners();
+        }
+    }
+
     pub(crate) fn configure_extensions(&mut self, pattern: &spargebra::algebra::GraphPattern) {
         self.calls_extensions = self
             .extensions
             .as_ref()
             .is_some_and(|r| !r.is_empty() && r.references(pattern));
         if self.calls_extensions {
-            self.extension_failure = Some(Default::default());
-            self.extension_families = super::extensions::captured_families(self.snap.dataset_id);
-            self.extension_writers = super::extensions::captured_writers();
-            self.extension_ancestors = super::extensions::captured_ancestors();
+            self.capture_callback_owners();
             self.use_cache = false;
             self.opt.expr_cache = false;
             self.opt.sampled_filters = false;

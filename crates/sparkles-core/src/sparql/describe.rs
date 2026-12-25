@@ -20,6 +20,7 @@
 //! IRIs the description links to, and bound its depth and its size.
 
 use super::ctx::{Charge, Ctx, OutputCredit, OwnedCharge, PlanWarning, RetainedCharge, TermKind};
+use super::extensions::{CallbackGuard, MAX_BATCH_BYTES, ScalarContext, ScalarError};
 use super::plan::GraphFilter;
 use super::table::Table;
 use crate::error::{BudgetKind, Error, Result};
@@ -68,8 +69,33 @@ impl From<DescribeMode> for String {
 
 /// Supplies a CONSTRUCT for a resource. Sparkles evaluates the graph pattern
 /// itself, with the outer request's snapshot, graph access and budgets.
+///
+/// A handler is application code, and the engine calls it as it calls a registered
+/// function. Its call may not open an operation on the dataset the query reads, a panic
+/// or an error fails the query, and the query's cancellation, deadline and budgets are
+/// checked around each call. [`CallbackHandler`] makes a handler of a closure.
 pub trait DescribeHandler: Send + Sync + std::fmt::Debug {
     fn construct(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>>;
+
+    /// [`construct`](Self::construct) with the query it runs for. A handler that works for
+    /// long calls [`ScalarContext::check`], and one that allocates holds a
+    /// [`ScalarContext::charge`]. A failure of either is final, whatever the handler
+    /// returns afterwards.
+    fn construct_in(
+        &self,
+        _context: &ScalarContext<'_>,
+        mode: &str,
+        resource: &Term,
+    ) -> Result<Arc<spargebra::Query>> {
+        self.construct(mode, resource)
+    }
+
+    /// Whether this handler is Sparkles' own and reads the dataset to find its query. The
+    /// engine calls it without the callback boundary, which refuses such a read.
+    #[doc(hidden)]
+    fn reads_dataset(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -95,10 +121,183 @@ impl DescribeHandler for StoredHandler {
         }
         Ok(self.query.clone())
     }
+
+    fn reads_dataset(&self) -> bool {
+        true
+    }
 }
 
-fn validate_handler(query: &spargebra::Query) -> Result<()> {
-    super::depth::check_query(query)?;
+type Callback =
+    dyn Fn(&ScalarContext<'_>, &Term) -> std::result::Result<String, ScalarError> + Send + Sync;
+
+/// A [`DescribeHandler`] that asks a closure for the text of each resource's CONSTRUCT.
+/// The query names the resource `?resource`, which the engine binds.
+pub struct CallbackHandler {
+    mode: String,
+    prefixes: Vec<(String, String)>,
+    callback: Box<Callback>,
+}
+
+impl std::fmt::Debug for CallbackHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackHandler")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CallbackHandler {
+    /// The handler of the mode `query:NAME`, whose queries may use `prefixes`.
+    pub fn new(
+        name: &str,
+        prefixes: Vec<(String, String)>,
+        callback: impl Fn(&ScalarContext<'_>, &Term) -> std::result::Result<String, ScalarError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self> {
+        let mode = DescribeMode::parse(&format!("query:{name}"))?;
+        Ok(Self {
+            mode: mode.name().to_owned(),
+            prefixes,
+            callback: Box::new(callback),
+        })
+    }
+
+    /// The mode that selects this handler.
+    pub fn mode(&self) -> DescribeMode {
+        DescribeMode::Query(self.mode.clone())
+    }
+}
+
+impl DescribeHandler for CallbackHandler {
+    fn construct(&self, _: &str, _: &Term) -> Result<Arc<spargebra::Query>> {
+        Err(Error::invalid("a DESCRIBE callback runs inside a query"))
+    }
+
+    fn construct_in(
+        &self,
+        context: &ScalarContext<'_>,
+        mode: &str,
+        resource: &Term,
+    ) -> Result<Arc<spargebra::Query>> {
+        if self.mode != mode {
+            return Err(Error::invalid("unregistered DESCRIBE mode"));
+        }
+        let text = (self.callback)(context, resource).map_err(|e| match e {
+            ScalarError::Expression => {
+                Error::invalid("the DESCRIBE callback returned an expression error")
+            }
+            e => e.engine(),
+        })?;
+        if text.len() as u64 > MAX_BATCH_BYTES {
+            return Err(Error::invalid(format!(
+                "the DESCRIBE callback returned a query longer than {MAX_BATCH_BYTES} bytes"
+            )));
+        }
+        // The text and the algebra the parser builds from it. The caller charges the
+        // algebra it keeps.
+        let _parsing = context
+            .charge((text.len() as u64).saturating_mul(64).saturating_add(4096))
+            .map_err(|e| e.engine())?;
+        super::depth::with_parser_stack(&text, || {
+            super::parse_query_with_max_resolved_iri_bytes(
+                &text,
+                None,
+                &self.prefixes,
+                MAX_BATCH_BYTES as usize,
+            )
+        })
+        .map(Arc::new)
+    }
+}
+
+/// Ask `handler` for the CONSTRUCT of `resource`. An application's handler runs inside the
+/// callback boundary: a nested operation on the query's dataset, a panic and an error all
+/// fail the query, and so does a refusal that the handler caught and did not report.
+fn call_handler(
+    ctx: &Ctx,
+    handler: &dyn DescribeHandler,
+    mode: &str,
+    resource: &Term,
+) -> Result<Arc<spargebra::Query>> {
+    ctx.check()?;
+    if handler.reads_dataset() {
+        return handler.construct(mode, resource);
+    }
+    let result = {
+        let _owner = CallbackGuard::enter(ctx)?;
+        let context = ScalarContext { ctx };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler.construct_in(&context, mode, resource)
+        }))
+        .unwrap_or_else(|payload| {
+            // The payload's destructor is application code too, and may panic again.
+            std::mem::forget(payload);
+            Err(Error::invalid("the DESCRIBE callback panicked"))
+        })
+    };
+    // Cancellation and the deadline win over what the callback made of them.
+    if let Err(e) = ctx.check() {
+        ctx.fail_extension(ScalarError::from_engine(&e));
+        return Err(e);
+    }
+    let caught = ctx
+        .extension_failure
+        .as_ref()
+        .and_then(|failure| failure.lock().clone());
+    if let Some(failure) = caught {
+        return Err(failure.engine());
+    }
+    if let Err(e) = &result {
+        ctx.fail_extension(ScalarError::from_engine(e));
+    }
+    result
+}
+
+/// The last query a handler returned, checked and charged. A handler that returns one
+/// shared query for every resource pays for this once.
+struct Prepared<'a> {
+    query: Arc<spargebra::Query>,
+    depth: usize,
+    _charge: Charge<'a>,
+}
+
+impl<'a> Prepared<'a> {
+    fn new(ctx: &'a Ctx, query: Arc<spargebra::Query>) -> Result<Self> {
+        let depth = match validate_handler(&query) {
+            Ok(depth) => depth,
+            Err(e) => {
+                // A refused query may nest deeper than a recursive drop can go.
+                if let Some(query) = Arc::into_inner(query) {
+                    super::depth::discard_query(query);
+                }
+                return Err(e);
+            }
+        };
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        layout.slots::<spargebra::Query>(1)?;
+        if let spargebra::Query::Construct {
+            template, pattern, ..
+        } = query.as_ref()
+        {
+            super::depth::with_stack(depth, || {
+                layout.triples(template)?;
+                layout.syntax(super::walk::Algebra::Pattern(pattern))
+            })?;
+        }
+        Ok(Self {
+            depth,
+            _charge: ctx.charge(layout.bytes())?,
+            query,
+        })
+    }
+}
+
+/// Refuse a query no handler may return; else the depth of its plan, for
+/// [`with_stack`](super::depth::with_stack).
+fn validate_handler(query: &spargebra::Query) -> Result<usize> {
+    let depth = super::depth::check_query(query)?;
     if let spargebra::Query::Construct {
         graph_templates,
         pattern,
@@ -106,9 +305,9 @@ fn validate_handler(query: &spargebra::Query) -> Result<()> {
         ..
     } = query
         && graph_templates.is_empty()
-        && super::exists::pure_pattern(pattern)
+        && super::depth::with_stack(depth, || super::exists::pure_pattern(pattern))
     {
-        return Ok(());
+        return Ok(depth);
     }
     Err(Error::invalid(
         "a DESCRIBE handler requires a local, deterministic CONSTRUCT without FROM",
@@ -600,20 +799,30 @@ impl Describer<'_> {
             .as_ref()
             .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
         let variable = ctx.var("resource");
+        let mut prepared: Option<Prepared<'_>> = None;
         for resource in resources {
-            ctx.check()?;
-            let Some(term) = ctx.term(resource) else {
+            let credit = ctx.charge(0)?;
+            let Some(term) = ctx.term_checked_into(resource, &credit)? else {
                 continue;
             };
-            let q = handler.construct(mode, &term)?;
-            validate_handler(&q)?;
+            let query = call_handler(ctx, handler.as_ref(), mode, &term)?;
+            if prepared
+                .as_ref()
+                .is_none_or(|p| !Arc::ptr_eq(&p.query, &query))
+            {
+                // Release the previous query's charge before admitting the next.
+                prepared = None;
+                prepared = Some(Prepared::new(ctx, query)?);
+            }
+            let Some(q) = &prepared else { continue };
             let spargebra::Query::Construct {
                 template, pattern, ..
-            } = q.as_ref()
+            } = q.query.as_ref()
             else {
                 unreachable!()
             };
-            ctx.with_group_plans(|| -> Result<()> {
+            // The handler's query can nest deeper than the DESCRIBE that asked for it.
+            let run = || -> Result<()> {
                 let mut planner = super::plan::Planner::new(ctx);
                 planner.subst.insert(variable, resource);
                 let node = planner.plan(pattern, &super::plan::ActiveGraph::Default, Vec::new())?;
@@ -638,7 +847,8 @@ impl Describer<'_> {
                     }
                 }
                 Ok(())
-            })?;
+            };
+            super::depth::with_stack(q.depth, || ctx.with_group_plans(run))?;
             if self.truncated {
                 break;
             }
@@ -2950,3 +3160,7 @@ mod reification_hoisting_tests {
         assert!(!ctx_ev.has_memory_failure());
     }
 }
+
+#[cfg(test)]
+#[path = "describe_callback_tests.rs"]
+mod callback_tests;
