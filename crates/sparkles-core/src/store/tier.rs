@@ -364,7 +364,11 @@ struct BackendCall(bool);
 
 impl BackendCall {
     fn enter() -> Self {
-        Self(IN_BACKEND.replace(true))
+        Self::set(true)
+    }
+
+    fn set(inside: bool) -> Self {
+        Self(IN_BACKEND.replace(inside))
     }
 }
 
@@ -382,8 +386,9 @@ impl LocalOnly {
     }
 
     /// A waiting Rayon worker may run another request. Clear the entire
-    /// nesting depth while joining, restoring it even on unwind. Callers
-    /// capture the policy first and apply it only to their own leaf reads.
+    /// nesting depth and the mark of a backend call while joining, restoring
+    /// them even on unwind. Callers capture the policy first and apply it only
+    /// to their own leaf reads.
     pub(crate) fn parallel<T>(run: impl FnOnce() -> T) -> T {
         struct Restore(usize);
         impl Drop for Restore {
@@ -392,6 +397,7 @@ impl LocalOnly {
             }
         }
         let _restore = Restore(LOCAL_ONLY.replace(0));
+        let _call = BackendCall::set(false);
         let _waiting = Waiting::enter(None);
         run()
     }

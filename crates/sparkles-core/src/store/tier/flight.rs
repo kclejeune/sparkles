@@ -146,6 +146,7 @@ pub(crate) fn whole_query<T: Send>(own_pool: bool, run: impl FnOnce() -> T + Sen
 /// reads that belong to it.
 pub(crate) struct Policy {
     local: bool,
+    in_backend: bool,
     waiter: Option<Arc<Waiter>>,
 }
 
@@ -153,13 +154,15 @@ impl Policy {
     pub(crate) fn capture() -> Self {
         Self {
             local: LocalOnly::active(),
+            in_backend: IN_BACKEND.get(),
             waiter: Waiter::current(),
         }
     }
 
-    pub(crate) fn enter(&self) -> (Option<LocalOnly>, Waiting) {
+    pub(crate) fn enter(&self) -> impl Sized + use<> {
         (
             self.local.then(LocalOnly::enter),
+            BackendCall::set(self.in_backend),
             Waiting::enter(self.waiter.clone()),
         )
     }

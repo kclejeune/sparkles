@@ -138,7 +138,8 @@ that Rayon runs, to the preparation of its plan and to a result that is collecte
 A wait inside a library call without a `Control` ends only with the download. At most 16
 downloads run at the same time, each on one thread. Further readers wait for a turn on
 their own threads and can leave that wait too. A read that the backend makes from inside a
-request fails instead of waiting when every turn is taken.
+request never waits for a download. It fails when its range is being downloaded or every
+turn is taken, since the download may itself wait for that read.
 
 A worker of a shared Rayon pool can run another request's job while it joins, so one
 query's controls cannot be installed there. A query called on such a worker that collects

@@ -69,7 +69,8 @@ pub struct CacheStatus {
 }
 
 /// Downloads at a time, each of which has a thread of its own. A reader waits for its turn
-/// before it starts one, and a read from inside a backend call fails instead of waiting.
+/// before it starts one. A read from inside a backend call waits neither for a turn nor for a
+/// download in progress, and fails instead.
 const MAX_FILLS: usize = 16;
 
 /// The turn of one download.
@@ -365,6 +366,7 @@ impl SegmentTier {
             })
         };
         let busy = || Error::invalid("cold range fill in progress during local-only operation");
+        let reentered = || Error::invalid("segment cache busy during a backend call");
         let waiter = Waiter::current();
         let mut turn = None;
         loop {
@@ -385,6 +387,10 @@ impl SegmentTier {
                 }
                 if LocalOnly::active() {
                     return Err(busy());
+                }
+                // This read may serve that very download, or one that waits for this read.
+                if IN_BACKEND.get() {
+                    return Err(reentered());
                 }
                 drop(gate);
                 turn = None;
@@ -425,7 +431,7 @@ impl SegmentTier {
                 }
                 // The download that this read serves may hold the last turn.
                 if IN_BACKEND.get() {
-                    return Err(Error::invalid("segment cache busy"));
+                    return Err(reentered());
                 }
                 turn = self.wait_turn(&entry, waiter.as_deref())?;
                 continue;
@@ -858,6 +864,71 @@ mod tests {
         });
         assert_eq!(*cache.active.lock(), 0);
         assert_eq!(backend.gets.load(SeqCst), MAX_FILLS + 1);
+    }
+
+    /// Reads the range that it is asked for through the cache again, in place and on a
+    /// Rayon worker.
+    struct Reentrant {
+        id: Uuid,
+        read: Mutex<Option<(Weak<SegmentTier>, Arc<Receipt>)>>,
+        nested: Mutex<Vec<Result<Vec<u8>>>>,
+    }
+
+    impl SegmentBackend for Reentrant {
+        fn id(&self) -> Uuid {
+            self.id
+        }
+        fn create(&self, _: &str, _: u64, _: &mut dyn Read) -> Result<String> {
+            unreachable!()
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Box<dyn Read + Send>> {
+            if let Some((cache, proof)) = self.read.lock().take() {
+                let cache = cache.upgrade().unwrap();
+                let read = || {
+                    // ends the test if the read waits for its own download
+                    let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let deadline = Some(soon);
+                    let waiter = Waiter {
+                        deadline,
+                        ..Default::default()
+                    };
+                    read_as(&cache, &proof, waiter)
+                };
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap();
+                let mut nested = vec![read()];
+                nested.extend(validation_chunks(Some(&pool), &[0], 1, |_| read()));
+                *self.nested.lock() = nested;
+            }
+            Ok(Box::new(DATA))
+        }
+    }
+
+    #[test]
+    fn a_backend_that_reads_the_range_it_downloads_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let proof = Arc::new(receipt(id));
+        let backend = Arc::new(Reentrant {
+            id,
+            read: Mutex::default(),
+            nested: Mutex::default(),
+        });
+        let cache = SegmentTier::open(root.path(), backend.clone(), 1 << 20).unwrap();
+        *backend.read.lock() = Some((Arc::downgrade(&cache), proof.clone()));
+        assert_eq!(read_as(&cache, &proof, Waiter::default()).unwrap(), DATA);
+        let nested = std::mem::take(&mut *backend.nested.lock());
+        assert_eq!(nested.len(), 2);
+        for result in nested {
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("busy during a backend call")),
+                "{result:?}"
+            );
+        }
+        let status = cache.status().unwrap();
+        assert_eq!((status.fills, status.cancelled, status.failed), (1, 0, 0));
     }
 
     #[test]
