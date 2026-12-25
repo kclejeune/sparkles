@@ -1580,8 +1580,8 @@ fn values_factoring_charges_buffers_and_releases_credit_on_refusal_cancel_and_un
     );
     assert_eq!(tight.granted(), 0);
 
-    // 3. Cancellation and unwind mid-expansion (after preflight and initial Hierarchy
-    //    setup have succeeded) release all credit.
+    // 3. Cancellation and unwind mid-expansion (after the preflight polls have passed)
+    //    release all credit.
     struct Interrupted;
     let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
     for unwind in [false, true] {
@@ -1589,7 +1589,7 @@ fn values_factoring_charges_buffers_and_releases_credit_on_refusal_cancel_and_un
         let stop = || {
             let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Allow initial syntax check and preflight polls to pass, then interrupt
-            // inside `factored_perfect_ref_charged`.
+            // inside `factored::partition_factors`, which expands each atom's closure.
             if n < 3 {
                 return Ok(());
             }
