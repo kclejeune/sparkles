@@ -1,5 +1,6 @@
-"""Optional Arrow export. `src/results/arrow.rs` chooses each column's type and fills the
-buffers, and this module wraps them in pyarrow arrays without copying."""
+"""Optional Arrow export. For SELECT results `src/results/arrow.rs` chooses each column's
+type and fills the buffers, and for graph projections `src/projection_export.rs` gives
+Arrow IPC messages. This module wraps both in pyarrow arrays without copying."""
 
 from __future__ import annotations
 
@@ -68,4 +69,21 @@ def stream(source: Any, fields: list[_Field], requested_schema: Any) -> Any:
 
     # PyArrow owns the capsule, callbacks and buffers, including outstanding
     # arrays after close. Conversion runs on demand with Python attached.
+    return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__(requested_schema)
+
+
+def projection_stream(source: Any, requested_schema: Any) -> Any:
+    pa = import_module("pyarrow")
+
+    def buffer(message: Any) -> Any:
+        return pa.foreign_buffer(message.address, message.size, base=message)
+
+    schema = pa.ipc.read_schema(buffer(source.schema()))
+
+    def batches() -> Iterator[Any]:
+        while (message := source.pull()) is not None:
+            yield pa.ipc.read_record_batch(buffer(message), schema)
+            # Drop the generator's reference before the next message is made.
+            del message
+
     return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__(requested_schema)

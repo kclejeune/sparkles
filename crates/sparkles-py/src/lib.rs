@@ -34,6 +34,7 @@ mod ontology;
 mod operations;
 mod overview;
 mod prepared;
+mod projection_export;
 mod queries;
 mod query_cursor;
 mod querybuilder;
@@ -95,6 +96,7 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     prepared::register(m)?;
     views::register(m)?;
     algorithms::register(m)?;
+    projection_export::register(m)?;
     overview::register(m)?;
     forms::register(m)?;
     evidence::register(m)?;

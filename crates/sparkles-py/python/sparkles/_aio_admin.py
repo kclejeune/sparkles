@@ -1081,6 +1081,22 @@ class Algorithms(_HandleBase):
             write=True,
         )
 
+    async def export_projection(
+        self,
+        projection: Any = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.algorithms.export_projection(
+                projection, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
 
 @final
 class Backups(_HandleBase):

@@ -1,6 +1,11 @@
 # P06 library surface. Concrete names describe the shipped bindings.
 # Planned entries are intentional and become required in their binding phase.
 
+["algorithms.export"]
+python = "Dataset.algorithms.export_projection"
+jvm = "planned: a typed handle after the Python and Node.js ones (item 1794)"
+node = "planned: Arrow batches of a projection, after the Python binding (item 1794)"
+
 ["algorithms.projections.delete"]
 python = "Dataset.algorithms.projections.delete"
 jvm = "planned: a typed handle after the Python and Node.js ones"

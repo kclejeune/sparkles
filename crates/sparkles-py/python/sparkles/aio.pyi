@@ -19,6 +19,7 @@ from ._sparkles import (
     Diff,
     NamedNode,
     PatchStats,
+    ProjectionExport,
     Quad,
     QuerySolution,
     QuerySolutions,
@@ -1353,6 +1354,18 @@ class Algorithms:
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]: ...
+    async def export_projection(
+        self,
+        projection: str | Mapping[str, Any] | None = None,
+        *,
+        graph: str | None = None,
+        at: int | str | None = None,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
+        timeout: float | None = None,
+        max_memory_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+    ) -> ProjectionExport: ...
 
 @final
 class Backups:
