@@ -44,6 +44,11 @@ impl Operation {
         }
     }
 
+    /// Whether an operation is open on this thread.
+    pub(crate) fn active() -> bool {
+        OPERATIONS.with(|s| s.borrow().depth != 0)
+    }
+
     pub fn release_publication(credit: MemoryLease) {
         Self::after(move || drop(credit));
     }

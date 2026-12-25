@@ -191,6 +191,12 @@ pub(crate) fn owns_writer(store: &crate::store::Store) -> bool {
     })
 }
 
+/// Whether an open writer or a running callback is recorded on this thread, which a query
+/// on another thread would not find.
+pub(crate) fn tracks_thread() -> bool {
+    with_callbacks(|c| !c.borrow().is_empty()) || with_writers(|w| !w.borrow().is_empty())
+}
+
 pub(crate) fn captured_writers() -> Vec<CapturedWriter> {
     let mut writers: Vec<_> = with_writers(|w| {
         w.borrow()

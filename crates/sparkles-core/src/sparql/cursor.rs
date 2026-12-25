@@ -12,7 +12,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{Key, pad};
-use crate::store::{Chunk, Snapshot};
+use crate::store::{Chunk, Snapshot, tier};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -2480,10 +2480,13 @@ pub(super) fn deliver(
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     // The first query to run with a progress takes it.
     let progress = options.progress.as_ref().filter(|p| p.claim());
+    let own_pool = mode == ExecutionMode::Eager && tier::needs_own_pool(&snapshot);
     let run = || {
-        deliver_watched(
-            snapshot, parsed, levels, query, options, cursor, mode, started, parse_ms, progress,
-        )
+        tier::whole_query(own_pool, || {
+            deliver_watched(
+                snapshot, parsed, levels, query, options, cursor, mode, started, parse_ms, progress,
+            )
+        })
     };
     match progress {
         None => run(),

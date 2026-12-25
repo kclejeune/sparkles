@@ -1037,12 +1037,22 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
     assert_eq!(store.tier_current().unwrap(), 6);
     drop(store);
     let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
-    for source in [
+    // On a thread of its own, and on the only worker of a Rayon pool.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let sources = [
         "SELECT ?s WHERE { ?s <urn:p> <urn:o> }",
         "ASK { ?s <urn:p> <urn:o> }",
         "CONSTRUCT { ?s <urn:r> ?s } WHERE { ?s <urn:p> <urn:o> }",
         "DESCRIBE ?s WHERE { ?s <urn:p> <urn:o> }",
-    ] {
+    ];
+    for (source, pooled) in sources.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let run = |options: &QueryOptions| {
+            let read = || query(store.snapshot(), source, options).map(drop);
+            if pooled { pool.install(read) } else { read() }
+        };
         backend.hold("get v1/objects/");
         tier.evict().unwrap();
         let before = backend.waiting.load(SeqCst);
@@ -1052,25 +1062,66 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
             ..Default::default()
         };
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| query(store.snapshot(), source, &options).map(drop));
+            let running = scope.spawn(|| run(&options));
             backend.reached(before);
             flag.store(true, SeqCst);
             let result = running.join().unwrap();
-            assert!(matches!(result, Err(Error::Cancelled)), "{source}");
+            assert!(matches!(result, Err(Error::Cancelled)), "{source} {pooled}");
         });
         let options = QueryOptions {
             timeout: Some(Duration::from_millis(200)),
             ..Default::default()
         };
-        let result = query(store.snapshot(), source, &options).map(drop);
-        assert!(matches!(result, Err(Error::Timeout)), "{source}");
+        let result = run(&options);
+        assert!(matches!(result, Err(Error::Timeout)), "{source} {pooled}");
         // the last reader of each download has left it
         until("the downloads", || {
             tier.status().unwrap().reserved_bytes == 0
         });
         backend.hold("");
-        query(store.snapshot(), source, &Default::default()).unwrap();
+        run(&Default::default()).unwrap();
     }
+}
+
+#[test]
+fn queries_of_one_pool_keep_their_own_cancellation() {
+    use sparkles_core::sparql::QueryOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, tier, backend) = local(tmp.path(), 1 << 20);
+    assert_eq!(store.tier_current().unwrap(), 6);
+    drop(store);
+    let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
+    tier.evict().unwrap();
+    backend.hold("get v1/objects/");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let options = QueryOptions {
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        ..Default::default()
+    };
+    let source = "SELECT ?s WHERE { ?s <urn:p> <urn:o> }";
+    let left = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            pool.join(
+                || {
+                    let result = query(store.snapshot(), source, &options).map(drop);
+                    left.store(true, SeqCst);
+                    result
+                },
+                || query(store.snapshot(), source, &Default::default()).map(|r| r.len()),
+            )
+        });
+        backend.reached(0);
+        options.cancel.as_ref().unwrap().store(true, SeqCst);
+        until("the cancelled query", || left.load(SeqCst));
+        backend.hold("");
+        let (cancelled, other) = running.join().unwrap();
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert_eq!(other.unwrap(), 1);
+    });
 }
 
 #[test]

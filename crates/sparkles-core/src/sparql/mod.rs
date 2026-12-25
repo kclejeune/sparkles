@@ -93,7 +93,7 @@ mod walk;
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::ioacct;
-use crate::store::Snapshot;
+use crate::store::{Snapshot, tier};
 use crate::validation::GraphSel;
 pub use aggerrors::AggregateErrors;
 #[doc(hidden)]
@@ -2113,24 +2113,26 @@ pub(crate) fn query_pattern(
     let (parsed, unlisted) = parse_query_for(q, opts)?;
     let opts: &QueryOptions = &unlisted;
     let stack = depth::check_query(&parsed)?;
-    depth::with_stack(stack, || {
-        let start = Instant::now();
-        let prepared = prepare_query_input_policy(
-            snap,
-            &parsed,
-            opts,
-            None,
-            None,
-            None,
-            None,
-            Some(DefaultDatasetOverride::AllGraphsWithNamed),
-            None,
-        )?;
-        let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
-        depth::with_stack(prepared.plan_depth, || {
-            prepared
-                .collect(&parsed, opts, 0.0, plan_ms)
-                .map_err(|failed| failed.error)
+    tier::whole_query(tier::needs_own_pool(&snap), || {
+        depth::with_stack(stack, || {
+            let start = Instant::now();
+            let prepared = prepare_query_input_policy(
+                snap,
+                &parsed,
+                opts,
+                None,
+                None,
+                None,
+                None,
+                Some(DefaultDatasetOverride::AllGraphsWithNamed),
+                None,
+            )?;
+            let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+            depth::with_stack(prepared.plan_depth, || {
+                prepared
+                    .collect(&parsed, opts, 0.0, plan_ms)
+                    .map_err(|failed| failed.error)
+            })
         })
     })
 }
@@ -2261,25 +2263,27 @@ fn execute_retained_source(
 ) -> Result<QueryResult> {
     source.query_input().2.check()?;
     let stack = depth::check_query(parsed)?;
-    depth::with_stack(stack, || {
-        let snapshot = source.query_input().0.clone();
-        let start = Instant::now();
-        let prepared = prepare_query_input_policy(
-            snapshot,
-            parsed,
-            opts,
-            None,
-            Some(source),
-            None,
-            None,
-            default_override,
-            None,
-        )?;
-        let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
-        depth::with_stack(prepared.plan_depth, || {
-            prepared
-                .collect(parsed, opts, parse_ms, plan_ms)
-                .map_err(|failed| failed.error)
+    tier::whole_query(tier::needs_own_pool(source.query_input().0), || {
+        depth::with_stack(stack, || {
+            let snapshot = source.query_input().0.clone();
+            let start = Instant::now();
+            let prepared = prepare_query_input_policy(
+                snapshot,
+                parsed,
+                opts,
+                None,
+                Some(source),
+                None,
+                None,
+                default_override,
+                None,
+            )?;
+            let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+            depth::with_stack(prepared.plan_depth, || {
+                prepared
+                    .collect(parsed, opts, parse_ms, plan_ms)
+                    .map_err(|failed| failed.error)
+            })
         })
     })
 }
@@ -2484,16 +2488,19 @@ pub fn execute_query_with_parent(
     parent: Option<sparkles_budget::ParentHandle>,
 ) -> Result<QueryResult> {
     let depth = depth::check_query(parsed)?;
-    depth::with_stack(depth, || {
-        let t1 = Instant::now();
-        let prepared =
-            prepare_query_input_policy(snap, parsed, opts, None, None, None, parent, None, None)?;
-        let plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        depth::with_stack(prepared.plan_depth, || {
-            prepared.collect(parsed, opts, parse_ms, plan_ms)
+    tier::whole_query(tier::needs_own_pool(&snap), || {
+        depth::with_stack(depth, || {
+            let t1 = Instant::now();
+            let prepared = prepare_query_input_policy(
+                snap, parsed, opts, None, None, None, parent, None, None,
+            )?;
+            let plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            depth::with_stack(prepared.plan_depth, || {
+                prepared.collect(parsed, opts, parse_ms, plan_ms)
+            })
+            .map(QueryResult::published)
+            .map_err(|f| f.error)
         })
-        .map(QueryResult::published)
-        .map_err(|f| f.error)
     })
 }
 

@@ -29,7 +29,7 @@ mod cache;
 mod flight;
 pub use cache::{CacheStatus, SegmentTier};
 use flight::{Checked, POLL};
-pub(crate) use flight::{Policy, Waiter, Waiting};
+pub(crate) use flight::{Policy, Waiter, Waiting, needs_own_pool, whole_query};
 
 pub const READER: u32 = 16;
 const LIMIT: u64 = 8192;

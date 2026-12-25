@@ -6,7 +6,7 @@ use crate::{guard::WriteOptions, task::Cancellation};
 use parking_lot::Condvar;
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -27,6 +27,8 @@ pub(crate) struct Waiter {
 
 thread_local! {
     static WAITER: RefCell<Option<Arc<Waiter>>> = const { RefCell::new(None) };
+    /// Set on the worker of a pool that runs one query only.
+    static OWN_POOL: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Waiter {
@@ -59,12 +61,12 @@ impl Waiter {
         WAITER.with_borrow(Clone::clone)
     }
 
-    /// Apply `waiter` to the cold reads of a query's own thread. A Rayon worker can run
-    /// another request's job while it joins, so a query on one waits without controls.
-    /// Its leaf reads take their waiter from [`Policy`].
+    /// Apply `waiter` to the cold reads of a query's own thread. A worker of a shared Rayon
+    /// pool can run another request's job while it joins, so a query on one waits without
+    /// controls there. [`whole_query`] keeps a collected result off such a worker.
     pub(crate) fn query(waiter: impl FnOnce() -> Self) -> Option<Waiting> {
         (TIERS.load(Ordering::Relaxed) != 0).then(|| {
-            let own = rayon::current_thread_index().is_none();
+            let own = rayon::current_thread_index().is_none() || OWN_POOL.get();
             Waiting::enter(own.then(|| Arc::new(waiter())))
         })
     }
@@ -83,6 +85,60 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         WAITER.set(self.0.take());
     }
+}
+
+/// Whether a query that collects its whole result should leave the calling thread, because
+/// that is a worker of a shared Rayon pool and the query can wait for a cold range. A caller
+/// that reads local files only never waits, and a query below a writer, a callback or a view
+/// operation depends on state of its thread, so these stay.
+pub(crate) fn needs_own_pool(snap: &crate::store::Snapshot) -> bool {
+    TIERS.load(Ordering::Relaxed) != 0
+        && rayon::current_thread_index().is_some()
+        && !OWN_POOL.get()
+        && !LocalOnly::active()
+        && !crate::sparql::extensions::tracks_thread()
+        && !crate::view_contract::operation::Operation::active()
+        && snap.has_cold_ranges()
+}
+
+/// Run a query that collects its whole result, with `own_pool` from [`needs_own_pool`] in a
+/// pool of one thread. No other request's job can run there, so the query's cancellation and
+/// deadline apply to every wait. The calling worker blocks meanwhile instead of taking
+/// further jobs, which could nest without a limit, and the query needs none of its pool's
+/// threads to finish. The cost is two thread starts and a serial query. Without a thread to
+/// be had, the query runs where it is.
+pub(crate) fn whole_query<T: Send>(own_pool: bool, run: impl FnOnce() -> T + Send) -> T {
+    if !own_pool {
+        return run();
+    }
+    let span = tracing::Span::current();
+    let in_backend = IN_BACKEND.get();
+    let work = Mutex::new(Some(run));
+    let done = std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("sparkles-tier-query".into())
+            .spawn_scoped(scope, || {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name(|_| "sparkles-tier-query".into())
+                    .build()
+                    .ok()?;
+                let run = work.lock().take()?;
+                Some(pool.install(|| {
+                    OWN_POOL.set(true);
+                    let _call = in_backend.then(BackendCall::enter);
+                    span.in_scope(run)
+                }))
+            })
+            .ok()?;
+        thread
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    });
+    done.unwrap_or_else(|| {
+        let run = work.into_inner().expect("a query that has not started");
+        run()
+    })
 }
 
 /// The tier policy of a thread, captured before a parallel join and applied to the leaf
