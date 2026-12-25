@@ -716,30 +716,65 @@ fn ocr_without_models_fails() {
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
-/// A conversion in this process loads ONNX Runtime from the configured path, without
-/// `ORT_DYLIB_PATH`.
+/// Conversions in this process load ONNX Runtime from the configured path, without
+/// `ORT_DYLIB_PATH`. A failed load is reported again by every later conversion, whatever
+/// path it asks for, because `ort` must not be called after one.
 #[cfg(feature = "pdf-ocr")]
 #[test]
-fn ocr_in_process_loads_the_configured_onnx_runtime() {
+fn ocr_in_process_keeps_a_failed_onnx_runtime_load() {
+    // the load is decided once per process, so the conversions run in one of their own
+    const CHILD: &str = "SPARKLES_ONNX_RUNTIME_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ingest::tests::ocr_in_process_keeps_a_failed_onnx_runtime_load",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("ORT_DYLIB_PATH")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("libonnxruntime-missing.so");
-    let args = super::OcrArgs {
-        pdf_ocr_models: Some(dir.path().join("none")),
-        pdfium_lib: None,
-        onnxruntime_lib: Some(lib.clone()),
+    let convert = |onnxruntime_lib: Option<std::path::PathBuf>| {
+        let args = super::OcrArgs {
+            pdf_ocr_models: Some(dir.path().join("none")),
+            pdfium_lib: None,
+            onnxruntime_lib,
+        };
+        let o = super::convert::Options {
+            allow_partial: false,
+            max_input: super::convert::MAX_INPUT_BYTES,
+            max_text: super::convert::MAX_TEXT_BYTES,
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
+            pdf: Arc::new(super::PdfRuntime::new(1, args.config())),
+            max_images: 0,
+        };
+        super::convert::convert(&fixtures::scanned(), super::convert::Format::Pdf, &o).unwrap_err()
     };
-    let o = super::convert::Options {
-        allow_partial: false,
-        max_input: super::convert::MAX_INPUT_BYTES,
-        max_text: super::convert::MAX_TEXT_BYTES,
-        deadline: std::time::Instant::now() + Duration::from_secs(30),
-        pdf: Arc::new(super::PdfRuntime::new(1, args.config())),
-        max_images: 0,
-    };
-    let e =
-        super::convert::convert(&fixtures::scanned(), super::convert::Format::Pdf, &o).unwrap_err();
-    assert_eq!(e.code, "ocr-failed", "{e:?}");
-    assert!(e.message.contains(lib.to_str().unwrap()), "{e:?}");
+    let first = convert(Some(lib.clone()));
+    assert_eq!(first.code, "ocr-failed", "{first:?}");
+    assert!(
+        first.message.starts_with("ONNX Runtime cannot be loaded")
+            && first.message.contains(lib.to_str().unwrap()),
+        "{first:?}"
+    );
+    let other = dir.path().join("libonnxruntime-other.so");
+    for again in [Some(lib.clone()), Some(other), None] {
+        assert_eq!(convert(again).message, first.message);
+    }
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(convert(Some(lib.clone())).message, first.message));
+        }
+    });
 }
 
 /// A56: a build without the `pdf` feature refuses a PDF.

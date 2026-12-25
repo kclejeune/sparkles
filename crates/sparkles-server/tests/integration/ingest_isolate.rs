@@ -154,8 +154,38 @@ fn the_child_gets_no_secrets_from_the_environment() {
 fn an_onnx_runtime_path_leaves_the_servers_environment_alone() {
     use sparkles_assist::ingest::{IngestServeArgs, OcrArgs, Runtime};
     use sparkles_runtime::otel;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    let before: Vec<_> = std::env::vars_os().collect();
+    // a process of its own, whose exporters do not follow the caller's OTEL_* variables
+    const CHILD: &str = "SPARKLES_OTEL_ENVIRONMENT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("OTEL_") {
+                cmd.env_remove(k);
+            }
+        }
+        let out = cmd
+            .args([
+                "--exact",
+                "ingest_isolate::an_onnx_runtime_path_leaves_the_servers_environment_alone",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("ORT_DYLIB_PATH")
+            // nothing listens there, and no proxy is asked
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+    let before: BTreeMap<_, _> = std::env::vars_os().collect();
     let guard = otel::init(&otel::Settings {
         enabled: true,
         ..Default::default()
@@ -171,10 +201,16 @@ fn an_onnx_runtime_path_leaves_the_servers_environment_alone() {
         },
         ..Default::default()
     });
-    let after: Vec<_> = std::env::vars_os().collect();
+    let after: BTreeMap<_, _> = std::env::vars_os().collect();
     guard.shutdown();
     assert_eq!(rt.pdf.ocr_config().unwrap().onnxruntime, Some(lib));
-    assert_eq!(before, after);
+    // only the names are shown, since a value may be a secret
+    let changed: BTreeSet<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    assert!(changed.is_empty(), "changed variables: {changed:?}");
 }
 
 /// The conversion child gets the configured ONNX Runtime path in its own environment.
@@ -192,7 +228,10 @@ fn the_child_gets_the_configured_onnx_runtime() {
     let iso = shell("printf 'ort=%s;' \"$ORT_DYLIB_PATH\" >&2; exit 9");
     let r = run(&iso, JOB, b"", &o).unwrap_err().unwrap();
     assert!(r.message.contains(&format!("ort={lib};")), "{}", r.message);
-    assert_eq!(std::env::var_os("ORT_DYLIB_PATH"), before);
+    assert!(
+        std::env::var_os("ORT_DYLIB_PATH") == before,
+        "ORT_DYLIB_PATH changed"
+    );
 }
 
 #[test]

@@ -274,6 +274,33 @@ fn ocr_convert(
     match *ocr {}
 }
 
+/// Load ONNX Runtime once in this process, from `lib`, or without one from the library that
+/// `ORT_DYLIB_PATH` or the platform's search path names, as pdf-inspector's engine does.
+///
+/// The first call decides for the whole process, and its failure is kept until a restart.
+/// After a failed load, ort 2.0.0-rc.13 marks its library slot as filled without filling
+/// it, and any further use of `ort` reads the uninitialized slot. So everything that uses
+/// `ort`, pdf-inspector's engine included, must come after an `Ok` of this function.
+#[cfg(feature = "pdf-ocr")]
+fn load_onnx_runtime(lib: Option<&std::path::Path>) -> Result<(), String> {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    use std::sync::OnceLock;
+    static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            let path = match lib {
+                Some(p) => p.to_path_buf(),
+                None => std::env::var_os("ORT_DYLIB_PATH")
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| format!("{DLL_PREFIX}onnxruntime{DLL_SUFFIX}").into())
+                    .into(),
+            };
+            // dropping the builder leaves ONNX Runtime's environment at its defaults
+            ort::init_from(path).map(drop).map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
 /// Read `pages` by OCR and the others from their text layer, each page after its marker.
 #[cfg(feature = "pdf-ocr")]
 fn ocr_convert(
@@ -289,12 +316,9 @@ fn ocr_convert(
         PP_OCR_V6_SMALL, PdfiumRenderer, RenderOptions, fuse_ocr_pages, run_ocr_pages,
     };
     let fail = |m: String| Refusal::new("ocr-failed", 500, m);
-    // The first load in a process decides its ONNX Runtime, so this comes before the
-    // engine, which otherwise loads the one that ORT_DYLIB_PATH or the search path names.
-    // Dropping the builder leaves ONNX Runtime's environment at its defaults.
-    if let Some(lib) = &ocr.onnxruntime {
-        drop(ort::init_from(lib).map_err(|e| fail(format!("ONNX Runtime cannot be loaded: {e}")))?);
-    }
+    // before the engine, whose own load must never follow a failed one
+    load_onnx_runtime(ocr.onnxruntime.as_deref())
+        .map_err(|e| fail(format!("ONNX Runtime cannot be loaded: {e}")))?;
     let options = OcrOptions::new()
         .mode(OcrMode::Force)
         .model_directory(&ocr.models)

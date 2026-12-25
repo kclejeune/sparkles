@@ -355,7 +355,9 @@
   that stops early no longer retracts imported memory.
 - **OCR startup.** `--onnxruntime-lib` no longer writes `ORT_DYLIB_PATH` into the server's
   environment while other threads may read it. The conversion child gets the variable in its
-  own environment, and `--convert-in-process` loads the library from its path.
+  own environment, and `--convert-in-process` loads the library from its path. A library
+  that fails to load in the server's process is refused until a restart, where a second
+  attempt used to read uninitialized memory in the ONNX Runtime bindings.
 
 ### Read receipt contract
 
