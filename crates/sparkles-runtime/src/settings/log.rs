@@ -3,10 +3,17 @@
 //!
 //! Settings are not commits, so the changes are kept beside them in
 //! `settings-log.jsonl` in the dataset's directory. The first line is a header with the
-//! format version and every other line is one change, appended and synced after the
-//! change is stored. The file keeps the newest [`MAX_ENTRIES`] changes. A file of a
-//! newer format is neither read nor written, and a settings change that it would have to
-//! record is refused before it is applied.
+//! format version and every other line is one change. The file keeps the newest
+//! [`MAX_ENTRIES`] changes in at most [`MAX_BYTES`]. A file of a newer format is neither
+//! read nor written, and a settings change that it would have to record is refused before
+//! it is applied.
+//!
+//! A change is recorded once it is stored and in force, and the history is a best-effort
+//! record of it. Entries are synced as they are appended, so an entry that was written
+//! survives a crash. When the write fails, the change stays in force, the failure is
+//! logged, the file goes back to the entries it had and the change is missing from the
+//! history. A crash between the two leaves the change out in the same way, without a log
+//! message.
 //!
 //! The changes that the settings file of `serve --settings` makes are not recorded: its
 //! layers belong to the operator, who keeps that file.
@@ -25,13 +32,13 @@ pub const FILE: &str = "settings-log.jsonl";
 
 /// The changes a log keeps.
 pub const MAX_ENTRIES: usize = 1_000;
-/// The changes past [`MAX_ENTRIES`] that an append leaves for a later one to drop, so
-/// that most appends only append.
-const SLACK: usize = 100;
-/// The size past which old changes are dropped whatever their number.
-const MAX_BYTES: u64 = 16 << 20;
-/// The fields one change lists, and the bytes of JSON its values take together.
+/// The largest file. A change that would pass it drops the oldest ones, down to half of
+/// it so that most appends only append.
+pub const MAX_BYTES: u64 = 16 << 20;
+/// The fields one change lists, the bytes their paths take together, and the bytes of
+/// JSON that their values do.
 const MAX_FIELDS: usize = 256;
+const MAX_KEY_BYTES: usize = 64 << 10;
 const MAX_VALUE_BYTES: usize = 64 << 10;
 
 /// What stands for a value that may be a secret.
@@ -40,7 +47,8 @@ pub const REDACTED: &str = "[redacted]";
 /// One field that a change set, changed or removed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Field {
-    /// the field's path, as the `field` parameter of a settings `DELETE` takes it
+    /// The field's path, as the `field` parameter of a settings `DELETE` takes it. The
+    /// user information of a URL in a member's name is redacted, as in a value.
     pub key: String,
     /// absent when the layer did not set the field
     #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
@@ -123,42 +131,71 @@ fn names_secret(name: &str) -> bool {
 }
 
 /// The value with its secrets replaced: the members named as secrets, and the user
-/// information of URLs.
+/// information of URLs, in values and in the names of members.
 fn redacted(v: &Value) -> Value {
     match v {
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, v)| {
-                    let v = match names_secret(k) && !v.is_null() {
-                        true => Value::String(REDACTED.into()),
-                        false => redacted(v),
-                    };
-                    (k.clone(), v)
-                })
-                .collect(),
-        ),
+        Value::Object(m) => {
+            let mut names = Names::default();
+            Value::Object(
+                m.iter()
+                    .map(|(k, v)| {
+                        let v = match names_secret(k) && !v.is_null() {
+                            true => Value::String(REDACTED.into()),
+                            false => redacted(v),
+                        };
+                        (names.shown(k), v)
+                    })
+                    .collect(),
+            )
+        }
         Value::Array(a) => Value::Array(a.iter().map(redacted).collect()),
         Value::String(s) => Value::String(without_user_info(s)),
         v => v.clone(),
     }
 }
 
-/// `scheme://user:password@host` with the part before the `@` replaced.
-fn without_user_info(s: &str) -> String {
-    let Some(start) = s.find("://").map(|i| i + 3) else {
-        return s.to_string();
-    };
-    let end = s[start..]
-        .find(['/', '?', '#'])
-        .map_or(s.len(), |i| start + i);
-    match s[start..end].rfind('@') {
-        Some(at) => format!("{}{REDACTED}{}", &s[..start], &s[start + at..]),
-        None => s.to_string(),
+/// The names of one object's members as they are shown. A settings map can take any name,
+/// so a name can be a URL with user information.
+#[derive(Default)]
+struct Names(BTreeSet<String>);
+
+impl Names {
+    /// The name without user information. Two names that differ only in it stay apart by
+    /// a number.
+    fn shown(&mut self, name: &str) -> String {
+        let shown = without_user_info(name);
+        let mut unique = shown.clone();
+        let mut n = 1;
+        while !self.0.insert(unique.clone()) {
+            n += 1;
+            unique = format!("{shown} ({n})");
+        }
+        unique
     }
 }
 
-/// The fields in which two layers differ, with the values redacted: the members that
-/// one side lacks or that differ, without descending into a member that only one has.
+/// Every `scheme://user:password@host` with the part before the `@` replaced.
+fn without_user_info(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (scheme, after) = rest.split_at(i + 3);
+        out.push_str(scheme);
+        let authority = after.find(['/', '?', '#']).unwrap_or(after.len());
+        rest = match after[..authority].rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED);
+                &after[at..]
+            }
+            None => after,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The fields in which two layers differ, with their paths and values redacted: the
+/// members that one side lacks or that differ, without descending into a member that only one has.
 fn differences(old: &Value, new: &Value) -> (Vec<Field>, usize) {
     fn walk(
         old: Option<&Value>,
@@ -170,8 +207,9 @@ fn differences(old: &Value, new: &Value) -> (Vec<Field>, usize) {
         match (old, new) {
             (Some(Value::Object(a)), Some(Value::Object(b))) => {
                 let names: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+                let mut shown = Names::default();
                 for name in names {
-                    path.push(name.clone());
+                    path.push(shown.shown(name));
                     let secret = secret || names_secret(name);
                     walk(a.get(name), b.get(name), secret, path, out);
                     path.pop();
@@ -194,8 +232,17 @@ fn differences(old: &Value, new: &Value) -> (Vec<Field>, usize) {
     }
     let mut out = Vec::new();
     walk(Some(old), Some(new), false, &mut Vec::new(), &mut out);
-    let more = out.len().saturating_sub(MAX_FIELDS);
+    let all = out.len();
+    let mut keys = MAX_KEY_BYTES;
     out.truncate(MAX_FIELDS);
+    out.retain(|f| {
+        let fits = f.key.len() <= keys;
+        if fits {
+            keys -= f.key.len();
+        }
+        fits
+    });
+    let more = all - out.len();
     let mut left = MAX_VALUE_BYTES;
     for f in &mut out {
         let size: usize = [&f.old, &f.new]
@@ -220,7 +267,8 @@ fn parse(text: &str) -> anyhow::Result<Log> {
     let header: Value = lines
         .next()
         .and_then(|l| serde_json::from_str(l).ok())
-        .filter(|v: &Value| v.get("format").is_some())
+        // unlike a settings file, a log never had a format without a number
+        .filter(|v: &Value| v["format"].as_u64().is_some_and(|n| n > 0))
         .with_context(|| format!("{FILE} does not start with its format"))?;
     sparkles::formats::check_settings(FILE, &header)?;
     for line in lines {
@@ -262,24 +310,34 @@ fn append_path(path: &Path, entry: &Entry) -> anyhow::Result<()> {
         return rewrite(path, std::slice::from_ref(entry));
     };
     let mut log = parse(&text)?;
-    if log.entries.len() < MAX_ENTRIES + SLACK
-        && (text.len() as u64) < MAX_BYTES
-        && text.ends_with('\n')
-    {
-        let mut line = serde_json::to_string(entry)?;
-        line.push('\n');
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    let fits = (text.len() + line.len()) as u64 <= MAX_BYTES;
+    if log.entries.len() < MAX_ENTRIES && fits && text.ends_with('\n') {
         let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
-        f.write_all(line.as_bytes())?;
-        return Ok(f.sync_data()?);
+        return f
+            .write_all(line.as_bytes())
+            .and_then(|()| f.sync_data())
+            .map_err(|e| {
+                // The entry is reported as missing, so do not leave a part of it, or an
+                // entry that a crash may still lose.
+                if let Err(undo) = f.set_len(text.len() as u64) {
+                    tracing::warn!(target: "sparkles::settings", "{FILE} was not restored: {undo}");
+                }
+                e.into()
+            });
     }
     log.entries.push(entry.clone());
-    keep_newest(&mut log.entries, MAX_BYTES / 2)?;
+    keep_newest(
+        &mut log.entries,
+        if fits { MAX_BYTES } else { MAX_BYTES / 2 },
+    )?;
     rewrite(path, &log.entries)
 }
 
 /// Drop the oldest entries past [`MAX_ENTRIES`] or `bytes` of text, but never the last.
 fn keep_newest(entries: &mut Vec<Entry>, bytes: u64) -> anyhow::Result<()> {
-    let mut size = 0u64;
+    let mut size = header().to_string().len() as u64 + 1;
     let mut keep = 0;
     for e in entries.iter().rev().take(MAX_ENTRIES) {
         size += serde_json::to_string(e)?.len() as u64 + 1;
@@ -338,7 +396,8 @@ pub(super) fn check(ds: &Dataset) -> sparkles::Result<()> {
 }
 
 /// Record a change of `kind`'s runtime layer from `old` to `new`, which is stored
-/// already. A log that cannot be written is reported and leaves the change in force.
+/// already. A log that cannot be written is reported and leaves the change in force and
+/// out of the history (see the module documentation).
 pub(super) fn record(
     st: &AppState,
     ds: &Dataset,
@@ -372,7 +431,7 @@ pub(super) fn record(
                 None => Vec::new(),
             };
             entries.push(entry);
-            keep_newest(&mut entries, MAX_BYTES / 2)?;
+            keep_newest(&mut entries, MAX_BYTES)?;
             crate::assist::write_file(st, ds, FILE, &serde_json::to_value(entries)?)
         })(),
     };
@@ -477,19 +536,94 @@ mod tests {
     }
 
     #[test]
+    fn user_information_is_redacted_in_names() {
+        let (d, _) = differences(
+            &json!({"agents": {"https://me:0ld@a.example/x": {"model": "m"}}}),
+            &json!({
+                "agents": {
+                    "https://me:0ld@a.example/x": {"model": "n"},
+                    "https://me:n3w@a.example/x": {"https://u:pa55@b.example": 1},
+                },
+                "note": "from https://a.example/ to ftp://u:pa55@c.example",
+            }),
+        );
+        let text = serde_json::to_string(&d).unwrap();
+        for secret in ["0ld", "n3w", "pa55"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        let keys: Vec<_> = d.iter().map(|f| f.key.as_str()).collect();
+        // the two agents stay apart
+        assert_eq!(
+            keys,
+            [
+                r"agents.https://[redacted]@a\.example/x.model",
+                r"agents.https://[redacted]@a\.example/x (2)",
+                "note"
+            ]
+        );
+        assert_eq!(d[1].new, Some(json!({"https://[redacted]@b.example": 1})));
+        assert_eq!(
+            d[2].new,
+            Some(json!(
+                "from https://a.example/ to ftp://[redacted]@c.example"
+            ))
+        );
+        // two members of one value that differ only in their user information
+        assert_eq!(
+            redacted(&json!({"a://1@h": 1, "a://2@h": 2})),
+            json!({"a://[redacted]@h": 1, "a://[redacted]@h (2)": 2})
+        );
+    }
+
+    #[test]
+    fn long_field_paths_are_bounded() {
+        let many: serde_json::Map<String, Value> = (0..100)
+            .map(|i| (format!("{i:03}{}", "k".repeat(4000)), json!(i)))
+            .collect();
+        let (d, more) = differences(&json!({}), &Value::Object(many));
+        assert_eq!((d.len(), more), (16, 84));
+    }
+
+    #[test]
     fn the_file_keeps_the_newest_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        let old: Vec<Entry> = (0..MAX_ENTRIES + SLACK - 1).map(entry).collect();
+        let old: Vec<Entry> = (0..MAX_ENTRIES - 1).map(entry).collect();
         rewrite(&path, &old).unwrap();
-        append_path(&path, &entry(5000)).unwrap();
         let lines = |p: &Path| std::fs::read_to_string(p).unwrap().lines().count();
-        assert_eq!(lines(&path), 1 + MAX_ENTRIES + SLACK);
-        append_path(&path, &entry(5001)).unwrap();
-        assert_eq!(lines(&path), 1 + MAX_ENTRIES);
+        for n in 5000..5003 {
+            append_path(&path, &entry(n)).unwrap();
+            assert_eq!(lines(&path), 1 + MAX_ENTRIES);
+        }
         let log = parse(&read_path(&path).unwrap().unwrap()).unwrap();
-        assert_eq!(log.entries.last(), Some(&entry(5001)));
-        assert_eq!(log.entries[MAX_ENTRIES - 2], entry(5000));
+        assert_eq!(log.entries.last(), Some(&entry(5002)));
+        assert_eq!(log.entries[MAX_ENTRIES - 2], entry(5001));
+        assert_eq!(log.entries[0], entry(2));
+    }
+
+    #[test]
+    fn the_file_stays_within_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let large = |n: usize| {
+            let mut e = entry(n);
+            e.changes[0].new = Some(json!("x".repeat(60 << 10)));
+            e
+        };
+        let one = serde_json::to_string(&large(100)).unwrap().len() as u64 + 1;
+        let full = (MAX_BYTES / one) as usize - 1;
+        let old: Vec<Entry> = (100..100 + full).map(large).collect();
+        rewrite(&path, &old).unwrap();
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        let mut halved = false;
+        for n in 500..503 {
+            append_path(&path, &large(n)).unwrap();
+            assert!(size(&path) <= MAX_BYTES, "{}", size(&path));
+            halved |= size(&path) <= MAX_BYTES / 2;
+            let log = parse(&read_path(&path).unwrap().unwrap()).unwrap();
+            assert_eq!(log.entries.last(), Some(&large(n)));
+        }
+        assert!(halved);
     }
 
     #[test]
@@ -517,8 +651,19 @@ mod tests {
     fn an_unknown_format_is_refused_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        for text in ["{\"format\":2}\n{\"new\":1}\n", "", "{\"time\":\"x\"}\n"] {
+        for text in [
+            "{\"format\":2}\n{\"new\":1}\n",
+            "",
+            "{\"time\":\"x\"}\n",
+            "{\"format\":null}\n",
+            "{\"format\":0}\n",
+            "{\"format\":-1}\n",
+            "{\"format\":1.0}\n",
+            "{\"format\":\"1\"}\n",
+            "[1]\n",
+        ] {
             std::fs::write(&path, text).unwrap();
+            assert!(parse(text).is_err(), "{text:?}");
             assert!(append_path(&path, &entry(1)).is_err(), "{text:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }

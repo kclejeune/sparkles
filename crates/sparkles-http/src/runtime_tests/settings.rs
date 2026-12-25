@@ -1289,6 +1289,40 @@ async fn settings_changes_are_recorded() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"format\":2}\n");
 }
 
+/// The user information of a URL that names a member is on neither the disk nor the wire.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_history_redacts_user_information_in_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path(), None);
+    let app = crate::router(st.clone());
+    st.create("slurp", DbType::Persistent).unwrap();
+    for password in ["pa55", "0ther"] {
+        let agent = format!("https://me:{password}@agents.example/x");
+        let (s, v, _) = send(
+            &app,
+            req(
+                "PUT",
+                "/$/settings/slurp/memory",
+                Some(json!({"agents": {agent: {"sparqlUpdates": "review"}}})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (s, v, _) = send(&app, req("GET", "/$/settings/slurp/history", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2, "{v}");
+    let ds = st.get("slurp").unwrap();
+    let file = ds.store.root().unwrap().join("settings-log.jsonl");
+    let disk = std::fs::read_to_string(file).unwrap();
+    for text in [v.to_string(), disk] {
+        assert!(text.contains("https://[redacted]@agents"), "{text}");
+        for secret in ["me:", "pa55", "0ther"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
 /// An in-memory dataset keeps its settings history in memory, and a new dataset under
 /// its name starts an empty one.
 #[tokio::test(flavor = "multi_thread")]
