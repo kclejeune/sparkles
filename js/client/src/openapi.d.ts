@@ -15580,6 +15580,28 @@ export interface components {
                  * @description The id of that branch.
                  */
                 branchId?: string;
+                /** @description The number of files of a `load` task, which can be more than `files` lists. */
+                fileCount?: number;
+                /** @description The files of a `load` task in their order. Of more than 100 files, those that failed, are being parsed or wait take precedence over finished ones. */
+                files?: {
+                    /** @description The bytes read so far, before decompression. */
+                    bytes: number;
+                    /** @description The predicted time until the file is parsed. Absent while there is no estimate. */
+                    estimatedRemainingMs?: number;
+                    /** @description The file's name without its directory. */
+                    name: string;
+                    /** @description The quads read so far, duplicates included. */
+                    quads: number;
+                    /**
+                     * @description `done` once the file is parsed, which is before the load ends.
+                     * @enum {string}
+                     */
+                    state: "pending" | "parsing" | "done" | "failed";
+                    /** @description The stored size. Absent when it is not known. */
+                    totalBytes?: number;
+                }[];
+                /** @description The number of those files that are parsed. */
+                filesDone?: number;
                 /** @description The `X-Request-Id` of the request that waits for a `load` task. */
                 requestId?: string;
             } & {

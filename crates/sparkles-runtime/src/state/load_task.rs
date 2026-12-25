@@ -2,7 +2,8 @@
 
 use super::{AppState, Dataset, Task, TaskHandle, finish, now, task_state};
 use parking_lot::Mutex;
-use sparkles::task::{LoadObserver, LoadProgress};
+use sparkles::task::{LoadFileState, LoadObserver, LoadProgress};
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -10,6 +11,10 @@ use std::time::Duration;
 /// A load that ends sooner is never listed, so small writes do not push the finished
 /// tasks out of the list.
 const LIST_AFTER: Duration = Duration::from_secs(1);
+
+/// The files that a task's detail lists. Clients poll the task list, and the finished
+/// tasks in it keep their detail, so a load of thousands of files is not listed whole.
+const FILES_LISTED: usize = 100;
 
 /// The task kind of a load.
 pub const LOAD_TASK: &str = "load";
@@ -114,7 +119,16 @@ impl Inner {
             *entry = Entry::Listed(self.list());
         }
         if let Entry::Listed(task) = &*entry {
-            task.load_progress(p, 0.0, 1.0);
+            self.show(task, p);
+        }
+    }
+
+    fn show(&self, task: &TaskHandle, p: &LoadProgress) {
+        task.load_progress(p, 0.0, 1.0);
+        if !p.files.is_empty() {
+            let mut detail = self.detail();
+            describe_files(&mut detail, p);
+            task.set_detail(detail);
         }
     }
 
@@ -125,7 +139,7 @@ impl Inner {
             let last = last.take();
             let task = self.list();
             if let Some(p) = &last {
-                task.load_progress(p, 0.0, 1.0);
+                self.show(&task, p);
             }
             *entry = Entry::Listed(task);
         }
@@ -174,9 +188,48 @@ impl Inner {
     fn finish(&self, result: anyhow::Result<String>) {
         let entry = std::mem::replace(&mut *self.entry.lock(), Entry::Ended);
         if let Entry::Listed(task) = entry {
+            // A load that failed or was cancelled can leave an estimate behind.
+            task.update(|t| {
+                let files = t.detail.as_mut().and_then(|d| d.get_mut("files"));
+                for file in files.and_then(|f| f.as_array_mut()).into_iter().flatten() {
+                    if let Some(file) = file.as_object_mut() {
+                        file.remove("estimatedRemainingMs");
+                    }
+                }
+            });
             finish(&self.state.tasks, &task.id, result);
         }
     }
+}
+
+/// Add the files of the load at `p` to its task's `detail`. A name is cut to its last
+/// component, since the path of a spooled upload says nothing to a client.
+fn describe_files(detail: &mut serde_json::Value, p: &LoadProgress) {
+    let files: Vec<_> = p
+        .shown_files(FILES_LISTED)
+        .into_iter()
+        .map(|f| {
+            let name = std::path::Path::new(&*f.name)
+                .file_name()
+                .map_or(Cow::Borrowed(&*f.name), |n| n.to_string_lossy());
+            let mut file = serde_json::json!({
+                "name": name,
+                "state": f.state.as_str(),
+                "bytes": f.bytes,
+                "quads": f.quads,
+            });
+            if let Some(total) = f.total_bytes {
+                file["totalBytes"] = total.into();
+            }
+            if let Some(ms) = f.estimated_remaining_ms() {
+                file["estimatedRemainingMs"] = ms.into();
+            }
+            file
+        })
+        .collect();
+    detail["files"] = files.into();
+    detail["fileCount"] = p.files.len().into();
+    detail["filesDone"] = p.count_files(LoadFileState::Done).into();
 }
 
 #[cfg(test)]
@@ -184,7 +237,7 @@ mod tests {
     use super::*;
     use crate::state::DbType;
     use sparkles::store::StoreOptions;
-    use sparkles::task::LoadPhase;
+    use sparkles::task::{LoadFile, LoadPhase};
 
     fn progress(phase: LoadPhase, fraction: f32, secs: u64, left: Option<u64>) -> LoadProgress {
         let mut p = LoadProgress::default();
@@ -243,6 +296,84 @@ mod tests {
         for gone in ["phase", "estimatedRemainingMs"] {
             assert!(json.get(gone).is_none(), "{json}");
         }
+    }
+
+    fn file(name: &str, state: LoadFileState, bytes: u64, left: Option<u64>) -> LoadFile {
+        let mut f = LoadFile::default();
+        f.name = name.into();
+        f.state = state;
+        f.bytes = bytes;
+        f.total_bytes = Some(100);
+        f.quads = bytes / 10;
+        f.estimated_remaining = left.map(Duration::from_millis);
+        f
+    }
+
+    #[test]
+    fn a_load_lists_its_files() {
+        let (_dir, state, ds) = server();
+        let task = LoadTask::new(&state, &ds, Some("r1"));
+        let detail = || state.tasks.lock()[0].detail.clone().unwrap();
+        // A load without files, such as a generated one, has no members for them.
+        task.report(&progress(LoadPhase::Parsing, 0.1, 2, None));
+        assert!(detail().get("files").is_none());
+
+        let mut p = progress(LoadPhase::Parsing, 0.2, 3, Some(9000));
+        p.files = vec![
+            file(
+                "/tmp/sparkles-upload-1/a.ttl",
+                LoadFileState::Done,
+                100,
+                None,
+            ),
+            file("b.nt.gz", LoadFileState::Parsing, 40, Some(6000)),
+            file("c.nt", LoadFileState::Pending, 0, None),
+        ];
+        p.files[2].total_bytes = None;
+        task.report(&p);
+        let shown = detail();
+        assert_eq!(shown["requestId"], "r1");
+        assert_eq!(shown["branch"], "main");
+        assert_eq!(shown["fileCount"], 3);
+        assert_eq!(shown["filesDone"], 1);
+        assert_eq!(
+            shown["files"],
+            serde_json::json!([
+                { "name": "a.ttl", "state": "done", "bytes": 100, "totalBytes": 100, "quads": 10 },
+                { "name": "b.nt.gz", "state": "parsing", "bytes": 40, "totalBytes": 100,
+                  "quads": 4, "estimatedRemainingMs": 6000 },
+                { "name": "c.nt", "state": "pending", "bytes": 0, "quads": 0 },
+            ])
+        );
+        // The message goes to every list of tasks and still names no file.
+        assert!(
+            !state.tasks.lock()[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("b.nt")
+        );
+
+        // A cancelled load keeps the files as they were, without a prediction.
+        task.finish(Err(&sparkles::Error::Cancelled));
+        assert_eq!(detail()["files"][1]["state"], "parsing");
+        assert!(detail()["files"][1].get("estimatedRemainingMs").is_none());
+    }
+
+    #[test]
+    fn a_long_list_of_files_is_cut_but_counted() {
+        let (_dir, state, ds) = server();
+        let task = LoadTask::new(&state, &ds, None);
+        let mut p = progress(LoadPhase::Parsing, 0.9, 3, None);
+        p.files = vec![file("done.nt", LoadFileState::Done, 100, None); 250];
+        p.files[240] = file("now.nt", LoadFileState::Parsing, 50, None);
+        task.report(&p);
+        let detail = state.tasks.lock()[0].detail.clone().unwrap();
+        let files = detail["files"].as_array().unwrap();
+        assert_eq!(files.len(), FILES_LISTED);
+        assert!(files.iter().any(|f| f["name"] == "now.nt"));
+        assert_eq!(detail["fileCount"], 250);
+        assert_eq!(detail["filesDone"], 249);
     }
 
     #[tokio::test]

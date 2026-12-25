@@ -35340,6 +35340,65 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "fileCount": {
+                "description": "The number of files of a `load` task, which can be more than `files` lists.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "files": {
+                "description": "The files of a `load` task in their order. Of more than 100 files, those that failed, are being parsed or wait take precedence over finished ones.",
+                "items": {
+                  "properties": {
+                    "bytes": {
+                      "description": "The bytes read so far, before decompression.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "estimatedRemainingMs": {
+                      "description": "The predicted time until the file is parsed. Absent while there is no estimate.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "name": {
+                      "description": "The file's name without its directory.",
+                      "type": "string"
+                    },
+                    "quads": {
+                      "description": "The quads read so far, duplicates included.",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "state": {
+                      "description": "`done` once the file is parsed, which is before the load ends.",
+                      "enum": [
+                        "pending",
+                        "parsing",
+                        "done",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "totalBytes": {
+                      "description": "The stored size. Absent when it is not known.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "state",
+                    "bytes",
+                    "quads"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "filesDone": {
+                "description": "The number of those files that are parsed.",
+                "minimum": 0,
+                "type": "integer"
+              },
               "requestId": {
                 "description": "The `X-Request-Id` of the request that waits for a `load` task.",
                 "type": "string"

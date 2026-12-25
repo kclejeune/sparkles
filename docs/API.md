@@ -1050,9 +1050,36 @@ the estimate can move when a new phase starts. All three fields are updated at m
 times a second within a phase, and `phase` and `estimatedRemainingMs` are absent once the
 task has ended.
 
+The `detail` of a `load` task also describes the files that the load reads. These members
+are absent until the load has started to report, and older servers never send them.
+
+```ts
+type LoadDetail = {
+  requestId?: string; branch: string; branchId: string;
+  fileCount?: number;       // the files of the load
+  filesDone?: number;       // those that are parsed
+  files?: {                 // at most 100, in the order of the load
+    name: string;           // without its directory
+    state: "pending" | "parsing" | "done" | "failed";
+    bytes: number;          // read so far, before decompression
+    totalBytes?: number;    // the stored size, when it is known
+    quads: number;          // read so far, duplicates included
+    estimatedRemainingMs?: number; // the predicted time until the file is parsed
+  }[];
+};
+```
+
+A bulk load can parse several files at the same time and counts their quads in batches, so
+`quads` can lag behind `bytes`. A file is `done` once it is parsed, while its data becomes
+visible only when the whole load ends. A file that cannot be parsed is `failed` and ends
+the load. The other files then keep the state that they had. When a load has more than 100
+files, the list prefers failed files, then files being parsed, then waiting ones. A Graph
+Store write has one file, named `<request body>`. Everyone who can see the task sees the
+names of the uploaded files, while `message` never contains one.
+
 In Rust, `guard::WriteOptions::load_progress` takes a `task::LoadObserver` for the same
-reports, with the phase, the fraction, the input bytes, the quads and
-`estimated_remaining_ms()`. `Store::load_with_control` and
+reports, with the phase, the fraction, the input bytes, the quads,
+`estimated_remaining_ms()` and a `task::LoadFile` for each source in `files`. `Store::load_with_control` and
 `Dataset::load_sources_with_control` load under a `task::Control`, whose cancellation flag
 and deadline stop the load and whose progress callback receives the fraction and message.
 

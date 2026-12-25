@@ -1147,6 +1147,9 @@ pub(super) async fn upload(
                     if let Some((name, base)) = bases.remove(p) {
                         s.name = name;
                         s.base = Some(base);
+                    } else {
+                        // a table that was converted, or a plain body
+                        s.name = tabular::client_name(p);
                     }
                     if let Some(format) = plain_format {
                         s.format = format.into();
