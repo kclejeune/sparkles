@@ -478,6 +478,9 @@ async fn run_mutation(m: Mutation) -> ApiResult {
             &super::Target::Dataset,
         );
     }
+    // the caller was authorized for a branch name, which has to name the same branch
+    // when the write is published
+    let reviewed = super::branches::reviewed_write(&ds, &mut write);
     let (cancel, _cancel_on_drop) = cancel_on_drop();
     qopts.cancel = Some(cancel.clone());
     write.cancel = Some(cancel);
@@ -518,9 +521,11 @@ async fn run_mutation(m: Mutation) -> ApiResult {
             }
             Err(e) => return Err(write_error(e, restricted)),
         };
+        // the branch the publication checked, whatever its name is by now
+        let source = reviewed.unwrap_or_else(|| super::branches::ServingSource::of(&ds));
         if let Some(receipt) = &r.receipt {
             sparkles_runtime::otel::commit(receipt);
-            describe_receipt(&mut r.body, &ds, restricted);
+            describe_receipt(&mut r.body, &ds.name, &source.name, restricted);
         }
         let memory = sparkles_runtime::linked_data::MemoryCharge::new(
             opts.query.grant.clone(),
@@ -548,6 +553,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
                 with_commit(resp, &ds, receipt.commit.seq),
                 receipt.validation.as_deref().filter(|_| !restricted),
             );
+            source.attach(&mut resp);
         }
         let report = RequestReport {
             operation: Some(Op::Graphql),
@@ -572,7 +578,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
 
 /// Name the dataset and the branch in the receipt of a mutation's response. A caller
 /// restricted to some graphs is not shown what describes the others.
-fn describe_receipt(body: &mut J, ds: &Dataset, restricted: bool) {
+fn describe_receipt(body: &mut J, ds: &str, branch: &str, restricted: bool) {
     let Some(receipt) = body
         .pointer_mut("/extensions/sparkles/receipt")
         .and_then(J::as_object_mut)
@@ -585,8 +591,8 @@ fn describe_receipt(body: &mut J, ds: &Dataset, restricted: bool) {
             super::redact_commit_json(c);
         }
     }
-    receipt.insert("dataset".into(), ds.name.clone().into());
-    receipt.insert("branch".into(), ds.store.branch_name().into());
+    receipt.insert("dataset".into(), ds.into());
+    receipt.insert("branch".into(), branch.into());
 }
 
 fn api_message(e: &ApiError) -> String {

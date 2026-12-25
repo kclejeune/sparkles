@@ -745,6 +745,25 @@ async fn mutation_preconditions_and_dry_runs() {
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
     assert_eq!(r.codes(), ["PRECONDITION_FAILED"]);
     assert_eq!(head(&s), before + 1);
+    // `If-None-Match` is no precondition of its own, as for an update
+    let r = mutate(
+        &s.app,
+        "/org/graphql?dryRun=true",
+        RENAME,
+        &[("if-none-match", "*")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let now = get(&s.app, "/org/data?default").await.header("etag");
+    let r = mutate(
+        &s.app,
+        "/org/graphql",
+        q,
+        &[("if-match", "*"), ("if-none-match", &now)],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(head(&s), before + 1);
     // a mutation has no past to change
     let r = mutate(&s.app, "/org/graphql?at=1", q, &[]).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
@@ -801,6 +820,81 @@ async fn mutations_stay_on_their_branch() {
     assert_eq!(r.json()["data"]["person"]["name"], "P01");
     let r = gql_with(&s.app, name, "?branch=dev", GRAPHQL_JSON).await;
     assert_eq!(r.json()["data"]["person"]["name"], "Zed");
+}
+
+/// A mutation waits for the writer of a branch while the branch gets another name, for
+/// which the caller was never authorized.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_renamed_before_publication_refuses_the_mutation() {
+    async fn until(ready: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request did not reach the writer");
+    }
+    let s = server();
+    let main = s.state.get("org").unwrap();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let r = put(
+        &s.app,
+        "/$/graphql/org?branch=dev",
+        "application/json",
+        &json!({ "sdl": SDL, "mutations": {} }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    let before = dev.store.head_commit().seq;
+
+    let holder = dev.clone();
+    let (locked, acquired) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writer = tokio::task::spawn_blocking(move || {
+        let _txn = holder.store.write();
+        locked.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(60)).unwrap();
+    });
+    acquired.await.unwrap();
+    let app = s.app.clone();
+    let request = tokio::spawn(async move { mutate(&app, "/org@dev/graphql", RENAME, &[]).await });
+    until(|| dev.store.writers_waiting() > 0).await;
+    let owner = main.clone();
+    let renamed =
+        tokio::task::spawn_blocking(move || owner.store.rename_branch("dev", "moved").unwrap());
+    until(|| {
+        dev.store
+            .branch_identity()
+            .is_some_and(|(name, _)| name == "moved")
+    })
+    .await;
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    renamed.await.unwrap();
+
+    let r = request.await.unwrap();
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(r.codes(), ["PRECONDITION_FAILED"]);
+    assert!(!r.body.contains("receipt"), "{}", r.body);
+    assert_eq!(dev.store.head_commit().seq, before);
+
+    // under its new name, the branch takes the write, and the receipt and the headers agree
+    let r = mutate(&s.app, "/org@moved/graphql", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.json()["extensions"]["sparkles"]["receipt"]["branch"],
+        "moved"
+    );
+    assert_eq!(r.header("sparkles-branch"), "moved");
+    assert_eq!(
+        r.header("sparkles-branch-id"),
+        dev.store.branch_id().to_string()
+    );
+    assert_eq!(dev.store.head_commit().seq, before + 1);
 }
 
 #[tokio::test]
