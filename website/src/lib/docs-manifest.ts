@@ -42,6 +42,19 @@ export interface DocSection {
   readonly afterGroups?: readonly DocPage[];
 }
 
+/** A top-level sidebar section, which the site home also lists. */
+export interface TopSection extends DocSection {
+  readonly icon: string;
+  /** One short sentence for the site home. */
+  readonly summary: string;
+}
+
+/** A link in the header. Its pages show only its own sections in the sidebar. */
+export interface Destination {
+  readonly label: string;
+  readonly sections: readonly TopSection[];
+}
+
 const page = (
   id: string,
   label: string,
@@ -72,197 +85,273 @@ export const MUSEUM_TASKS = [
   { label: "Cite a retained attribution", anchor: "cite-a-retained-attribution" },
 ] as const;
 
-export const DOC_SECTIONS: readonly DocSection[] = [
-  {
-    label: "Overview",
-    icon: "ph:compass",
-    pages: [
-      page("features", "Feature guide", "FEATURES.md"),
-      page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
-    ],
-  },
-  {
-    label: "Get started",
-    icon: "ph:rocket-launch",
-    pages: [
-      page("getting-started", "Start with Sparkles", "GETTING-STARTED.md"),
-      page("editors", "Set up an editor", "editors.md"),
-      page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
-        description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
-      }),
-      page(
-        "examples/museum/ontology-and-validation",
-        "Museum ontology & validation",
-        "examples/museum/ontology-and-validation.md",
-      ),
-      page(
-        "examples/museum/memory-and-evidence",
-        "Museum memory & evidence",
-        "examples/museum/memory-and-evidence.md",
-      ),
-    ],
-    groups: [
-      {
-        label: "Learn the Semantic Web",
-        pages: [
-          page("learn/index", "Learning path", "learn/README.md"),
-          page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
-          page("learn/sparql", "SPARQL", "learn/sparql.md"),
-          page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
-        ],
-      },
-    ],
-  },
-  {
-    label: "Guides",
-    icon: "ph:book-open-text",
-    pages: [],
-    groups: [
-      {
-        label: "Querying",
-        pages: [
-          page("querying/index", "SPARQL and execution", "querying/README.md"),
-          page("querying/incremental-views", "Incremental views", "querying/incremental-views.md"),
-          page("querying/formats-and-tooling", "Formats and tooling", "querying/formats-and-tooling.md"),
-        ],
-      },
-      {
-        label: "Reasoning and validation",
-        pages: [
-          page("reasoning/index", "Reasoning and rules", "reasoning/README.md"),
-          page("reasoning/owl-classification", "OWL 2 classification", "reasoning/owl-classification.md"),
-          page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md"),
-        ],
-      },
-      {
-        label: "Search and AI",
-        pages: [
-          page("search/index", "Search and graph analysis", "search/README.md"),
-          page("ai/index", "MCP, Ask and memory", "ai/README.md"),
-          page("ai/graphrag-and-ingestion", "GraphRAG and ingestion", "ai/graphrag-and-ingestion.md"),
-        ],
-      },
-      {
-        label: "Libraries, server and operations",
-        pages: [
-          page("integrations/index", "Libraries and clients", "integrations/README.md"),
-          page("server/index", "Server and security", "server/README.md"),
-          page("operations/index", "Deploy and operate", "operations/README.md"),
-        ],
-      },
-      {
-        label: "Web workbench",
-        pages: [
-          page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
-          page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
-        ],
-      },
-    ],
-    afterGroups: [
-      page("guides-limitations", "Known limitations", "guides-limitations.md"),
-    ],
-  },
-  {
-    label: "Architecture",
-    icon: "ph:cpu",
-    pages: [
-      page("concepts", "Core concepts", "CONCEPTS.md"),
-      page("storage/index", "Storage and durability", "storage/README.md"),
-      page("storage/versioning", "Versions and branches", "storage/versioning.md"),
-      page("architecture", "System design", "ARCHITECTURE.md"),
-      page("internals/reasoning", "Reasoning optimizations", "reasoning/optimizations.md"),
-      page("internals/optimizations", "Query optimizations", "internals/OPTIMIZATIONS.md"),
-      page("architecture-limitations", "Known limitations", "architecture-limitations.md"),
-    ],
-  },
-  {
-    label: "Reference",
-    icon: "ph:code",
-    pages: [
-      page("reference/cli", "CLI reference", "reference/cli.md"),
-      page("reference/http-api", "HTTP API", "reference/http-api.md"),
-      page("reference/bindings", "Language bindings & clients", "reference/bindings.md"),
-      page("reference/deployment", "Server & deployment", "reference/deployment.md"),
-      page("environment", "Environment variables", "ENVIRONMENT.md"),
-      page("capabilities", "Standards & compatibility", "CAPABILITIES.md"),
-    ],
-    groups: [
-      {
-        label: "Full specifications",
-        collapsed: true,
-        pages: [
-          page("usage", "Complete CLI & usage manual", "USAGE.md"),
-          page("api", "Complete HTTP API specification", "API.md"),
-        ],
-      },
-    ],
-  },
-  {
-    label: "Benchmarks",
-    icon: "ph:chart-bar",
-    pages: [
-      page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
-      page("comparison", "Compare engines", "COMPARISON.md"),
-      page("benchmarks/reference", "How comparisons work", "benchmarks/reference/README.md"),
-      page("benchmarks/workloads", "Choose a workload", "benchmarks/README.md", "Benchmark workloads"),
-    ],
-    groups: [
-      {
-        label: "SPARQL",
-        collapsed: true,
-        pages: [
-          workload("synthetic", "Synthetic"),
-          workload("watdiv", "WatDiv"),
-          workload("sp2bench", "SP²Bench"),
-          workload("dbpedia", "DBpedia"),
-          workload("bsbm", "BSBM"),
-        ],
-      },
-      {
-        label: "Reasoning and ontologies",
-        collapsed: true,
-        pages: [
-          page("benchmarks/owl-el", "OWL 2 EL classification", "benchmarks/owl-el.md"),
-          page("benchmarks/owl-dl", "OWL 2 DL classification", "benchmarks/owl-dl.md"),
-          page("benchmarks/owl-rl-ql", "OWL 2 RL and QL", "benchmarks/owl-rl-ql.md"),
-        ],
-      },
-      {
-        label: "Search, spatial and graph",
-        collapsed: true,
-        pages: [
-          workload("full-text", "Full-text search"),
-          workload("entity-search", "Entity search"),
-          workload("vector", "Vector search"),
-          workload("spatial", "GeoSPARQL"),
-          workload("graph", "Graph algorithms"),
-        ],
-      },
-      {
-        label: "Loading, writes and memory",
-        collapsed: true,
-        pages: [
-          workload("loading", "Loading and index builds"),
-          workload("writes", "Writes and updates"),
-          workload("memory", "Memory and disk"),
-        ],
-      },
-      {
-        label: "Client libraries and Ask",
-        collapsed: true,
-        pages: [
-          workload("bindings", "Language bindings"),
-          workload("natural-language", "Natural language"),
-        ],
-      },
-    ],
-    afterGroups: [
-      page("benchmarks/methodology", "Run the benchmarks", "BENCHMARKING.md", {
-        description: "Choose a host, build comparison engines, run the benchmark harnesses and verify records.",
-      }),
-    ],
-  },
+/** The archived worked example. */
+const MUSEUM_PAGES: readonly DocPage[] = [
+  page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
+    description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
+  }),
+  page(
+    "examples/museum/ontology-and-validation",
+    "Museum ontology & validation",
+    "examples/museum/ontology-and-validation.md",
+  ),
+  page(
+    "examples/museum/memory-and-evidence",
+    "Museum memory & evidence",
+    "examples/museum/memory-and-evidence.md",
+  ),
 ];
+
+const GET_STARTED: TopSection = {
+  label: "Get started",
+  icon: "ph:rocket-launch",
+  summary: "See what it is and run a first query.",
+  pages: [
+    page("get-started/index", "What is Sparkles", "get-started/README.md"),
+    page("getting-started", "Quick start", "GETTING-STARTED.md"),
+    page("get-started/install", "Install", "get-started/install.md"),
+    page("get-started/how-it-works", "How it works", "get-started/how-it-works.md"),
+  ],
+};
+
+const USE_CASES: DocSection = {
+  label: "Use cases",
+  pages: [page("use-cases/index", "Find a use case", "use-cases/README.md")],
+  groups: [{ label: "Archived example", collapsed: true, pages: MUSEUM_PAGES }],
+};
+
+const LEARN: TopSection = {
+  label: "Learn",
+  icon: "ph:graduation-cap",
+  summary: "Learn RDF, SPARQL and OWL, then find a use case.",
+  pages: [
+    page("learn/index", "Learn the Semantic Web", "learn/README.md"),
+    page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
+    page("learn/sparql", "SPARQL", "learn/sparql.md"),
+    page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),
+  ],
+  groups: [USE_CASES],
+};
+
+const GUIDES: TopSection = {
+  label: "Guides",
+  icon: "ph:book-open-text",
+  summary: "Load, query, reason, validate and connect agents.",
+  pages: [page("guides/index", "Choose a guide", "guides/README.md")],
+  groups: [
+    {
+      label: "Model and load",
+      pages: [
+        page("concepts", "Core concepts", "CONCEPTS.md"),
+        page("storage/index", "Storage and loading", "storage/README.md"),
+      ],
+    },
+    {
+      label: "Query and profile",
+      pages: [
+        page("querying/index", "SPARQL and execution", "querying/README.md"),
+        page("querying/incremental-views", "Incremental views", "querying/incremental-views.md"),
+      ],
+    },
+    {
+      label: "Reason and explain",
+      pages: [
+        page("reasoning/index", "Reasoning and rules", "reasoning/README.md"),
+        page("reasoning/owl-classification", "OWL 2 classification", "reasoning/owl-classification.md"),
+      ],
+    },
+    { label: "Validate", pages: [page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md")] },
+    { label: "Search", pages: [page("search/index", "Text, vector and spatial search", "search/README.md")] },
+    {
+      label: "Version and review",
+      pages: [page("storage/versioning", "Versions and branches", "storage/versioning.md")],
+    },
+    {
+      label: "Agents and AI",
+      pages: [
+        page("ai/index", "MCP, Ask and memory", "ai/README.md"),
+        page("ai/graphrag-and-ingestion", "GraphRAG and ingestion", "ai/graphrag-and-ingestion.md"),
+      ],
+    },
+    { label: "Analyze", pages: [page("guides/analyze", "Paths and graph algorithms", "guides/analyze.md")] },
+    {
+      label: "Workbench & Console",
+      pages: [
+        page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
+        page("guides/workbench", "Feature catalog", "guides/workbench.md"),
+        page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
+        page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
+      ],
+    },
+    {
+      label: "CLI & Developer Tooling",
+      pages: [
+        page("guides/developer-tooling", "Command line and tools", "guides/developer-tooling.md"),
+        page("editors", "Set up an editor", "editors.md"),
+        page("querying/formats-and-tooling", "Formats and tooling", "querying/formats-and-tooling.md"),
+      ],
+    },
+  ],
+};
+
+const DEPLOY: TopSection = {
+  label: "Deploy",
+  icon: "ph:hard-drives",
+  summary: "Run, secure, back up and upgrade a server.",
+  pages: [
+    page("deploy/index", "Run a server", "deploy/README.md"),
+    page("operations/index", "Server operations", "operations/README.md"),
+    page("reference/deployment", "Server & deployment options", "reference/deployment.md"),
+    page("server/index", "Access control and protocols", "server/README.md"),
+  ],
+};
+
+const ARCHITECTURE: DocSection = {
+  label: "Architecture",
+  pages: [
+    page("architecture", "System design", "ARCHITECTURE.md"),
+    page("internals/reasoning", "Reasoning optimizations", "reasoning/optimizations.md"),
+    page("internals/optimizations", "Query optimizations", "internals/OPTIMIZATIONS.md"),
+  ],
+};
+
+const REFERENCE: TopSection = {
+  label: "Reference",
+  icon: "ph:code",
+  summary: "Look up commands, endpoints, settings and limits.",
+  pages: [
+    page("reference/index", "Find a reference", "reference/README.md"),
+    page("reference/cli", "CLI reference", "reference/cli.md"),
+    page("reference/http-api", "HTTP API", "reference/http-api.md"),
+    page("environment", "Environment variables", "ENVIRONMENT.md"),
+  ],
+  groups: [
+    {
+      label: "Libraries",
+      pages: [
+        page("integrations/index", "Libraries and clients", "integrations/README.md"),
+        page("reference/bindings", "Language bindings & clients", "reference/bindings.md"),
+      ],
+    },
+    {
+      label: "Limits",
+      pages: [
+        page("guides-limitations", "Feature limitations", "guides-limitations.md"),
+        page("architecture-limitations", "Storage limitations", "architecture-limitations.md"),
+      ],
+    },
+    ARCHITECTURE,
+    {
+      label: "Status",
+      pages: [
+        page("features", "Feature index", "FEATURES.md"),
+        page("capabilities", "Standards & compatibility", "CAPABILITIES.md"),
+      ],
+    },
+    {
+      label: "Full specifications",
+      collapsed: true,
+      pages: [
+        page("usage", "Complete CLI & usage manual", "USAGE.md"),
+        page("api", "Complete HTTP API specification", "API.md"),
+      ],
+    },
+  ],
+};
+
+const BENCHMARKS: TopSection = {
+  label: "Benchmarks",
+  icon: "ph:chart-bar",
+  summary: "See the charts, then the workloads behind them.",
+  pages: [
+    page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
+    page("benchmarks/reference", "How comparisons work", "benchmarks/reference/README.md"),
+    page("benchmarks/workloads", "Choose a workload", "benchmarks/README.md", "Benchmark workloads"),
+  ],
+  groups: [
+    {
+      label: "SPARQL",
+      collapsed: true,
+      pages: [
+        workload("synthetic", "Synthetic"),
+        workload("watdiv", "WatDiv"),
+        workload("sp2bench", "SP²Bench"),
+        workload("dbpedia", "DBpedia"),
+        workload("bsbm", "BSBM"),
+      ],
+    },
+    {
+      label: "Reasoning and ontologies",
+      collapsed: true,
+      pages: [
+        page("benchmarks/owl-el", "OWL 2 EL classification", "benchmarks/owl-el.md"),
+        page("benchmarks/owl-dl", "OWL 2 DL classification", "benchmarks/owl-dl.md"),
+        page("benchmarks/owl-rl-ql", "OWL 2 RL and QL", "benchmarks/owl-rl-ql.md"),
+      ],
+    },
+    {
+      label: "Search, spatial and graph",
+      collapsed: true,
+      pages: [
+        workload("full-text", "Full-text search"),
+        workload("entity-search", "Entity search"),
+        workload("vector", "Vector search"),
+        workload("spatial", "GeoSPARQL"),
+        workload("graph", "Graph algorithms"),
+      ],
+    },
+    {
+      label: "Loading, writes and memory",
+      collapsed: true,
+      pages: [
+        workload("loading", "Loading and index builds"),
+        workload("writes", "Writes and updates"),
+        workload("memory", "Memory and disk"),
+      ],
+    },
+    {
+      label: "Client libraries and Ask",
+      collapsed: true,
+      pages: [
+        workload("bindings", "Language bindings"),
+        workload("natural-language", "Natural language"),
+      ],
+    },
+  ],
+  afterGroups: [
+    page("benchmarks/methodology", "Run the benchmarks", "BENCHMARKING.md", {
+      description: "Choose a host, build comparison engines, run the benchmark harnesses and verify records.",
+    }),
+  ],
+};
+
+const COMPARE: TopSection = {
+  label: "Compare",
+  icon: "ph:scales",
+  summary: "Weigh other engines and plan a migration.",
+  pages: [
+    page("comparison", "Compare engines", "COMPARISON.md"),
+    page("compare/migration", "Migrate to Sparkles", "compare/migration.md"),
+  ],
+};
+
+/**
+ * The header links, in order. Each docs section runs from its landing page to
+ * focused pages and then to deep reference, and collapses what few readers
+ * need. The case for Sparkles is made on the site home, so the documentation
+ * holds only what a reader does or looks up. To regroup, move a section or
+ * group here. Page ids and routes stay the same.
+ * docs/contributing/documentation-map.md names the pages that each section owns
+ * and still needs.
+ */
+export const DESTINATIONS: readonly Destination[] = [
+  { label: "Docs", sections: [GET_STARTED, LEARN, GUIDES, DEPLOY, REFERENCE] },
+  { label: "Benchmarks", sections: [BENCHMARKS] },
+  { label: "Compare", sections: [COMPARE] },
+];
+
+/** Every top-level section, in reading order. */
+export const DOC_SECTIONS: readonly TopSection[] = DESTINATIONS.flatMap(({ sections }) => sections);
 
 /**
  * Directories, relative to `docs/`, whose files published pages may embed as
@@ -284,13 +373,28 @@ export function routeOf(id: string): string {
   return slug === "" ? "/" : `/${slug}/`;
 }
 
+const routesIn = (section: DocSection) => flatten(section).map(({ id }) => routeOf(id));
+const withSlash = (pathname: string) => pathname.replace(/\/?$/, "/");
+
+/** The route of a section's landing page. */
+export function sectionRoute(section: DocSection): string {
+  return routesIn(section)[0]!;
+}
+
 /** Use exact routes even when siblings share a URL prefix. */
 export function primaryNavigation(pathname: string) {
-  const current = pathname.replace(/\/?$/, "/");
-  return DOC_SECTIONS.map((section) => {
-    const routes = flatten(section).map(({ id }) => routeOf(id));
-    return { label: section.label, href: routes[0]!, active: routes.includes(current), current: routes[0] === current };
+  const current = withSlash(pathname);
+  return DESTINATIONS.map(({ label, sections }) => {
+    const routes = sections.flatMap(routesIn);
+    return { label, href: routes[0]!, active: routes.includes(current), current: routes[0] === current };
   });
+}
+
+/** The labels of the sidebar sections that a page shows, which are those of its destination. */
+export function sidebarLabels(pathname: string): ReadonlySet<string> {
+  const current = withSlash(pathname);
+  const own = DESTINATIONS.find(({ sections }) => sections.some((section) => routesIn(section).includes(current)));
+  return new Set((own ?? DESTINATIONS[0]!).sections.map(({ label }) => label));
 }
 
 type SidebarConfigItem = string | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean };

@@ -26,6 +26,19 @@ PAGES = (
     'docs/ROADMAP.md',
     'docs/ROADMAP-DETAILS.md',
     'docs/COMPARISON.md',
+    'docs/get-started/README.md',
+    'docs/get-started/install.md',
+    'docs/get-started/how-it-works.md',
+    'docs/compare/migration.md',
+    'docs/use-cases/README.md',
+    'docs/guides/README.md',
+    'docs/guides/analyze.md',
+    'docs/guides/developer-tooling.md',
+    'docs/guides/workbench.md',
+    'docs/deploy/README.md',
+    'docs/reference/README.md',
+    'docs/contributing/style-guide.md',
+    'docs/contributing/documentation-map.md',
 )
 LINK = re.compile(r'\[[^\]]+\]\(([^\s)]+)(?:\s+"[^"]*")?\)')
 IMAGE = re.compile(r'<img\s+[^>]*src=["\']([^"\']+)')

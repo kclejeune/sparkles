@@ -17,9 +17,8 @@ import Code from "../components/ui/code/Code.astro";
 import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 import { config } from "virtual:nimbus/config";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
-import BenchmarkChart from "../components/BenchmarkChart.astro";
-import { featuredMeasurement, getBenchmarkCharts } from "../lib/benchmark-charts";
-import { MUSEUM_ID, MUSEUM_TASKS, routeOf } from "../lib/docs-manifest";
+import { getBenchmarkCharts } from "../lib/benchmark-charts";
+import { DOC_SECTIONS, sectionRoute } from "../lib/docs-manifest";
 import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
 import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
@@ -246,21 +245,47 @@ const showcaseTabs: readonly ShowcaseTab[] = [
   },
 ];
 
-// Use the same cohorts, caveats and report links as the benchmark overview.
-const measurement = featuredMeasurement();
+// Each figure is the headline of a chart on the benchmark overview.
 const overview = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => tab.charts);
-const results = [
-  "overview-watdiv",
-  "overview-tput-10m",
-  "overview-load-dbpedia",
-  "overview-nemo-lubm100",
-  "overview-elk-go",
-  "overview-dl-horn-konclude",
-].map((id) => {
-  const chart = overview?.find((entry) => entry.id === id);
-  if (!chart) throw new Error(`Missing homepage benchmark: ${id}`);
-  return chart;
+const speed = [
+  {
+    id: "overview-elk-go",
+    title: "Classify while editing",
+    body: "The Gene Ontology's 51,986 classes are classified in this time, so an editor can see the effect of each change.",
+  },
+  {
+    id: "overview-load-dbpedia",
+    title: "Rebuild a large graph on demand",
+    body: "English DBpedia, 1.24 billion triples, loads in this time under a 14 GiB memory cap.",
+  },
+  {
+    id: "overview-watdiv",
+    title: "Ask as part of the work",
+    body: "This is the geometric mean of 20 WatDiv query templates over HTTP on 10.97 million triples.",
+  },
+].map((item) => {
+  const chart = overview?.find((entry) => entry.id === item.id);
+  if (!chart?.href) throw new Error(`Missing homepage benchmark: ${item.id}`);
+  return { ...item, value: chart.headline, href: chart.href, linkLabel: chart.hrefLabel ?? "Report" };
 });
+
+const consequences = [
+  {
+    title: "Preview the edit",
+    body: "See the axioms and triples a change adds or removes before it is written.",
+    href: "/visualization/ontology-workbench/#ontology-editor",
+  },
+  {
+    title: "Ask what follows",
+    body: "Compare the inferred facts and trace each one to the rules behind it.",
+    href: "/reasoning/#explanations-entailment-diffs-and-justifications",
+  },
+  {
+    title: "Merge when it holds",
+    body: "Work on a branch, and let shapes and queries gate the merge.",
+    href: "/storage/versioning/#branches-and-merges",
+  },
+];
 
 const designPrinciples = [
   {
@@ -292,16 +317,6 @@ const designPrinciples = [
     linkLabel: "Workbench and UI tour",
   },
 ];
-
-const museumRoute = routeOf(MUSEUM_ID);
-const museumTaskSummaries: Record<(typeof MUSEUM_TASKS)[number]["anchor"], string> = {
-  "review-the-identity-link":
-    "Stage an owl:sameAs link on a zero-copy branch, enforce a write-time SHACL cardinality guard, and supersede a misattributed credit.",
-  "test-the-catalog-query":
-    "Run the catalog query locally and over HTTP, compare results across original and corrected snapshots, and reconnect to a pinned revision.",
-  "cite-a-retained-attribution":
-    "Recall superseded and active attributions with commit numbers, source documents, and exact quotes without an external model.",
-};
 
 const conformance = [
   "SPARQL 1.0 (482)",
@@ -396,6 +411,27 @@ const conformance = [
         </div>
       </section>
 
+      {/* ---- Documentation sections, from the manifest ---- */}
+      <section aria-labelledby="docs-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+          <h2 id="docs-heading" class="sr-only">Documentation</h2>
+          <ul class="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-3">
+            {DOC_SECTIONS.map((section) => (
+              <li class="flex">
+                <a
+                  href={href(sectionRoute(section))}
+                  class="flex w-full flex-col rounded-xl border border-border bg-card p-3.5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                >
+                  <Icon name={section.icon} class="size-4 text-brand" />
+                  <span class="mt-2 text-[0.8125rem] font-semibold leading-snug text-foreground">{section.label}</span>
+                  <span class="mt-1 text-xs leading-relaxed text-muted-foreground">{section.summary}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
       {/* ---- Design principles ---- */}
       <section aria-labelledby="principles-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
@@ -435,47 +471,32 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Museum tasks ---- */}
-      <section aria-labelledby="museum-tasks-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div class="max-w-2xl">
-              <h2 id="museum-tasks-heading" class="sp-h2">
-                Start with the museum tutorial
-              </h2>
-              <p class="mt-2 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Follow three guided tasks on one catalog dataset to exercise branches, write-time SHACL validation,
-                pinned snapshots, and cited provenance.
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm sm:shrink-0">
-              <a href={href(`${museumRoute}#load-the-collection`)} class="sp-link">
-                Load the collection →
-              </a>
-              <a href={href("/comparison/")} class="sp-link">
-                Compare engines →
-              </a>
-            </div>
+      {/* ---- Consequence preview ---- */}
+      <section aria-labelledby="consequence-heading" class="border-b border-border">
+        <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[1fr_1.35fr] lg:items-center">
+          <div>
+            <h2 id="consequence-heading" class="sp-h2">See what a change implies before it lands</h2>
+            <ol class="mt-6 grid gap-5">
+              {consequences.map((step, idx) => (
+                <li class="flex gap-3.5">
+                  <span class="font-mono text-xs font-semibold leading-6 text-brand">0{idx + 1}</span>
+                  <div>
+                    <h3 class="text-[0.9375rem] font-semibold leading-6">
+                      <a href={href(step.href)} class="sp-link">{step.title}</a>
+                    </h3>
+                    <p class="mt-1 text-[0.8125rem] leading-relaxed text-muted-foreground">{step.body}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
           </div>
-          <ol class="mt-6 grid gap-4 md:grid-cols-3">
-            {MUSEUM_TASKS.map((task, idx) => (
-              <li class="flex">
-                <a
-                  href={href(`${museumRoute}#${task.anchor}`)}
-                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-                >
-                  <span class="font-mono text-xs font-semibold text-brand">0{idx + 1}</span>
-                  <h3 class="mt-2 text-[0.9375rem] font-semibold leading-snug text-foreground">{task.label}</h3>
-                  <p class="mt-2 text-[0.8125rem] leading-relaxed text-muted-foreground">
-                    {museumTaskSummaries[task.anchor]}
-                  </p>
-                  <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                    Open task →
-                  </span>
-                </a>
-              </li>
-            ))}
-          </ol>
+          <Image
+            src={ontologyPreviewImg}
+            alt="A dry-run preview of a new teaching assistant class, listing the OWL axioms and triples it adds before the commit"
+            width={1200}
+            quality={85}
+            class="h-auto w-full rounded-xl border border-border shadow-lg"
+          />
         </div>
       </section>
 
@@ -615,23 +636,31 @@ const conformance = [
 
       {/* ---- Benchmark strip ---- */}
       <section aria-labelledby="results-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
           <div class="flex flex-wrap items-end justify-between gap-4">
-            <h2 id="results-heading" class="sp-h2">Published results against triple stores and OWL reasoners</h2>
-            <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
-              Known tradeoffs →
-            </a>
+            <h2 id="results-heading" class="sp-h2">What speed makes possible</h2>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
+              <a href={href("/benchmarks/")} class="sp-link">All benchmarks →</a>
+              <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link">Known tradeoffs →</a>
+            </div>
           </div>
-          <div class="mt-8 grid gap-4 sm:grid-cols-2">
-            {results.map((chart) => <BenchmarkChart chart={chart} />)}
-          </div>
-          <p class="mt-5 text-sm leading-relaxed text-muted-foreground">
-            On Forge, Sparkles recorded a geometric mean of{" "}
-            <a class="sp-link" href={href(measurement.href)}>{measurement.value} on WatDiv</a>{" "}
-            over HTTP across 20 query templates on 10.97 million triples.
-            All five engines agreed on all 88 query instances.{" "}
-            <a class="sp-link" href={href("/benchmarks/")}>Compare workloads →</a>
-          </p>
+          <ul class="mt-6 grid gap-4 md:grid-cols-3">
+            {speed.map((item) => (
+              <li class="flex">
+                <a
+                  href={href(item.href)}
+                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                >
+                  <span class="text-3xl font-semibold tracking-tight text-brand">{item.value}</span>
+                  <h3 class="mt-2 text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
+                  <p class="mt-2 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
+                  <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                    {item.linkLabel} →
+                  </span>
+                </a>
+              </li>
+            ))}
+          </ul>
         </div>
       </section>
 
@@ -833,7 +862,7 @@ const conformance = [
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
               <LinkButton href={href("/getting-started/")} variant="primary" size="lg" icon>Get started</LinkButton>
-              <LinkButton href={href("/examples/museum/")} variant="secondary" size="lg">Museum tutorial</LinkButton>
+              <LinkButton href={href("/guides/")} variant="secondary" size="lg">Browse the guides</LinkButton>
             </div>
           </div>
         </div>
@@ -848,9 +877,10 @@ const conformance = [
           <span>· Apache License 2.0</span>
         </div>
         <nav aria-label="Footer" class="flex flex-wrap gap-x-5 gap-y-2">
-          <a class="sp-footer-link" href={href("/getting-started/")}>Docs</a>
-          <a class="sp-footer-link" href={href("/querying/")}>Guides</a>
+          <a class="sp-footer-link" href={href("/get-started/")}>Docs</a>
+          <a class="sp-footer-link" href={href("/guides/")}>Guides</a>
           <a class="sp-footer-link" href={href("/benchmarks/")}>Benchmarks</a>
+          <a class="sp-footer-link" href={href("/comparison/")}>Compare</a>
           <a class="sp-footer-link" href={href("/architecture/")}>Architecture</a>
           <a class="sp-footer-link" href={href("/internals/reasoning/")}>Reasoning optimizations</a>
           <a class="sp-footer-link" href={href("/llms.txt")}>llms.txt</a>
