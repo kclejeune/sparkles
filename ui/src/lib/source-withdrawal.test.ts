@@ -417,6 +417,34 @@ describe('the SPARQL of a source', () => {
     expect(verdict(m(b3), doc)).toBe('true false true');
   });
 
+  it('checks the derivation of a copy in the default graph', () => {
+    // this store has no name for its default graph, so a graph of that name stands in for it
+    const verdict = (inDefault: string, inM = '') => {
+      const s = loaded(`
+        GRAPH <urn:m> { ${cited('base', 'base', '<urn:one>')} ${cited('b1', 'chain', '<urn:one>')} ${inM} }
+        GRAPH <urn:x-arq:DefaultGraph> { ${inDefault} }`);
+      const row = rows(s, sourceFactsQuery('urn:one')).find(
+        (r) => r.get('o')!.value === 'urn:chain' && r.get('g')!.value === 'urn:m',
+      )!;
+      return ['supported', 'elsewhere', 'independent'].map((v) => row.get(v)!.value).join(' ');
+    };
+    const a2 = cited('a2', 'rests', '<urn:base>');
+    const b2 = cited('b2', 'chain', '<urn:a2>');
+    const tied = 'false true false';
+    // b2 in the default graph, a2 and base in m
+    expect(verdict(b2, a2)).toBe(tied);
+    expect(verdict(cited('b2', 'chain', '<urn:base>'))).toBe(tied);
+    expect(verdict(`${b2} ${a2}`)).toBe(tied);
+    // the copy, or a fact it derives from, cites only the withdrawn source
+    expect(verdict(cited('b2', 'chain', '<urn:one>'))).toBe(tied);
+    expect(verdict(`${b2} ${cited('a2', 'rests', '<urn:one>')}`)).toBe(tied);
+    // a plain statement, another source and a derivation from a standing fact are support
+    const stands = 'false true true';
+    expect(verdict('<urn:ana> <urn:on> <urn:chain> .')).toBe(stands);
+    expect(verdict(`${b2} ${cited('b3', 'chain', '<urn:two>')}`, a2)).toBe(stands);
+    expect(verdict(`${b2} ${cited('a2', 'rests', '<urn:two>')}`)).toBe(stands);
+  });
+
   it('lists the facts of a graph and the copies that remain', () => {
     const s = loaded(`
       GRAPH <urn:g1> { <urn:a> <urn:p> <urn:b>, <urn:c> }

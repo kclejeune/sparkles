@@ -110,9 +110,11 @@ const passageBase = (v: string) => `REPLACE(STR(${v}), "#char=[0-9]+,[0-9]+$", "
 const passageEnd = (v: string, n: 1 | 2) =>
   `xsd:integer(REPLACE(STR(${v}), "^.*#char=([0-9]+),([0-9]+)$", "$${n}"))`;
 
+/** The name that a query gives to the default graph. */
+const DEFAULT = '<urn:x-arq:DefaultGraph>';
 /** A pattern in one graph of the dataset, the default graph included. */
 const anywhere = (pattern: string, id: string) => `
-      { GRAPH ?${id}G { ${pattern} } } UNION { GRAPH <urn:x-arq:DefaultGraph> { ${pattern} } }`;
+      { GRAPH ?${id}G { ${pattern} } } UNION { GRAPH ${DEFAULT} { ${pattern} } }`;
 
 /**
  * Holds when `base` is a registered rendition and `cite` is that rendition or a passage
@@ -184,7 +186,11 @@ const rests = (v: string, source: string, path: string) => `?${v} ${path} ?${v}B
  */
 const leaves = (v: string, graph: string) => `?${v} prov:wasDerivedFrom* ?${v}Via .
     { ${anywhere(`?${v}Via prov:wasDerivedFrom ?${v}Away`, `${v}Away`)} }
-    FILTER(!BOUND(?${v}AwayG) || ?${v}AwayG != ${graph})
+    FILTER(${
+      graph === DEFAULT
+        ? `BOUND(?${v}AwayG) && ?${v}AwayG != ${DEFAULT}`
+        : `!BOUND(?${v}AwayG) || ?${v}AwayG != ${graph}`
+    })
     { ${anywhere(`?${v}Away rdf:reifies ?${v}AwayFact`, `${v}AwayFact`)} }`;
 
 /**
@@ -236,8 +242,8 @@ WHERE {
 }
 
 /** Another copy of a fact, in the default graph or in a named graph that people write. */
-const elsewhere = (graph: string, stands = '') => `(
-    EXISTS { GRAPH <urn:x-arq:DefaultGraph> { ?s ?p ?o } }
+const elsewhere = (graph: string, stands = '', inDefault = '') => `(
+    EXISTS { GRAPH ${DEFAULT} { ?s ?p ?o } ${inDefault} }
     || EXISTS {
       GRAPH ?h { ?s ?p ?o }
       FILTER(?h != ${graph} && !STRSTARTS(STR(?h), "urn:x-sparkles:"))
@@ -265,14 +271,31 @@ export function sourceFactsQuery(iri: string): string {
         !EXISTS { GRAPH ?h { ?q rdf:reifies <<( ?s ?p ?o )>> . ${solely('q', source)} ${live('q')} } }
         || EXISTS { GRAPH ?h { ${otherSupport(source)} } }
       )`;
-  const independent = (graph: string) => `${otherSupport(source)}
-    FILTER NOT EXISTS { ${rests('k', source, 'prov:wasDerivedFrom+')} }
-    FILTER NOT EXISTS { ${leaves('k', graph)} }`;
-  const standsAlone = `${stands}
-      FILTER(
-        !EXISTS { GRAPH ?h { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${rests('x', source, 'prov:wasDerivedFrom+')} } }
-        && !EXISTS { GRAPH ?h { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${leaves('x', '?h')} } }
-        || EXISTS { GRAPH ?h { ${independent('?h')} } }
+  // What ties a reifier `v` of `graph` to a withdrawn fact, or leaves that open. The update
+  // keeps the default graph, so a fact there may still rest on the source alone.
+  const ties = (v: string, graph: string) => [
+    rests(v, source, 'prov:wasDerivedFrom+'),
+    leaves(v, graph),
+    ...(graph === DEFAULT
+      ? [
+          `?${v} prov:wasDerivedFrom* ?${v}Kept . ?${v}Kept rdf:reifies ?${v}KeptFact .
+          ${solely(`${v}Kept`, source)} ${live(`${v}Kept`)}`,
+        ]
+      : []),
+  ];
+  const independent = (graph: string) =>
+    `${otherSupport(source)} ${ties('k', graph)
+      .map((tie) => `FILTER NOT EXISTS { ${tie} }`)
+      .join('\n    ')}`;
+  /** A copy in `graph` with no tie, or with support that has none. */
+  const standsAlone = (graph: string) => `FILTER(
+        (${ties('x', graph)
+          .map(
+            (tie) =>
+              `!EXISTS { GRAPH ${graph} { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${tie} } }`,
+          )
+          .join('\n        && ')})
+        || EXISTS { GRAPH ${graph} { ${independent(graph)} } }
       )`;
   return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o ?supported ?elsewhere ?independent
 WHERE {
@@ -284,7 +307,7 @@ WHERE {
   }
   BIND(EXISTS { GRAPH ?g { ${otherSupport(source)} } } AS ?supported)
   BIND(${elsewhere('?g', stands)} AS ?elsewhere)
-  BIND(EXISTS { GRAPH ?g { ${independent('?g')} } } || ${elsewhere('?g', standsAlone)} AS ?independent)
+  BIND(EXISTS { GRAPH ?g { ${independent('?g')} } } || ${elsewhere('?g', `${stands} ${standsAlone('?h')}`, standsAlone(DEFAULT))} AS ?independent)
 }
 LIMIT ${FACT_LIMIT + 1}`;
 }
