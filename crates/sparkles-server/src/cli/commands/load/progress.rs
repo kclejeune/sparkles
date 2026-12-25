@@ -22,39 +22,95 @@ pub fn in_place() -> bool {
 /// Whether the terminal shows a line that no newline has ended.
 static LINE_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// End an open line when Ctrl-C or SIGTERM stops the process, so that the shell's prompt
-/// starts on its own line. The signal then takes its default action, which stops a load
-/// that waits for its input as well. A signal that is ignored or handled stays so.
+/// Ends an open line when Ctrl-C or SIGTERM stops the process, so that the shell's prompt
+/// starts on its own line.
+///
+/// `sparkles load` runs one local load and exits, so the handler belongs to it for the rest
+/// of the process and is never taken back. Nothing else in that command handles the two
+/// signals, and other code must not do so while a [`Reporter`] exists. A signal that is
+/// already ignored or handled when the first reporter is made stays so.
 #[cfg(unix)]
-fn end_line_on_interrupt() {
-    extern "C" fn end_line(signal: libc::c_int) {
-        if LINE_OPEN.swap(false, Ordering::Relaxed) {
-            // SAFETY: `write` is async-signal-safe and the byte is static. A failure
-            // changes nothing, since the process is about to stop.
-            let _ = unsafe { libc::write(libc::STDERR_FILENO, c"\n".as_ptr().cast(), 1) };
+mod interrupt {
+    use super::LINE_OPEN;
+    use nix::errno::Errno;
+    use std::ffi::{CStr, OsStr};
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// A descriptor of the terminal that never blocks. It stays open with the handler.
+    static TERMINAL: AtomicI32 = AtomicI32::new(-1);
+
+    /// Open the terminal of stderr again. `O_NONBLOCK` belongs to the open file, which
+    /// stderr can share with the shell, so it is not set on stderr itself.
+    fn open_terminal() -> Option<File> {
+        let mut name: [libc::c_char; 256] = [0; 256];
+        // SAFETY: the buffer is valid for its length.
+        if unsafe { libc::ttyname_r(libc::STDERR_FILENO, name.as_mut_ptr(), name.len()) } != 0 {
+            return None;
         }
-        // SAFETY: `raise` is async-signal-safe. The signal is blocked until this handler
-        // returns, and `SA_RESETHAND` has restored its default action by then.
-        unsafe { libc::raise(signal) };
+        // SAFETY: a successful `ttyname_r` has ended the name with a NUL byte.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(OsStr::from_bytes(name.to_bytes()))
+            .ok()
     }
-    let handler: extern "C" fn(libc::c_int) = end_line;
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: both structs are valid for the calls, all zeroes is a valid value of
-        // `sigaction`, and the handler has the signature that a handler without
-        // `SA_SIGINFO` needs.
-        unsafe {
-            let mut old: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
-                || old.sa_sigaction != libc::SIG_DFL
-            {
-                continue;
-            }
-            let mut new: libc::sigaction = std::mem::zeroed();
-            new.sa_sigaction = handler as *const () as libc::sighandler_t;
-            new.sa_flags = libc::SA_RESETHAND;
-            libc::sigemptyset(&mut new.sa_mask);
-            libc::sigaction(signal, &new, std::ptr::null_mut());
+
+    extern "C" fn end_line(signal: libc::c_int) {
+        let errno = Errno::last_raw();
+        if LINE_OPEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: `write` is async-signal-safe and the byte is static. The descriptor
+            // does not block, so a suspended or full terminal, or one that another thread
+            // is writing to, only loses the newline.
+            let _ =
+                unsafe { libc::write(TERMINAL.load(Ordering::Relaxed), c"\n".as_ptr().cast(), 1) };
         }
+        // SAFETY: `raise` is async-signal-safe. `SA_RESETHAND` has restored the default
+        // action, which stops the process here, or when the handler returns if the system
+        // blocks the signal until then.
+        unsafe { libc::raise(signal) };
+        // The interrupted code goes on when the default action does not stop the process,
+        // as for the first process of a container.
+        Errno::set_raw(errno);
+    }
+
+    /// Install the handler, once. Without a terminal to write to, the signals keep their
+    /// default action.
+    pub(super) fn install() {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            let Some(terminal) = open_terminal() else {
+                return;
+            };
+            TERMINAL.store(terminal.into_raw_fd(), Ordering::Relaxed);
+            let handler: extern "C" fn(libc::c_int) = end_line;
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                // SAFETY: both structs are valid for the calls, all zeroes is a valid
+                // value of `sigaction`, and the handler has the signature that a handler
+                // without `SA_SIGINFO` needs.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                        || old.sa_sigaction != libc::SIG_DFL
+                    {
+                        continue;
+                    }
+                    let mut new: libc::sigaction = std::mem::zeroed();
+                    new.sa_sigaction = handler as *const () as libc::sighandler_t;
+                    new.sa_flags = libc::SA_RESETHAND;
+                    libc::sigemptyset(&mut new.sa_mask);
+                    // A write from the background would stop the process on a terminal
+                    // with `tostop` set.
+                    libc::sigaddset(&mut new.sa_mask, libc::SIGTTOU);
+                    libc::sigaction(signal, &new, std::ptr::null_mut());
+                }
+            }
+        });
     }
 }
 
@@ -66,7 +122,7 @@ impl Reporter {
         let in_place = in_place();
         #[cfg(unix)]
         if in_place {
-            end_line_on_interrupt();
+            interrupt::install();
         }
         Reporter(Arc::new(Mutex::new(Printer::new(
             std::io::stderr(),

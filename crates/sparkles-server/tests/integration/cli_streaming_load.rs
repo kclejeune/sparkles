@@ -637,10 +637,32 @@ fn load_reports_progress_on_stderr_unless_quiet() {
     assert!(!err.contains("100%"), "{err}");
 }
 
-/// Ctrl-C ends the line that the bar is drawn on, and still stops a load at once.
+/// Ctrl-C and SIGTERM end the line that the bar is drawn on, and still stop a load at once.
 #[cfg(unix)]
 #[test]
 fn an_interrupted_load_ends_its_progress_line() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let shown = interrupted_load(signal, false);
+        // The terminal turns the newline into a carriage return and a newline.
+        assert!(shown.ends_with("\r\n"), "{shown:?}");
+        assert_eq!(shown.matches('\n').count(), 1, "{shown:?}");
+    }
+}
+
+/// A terminal that takes no output, as after Ctrl-S, does not keep the load running.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_load_stops_while_its_terminal_is_suspended() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let shown = interrupted_load(signal, true);
+        assert!(!shown.contains('\n'), "{shown:?}");
+    }
+}
+
+/// Send `signal` to a load that has drawn its bar on a terminal and waits for more input,
+/// check that the signal stops it, and return what the terminal showed.
+#[cfg(unix)]
+fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
@@ -658,7 +680,7 @@ fn an_interrupted_load_ends_its_progress_line() {
         assert_eq!(libc::unlockpt(terminal.as_raw_fd()), 0);
         let name = libc::ptsname(terminal.as_raw_fd());
         assert!(!name.is_null());
-        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         assert!(slave >= 0, "{}", std::io::Error::last_os_error());
         (terminal, OwnedFd::from_raw_fd(slave))
     };
@@ -671,7 +693,7 @@ fn an_interrupted_load_ends_its_progress_line() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    // The command holds the other end of the terminal until it is dropped here.
+    let control = slave.try_clone().unwrap();
     let mut child = Running(
         Command::new(BIN)
             .current_dir(dir.path())
@@ -710,9 +732,14 @@ fn an_interrupted_load_ends_its_progress_line() {
         .expect("the bar is drawn before the input ends");
     // The bar is written in one piece or a few. Let the rest arrive.
     std::thread::sleep(Duration::from_millis(200));
+    if suspended {
+        // SAFETY: the descriptor is open.
+        let stopped = unsafe { libc::tcflow(control.as_raw_fd(), libc::TCOOFF) };
+        assert_eq!(stopped, 0, "{}", std::io::Error::last_os_error());
+    }
     // SAFETY: this signals only the child that this test owns, which has not been reaped.
     assert_eq!(
-        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) },
+        unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
         0
     );
     let start = std::time::Instant::now();
@@ -723,11 +750,11 @@ fn an_interrupted_load_ends_its_progress_line() {
         assert!(start.elapsed() < Duration::from_secs(10), "still running");
         std::thread::sleep(Duration::from_millis(10));
     };
+    // The reader ends once nothing holds the other end of the terminal.
+    drop(control);
     let shown = reader.join().unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGINT), "{shown:?}");
+    assert_eq!(status.signal(), Some(signal), "{shown:?}");
     assert!(shown.contains("] parsing"), "{shown:?}");
-    // The terminal turns the newline into a carriage return and a newline.
-    assert!(shown.ends_with("\r\n"), "{shown:?}");
-    assert_eq!(shown.matches('\n').count(), 1, "{shown:?}");
     drop(input);
+    shown
 }

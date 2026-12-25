@@ -177,6 +177,62 @@ fn a_stream_counts_the_bytes_it_was_stored_in() {
     }
 }
 
+/// A stream that pauses past its middle, for longer than the time between two reports.
+struct Pausing {
+    data: std::io::Cursor<Vec<u8>>,
+    paused: bool,
+}
+
+impl std::io::Read for Pausing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.paused && self.data.position() > self.data.get_ref().len() as u64 / 2 {
+            self.paused = true;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        self.data.read(buf)
+    }
+}
+
+#[test]
+fn an_observer_can_ask_a_stream_for_its_codec() {
+    // A load into an empty store reads up to 8 MiB of its stream ahead to choose a path.
+    let data = triples(0, 100_000);
+    assert!((3 << 20..8 << 20).contains(&data.len()));
+    // A deadlock leaves the thread behind, and the test fails instead of hanging.
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for format in [RdfFormat::NTriples, RdfFormat::Turtle] {
+            let store = store(true);
+            let stream = Pausing {
+                data: std::io::Cursor::new(data.clone()),
+                paused: false,
+            };
+            let sources = Arc::new([Source::from_reader(stream, format, None)]);
+            let observed = Arc::downgrade(&sources);
+            let ahead = Arc::new(Mutex::new(0));
+            let count = ahead.clone();
+            let opts = WriteOptions {
+                load_progress: Some(LoadObserver::new(move |p| {
+                    let codec = observed.upgrade().unwrap()[0].codec();
+                    assert!(matches!(codec, Ok(sparkles_core::codec::Codec::None)));
+                    // Bytes without quads are read ahead of the parser.
+                    if p.bytes > 0 && p.quads == 0 {
+                        *count.lock().unwrap() += 1;
+                    }
+                })),
+                ..Default::default()
+            };
+            store
+                .load_with(&sources[..], CommitKind::Load, &opts)
+                .unwrap();
+            assert!(*ahead.lock().unwrap() > 0, "{format:?}");
+        }
+        send.send(()).unwrap();
+    });
+    done.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the observer runs without a lock of its source");
+}
+
 #[test]
 fn a_transactional_load_only_parses_and_writes() {
     let store = store(false);
