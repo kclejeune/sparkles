@@ -1497,6 +1497,64 @@ mod tests {
     }
 }
 
+/// The literals name every field, so an option added later has to be set here, and the
+/// route tables must list exactly the parameters they produce.
+#[test]
+fn a_query_sends_every_listed_parameter_by_get_and_post() {
+    use std::collections::BTreeSet;
+    let ds = Client::new("http://example.org").unwrap().dataset("ds");
+    let n = std::num::NonZeroU64::new(42);
+    let options = |method| QueryOptions {
+        at: Some(At::Commit(1)),
+        execution: Some(Execution::Auto),
+        server_timeout: Some(Duration::from_secs(1)),
+        reasoning: None,
+        inference: InferenceOverrides {
+            mode: Some(InferenceMode::Demand),
+            profile: Some(InferenceProfile::Rdfs),
+            max_derived: n,
+        },
+        limits: QueryLimits {
+            max_rows: n,
+            max_rows_produced: n,
+            memory_mib: n,
+        },
+        describe: Some(DescribeOptions {
+            mode: Some("scbd".into()),
+            labels: Some(true),
+            reifiers: Some(true),
+            max_triples: n,
+            max_depth: std::num::NonZeroU32::new(1),
+        }),
+        no_cache: true,
+        max_result_mb: n,
+        aggregate_errors: Some(AggregateErrors::Spec),
+        read_receipt: true,
+        default_graphs: vec!["http://example.org/g".into()],
+        named_graphs: vec!["http://example.org/n".into()],
+        method,
+        call: CallOptions::default(),
+    };
+    for (method, op) in [
+        (QueryMethod::Get, &routes::SPARQL_GET),
+        (QueryMethod::Post, &routes::SPARQL_POST),
+    ] {
+        let req = ds
+            .query_req("DESCRIBE <urn:a>", &options(method), QUERY_ACCEPT)
+            .unwrap();
+        let mut sent: BTreeSet<&str> = req.query.iter().map(|(k, _)| k.as_str()).collect();
+        if let ReqBody::Form(form) = &req.body {
+            // a POST may also carry the graph selectors in its URL
+            sent.extend(
+                form.iter()
+                    .map(|(k, _)| k.as_str())
+                    .filter(|k| *k != "query"),
+            );
+        }
+        assert_eq!(sent, op.query.iter().copied().collect(), "{}", op.id);
+    }
+}
+
 #[test]
 fn describe_and_budget_params_are_independent() {
     use std::num::NonZeroU64;

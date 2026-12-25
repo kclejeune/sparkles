@@ -115,6 +115,13 @@ op!(
     "/{ds}/sparql",
     &[
         "query",
+        "describe",
+        "describe-labels",
+        "describe-reifiers",
+        "describe-max-triples",
+        "describe-max-depth",
+        "max-result-mb",
+        "nocache",
         "default-graph-uri",
         "named-graph-uri",
         "timeout",

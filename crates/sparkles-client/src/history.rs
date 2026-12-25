@@ -2,7 +2,7 @@
 use crate::admin_types::{
     Branch, BranchCreate, BranchList, Diff, NamedSnapshot, SnapshotList, SnapshotRequest,
 };
-use crate::client::{CallOptions, ReqBody, call_options, read_bytes, read_typed};
+use crate::client::{CallOptions, Req, ReqBody, call_options, read_bytes, read_typed};
 use crate::error::{Error, Result};
 use crate::{At, Dataset, Graph, routes};
 use oxrdf::Term;
@@ -308,6 +308,11 @@ impl Dataset {
         name: &str,
         options: &BranchDeleteOptions,
     ) -> Result<()> {
+        let request = self.delete_branch_req(name, options)?;
+        read_bytes(self.client.send(request).await?).await?;
+        Ok(())
+    }
+    fn delete_branch_req(&self, name: &str, options: &BranchDeleteOptions) -> Result<Req> {
         let mut request = self.client.op_req(
             &routes::DELETE_BRANCH,
             &[("ds", self.name()), ("name", name)],
@@ -323,7 +328,29 @@ impl Dataset {
         }
         request.accept = Some("application/json");
         request.call = options.call.clone();
-        read_bytes(self.client.send(request).await?).await?;
-        Ok(())
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Client;
+    use std::collections::BTreeSet;
+
+    /// The literal names every field, so an option added later has to be set here, and the
+    /// route table must list exactly the parameters they produce.
+    #[test]
+    fn a_branch_deletion_sends_every_listed_parameter() {
+        let ds = Client::new("http://example.org").unwrap().dataset("ds");
+        let options = BranchDeleteOptions {
+            force: true,
+            reparent: true,
+            release_holds: true,
+            call: CallOptions::default(),
+        };
+        let request = ds.delete_branch_req("b", &options).unwrap();
+        let sent: BTreeSet<&str> = request.query.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(sent, routes::DELETE_BRANCH.query.iter().copied().collect());
     }
 }

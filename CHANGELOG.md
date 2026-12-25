@@ -1018,6 +1018,8 @@
 - The OpenAPI description lists the `community` model role, the `notifications` and
   `connections` server settings kinds and the `quota` reason of a waiting compaction. It
   no longer offers `merged` as a status that `PATCH` can set on a change request.
+- The Rust client accepts `no_cache`, `max_result_mb` and `describe` on GET queries and
+  `release_holds` on branch deletion in builds with debug assertions.
 
 ### Performance recovery
 
