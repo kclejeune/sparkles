@@ -1,6 +1,7 @@
 //! Whether an edit is conservative over the names an ontology already had (roadmap item
-//! 1730). The check classifies both states and compares the named consequences that
-//! [`sparkles_owl::classify::consequences`] defines: the subsumptions between named
+//! 1730), and whether a slice of an ontology keeps its entailments over a set of names
+//! (roadmap item 1731). Both classify two ontologies and compare the named consequences
+//! that [`sparkles_owl::classify::consequences`] defines: the subsumptions between named
 //! classes, the unsatisfiable classes and the named types of individuals.
 
 use super::*;
@@ -324,4 +325,28 @@ pub(in super::super) fn check_conservativity(
         Ok(())
     })?;
     Ok(out)
+}
+
+/// How many triples of `o` map to no axiom, with those of `unread`, which a slice of the
+/// axioms cannot account for.
+pub(in super::super) fn unmapped_count(
+    o: &Opened,
+    unread: &Unmapped,
+    opts: &QueryOptions,
+    work: &Working,
+) -> Result<usize> {
+    let rules = o.ontology.rule_triples(opts)?;
+    let base = work.lock().bytes();
+    stage_unmapped(o, rules, unread, work)?;
+    let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+    let count = classified_unmapped(
+        &o.ontology,
+        rules.count,
+        listed,
+        unread,
+        &RefCell::new(None),
+    )
+    .count;
+    work.lock().shrink_to(base);
+    Ok(count)
 }

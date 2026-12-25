@@ -60919,6 +60919,189 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/ontology/{ds}/module": {
+      "post": {
+        "description": "Extracts the syntactic locality module of the entities that `seed` names. For any axiom whose entities all lie in the answer's `signature`, the module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics. A `bot` module keeps what the seed's entities are subsumed by, a `top` module keeps what they subsume, and a `star` module, the default, repeats both until neither removes an axiom and is contained in each. The module holds logical axioms and the declarations of its entities, and `annotations` adds the annotation assertions about them. It is cut from the asserted axioms, so a request for `inferences` is refused. A module of more than `maxAxioms` axioms is `400` rather than cut, and one that passes the memory budget is `507`. `unknown` lists the seed's entities that the ontology does not mention, and `unmapped` counts the triples that map to no axiom, whose meaning no module holds. A caller whose grants limit endpoints needs the `query` endpoint.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "extractOntologyModule",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "annotations": {
+                    "description": "Add the annotation assertions, such as labels, about the module's entities.",
+                    "type": "boolean"
+                  },
+                  "assertions": {
+                    "description": "Read the assertions with the terminology (true by default). Without them the module preserves the entailments of the terminology alone.",
+                    "type": "boolean"
+                  },
+                  "graph": {
+                    "description": "A graph IRI or `default`, or a list of them."
+                  },
+                  "imports": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "description": "The locality (`star` by default).",
+                    "enum": [
+                      "star",
+                      "bot",
+                      "top"
+                    ],
+                    "type": "string"
+                  },
+                  "maxAxioms": {
+                    "description": "The most axioms the module holds (10,000 by default). A larger module is refused.",
+                    "maximum": 100000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "mode": {
+                    "enum": [
+                      "lenient",
+                      "strict"
+                    ],
+                    "type": "string"
+                  },
+                  "seed": {
+                    "description": "The IRIs of the classes, properties, individuals and datatypes whose entailments the module preserves, at most 10,000.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "seed"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The ontology and the seed.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "axioms": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "kind": {
+                      "enum": [
+                        "star",
+                        "bot",
+                        "top"
+                      ],
+                      "type": "string"
+                    },
+                    "logicalAxioms": {
+                      "description": "The module's axioms that are neither declarations nor annotations.",
+                      "type": "integer"
+                    },
+                    "ontologyAxioms": {
+                      "description": "The ontology's logical axioms, declarations left out.",
+                      "type": "integer"
+                    },
+                    "signature": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "unknown": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "unmapped": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The module's axioms, each with its JSON form and renderings, the signature it covers and the counts."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Extract a locality module",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/ontology/{ds}/parse": {
       "post": {
         "description": "Reads `text` in OWL 2 Manchester syntax as `as` (`classExpression` by default, or `dataRange`, `individual`, `literal` or `axiom`) and answers its JSON form, its functional-style text and its Manchester rendering. Names are full IRIs in angle brackets, prefixed names with the dataset's prefixes, local names, and labels in single quotes when they hold a space. They resolve against the entities and the `rdfs:label` and `skos:prefLabel` values of the ontology. Text that does not read is `400` with `code` `invalid-manchester`, `reason` (`syntax`, `unknown`, `ambiguous` or `kind`), the span `start` and `end` in UTF-16 code units, and for an ambiguous name the `candidates` with their IRIs, kinds and labels.",

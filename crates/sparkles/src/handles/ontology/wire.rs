@@ -13,6 +13,7 @@
 use super::browse;
 use super::classify::{Classified, ClassifyRequest};
 use super::dl_query::{DlAnswers, DlQueryAnswer, DlQueryRequest, DlReasoning};
+use super::locality::{ModuleAnswer, ModuleRequest, SliceEvaluation};
 use super::search;
 use super::{
     CheckRequest, EditOutcome, EditRequest, OntologyDiff, OntologyRequest, Opened, ReadView,
@@ -25,6 +26,7 @@ use crate::sparql::QueryOptions;
 use serde_json::{Map, Value as J, json};
 use sparkles_owl::ofn::Renderer;
 use sparkles_owl::profiles::{Profile, Report};
+use sparkles_owl::transform::locality::ModuleKind;
 use sparkles_owl::{
     Axiom, AxiomKind, AxiomType, ClassExpression, DataRange, Entity, EntityKind, Individual,
     ObjectPropertyExpression, SubObjectPropertyExpression, read,
@@ -2742,6 +2744,74 @@ pub fn parse_body(
     j["value"] = p.json();
     j["ofn"] = json!(ofn);
     j["manchester"] = json!(manchester);
+    j
+}
+
+/// The most axioms a `module` request takes a module of.
+pub const MAX_MODULE_AXIOMS: usize = 100_000;
+
+/// The module a request asks for: `seed` (an IRI or a list of IRIs), `kind` (`star`, the
+/// default, `bot` or `top`), `assertions` (true by default), `annotations` and
+/// `maxAxioms`.
+pub fn module_request_of(a: &Map<String, J>) -> Result<ModuleRequest> {
+    let iri = |s: &str| s.trim_start_matches('<').trim_end_matches('>').to_string();
+    let seed: Vec<String> = match a.get("seed") {
+        // a list is not split at commas, which an IRI can hold
+        Some(J::String(s)) => vec![iri(s)],
+        Some(J::Array(v)) => v
+            .iter()
+            .map(|s| s.as_str().map(iri))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("seed: a list of IRIs"))?,
+        _ => return Err(bad("seed: the IRIs of the entities to preserve")),
+    };
+    let mut m = ModuleRequest {
+        seed,
+        ..Default::default()
+    };
+    if let Some(k) = string(a, "kind")? {
+        m.kind = ModuleKind::parse(k)
+            .ok_or_else(|| bad(format!("kind must be star, bot or top, not '{k}'")))?;
+    }
+    m.assertions = boolean(a, "assertions")?.unwrap_or(m.assertions);
+    m.annotations = boolean(a, "annotations")?.unwrap_or(m.annotations);
+    m.max_axioms = number(a, "maxAxioms", 1, MAX_MODULE_AXIOMS)?.unwrap_or(m.max_axioms);
+    Ok(m)
+}
+
+/// The JSON of a locality module, as `POST /$/ontology/{ds}/module` answers it.
+pub fn module_body(name: &str, m: &ModuleAnswer, req: &OntologyRequest, r: &Renderer) -> J {
+    let mut j = opened_json(name, &m.opened, req);
+    j["kind"] = json!(m.kind.name());
+    j["axioms"] = m.axioms.iter().map(|a| axiom_json(a, None, r)).collect();
+    j["logicalAxioms"] = json!(m.logical);
+    j["ontologyAxioms"] = json!(m.total);
+    j["signature"] = json!(m.signature);
+    j["unknown"] = json!(m.unknown);
+    j["unmapped"] = json!(m.unmapped);
+    j
+}
+
+/// The JSON of an evaluation of slices over a seed.
+pub fn slices_body(name: &str, e: &SliceEvaluation, req: &OntologyRequest) -> J {
+    let mut j = opened_json(name, &e.opened, req);
+    j["entailments"] = json!(e.entailments);
+    j["complete"] = json!(e.complete);
+    j["slices"] = e
+        .slices
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "axioms": s.axioms,
+                "kept": s.kept,
+                "lost": s.lost,
+                "extra": s.extra,
+                "missing": s.missing,
+                "complete": s.complete,
+            })
+        })
+        .collect();
     j
 }
 

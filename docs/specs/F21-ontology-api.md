@@ -659,7 +659,7 @@ time budgets govern frame supports in the Workbench.
 The [external classification test](F24-owl-classification/SPEC.md#outcome)
 verified both reads and publication with Konclude.
 Named hierarchy changes have entailment verdicts. Other changes can remain unknown. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
-assigns locality extraction, semantic SSSOM certification and coverage-aware
+assigns locality-based grounding, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.
 
 Phase 1 is delivered as roadmap item 71, Phase 2 as roadmap item 537 and Phase 3 as

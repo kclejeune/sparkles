@@ -1523,7 +1523,17 @@ sparkles ontology classify --loc db --target http://ex.org/taxonomy   # write th
 sparkles ontology classify dl.ofn --timeout 10 --partial --format json   # what 10 s proved (exit 2 when partial)
 sparkles ontology dl-query "partOf some Cell" --loc db                   # DL query in Manchester syntax (--syntax functional|json, --file, --server)
 sparkles ontology parse "partOf some Cell" --loc db --format ofn         # parse Manchester syntax (--as axiom|dataRange|individual|literal)
+sparkles ontology module --seed http://ex.org/Nucleus --kind bot --loc db   # the axioms that preserve every entailment over the seed (--file, --server)
+sparkles ontology module --seed http://ex.org/Nucleus --seed http://ex.org/Cell --file go.ofn --evaluate --slice retrieved.ttl   # entailments each slice keeps
 ```
+
+`sparkles ontology module` prints a locality module as a functional-style document, and
+`--format json` prints the [API's answer](API.md#ontology). `--evaluate` classifies the
+ontology and its `bot`, `top` and `star` modules, the axioms that mention a seed entity,
+and the file `--slice` names. It reports how many of the subsumptions, unsatisfiable
+classes and individual types over the seed each of them keeps, and lists the first that
+each loses. The evaluation classifies the whole ontology, so it runs on a database or a
+file and is refused with `--server`.
 
 For standalone files, choose the output syntax by extension. Chained
 operations pass their result to the next operation in the same process.

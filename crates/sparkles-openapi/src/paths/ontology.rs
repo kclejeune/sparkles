@@ -387,6 +387,29 @@ pub(super) fn ontology(p: &mut Paths) {
             })
             .ok_obj("The answers, each a list of IRIs with its count, and the reasoning that found them.")
             .errors(&[400, 404, 408, 507]);
+
+        POST "/$/ontology/{ds}/module" => "extractOntologyModule", "Extract a locality module"
+            .param("branch")
+            .doc("Extracts the syntactic locality module of the entities that `seed` names. For any axiom whose entities all lie in the answer's `signature`, the module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics. A `bot` module keeps what the seed's entities are subsumed by, a `top` module keeps what they subsume, and a `star` module, the default, repeats both until neither removes an axiom and is contained in each. The module holds logical axioms and the declarations of its entities, and `annotations` adds the annotation assertions about them. It is cut from the asserted axioms, so a request for `inferences` is refused. A module of more than `maxAxioms` axioms is `400` rather than cut, and one that passes the memory budget is `507`. `unknown` lists the seed's entities that the ontology does not mention, and `unmapped` counts the triples that map to no axiom, whose meaning no module holds. A caller whose grants limit endpoints needs the `query` endpoint.")
+            .param("timeout")
+            .json_inline_body(true, "The ontology and the seed.", closed_schema! {
+                ..sel_props.clone(),
+                *"seed": one_of([string(), strings()]) => "The IRIs of the classes, properties, individuals and datatypes whose entailments the module preserves, at most 10,000.",
+                "kind": string_enum(&["star", "bot", "top"]) => "The locality (`star` by default).",
+                "assertions": boolean() => "Read the assertions with the terminology (true by default). Without them the module preserves the entailments of the terminology alone.",
+                "annotations": boolean() => "Add the annotation assertions, such as labels, about the module's entities.",
+                "maxAxioms": int_range(1, 100000) => "The most axioms the module holds (10,000 by default). A larger module is refused.",
+            })
+            .ok_inline("The module's axioms, each with its JSON form and renderings, the signature it covers and the counts.", open_schema! {
+                "kind": string_enum(&["star", "bot", "top"]),
+                "axioms": array(any_obj()),
+                "logicalAxioms": int() => "The module's axioms that are neither declarations nor annotations.",
+                "ontologyAxioms": int() => "The ontology's logical axioms, declarations left out.",
+                "signature": strings(),
+                "unknown": strings(),
+                "unmapped": int(),
+            })
+            .errors(&[400, 404, 408, 507]);
     }}
 
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {

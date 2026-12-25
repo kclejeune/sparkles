@@ -173,6 +173,14 @@
 - The page shows the last run with its warnings and the earlier runs that the branch's commits
   record.
 
+### Locality modules
+
+- Added `sparkles ontology module` and `POST /$/ontology/{ds}/module`. They extract the
+  bottom, top or star locality module of a set of entities, which preserves every OWL 2 DL
+  entailment over them. A module that passes a bound is refused and never cut.
+- Added `sparkles ontology module --evaluate`, which measures how many entailments over a
+  set of entities each module, a neighborhood and another retrieval slice keep.
+
 ### Conservativity checks for merges
 
 - Added `chk:ConservativityCheck` to gate suites. It classifies a protected branch's

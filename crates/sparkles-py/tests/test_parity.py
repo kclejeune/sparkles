@@ -63,6 +63,7 @@ DEFERRED = {
     "evidence.reauthenticate",
     "evidence.reconcile_projection",
     "evidence.rebuild_resolution_map",
+    "ontology.module",
     "ontology.patterns.apply",
     "ontology.patterns.preview",
     "snapshots.drop_text",

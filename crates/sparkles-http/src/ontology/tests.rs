@@ -2280,6 +2280,67 @@ async fn dl_query_answers_with_the_reasoning_used() {
 }
 
 #[tokio::test]
+async fn a_locality_module_is_extracted_or_refused_whole() {
+    let s = server();
+    let uri = "/$/ontology/t/module";
+    let r = post(
+        &s.app,
+        uri,
+        json!({"seed": ["http://ex.org/Professor", "http://ex.org/Absent"], "kind": "bot"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.headers.contains_key("sparkles-commit"), "{:?}", r.headers);
+    let j = r.json();
+    assert_eq!(j["kind"], "bot", "{j}");
+    assert_eq!(j["unknown"], json!(["http://ex.org/Absent"]), "{j}");
+    let held = j["logicalAxioms"].as_u64().unwrap();
+    assert!(
+        held > 0 && held <= j["ontologyAxioms"].as_u64().unwrap(),
+        "{j}"
+    );
+    let axioms = j["axioms"].as_array().unwrap();
+    assert!(
+        axioms.iter().any(|a| a["type"] == "SubClassOf"
+            && a["ofn"].as_str().unwrap().contains("Professor")
+            && a["axiom"].is_object()),
+        "{j}"
+    );
+    let signature = j["signature"].as_array().unwrap();
+    assert!(signature.contains(&json!("http://ex.org/Professor")), "{j}");
+    // a star module is contained in the bottom module, and one IRI needs no list
+    let r = post(&s.app, uri, json!({"seed": "http://ex.org/Professor"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["kind"], "star");
+    assert!(r.json()["logicalAxioms"].as_u64().unwrap() <= held);
+    // a module over the limit is refused, and so are a request without a seed, a kind and
+    // a member the route does not know, and inferences
+    for (body, says) in [
+        (
+            json!({"seed": "http://ex.org/Professor", "kind": "bot", "maxAxioms": 1}),
+            "maxAxioms",
+        ),
+        (json!({}), "seed"),
+        (json!({"seed": []}), "seed"),
+        (json!({"seed": [1]}), "seed"),
+        (json!({"seed": "http://ex.org/A", "kind": "left"}), "kind"),
+        (
+            json!({"seed": "http://ex.org/A", "maxAxioms": 0}),
+            "maxAxioms",
+        ),
+        (json!({"seed": "http://ex.org/A", "limit": 3}), "limit"),
+        (
+            json!({"seed": "http://ex.org/A", "inferences": true}),
+            "inferences",
+        ),
+    ] {
+        let r = post(&s.app, uri, body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text());
+        assert!(r.text().contains(says), "{body}: {}", r.text());
+    }
+}
+
+#[tokio::test]
 async fn the_entity_search_ranks_typeahead_hits() {
     let s = server();
     let r = get(&s.app, "/$/ontology/t/search?q=prof").await;

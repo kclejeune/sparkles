@@ -375,6 +375,11 @@ impl<'a> LocalityIndex<'a> {
         self.ix.id(iri)
     }
 
+    /// The IRI of an entity number of the index.
+    pub(crate) fn name(&self, id: u32) -> Option<&str> {
+        self.ix.names.get(id as usize).map(String::as_str)
+    }
+
     fn next_stamp(&mut self) -> u32 {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
@@ -824,6 +829,29 @@ impl<'a> LocalityIndex<'a> {
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
     ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
+        self.one_sided_module_iris(Mode::Bottom, seed_iris, max_axioms, stop, meter)
+    }
+
+    /// Extracts a `⊤`-locality module seeded by arbitrary entity IRIs, as
+    /// [`bottom_module_iris`](Self::bottom_module_iris) extracts a `⊥`-locality one.
+    pub(crate) fn top_module_iris(
+        &mut self,
+        seed_iris: &[&str],
+        max_axioms: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
+        self.one_sided_module_iris(Mode::Top, seed_iris, max_axioms, stop, meter)
+    }
+
+    fn one_sided_module_iris(
+        &mut self,
+        mode: Mode,
+        seed_iris: &[&str],
+        max_axioms: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
         let mark = meter.mark();
         let result = (|| -> Result<Option<ExtractedModule<'a>>, Stopped> {
             let work = Work::new(
@@ -834,7 +862,7 @@ impl<'a> LocalityIndex<'a> {
             let ids = self.seed_ids(seed_iris, stop, meter)?;
             let mut active = Vec::new();
             let mut sig = Vec::new();
-            if !self.extract_pass(Mode::Bottom, &ids, None, &mut active, &mut sig, &work)? {
+            if !self.extract_pass(mode, &ids, None, &mut active, &mut sig, &work)? {
                 return Ok(None);
             }
             if max_axioms.is_some_and(|cap| active.len() > cap) {

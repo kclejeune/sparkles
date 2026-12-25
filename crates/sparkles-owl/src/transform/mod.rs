@@ -16,6 +16,7 @@
 //! `reduce` and `materialize`, so the classifier answers it from its taxonomy of named
 //! classes.
 
+pub mod locality;
 pub(crate) mod materialize;
 mod module;
 mod reason;

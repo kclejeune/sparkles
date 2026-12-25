@@ -2127,6 +2127,91 @@ fn ontology_writers_remote_server_stdout_formats() {
 }
 
 #[test]
+fn a_module_is_extracted_and_slices_are_evaluated() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(
+        dir.join("chain.ttl"),
+        r#"@prefix : <http://ex.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Nucleus rdfs:subClassOf :Organelle .
+:Organelle rdfs:subClassOf :Component .
+:Component rdfs:subClassOf :Part .
+:Leaf rdfs:subClassOf :PlantPart .
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("slice.ttl"),
+        "<http://ex.org/Nucleus> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/Part> .",
+    )
+    .unwrap();
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "chain.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let seed = ["--seed", "http://ex.org/Nucleus"];
+    let run = |more: &[&str]| {
+        let args = [&["ontology", "module"][..], &seed[..], more].concat();
+        sparkles(dir, &args)
+    };
+
+    // the functional-style document of a database and of a file, with the counts beside it
+    for source in [["--loc", "db"], ["--file", "chain.ttl"]] {
+        let o = run(&[&source[..], &["--kind", "bot"][..]].concat());
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        let s = out(&o);
+        assert!(s.contains("SubClassOf(") && s.contains("Component"), "{s}");
+        assert!(!s.contains("Leaf"), "{s}");
+        assert!(err(&o).contains("3 of 4 logical axioms"), "{}", err(&o));
+    }
+    let o = run(&["--loc", "db", "--kind", "bot", "--format", "json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["logicalAxioms"], 3, "{j}");
+
+    // a module is refused and never cut, and an unknown kind is an error
+    let o = run(&["--loc", "db", "--kind", "bot", "--max-axioms", "1"]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(out(&o).is_empty(), "{}", out(&o));
+    let o = run(&["--loc", "db", "--kind", "left"]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("star, bot or top"), "{}", err(&o));
+
+    // the modules keep the subsumption that the axioms next to the seed lose
+    let o = run(&[
+        "--seed",
+        "http://ex.org/Part",
+        "--file",
+        "chain.ttl",
+        "--evaluate",
+        "--slice",
+        "slice.ttl",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["entailments"], 1, "{j}");
+    let lost: Vec<(&str, u64)> = j["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["lost"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        lost,
+        [
+            ("bot", 0),
+            ("top", 0),
+            ("star", 0),
+            ("neighborhood", 1),
+            ("given", 0)
+        ]
+    );
+    let o = run(&["--file", "chain.ttl", "--slice", "slice.ttl"]);
+    assert_ne!(o.status.code(), Some(0));
+}
+
+#[test]
 fn dl_query_and_parse_local_and_file() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();

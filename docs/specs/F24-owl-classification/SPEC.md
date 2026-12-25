@@ -76,7 +76,7 @@ both directions.
 
 ## Provenance
 
-This design derives from Sparkles' existing specs and code. Its phases also draw on the published papers, standards and public documentation of these sources: ELK (Kazakov, Kroetzsch and Simancik JAR 2014), Snorocket, ROBOT reason, OWL API, HermiT, Openllet, Konclude, Protégé reasoner plugins, ROBOT, Protégé Explanation Workbench, OWL API BlackBox, Protégé debugger plugins, OWL repair and PAGOdA (Zhou, Cuenca Grau, Nenov, Kaminski and Horrocks, JAIR 2015), whose paper gives the lower and upper bounds. The survey of OML models also reads the OML v2 specification and the Apache-2.0 source and documentation of openCAESAR's `owl-adapter` and `owl-tools`. No code from another project is copied.
+This design derives from Sparkles' existing specs and code. Its phases also draw on the published papers, standards and public documentation of these sources: ELK (Kazakov, Kroetzsch and Simancik JAR 2014), Snorocket, ROBOT reason, OWL API, HermiT, Openllet, Konclude, Protégé reasoner plugins, ROBOT, Protégé Explanation Workbench, OWL API BlackBox, Protégé debugger plugins, OWL repair and PAGOdA (Zhou, Cuenca Grau, Nenov, Kaminski and Horrocks, JAIR 2015), whose paper gives the lower and upper bounds. The locality modules follow Cuenca Grau, Horrocks, Kazakov and Sattler (JAIR 2008) and take the names of ROBOT's `extract` methods. The survey of OML models also reads the OML v2 specification and the Apache-2.0 source and documentation of openCAESAR's `owl-adapter` and `owl-tools`. No code from another project is copied.
 
 ## Outcome
 
@@ -4580,6 +4580,31 @@ outside this operation.
 The [external bridge](../../API.md#ontology-review-and-refactoring) exports a
 flattened ontology to an operator-installed sandbox. Only a successful, consistent
 version 1 taxonomy response can reach the revision-checked provenance writer.
+
+### Locality modules (item 1731)
+
+`sparkles_owl::transform::locality` extracts the `⊥`, `⊤` and `⊤⊥*` syntactic locality
+modules of a seed signature, with the locality index that the classifier's coverage
+already uses. The answer names the signature over which the module preserves entailments,
+which holds the seed and the module's own entities, and the seed's entities that the
+ontology lacks. An axiom that the syntactic rules do not decide stays in every module.
+The extraction polls its caller while it indexes and grows, admits each growth of its
+state before it allocates, and answers an error and never a partial module when a bound
+ends it. `POST /$/ontology/{ds}/module`, `sparkles ontology module` and
+`Ontologies::module` read the asserted axioms of the caller's graphs. An inferred axiom
+could carry an entailment of axioms outside the module, so a read with inferences is
+refused.
+
+`Ontologies::evaluate_slices` and `sparkles ontology module --evaluate` measure retrieval
+slices offline. They classify the ontology and each slice and count the subsumptions,
+unsatisfiable classes and named types over the seed that each keeps, with the comparison
+described [below](#conservativity-comparison-item-1730). The slices are the three
+modules, the axioms that mention a seed entity, which stand for a neighborhood expansion,
+and the axioms of another strategy that the caller supplies.
+
+Ask and GraphRAG do not use modules as a grounding strategy, no evaluation of their
+retrieval on a benchmark ontology has been run, and the bindings and MCP have no module
+operation. These remain in item 1731.
 
 ### Conservativity comparison (item 1730)
 

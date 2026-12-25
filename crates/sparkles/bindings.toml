@@ -941,6 +941,11 @@ python = "Dataset.ontology.edit"
 jvm = "SparklesOnt.edit"
 node = "Dataset.ontology.edit"
 
+["ontology.module"]
+python = "planned: locality module binding over ontology.module"
+jvm = "planned: locality module binding over ontology.module"
+node = "planned: locality module binding over ontology.module"
+
 ["ontology.parse"]
 python = "Dataset.ontology.parse"
 jvm = "SparklesOnt.parse"

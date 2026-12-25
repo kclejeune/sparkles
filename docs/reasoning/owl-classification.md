@@ -89,6 +89,7 @@ Large ontologies run as durable `classify` jobs with lease renewal and `--classi
 The [ontology review API](../API.md#ontology-review-and-refactoring) formats Manchester documents, checks supports, and diffs hierarchies across commits and branches. Sandboxed external DL adapters are supported.
 
 - **DL Query:** evaluates Manchester, functional, and JSON expressions via Rust, HTTP, CLI, bindings, and MCP `ontology_dl_query`. EL saturates incrementally against kept taxonomies; non-EL falls back to demand OWL 2 RL on an in-memory copy (optional 256 MiB private RL base cache per mapping, rolled back per read).
+- **Locality modules:** `sparkles ontology module` and the [module route](../API.md#ontology) extract the `bot`, `top` or `star` module of a set of entities, which preserves every OWL 2 DL entailment over them. `--evaluate` measures how many entailments over the seed each module, a neighborhood and another retrieval slice keep.
 - **ROBOT-compatible pipelines:** `reason`, `reduce`, `relax`, and `materialize` mirror ROBOT 1.9.11 flags, exit codes, and in-process chaining across RDF/OWL formats (optionally gzipped). Selecting ELK runs EL alone; HermiT or JFact enables strict completeness by default.
 - **Server chaining and write-back:** supplying `--server` and `--dataset` pages axioms with assertions while verifying dataset, branch, commit, imports, and storage generation on every page. Write-back sends one conditional `If-Match` edit when axioms change; stale heads, changed imports, header replacements, compaction, or oversized edits prevent publication. If the server reports a missing removal or a different removal count, the command fails after the edit has applied; inspect the dataset before retrying.
 
@@ -109,6 +110,7 @@ Sparkles loads openCAESAR OWL 2 exports with `owl:imports` and serves `.fuseki.t
 |---|---|---|
 | OWL 2 ontology API and edits | Core complete | Live reads fetch imports with write access; historical and pinned reads cannot fetch. |
 | OWL 2 classification | Partial | Bounded DL runs may omit axioms; verify `complete` even when `completeForTaken` is true. |
+| Locality modules | Core complete | HTTP, CLI and Rust only. Ask and GraphRAG do not ground on modules (item 1731). |
 | Kept reads and durable jobs | Core complete | `SPKCLSF` v2 reload and durable jobs; verify result commit after new edits. |
 
 - **Rebuilds:** rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges trigger full reclassification. Non-EL DL Queries copy the ontology in memory.

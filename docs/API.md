@@ -3091,7 +3091,47 @@ caller whose grants limit endpoints needs the `query` endpoint.
   "counts": { "equivalents": 1, "directSuperclasses": 1, "subclasses": 1, "instances": 1 } }
 ```
 
-The library's `sparkles::handles::ontology::wire::call` answers the same operations
+`POST /$/ontology/{ds}/module` extracts the syntactic locality module of a set of
+entities. `seed` names classes, properties, individuals and datatypes by IRI, at most
+10,000 of them. For any axiom whose entities all lie in the answer's `signature`, the
+module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics.
+Reasoning over the module therefore gives the same answers about the seed as reasoning
+over the whole ontology.
+
+| `kind` | Module |
+|---|---|
+| `star` | The default, and the smallest. It repeats the other two until neither removes an axiom. |
+| `bot` | Keeps what the seed's entities are subsumed by, such as the superclasses of a class. |
+| `top` | Keeps what the seed's entities subsume, such as the subclasses of a class. |
+
+A star module holds only what relates the seed's entities to each other, so the star
+module of one class without a definition is often empty. A `bot` module suits the reuse of
+a class with everything above it. The module is cut from the asserted terminology and
+assertions, and `assertions: false` leaves the assertions out and preserves the
+entailments of the terminology alone. `annotations: true` adds the annotation assertions,
+such as labels, about the module's entities. An axiom whose locality the syntactic rules
+do not decide, such as a DL-safe rule, stays in every module.
+
+A module is never cut short, because a part of one loses entailments silently. A module
+of more than `maxAxioms` axioms, 10,000 by default and at most 100,000, is refused with
+`400`, and one that passes the memory budget with `507`. `unknown` lists the seed's
+entities that the ontology does not mention. `unmapped` counts the triples that map to no
+axiom, whose meaning no module holds. A caller sees a module of the graphs its grants
+allow, and a caller whose grants limit endpoints needs the `query` endpoint.
+
+```json
+{ "dataset": "go", "commit": 4, "graphs": ["default"], "mode": "lenient", "kind": "bot",
+  "axioms": [{ "type": "SubClassOf", "ofn": "SubClassOf(:Nucleus :Organelle)", "axiom": {} }],
+  "logicalAxioms": 1, "ontologyAxioms": 2,
+  "signature": ["http://ex.org/Nucleus", "http://ex.org/Organelle"],
+  "unknown": [], "unmapped": 0 }
+```
+
+The library answers a module with `Ontologies::module`, and `Ontologies::evaluate_slices`
+measures how many entailments over a seed each slice of an ontology keeps. The bindings
+and MCP have no module operation.
+
+The library's `sparkles::handles::ontology::wire::call` answers the other operations
 in the same JSON forms, and the bindings call it. Python's `Dataset.ontology` has
 `summary`, `axioms`, `entities`, `entity`, `search`, `hierarchy`, `term`, `check`,
 `edit`, `remove_entity`, `diff`, `classify`, `parse` and `dl_query`, with the members as keyword arguments and `as_` for

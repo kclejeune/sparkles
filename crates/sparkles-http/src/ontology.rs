@@ -5,7 +5,8 @@
 //! `POST /$/ontology/{ds}/check`, edits `POST /$/ontology/{ds}/axioms` and the diff of
 //! the axioms of two commits `GET /$/ontology/{ds}/diff`, the OWL 2 EL
 //! classification `POST /$/ontology/{ds}/classify` (spec F24), the entity search
-//! `GET /$/ontology/{ds}/search` (item 616), and the Manchester reader
+//! `GET /$/ontology/{ds}/search` (item 616), the locality modules
+//! `POST /$/ontology/{ds}/module` (item 1731), and the Manchester reader
 //! `POST /$/ontology/{ds}/parse` and DL queries `POST /$/ontology/{ds}/dl-query`
 //! (spec U12). The library
 //! reads, checks and edits (`sparkles::handles::ontology`); these handlers parse the
@@ -1101,6 +1102,48 @@ pub(super) async fn dl_query(
             &handle.vocabulary(&out.opened),
             limit,
         );
+        Ok(with_commit(Json(body).into_response(), &ds, seq))
+    })
+    .await
+}
+
+/// `POST /$/ontology/{ds}/module`: the locality module of the entities `seed` names
+/// (spec F24). `kind` is `star` (the default), `bot` or `top`, `assertions` false reads
+/// the terminology alone, `annotations` adds the annotation assertions about the module's
+/// entities, and a module of more than `maxAxioms` axioms is refused rather than cut.
+pub(super) async fn module(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    bytes: Bytes,
+) -> ApiResult {
+    let ds = dataset(&st, &name)?;
+    let params = Params::from_query(&uri);
+    let o = body_object(
+        &bytes,
+        &[
+            "graph",
+            "imports",
+            "mode",
+            "seed",
+            "kind",
+            "assertions",
+            "annotations",
+            "maxAxioms",
+        ],
+    )?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
+    let m = onto::wire::module_request_of(&o).map_err(ontology_error)?;
+    let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    // a client that goes away stops the extraction
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    opts.cancel = Some(cancel);
+    blocking(move || {
+        let handle = ds.dataset.ontology();
+        let out = handle.module(&req, &m, &opts).map_err(ontology_error)?;
+        let seq = out.opened.snapshot.commit;
+        let body = onto::wire::module_body(&ds.name, &out, &req, &renderer(&ds));
         Ok(with_commit(Json(body).into_response(), &ds, seq))
     })
     .await

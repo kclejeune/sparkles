@@ -871,8 +871,9 @@ them with lists, rankings and counts a single query answers. Exact links and the
 report access check still take precedence. Mock drafts exercise the prompt and
 dispatch. A new accuracy measurement requires a paired evaluation.
 
-Item 1731 proposes optional locality-based retrieval slices alongside the
-existing online GraphRAG and memory paths.
+Item 1731 delivered locality modules and an offline evaluation of retrieval slices, and
+keeps optional locality-based slices alongside the existing online GraphRAG and memory
+paths as its remaining scope.
 
 A build's ledger prices the prompt cache of an `anthropic` provider. An attempt whose
 body marks a cached prefix reserves its input bound at the write price of its TTL, 1.25

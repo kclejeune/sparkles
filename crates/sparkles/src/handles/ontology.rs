@@ -4101,6 +4101,7 @@ pub mod dl_query;
 pub mod file;
 pub mod head;
 pub mod kept;
+pub mod locality;
 pub mod metrics;
 pub mod refactor;
 pub mod search;

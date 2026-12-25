@@ -89,6 +89,7 @@ query uses full-text search.
 | Load and compact | The [storage guide](storage/README.md#storage-and-indexes) covers bulk loading and indexes. A load reports its [phase and predicted remaining time](API.md#load-progress). [Compaction](USAGE.md#automatic-compaction) runs in the background on a server and is opt-in for embedded stores. |
 | Convert JSON or tables | [Stored mappings](API.md#stored-mappings) convert source records to RDF, keep the spelling of JSON numbers and run as cancellable tasks. Function maps cover the SPARQL 1.1 functions. The [Mappings page](visualization/ontology-workbench.md#stored-mappings) edits, previews and runs them. |
 | Limit disk use | [Storage quotas](storage/README.md#dataset-storage-quotas) apply to a dataset and all its branches together. |
+| Extract an ontology module | A [locality module](reasoning/owl-classification.md#dl-query-and-robot-commands) holds the axioms that preserve every OWL 2 DL entailment over chosen terms, for reuse or for reasoning over a small part. |
 | Run ROBOT-style pipelines | [Command chains](reasoning/owl-classification.md#dl-query-and-robot-commands) read files, local stores or server datasets and can publish the result as one conditional edit. |
 
 New datasets store their indexes with

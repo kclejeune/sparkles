@@ -93,6 +93,7 @@ This page consolidates the current technical and operational boundaries across a
 
 - Forms support up to 500 targets with no separate SHACL heap cap, handle node-level `sh:or`/`sh:xone` subforms and blank graph names, and pair with combined SHACL and ShEx guard editing, while graph-reading target filters, blank-node lists, and complex nested paths remain excluded.
 - The ontology editor supports server IRI reservations on `main`, inferred frames beyond 256 axioms within server budgets, and up to 1,000 rows per frame part; renames skip triple terms and **Why?** may return no proof for classified parents.
+- Locality modules are available over HTTP, in the CLI and in Rust. Ask and GraphRAG do not ground on them, and the bindings and MCP have no module operation (item 1731).
 - Non-EL DL Queries copy the ontology in memory.
 - Thesaurus trees page large hierarchies and display cross-dataset mapping labels, while `skosxl:labelRelation` and multi-graph notes or members stay read-only.
 - Derived frames are read-only, while Browse renders structured OWL and collection fields alongside SKOS-XL summaries.

@@ -93,6 +93,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/ontology/{ds}/entity", &["GET", "DELETE"]),
     ("/$/ontology/{ds}/check", &["POST"]),
     ("/$/ontology/{ds}/classify", &["POST"]),
+    ("/$/ontology/{ds}/module", &["POST"]),
     ("/$/ontology/{ds}/parse", &["POST"]),
     ("/$/ontology/{ds}/dl-query", &["POST"]),
     ("/$/ontology/{ds}/diff", &["GET"]),
@@ -731,6 +732,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/ontology/{ds}/check"
         // a run that writes its taxonomy checks write in the handler
         | "/$/ontology/{ds}/classify"
+        | "/$/ontology/{ds}/module"
         | "/$/ontology/{ds}/parse"
         | "/$/ontology/{ds}/dl-query"
         | "/$/ontology/{ds}/diff"
@@ -999,6 +1001,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/$/ontology/{ds}"
         | "/$/ontology/{ds}/check"
         | "/$/ontology/{ds}/classify"
+        | "/$/ontology/{ds}/module"
         | "/$/ontology/{ds}/parse"
         | "/$/ontology/{ds}/dl-query"
         | "/$/ontology/{ds}/entities"

@@ -2542,6 +2542,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/module": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Extract a locality module
+         * @description Extracts the syntactic locality module of the entities that `seed` names. For any axiom whose entities all lie in the answer's `signature`, the module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics. A `bot` module keeps what the seed's entities are subsumed by, a `top` module keeps what they subsume, and a `star` module, the default, repeats both until neither removes an axiom and is contained in each. The module holds logical axioms and the declarations of its entities, and `annotations` adds the annotation assertions about them. It is cut from the asserted axioms, so a request for `inferences` is refused. A module of more than `maxAxioms` axioms is `400` rather than cut, and one that passes the memory budget is `507`. `unknown` lists the seed's entities that the ontology does not mention, and `unmapped` counts the triples that map to no axiom, whose meaning no module holds. A caller whose grants limit endpoints needs the `query` endpoint.
+         */
+        post: operations["extractOntologyModule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/parse": {
         parameters: EmptyParameters;
         get?: never;
@@ -26212,6 +26227,78 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    extractOntologyModule: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The ontology and the seed. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Add the annotation assertions, such as labels, about the module's entities. */
+                    annotations?: boolean;
+                    /** @description Read the assertions with the terminology (true by default). Without them the module preserves the entailments of the terminology alone. */
+                    assertions?: boolean;
+                    /** @description A graph IRI or `default`, or a list of them. */
+                    graph?: unknown;
+                    imports?: boolean;
+                    /**
+                     * @description The locality (`star` by default).
+                     * @enum {string}
+                     */
+                    kind?: "star" | "bot" | "top";
+                    /** @description The most axioms the module holds (10,000 by default). A larger module is refused. */
+                    maxAxioms?: number;
+                    /** @enum {string} */
+                    mode?: "lenient" | "strict";
+                    /** @description The IRIs of the classes, properties, individuals and datatypes whose entailments the module preserves, at most 10,000. */
+                    seed: string | string[];
+                };
+            };
+        };
+        responses: {
+            /** @description The module's axioms, each with its JSON form and renderings, the signature it covers and the counts. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        axioms?: Record<string, never>[];
+                        /** @enum {string} */
+                        kind?: "star" | "bot" | "top";
+                        /** @description The module's axioms that are neither declarations nor annotations. */
+                        logicalAxioms?: number;
+                        /** @description The ontology's logical axioms, declarations left out. */
+                        ontologyAxioms?: number;
+                        signature?: string[];
+                        unknown?: string[];
+                        unmapped?: number;
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

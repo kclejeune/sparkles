@@ -169,6 +169,9 @@ pub enum OntologyCmd {
     /// Evaluate a DL query class expression (Manchester syntax by default, functional-style
     /// or JSON) for equivalent classes, superclasses, subclasses and instances
     DlQuery(DlQueryArgs),
+    /// Extract the axioms that preserve every OWL 2 DL entailment over a set of entities,
+    /// or measure how many entailments slices of the ontology keep (--evaluate)
+    Module(ModuleArgs),
     /// Parse OWL 2 Manchester syntax against an ontology's vocabulary and prefixes
     Parse {
         /// The Manchester syntax text to parse
@@ -318,6 +321,45 @@ pub struct DlQueryArgs {
     /// text or json
     #[arg(long, default_value = "text")]
     pub format: String,
+}
+
+#[derive(Args)]
+pub struct ModuleArgs {
+    /// The IRI of a class, property, individual or datatype to preserve (repeatable)
+    #[arg(long, required = true, value_name = "IRI")]
+    pub seed: Vec<String>,
+    /// An ontology file to read without a database
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub at: Target,
+    #[command(flatten)]
+    pub read: Read,
+    /// The locality: star (the smallest module), bot or top
+    #[arg(long, default_value = "star")]
+    pub kind: String,
+    /// Read the terminology alone, not the assertions
+    #[arg(long)]
+    pub no_assertions: bool,
+    /// Also the annotation assertions, such as labels, about the module's entities
+    #[arg(long)]
+    pub annotations: bool,
+    /// Refuse a module of more axioms
+    #[arg(long, default_value_t = onto::locality::DEFAULT_MAX_AXIOMS)]
+    pub max_axioms: usize,
+    /// Classify the ontology and its slices, and report the entailments over the seed
+    /// that each keeps (a local database or --file)
+    #[arg(long)]
+    pub evaluate: bool,
+    /// With --evaluate, an ontology file with the slice of another retrieval strategy
+    #[arg(long, requires = "evaluate", value_name = "FILE")]
+    pub slice: Option<PathBuf>,
+    /// Stop after this many seconds (fractions allowed)
+    #[arg(long)]
+    pub timeout: Option<f64>,
+    /// ofn or json for a module, text or json with --evaluate
+    #[arg(long)]
+    pub format: Option<String>,
 }
 
 /// Where the ontology is: a database directory or a dataset on a server.
@@ -1047,6 +1089,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             };
             print_dl_query(&j, &format)
         }
+        OntologyCmd::Module(m) => module(m, opts),
         OntologyCmd::Parse {
             text,
             file,
@@ -1368,6 +1411,134 @@ pub(crate) fn finish_classify(
 pub(crate) fn finish_check(j: &J, format: &str) -> Result<bool> {
     print_check(j, format)?;
     Ok(j["conforms"].as_bool().unwrap_or(false))
+}
+
+/// `sparkles ontology module`: print a module, or the evaluation of the slices of a seed.
+fn module(m: ModuleArgs, opts: StoreOptions) -> Result<()> {
+    let text = if m.evaluate { "text" } else { "ofn" };
+    let format = m.format.as_deref().unwrap_or(text);
+    if ![text, "json"].contains(&format) {
+        bail!("unknown --format {format}: {text} or json");
+    }
+    if m.file.is_some() && (m.at.loc.is_some() || m.at.dataset.is_some()) {
+        bail!("read a --file or a dataset, not both");
+    }
+    let mut wire = serde_json::Map::new();
+    wire.insert("seed".into(), json!(m.seed));
+    wire.insert("kind".into(), json!(m.kind));
+    wire.insert("assertions".into(), json!(!m.no_assertions));
+    wire.insert("annotations".into(), json!(m.annotations));
+    wire.insert("maxAxioms".into(), json!(m.max_axioms));
+    let request = onto::wire::module_request_of(&wire)?;
+    let qopts = sparkles::sparql::QueryOptions {
+        timeout: checked_timeout(m.timeout)?,
+        ..Default::default()
+    };
+    let slice = m
+        .slice
+        .as_deref()
+        .map(|f| -> Result<Vec<Axiom>> {
+            let handle = load_file_dataset(f, m.read.iri_mode)?.ontology();
+            let opts = handle.anchored(&qopts)?;
+            Ok(handle
+                .open(&OntologyRequest::default(), &opts)?
+                .logical_axioms(&opts)?)
+        })
+        .transpose()?;
+    let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
+        let req = m.read.request()?;
+        let handle = ds.ontology();
+        Ok(if m.evaluate {
+            let e = handle.evaluate_slices(&req, &request.seed, slice.as_deref(), &qopts)?;
+            onto::wire::slices_body(name, &e, &req)
+        } else {
+            let out = handle.module(&req, &request, &qopts)?;
+            if format == "ofn" {
+                let header = owl::Header::default();
+                print!(
+                    "{}",
+                    owl::ofn::document(&renderer(ds), &header, &out.axioms)
+                );
+            }
+            onto::wire::module_body(name, &out, &req, &renderer(ds))
+        })
+    };
+    let j = if let Some(f) = &m.file {
+        let ds = load_file_dataset(f, m.read.iri_mode)?;
+        run_local(&ds, &f.display().to_string())?
+    } else if let Some(loc) = local(&m.at)? {
+        let ds = crate::cli::common::open_dataset(loc, opts)?;
+        run_local(&ds, &name_of(loc))?
+    } else {
+        if m.evaluate {
+            bail!("--evaluate reads a database (--loc) or a --file");
+        }
+        let mut body = m.read.body();
+        for (k, v) in wire {
+            body[k.as_str()] = v;
+        }
+        let mut path = "/module".to_string();
+        if let Some(t) = m.timeout {
+            path.push_str(&format!("?timeout={t}"));
+        }
+        let j = remote_post(&m.at, &path, &body)?;
+        if format == "ofn" {
+            println!("Ontology(");
+            for a in j["axioms"].as_array().into_iter().flatten() {
+                let axiom = owl::json::read_axiom(&a["axiom"])
+                    .map_err(|e| anyhow::anyhow!("the server's module: {e}"))?;
+                println!("{axiom}");
+            }
+            println!(")");
+        }
+        j
+    };
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&j)?);
+    } else if m.evaluate {
+        println!(
+            "{} entailments over {} entities",
+            j["entailments"],
+            request.seed.len()
+        );
+        for s in j["slices"].as_array().into_iter().flatten() {
+            println!(
+                "{}: {} axioms, {} entailments kept, {} lost",
+                s["name"].as_str().unwrap_or(""),
+                s["axioms"],
+                s["kept"],
+                s["lost"]
+            );
+            for x in s["missing"].as_array().into_iter().flatten() {
+                println!("  - {}", x.as_str().unwrap_or(""));
+            }
+        }
+        if j["complete"] != J::Bool(true) {
+            eprintln!(
+                "the classification of the ontology is incomplete, so it can miss entailments that no slice is charged for"
+            );
+        }
+    } else {
+        eprintln!(
+            "{} of {} logical axioms ({} module)",
+            j["logicalAxioms"],
+            j["ontologyAxioms"],
+            j["kind"].as_str().unwrap_or("")
+        );
+        for u in j["unknown"].as_array().into_iter().flatten() {
+            eprintln!(
+                "the ontology does not mention <{}>",
+                u.as_str().unwrap_or("")
+            );
+        }
+        if j["unmapped"].as_u64().unwrap_or(0) > 0 {
+            eprintln!(
+                "{} triples map to no axiom, and no module holds their meaning",
+                j["unmapped"]
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The database directory, or `None` for a server; one of them is needed.
