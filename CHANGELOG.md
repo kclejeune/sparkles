@@ -73,6 +73,20 @@
 - Fixed `BranchDeleteOptions::release_holds`, which panicked in debug builds because the
   client's operation table did not list its parameter.
 
+### Load progress and predicted time remaining
+
+- `sparkles load` shows a progress bar on a terminal with the phase, the number of quads
+  and the predicted remaining time, and prints occasional lines when standard error is not
+  a terminal. The new `--quiet` flag turns this off. On a terminal and with `--quiet`, the
+  loader's own informational messages are hidden unless `RUST_LOG` asks for them.
+- Graph Store writes and uploads that load for more than one second appear in `/$/tasks` as
+  `load` tasks. Tasks have the new optional fields `phase` and `estimatedRemainingMs`.
+- The web console shows the percentage, the phase and the predicted remaining time of an
+  upload while the server loads it, and in its task lists.
+- Added `WriteOptions::load_progress`, `task::LoadObserver`, `Store::load_with_control` and
+  `Dataset::load_sources_with_control` to the Rust API. Code that builds `WriteOptions` with
+  every field named must set the new field.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node
