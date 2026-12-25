@@ -70,6 +70,7 @@ mod registeredagg;
 mod registeredcall;
 pub mod results;
 mod sample;
+pub mod seed;
 #[doc(hidden)]
 pub mod sortkey;
 pub mod spatialsearch;
@@ -228,6 +229,11 @@ pub struct QueryOptions {
     /// List bindings (stored query list parameters): each entry becomes a `VALUES`
     /// block joined at the top of the WHERE clause during planning.
     pub list_bindings: Vec<(String, Vec<Term>)>,
+    /// Node ids that an earlier query of the same request read on the same snapshot, for
+    /// the placeholder of this query's pattern (see [`seed`]). Not available together
+    /// with query-time reasoning or RDFS on read, whose rewrites read the terms.
+    #[doc(hidden)]
+    pub seed: Option<Arc<seed::Seed>>,
     /// prefixes made available to the query (Fuseki doesn't do this; the CLI does)
     pub prefixes: Vec<(String, String)>,
     /// Executor optimizations in effect (all on by default; see [`Optimizations`]).
@@ -1454,6 +1460,15 @@ fn make_ctx_input_policy(
     ctx.service_cache_mgmt = opts.service_cache_mgmt;
     ctx.local_endpoints = opts.local_endpoints.clone();
     ctx.service_depth = opts.service_depth;
+    if let Some(seed) = &opts.seed {
+        if opts.reasoning.is_some() || opts.rdfs.is_some() {
+            return Err(Error::invalid(
+                "a seeded query does not run with reasoning on read",
+            ));
+        }
+        seed.check(&ctx.snap)?;
+        ctx.seed = Some(seed.clone());
+    }
     if let Some(o) = opts.optimizations {
         ctx.opt = o;
     }

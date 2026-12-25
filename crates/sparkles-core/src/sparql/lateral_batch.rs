@@ -168,31 +168,54 @@ fn path_zero_length(p: &PropertyPathExpression) -> bool {
     }
 }
 
-fn requires_substitution(e: &Expression) -> bool {
-    use Expression as E;
-    match e {
-        // NOW is stable within a query, but keep time-dependent expressions out
-        // of reusable templates along with nested substitutions.
-        E::Exists(_) | E::FunctionCall(spargebra::algebra::Function::Now, _) => true,
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => requires_substitution(a) || requires_substitution(b),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => requires_substitution(a),
-        E::In(a, l) => requires_substitution(a) || l.iter().any(requires_substitution),
-        E::If(a, b, c) => {
-            requires_substitution(a) || requires_substitution(b) || requires_substitution(c)
+/// Which nested `EXISTS` a batched body may keep. One inside the body reads its row, so a
+/// pattern without a key variable has the same solutions whether the keys were
+/// substituted or joined. The graph variable of an ambient `GRAPH ?g` is a key that a
+/// pattern reads without naming it.
+struct Nested<'a> {
+    ctx: &'a Ctx,
+    /// `None` refuses every nested `EXISTS`
+    keys: Option<&'a FxHashSet<VarId>>,
+}
+
+impl Nested<'_> {
+    const fn none(ctx: &Ctx) -> Nested<'_> {
+        Nested { ctx, keys: None }
+    }
+
+    fn requires_substitution(&self, e: &Expression) -> bool {
+        use Expression as E;
+        let any = |l: &[Expression]| l.iter().any(|e| self.requires_substitution(e));
+        match e {
+            E::Exists(p) => self
+                .keys
+                .is_none_or(|keys| pattern_mentions_any_var(self.ctx, p, keys)),
+            // NOW is stable within a query, but keep time-dependent expressions out
+            // of reusable templates along with nested substitutions.
+            E::FunctionCall(spargebra::algebra::Function::Now, _) => true,
+            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => self.requires_substitution(a) || self.requires_substitution(b),
+            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => self.requires_substitution(a),
+            E::In(a, l) => self.requires_substitution(a) || any(l),
+            E::If(a, b, c) => [a, b, c].into_iter().any(|e| self.requires_substitution(e)),
+            E::FunctionCall(_, l) | E::Coalesce(l) => any(l),
         }
-        E::FunctionCall(_, l) | E::Coalesce(l) => l.iter().any(requires_substitution),
+    }
+
+    /// Whether `e` has one value per row however the keys were bound.
+    fn admits(&self, e: &Expression) -> bool {
+        super::exists::pure(e) && !self.requires_substitution(e)
     }
 }
 
@@ -233,7 +256,7 @@ fn simple_graph_inner(ctx: &Ctx, inner: &GraphPattern, gv_name: &str) -> bool {
             }
             GraphPattern::Join { left, right } => plain(ctx, left) && plain(ctx, right),
             GraphPattern::Filter { inner, expr } => {
-                plain(ctx, inner) && super::exists::pure(expr) && !requires_substitution(expr)
+                plain(ctx, inner) && Nested::none(ctx).admits(expr)
             }
             _ => false,
         }
@@ -252,6 +275,7 @@ struct BodyCheck {
 
 fn check_body(
     ctx: &Ctx,
+    nested: &Nested<'_>,
     gp: &GraphPattern,
     cur_graph_is_var: bool,
     active_key_set: &FxHashSet<VarId>,
@@ -297,12 +321,20 @@ fn check_body(
             }
         }
         GP::Join { left, right } => {
-            let l = check_body(ctx, left, cur_graph_is_var, active_key_set, outer_const_set);
+            let l = check_body(
+                ctx,
+                nested,
+                left,
+                cur_graph_is_var,
+                active_key_set,
+                outer_const_set,
+            );
             if !l.admitted {
                 return REJECT;
             }
             let r = check_body(
                 ctx,
+                nested,
                 right,
                 cur_graph_is_var,
                 active_key_set,
@@ -317,11 +349,12 @@ fn check_body(
             }
         }
         GP::Filter { expr, inner } => {
-            if !super::exists::pure(expr) || requires_substitution(expr) {
+            if !nested.admits(expr) {
                 return REJECT;
             }
             check_body(
                 ctx,
+                nested,
                 inner,
                 cur_graph_is_var,
                 active_key_set,
@@ -333,7 +366,7 @@ fn check_body(
             variable,
             expression,
         } => {
-            if !super::exists::pure(expression) || requires_substitution(expression) {
+            if !nested.admits(expression) {
                 return REJECT;
             }
             let v = ctx.var(variable.as_str());
@@ -342,6 +375,7 @@ fn check_body(
             }
             check_body(
                 ctx,
+                nested,
                 inner,
                 cur_graph_is_var,
                 active_key_set,
@@ -357,25 +391,25 @@ fn check_body(
                 return REJECT;
             }
             if let Some(e) = expression
-                && (!super::exists::pure(e) || requires_substitution(e))
+                && !nested.admits(e)
             {
                 return REJECT;
             }
-            let l = check_body(ctx, left, false, active_key_set, outer_const_set);
+            let l = check_body(ctx, nested, left, false, active_key_set, outer_const_set);
             if !l.admitted {
                 return REJECT;
             }
-            let r = check_body(ctx, right, false, active_key_set, outer_const_set);
+            let r = check_body(ctx, nested, right, false, active_key_set, outer_const_set);
             if !r.admitted {
                 return REJECT;
             }
-            // Guard against injecting `K` into an uncorrelated OPTIONAL right side
-            // (which would turn `right` into `K × right`).
+            // An OPTIONAL that names no key joins the row of its left side only, and
+            // the planner leaves `K` out of it. `EXISTS` bodies keep the narrower rule.
             let right_touches_key = pattern_mentions_any_var(ctx, right, active_key_set)
                 || expression
                     .as_ref()
                     .is_some_and(|e| expr_mentions_any_var(ctx, e, active_key_set));
-            if !right_touches_key {
+            if !right_touches_key && nested.keys.is_none() {
                 return REJECT;
             }
             BodyCheck {
@@ -387,11 +421,11 @@ fn check_body(
             if cur_graph_is_var {
                 return REJECT;
             }
-            let l = check_body(ctx, left, false, active_key_set, outer_const_set);
+            let l = check_body(ctx, nested, left, false, active_key_set, outer_const_set);
             if !l.admitted {
                 return REJECT;
             }
-            let r = check_body(ctx, right, false, active_key_set, outer_const_set);
+            let r = check_body(ctx, nested, right, false, active_key_set, outer_const_set);
             if !r.admitted {
                 return REJECT;
             }
@@ -407,7 +441,8 @@ fn check_body(
         }
         GP::Graph { name, inner } => match name {
             NamedNodePattern::NamedNode(_) => {
-                let inner_chk = check_body(ctx, inner, false, active_key_set, outer_const_set);
+                let inner_chk =
+                    check_body(ctx, nested, inner, false, active_key_set, outer_const_set);
                 BodyCheck {
                     admitted: inner_chk.admitted,
                     binds_ambient_graph_var: false,
@@ -423,6 +458,39 @@ fn check_body(
                 }
             }
         },
+        // The keys are distinct and every one of them is a grouping variable, so joining
+        // them inside the group neither merges two keys nor repeats a solution. An
+        // aggregate that depends on the order of its input is left to the per-key path.
+        GP::Group {
+            inner,
+            variables,
+            aggregates,
+        } => {
+            use spargebra::algebra::{AggregateExpression as A, AggregateFunction as F};
+            let grouped: FxHashSet<VarId> = variables.iter().map(|v| ctx.var(v.as_str())).collect();
+            let plain = |(v, a): &(spargebra::term::Variable, A)| {
+                let v = ctx.var(v.as_str());
+                !active_key_set.contains(&v)
+                    && !outer_const_set.contains(&v)
+                    && match a {
+                        A::CountSolutions { .. } => true,
+                        A::FunctionCall {
+                            name: F::Min | F::Max | F::Count,
+                            expr,
+                            ..
+                        } => nested.admits(expr),
+                        _ => false,
+                    }
+            };
+            if cur_graph_is_var
+                || nested.keys.is_none()
+                || !active_key_set.iter().all(|k| grouped.contains(k))
+                || !aggregates.iter().all(plain)
+            {
+                return REJECT;
+            }
+            check_body(ctx, nested, inner, false, active_key_set, outer_const_set)
+        }
         _ => REJECT,
     }
 }
@@ -500,7 +568,7 @@ fn analyze_lateral<'a>(ctx: &Ctx, spec: &'a LateralSpec) -> Option<LateralShape<
             let e = match oe {
                 OrderExpression::Asc(e) | OrderExpression::Desc(e) => e,
             };
-            if !super::exists::pure(e) || requires_substitution(e) {
+            if !Nested::none(ctx).admits(e) {
                 return None;
             }
         }
@@ -556,7 +624,18 @@ fn analyze_lateral<'a>(ctx: &Ctx, spec: &'a LateralSpec) -> Option<LateralShape<
     let outer_const_set: FxHashSet<VarId> = spec.outer.iter().map(|&(v, _)| v).collect();
 
     let ambient_is_var = matches!(spec.graph, ActiveGraph::Var(_));
-    let chk = check_body(ctx, body, ambient_is_var, &active_key_set, &outer_const_set);
+    let nested = Nested {
+        ctx,
+        keys: (!ambient_is_var).then_some(&active_key_set),
+    };
+    let chk = check_body(
+        ctx,
+        &nested,
+        body,
+        ambient_is_var,
+        &active_key_set,
+        &outer_const_set,
+    );
     if !chk.admitted {
         return None;
     }
@@ -1728,7 +1807,14 @@ fn eval_exists_batch<'a>(
         _ => None,
     };
 
-    let chk = check_body(ctx, spec.pattern(), ambient_is_var, &key_set, &bound_set);
+    let chk = check_body(
+        ctx,
+        &Nested::none(ctx),
+        spec.pattern(),
+        ambient_is_var,
+        &key_set,
+        &bound_set,
+    );
     if !chk.admitted || (graph_key.is_some() && !chk.binds_ambient_graph_var) {
         return Ok(None);
     }

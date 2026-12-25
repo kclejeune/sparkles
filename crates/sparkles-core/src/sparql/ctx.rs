@@ -1443,6 +1443,8 @@ pub struct Ctx {
     pub local_endpoints: Option<Arc<dyn super::LocalEndpoints>>,
     /// how many in-process SERVICE calls this query runs inside
     pub service_depth: u32,
+    /// the node ids of the query's seed placeholder (see [`super::seed`])
+    pub(super) seed: Option<Arc<super::seed::Seed>>,
     /// the dataset's named projections (see [`crate::algo::catalog`])
     pub algo_projections: Option<Arc<crate::algo::catalog::Catalog>>,
     /// the dataset's views, for `SERVICE view:read`
@@ -2123,6 +2125,7 @@ impl Ctx {
             service_cache_mgmt: false,
             local_endpoints: None,
             service_depth: 0,
+            seed: None,
             algo_projections: None,
             views: None,
             rdfs: None,

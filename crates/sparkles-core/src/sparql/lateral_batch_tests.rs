@@ -1162,3 +1162,87 @@ fn lateral_bnode_labels_are_local_to_each_duplicate_solution() {
     }
     assert_ne!(rows[0][0], rows[1][0]);
 }
+
+/// The shapes a per-parent window of a nested GraphQL field compiles to: an aggregate
+/// that is the order, optional values that name no key, and an `EXISTS` on the body's
+/// own row.
+#[test]
+fn lateral_topk_over_grouped_bodies() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for k in 0..12 {
+        ttl.push_str(&format!("ex:k{k} a ex:K .\n"));
+        for e in 0..(k * 3 % 11) {
+            let child = (k * 7 + e * 5) % 23;
+            ttl.push_str(&format!("ex:k{k} ex:to ex:c{child} .\n"));
+        }
+    }
+    for c in 0..23 {
+        for w in 0..(c % 4) {
+            ttl.push_str(&format!("ex:c{c} ex:w {} .\n", (c * 13 + w * 17) % 31));
+        }
+        if c % 3 == 0 {
+            ttl.push_str(&format!("ex:c{c} ex:flag true .\n"));
+        }
+    }
+    let s = store_ttl(&ttl);
+    let group = |filter: &str, agg: &str, order: &str| {
+        format!(
+            "SELECT ?k ?n ?m WHERE {{ ?k a ex:K . LATERAL {{ SELECT ?k ?n ({agg} AS ?m) \
+             WHERE {{ ?k ex:to ?n {filter} OPTIONAL {{ ?n ex:w ?w }} }} GROUP BY ?k ?n \
+             ORDER BY {order} ?n LIMIT 3 OFFSET 1 }} }} ORDER BY ?k {order} ?n"
+        )
+    };
+    for q in [
+        group("", "MIN(?w)", "?m"),
+        group("", "MAX(?w)", "DESC(?m)"),
+        group("FILTER EXISTS { ?n ex:flag true }", "MIN(?w)", "?m"),
+        group("FILTER NOT EXISTS { ?n ex:flag true }", "COUNT(?w)", "?m"),
+        group(". ?n ex:w ?x FILTER(?x > 5)", "MIN(?w)", "?m"),
+    ] {
+        let (rows, batched, per_key) = assert_lateral_differential(&s, &q, true, true);
+        assert!(!rows.is_empty(), "{q}");
+        assert_eq!(batched, 1, "one plan for every parent: {q}");
+        assert!(per_key > 5, "{q}");
+    }
+    // a key inside the EXISTS, a key that is not grouped, and an aggregate that reads
+    // the order of its input keep the per-key path
+    for q in [
+        group(
+            "FILTER EXISTS { ?k ex:to ?x . ?x ex:flag true }",
+            "MIN(?w)",
+            "?m",
+        ),
+        group("", "GROUP_CONCAT(?w)", ""),
+        "SELECT ?k ?n ?m WHERE { ?k a ex:K . LATERAL { SELECT ?n (MIN(?w) AS ?m) \
+         WHERE { ?k ex:to ?n . ?n ex:w ?w } GROUP BY ?n ORDER BY ?m ?n LIMIT 2 } }"
+            .to_string(),
+    ] {
+        assert_lateral_differential(&s, &q, false, false);
+    }
+}
+
+#[test]
+fn optional_without_a_key_is_not_multiplied_by_the_keys() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for k in 0..200 {
+        ttl.push_str(&format!("ex:k{k} a ex:K ; ex:to ex:c{} .\n", k % 50));
+    }
+    for c in 0..50 {
+        ttl.push_str(&format!("ex:c{c} ex:w {c} .\n"));
+    }
+    let s = store_ttl(&ttl);
+    let q = "SELECT ?k ?n ?w WHERE { ?k a ex:K . LATERAL { SELECT ?k ?n ?w WHERE { \
+             ?k ex:to ?n OPTIONAL { ?n ex:w ?w } } ORDER BY ?w LIMIT 2 } }";
+    assert_lateral_differential(&s, q, false, true);
+    let opts = QueryOptions {
+        // 200 keys joined with 50 values would be 10,000 rows
+        max_rows_produced: Some(5_000),
+        ..opts_default()
+    };
+    assert_eq!(
+        query(s.snapshot(), &format!("{PREFIXES}{q}"), &opts)
+            .unwrap()
+            .len(),
+        200
+    );
+}

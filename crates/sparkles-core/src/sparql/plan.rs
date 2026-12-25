@@ -1105,6 +1105,24 @@ struct PathItem {
     _held: Option<Reservation>,
 }
 
+/// Whether an OPTIONAL's pattern or expression mentions one of `vars`.
+fn mentions_any(
+    ctx: &Ctx,
+    pattern: &GraphPattern,
+    expression: Option<&Expression>,
+    vars: &[VarId],
+) -> bool {
+    let mut names = Vec::new();
+    collect_pattern_vars(pattern, &mut names);
+    if let Some(e) = expression {
+        let _ = try_visit_expr_vars(e, &mut |name| {
+            names.push(name.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+    names.iter().any(|n| vars.contains(&ctx.var(n)))
+}
+
 pub(super) const FILTER_SELECTIVITY: f64 = 0.3;
 /// Marker description for a `Kind::Values` leaf injected via
 /// [`Planner::plan_with_input_table`], allowing the compiled plan to be reused across
@@ -2108,7 +2126,17 @@ impl<'a> Planner<'a> {
                 let (push, top, _push_list) =
                     self.split_filters(filters, |v| certain.contains(v))?;
                 let mut l = self.plan(left, g, push)?;
-                let mut r = self.plan(right, g, Vec::new())?;
+                // An OPTIONAL that names no variable of the input table joins the rows
+                // of the left side, which the table restricts already. Joining the
+                // table here too would multiply the right side by it.
+                let apart = self
+                    .input_table
+                    .take_if(|t| !mentions_any(self.ctx, right, expression.as_ref(), &t.vars));
+                let r = self.plan(right, g, Vec::new());
+                if apart.is_some() {
+                    self.input_table = apart;
+                }
+                let mut r = r?;
                 let mut expr = expression
                     .as_ref()
                     .map(|e| self.compile_in_branch(e, g))
@@ -2401,6 +2429,12 @@ impl<'a> Planner<'a> {
                 let native = self
                     .view_patterns
                     .is_some_and(|patterns| patterns.contains(gp));
+                if bindings.is_empty()
+                    && let Some(seed) = &self.ctx.seed
+                    && let Some(leaf) = seed.leaf(self.ctx, variables)?
+                {
+                    return self.apply_filters(leaf, filters);
+                }
                 if self.branch_payload.borrow().is_some() {
                     let values = self.checked_values(variables, bindings, native)?;
                     return self.apply_filters(values, filters);
