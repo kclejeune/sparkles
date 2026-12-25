@@ -18935,7 +18935,8 @@ their owners or entities.
 ### Watches
 
 A [watch](specs/U12-ontology-workbench/SPEC.md#watches) tells its owner about commits
-that change an entity or its asserted subtree in one graph of one branch.
+that change an entity, its asserted subtree or its inferred one, in one graph of one
+branch.
 A watch can belong to a configured user, an OIDC or proxy account, or the owner
 of a minted token.
 Anonymous callers and static tokens cannot watch. Without auth, watches belong to
@@ -18946,7 +18947,7 @@ limited to one dataset therefore sees nothing of another.
 | Method | Path | Effect |
 |---|---|---|
 | GET | `/$/watches` | The caller's watches with `unread` for each and in all, and `mail`, which says whether matches are also mailed to the caller and where. `dataset`, `entity` and `graph` (`default` for the default graph) filter them. |
-| POST | `/$/watches` | `{dataset, branch?, graph?, entity, scope?, depth?}` makes a watch, `201`, or answers the same watch with `200`. `scope` is `entity` or `subtree`, and `depth` limits a subtree to that many levels below the entity. |
+| POST | `/$/watches` | `{dataset, branch?, graph?, entity, scope?, depth?, mailOwn?}` makes a watch, `201`, or answers the same watch with `200` after setting `mailOwn` when it is given. `scope` is `entity`, `subtree` or `inferred`, and `depth` limits the last two to that many levels below the entity. |
 | DELETE | `/$/watches/{id}` | Removes the watch, `204`. |
 | GET | `/$/watches/{id}/matches` | The matched commits, newest first, with `after`, `before` and `limit` (at most 200). |
 | POST | `/$/watches/{id}/seen` | `{commit}` marks the matches up to that commit as read. A lower value than the current mark is kept as it is. |
@@ -18957,8 +18958,28 @@ editor's History view. A `subtree` watch also matches a commit whose changes nam
 from which the entity is reachable upward through `rdfs:subClassOf`,
 `rdfs:subPropertyOf`, `skos:broader` or the inverse of `skos:narrower`, in the graph's
 asserted hierarchy before or after the commit. A class moved into or out of the subtree
-therefore matches, and so does one deleted from it. Imports and inferred hierarchy are
-not followed.
+therefore matches, and so does one deleted from it. Imports are not followed.
+
+An `inferred` watch follows the asserted subtree together with the
+[kept classification](#reading-a-kept-classification) of an ontology whose requested
+graphs include the watched one, so a class or property that a reasoner placed below the
+entity also matches. Equivalent names are at the same level, an unsatisfiable class is below nothing,
+and a match that needed the classification has `inferred: true`. The newest kept result
+in memory is used, whichever commit it classified. After a restart a result is read from
+disk when it classified the watched graph alone, with or without its imports. Without a
+result the watch follows the asserted subtree. Each commit is matched once, against the
+result kept at that time, so a commit that makes a reasoner place a class below the
+entity matches only when it also names a class that is already there. The scope needs
+access to every graph of the dataset without triple protections. An owner who loses that
+access is matched on the asserted subtree only, and the matches with `inferred` are
+withheld.
+
+A watch matches only the changes that its owner's triple protections show. A hidden change
+does not match, and a hidden hierarchy triple does not extend a subtree. The protections
+must decide a triple by its predicate and graph alone, which is also what the
+[change feed](#change-feed) needs. A match is listed, counted and mailed while the reader's
+protections hide nothing in the graph or exactly what they hid when the match was made.
+Other matches are withheld, since they may tell of a hidden change.
 
 A match has `commit`, `time`, `author`, `members` (at most 20 of the IRIs the commit
 named, in IRI order), `count`, `exact`, and `own` when the caller made the commit. A
@@ -18968,7 +18989,8 @@ with `summary: true` and no members. `partial` says that an ancestor walk stoppe
 a bulk load, or a stretch of history that is no longer readable, which may or may not
 change the entity. A watch keeps its 200 newest matches and then shows `overflow`. A
 graph with more than 2,000,000 hierarchy edges is not followed, and its subtree watches
-show `truncated` and match only the entity.
+show `truncated` and match only the entity and, for an `inferred` watch, what the kept
+classification places below it.
 
 The bounds are the `watches` member of the `notifications` kind: `maxAncestors`
 (default 10,000), `largeCommit` (default 1,000), `identityMaxAgeDays` (default 30) and
@@ -18981,8 +19003,9 @@ routes cannot then name it. The routes never carry a watch, and `entity.changed`
 window of `batchSecs`, and at its close one `entity.changed` message per channel goes to
 the owner's verified address, listing each watch with its entity, scope, branch, graph
 and up to 20 commits with their time, author, message and members. The owner's own
-commits are listed in the UI but not mailed, and so are the matches of one window past
-the first 1,000.
+commits are listed in the UI and are mailed only for a watch with `mailOwn`, which is
+`false` for a new watch. The matches of one window past the first 1,000 are listed but not
+mailed.
 
 The address of a configured user is the `email` member of its `[[users]]` entry. The
 address of an OIDC account is the `email` claim of its sign-in when `email_verified` is
@@ -19007,18 +19030,22 @@ notification metrics. It uses the channel's queue share, retries and timeout, an
 restart loses a window that has not closed, while the matches stay in the UI.
 
 A watch is refused with `403` when the caller cannot read the graph, with `409` and
-`watch-unsupported-protections` while triple protections limit what the caller reads in
-the dataset, and with `409` and `watch-limit` past 200 watches of one owner or 20,000 in
-all. A watch of an owner who no longer exists, is no longer admitted or can no longer read
-the graph matches nothing. A renamed branch keeps its watches under its new name, and the
-watches of a deleted branch or dataset are removed. A branch made again under an old name
-is another branch.
+`watch-unsupported-protections` while what the caller reads in the dataset depends on its
+data, and with `409` and `watch-limit` past 200 watches of one owner or 20,000 in all.
+Protections of classes or patterns depend on the data, and so does a view without access
+to every graph once the dataset projects reviewed claims into a graph it reads. An
+`inferred` watch without the access it needs is refused with `409` and
+`watch-unsupported-scope`. A watch of an owner who no longer exists, is no longer admitted
+or can no longer follow the graph matches nothing. A renamed branch keeps its watches
+under its new name, and the watches of a deleted branch or dataset are removed. A branch
+made again under an old name is another branch.
 
 Watches and their matches are kept in `<dataDir>/watches.json`, outside every dataset,
-with mode 0600. The file is format 2 while a client certificate owns a watch, and format 1
-otherwise. A file that a newer release wrote, one without its `format` member, or one
-that does not parse, is left as it is, and the routes answer `503` with
-`watches-unavailable` until it is fixed. A watch whose graph the caller can no longer read
+with mode 0600. The file is format 3 while a watch has the scope `inferred`, has `mailOwn`
+or holds a match made under triple protections. Otherwise it is format 2 while a client
+certificate owns a watch, and format 1 without one. A file that a newer release wrote,
+one without its `format` member, or one that does not parse, is left as it is, and the
+routes answer `503` with `watches-unavailable` until it is fixed. A watch whose graph the caller can no longer read
 on its branch's current name answers `403` with `watch-access-lost` to every route that
 names it, including `DELETE`.
 

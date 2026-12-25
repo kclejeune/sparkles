@@ -35,8 +35,8 @@ added **Diff** edges; the timing bar splits indexing, saturation and taxonomy.
   expressions ([OWL guide](../reasoning/owl-classification.md#dl-query-and-robot-commands)).
 - **Collaboration:** frame edits support axiom-level merge (`merge: true`), presence
   badges, SSE deltas, entity history in pages of 200 commits with single-commit revert,
-  W3C Web Annotation threads (up to 1,000 items), subtree watches and **Approve** /
-  **Merge** change requests.
+  W3C Web Annotation threads (up to 1,000 items), watches on asserted or inferred
+  subtrees and **Approve** / **Merge** change requests.
 - **Scale tools:** 1,000-entity bulk edits, 5,000-row ROBOT/DOSDP CSV patterns and
   `owl:imports` closure trees.
 

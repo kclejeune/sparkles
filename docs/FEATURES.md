@@ -185,6 +185,7 @@ opens any of them.
 | Explore relationships and places | [Explore](visualization/explore-and-query.md#explore) draws graphs and facets, and [maps](visualization/explore-and-query.md#maps) draw locations. **Why?** explains a derived triple. |
 | Find the slow part of a query | The [plan profiler](USAGE.md#from-an-operator-to-its-patterns) marks the patterns behind an operator in the query and shows its estimates beside its measurements. |
 | Read and edit an ontology | The [ontology browser](visualization/ontology-workbench.md#ontology-browser) shows hierarchies, and the [ontology editor](visualization/ontology-workbench.md#ontology-editor) changes class axioms. |
+| Follow changes to an entity | A [watch](API.md#watches) lists the commits that change an entity, its asserted subtree or its inferred subtree. The owner can also receive them by email. |
 | Curate a thesaurus | The [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor) edits labels, hierarchies and mappings. |
 | Review a proposal | A [change request](API.md#change-requests) collects a branch's changes and gate results. The [Review tab](visualization/ontology-workbench.md#ontology-review) compares classified revisions. |
 | Preview a release | The [release board](visualization/ui-tour.md#release-board) shows which stored answers a merge changes or a gate blocks, and compares vocabulary locks. |

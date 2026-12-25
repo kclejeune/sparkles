@@ -393,11 +393,12 @@ kept out of exports.
 
 ### Watches
 
-Item 619 adds watches. A watch belongs to an identity and names an entity IRI in one
-graph of one branch, alone or with its asserted subtree, with an optional depth for a
-subtree. The server keeps watches and their matched commits in `<dataDir>/watches.json`,
-outside every dataset, so they are neither committed nor exported. The routes are
-`/$/watches`, which [API: Watches](../../API.md#watches) describes.
+Item 619 adds watches. A watch belongs to an identity and names an entity IRI in one graph
+of one branch, alone, with its asserted subtree or with its inferred one, with an optional
+depth for a subtree. The server keeps watches and their matched commits in
+`<dataDir>/watches.json`, outside every dataset, so they are neither committed nor
+exported. The routes are `/$/watches`, which [API: Watches](../../API.md#watches)
+describes.
 
 These points settle what the candidate phase left open. The maintainer decided the
 first five.
@@ -415,10 +416,23 @@ first five.
   The hierarchy of each watched graph is kept in memory, about 100 bytes per edge, and
   is kept current from the commits, so the state before and after each commit is exact.
   This memory buys exact matching without reading past states.
-- A watch is refused while triple protections limit what its owner reads, because
-  History and the change feed do not support them.
-- Commits by the owner are listed and marked `own`. Watches made through a token belong
-  to the token's owner and outlive the token. A watch keeps 200 matches.
+- The scope `inferred` (item 806) climbs the asserted hierarchy joined with the class,
+  object property and data property hierarchies of the [kept
+  classification](../../API.md#reading-a-kept-classification). An edge of either is one
+  level and equivalent names share a level. The follower holds the newest kept result
+  while it reads a page of commits and copies nothing from it. It never classifies, and it
+  does not match a commit again when a newer result is kept, which item 1799 covers. Only
+  an owner who reads every graph without triple protections may use the scope, because the
+  kept classification has the same rule.
+- An owner's triple protections apply to the matching (item 807), as they apply to the
+  change feed. The watches whose owners see the same of a graph share one view of it, which
+  leaves out hidden changes and hidden hierarchy triples. A match records a digest of what
+  was hidden in the graph and is shown only to a reader who hides nothing there or exactly
+  that. An owner whom the change feed refuses, because protections of classes or patterns
+  or the support of projected claims decide what the owner reads, cannot watch.
+- Commits by the owner are listed and marked `own`. They are mailed only when the watch's
+  `mailOwn` is set (item 808). Watches made through a token belong to the token's owner
+  and outlive the token. A watch keeps 200 matches.
 - The bounds `maxAncestors`, `largeCommit`, `identityMaxAgeDays` and `batchSecs` are the
   `watches` member of the `notifications` kind.
 - Every route and every match is authorized again. The follower computes the owner's
@@ -431,32 +445,38 @@ first five.
 
 Mail goes through an email channel with `watchers: true`, as
 [C21](../C21-outbound-notifications.md#mail-to-the-owners-of-watches-item-619) records.
-The follower gathers each owner's new matches in a dataset, other than the owner's own,
-for `batchSecs`, and the delivery builds its message at each attempt from the watches
-and the owner's access as they are then. The address is the `email` of a configured
-user, an OIDC `email` claim with `email_verified`, or the header that `[proxy]
-verified_email_header` names. An OIDC or proxy owner is mailed only while its provider or
-proxy vouched for it within `identityMaxAgeDays`.
+The follower gathers each owner's new matches in a dataset, with the owner's own only
+where the watch asks for them, for `batchSecs`, and the delivery builds its message at
+each attempt from the watches and the owner's access as they are then. The address is the
+`email` of a configured user, an OIDC `email` claim with `email_verified` from the ID
+token or from UserInfo, the `email` of a Cloudflare Access assertion, or the header that
+`[proxy] verified_email_header` names. An OIDC or proxy owner is mailed only while its
+provider or proxy vouched for it within `identityMaxAgeDays`.
 
 The web UI has a **Watch** button in the entity frame of the Ontology editor, which
-watches the entity alone or with its subtree to an optional depth and lists the caller's
-watches on it with a way to stop each. The **Watches** page at `/ui/watches` lists every
-watch with its unread count, opens a watch's matched commits with links to each member's
-History view, marks a watch read and removes it, and says whether matches are also mailed
-and where. The top bar shows the unread count, read at most once a minute while the page
-is visible, and links to the page.
+watches the entity alone or with its asserted or inferred subtree to an optional depth. It
+lists the caller's watches on the entity with a way to stop each and, when mail reaches
+the caller, to choose the mail of the caller's own commits. The **Watches** page at
+`/ui/watches` lists every watch with its unread count, opens a watch's matched commits
+with links to each member's History view, marks a watch read and removes it, and says
+whether matches are also mailed and where. The top bar shows the unread count, read at
+most once a minute while the page is visible, and links to the page.
 
 ![The Watches page with a subtree watch on Professor opened](../../images/watches.png)
 
-Tests in `crates/sparkles-http/src/runtime_tests/watches.rs` cover entity matches in the three
-positions, own commits, unread counts and marking read, a class moved into and out of a
-subtree between two runs of the follower, root changes, deletions, a depth limit, a
-summary entry for a large commit, a renamed and a deleted branch, graph grants, triple
-protections, an owner who no longer exists, a refused file, and a restart that keeps the
-matches and the cursor. They also cover a watch made from a head that the follower has
-passed, a dataset that drains after a rename, a graph and a first hierarchy edge that
-appear after the follower bound a generation, the follower's names of hierarchy nodes
-that came and went, and the mail cases that C21's Outcome lists. `ui/src/lib/watches.test.ts`,
+Tests in `crates/sparkles-http/src/runtime_tests/watches.rs` cover entity matches in the
+three positions, own commits, unread counts and marking read, a class moved into and out
+of a subtree between two runs of the follower, root changes, deletions, a depth limit, a
+summary entry for a large commit, a renamed and a deleted branch, graph grants, an owner
+who no longer exists, a refused file, and a restart that keeps the matches and the cursor.
+They also cover a watch made from a head that the follower has passed, a dataset that
+drains after a rename, a graph and a first hierarchy edge that appear after the follower
+bound a generation, the follower's names of hierarchy nodes that came and went, a
+protected owner who matches only visible changes and hierarchy triples, a match withheld
+from a reader who hides more, an inferred watch before and after a classification, and the
+mail cases that C21's Outcome lists. The tests of
+`crates/sparkles/src/handles/ontology/kept/hierarchy.rs` cover the hierarchy the follower
+reads from a kept result, including after a restart. `ui/src/lib/watches.test.ts`,
 `ui/tests/mock/watches.spec.ts` and `ui/tests/e2e/watches.spec.ts` cover the UI.
 
 ### Vocabulary governance

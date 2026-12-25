@@ -83,7 +83,8 @@ screenshot.
   issue scoped tokens, inspect replication lag and pause, resume, reseed, promote or
   demote replicas ([replication](../deploy/replication.md)).
 - **Settings and watches:** manage [model allowlists](../USAGE.md#changing-models-and-keys-at-runtime),
-  [notification channels](../deploy/monitoring.md) and ontology subtree watches.
+  [notification channels](../deploy/monitoring.md) and watches on
+  asserted or inferred ontology subtrees.
 
 ![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo.](../images/ui-demo-presets-loaded.png)
 

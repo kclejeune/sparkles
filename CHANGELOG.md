@@ -64,6 +64,24 @@
   `sparkles.projections` registers them in a DuckDB connection or writes Parquet files.
 - `--max-export-mb` also limits the body of a projection export.
 
+### Watches on entities
+
+- A watch can have the scope `inferred`, which adds to the asserted subtree what the kept
+  classification of the graph places below the entity. It needs access to the whole dataset
+  without triple protections. Matches that needed the classification have `inferred: true`.
+- A caller whose triple protections name only predicates and graphs can now watch. The
+  watch matches the changes those protections show, and matches made while more was shown
+  are withheld. Protections of classes or patterns are still refused with
+  `watch-unsupported-protections`.
+- A caller who does not read every graph can no longer follow a dataset that projects
+  reviewed claims into a graph the caller reads, as the change feed already refused.
+- Added `mailOwn` to a watch, which also mails the matches of the owner's own commits. It is
+  off by default. Making the same watch again with `mailOwn` changes it.
+- The address of a watch's owner is also taken from the `email` of a Cloudflare Access
+  assertion, and from the OIDC UserInfo endpoint when the ID token has no `email`.
+- **Format.** `watches.json` is written as format 3 while a watch uses `inferred` or
+  `mailOwn` or holds a match made under triple protections. Older releases refuse format 3.
+
 ### Internal errors
 
 - Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed
@@ -5242,6 +5260,9 @@ as a write, so a client built with a prebuilt `http_client` refuses it. Such a c
 
 The dataset settings routes can return the settings kind `backup`. Clients that match a
 closed set of kinds must accept it.
+
+A watch in the answers of the `/$/watches` routes can have the scope `inferred`. Clients that
+match a closed set of scopes must accept it.
 
 A fact in the answer of `POST /{ds}/recall` can have the review status `proposed`, which
 the OpenAPI document now lists. Clients that match a closed set of statuses must accept it.

@@ -230,7 +230,7 @@ registration even on colliding IDs), **Views** (up to 100-row WebSocket previews
 above 50,000 distinct or ordered rows), durable jobs, deliveries, reasoning imports,
 **RDFS on read**, combined SHACL/ShEx write guards, branch suites and gate overrides
 (head-pinned and invalidated if the candidate changes). Demo presets load starter queries;
-watches track ontology subtrees; server settings govern models and notifications.
+watches track asserted or inferred ontology subtrees; server settings govern models and notifications.
 
 ### Release board
 

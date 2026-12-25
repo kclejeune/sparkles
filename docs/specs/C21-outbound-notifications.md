@@ -770,14 +770,15 @@ These points differ from the design or settle what it left open.
 
 ### Mail to the owners of watches (item 619)
 
-The event `entity.changed` tells the owner of a watch on an entity about the commits
-that changed it, as §2's exception allows. An email channel takes `watchers: true`, and
-such a channel may have an empty `to`, which the routes then cannot name. The route keys
-`entity.changed` and `entity.*` are refused, so no route, `*` included, carries the
-event. The watch follower hands each new match that the owner did not make to a batch per
-owner and dataset, and the window of `watches.batchSecs` closes the batch. A closed
-batch is queued once on each email channel with `watchers`, in that channel's queue and
-share and with the kind's `delivery`, next to the envelope deliveries of the routes. The
+The event `entity.changed` tells the owner of a watch on an entity about the commits that
+changed it, as §2's exception allows. An email channel takes `watchers: true`, and such a
+channel may have an empty `to`, which the routes then cannot name. The route keys
+`entity.changed` and `entity.*` are refused, so no route, `*` included, carries the event.
+The watch follower hands each new match, without the owner's own commits unless the watch
+has `mailOwn`, to a batch per owner and dataset, and the window of `watches.batchSecs`
+closes the batch. A closed batch is queued once on each email channel with `watchers`, in
+that channel's queue and share and with the kind's `delivery`, next to the envelope
+deliveries of the routes. The
 job holds only the owner, the dataset and the matched watch and commit references. Each
 attempt reads the settings and the watches again, and it builds the envelope from what
 the owner can still read, with the owner's current address in `to`. An attempt that has
@@ -788,7 +789,10 @@ watches with their entity, scope, branch, graph, `truncated`, up to 20 commits e
 count of the rest. The `link` is `/ui/watches`.
 
 The address is the `email` of a configured user, the OIDC `email` claim with
-`email_verified`, or the header that `[proxy] verified_email_header` names. The auth
+`email_verified`, the `email` of a Cloudflare Access assertion, or the header that
+`[proxy] verified_email_header` names. When an ID token has no `email` and the `email`
+scope was requested, the sign-in reads both claims from UserInfo. A failure of that read
+does not end the sign-in and leaves the owner's address as it was. The auth
 layer tells the watches each time a provider or proxy vouches for an OIDC or proxy
 identity, so a group taken away on any route reaches the follower's authorization and the
 next attempt at once, and the time of that vouching is checked against
@@ -802,10 +806,9 @@ send a batch through the test mail server to the owner alone while `*` routes to
 channel, and cover a removed watch, a user without an address, a proxy account whose
 address header is missing or malformed, an identity older than the bound, groups taken
 away by a request to another route, a revocation that cannot be saved, and the refused
-route keys. Cloudflare Access
-assertions give no address, and an OIDC provider that sends `email` only from UserInfo
-gives one only when the server reads UserInfo for the name or groups claim. Item 821
-covers both.
+route keys. They also cover a watch that mails its owner's own commits.
+`crates/sparkles-http/src/router_tests/auth/oidc.rs` covers an address read from UserInfo,
+and `idp.rs` beside it covers the address of an Access user and of a service token.
 
 ### Durable application delivery
 
