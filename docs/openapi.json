@@ -3201,6 +3201,52 @@
         ],
         "type": "object"
       },
+      "BackfillRequest": {
+        "additionalProperties": false,
+        "description": "The commits to validate. All readable commits before the record by default.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "every": {
+            "description": "Validate the last commit and every n-th one before it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "from": {
+            "description": "A commit number or selector.",
+            "oneOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "language": {
+            "enum": [
+              "shacl",
+              "shex"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "description": "A commit number or selector.",
+            "oneOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Backup": {
         "description": "A backup: the summary plus its manifest's files, blobs and upload statistics.",
         "externalDocs": {
@@ -17570,6 +17616,126 @@
           "dataset",
           "tasks",
           "capabilities"
+        ],
+        "type": "object"
+      },
+      "IntroducedRequest": {
+        "additionalProperties": false,
+        "description": "The results to search for: `keys`, or a `group`'s older results.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/ValidationGroup"
+          },
+          "keys": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "language": {
+            "enum": [
+              "shacl",
+              "shex"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "IntroducedResults": {
+        "description": "The commits that introduced results of the head.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "head": {
+            "type": "integer"
+          },
+          "language": {
+            "enum": [
+              "shacl",
+              "shex"
+            ],
+            "type": "string"
+          },
+          "more": {
+            "description": "The group has more older results than one search looks for.",
+            "type": "boolean"
+          },
+          "results": {
+            "items": {
+              "properties": {
+                "after": {
+                  "description": "The last commit seen without it, when `exact` is false.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "author": {
+                  "type": "string"
+                },
+                "commit": {
+                  "description": "The first commit seen with the result.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "exact": {
+                  "description": "`commit` introduced the result.",
+                  "type": "boolean"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "source": {
+                  "description": "`record`, `search`, or null when no readable commit answers.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "time": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "commit",
+                "exact",
+                "source"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "validations": {
+            "description": "The past states the search validated.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dataset",
+          "language",
+          "head",
+          "validations",
+          "more",
+          "results"
         ],
         "type": "object"
       },
@@ -36202,6 +36368,11 @@
             ],
             "type": "string"
           },
+          "record": {
+            "default": true,
+            "description": "Record the results each validated commit introduced and resolved.",
+            "type": "boolean"
+          },
           "reportLimit": {
             "type": "integer"
           },
@@ -36328,6 +36499,11 @@
             ],
             "type": "string"
           },
+          "record": {
+            "default": true,
+            "description": "Record the results each validated commit introduced and resolved.",
+            "type": "boolean"
+          },
           "reportLimit": {
             "type": "integer"
           },
@@ -36381,6 +36557,221 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "ValidationGroup": {
+        "description": "The shape, component and path that results are grouped by.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "component": {
+            "description": "The SHACL constraint component, or the kind of the first ShEx failure.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The result path, or the predicate of the first ShEx failure.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shape": {
+            "description": "The source shape. An anonymous property shape is named by the nearest named shape.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "shape",
+          "component"
+        ],
+        "type": "object"
+      },
+      "ValidationResults": {
+        "description": "The recorded results of a commit by group, with the commits that introduced them.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "bySeverity": {
+            "description": "Results by severity. ShEx failures count as violations.",
+            "properties": {
+              "info": {
+                "type": "integer"
+              },
+              "violation": {
+                "type": "integer"
+              },
+              "warning": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "violation",
+              "warning",
+              "info"
+            ],
+            "type": "object"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "conforms": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "groups": {
+            "items": {
+              "properties": {
+                "component": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                },
+                "introducedIn": {
+                  "description": "The latest 100 introducing commits with their results.",
+                  "items": {
+                    "properties": {
+                      "author": {
+                        "type": "string"
+                      },
+                      "commit": {
+                        "type": "integer"
+                      },
+                      "count": {
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "type": "string"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "time": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "commit",
+                      "count"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "introducedInOthers": {
+                  "description": "Results of earlier introducing commits.",
+                  "type": "integer"
+                },
+                "older": {
+                  "description": "Results older than the record.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "severity": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "shape",
+                "component",
+                "path",
+                "count",
+                "introducedIn",
+                "older"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "head": {
+            "type": "integer"
+          },
+          "language": {
+            "enum": [
+              "shacl",
+              "shex"
+            ],
+            "type": "string"
+          },
+          "origin": {
+            "description": "The first state of the record. Older results have no introducing commit.",
+            "type": "integer"
+          },
+          "results": {
+            "description": "With `focus` or a group.",
+            "items": {
+              "properties": {
+                "count": {
+                  "description": "How many results share the key.",
+                  "type": "integer"
+                },
+                "introducedIn": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "key": {
+                  "type": "string"
+                },
+                "result": {
+                  "description": "The result as in a SHACL or ShEx JSON report.",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "key",
+                "count",
+                "introducedIn",
+                "result"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "With `focus` or a group: the results that match.",
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "The state has too many results to follow, and the groups have counts only.",
+            "type": "boolean"
+          },
+          "validated": {
+            "description": "The validated commit that the results come from. Later commits up to `commit` did not touch a validated graph.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dataset",
+          "language",
+          "head",
+          "commit",
+          "validated",
+          "origin",
+          "conforms",
+          "bySeverity",
+          "truncated",
+          "groups"
+        ],
         "type": "object"
       },
       "ValidationStatus": {
@@ -36770,6 +37161,251 @@
           "truncated",
           "millis",
           "results"
+        ],
+        "type": "object"
+      },
+      "ValidationTimeline": {
+        "description": "The recorded commits of a range, oldest first.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "current": {
+            "description": "The record has the results of the head.",
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationTimelineEntry"
+            },
+            "type": "array"
+          },
+          "firstCommit": {
+            "description": "The first recorded or backfilled commit.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationGroup"
+            },
+            "type": "array"
+          },
+          "head": {
+            "type": "integer"
+          },
+          "language": {
+            "enum": [
+              "shacl",
+              "shex"
+            ],
+            "type": "string"
+          },
+          "more": {
+            "description": "The range has earlier entries than `limit` returns.",
+            "type": "boolean"
+          },
+          "recordedFrom": {
+            "description": "Where the record of the validated writes begins.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "dataset",
+          "language",
+          "head",
+          "current",
+          "firstCommit",
+          "recordedFrom",
+          "more",
+          "groups",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "ValidationTimelineEntry": {
+        "description": "What a validated commit introduced and resolved, or a gap in the record. `group` members are positions in the response's `groups`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "backfilled": {
+            "description": "Validated by a backfill.",
+            "type": "boolean"
+          },
+          "base": {
+            "description": "The recorded commit this one is compared with, when it is not the one before.",
+            "type": "integer"
+          },
+          "byGroup": {
+            "description": "The largest groups of that state, 200 at most.",
+            "items": {
+              "properties": {
+                "count": {
+                  "type": "integer"
+                },
+                "group": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "group",
+                "count"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "bySeverity": {
+            "description": "The results of the state after the commit.",
+            "properties": {
+              "info": {
+                "type": "integer"
+              },
+              "violation": {
+                "type": "integer"
+              },
+              "warning": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "violation",
+              "warning",
+              "info"
+            ],
+            "type": "object"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "conforms": {
+            "type": "boolean"
+          },
+          "gap": {
+            "description": "The commit was not validated, or its results were not recorded.",
+            "enum": [
+              "bypassed",
+              "unrecorded"
+            ],
+            "type": "string"
+          },
+          "introduced": {
+            "description": "With `keys=true`: the introduced results, 1,000 at most.",
+            "items": {
+              "properties": {
+                "group": {
+                  "type": "integer"
+                },
+                "key": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "group"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "introducedByGroup": {
+            "items": {
+              "properties": {
+                "count": {
+                  "type": "integer"
+                },
+                "group": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "group",
+                "count"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "introducedCount": {
+            "description": "Results the commit introduced. Null when they are not known.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "missedBefore": {
+            "description": "Commits before this one were not recorded.",
+            "type": "boolean"
+          },
+          "reconfigured": {
+            "description": "The validation configuration changed since the entry before.",
+            "type": "boolean"
+          },
+          "resolved": {
+            "description": "With `keys=true`: the resolved results, 1,000 at most.",
+            "items": {
+              "properties": {
+                "group": {
+                  "type": "integer"
+                },
+                "key": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "group"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "resolvedCount": {
+            "description": "Results the commit resolved. Null when they are not known.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start": {
+            "description": "The first state of the record.",
+            "type": "boolean"
+          },
+          "strategy": {
+            "enum": [
+              "full",
+              "incremental"
+            ],
+            "type": "string"
+          },
+          "time": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The record has counts and not every result of this commit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commit"
         ],
         "type": "object"
       },
@@ -72980,6 +73616,531 @@
           "Validation"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/validation/{ds}/backfill": {
+      "post": {
+        "description": "Validates readable commits before the first recorded one with the current configuration, in a task that can be cancelled, and adds them to the record. Needs admin on the dataset. Nothing to validate answers `409` with the code `nothing-to-backfill`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "operationId": "backfillValidation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackfillRequest"
+              }
+            }
+          },
+          "description": "The commits; empty for all of them.",
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Validate the commits before the record",
+        "tags": [
+          "Validation"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/validation/{ds}/introduced": {
+      "post": {
+        "description": "Answers from the record, and searches the readable commits before it for older results by validating their focus nodes. A search that needs more than 10 validations continues as a task whose `detail` is the answer. The keys are those of the timeline and the results.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "operationId": "findIntroducingCommits",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntroducedRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntroducedResults"
+                }
+              }
+            },
+            "description": "The introducing commits."
+          },
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Find the commits that introduced results",
+        "tags": [
+          "Validation"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/validation/{ds}/results": {
+      "get": {
+        "description": "The results of a recorded commit by shape, component and path, and the commits that introduced them, without validating. `focus` or one group's `shape`, `component` and `path` list the results themselves. `POST` takes the same parameters as a form. A commit that the record does not have answers `404` with the code `not-recorded`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "operationId": "getValidationResults",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The guard of combined validation. SHACL by default.",
+            "in": "query",
+            "name": "language",
+            "schema": {
+              "enum": [
+                "shacl",
+                "shex"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "description": "List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times.",
+            "in": "query",
+            "name": "focus",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            }
+          },
+          {
+            "description": "List the results of this shape.",
+            "in": "query",
+            "name": "shape",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "List the results of this constraint component or ShEx failure kind.",
+            "in": "query",
+            "name": "component",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "List the results of this path. Empty for the results without one.",
+            "in": "query",
+            "name": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most results listed: 100 for a group and 10,000 for focus nodes by default.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationResults"
+                }
+              }
+            },
+            "description": "The results."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the recorded results of a commit",
+        "tags": [
+          "Validation"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "post": {
+        "description": "The results of a recorded commit by shape, component and path, and the commits that introduced them, without validating. `focus` or one group's `shape`, `component` and `path` list the results themselves. `POST` takes the same parameters as a form. A commit that the record does not have answers `404` with the code `not-recorded`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "operationId": "queryValidationResults",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The guard of combined validation. SHACL by default.",
+            "in": "query",
+            "name": "language",
+            "schema": {
+              "enum": [
+                "shacl",
+                "shex"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "description": "List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times.",
+            "in": "query",
+            "name": "focus",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            }
+          },
+          {
+            "description": "List the results of this shape.",
+            "in": "query",
+            "name": "shape",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "List the results of this constraint component or ShEx failure kind.",
+            "in": "query",
+            "name": "component",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "List the results of this path. Empty for the results without one.",
+            "in": "query",
+            "name": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most results listed: 100 for a group and 10,000 for focus nodes by default.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "The parameters as a form.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationResults"
+                }
+              }
+            },
+            "description": "The results."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Read the recorded results of a commit",
+        "tags": [
+          "Validation"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/validation/{ds}/timeline": {
+      "get": {
+        "description": "The results that each validated commit introduced and resolved, with the counts after it. A range with more entries than `limit` returns the latest ones and `more: true`. Commits that bypassed validation, and those whose results were not recorded, are gaps. A caller whose access covers part of the dataset gets `403`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#data-quality-history"
+        },
+        "operationId": "getValidationTimeline",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The guard of combined validation. SHACL by default.",
+            "in": "query",
+            "name": "language",
+            "schema": {
+              "enum": [
+                "shacl",
+                "shex"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The first commit, as a number or an `at` selector.",
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The last commit, as a number or an `at` selector.",
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most entries. At most 1,000 with `keys=true`.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 500,
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "List the introduced and resolved results of each entry.",
+            "in": "query",
+            "name": "keys",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationTimeline"
+                }
+              }
+            },
+            "description": "The record."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the validation record",
+        "tags": [
+          "Validation"
+        ],
+        "x-sparkles-permission": "read"
       }
     },
     "/$/vector/{ds}": {

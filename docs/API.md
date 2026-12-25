@@ -11572,6 +11572,7 @@ both a graph and a file requires format 4.
 | `threshold` (SHACL) | `violation`, `warning`, `info` | `violation` | Results at or above it block. |
 | `baseline` | `strict`, `grandfather` | `strict` | With `strict`, any blocking result in the state after a write decides. With `grandfather`, only the blocking results the write introduces decide, so results the data already has do not block unrelated writes, and `reject` can be enabled on data that does not conform. Results are matched as a multiset: SHACL results by focus node, path, value, source shape, component and constraint, ShEx associations by node and shape. When a write changes a SHACL shapes graph, its results are compared with those the old shapes gave. |
 | `timeoutSeconds`, `reportLimit` | number, 1–10000 | 10, 100 | `timeoutSeconds` is the time budget per write. Exceeding it fails the write with `408`. `reportLimit` is the number of results a report carries. |
+| `record` | boolean | `true` | Whether the guard keeps the [data quality history](#data-quality-history). |
 
 **ShEx.** A ShEx configuration names a schema and a query shape map instead of shapes:
 
@@ -11820,6 +11821,109 @@ listed under [Metrics](#metrics). A write validated incrementally costs about as
 the write itself when it affects few focus nodes. A full validation takes about 160 ms at
 1M triples for SHACL, and writes that fall back to it wait that long. Skipped writes cost
 nothing.
+
+### Data quality history
+
+A guard keeps a record of its results per commit, so the first commit with a given
+result can be named later. The dataset page draws it as the
+[Quality card](USAGE.md#the-quality-card).
+
+| Method | Path | Needs | Description |
+|---|---|---|---|
+| GET | `/$/validation/{ds}/timeline` | `read` | The recorded commits of a range, oldest first, with their results and what each introduced and resolved. |
+| GET, POST | `/$/validation/{ds}/results` | `read` | The results of a recorded commit by shape, component and path, with the commits that introduced them. |
+| POST | `/$/validation/{ds}/backfill` | `admin` | Validates readable commits before the record, as a task. |
+| POST | `/$/validation/{ds}/introduced` | `read` | Searches the commits before the record for the ones that introduced given results. |
+
+The record tells about every graph the guard reads, so all four routes answer `403` to a
+caller whose grants cover only some graphs. `branch=` names a branch, as on the other
+validation routes. Under combined validation `language=shacl` or `language=shex` picks the
+guard, and SHACL is the default. A dataset without a record answers `404` with the code
+`no-validation-record`.
+
+**What is recorded.** Every validated commit gets an entry. A commit that touches no
+graph the guard reads has none, because its results are those of the commit before. A
+commit written with `validate=false` is a gap, and the next validated commit is compared
+with the last recorded state across it. A result is identified by its focus node, path,
+value, source shape, component and constraint under SHACL, and by its node and shape under
+ShEx. An anonymous property shape is identified by the shape with the target that it belongs to,
+its component and its path, so its results keep their identity across restarts. The
+`shape` of a group is empty when that shape is anonymous too. The first validated state is the start of the record, and its
+results are *older than the record*.
+
+A changed data graph, shapes text or shape map starts a new comparison. Its entry has
+`reconfigured: true` and counts the results that the change introduced or resolved. A
+change of the mode, threshold or baseline keeps the record as it is.
+
+`"record": false` in the configuration keeps no record and removes the one there is.
+
+**Timeline.** `from` and `to` take commit numbers or `at` selectors. `limit` is 500 by
+default and 10,000 at most, the latest entries of the range are returned, and
+`more: true` says that earlier ones were left out. `keys=true` adds the introduced and
+resolved results themselves, for at most 1,000 entries of up to 1,000 results each.
+
+```json
+{ "dataset": "q", "language": "shacl", "head": 3, "current": true,
+  "firstCommit": 0, "recordedFrom": 0, "more": false,
+  "groups": [{ "shape": "http://ex.org/PersonShape",
+               "component": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
+               "path": "http://ex.org/name" }],
+  "entries": [{ "commit": 2, "time": "…", "kind": "update", "author": "etl",
+                "conforms": false, "strategy": "incremental",
+                "bySeverity": { "violation": 3, "warning": 0, "info": 0 },
+                "byGroup": [{ "group": 0, "count": 3 }],
+                "introducedCount": 3, "resolvedCount": 0,
+                "introducedByGroup": [{ "group": 0, "count": 3 }], "truncated": false }] }
+```
+
+`firstCommit` is the first recorded or backfilled commit, and `recordedFrom` is where the
+record of the validated writes begins.
+
+A `group` is a position in `groups`. `base` names the commit an entry is compared with
+when that is not the one before. `gap` is `bypassed` or `unrecorded`. `introducedCount`
+and `resolvedCount` are `null` when they are not known.
+
+**Results.** Without parameters the route gives the groups of the head, each with up to
+100 introducing commits in `introducedIn` and the results older than the record in
+`older`. `at` reads another recorded commit. A `shape`, `component` or `path` lists the
+results of the matching groups, 100 by default. `focus`, repeated up to 1,000 times, lists
+the results of those nodes and takes the same terms as `target` of
+[SHACL validation](#shacl-validation). `limit` is 10,000 at most. A listed result has its
+`key`, the commit that introduced it, and the result as a validation report gives it.
+`POST` takes the same parameters as a form. The answer carries the `Sparkles-Commit`
+header, and a commit without recorded results is a `404` with the code `not-recorded`.
+
+**Backfill.** The body is `{ "from"?, "to"?, "every"?, "language"? }`, and an empty body
+takes every readable commit before the first recorded one. Each commit is validated in full
+with the current configuration, oldest first, in a task that reports its progress and can
+be cancelled. `every: N` validates the last commit and every N-th readable one before it. The new
+entries have `backfilled: true` and replace those of an earlier backfill when the task
+finishes. A `409` with the code `nothing-to-backfill` means that no earlier commit can be
+read.
+
+**Introducing commits.** The body names up to 100 `keys`, or one `group` whose older results
+are searched for, the first 100 of them. The search validates only the focus nodes of
+those results at readable commits, halving the range each time, and falls back to a scan
+when a result came and went. It answers within the request for up to 10 validations and
+continues as a task beyond that. Each result has a `commit`, and `exact: true` when that
+commit introduced it. With `exact: false` the result was introduced after the commit
+`after` and no later than `commit`, or before the first readable commit when `after` is
+`null`.
+
+**Storage and limits.** The record is one append-only file per language in the database
+directory, `validation-log-shacl.jsonl` or `validation-log-shex.jsonl`, with the results of
+a backfill in `validation-backfill-shacl.jsonl` or `validation-backfill-shex.jsonl`. Each
+line is written after its commit is durable and is not synced. A crash can therefore lose
+the last lines, and the next validated write is then validated in full and compared with
+the last recorded state. A record in a format the server does not know is left alone, and
+nothing is recorded.
+
+The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB.
+Beyond either limit an entry has its counts and groups with `truncated: true`, and the
+results are not followed one by one. An entry lists the 200 largest groups. The record
+keeps the last 10,000 commits and is rewritten when it passes 20,000 lines or 32 MiB.
+Backups and persistent branches include the record. A clone starts a new one, because its
+commit numbers start again. A replication follower records nothing.
 
 ## SHACL validation
 

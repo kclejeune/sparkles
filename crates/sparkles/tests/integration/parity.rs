@@ -1004,6 +1004,21 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("deleteWriteValidation", "validation.guard.reset", |ds| {
             ds.validation().guard().reset();
         }),
+        op!("getValidationTimeline", "validation.guard.quality", |ds| {
+            let guard = ds.validation().guard().get().unwrap();
+            let record = guard.quality(any()).unwrap().reader().unwrap();
+            record.timeline(&any(), &|| Ok(()));
+        }),
+        op!("getValidationResults", "validation.guard.quality", |ds| {
+            let guard = ds.validation().guard().get().unwrap();
+            guard.quality(any()).unwrap().head(any(), |_| true);
+        }),
+        op!("queryValidationResults", "validation.guard.quality", |ds| {
+            let guard = ds.validation().guard().get().unwrap();
+            guard.quality(any()).unwrap().head(any(), |_| true);
+        }),
+        server_only!("backfillValidation", Tasks),
+        server_only!("findIntroducingCommits", Tasks),
         op_if!("shacl", "shacl", "validation.shacl", |ds| {
             ds.validation().shacl(&any(), &any());
         }),

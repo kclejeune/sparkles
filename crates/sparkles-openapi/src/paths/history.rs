@@ -524,6 +524,60 @@ pub(super) fn settings(p: &mut Paths) {
     ] {
         setting(p, route, tag, noun, id, status, body, anchor);
     }
+    let language = |o: crate::Op| {
+        o.q_enum(
+            "language",
+            &["shacl", "shex"],
+            "The guard of combined validation. SHACL by default.",
+        )
+    };
+    let form = media_content([(
+        "application/x-www-form-urlencoded",
+        text()["schema"].clone(),
+    )]);
+    p.add(
+        language(op(GET, "/$/validation/{ds}/timeline", "getValidationTimeline", "Validation", "Read the validation record"))
+            .doc("The results that each validated commit introduced and resolved, with the counts after it. A range with more entries than `limit` returns the latest ones and `more: true`. Commits that bypassed validation, and those whose results were not recorded, are gaps. A caller whose access covers part of the dataset gets `403`.")
+            .see("data-quality-history")
+            .q_str("from", "The first commit, as a number or an `at` selector.")
+            .q_str("to", "The last commit, as a number or an `at` selector.")
+            .query("limit", int_range(1, 10000).default_val(500), "The most entries. At most 1,000 with `keys=true`.")
+            .q_bool("keys", "List the introduced and resolved results of each entry.")
+            .param("timeout")
+            .ok("The record.", "ValidationTimeline")
+            .errors(&[400, 403, 404, 408, 507]),
+    );
+    let results = |method: Method, id: &str| {
+        language(op(method, "/$/validation/{ds}/results", id, "Validation", "Read the recorded results of a commit"))
+            .doc("The results of a recorded commit by shape, component and path, and the commits that introduced them, without validating. `focus` or one group's `shape`, `component` and `path` list the results themselves. `POST` takes the same parameters as a form. A commit that the record does not have answers `404` with the code `not-recorded`.")
+            .see("data-quality-history")
+            .param("at")
+            .query("focus", strings().max_items(1000), "List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times.")
+            .q_str("shape", "List the results of this shape.")
+            .q_str("component", "List the results of this constraint component or ShEx failure kind.")
+            .q_str("path", "List the results of this path. Empty for the results without one.")
+            .query("limit", int_range(1, 10000), "The most results listed: 100 for a group and 10,000 for focus nodes by default.")
+            .param("timeout")
+            .ok("The results.", "ValidationResults")
+            .errors(&[400, 403, 404, 408, 507])
+    };
+    p.add(results(GET, "getValidationResults"));
+    p.add(results(POST, "queryValidationResults").body(false, "The parameters as a form.", form));
+    routes! { p, tag = "Validation", see = "data-quality-history" => {
+        POST "/$/validation/{ds}/backfill" => "backfillValidation", "Validate the commits before the record"
+            .doc("Validates readable commits before the first recorded one with the current configuration, in a task that can be cancelled, and adds them to the record. Needs admin on the dataset. Nothing to validate answers `409` with the code `nothing-to-backfill`.")
+            .json_body_desc(false, "The commits; empty for all of them.", "BackfillRequest")
+            .task()
+            .errors(&[400, 403, 404, 409, 507]);
+
+        POST "/$/validation/{ds}/introduced" => "findIntroducingCommits", "Find the commits that introduced results"
+            .doc("Answers from the record, and searches the readable commits before it for older results by validating their focus nodes. A search that needs more than 10 validations continues as a task whose `detail` is the answer. The keys are those of the timeline and the results.")
+            .json_req("IntroducedRequest")
+            .param("timeout")
+            .ok("The introducing commits.", "IntroducedResults")
+            .task()
+            .errors(&[400, 403, 404, 408, 409, 507]);
+    }}
 }
 
 pub(super) fn format_and_mcp(p: &mut Paths) {

@@ -190,6 +190,15 @@ pub(super) async fn get_validation() -> ApiResult {
 pub(super) use get_validation as put_validation;
 #[cfg(not(any(feature = "shacl", feature = "shex")))]
 pub(super) use get_validation as delete_validation;
+// the routes of the quality record, which `quality` has with a validator
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+pub(super) use get_validation as timeline;
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+pub(super) use get_validation as results;
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+pub(super) use get_validation as backfill;
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+pub(super) use get_validation as introduced;
 
 #[cfg(all(test, feature = "shex"))]
 #[path = "validation_shex_tests.rs"]

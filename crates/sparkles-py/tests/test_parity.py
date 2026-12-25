@@ -68,6 +68,7 @@ DEFERRED = {
     "snapshots.drop_text",
     "snapshots.rebase",
     "snapshots.rebuild_text",
+    "validation.guard.quality",
 }
 
 

@@ -561,6 +561,7 @@ fn is_fenced_mutation(
         | "/$/reason/{ds}/query"
         | "/$/rdfs/{ds}"
         | "/$/validation/{ds}"
+        | "/$/validation/{ds}/backfill"
         | "/$/text/{ds}"
         | "/$/geo/{ds}"
         | "/$/vector/{ds}"
@@ -628,6 +629,7 @@ fn is_dataset_read_route(
         | "/{ds}/graphql/schema"
         | "/$/commits/{ds}"
         | "/$/commits/{ds}/timeline"
+        | "/$/validation/{ds}/timeline"
         | "/$/commits/{ds}/{reference}"
         | "/$/commit-graph/{ds}"
         | "/$/stats/{ds}"
@@ -639,8 +641,10 @@ fn is_dataset_read_route(
         | "/$/schema/{ds}/constraints"
         | "/$/schema/{ds}/profiles"
         | "/$/schema/{ds}/diff" => safe,
+        "/$/validation/{ds}/results" => safe || *method == Method::POST,
         "/{ds}/shacl"
         | "/{ds}/shex"
+        | "/$/validation/{ds}/introduced"
         | "/{ds}/check"
         | "/{ds}/recall"
         | "/{ds}/memory/link"

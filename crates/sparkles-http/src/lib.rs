@@ -139,9 +139,13 @@ fn stream_timeouts(st: &AppState) -> stream::Timeouts {
         transfer: st.stream_transfer_timeout,
     }
 }
+#[cfg(any(feature = "shacl", feature = "shex"))]
+mod quality;
 mod tabular;
 mod timeline;
 mod validation;
+#[cfg(not(any(feature = "shacl", feature = "shex")))]
+use self::validation as quality;
 pub mod warm;
 
 pub use sparkles::reasoning::INFERRED_GRAPH;
@@ -596,7 +600,14 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
             get(validation::get_validation)
                 .put(validation::put_validation)
                 .delete(validation::delete_validation),
-        );
+        )
+        .route("/$/validation/{ds}/timeline", get(quality::timeline))
+        .route(
+            "/$/validation/{ds}/results",
+            get(quality::results).post(quality::results),
+        )
+        .route("/$/validation/{ds}/backfill", post(quality::backfill))
+        .route("/$/validation/{ds}/introduced", post(quality::introduced));
     // the spatial index (`/$/geo`)
     let app = app.merge(sparkles_runtime::geo::routes());
     // evidence-profile settings (`/$/evidence`)
@@ -782,6 +793,8 @@ mod obs_tests;
 mod patch_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(all(test, feature = "shacl"))]
+mod quality_tests;
 #[cfg(all(test, feature = "reasoning"))]
 mod reason_limit_tests;
 #[cfg(test)]

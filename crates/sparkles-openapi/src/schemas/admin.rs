@@ -37,6 +37,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     indexes(put);
     reasoning(put);
     validation(put);
+    quality(put);
     backups(put);
 }
 
@@ -623,6 +624,7 @@ fn validation(put: &mut dyn FnMut(&str, J)) {
         "baseline": string_enum(&["strict", "grandfather"]),
         "timeoutSeconds": num(),
         "reportLimit": int(),
+        "record": boolean().default_val(true) => "Record the results each validated commit introduced and resolved.",
         "updated": string(),
     };
     put(
@@ -694,6 +696,133 @@ fn validation(put: &mut dyn FnMut(&str, J)) {
         ])
         .doc("`{language, config, status}`, or `{config: null}` without validation.", "write-time-validation"),
     );
+}
+
+/// The quality record: `/$/validation/{ds}/timeline`, `/results` and `/introduced`.
+fn quality(put: &mut dyn FnMut(&str, J)) {
+    let language = || string_enum(&["shacl", "shex"]);
+    let severities = || {
+        obj_schema! { *"violation": int(), *"warning": int(), *"info": int() }
+            .desc("Results by severity. ShEx failures count as violations.")
+    };
+    let counts = || array(obj_schema! { *"group": int(), *"count": int() });
+    let keys = || array(obj_schema! { *"key": string(), *"group": int() });
+    // `path` is null for a result without one
+    let group = || {
+        props! {
+            *"shape": string() => "The source shape. An anonymous property shape is named by the nearest named shape.",
+            *"component": string() => "The SHACL constraint component, or the kind of the first ShEx failure.",
+            *"path": nullable("string") => "The result path, or the predicate of the first ShEx failure.",
+        }
+    };
+    let commit = || {
+        props! {
+            "commit": int(),
+            "time": string(),
+            "kind": string(),
+            "author": string(),
+            "message": string(),
+        }
+    };
+    put_obj! { put, "ValidationGroup", "The shape, component and path that results are grouped by.", "data-quality-history" => {
+        req: ["shape", "component"],
+        ..group(),
+    }};
+    put_obj! { put, "ValidationTimelineEntry", "What a validated commit introduced and resolved, or a gap in the record. `group` members are positions in the response's `groups`.", "data-quality-history" => {
+        req: ["commit"],
+        ..commit(),
+        "conforms": boolean(),
+        "strategy": string_enum(&["full", "incremental"]),
+        "bySeverity": severities() => "The results of the state after the commit.",
+        "byGroup": counts() => "The largest groups of that state, 200 at most.",
+        "introducedCount": nullable("integer") => "Results the commit introduced. Null when they are not known.",
+        "resolvedCount": nullable("integer") => "Results the commit resolved. Null when they are not known.",
+        "introducedByGroup": counts(),
+        "introduced": keys() => "With `keys=true`: the introduced results, 1,000 at most.",
+        "resolved": keys() => "With `keys=true`: the resolved results, 1,000 at most.",
+        "truncated": boolean() => "The record has counts and not every result of this commit.",
+        "base": int() => "The recorded commit this one is compared with, when it is not the one before.",
+        "start": boolean() => "The first state of the record.",
+        "reconfigured": boolean() => "The validation configuration changed since the entry before.",
+        "backfilled": boolean() => "Validated by a backfill.",
+        "missedBefore": boolean() => "Commits before this one were not recorded.",
+        "gap": string_enum(&["bypassed", "unrecorded"]) => "The commit was not validated, or its results were not recorded.",
+    }};
+    put_obj! { put, "ValidationTimeline", "The recorded commits of a range, oldest first.", "data-quality-history" => {
+        *"dataset": string(),
+        *"language": language(),
+        *"head": int(),
+        *"current": boolean() => "The record has the results of the head.",
+        *"firstCommit": nullable("integer") => "The first recorded or backfilled commit.",
+        *"recordedFrom": nullable("integer") => "Where the record of the validated writes begins.",
+        *"more": boolean() => "The range has earlier entries than `limit` returns.",
+        *"groups": sref_array("ValidationGroup"),
+        *"entries": sref_array("ValidationTimelineEntry"),
+    }};
+    let introducing = obj(
+        &["commit", "count"],
+        json!({
+            "commit": int(), "count": int(), "time": string(), "kind": string(),
+            "author": string(), "message": string(),
+        }),
+    );
+    put_obj! { put, "ValidationResults", "The recorded results of a commit by group, with the commits that introduced them.", "data-quality-history" => {
+        *"dataset": string(),
+        *"language": language(),
+        *"head": int(),
+        *"commit": int(),
+        *"validated": int() => "The validated commit that the results come from. Later commits up to `commit` did not touch a validated graph.",
+        *"origin": int() => "The first state of the record. Older results have no introducing commit.",
+        *"conforms": boolean(),
+        *"bySeverity": severities(),
+        *"truncated": boolean() => "The state has too many results to follow, and the groups have counts only.",
+        *"groups": array(obj_schema! {
+            *"shape": string(),
+            *"component": string(),
+            *"path": nullable("string"),
+            *"count": int(),
+            "severity": nullable("string"),
+            *"introducedIn": array(introducing) => "The latest 100 introducing commits with their results.",
+            "introducedInOthers": int() => "Results of earlier introducing commits.",
+            *"older": nullable("integer") => "Results older than the record.",
+        }),
+        "total": int() => "With `focus` or a group: the results that match.",
+        "results": array(obj_schema! {
+            *"key": string(),
+            *"count": int() => "How many results share the key.",
+            *"introducedIn": nullable("integer"),
+            *"result": any_obj() => "The result as in a SHACL or ShEx JSON report.",
+        }) => "With `focus` or a group.",
+    }};
+    put_closed! { put, "IntroducedRequest", "The results to search for: `keys`, or a `group`'s older results.", "data-quality-history" => {
+        "keys": strings().min_items(1).max_items(100),
+        "group": sref("ValidationGroup"),
+        "language": language(),
+    }};
+    put_obj! { put, "IntroducedResults", "The commits that introduced results of the head.", "data-quality-history" => {
+        *"dataset": string(),
+        *"language": language(),
+        *"head": int(),
+        *"validations": int() => "The past states the search validated.",
+        *"more": boolean() => "The group has more older results than one search looks for.",
+        *"results": array(obj_schema! {
+            *"key": string(),
+            *"commit": nullable("integer") => "The first commit seen with the result.",
+            "after": nullable("integer") => "The last commit seen without it, when `exact` is false.",
+            *"exact": boolean() => "`commit` introduced the result.",
+            *"source": types_of(&["string", "null"]) => "`record`, `search`, or null when no readable commit answers.",
+            "time": string(),
+            "kind": string(),
+            "author": string(),
+            "message": string(),
+        }),
+    }};
+    put_closed! { put, "BackfillRequest", "The commits to validate. All readable commits before the record by default.", "data-quality-history" => {
+        "from": one_of([int0(), string()]) => "A commit number or selector.",
+        "to": one_of([int0(), string()]) => "A commit number or selector.",
+        "every": int1() => "Validate the last commit and every n-th one before it.",
+        "language": language(),
+    }};
 }
 
 // ----------------------------------------------------------------- backups --

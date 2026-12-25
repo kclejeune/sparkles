@@ -4165,6 +4165,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/validation/{ds}/backfill": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Validate the commits before the record
+         * @description Validates readable commits before the first recorded one with the current configuration, in a task that can be cancelled, and adds them to the record. Needs admin on the dataset. Nothing to validate answers `409` with the code `nothing-to-backfill`.
+         */
+        post: operations["backfillValidation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/validation/{ds}/introduced": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Find the commits that introduced results
+         * @description Answers from the record, and searches the readable commits before it for older results by validating their focus nodes. A search that needs more than 10 validations continues as a task whose `detail` is the answer. The keys are those of the timeline and the results.
+         */
+        post: operations["findIntroducingCommits"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/validation/{ds}/results": {
+        parameters: EmptyParameters;
+        /**
+         * Read the recorded results of a commit
+         * @description The results of a recorded commit by shape, component and path, and the commits that introduced them, without validating. `focus` or one group's `shape`, `component` and `path` list the results themselves. `POST` takes the same parameters as a form. A commit that the record does not have answers `404` with the code `not-recorded`.
+         */
+        get: operations["getValidationResults"];
+        put?: never;
+        /**
+         * Read the recorded results of a commit
+         * @description The results of a recorded commit by shape, component and path, and the commits that introduced them, without validating. `focus` or one group's `shape`, `component` and `path` list the results themselves. `POST` takes the same parameters as a form. A commit that the record does not have answers `404` with the code `not-recorded`.
+         */
+        post: operations["queryValidationResults"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/validation/{ds}/timeline": {
+        parameters: EmptyParameters;
+        /**
+         * Read the validation record
+         * @description The results that each validated commit introduced and resolved, with the counts after it. A range with more entries than `limit` returns the latest ones and `more: true`. Commits that bypassed validation, and those whose results were not recorded, are gaps. A caller whose access covers part of the dataset gets `403`.
+         */
+        get: operations["getValidationTimeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/vector/{ds}": {
         parameters: EmptyParameters;
         /** Vector indexes of a dataset */
@@ -5843,6 +5907,17 @@ export interface components {
              * @example unbounded
              */
             promotionCeiling?: string;
+        };
+        /** @description The commits to validate. All readable commits before the record by default. */
+        BackfillRequest: {
+            /** @description Validate the last commit and every n-th one before it. */
+            every?: number;
+            /** @description A commit number or selector. */
+            from?: number | string;
+            /** @enum {string} */
+            language?: "shacl" | "shex";
+            /** @description A commit number or selector. */
+            to?: number | string;
         };
         /** @description A backup: the summary plus its manifest's files, blobs and upload statistics. */
         Backup: {
@@ -10011,6 +10086,39 @@ export interface components {
             };
             dataset: string;
             tasks: components["schemas"]["IngestTask"][];
+        };
+        /** @description The results to search for: `keys`, or a `group`'s older results. */
+        IntroducedRequest: {
+            group?: components["schemas"]["ValidationGroup"];
+            keys?: string[];
+            /** @enum {string} */
+            language?: "shacl" | "shex";
+        };
+        /** @description The commits that introduced results of the head. */
+        IntroducedResults: {
+            dataset: string;
+            head: number;
+            /** @enum {string} */
+            language: "shacl" | "shex";
+            /** @description The group has more older results than one search looks for. */
+            more: boolean;
+            results: {
+                /** @description The last commit seen without it, when `exact` is false. */
+                after?: number | null;
+                author?: string;
+                /** @description The first commit seen with the result. */
+                commit: number | null;
+                /** @description `commit` introduced the result. */
+                exact: boolean;
+                key: string;
+                kind?: string;
+                message?: string;
+                /** @description `record`, `search`, or null when no readable commit answers. */
+                source: string | null;
+                time?: string;
+            }[];
+            /** @description The past states the search validated. */
+            validations: number;
         };
         /** @description An attempt of a run. It never carries the lease token or its verifier. */
         JobAttempt: {
@@ -15718,6 +15826,11 @@ export interface components {
             language?: "shacl" | "shex";
             /** @enum {string} */
             mode: "reject" | "warn" | "off";
+            /**
+             * @description Record the results each validated commit introduced and resolved.
+             * @default true
+             */
+            record: boolean;
             reportLimit?: number;
             /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
             schema?: {
@@ -15749,6 +15862,11 @@ export interface components {
             language?: "shacl" | "shex";
             /** @enum {string} */
             mode?: "reject" | "warn" | "off";
+            /**
+             * @description Record the results each validated commit introduced and resolved.
+             * @default true
+             */
+            record: boolean;
             reportLimit?: number;
             /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
             schema?: {
@@ -15767,6 +15885,67 @@ export interface components {
             timeoutSeconds?: number;
             updated?: string;
         } | components["schemas"]["ValidationConfig"] | components["schemas"]["CombinedValidationConfig"];
+        /** @description The shape, component and path that results are grouped by. */
+        ValidationGroup: {
+            /** @description The SHACL constraint component, or the kind of the first ShEx failure. */
+            component: string;
+            /** @description The result path, or the predicate of the first ShEx failure. */
+            path?: string | null;
+            /** @description The source shape. An anonymous property shape is named by the nearest named shape. */
+            shape: string;
+        };
+        /** @description The recorded results of a commit by group, with the commits that introduced them. */
+        ValidationResults: {
+            /** @description Results by severity. ShEx failures count as violations. */
+            bySeverity: {
+                info: number;
+                violation: number;
+                warning: number;
+            };
+            commit: number;
+            conforms: boolean;
+            dataset: string;
+            groups: {
+                component: string;
+                count: number;
+                /** @description The latest 100 introducing commits with their results. */
+                introducedIn: {
+                    author?: string;
+                    commit: number;
+                    count: number;
+                    kind?: string;
+                    message?: string;
+                    time?: string;
+                }[];
+                /** @description Results of earlier introducing commits. */
+                introducedInOthers?: number;
+                /** @description Results older than the record. */
+                older: number | null;
+                path: string | null;
+                severity?: string | null;
+                shape: string;
+            }[];
+            head: number;
+            /** @enum {string} */
+            language: "shacl" | "shex";
+            /** @description The first state of the record. Older results have no introducing commit. */
+            origin: number;
+            /** @description With `focus` or a group. */
+            results?: {
+                /** @description How many results share the key. */
+                count: number;
+                introducedIn: number | null;
+                key: string;
+                /** @description The result as in a SHACL or ShEx JSON report. */
+                result: Record<string, never>;
+            }[];
+            /** @description With `focus` or a group: the results that match. */
+            total?: number;
+            /** @description The state has too many results to follow, and the groups have counts only. */
+            truncated: boolean;
+            /** @description The validated commit that the results come from. Later commits up to `commit` did not touch a validated graph. */
+            validated: number;
+        };
         /** @description `{language, config, status}`, or `{config: null}` without validation. */
         ValidationStatus: {
             config: null;
@@ -15878,6 +16057,80 @@ export interface components {
             threshold: "violation" | "warning" | "info";
             total: number;
             truncated: boolean;
+        };
+        /** @description The recorded commits of a range, oldest first. */
+        ValidationTimeline: {
+            /** @description The record has the results of the head. */
+            current: boolean;
+            dataset: string;
+            entries: components["schemas"]["ValidationTimelineEntry"][];
+            /** @description The first recorded or backfilled commit. */
+            firstCommit: number | null;
+            groups: components["schemas"]["ValidationGroup"][];
+            head: number;
+            /** @enum {string} */
+            language: "shacl" | "shex";
+            /** @description The range has earlier entries than `limit` returns. */
+            more: boolean;
+            /** @description Where the record of the validated writes begins. */
+            recordedFrom: number | null;
+        };
+        /** @description What a validated commit introduced and resolved, or a gap in the record. `group` members are positions in the response's `groups`. */
+        ValidationTimelineEntry: {
+            author?: string;
+            /** @description Validated by a backfill. */
+            backfilled?: boolean;
+            /** @description The recorded commit this one is compared with, when it is not the one before. */
+            base?: number;
+            /** @description The largest groups of that state, 200 at most. */
+            byGroup?: {
+                count: number;
+                group: number;
+            }[];
+            /** @description The results of the state after the commit. */
+            bySeverity?: {
+                info: number;
+                violation: number;
+                warning: number;
+            };
+            commit: number;
+            conforms?: boolean;
+            /**
+             * @description The commit was not validated, or its results were not recorded.
+             * @enum {string}
+             */
+            gap?: "bypassed" | "unrecorded";
+            /** @description With `keys=true`: the introduced results, 1,000 at most. */
+            introduced?: {
+                group: number;
+                key: string;
+            }[];
+            introducedByGroup?: {
+                count: number;
+                group: number;
+            }[];
+            /** @description Results the commit introduced. Null when they are not known. */
+            introducedCount?: number | null;
+            kind?: string;
+            message?: string;
+            /** @description Commits before this one were not recorded. */
+            missedBefore?: boolean;
+            /** @description The validation configuration changed since the entry before. */
+            reconfigured?: boolean;
+            /** @description With `keys=true`: the resolved results, 1,000 at most. */
+            resolved?: {
+                group: number;
+                key: string;
+            }[];
+            /** @description Results the commit resolved. Null when they are not known. */
+            resolvedCount?: number | null;
+            /** @description The first state of the record. */
+            start?: boolean;
+            /** @enum {string} */
+            strategy?: "full" | "incremental";
+            time?: string;
+            /** @description The record has counts and not every result of this commit. */
+            truncated?: boolean;
         };
         /** @description The JSON answer of a Fuseki validator: `{input, formatted, algebra}` or `{input, errors}` for queries, updates and data, `{iris}` for IRIs and `{langtags}` for language tags. */
         ValidatorResult: {
@@ -31357,6 +31610,214 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    backfillValidation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The commits; empty for all of them. */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BackfillRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    findIntroducingCommits: {
+        parameters: {
+            query?: {
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IntroducedRequest"];
+            };
+        };
+        responses: {
+            /** @description The introducing commits. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntroducedResults"];
+                };
+            };
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getValidationResults: {
+        parameters: {
+            query?: {
+                /** @description The guard of combined validation. SHACL by default. */
+                language?: "shacl" | "shex";
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times. */
+                focus?: string[];
+                /** @description List the results of this shape. */
+                shape?: string;
+                /** @description List the results of this constraint component or ShEx failure kind. */
+                component?: string;
+                /** @description List the results of this path. Empty for the results without one. */
+                path?: string;
+                /** @description The most results listed: 100 for a group and 10,000 for focus nodes by default. */
+                limit?: number;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The results. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationResults"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    queryValidationResults: {
+        parameters: {
+            query?: {
+                /** @description The guard of combined validation. SHACL by default. */
+                language?: "shacl" | "shex";
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description List the results of these focus nodes. Each is an IRI, a prefixed name, a blank node label or a literal, and the parameter may repeat up to 1,000 times. */
+                focus?: string[];
+                /** @description List the results of this shape. */
+                shape?: string;
+                /** @description List the results of this constraint component or ShEx failure kind. */
+                component?: string;
+                /** @description List the results of this path. Empty for the results without one. */
+                path?: string;
+                /** @description The most results listed: 100 for a group and 10,000 for focus nodes by default. */
+                limit?: number;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The parameters as a form. */
+        requestBody?: {
+            content: {
+                "application/x-www-form-urlencoded": string;
+            };
+        };
+        responses: {
+            /** @description The results. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationResults"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getValidationTimeline: {
+        parameters: {
+            query?: {
+                /** @description The guard of combined validation. SHACL by default. */
+                language?: "shacl" | "shex";
+                /** @description The first commit, as a number or an `at` selector. */
+                from?: string;
+                /** @description The last commit, as a number or an `at` selector. */
+                to?: string;
+                /** @description The most entries. At most 1,000 with `keys=true`. */
+                limit?: number;
+                /** @description List the introduced and resolved results of each entry. */
+                keys?: boolean;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The record. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationTimeline"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

@@ -7,22 +7,22 @@ use axum::extract::Request;
 use sparkles::store::StoreOptions;
 use tower::ServiceExt;
 
-const SHAPES: &str = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+pub(super) const SHAPES: &str = r#"@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
 ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
   sh:property [ sh:path ex:name ; sh:minCount 1 ] ."#;
 
-struct Resp {
-    status: StatusCode,
+pub(super) struct Resp {
+    pub(super) status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
 }
 
 impl Resp {
-    fn json(&self) -> J {
+    pub(super) fn json(&self) -> J {
         serde_json::from_slice(&self.body)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
     }
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
     fn header(&self, n: &str) -> String {
@@ -33,7 +33,7 @@ impl Resp {
     }
 }
 
-async fn send(app: &Router, req: Request<Body>) -> Resp {
+pub(super) async fn send(app: &Router, req: Request<Body>) -> Resp {
     let res = app.clone().oneshot(req).await.unwrap();
     let (status, headers) = (res.status(), res.headers().clone());
     let body = axum::body::to_bytes(res.into_body(), usize::MAX)
@@ -47,7 +47,7 @@ async fn send(app: &Router, req: Request<Body>) -> Resp {
     }
 }
 
-fn req(method: &str, uri: &str, ct: &str, body: &str) -> Request<Body> {
+pub(super) fn req(method: &str, uri: &str, ct: &str, body: &str) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -56,7 +56,7 @@ fn req(method: &str, uri: &str, ct: &str, body: &str) -> Request<Body> {
         .unwrap()
 }
 
-async fn update(app: &Router, u: &str) -> Resp {
+pub(super) async fn update(app: &Router, u: &str) -> Resp {
     send(
         app,
         req(
@@ -69,7 +69,7 @@ async fn update(app: &Router, u: &str) -> Resp {
     .await
 }
 
-fn server(allow_bypass: bool) -> (tempfile::TempDir, Arc<AppState>, Router) {
+pub(super) fn server(allow_bypass: bool) -> (tempfile::TempDir, Arc<AppState>, Router) {
     let dir = tempfile::tempdir().unwrap();
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
@@ -80,7 +80,7 @@ fn server(allow_bypass: bool) -> (tempfile::TempDir, Arc<AppState>, Router) {
     (dir, st, app)
 }
 
-async fn enable(app: &Router, mode: &str) -> Resp {
+pub(super) async fn enable(app: &Router, mode: &str) -> Resp {
     let cfg = json!({ "mode": mode, "shapes": { "inline": SHAPES } });
     send(
         app,

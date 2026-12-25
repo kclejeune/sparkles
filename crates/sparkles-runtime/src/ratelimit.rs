@@ -177,6 +177,9 @@ pub fn classify(
             || admin == "reason/{ds}/justify"
             || admin == "graphql/{ds}/draft"
             || admin == "commits/{ds}/timeline"
+            || admin == "validation/{ds}/timeline"
+            || admin == "validation/{ds}/results"
+            || admin == "validation/{ds}/introduced"
             // a vocabulary header reads graphs of the datasets that hold it
             || admin == "resources/{id}/header"
             || admin == "sources/{ds}/manifests/{commit}"

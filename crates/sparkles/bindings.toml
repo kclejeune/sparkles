@@ -1296,6 +1296,11 @@ python = "Dataset.validation.guard.get"
 jvm = "DatasetGraphSparkles.validation().guard().status"
 node = "Dataset.validation.guard.get"
 
+["validation.guard.quality"]
+python = "planned: reads of the data quality history (item 1767)"
+jvm = "planned: reads of the data quality history (item 1767)"
+node = "planned: reads of the data quality history (item 1767)"
+
 ["validation.guard.reset"]
 python = "Dataset.validation.guard.reset"
 jvm = "DatasetGraphSparkles.validation().guard().reset"

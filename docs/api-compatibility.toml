@@ -23,6 +23,9 @@ schema_version = 1
 #   existing lower-case names (CHANGELOG).
 # - sparkles::guard::WriteOptions::load_progress is a new public field. Callers using
 #   struct literals can set it to None or use ..Default::default() (CHANGELOG).
+# - sparkles_shacl::guard::ValidationConfig::record and
+#   sparkles_shex::guard::ShexValidationConfig::record are new public fields of structs
+#   that callers may build with a literal (item 31, CHANGELOG).
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]

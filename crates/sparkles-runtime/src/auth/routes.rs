@@ -338,6 +338,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/snapshots/{ds}/{name}/text", &["PUT", "DELETE"]),
     ("/$/history/{ds}", &["GET", "PUT"]),
     ("/$/validation/{ds}", &["GET", "PUT", "DELETE"]),
+    ("/$/validation/{ds}/timeline", &["GET"]),
+    ("/$/validation/{ds}/results", &["GET", "POST"]),
+    ("/$/validation/{ds}/backfill", &["POST"]),
+    ("/$/validation/{ds}/introduced", &["POST"]),
     ("/$/rdfs/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/service-cache/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/describe/{ds}", &["GET", "PUT", "DELETE"]),
@@ -779,6 +783,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/get"
         | "/{ds}/shacl"
         | "/{ds}/shex"
+        | "/$/validation/{ds}/timeline"
+        | "/$/validation/{ds}/results"
+        | "/$/validation/{ds}/introduced"
         | "/{ds}/geo"
         | "/{ds}/graphql"
         | "/{ds}/graphql/schema"
@@ -854,6 +861,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // a stored mapping names connections, and can read any table they reach
         | "/$/mappings/{ds}/{name}"
         | "/$/validation/{ds}"
+        | "/$/validation/{ds}/backfill"
         | "/$/graphql/{ds}"
         | "/$/rdfs/{ds}"
         | "/$/describe/{ds}"
@@ -1091,6 +1099,11 @@ pub fn whole_dataset(route: &str, method: &Method) -> bool {
         | "/$/vector/{ds}/{name}/projection"
         | "/{ds}/shacl"
         | "/{ds}/shex"
+        // result keys and counts would reveal triples of hidden graphs
+        | "/$/validation/{ds}/timeline"
+        | "/$/validation/{ds}/results"
+        | "/$/validation/{ds}/backfill"
+        | "/$/validation/{ds}/introduced"
         | "/$/replication/{ds}"
         | "/$/replication/{ds}/commits"
         | "/$/replication/{ds}/captures"
@@ -2306,6 +2319,21 @@ mod tests {
         for route in ["/{ds}/shacl", "/{ds}/shex"] {
             let n = need(route, &Method::POST, &"/ds/x".parse().unwrap(), &h(&[]));
             assert_eq!(n, Some(Need::Dataset(Level::Read)), "{route}");
+        }
+    }
+
+    #[test]
+    fn the_quality_record_is_read_by_readers_of_every_graph() {
+        let n = |m: &Method, r: &str| need(r, m, &"/x".parse().unwrap(), &h(&[]));
+        for (m, route, level) in [
+            (Method::GET, "/$/validation/{ds}/timeline", Level::Read),
+            (Method::GET, "/$/validation/{ds}/results", Level::Read),
+            (Method::POST, "/$/validation/{ds}/results", Level::Read),
+            (Method::POST, "/$/validation/{ds}/introduced", Level::Read),
+            (Method::POST, "/$/validation/{ds}/backfill", Level::Admin),
+        ] {
+            assert_eq!(n(&m, route), Some(Need::Dataset(level)), "{m} {route}");
+            assert!(whole_dataset(route, &m), "{m} {route}");
         }
     }
 

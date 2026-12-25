@@ -281,7 +281,7 @@ pub const MAX_FOCUS_NODES: usize = 1000;
 
 /// The node of a SHACL `?target=`: a prefixed name of `prefixes` expanded, an IRI in
 /// angle brackets or bare, or a blank node label `_:b…` of a stored blank node.
-#[cfg(feature = "shacl")]
+#[cfg(any(feature = "shacl", feature = "shex"))]
 pub(super) fn shacl_target(
     t: &str,
     prefixes: &std::collections::BTreeMap<String, String>,
