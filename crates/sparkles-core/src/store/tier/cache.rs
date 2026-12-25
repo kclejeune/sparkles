@@ -27,7 +27,7 @@ pub struct SegmentTier {
     _legacy_lock: File,
     capacity: u64,
     cache: Mutex<Cache>,
-    /// Downloads in progress, at most [`MAX_FILLS`] and those a backend call started.
+    /// Downloads in progress, at most [`MAX_FILLS`].
     active: Mutex<usize>,
     freed: Condvar,
     deferred: AtomicBool,
@@ -69,7 +69,7 @@ pub struct CacheStatus {
 }
 
 /// Downloads at a time, each of which has a thread of its own. A reader waits for its turn
-/// before it starts one.
+/// before it starts one, and a read from inside a backend call fails instead of waiting.
 const MAX_FILLS: usize = 16;
 
 /// The turn of one download.
@@ -423,6 +423,10 @@ impl SegmentTier {
                 if no_wait {
                     return Err(Error::WriterBusy);
                 }
+                // The download that this read serves may hold the last turn.
+                if IN_BACKEND.get() {
+                    return Err(Error::invalid("segment cache busy"));
+                }
                 turn = self.wait_turn(&entry, waiter.as_deref())?;
                 continue;
             };
@@ -435,11 +439,10 @@ impl SegmentTier {
         }
     }
 
-    /// Take a turn if one is free. A read from inside a backend call always gets one, since
-    /// the download that it serves may hold the last.
+    /// Take a turn if one is free.
     fn try_turn(self: &Arc<Self>) -> Option<Turn> {
         let mut active = self.active.lock();
-        (*active < MAX_FILLS || IN_BACKEND.get()).then(|| {
+        (*active < MAX_FILLS).then(|| {
             *active += 1;
             Turn(self.clone())
         })
@@ -828,11 +831,17 @@ mod tests {
             assert!(matches!(no_wait, Err(Error::WriterBusy)));
             assert_eq!(*cache.active.lock(), MAX_FILLS);
             assert_eq!(cache.status().unwrap().fills, MAX_FILLS as u64);
-            // A read that a download itself makes does not wait for that download's turn.
+            // A read that a backend call makes neither waits for that call nor adds a thread.
             {
                 let _call = BackendCall::enter();
-                assert_eq!(cache.try_turn().map(drop), Some(()));
+                let nested = read(MAX_FILLS, Waiter::default());
+                assert!(
+                    matches!(&nested, Err(e) if e.to_string().contains("busy")),
+                    "{nested:?}"
+                );
             }
+            assert_eq!(*cache.active.lock(), MAX_FILLS);
+            assert_eq!(cache.status().unwrap().fills, MAX_FILLS as u64);
             // Two readers of one more file share its download once a turn is free.
             let last: Vec<_> = (0..2)
                 .map(|_| scope.spawn(move || read(MAX_FILLS + 1, Waiter::default())))
