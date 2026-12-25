@@ -930,8 +930,9 @@ fn write_refused(bytes: &[u8]) -> bool {
 /// Whether a `429` is exactly the refusal of Sparkles' limiter, which answers before it
 /// starts a request. The body names no write outcome, so any other or missing member, or a
 /// `Retry-After` that disagrees with it, leaves the outcome unproven. `classes` are the ones
-/// the server may charge the operation to. Only a client with a rate limit policy asks, and only
-/// for Sparkles operations.
+/// the server may charge the operation to. Without any, no reply counts as a refusal, which
+/// covers other statuses, clients without a rate limit policy and requests that are not
+/// writes of a Sparkles operation.
 fn limiter_refused(classes: &[&str], headers: &HeaderMap, bytes: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -943,6 +944,9 @@ fn limiter_refused(classes: &[&str], headers: &HeaderMap, bytes: &[u8]) -> bool 
         /// Added to every error body for a caller who can see it.
         #[serde(rename = "requestId")]
         _request_id: Option<serde::de::IgnoredAny>,
+    }
+    if classes.is_empty() {
+        return false;
     }
     let mut delays = headers.get_all(reqwest::header::RETRY_AFTER).iter();
     let (Some(delay), None) = (delays.next(), delays.next()) else {
@@ -968,12 +972,12 @@ async fn status_error(
     deadline: Option<Duration>,
     limiter: bool,
 ) -> Result<Box<StatusError>> {
-    let classes = match r.op {
-        Some(op) if limiter => op.write_limit_classes(),
-        _ => &[],
-    };
     const MAX_DIAGNOSTIC: usize = 64 * 1024;
     let status = resp.status();
+    let classes = match r.op {
+        Some(op) if limiter && status == StatusCode::TOO_MANY_REQUESTS => op.write_limit_classes(),
+        _ => &[],
+    };
     let url = resp.url().to_string();
     let headers = resp.headers().clone();
     let mut bytes = Vec::new();
@@ -1152,7 +1156,9 @@ fn only_the_limiter_reply_shows_a_write_was_not_started() {
         exact.as_bytes()
     ));
     assert!(!limiter_refused(&["admin"], &one, exact.as_bytes()));
-    assert!(!limiter_refused(&[], &one, exact.as_bytes()));
+    for body in [exact.clone(), body("preauth", "failures", "")] {
+        assert!(!limiter_refused(&[], &one, body.as_bytes()), "{body}");
+    }
     assert!(limiter_refused(
         &["query", "update"],
         &one,

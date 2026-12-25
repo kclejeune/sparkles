@@ -6,8 +6,8 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::response::Response;
 use sparkles_client::{
-    CancellationToken, Client, ClientBuilder, Error, QueryOptions, RateLimitPolicy, RetryPolicy,
-    UpdateOptions,
+    CancellationToken, Client, ClientBuilder, Error, Method, QueryOptions, RateLimitPolicy,
+    RetryPolicy, UpdateOptions,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -242,6 +242,68 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
         .unwrap_err();
     assert_eq!(error.status(), Some(429));
     assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn a_preauth_refusal_counts_only_for_an_operation_under_the_policy() {
+    const PREAUTH: &str = r#"{"error":"too many failed authentications: retry in 1 s","limitClass":"preauth","reason":"failures","retryAfterSeconds":1}"#;
+    const STOP: (u16, Fields, &str) = (400, &[], r#"{"error":"stop"}"#);
+    let update = "INSERT DATA { <urn:a> <urn:p> 1 }";
+
+    let (base, mock) = start(vec![(429, ONE_SECOND, PREAUTH), STOP]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert_eq!(ds.update(update).await.unwrap_err().status(), Some(400));
+    assert_eq!(mock.hits(), 2);
+
+    // without the policy the strict rule holds, and a 503 is never a rate refusal
+    for status in [429, 503] {
+        let (base, mock) = start(vec![(status, ONE_SECOND, PREAUTH), STOP]).await;
+        let ds = Client::new(&base).unwrap().dataset("ds");
+        let error = ds.update(update).await.unwrap_err();
+        assert_eq!(error.status(), Some(status));
+        assert_eq!(mock.hits(), 1);
+    }
+    let retrying = |base: &str| {
+        ClientBuilder::new()
+            .base_url(base)
+            .rate_limit(reactive())
+            .build()
+            .unwrap()
+    };
+    let (base, mock) = start(vec![(503, ONE_SECOND, PREAUTH), STOP]).await;
+    let error = retrying(&base).dataset("ds").update(update).await;
+    assert_eq!(error.unwrap_err().status(), Some(503));
+    assert_eq!(mock.hits(), 1);
+
+    // requests that are not a Sparkles operation, with the policy and without
+    for limited in [true, false] {
+        for status in [429, 503] {
+            let connect = |base: &str| {
+                if limited {
+                    retrying(base)
+                } else {
+                    Client::new(base).unwrap()
+                }
+            };
+            let (base, mock) = start(vec![(status, ONE_SECOND, PREAUTH), STOP]).await;
+            let endpoint = connect(&base)
+                .endpoint(format!("{base}/ds/sparql"))
+                .unwrap()
+                .with_update_url(format!("{base}/ds/update"))
+                .unwrap();
+            let error = endpoint.update(update).await.unwrap_err();
+            assert_eq!(error.status(), Some(status));
+            assert_eq!(mock.hits(), 1);
+
+            let (base, mock) = start(vec![(status, ONE_SECOND, PREAUTH), STOP]).await;
+            let error = connect(&base)
+                .call_json(Method::POST, "/$/compact/ds", &[], None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), Some(status));
+            assert_eq!(mock.hits(), 1);
+        }
+    }
 }
 
 /// The server runs stored updates through the same POST as stored queries.
