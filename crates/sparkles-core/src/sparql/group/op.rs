@@ -598,7 +598,7 @@ impl Grouping {
             None
         };
         if !key.is_empty() {
-            self.index.reserve(1)?;
+            self.index.reserve(1, || ctx.check())?;
         }
         if growth > 0 {
             self.memory.retain(growth)?;
@@ -632,6 +632,9 @@ impl Grouping {
             Ok(group) => Ok(group),
             // A pass that holds a group passes on the groups that do not fit.
             Err(error) if self.query.is_some() && self.groups > 0 && memory_refused(&error) => {
+                // A refusal the query recorded elsewhere, which the check of the keys'
+                // growth returned, ends the query and does not freeze the pass.
+                ctx.check()?;
                 self.frozen = true;
                 Ok(PASSED)
             }

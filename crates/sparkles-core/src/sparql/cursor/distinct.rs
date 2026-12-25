@@ -96,10 +96,9 @@ pub(super) struct Distinct {
 const PARTITIONS: usize = 16;
 /// The least set a pass keeps before it stops growing.
 const MIN_PASS_BYTES: u64 = 256 << 10;
-/// The longest run of a segmented DISTINCT that is compared row by row, without the set.
+/// The longest run of a segmented DISTINCT that is compared row by row. The set grows for
+/// it as for any run, but does not take its rows.
 const SHORT_RUN: usize = 16;
-/// The room above which a set that a run left mostly empty is freed at the next run.
-const FREE_ABOVE: usize = 1024;
 
 /// Whether duplicates are adjacent and whether spill may reorder the rows.
 pub(super) fn order_mode(
@@ -400,43 +399,26 @@ impl Distinct {
                 _ => false,
             };
             if !same_run {
-                self.run = Some(id);
-                // A short run that starts and ends in this batch needs no set, since every
-                // copy of its rows is here. The set keeps the rows of an earlier run until
-                // a run that uses it restarts it. Different IDs can tie in a value order,
-                // so there the next ID does not end the run. A set large enough for
-                // `restart` to free takes the ordinary path, which returns its charge.
-                if end < len
-                    && end - start <= SHORT_RUN
-                    && !self.value_segment
-                    && self.capacity() <= FREE_ABOVE
-                {
-                    // the rows at which `insert` checks
-                    if start.next_multiple_of(1024) < end {
-                        ctx.check()?;
-                    }
-                    output = short_run(&mut buffer.table.cols, width, start..end, output);
-                    start = end;
-                    continue;
-                }
                 self.restart()?;
+                self.run = Some(id);
             }
             // A query without spill never freezes the set.
             let fits = self.reserve(ctx, width, end - start)?;
             debug_assert!(fits, "a segmented DISTINCT does not spill");
-            output = self.insert(ctx, buffer, start..end, output)?;
+            // A short run that starts and ends in this batch is not added to the set, since
+            // every copy of its rows is here. The set still makes its room above, because
+            // a set that skipped it could need a larger admission at a later run, whose
+            // growth holds the old and the new allocation together. Different IDs can tie
+            // in a value order, so there the next ID does not end the run.
+            let short = !same_run && end < len && end - start <= SHORT_RUN && !self.value_segment;
+            output = if short {
+                short_run(ctx, &mut buffer.table.cols, width, start..end, output)?
+            } else {
+                self.insert(ctx, buffer, start..end, output)?
+            };
             start = end;
         }
         Ok(output)
-    }
-
-    /// The rows the set has room for.
-    fn capacity(&self) -> usize {
-        match &self.seen {
-            None => 0,
-            Some(Seen::One(ids)) => ids.capacity(),
-            Some(Seen::Many(set)) => set.capacity(),
-        }
     }
 
     /// Empty the set for the next run of a segmented DISTINCT. A table whose capacity a
@@ -445,8 +427,8 @@ impl Distinct {
     fn restart(&mut self) -> Result<()> {
         let oversized = match &self.seen {
             None => return Ok(()),
-            Some(Seen::One(ids)) => ids.capacity() > FREE_ABOVE && ids.len() * 8 < ids.capacity(),
-            Some(Seen::Many(set)) => set.capacity() > FREE_ABOVE && set.len() * 8 < set.capacity(),
+            Some(Seen::One(ids)) => ids.capacity() > 1024 && ids.len() * 8 < ids.capacity(),
+            Some(Seen::Many(set)) => set.capacity() > 1024 && set.len() * 8 < set.capacity(),
         };
         if oversized {
             self.seen = None;
@@ -504,13 +486,16 @@ impl Distinct {
         }
         let grown = match self.seen.as_mut().expect("distinct state") {
             Seen::One(ids) => ids.reserve(len),
-            Seen::Many(set) => set.reserve(len),
+            Seen::Many(set) => set.reserve(len, || ctx.check()),
         };
         match grown {
             Ok(()) => Ok(true),
             // A set that holds rows stops growing when it no longer fits, and a refusal
             // left its buffers as they were.
             Err(error) if spills && is_memory_refusal(&error) => {
+                // A refusal the query recorded elsewhere, which the growth's check
+                // returned, ends the query and does not freeze the set.
+                ctx.check()?;
                 self.frozen = true;
                 Ok(false)
             }
@@ -701,15 +686,20 @@ impl Distinct {
 
 /// Deduplicate the rows `range`, which hold every copy of each other, on their first
 /// `width` columns by comparing each with the rows kept so far. The kept rows move to the
-/// front from row `output` on. Returns the number of rows at the front after them.
+/// front from row `output` on. Checks for cancellation at the rows [`Distinct::insert`]
+/// does. Returns the number of rows at the front after them.
 fn short_run(
+    ctx: &Ctx,
     cols: &mut [Vec<Id>],
     width: usize,
     range: std::ops::Range<usize>,
     mut output: usize,
-) -> usize {
+) -> Result<usize> {
     let first = output;
     for row in range {
+        if row.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         if (first..output).any(|kept| rows_eq(&cols[..width], kept, row)) {
             continue;
         }
@@ -718,7 +708,7 @@ fn short_run(
         }
         output += 1;
     }
-    output
+    Ok(output)
 }
 
 /// Only an order-insensitive consumer may interleave the branches. Check
@@ -1343,8 +1333,84 @@ mod tests {
         }
     }
 
+    /// A short run makes the room in the set that it would need there, so that a later run
+    /// grows from the size it always did. With 512 bytes for the set, a run of 16 rows is
+    /// admitted at 448 and its allocations serve a run of 16 split over two batches. A set
+    /// first grown for the 14 rows of that run in the first batch would need 672 bytes for
+    /// the other two, and a segmented DISTINCT cannot spill.
+    #[test]
+    fn a_short_run_keeps_the_admissions_of_later_runs() {
+        const ROOM: u64 = 512;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.var("a");
+        ctx.var("b");
+        ctx.mem_limit = 1 << 20;
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let baseline = ctx.live_bytes();
+        let mut distinct = Distinct::new(&ctx, &[0, 1], &[0], false, false).unwrap();
+        let first: Vec<_> = (0..16)
+            .map(|b| (1, b))
+            .chain((0..14).map(|b| (2, b)))
+            .collect();
+        let second = vec![(2, 14), (2, 15)];
+        for rows in [first, second] {
+            let mut buffer = Buffer::new(&ctx, &[0, 1], rows.len()).unwrap();
+            for &(a, b) in &rows {
+                buffer
+                    .table
+                    .push_row(&[Id::from_i64(a).unwrap(), Id::from_i64(b).unwrap()]);
+            }
+            buffer.reconcile().unwrap();
+            let set = match &distinct.seen {
+                None => 0,
+                Some(Seen::One(ids)) => ids.bytes(),
+                Some(Seen::Many(set)) => set.bytes(),
+            };
+            // everything but the set's 512 bytes is taken
+            let free = ctx.memory_room() + set;
+            let neighbor = ctx.retained_charge(free - ROOM).unwrap();
+            assert_eq!(ctx.memory_room() + set, ROOM);
+            distinct.apply(&ctx, &mut buffer).unwrap();
+            assert_eq!(buffer.table.len, rows.len());
+            assert_eq!(
+                sizes(&distinct).2,
+                28,
+                "the room of the first run's 16 rows"
+            );
+            drop(neighbor);
+        }
+        drop(distinct);
+        assert_eq!(ctx.live_bytes(), baseline);
+    }
+
+    /// A short run checks for cancellation at the row on the 1,024-row boundary, after the
+    /// rows before it, and a run that ends there does not check.
+    #[test]
+    fn a_short_run_checks_at_the_row_boundary() {
+        use crate::sparql::ctx::CHECKS;
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let column = || -> Vec<Id> { (0..2048).map(|i| Id::from_i64(i).unwrap()).collect() };
+        for (range, expected) in [(1008..1024, 0), (1009..1025, 1), (1024..1040, 1)] {
+            let mut cols = vec![column()];
+            let before = CHECKS.with(std::cell::Cell::get);
+            assert_eq!(short_run(&ctx, &mut cols, 1, range, 0).unwrap(), 16);
+            assert_eq!(CHECKS.with(std::cell::Cell::get) - before, expected);
+        }
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cols = vec![column()];
+        let error = short_run(&ctx, &mut cols, 1, 1009..1025, 0).unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error}");
+        // the 15 rows before the boundary moved, and the row on it did not
+        assert_eq!(cols[0][..15], column()[1009..1024]);
+        assert_eq!(cols[0][15], column()[15]);
+    }
+
     /// A set that a long run grew is freed at the second run after it, although short
-    /// runs do not use the set.
+    /// runs do not add their rows to the set.
     #[test]
     fn short_runs_free_the_set_of_a_long_run() {
         let store = Store::in_memory(StoreOptions::default());
@@ -1363,15 +1429,15 @@ mod tests {
                     .push_row(&[Id::from_i64(a).unwrap(), Id::from_i64(b).unwrap()]);
             }
             distinct.apply(&ctx, &mut buffer).unwrap();
-            (buffer.table.len, distinct.capacity())
+            (buffer.table.len, sizes(&distinct).2)
         };
         let long: Vec<_> = (0..4000).map(|b| (0, b)).collect();
         let (len, capacity) = apply(&long);
         assert_eq!(len, 4000);
-        assert!(capacity > FREE_ABOVE);
+        assert!(capacity > 1024);
         // The first short run empties the full set and the second frees it.
         let (len, capacity) = apply(&[(1, 1), (2, 1), (2, 1), (3, 1), (4, 1)]);
         assert_eq!(len, 4);
-        assert!(capacity <= FREE_ABOVE, "{capacity} rows of room");
+        assert!(capacity <= 1024, "{capacity} rows of room");
     }
 }

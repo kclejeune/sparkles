@@ -155,6 +155,9 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Storage for hashbrown::
     }
 }
 
+/// The rows a rebuild of a [`Rows`] table moves between checks for cancellation.
+const REBUILD_CHUNK: usize = 1024;
+
 /// The fewest entries a charged vector allocates when it grows.
 const MIN: usize = 16;
 
@@ -223,15 +226,10 @@ impl<V: Storage, A: Account> Charged<V, A> {
     /// before `f` runs, which for one collection is the size of the allocation that `f`
     /// makes, or an upper bound on it. `bound` is an upper bound on the size the
     /// collection reports after `f`. Afterwards the charge is set to what the
-    /// collection reports, whether `f` failed or not. A refused admission leaves the
-    /// buffer as it was.
+    /// collection reports, whether `f` failed or not, and an error of `f` is returned as
+    /// it is. A refused admission leaves the buffer as it was.
     #[cold]
-    fn grow<E>(
-        &mut self,
-        admit: u64,
-        bound: u64,
-        f: impl FnOnce(&mut V) -> std::result::Result<(), E>,
-    ) -> Result<()> {
+    fn grow(&mut self, admit: u64, bound: u64, f: impl FnOnce(&mut V) -> Result<()>) -> Result<()> {
         self.check();
         let old = self.charged;
         self.account.resize(old.saturating_add(admit))?;
@@ -241,8 +239,8 @@ impl<V: Storage, A: Account> Charged<V, A> {
             now <= bound.max(old) && now <= old.saturating_add(admit),
             "a grown allocation of {now} bytes above the {bound} predicted"
         );
-        self.settle(now)?;
-        done.map_err(|_| no_room())
+        let settled = self.settle(now);
+        done.and(settled)
     }
 
     /// Set the charge to the collection's size, after the collection freed or grew. A
@@ -328,7 +326,9 @@ impl<T, A: Account> Charged<Vec<T>, A> {
         let size = Self::size;
         let doubled = self.target(need, toward);
         let grow = |this: &mut Self, to: usize| {
-            this.grow(size(to), size(to), |v| v.try_reserve_exact(to - len))
+            this.grow(size(to), size(to), |v| {
+                v.try_reserve_exact(to - len).map_err(|_| no_room())
+            })
         };
         match grow(self, doubled) {
             Err(Error::BudgetExceeded(_)) if doubled > need => grow(self, need),
@@ -500,7 +500,9 @@ impl<T, A: Account> Charged<hashbrown::HashTable<T>, A> {
             return Ok(());
         }
         let grown = table_growth::<T>(self.value.len(), self.value.capacity(), more);
-        self.grow(grown, grown, |t| t.try_reserve(more, hasher))
+        self.grow(grown, grown, |t| {
+            t.try_reserve(more, hasher).map_err(|_| no_room())
+        })
     }
 
     /// The entry of `hash` that `eq` accepts, to change in place. It never grows the
@@ -548,7 +550,7 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher, A: Account>
             return Ok(());
         }
         let grown = table_growth::<T>(self.value.len(), self.value.capacity(), more);
-        self.grow(grown, grown, |s| s.try_reserve(more))
+        self.grow(grown, grown, |s| s.try_reserve(more).map_err(|_| no_room()))
     }
 
     /// Add an entry to room that [`Self::reserve`] made. Returns whether it was new.
@@ -648,23 +650,28 @@ impl Rows {
     /// Give the table room for `more` rows in a new allocation, with the old one live
     /// until every row has moved. The rows are read in the arena's order. Hashbrown's own
     /// growth reads them in the table's order, which misses the cache on each row of a
-    /// large set. A failed allocation leaves the table as it was.
-    fn regrow(&mut self, more: usize) -> std::result::Result<(), ()> {
+    /// large set. `check` runs before each [`REBUILD_CHUNK`] rows. Its error, which is
+    /// returned as it is, and a failed allocation leave the table as it was.
+    fn regrow(&mut self, more: usize, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
         // The room hashbrown asks for when it grows a table without removed entries, and
         // the one [`table_growth`] bounds.
         let len = self.table.len();
         let room = len
             .checked_add(more)
-            .ok_or(())?
+            .ok_or_else(no_room)?
             .max(self.table.capacity().saturating_add(1));
         let mut table = hashbrown::HashTable::new();
         table
             .try_reserve(room, |_| unreachable!("an empty table moves no entry"))
-            .map_err(|_| ())?;
-        for (number, row) in (0u32..).zip(self.ids.chunks_exact(self.width)) {
-            table.insert_unique(Self::hash(row), number, |_| {
-                unreachable!("the new table has room for every row")
-            });
+            .map_err(|_| no_room())?;
+        let mut numbers = 0u32..;
+        for chunk in self.ids.chunks(REBUILD_CHUNK * self.width) {
+            check()?;
+            for (row, number) in chunk.chunks_exact(self.width).zip(&mut numbers) {
+                table.insert_unique(Self::hash(row), number, |_| {
+                    unreachable!("the new table has room for every row")
+                });
+            }
         }
         debug_assert_eq!(table.len(), len, "the arena holds one row for each entry");
         self.table = table;
@@ -812,30 +819,40 @@ impl<A: Account> Charged<Rows, A> {
     /// Room for `more` rows. The growth of the table and of the arena is admitted as
     /// one before either allocates, with the arena at the table's room where the budget
     /// allows it and at what it needs where it does not. A refusal leaves both as they
-    /// were.
-    pub(super) fn reserve(&mut self, more: usize) -> Result<()> {
+    /// were. `check` is the query's check for cancellation, which a growth of the table
+    /// runs as it moves the rows. Its error leaves both as they were too, and is returned
+    /// as it is, without a second growth at the arena's need.
+    pub(super) fn reserve(
+        &mut self,
+        more: usize,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let Some(growth) = self.value.plan(more) else {
             if more.checked_mul(self.value.width).is_none() {
                 return Err(no_room());
             }
             return Ok(());
         };
-        let grow = |this: &mut Self, ids: Option<usize>| {
+        let admitted = std::cell::Cell::new(false);
+        let mut grow = |this: &mut Self, ids: Option<usize>| {
             let (admit, bound) = this.value.admit(&growth, ids);
             let table = growth.table.is_some();
             this.grow(admit, bound, |v: &mut Rows| {
+                admitted.set(true);
                 if table {
-                    v.regrow(more)?;
+                    v.regrow(more, &mut check)?;
                 }
                 if let Some(to) = ids {
-                    v.ids.try_reserve_exact(to - v.ids.len()).map_err(|_| ())?;
+                    v.ids
+                        .try_reserve_exact(to - v.ids.len())
+                        .map_err(|_| no_room())?;
                 }
-                Ok::<(), ()>(())
+                Ok(())
             })
         };
         match growth.arena {
             Some((preferred, need)) if preferred > need => match grow(self, Some(preferred)) {
-                Err(Error::BudgetExceeded(_)) => grow(self, Some(need)),
+                Err(Error::BudgetExceeded(_)) if !admitted.get() => grow(self, Some(need)),
                 r => r,
             },
             arena => grow(self, arena.map(|(_, need)| need)),
@@ -1159,7 +1176,7 @@ mod tests {
                 let base = ctx.live_bytes();
                 let mut set = Charged::rows(width, ctx.retained_charge(0).unwrap()).unwrap();
                 let row = |i: usize| ids(&vec![i as i64; width]);
-                set.reserve(32).unwrap();
+                set.reserve(32, || Ok(())).unwrap();
                 for i in 0..32 {
                     assert!(set.insert_reserved(&row(i), Rows::hash(&row(i))));
                 }
@@ -1168,7 +1185,7 @@ mod tests {
                 assert_eq!(held(&ctx, base), t + a);
                 let predicted = set.growth(40);
                 let before = ctx.mem_peak();
-                match set.reserve(40) {
+                match set.reserve(40, || Ok(())) {
                     Ok(()) => {
                         // the table's bound and the arena at the table's room, or at its
                         // need
@@ -1230,6 +1247,69 @@ mod tests {
         }
     }
 
+    /// A rebuild checks before each chunk of rows. An interruption at any of the checks
+    /// returns its own error, even one that looks like a refused admission, and leaves
+    /// the table, the arena, the rows and the charge as they were.
+    #[test]
+    fn an_interrupted_rebuild_leaves_the_set_as_it_was() {
+        let ctx = context(1 << 24);
+        let base = ctx.live_bytes();
+        let mut set = Charged::rows(2, ctx.retained_charge(0).unwrap()).unwrap();
+        let row = |i: usize| ids(&[i as i64, i as i64 * 3]);
+        set.reserve(3500, || Ok(())).unwrap();
+        for i in 0..3500 {
+            assert!(set.insert_reserved(&row(i), Rows::hash(&row(i))));
+        }
+        let sizes = (set.capacity(), set.arena_capacity(), set.bytes());
+        let more = sizes.0;
+        let refusal = || match context(1 << 10).retained_charge(1 << 20) {
+            Err(error @ Error::BudgetExceeded(_)) => error,
+            _ => panic!("a charge above the limit is refused"),
+        };
+        // 3,500 rows make four chunks
+        for stop in 1..=4 {
+            for budget in [false, true] {
+                let mut checks = 0;
+                let error = set
+                    .reserve(more, || {
+                        checks += 1;
+                        if checks < stop {
+                            Ok(())
+                        } else if budget {
+                            Err(refusal())
+                        } else {
+                            Err(Error::Cancelled)
+                        }
+                    })
+                    .unwrap_err();
+                assert_eq!(checks, stop, "an interruption is not retried");
+                if budget {
+                    assert!(matches!(error, Error::BudgetExceeded(_)), "{error}");
+                } else {
+                    assert!(matches!(error, Error::Cancelled), "{error}");
+                }
+                assert_eq!((set.capacity(), set.arena_capacity(), set.bytes()), sizes);
+                assert_eq!(held(&ctx, base), sizes.2);
+                assert_eq!(set.len(), 3500);
+            }
+        }
+        for i in 0..3500 {
+            assert_eq!(set.slot(&row(i), Rows::hash(&row(i))), Some(i as u32));
+        }
+        let mut checks = 0;
+        set.reserve(more, || {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checks, 4);
+        for i in 0..3500 {
+            assert_eq!(set.slot(&row(i), Rows::hash(&row(i))), Some(i as u32));
+        }
+        drop(set);
+        assert_eq!(ctx.live_bytes(), base);
+    }
+
     /// Rows of several grid labels spread over the tags and over the buckets' low bits.
     /// A hash of the unfolded words gives every row one tag from a shift of 38.
     #[test]
@@ -1263,8 +1343,8 @@ mod tests {
         let mut rows = Charged::rows(2, ctx.retained_charge(0).unwrap()).unwrap();
         let key = |i: i64| [ids(&[i % 701])[0], ids(&[i % 13])[0]];
         for batch in 0..40 {
-            pairs.reserve(500).unwrap();
-            rows.reserve(500).unwrap();
+            pairs.reserve(500, || Ok(())).unwrap();
+            rows.reserve(500, || Ok(())).unwrap();
             assert_eq!(pairs.bytes(), rows.bytes());
             for i in batch * 500..(batch + 1) * 500 {
                 let key = key(i * 7);
@@ -1286,7 +1366,7 @@ mod tests {
         let mut set = Charged::rows(1, ctx.retained_charge(0).unwrap()).unwrap();
         for i in 0..512 {
             let key = [Id::from_i64(511 - i).unwrap()];
-            set.reserve(1).unwrap();
+            set.reserve(1, || Ok(())).unwrap();
             assert!(set.insert_reserved(&key, Rows::hash(&key)));
         }
         for i in 0..512 {
@@ -1304,7 +1384,7 @@ mod tests {
         let ctx = context(1 << 24);
         let base = ctx.live_bytes();
         let mut set = Charged::rows(2, ctx.retained_charge(0).unwrap()).unwrap();
-        set.reserve(3).unwrap();
+        set.reserve(3, || Ok(())).unwrap();
         let (table, arena) = (set.capacity(), set.arena_capacity());
         assert_eq!(table, 3);
         assert_eq!(arena, 6);
@@ -1314,7 +1394,7 @@ mod tests {
             assert!(!set.insert_reserved(&row, Rows::hash(&row)));
         }
         assert_eq!(set.growth(0), 0);
-        set.reserve(0).unwrap();
+        set.reserve(0, || Ok(())).unwrap();
         assert_eq!(set.bytes(), held(&ctx, base));
         set.clear();
         assert_eq!((set.capacity(), set.arena_capacity()), (table, arena));
@@ -1371,7 +1451,7 @@ mod tests {
             catch_unwind(AssertUnwindSafe(|| r.insert_pair_reserved([row[0], row[1]]))).is_err()
         );
         assert_eq!((r.len(), r.arena_len(), r.bytes()), (0, 0, 0));
-        r.reserve(1).unwrap();
+        r.reserve(1, || Ok(())).unwrap();
         let wide = ids(&[1, 2, 3]);
         assert!(
             catch_unwind(AssertUnwindSafe(

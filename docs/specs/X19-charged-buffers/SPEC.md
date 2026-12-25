@@ -367,18 +367,25 @@ jobs of the GitHub workflow.
 `26c671fd2` changes how the row set of DISTINCT and grouping works inside the same
 admissions. A growth of its table allocates the new table and reinserts the rows in the
 arena's order, where hashbrown's own growth reads the arena in the table's order. Both
-tables are live during the move, as the growth rule admits. Keys of several columns fold
+tables are live during the move, as the growth rule admits. The move checks for cancellation
+before each 1,024 rows, and an interruption returns its own error and leaves the old table.
+Keys of several columns fold
 each ID before hashing, so Format 6 grid labels no longer give every row one table tag. Rows
 of two columns use an insert with a fixed key and one probe. An ordered run of at most 16
-rows that starts and ends in one batch is compared row by row and uses no set, unless the
-set is large enough that the next run may free it. The budget and spill tests pass with
-their expected sizes unchanged.
+rows that starts and ends in one batch is compared row by row and is not added to the set.
+The set still makes room for the run. A set that skipped it could first grow at a later run
+and then need a larger admission, since a growth holds the old and the new allocation
+together, and `a_short_run_keeps_the_admissions_of_later_runs` pins this with 512 bytes for
+the set.
 
-On `forge`, `distinct-two-wide` executes 0.962 times the instructions of `2f5906169` and
-takes 0.916 times the CPU time. `distinct-two` now plans as a semi-join ordered on both
+On `forge`, `distinct-two-wide` at `26c671fd2`, before the room for short runs and the checks
+of the move, executes 0.962 times the instructions of `2f5906169` and takes 0.916 times the
+CPU time. The grouping queries `predicate-subjects`, in both modes, and `types-grouped`, in
+automatic mode, were flagged or split and need a rerun. `distinct-two` now plans as a semi-join ordered on both
 output columns and keeps no set, so the cost measured in November no longer applies to its
-plan. The first elapsed-time run was invalid for its spread, and
-[item 1237](../../ROADMAP-DETAILS.md#performance-follow-ups) stays open for a valid one. The
+plan. The first elapsed-time run was invalid for its spread.
+[Item 1237](../../ROADMAP-DETAILS.md#performance-follow-ups) stays open until the final build
+shows that both costs are recovered. The
 [run record](../../benchmarks/memory/records/distinct-hotpath-2026-12-25/README.md) holds the
 counts and the samples.
 
