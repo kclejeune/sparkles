@@ -82,6 +82,8 @@ def load_policy(path):
         raise PolicyError(f"unknown keys: {', '.join(sorted(doc))}")
     if set(policy) != {"owner", "cargo-fail", "npm-fail", "max-exception-days"}:
         raise PolicyError("[policy] needs owner, cargo-fail, npm-fail and max-exception-days")
+    if not isinstance(policy["owner"], str) or not policy["owner"].strip():
+        raise PolicyError("[policy] owner must not be empty")
     for key, known in (("cargo-fail", CARGO_KINDS), ("npm-fail", NPM_SEVERITIES)):
         if not policy[key] or not set(policy[key]) <= known:
             raise PolicyError(f"{key} must list some of {', '.join(sorted(known))}")
@@ -109,6 +111,23 @@ def load_policy(path):
                 raise PolicyError(f"{name}: a second exception for {x['package']} in {lock}")
             seen.add(key)
     return policy, exceptions
+
+
+def in_force(x, today):
+    """Whether exception X applies on the UTC date TODAY."""
+    return x["added"] <= today <= x["expires"]
+
+
+def date_problems(exceptions, today):
+    """A problem for each exception that is not in force on the UTC date TODAY."""
+    problems = []
+    for x in exceptions:
+        if x["expires"] < today:
+            problems.append(f"the exception for {x['id']} expired on {x['expires']}; "
+                            f"{x['owner']} must fix the dependency or decide again")
+        elif x["added"] > today:
+            problems.append(f"the exception for {x['id']} is dated {x['added']}, after today, {today}")
+    return problems
 
 
 def parse_json(text, what):
@@ -178,16 +197,14 @@ def judge(findings, policy, exceptions, today):
                       and f["lockfile"] in x["lockfiles"]), None)
         if match is not None:
             used.add((match, f["lockfile"]))
-        if f["class"] in failing and (match is None or exceptions[match]["expires"] < today):
+        if f["class"] in failing and (match is None or not in_force(exceptions[match], today)):
             f["status"] = "fail"
             problems.append(f"{f['lockfile']}: {f['id']} ({f['class']}) in {f['package']} "
                             f"{', '.join(f['versions'])}: {f['title']}")
         else:
             f["status"] = "reported" if match is None else "excepted"
+    problems += [f"{EXCEPTIONS}: {p}" for p in date_problems(exceptions, today)]
     for i, x in enumerate(exceptions):
-        if x["expires"] < today:
-            problems.append(f"{EXCEPTIONS}: the exception for {x['id']} expired on {x['expires']}; "
-                            f"{x['owner']} must fix the dependency or decide again")
         for lock in x["lockfiles"]:
             if (i, lock) not in used:
                 problems.append(f"{EXCEPTIONS}: the exception for {x['id']} matches nothing in {lock}; remove it")
@@ -297,9 +314,8 @@ def main(argv=None):
     try:
         policy, exceptions = load_policy(ROOT / EXCEPTIONS)
         if args.check_policy:
-            expired = [x["id"] for x in exceptions if x["expires"] < today]
-            if expired:
-                raise PolicyError(f"expired exceptions: {', '.join(expired)}")
+            if problems := date_problems(exceptions, today):
+                raise PolicyError("; ".join(problems))
             print(f"{EXCEPTIONS}: {len(exceptions)} exceptions")
             return 0
         out = ROOT / OUT

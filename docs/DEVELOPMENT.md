@@ -1545,8 +1545,8 @@ scan. The first choice is to update the dependency in every lockfile that holds 
 no fixed version exists or shipped code cannot reach the defect, an `[[exception]]` entry
 accepts one advisory for one package in the lockfiles it names. The entry records an
 owner, a rationale and the dates it was added and expires, at most 90 days apart. The scan
-fails when an exception expires and when it no longer matches a finding, so stale entries
-are removed. `python3 scripts/advisories.py --check-policy` checks the file without the
+fails when an exception expires, when it is dated after the current UTC day and when it no
+longer matches a finding, so stale entries are removed. `python3 scripts/advisories.py --check-policy` checks the file without the
 network.
 
 The workflow pins its actions to commits and names the tag of each in a comment. To update

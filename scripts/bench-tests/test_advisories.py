@@ -122,6 +122,37 @@ class Advisories(unittest.TestCase):
         self.assertIn("crates/sparkles-py/Cargo.lock", other[0])
         self.assertIn("matches nothing", self.judge([], text)[0])
 
+    def test_an_exception_dated_in_the_future_is_refused(self):
+        text = POLICY + EXCEPTION
+        found = advisories.cargo_findings(cargo([row("RUSTSEC-2026-0001")]), "Cargo.lock")
+        early = self.judge(found, text, datetime.date(2026, 11, 30))
+        self.assertEqual(found[0]["status"], "fail")
+        self.assertEqual(len(early), 2)
+        self.assertIn("is dated 2026-12-01, after today", early[1])
+        # the first day counts
+        self.assertEqual(self.judge(found, text, datetime.date(2026, 12, 1)), [])
+
+    def test_the_offline_check_applies_the_dates(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+
+        def status(added, expires):
+            day = lambda n: str(today + datetime.timedelta(days=n))
+            text = EXCEPTION.replace("2026-12-01", day(added)).replace("2026-12-31", day(expires))
+            with tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                (root / ".github").mkdir()
+                (root / advisories.EXCEPTIONS).write_text(POLICY + text)
+                return self.main(root, mock.Mock(side_effect=AssertionError), "--check-policy")
+
+        self.assertEqual(status(-1, 5), 0)
+        self.assertEqual(status(2, 5), 1)
+        self.assertEqual(status(-5, -2), 1)
+
+    def test_the_policy_names_an_owner(self):
+        for owner in ('""', '" "', "7", '["someone"]'):
+            with self.subTest(owner), self.assertRaisesRegex(advisories.PolicyError, "owner must not be empty"):
+                self.policy(POLICY.replace('"someone"', owner))
+
     def test_malformed_exceptions_are_refused(self):
         for old, new, why in (
             ('owner = "someone"\nrationale', "rationale", "owner"),
@@ -167,12 +198,12 @@ class Advisories(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), b"tool")
             self.assertTrue(dest.stat().st_mode & 0o100)
 
-    def main(self, root, scan):
+    def main(self, root, scan, *args):
         with mock.patch.object(advisories, "ROOT", root), mock.patch.object(advisories, "scan", scan), \
                 mock.patch.dict(advisories.os.environ), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             advisories.os.environ.pop("GITHUB_STEP_SUMMARY", None)
-            return advisories.main([])
+            return advisories.main(list(args))
 
     def test_exit_status_and_report(self):
         with tempfile.TemporaryDirectory() as d:
