@@ -877,7 +877,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, or on the branch when the task works on a single branch, `read` on the whole dataset or branch for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -953,7 +953,7 @@ type DatasetQuota = {
 type Task = {
   id: string;
   kind: "compact" | "backup" | "reason" | "load" | "clone" | "export" | "text-rebuild" | "geo-index"
-      | "backup-create" | "backup-restore" | "backup-verify" | "backup-gc" | "backup-policy"
+      | "backup-create" | "backup-restore" | "backup-copy" | "backup-verify" | "backup-gc" | "backup-policy"
       | "algo-run" | "algo-view" | "tier" | …;
   dataset: string;          // "" for a server-wide task (listed for server admins only)
   target?: string;          // the dataset a clone creates; for backup tasks see Backup repositories
@@ -985,6 +985,12 @@ returns `503`. The task list keeps every queued and running task and the 200 mos
 finished ones. An automatic compaction starts only when a slot is free, and never waits as
 `queued`.
 
+**Tasks on a branch.** A clone, an index build, a reasoning run, a vector projection or a
+backup task that was started with `?branch=` belongs to that branch. Only callers with
+`read` on the whole branch see it, and `admin` on the branch cancels it. Callers whose
+grants cover `main` alone get `404`. Readers of the dataset that a clone or a restore
+creates see the task as well.
+
 ### Task progress
 
 A running task of any kind can carry `progress`, `message`, `phase` and
@@ -997,13 +1003,18 @@ in `message`, as in `uploading · 120 of 310 MB · 14 new blobs · 3 reused` or
 `writing quads · 1.2M of 8.4M quads`.
 
 `estimatedRemainingMs` is only present while a task does counted work, since a prediction
-needs a known total. It follows the average speed since that work started and is smoothed
-over a few seconds. It is absent in the first second and below 2% of the counted work. The
-time that later steps without a count need is not part of it.
+needs a known total. It predicts the end of the counted step that the task is in. It follows
+the average speed since that step started, is smoothed over a few seconds and starts again
+with the next counted step. It is absent in the first second and below 2% of the counted
+work. The time that later steps need is not part of it.
+
+`progress` covers the whole task. The members of a server backup, the backups of a
+verification and the check after a restore each fill their own part of it, so it does not
+start again with each of them.
 
 | Tasks | Counted work | Phase only |
 |---|---|---|
-| Backup repository tasks (`backup-*`) | Bytes uploaded or downloaded, blobs checked or deleted, and backups copied | Planning, publishing the manifest and the check after a restore |
+| Backup repository tasks (`backup-*`) | Bytes uploaded or downloaded, manifests read, blobs checked or deleted, and backups copied | Planning, listing blobs, publishing the manifest and the check after a restore |
 | `backup` | Quads written | Finishing the file |
 | `compact` and rebases of a snapshot | Quads read and rows merged by a full compaction, and quads of a rebase | Partial compactions, statistics and publication |
 | `clone` | Quads or bytes copied | Full-text index and publication |
@@ -9452,6 +9463,7 @@ are backed up too, each through its temporary copy on disk.
 |---|---|---|---|
 | `backup-create` | the dataset | the backup name | `BackupSummary` |
 | `backup-restore` | `{ds}` of the route | the dataset created or replaced | see [Restore](#restore) |
+| `backup-copy` | `""` | the source repository | `CopyReport` |
 | `backup-verify` | the dataset, or `""` for a repository | the backup name, or the repository | `VerifyReport` |
 | `backup-gc` | `""` | the repository | `GcReport` |
 | `backup-policy` | `""` | the policy | `PolicyRun` |

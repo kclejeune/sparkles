@@ -201,8 +201,8 @@ only their results.
 | `backup`, `backup create`, `restore`, `restore-server`, `restore-protected`, `verify` and `policy run`, `backup repo verify`, `gc` and `copy` | The operation itself, or the server's task with `--server`. A dump with `backup --loc --out` counts quads. |
 | `dump` | Quads written, or bytes received with `--server`. The bar is left out when the dump goes to the terminal. |
 | `compact`, `snapshot rebase`, `clone`, `dataset clone` | Quads and rows, or files copied. `dataset clone --server` follows the server's task. |
-| `index text`, `index geo` and `index vector` with `build`, `create` or `rebuild` | The part of the index that is built. |
-| `infer`, `infer export`, `reason run`, `algo run`, `views put`, `views rebuild` | The phase. Only the write of `algo run --write-graph` counts its batches. |
+| `index text`, `index geo` and `index vector` with `build`, `create` or `rebuild` | The part of the index that is built. `index geo status` draws it too, since opening a database builds its spatial index in memory. |
+| `infer`, `infer export`, `reason run`, `reason classify`, `ontology classify`, `ontology check`, `algo run`, `views put`, `views rebuild` | The phase. Only the write of `algo run --write-graph` counts its batches. |
 
 The predicted time appears only for work with a known total, as
 [Task progress](../API.md#task-progress) describes for the tasks of a server. The bar is

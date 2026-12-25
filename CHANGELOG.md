@@ -559,9 +559,9 @@
 ### Progress of long-running operations
 
 - Backups, restores, verifications, dumps, clones, compactions, snapshot rebases, index
-  builds, reasoning runs, graph algorithms and view builds draw a progress bar on standard
-  error when it is a terminal. Each of these commands takes `--quiet` (`-q`), which turns
-  the bar off. Backup commands with `--server` and `dataset clone --server` draw the
+  builds, reasoning runs, ontology classifications and profile checks, graph algorithms and
+  view builds draw a progress bar on standard error when it is a terminal. Each of these
+  commands takes `--quiet` (`-q`), which turns the bar off. Backup commands with `--server` and `dataset clone --server` draw the
   progress of the server's task.
 - The `phase` and `estimatedRemainingMs` fields of `/$/tasks` are now set for every kind of
   task and not only for loads. The estimate is present while a task does counted work. A
@@ -577,6 +577,12 @@
   terminal, and `algo run --write-graph` no longer prints a line per batch.
 - `sparkles compact` hides its informational log messages on a terminal and with
   `--quiet`, unless `RUST_LOG` asks for them.
+- A task started with `?branch=` now belongs to that branch. Its readers see it and its
+  administrators cancel it, and callers whose grants cover only another branch no longer
+  see it.
+- An N-Quads backup that is cancelled or passes its deadline during its last writes no
+  longer publishes its file.
+- Ctrl-C now stops `backup restore --data` while the restore runs.
 - Added `task::OperationTracker`, `Store::backup_controlled`, `progress::observed` and
   `build_progress` on the index handles to the Rust API.
 
