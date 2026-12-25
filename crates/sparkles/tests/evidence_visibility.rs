@@ -3090,23 +3090,8 @@ fn skolem_map_rejection_pin_budget_combined_max_hidden_and_secondary_surface() {
         "expected BudgetExceeded(HiddenQuads), got {cap_mask_err:?}"
     );
 
-    // 4. Secondary surface (geo map) runs masking for restricted callers and stays fail-closed.
-    #[cfg(feature = "geo")]
-    {
-        let fc = sparkles::geo::map::features_in_box_of(
-            &ds.store().snapshot(),
-            &sparkles::geo::map::BoxQuery {
-                bbox: [-180.0, -90.0, 180.0, 90.0],
-                graph: Some(OUTPUT.into()),
-                predicate: None,
-                limit: 10,
-                tolerance: None,
-            },
-            Some(&reader_full),
-        )
-        .unwrap();
-        assert_eq!(fc["features"].as_array().unwrap().len(), 0);
-    }
+    // 4. Secondary surfaces mask projected triples for restricted callers. The geo map has
+    // a test of its own, `geo_map_hides_projected_geometries_without_readable_support`.
     #[cfg(feature = "shacl")]
     {
         let form_model = ds
@@ -3125,6 +3110,78 @@ fn skolem_map_rejection_pin_budget_combined_max_hidden_and_secondary_surface() {
             "forms surface must not expose hidden projected triple: {rendered}"
         );
     }
+}
+
+/// The geo map draws a projected geometry only for a caller who can read a support of it.
+/// Each geometry is drawn for some caller, so an empty map cannot pass for a masked one.
+#[cfg(feature = "geo")]
+#[test]
+fn geo_map_hides_projected_geometries_without_readable_support() {
+    const AS_WKT: &str = "http://www.opengis.net/ont/geosparql#asWKT";
+    const WKT: &str = "http://www.opengis.net/ont/geosparql#wktLiteral";
+    let ds = configured(false);
+    let located = |s: &str, wkt: &str| {
+        Triple::new(
+            iri(s),
+            iri(AS_WKT),
+            Literal::new_typed_literal(wkt, iri(WKT)),
+        )
+    };
+    let ca = propose_in(
+        &ds,
+        SOURCES_A,
+        CLAIMS_A,
+        "src-a",
+        "a1",
+        located("urn:site:a", "POINT(1 2)"),
+    );
+    let cb = propose_in(
+        &ds,
+        SOURCES_B,
+        CLAIMS_B,
+        "src-b",
+        "b1",
+        located("urn:site:b", "POINT(3 4)"),
+    );
+    decide(&ds, &ca, Disposition::Accepted, None);
+    decide(&ds, &cb, Disposition::Accepted, None);
+
+    let drawn = |graph: Option<&str>, access: Option<&GraphAccess>| -> Vec<String> {
+        let fc = sparkles::geo::map::features_in_box_of(
+            &ds.store().snapshot(),
+            &sparkles::geo::map::BoxQuery {
+                bbox: [-180.0, -90.0, 180.0, 90.0],
+                graph: graph.map(Into::into),
+                predicate: None,
+                limit: 10,
+                tolerance: None,
+            },
+            access,
+        )
+        .unwrap();
+        assert_eq!(fc["truncated"], false);
+        let mut subjects: Vec<String> = fc["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["properties"]["subject"].as_str().unwrap().to_string())
+            .collect();
+        subjects.sort();
+        subjects
+    };
+    let reader_a = reading(&[OUTPUT, DECISIONS, SUPPORTS, CLAIMS_A, SOURCES_A]);
+    let reader_b = reading(&[OUTPUT, DECISIONS, SUPPORTS, CLAIMS_B, SOURCES_B]);
+    let output_only = reading(&[OUTPUT]);
+    for graph in [Some(OUTPUT), None] {
+        assert_eq!(drawn(graph, None), ["urn:site:a", "urn:site:b"]);
+        assert_eq!(drawn(graph, Some(&reader_a)), ["urn:site:a"]);
+        assert_eq!(drawn(graph, Some(&reader_b)), ["urn:site:b"]);
+        assert!(drawn(graph, Some(&output_only)).is_empty());
+    }
+    // losing the support takes the geometry off the reader's map
+    withdraw(&ds, &ca);
+    assert!(drawn(Some(OUTPUT), Some(&reader_a)).is_empty());
+    assert_eq!(drawn(Some(OUTPUT), Some(&reader_b)), ["urn:site:b"]);
 }
 
 #[test]
