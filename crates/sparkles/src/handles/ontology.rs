@@ -3176,10 +3176,17 @@ fn open_terminology(
         &|bytes| work.lock().grow(bytes as u64),
     )
     .map_err(crate::handles::from_anyhow)?;
-    if resolved.imports.iter().any(|i| i.graph.is_none()) || !resolved.warnings.is_empty() {
+    let mut ids = Vec::with_capacity(resolved.graphs.len());
+    for g in &resolved.graphs {
+        check(opts)?;
+        ids.push(g.try_id(snap)?);
+    }
+    // the resolver also warns once of each selected graph without triples, which `present`
+    // judges below, and an import that resolved has some
+    let empty = ids.iter().filter(|id| id.is_none()).count();
+    if resolved.imports.iter().any(|i| i.graph.is_none()) || resolved.warnings.len() > empty {
         return Err(Error::invalid("the terminology has unresolved imports"));
     }
-    let ids: Vec<_> = resolved.graphs.iter().map(|g| g.id(snap)).collect();
     if present && !graphs.is_empty() {
         for id in &ids {
             check(opts)?;

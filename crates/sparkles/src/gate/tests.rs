@@ -2312,6 +2312,35 @@ fn a_conservativity_check_names_the_state_it_cannot_judge() {
     assert_eq!(r.status, Status::Passed, "{r:?}");
     let r = run_on(&suite, &with, &without).results.remove(0);
     assert_eq!(r.code, Some("input-invalid"), "{r:?}");
+    assert!(r.messages[0].contains("after the change"), "{r:?}");
+    assert!(r.messages[0].contains("graph is missing"), "{r:?}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn a_graph_the_first_state_lacks_hides_no_import_it_leaves_open() {
+    let suite = suite(
+        "<urn:s> a chk:Suite ; chk:check <urn:c> .
+         <urn:c> a chk:ConservativityCheck ; chk:graph <urn:onto> , <urn:other> .",
+    )
+    .unwrap();
+    for (import, status) in [
+        ("", Status::Passed),
+        ("; owl:imports :absent", Status::Error),
+    ] {
+        let ds = Dataset::memory();
+        let (before, after) = states(
+            &ds,
+            &format!("{TERMS} INSERT DATA {{ GRAPH :other {{ :o a owl:Ontology {import} }} }}"),
+            &format!("{TERMS} INSERT DATA {{ GRAPH :onto {{ :A a owl:Class }} }}"),
+        );
+        let r = run_on(&suite, &before, &after).results.remove(0);
+        assert_eq!(r.status, status, "{r:?}");
+        if status == Status::Error {
+            assert!(r.messages[0].contains("before the change"), "{r:?}");
+            assert!(r.messages[0].contains("unresolved imports"), "{r:?}");
+        }
+    }
 }
 
 #[cfg(feature = "ontology")]
