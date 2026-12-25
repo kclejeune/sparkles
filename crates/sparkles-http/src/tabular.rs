@@ -154,25 +154,28 @@ pub(super) fn client_name(p: &Path) -> String {
     }
 }
 
-/// The error `e` of the table spooled at `path`, naming the file as a client may see it.
-fn table_error(e: sparkles::Error, path: &Path) -> sparkles::Error {
-    use sparkles::Error;
+/// The message `m` about the table spooled at `path`, naming the file as a client may see
+/// it.
+fn table_message(m: &str, path: &Path) -> String {
     let name = client_name(path);
     let shown = display_name(&name);
-    let path = path.to_string_lossy();
-    let clean = |m: String| {
-        let m = m.replace(&*path, &shown);
-        if name.is_empty() || name == shown {
-            m
-        } else {
-            m.replace(&name, &shown)
-        }
-    };
+    let m = m.replace(&*path.to_string_lossy(), &shown);
+    if name.is_empty() || name == shown {
+        m
+    } else {
+        m.replace(&name, &shown)
+    }
+}
+
+/// The error `e` of the table spooled at `path`, with its [`table_message`].
+fn table_error(e: sparkles::Error, path: &Path) -> sparkles::Error {
+    use sparkles::Error;
+    let clean = |m: String| table_message(&m, path);
     match e {
         Error::Invalid(m) => Error::Invalid(clean(m)),
         Error::Unsupported(m) => Error::Unsupported(clean(m)),
         Error::RdfParse(m) => Error::RdfParse(clean(m)),
-        Error::Io(e) if e.to_string().contains(&*path) => {
+        Error::Io(e) if e.to_string().contains(&*path.to_string_lossy()) => {
             Error::Io(std::io::Error::new(e.kind(), clean(e.to_string())))
         }
         e => e,
@@ -408,11 +411,12 @@ pub(super) fn convert(
             None,
         ))
         .map_err(|e| table_error(e, f))?;
+        let warnings: Vec<String> = stats.warnings.iter().map(|w| table_message(w, f)).collect();
         let mut r = json!({
             "file": display_name(&name),
             "rows": stats.rows,
             "triples": stats.triples,
-            "warnings": stats.warnings,
+            "warnings": warnings,
         });
         if let Some(c) = stats.lookup_commit {
             r["lookupCommit"] = c.into();

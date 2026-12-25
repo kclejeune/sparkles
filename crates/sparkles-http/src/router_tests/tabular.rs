@@ -46,6 +46,39 @@ async fn csvw_warn_keeps_bad_cells_and_reports_them() {
 }
 
 #[tokio::test]
+async fn csvw_warnings_name_the_file_as_the_client_may_see_it() {
+    let s = server();
+    let mapping = r#"{"@context":"http://www.w3.org/ns/csvw","tableSchema":{"columns":[{"name":"id","datatype":"integer","propertyUrl":"urn:id"}]}}"#;
+    // More bad cells than are listed, so that the note about the rest is there too.
+    let table = format!("id\n{}", "abc\n".repeat(200));
+    for (file, shown) in [
+        ("bad.csv", "bad.csv"),
+        ("C:\\data\\bad.csv", "bad.csv"),
+        ("bad\u{202e}.csv", "bad?.csv"),
+    ] {
+        let parts = [("mapping", None, mapping), ("file", Some(file), &*table)];
+        let url = "/ds/upload?base=http://example.org/&csvwErrors=warn";
+        let r = send(&s.app, multipart(url, &parts)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let report = &r.json()["tables"][0];
+        assert_eq!(report["file"], shown);
+        let warnings = report["warnings"].as_array().unwrap();
+        let has = |start: &str, end: &str| {
+            let mut texts = warnings.iter().filter_map(|w| w.as_str());
+            texts.any(|w| w.starts_with(start) && w.ends_with(end))
+        };
+        assert!(has(&format!("{shown}: row "), ""), "{report}");
+        assert!(
+            has(&format!("{shown}: column "), "are not listed"),
+            "{report}"
+        );
+        for hidden in ["C:", "\u{202e}", "sparkles-upload-"] {
+            assert!(!r.text().contains(hidden), "{file:?}: {report}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn csv_bodies_use_the_default_mapping() {
     let s = server();
     let r = send(
