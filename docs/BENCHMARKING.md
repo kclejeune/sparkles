@@ -1460,8 +1460,9 @@ servers run with `--no-embedding`, so nothing leaves the worker. Each run's
 predicate with its own filter, so each has a circuit of its own and every commit that
 writes a literal touches all of them. Write-path items of
 F13 compare `--views none` with `async:N` to measure what views add to a commit.
-`commit:Q` and `graph:N` are reserved for commit-time and graph views and are refused
-until the server has them.
+`--views graph:N` defines N graph views over the same predicate, whose rows the server
+writes to their graphs in one further commit per maintenance round. `commit:Q` is reserved
+for commit-time views and is refused until the server has them.
 
 `delay-us=4000` adds 4 ms to every synchronization and write-through write, so that a
 machine whose synchronization takes a fraction of a millisecond shows the cost of a slow

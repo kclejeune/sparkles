@@ -106,6 +106,16 @@ for v in $VARIANTS; do
             >> "$R/load-$b.log" 2>&1 || fail "view v$i on $b, see load-$b.log"
         done
         ;;
+      # graph:N defines N graph views over the same predicate, which share one view commit
+      # per maintenance round
+      graph:*)
+        for i in $(seq "${VIEWS#graph:}"); do
+          # shellcheck disable=SC2046 # the loader is a command line
+          taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") views put --loc "stores/$b" "v$i" --as-graph \
+            "CONSTRUCT { ?s <urn:wb:view> ?o } WHERE { ?s <urn:wb:p> ?o FILTER(?o != \"view $i\") }" --wait 600 \
+            >> "$R/load-$b.log" 2>&1 || fail "view v$i on $b, see load-$b.log"
+        done
+        ;;
       *) fail "unknown views ${VIEWS}" ;;
     esac
     log "$b loaded, index ${INDEX:-none}, views ${VIEWS:-none}"

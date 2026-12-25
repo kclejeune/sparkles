@@ -1850,7 +1850,7 @@ flag "--writer-changes <n>" default="20000" help="requests of the writers scenar
 flag "--mixed-changes <n>" default="5000" help="requests of the mixed scenario"
 flag "--write-rate <n>" default="0" help="pace the writers of writers and mixed to this many requests per second in total (0: unpaced)"
 flag "--index <kind>" default="none" help="an index configured on every store after loading: none, text, geo or embed"
-flag "--views <spec>" default="none" help="views defined on every store after loading: none or async:N (commit:Q and graph:N wait for items 421 and 420)"
+flag "--views <spec>" default="none" help="views defined on every store after loading: none, async:N or graph:N (commit:Q waits for item 421)"
 flag "--cargo-args <flags>" help="extra cargo build flags for revisions"
 flag "--build-host <host>" help="where revisions are built: local, auto, SSH host or admitted boat:bx_ID (default auto with SPARKLES_SCREEN_BUILD_HOSTS set, else local)"
 flag "--out <dir>" help="results directory (default .artifacts/screen-write/<UTC time>)"
