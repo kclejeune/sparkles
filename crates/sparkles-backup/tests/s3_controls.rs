@@ -199,7 +199,8 @@ async fn protected_archive_copies_reuse_cold_blobs_and_extend_retention_at_publi
     let options = CopyOptions {
         ctl: Ctl {
             progress: Some(Arc::new(move |_, message| {
-                if message == "copying first" {
+                // the first deadline is taken, and no blob is sent yet
+                if message.starts_with("copying") {
                     state_for_progress.lock().unwrap().clock_offset_minutes = 10;
                 }
             })),
@@ -209,6 +210,7 @@ async fn protected_archive_copies_reuse_cold_blobs_and_extend_retention_at_publi
     };
     let first = source.copy_to(&target, &options).await.unwrap();
     assert_eq!(first.copied, ["first"]);
+    assert_eq!(state.lock().unwrap().clock_offset_minutes, 10);
     assert!(first.uploaded_blobs > 0);
     let manifest = target.manifest("first").await.unwrap();
     let shared = format!(
