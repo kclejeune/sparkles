@@ -13,6 +13,17 @@ use tokio::sync::{mpsc, oneshot};
 mod dump_file;
 
 const CHUNK: usize = 64 << 10;
+/// The size that the chunks of a dump grow to. A dump of any length then crosses into
+/// JavaScript a quarter as often, for up to 768 KiB in its queue and its writer in place
+/// of 192 KiB. The chunks of a query are charged to its memory budget and stay at
+/// [`CHUNK`] unless the caller asks for more.
+const DUMP_CHUNK: usize = 256 << 10;
+const MAX_CHUNK: u64 = 4 << 20;
+
+/// The largest chunk of a stream, from its `chunkBytes` option.
+fn chunk_limit(v: &Value, default: usize) -> sparkles::Result<usize> {
+    Ok(checked_unit(v, "chunkBytes", MAX_CHUNK)?.map_or(default, |n| n as usize))
+}
 enum StreamResult {
     Eager(Box<QueryResult>),
     Streaming(OpenCursor),
@@ -509,7 +520,8 @@ type Chunk = sparkles::Result<Option<OutputChunk>>;
 
 pub struct OutputChunk {
     bytes: Vec<u8>,
-    credit: credit::Credit,
+    /// held until the bytes are copied into the runtime
+    _credit: credit::Credit,
 }
 
 impl ToNapiValue for OutputChunk {
@@ -517,12 +529,10 @@ impl ToNapiValue for OutputChunk {
         env: napi::sys::napi_env,
         val: Self,
     ) -> napi::Result<napi::sys::napi_value> {
-        if matches!(val.credit, credit::Credit::Scan) {
-            // SAFETY: the caller supplied a valid N-API environment.
-            return unsafe { Buffer::to_napi_value(env, val.bytes.into()) };
-        }
         // A runtime-owned copy retires query credit promptly, even if V8 keeps
-        // the JS Buffer for many more pulls without running its collector.
+        // the JS Buffer for many more pulls without running its collector. JavaScript
+        // hands its memory to the consumer without a second copy, which it could not do
+        // with external memory, since no consumer could transfer that.
         let buffer = BufferSlice::copy_from(&Env::from_raw(env), &val.bytes)
             .map_err(|e| napi::Error::new(e.status, "failed to copy result chunk"))?;
         Ok(buffer.raw())
@@ -539,10 +549,21 @@ struct Sink {
     /// the deadline pause of the query written to this sink, which a wait for JavaScript
     /// to read adds to
     pause: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// the size of the next chunk, which doubles up to `limit` from chunk to chunk, so
+    /// that the first bytes of a stream do not wait for a large one
+    chunk: usize,
+    limit: usize,
 }
 impl Sink {
-    fn new(sender: mpsc::Sender<Chunk>, reader: Option<ReaderSlot>, budget: Budget) -> Self {
+    fn new(
+        sender: mpsc::Sender<Chunk>,
+        reader: Option<ReaderSlot>,
+        budget: Budget,
+        limit: usize,
+    ) -> Self {
         Sink {
+            chunk: limit.min(CHUNK),
+            limit,
             sender,
             buffer: Vec::new(),
             credit: credit::Credit::Scan,
@@ -552,6 +573,22 @@ impl Sink {
             pause: None,
         }
     }
+    /// Allocate the next chunk, whose size the budget admits first.
+    fn begin_chunk(&mut self) -> std::io::Result<()> {
+        let mut credit = self.budget.reserve(self.chunk);
+        if self.chunk > CHUNK && matches!(credit, Err(EngineError::BudgetExceeded(_))) {
+            // The larger chunks are an economy that a tight budget does without.
+            self.chunk = CHUNK;
+            self.limit = CHUNK;
+            credit = self.budget.reserve(CHUNK);
+        }
+        self.credit = credit.map_err(|e| {
+            self.refused = Some(e);
+            std::io::Error::other("query output allocation refused")
+        })?;
+        self.buffer = Vec::with_capacity(self.chunk);
+        Ok(())
+    }
     fn flush_chunk(&mut self) -> std::io::Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
@@ -559,7 +596,7 @@ impl Sink {
         let closed = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed");
         let bytes = OutputChunk {
             bytes: std::mem::take(&mut self.buffer),
-            credit: std::mem::replace(&mut self.credit, credit::Credit::Scan),
+            _credit: std::mem::replace(&mut self.credit, credit::Credit::Scan),
         };
         let bytes = match self.sender.try_send(Ok(Some(bytes))) {
             Ok(()) => return Ok(()),
@@ -591,17 +628,14 @@ impl Write for Sink {
         let n = bytes.len();
         while !bytes.is_empty() {
             if self.buffer.capacity() == 0 {
-                self.credit = self.budget.reserve(CHUNK).map_err(|e| {
-                    self.refused = Some(e);
-                    std::io::Error::other("query output allocation refused")
-                })?;
-                self.buffer = Vec::with_capacity(CHUNK);
+                self.begin_chunk()?;
             }
-            let take = bytes.len().min(CHUNK - self.buffer.len());
+            let take = bytes.len().min(self.chunk - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() == CHUNK {
-                self.flush_chunk()?
+            if self.buffer.len() == self.chunk {
+                self.flush_chunk()?;
+                self.chunk = self.chunk.saturating_mul(2).min(self.limit);
             }
         }
         Ok(n)
@@ -886,27 +920,24 @@ impl NativeDataset {
             return Err(invalid("dumpToString requires uncompressed text output"));
         }
         let graph = dump_graph(&v, fmt).map_err(err)?;
+        let limit = chunk_limit(&v, DUMP_CHUNK).map_err(err)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let workerflag = flag.clone();
         let (sender, receiver) = mpsc::channel(2);
         // The dump runs on the runtime's blocking pool, which bounds and reuses threads.
         napi::bindgen_prelude::spawn_blocking(move || {
             let completion = sender.clone();
-            let result = (|| {
-                let sink = Sink::new(sender, None, Budget::Scan);
-                let mut writer = compression.writer(sink, None, 1)?;
-                if let Some(graph) = graph {
-                    shared.ds.dump_graph(graph.as_ref(), &mut writer, fmt)?;
-                } else {
-                    shared.ds.dump(&mut writer, fmt)?;
-                }
-                if workerflag.load(Ordering::Relaxed) {
-                    return Err(EngineError::Cancelled);
-                }
-                writer.finish()?;
-                Ok(())
-            })();
-            let _ = completion.blocking_send(result.map(|()| None));
+            let sink = Sink::new(sender, None, Budget::Scan, limit);
+            // A cancelled dump stops at its next write, also while a codec absorbs its
+            // output or a graph's scan runs with no consumer waiting.
+            let result = sparkles_binding_support::export::encode(
+                sink,
+                compression,
+                &|| dump_file::check(&workerflag, deadline),
+                |writer| dump_file::serialize(&shared.ds, graph.as_ref(), fmt, writer),
+            );
+            let _ = completion.blocking_send(result.map(|_| None));
         });
         Ok(NativeByteStream {
             pending: Mutex::new(None),
@@ -924,9 +955,10 @@ impl NativeDataset {
     ) -> napi::Result<String> {
         let shared = self.get(false)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         blocking(move || {
-            dump_file::run(&shared.ds, Path::new(&path), &v, &flag).map(|n| n.to_string())
+            dump_file::run(&shared.ds, Path::new(&path), &v, &flag, deadline).map(|n| n.to_string())
         })
         .await
     }
@@ -940,6 +972,7 @@ impl NativeDataset {
         let shared = self.get(false)?;
         let v = parse(&options)?;
         let mode = execution(&v, false)?;
+        let limit = chunk_limit(&v, CHUNK).map_err(err)?;
         let flag = cancel.flag.clone();
         let deadline = operation_deadline(&v).map_err(err)?;
         let stream_permit = query_permit(&v, &flag, deadline).await?;
@@ -976,7 +1009,7 @@ impl NativeDataset {
             };
             let completion = sender.clone();
             let result = (|| {
-                let mut sink = Sink::new(sender, Some(slot), result.budget());
+                let mut sink = Sink::new(sender, Some(slot), result.budget(), limit);
                 if let StreamResult::Streaming(execution) = &result {
                     sink.pause = Some(execution.deadline_pause());
                 }
@@ -1032,7 +1065,7 @@ mod output_tests {
         let r = ds.query("SELECT ?x { VALUES ?x { 1 } }").unwrap();
         let before = r.live_memory_bytes();
         let (sender, mut receiver) = mpsc::channel(2);
-        let mut sink = Sink::new(sender, None, Budget::Query(r.output_budget()));
+        let mut sink = Sink::new(sender, None, Budget::Query(r.output_budget()), CHUNK);
         sink.write_all(&vec![1; CHUNK + 1]).unwrap();
         assert_eq!(r.live_memory_bytes(), before + 2 * CHUNK as u64);
         let chunk = receiver.try_recv().unwrap().unwrap().unwrap();
@@ -1041,5 +1074,40 @@ mod output_tests {
         assert_eq!(r.live_memory_bytes(), before + CHUNK as u64);
         drop(chunk);
         assert_eq!(r.live_memory_bytes(), before);
+    }
+
+    #[test]
+    fn chunks_grow_to_their_limit_and_stay_small_under_a_tight_budget() {
+        let sizes = |budget: Budget, limit: usize, bytes: usize| {
+            let (sender, mut receiver) = mpsc::channel(64);
+            let mut sink = Sink::new(sender, None, budget, limit);
+            sink.write_all(&vec![1; bytes]).unwrap();
+            sink.flush().unwrap();
+            drop(sink);
+            let mut sizes = Vec::new();
+            while let Ok(chunk) = receiver.try_recv() {
+                sizes.push(chunk.unwrap().unwrap().bytes.len());
+            }
+            sizes
+        };
+        assert_eq!(
+            sizes(Budget::Scan, 4 * CHUNK, 12 * CHUNK),
+            [CHUNK, 2 * CHUNK, 4 * CHUNK, 4 * CHUNK, CHUNK]
+        );
+        assert_eq!(sizes(Budget::Scan, 1000, 2500), [1000, 1000, 500]);
+        // The queue holds every chunk here. The budget admits the first and refuses one
+        // of twice its size.
+        let ds = Dataset::memory();
+        let options = sparkles::sparql::QueryOptions {
+            max_memory_bytes: Some(CHUNK as u64 * 5 / 2),
+            ..Default::default()
+        };
+        let r = ds
+            .query_with("SELECT ?x { VALUES ?x { 1 } }", &options)
+            .unwrap();
+        assert_eq!(
+            sizes(Budget::Query(r.output_budget()), 4 * CHUNK, 2 * CHUNK),
+            [CHUNK, CHUNK]
+        );
     }
 }

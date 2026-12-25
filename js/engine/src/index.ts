@@ -190,13 +190,38 @@ function checkLoadOptions(options: LoadOptions) {
   if (options.timeout !== undefined && options.timeout > 0x7fff_ffff)
     throw new InvalidInputError('timeout must be a nonnegative 32-bit integer');
 }
-export interface DumpOptions extends OperationOptions {
+/** Controls of a result that is read as a byte stream. */
+export interface ByteStreamOptions {
+  /** The most bytes to emit. A longer stream fails with `BudgetExceededError`. */
+  maxBytes?: number;
+  /**
+   * The size that the stream's chunks grow to, from 1 KiB to 4 MiB. The engine holds up
+   * to three chunks ahead of the reader, and those of a query count towards its memory
+   * budget. The default is 256 KiB for a dump and 64 KiB for a query.
+   */
+  chunkBytes?: number;
+}
+/** `maxBytes` bounds the encoded output. A dump to a file has no use for `chunkBytes`. */
+export interface DumpOptions extends OperationOptions, ByteStreamOptions {
   format?: string;
   fromGraph?: RDF.NamedNode | RDF.DefaultGraph;
   compression?: string;
 }
+function byteLimit(maxBytes: number | undefined) {
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0))
+    throw new InvalidInputError('maxBytes must be a non-negative safe integer');
+  return maxBytes;
+}
+function chunkLimit(chunkBytes: number | undefined) {
+  if (
+    chunkBytes !== undefined &&
+    (!Number.isInteger(chunkBytes) || chunkBytes < 1024 || chunkBytes > 4 * 1024 * 1024)
+  )
+    throw new InvalidInputError('chunkBytes must be an integer from 1024 to 4194304');
+  return chunkBytes;
+}
 function dumpOptions(options: DumpOptions, textOnly = false) {
-  const graph = options.fromGraph;
+  const { fromGraph: graph, timeout } = options;
   if (
     graph !== undefined &&
     !(graph?.termType === 'DefaultGraph' && graph.value === '') &&
@@ -208,6 +233,10 @@ function dumpOptions(options: DumpOptions, textOnly = false) {
     compression: options.compression,
     fromGraph: graph?.termType === 'DefaultGraph' ? null : graph?.value,
     textOnly,
+    chunkBytes: chunkLimit(options.chunkBytes),
+    // The engine keeps the deadline too, so that a busy event loop does not extend it.
+    timeout:
+      Number.isInteger(timeout) && timeout! > 0 && timeout! <= 0x7fff_ffff ? timeout : undefined,
   });
 }
 import { inputBytes, inputIterator, type RdfInput } from './rdf.js';
@@ -1831,23 +1860,35 @@ export class Dataset extends Queryable implements QueryAdministration {
   private byteStream(
     options: OperationOptions,
     create: (cancel: NativeCancellation) => Promise<NativeByteStream> | NativeByteStream,
+    maxBytes?: number,
     reportPartial = false,
   ) {
+    const limit = byteLimit(maxBytes);
     this.check();
     const token = new native.Cancellation();
     let handle: NativeByteStream | undefined;
     let stopped = false;
     let emitted = 0;
     const active = this;
-    let reject!: (reason: unknown) => void;
-    const interruption = new Promise<never>((_, r) => {
-      reject = r;
-    });
-    void interruption.catch(() => {});
+    let interruption: { reason: unknown } | undefined;
+    let waiting: ((reason: unknown) => void) | undefined;
+    const interrupt = (reason: unknown) => {
+      interruption ??= { reason };
+      waiting?.(interruption.reason);
+    };
+    // Settles with `work`, or rejects as soon as the stream is interrupted. The one wait
+    // at a time replaces the last, where a race against a promise that lives as long as
+    // the stream would leave a reaction behind for every chunk.
+    const uninterrupted = <T>(work: Promise<T>) =>
+      new Promise<T>((resolve, reject) => {
+        work.then(resolve, reject);
+        if (interruption) reject(interruption.reason);
+        else waiting = reject;
+      });
     const close = async () => {
       if (stopped) return;
       stopped = true;
-      reject(new InvalidInputError('Dataset stream is closed'));
+      interrupt(new InvalidInputError('Dataset stream is closed'));
       token.cancel();
       if (handle) await handle.close();
       if (timer) clearTimeout(timer);
@@ -1855,7 +1896,7 @@ export class Dataset extends Queryable implements QueryAdministration {
       active.results.delete(owner);
     };
     const abort = () => {
-      reject(options.signal?.reason);
+      interrupt(options.signal?.reason);
       void close();
     };
     options.signal?.addEventListener('abort', abort, { once: true });
@@ -1863,7 +1904,7 @@ export class Dataset extends Queryable implements QueryAdministration {
       options.timeout === undefined
         ? undefined
         : setTimeout(() => {
-            reject(new QueryTimeoutError());
+            interrupt(new QueryTimeoutError());
             void close();
           }, options.timeout);
     const owner = { close };
@@ -1871,7 +1912,7 @@ export class Dataset extends Queryable implements QueryAdministration {
     const open = async () => {
       try {
         options.signal?.throwIfAborted();
-        if (stopped) return await interruption;
+        if (interruption) throw interruption.reason;
         if (handle) return handle;
         const creating = Promise.resolve(create(token));
         void creating
@@ -1879,7 +1920,7 @@ export class Dataset extends Queryable implements QueryAdministration {
             if (stopped) await late.close();
           })
           .catch(() => {});
-        handle = await Promise.race([creating, interruption]);
+        handle = await uninterrupted(creating);
         return handle;
       } catch (e) {
         await close();
@@ -1891,13 +1932,20 @@ export class Dataset extends Queryable implements QueryAdministration {
         async pull(controller) {
           try {
             const current = await open();
-            const chunk = await Promise.race([current.next(), interruption]);
+            const chunk = await uninterrupted(current.next());
             if (chunk === null) {
               await close();
               controller.close();
             } else {
-              controller.enqueue(new Uint8Array(chunk));
-              emitted += chunk.byteLength;
+              const bytes = emitted + chunk.byteLength;
+              if (limit !== undefined && bytes > limit)
+                throw new BudgetExceededError('Stream exceeds maxBytes', {
+                  maxBytes: limit,
+                  bytes,
+                  bytesWritten: emitted,
+                });
+              controller.enqueue(ownBytes(chunk));
+              emitted = bytes;
             }
           } catch (e) {
             await close();
@@ -1909,8 +1957,11 @@ export class Dataset extends Queryable implements QueryAdministration {
                   ? CancelledError
                   : error instanceof QueryTimeoutError
                     ? QueryTimeoutError
-                    : StorageError;
-              const partial = new Failure(message, { bytesWritten: emitted });
+                    : error instanceof BudgetExceededError
+                      ? BudgetExceededError
+                      : StorageError;
+              const details = error instanceof BudgetExceededError ? error.details : {};
+              const partial = new Failure(message, { ...details, bytesWritten: emitted });
               partial.cause = e;
               controller.error(partial);
             } else controller.error(error);
@@ -1924,15 +1975,18 @@ export class Dataset extends Queryable implements QueryAdministration {
     );
     return { stream, open };
   }
-  private dumpStream(options: DumpOptions, textOnly: boolean) {
+  private dumpStream(options: DumpOptions, textOnly: boolean, limit?: number) {
     const wire = dumpOptions(options, textOnly);
-    return this.byteStream(options, (cancel) => this.handle.dumpStream(wire, cancel), true).stream;
+    const create = (cancel: NativeCancellation) => this.handle.dumpStream(wire, cancel);
+    return this.byteStream(options, create, limit, true).stream;
   }
   dump(options: DumpOptions = {}) {
-    return this.dumpStream(options, false);
+    return this.dumpStream(options, false, options.maxBytes);
   }
+  /** Publish a dump at `path` once it is complete, or leave the path as it was. */
   async dumpToFile(path: string, options: DumpOptions = {}) {
-    const wire = dumpOptions(options);
+    const maxBytes = byteLimit(options.maxBytes);
+    const wire = JSON.stringify({ ...JSON.parse(dumpOptions(options)), maxBytes });
     // Read operation controls directly, including getters on the prototype.
     // Once native publication succeeds, a late abort cannot undo it.
     const { signal, timeout } = options;
@@ -1951,9 +2005,7 @@ export class Dataset extends Queryable implements QueryAdministration {
   }
   /** Collect at most maxBytes of encoded output (64 MiB by default). */
   async dumpToString(options: DumpOptions & { maxBytes?: number } = {}) {
-    const limit = options.maxBytes ?? 64 * 1024 * 1024;
-    if (!Number.isSafeInteger(limit) || limit < 0)
-      throw new InvalidInputError('maxBytes must be a non-negative safe integer');
+    const limit = byteLimit(options.maxBytes) ?? 64 * 1024 * 1024;
     const reader = this.dumpStream(options, true).getReader();
     const decoder = new TextDecoder();
     let bytes = 0;
@@ -1975,16 +2027,25 @@ export class Dataset extends Queryable implements QueryAdministration {
   }
   async queryToStream(
     text: string,
-    options: QueryOptions & { accept?: string; format?: string } = {},
+    options: QueryOptions & ByteStreamOptions & { accept?: string; format?: string } = {},
   ): Promise<ReadableStream<Uint8Array> & { contentType: string }> {
-    options = resolveQueryOptions(this.queryDefaults, options, ['accept', 'format']);
+    const { maxBytes, ...resolved } = resolveQueryOptions(this.queryDefaults, options, [
+      'accept',
+      'format',
+      'maxBytes',
+      'chunkBytes',
+    ]);
+    options = resolved;
+    chunkLimit(options.chunkBytes);
     if (options.factory !== undefined)
       throw new UnsupportedError('queryToStream does not use a term factory');
     if (options.execution === 'eager' && options.allowMaterialization === false)
       throw new UnsupportedError('Eager execution requires materialization');
     const wire = wireOptions(options);
-    const { stream, open } = this.byteStream(options, (cancel) =>
-      this.handle.queryStream(text, wire, cancel),
+    const { stream, open } = this.byteStream(
+      options,
+      (cancel) => this.handle.queryStream(text, wire, cancel),
+      maxBytes,
     );
     const { contentType } = await open();
     return Object.assign(stream, { contentType });
@@ -2123,6 +2184,15 @@ export class PreparedQuery {
 const ABORTED = Symbol('aborted');
 const WORKER_ENDED = Symbol('worker ended');
 type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
+
+/** A native chunk as bytes that a consumer may transfer, without a copy where it owns them. */
+function ownBytes(chunk: Uint8Array): Uint8Array<ArrayBuffer> {
+  const { buffer, byteOffset, byteLength } = chunk;
+  // a small Buffer can be a part of memory that Node.js shares between many
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength !== byteLength)
+    return new Uint8Array(chunk);
+  return new Uint8Array(buffer, byteOffset, byteLength);
+}
 
 /** the longest batch text, in UTF-16 units, that a term may keep alive */
 const PINNED_UNITS = 256;

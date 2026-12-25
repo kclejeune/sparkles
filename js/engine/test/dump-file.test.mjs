@@ -292,3 +292,79 @@ test('triple dumps require scope before any bytes are published and binary dumps
     '<urn:b> <urn:p> <urn:o> .',
   );
 });
+
+test('dumpToFile keeps the old file when the dump passes maxBytes', async (t) => {
+  const { dir, ds, path } = await fixture(t);
+  const size = Buffer.byteLength(await ds.dumpToString());
+  for (const maxBytes of [0, size - 1])
+    await assert.rejects(ds.dumpToFile(path, { compression: 'none', maxBytes }), (error) => {
+      assert.ok(error instanceof BudgetExceededError);
+      assert.equal(error.details.budget, 'result-bytes');
+      assert.equal(error.details.limit, String(maxBytes));
+      return true;
+    });
+  await assert.rejects(ds.dumpToFile(path, { maxBytes: 1 }), BudgetExceededError);
+  await assert.rejects(ds.dumpToFile(path, { maxBytes: 1.5 }), InvalidInputError);
+  assert.equal(await readFile(path, 'utf8'), 'old');
+  assert.deepEqual(await readdir(dir), ['out.nq.gz']);
+  assert.equal(await ds.dumpToFile(path, { compression: 'none', maxBytes: size }), 2n);
+});
+
+test('byte streams obey maxBytes, chunkBytes and timeout, and hand over their memory', async (t) => {
+  const { ds } = await fixture(t);
+  const long = 'x'.repeat(1000);
+  await ds.addAll(
+    Array.from({ length: 700 }, (_, i) =>
+      factory.quad(
+        factory.namedNode(`urn:s${i}`),
+        factory.namedNode('urn:p'),
+        factory.literal(long + i),
+      ),
+    ),
+  );
+  const read = async (stream) => {
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return chunks;
+  };
+  const query = 'SELECT ?s ?o WHERE { ?s <urn:p> ?o }';
+  const streams = {
+    dump: async (options) => ds.dump(options),
+    query: (options) => ds.queryToStream(query, options),
+  };
+  for (const [name, open] of Object.entries(streams)) {
+    const chunks = await read(await open({}));
+    const whole = Buffer.concat(chunks);
+    assert.ok(whole.length > 700_000);
+    // the first bytes do not wait for a chunk of the full size
+    assert.ok(chunks[0].length <= 64 << 10);
+    assert.ok(Math.max(...chunks.map((c) => c.length)) <= (name === 'dump' ? 256 : 64) << 10);
+    const small = await read(await open({ chunkBytes: 4096 }));
+    assert.ok(small.every((c) => c.length <= 4096));
+    assert.equal(Buffer.concat(small).length, whole.length);
+    const [chunk] = small;
+    structuredClone(chunk, { transfer: [chunk.buffer] });
+    assert.equal(chunk.length, 0);
+
+    assert.equal(
+      Buffer.concat(await read(await open({ maxBytes: whole.length }))).length,
+      whole.length,
+    );
+    let received = 0;
+    await assert.rejects(
+      async () => {
+        for await (const c of await open({ maxBytes: whole.length - 1 })) received += c.length;
+      },
+      (error) => {
+        assert.ok(error instanceof BudgetExceededError);
+        assert.equal(error.details.maxBytes, whole.length - 1);
+        assert.equal(error.details.bytesWritten, received);
+        return true;
+      },
+    );
+    assert.ok(received < whole.length);
+    await assert.rejects(async () => read(await open({ timeout: 0 })), QueryTimeoutError);
+    for (const options of [{ maxBytes: -1 }, { chunkBytes: 10 }, { chunkBytes: 5 << 20 }])
+      await assert.rejects(async () => open(options), InvalidInputError);
+  }
+});

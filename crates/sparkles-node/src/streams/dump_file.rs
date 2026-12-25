@@ -2,16 +2,50 @@
 
 use serde_json::Value;
 use sparkles::{Dataset, Error, Result, codec::Codec, io::RdfSyntax};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-pub(super) fn run(ds: &Dataset, path: &Path, options: &Value, flag: &AtomicBool) -> Result<u64> {
-    let check = || -> Result<()> {
-        if flag.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
+/// The serializers write each quad in several short pieces. This many bytes of them are
+/// joined before the encoder, which polls the dump's controls at every write, sees them.
+const JOINED: usize = 32 << 10;
+
+/// Whether a dump may go on, which its encoder asks between writes.
+pub(super) fn check(flag: &AtomicBool, deadline: Option<Instant>) -> Result<()> {
+    if flag.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return Err(Error::Timeout);
+    }
+    Ok(())
+}
+
+pub(super) fn serialize(
+    ds: &Dataset,
+    graph: Option<&oxrdf::GraphName>,
+    format: RdfSyntax,
+    writer: &mut dyn Write,
+) -> Result<u64> {
+    let mut out = BufWriter::with_capacity(JOINED, writer);
+    let count = match graph {
+        Some(graph) => ds.dump_graph(graph.as_ref(), &mut out, format)?,
+        None => ds.dump(&mut out, format)?,
     };
+    // Not `flush`, which would also end a block of the codec.
+    out.into_inner().map_err(|e| e.into_error())?;
+    Ok(count)
+}
+
+pub(super) fn run(
+    ds: &Dataset,
+    path: &Path,
+    options: &Value,
+    flag: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<u64> {
+    let check = || check(flag, deadline);
     check()?;
     let format = match &options["format"] {
         Value::Null => {
@@ -37,8 +71,14 @@ pub(super) fn run(ds: &Dataset, path: &Path, options: &Value, flag: &AtomicBool)
         )));
     }
     let graph = super::dump_graph(options, format)?;
-    sparkles_binding_support::export::publish(path, codec, &check, |writer| match graph {
-        Some(graph) => ds.dump_graph(graph.as_ref(), writer, format),
-        None => ds.dump(writer, format),
+    let limit = match options.get("maxBytes") {
+        None => None,
+        Some(n) => Some(
+            n.as_u64()
+                .ok_or_else(|| Error::invalid("maxBytes must be a non-negative integer"))?,
+        ),
+    };
+    sparkles_binding_support::export::publish_within(path, codec, limit, &check, |writer| {
+        serialize(ds, graph.as_ref(), format, writer)
     })
 }

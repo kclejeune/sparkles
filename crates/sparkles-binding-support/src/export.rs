@@ -1,6 +1,7 @@
 //! Atomic publication and bounded collection for the Python, JVM, and Node bindings.
 
-use sparkles::{Error, Result, codec::Codec};
+use sparkles::{Budget, BudgetKind, Error, Result, codec::Codec};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -45,8 +46,69 @@ pub fn publish(
     check: &Check<'_>,
     write: impl FnOnce(&mut dyn Write) -> Result<u64>,
 ) -> Result<u64> {
+    publish_within(path, codec, None, check, write)
+}
+
+/// [`publish`] of at most `limit` encoded bytes. A larger dump fails with the result size
+/// budget and leaves the destination as it was.
+pub fn publish_within(
+    path: &Path,
+    codec: Codec,
+    limit: Option<u64>,
+    check: &Check<'_>,
+    write: impl FnOnce(&mut dyn Write) -> Result<u64>,
+) -> Result<u64> {
     check()?;
-    stage(path, check, close, |file| encode(file, codec, check, write))
+    stage(path, check, close, |file| {
+        let Some(limit) = limit else {
+            return encode(file, codec, check, write);
+        };
+        let exceeded = Cell::new(None);
+        let sink = Within {
+            inner: file,
+            left: limit,
+            limit,
+            exceeded: &exceeded,
+        };
+        let result = encode(sink, codec, check, write);
+        match exceeded.get() {
+            // a codec can bury the sink's error in one of its own
+            Some(requested) if !matches!(result, Err(Error::Cancelled | Error::Timeout)) => {
+                Err(Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::ResultBytes,
+                    limit,
+                    requested,
+                }))
+            }
+            _ => result,
+        }
+    })
+}
+
+/// A sink that refuses the write which would take it past `limit` bytes.
+struct Within<'a, W> {
+    inner: W,
+    left: u64,
+    limit: u64,
+    exceeded: &'a Cell<Option<u64>>,
+}
+
+impl<W: Write> Write for Within<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len() as u64;
+        if n > self.left {
+            let requested = (self.limit - self.left).saturating_add(n);
+            self.exceeded.set(Some(requested));
+            return Err(io::Error::other("dump exceeds its byte limit"));
+        }
+        self.inner.write_all(bytes)?;
+        self.left -= n;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn stage(
@@ -464,6 +526,32 @@ mod tests {
             })
         });
         assert!(matches!(error, Error::Io(_)));
+    }
+
+    #[test]
+    fn a_dump_past_its_byte_limit_leaves_old_bytes() {
+        for codec in [Codec::None, Codec::Gzip, Codec::Brotli] {
+            let error = preserves_old_file(|path, flag| {
+                publish_within(path, codec, Some(3), &|| check(flag), |writer| {
+                    writer.write_all(b"longer than the limit")?;
+                    Ok(1)
+                })
+            });
+            assert!(
+                matches!(error, Error::BudgetExceeded(b)
+                    if b.kind == BudgetKind::ResultBytes && b.limit == 3 && b.requested > 3),
+                "{}: {error}",
+                codec.name()
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.nq");
+        publish_within(&path, Codec::None, Some(3), &|| Ok(()), |writer| {
+            writer.write_all(b"abc")?;
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"abc");
     }
 
     struct FailLate<'a> {

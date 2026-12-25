@@ -199,6 +199,15 @@ changes that limit; exceeding it cancels the stream and raises
 `BudgetExceededError`). Compressed data, RDF Thrift and RDF Protobuf require
 a byte stream or file.
 
+`dump`, `dumpToFile` and `queryToStream` take `signal`, `timeout` and
+`maxBytes`, which bounds the encoded output and has no default there. A stream
+that would pass `maxBytes` fails with `BudgetExceededError`, whose
+`details.bytesWritten` counts the bytes already emitted. `dumpToFile` leaves the
+destination as it was. `chunkBytes` sets the size that a stream's chunks grow
+to, from 1 KiB to 4 MiB. The default is 256 KiB for `dump` and 64 KiB for
+`queryToStream`. The engine holds up to three chunks for each stream, and
+those of a query count towards its `maxMemoryBytes`.
+
 `queryToStream` opens the query and returns a byte stream whose `contentType`
 names the selected writer. The default is SPARQL JSON for SELECT and ASK,
 and Turtle for CONSTRUCT and DESCRIBE. The `accept` option takes a media range
