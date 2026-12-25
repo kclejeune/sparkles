@@ -31,6 +31,9 @@ use std::sync::Arc;
 /// The most `UNION` branches that variable-length patterns may add to one query.
 pub const MAX_BRANCHES: u64 = 256;
 
+/// The most memory that one constant of the query may take as a literal.
+const MAX_CONSTANT: u64 = 4 << 30;
+
 /// What a value is known to be before the query runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ty {
@@ -526,9 +529,25 @@ impl Compiler<'_> {
         self.meter.add(bytes)
     }
 
+    /// Admit the literal of a constant before it is built. A list that nests so deeply
+    /// that its escapes fill [`MAX_CONSTANT`] is refused without a memory limit too.
+    fn embed_constant(&mut self, c: &Const) -> Result<()> {
+        let requested = c.weight();
+        if requested > MAX_CONSTANT {
+            return Err(sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::Memory,
+                limit: MAX_CONSTANT,
+                requested,
+            })
+            .into());
+        }
+        self.embed(requested)
+    }
+
     /// A cell of a `VALUES` block, admitted before its term is built.
     fn cell(&mut self, c: &Const, pos: Pos) -> Result<Option<GroundTerm>> {
-        self.embed(c.weight() + size_of::<Option<GroundTerm>>() as u64)?;
+        self.embed(size_of::<Option<GroundTerm>>() as u64)?;
+        self.embed_constant(c)?;
         ground(c, pos)
     }
 
@@ -1777,7 +1796,7 @@ impl Compiler<'_> {
                             *s = Shape::Cell(v.clone());
                         }
                         if let Shape::Const(c) = s {
-                            self.embed(c.weight())?;
+                            self.embed_constant(c)?;
                             let e = match c {
                                 Const::Null => alg::null(),
                                 c => match c.literal() {

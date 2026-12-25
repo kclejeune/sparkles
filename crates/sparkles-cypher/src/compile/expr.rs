@@ -12,6 +12,7 @@ use crate::value::{Const, TEXT};
 use oxrdf::Variable;
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Function, OrderExpression};
 use spargebra::term::GroundTerm;
+use std::sync::Arc;
 
 /// The longest list that `range()` makes at compile time.
 const MAX_RANGE: i128 = 1_000_000;
@@ -34,7 +35,7 @@ fn no_properties(pos: Pos) -> crate::error::CypherError {
 impl Compiler<'_> {
     /// A constant in the algebra, or `None` for a map.
     fn literal(&mut self, c: &Const) -> Result<Option<Ex>> {
-        self.embed(c.weight())?;
+        self.embed_constant(c)?;
         Ok(match c {
             Const::Null => Some(Ex::null()),
             c => c.literal().map(|l| Ex::new(E::Literal(l), Ty::of(c), true)),
@@ -93,20 +94,34 @@ impl Compiler<'_> {
                 _ => return Ok(None),
             },
             Kind::List(items) => {
+                self.meter.many(items.len(), 2 * size_of::<Const>())?;
                 let mut out = Vec::with_capacity(items.len());
                 for i in items {
                     match self.constant(t, i)? {
-                        Some(c) => out.push(c),
+                        Some(c) => {
+                            if let Const::Int(s) | Const::Str(s) = &c {
+                                self.meter.many(1, s.len() + TEXT)?;
+                            }
+                            out.push(c);
+                        }
                         None => return Ok(None),
                     }
                 }
                 Const::List(out.into())
             }
             Kind::Map(m) => {
+                self.meter
+                    .many(m.len(), 2 * size_of::<(Arc<str>, Const)>())?;
                 let mut out = Vec::with_capacity(m.len());
                 for (k, v) in m {
                     match self.constant(t, v)? {
-                        Some(c) => out.push((k.text.as_str().into(), c)),
+                        Some(c) => {
+                            self.meter.many(1, k.text.len() + TEXT)?;
+                            if let Const::Int(s) | Const::Str(s) = &c {
+                                self.meter.many(1, s.len() + TEXT)?;
+                            }
+                            out.push((k.text.as_str().into(), c));
+                        }
                         None => return Ok(None),
                     }
                 }
@@ -367,6 +382,7 @@ impl Compiler<'_> {
             )),
             Kind::Pattern(p) => self.predicate(t, p, e.pos),
             Kind::List(items) => {
+                self.meter.many(items.len(), size_of::<E>())?;
                 let mut out = Vec::with_capacity(items.len());
                 for i in items {
                     out.push(self.expr(t, i)?.e);
@@ -774,8 +790,9 @@ impl Compiler<'_> {
             return Ok(Ex::null());
         }
         let mut plain = true;
-        let mut list = Vec::with_capacity(items.len());
-        self.meter.many(items.len(), size_of::<E>())?;
+        // with the operand, which the general comparison puts in front
+        self.meter.many(items.len() + 1, size_of::<E>())?;
+        let mut list = Vec::with_capacity(items.len() + 1);
         for c in &*items {
             plain &= x.ty.comparable(Ty::of(c));
             list.push(match self.literal(c)? {

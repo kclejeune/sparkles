@@ -269,10 +269,9 @@ fn list(items: &[Value], scratch: &mut Meter) -> Result<Term> {
                 Some(t.into_owned())
             }
         };
-        // the element's text, in which every quote and backslash gains one more, in a
-        // buffer that grows by doubling
-        let text = t.as_ref().map_or(4, |t| bytes(t).saturating_mul(4));
-        scratch.add(text)?;
+        // the element's text with its escapes, in a buffer that grows by doubling
+        let text = t.as_ref().map_or(4, crate::value::written);
+        scratch.add(text.saturating_add(1).saturating_mul(3))?;
         terms.push(t);
     }
     Ok(list_literal(terms.iter().map(Option::as_ref)).into())

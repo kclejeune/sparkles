@@ -978,7 +978,7 @@ impl Compiler<'_> {
         key: Option<&NamedNode>,
         value: &Const,
     ) -> Result<E> {
-        self.embed(value.weight())?;
+        self.embed_constant(value)?;
         let (Some(key), Some(literal)) = (key, value.literal()) else {
             return Ok(alg::boolean(false));
         };
@@ -1136,7 +1136,8 @@ impl Compiler<'_> {
                 for i in &*items {
                     match i {
                         Const::Str(s) if !s.starts_with("_:") => {
-                            self.embed(i.weight() + 2 * size_of::<NamedNode>() as u64)?;
+                            // the IRI, its row, and its place in the three tables
+                            self.embed(i.weight() + 256)?;
                             if seen.insert(s.clone())
                                 && let Ok(n) = NamedNode::new(&**s)
                             {
@@ -1243,7 +1244,7 @@ impl Compiler<'_> {
                     true
                 }
                 Const::Str(_) if exact => {
-                    self.embed(c.weight())?;
+                    self.embed_constant(&c)?;
                     if let Some(l) = c.literal() {
                         core.sink.bgp.push(alg::tp(v.clone(), p, l));
                         core.anchored.insert(v.clone());

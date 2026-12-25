@@ -6,7 +6,7 @@ use crate::meter::Meter;
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, Term};
 use serde_json::Value as J;
-use sparkles_core::sparql::cypher::list_literal;
+use sparkles_core::sparql::cypher::{LIST, list_literal};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -25,6 +25,101 @@ pub enum Const {
 
 /// The bytes of a shared text besides its characters.
 pub const TEXT: usize = 32;
+
+/// The bytes of a text by what they become inside a quoted RDF term. A list is a literal
+/// whose text quotes its elements, so each level of nesting escapes the levels below it
+/// once more, and a quote or a backslash takes twice the space or more at every level.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    /// bytes that stay as they are
+    plain: u64,
+    quotes: u64,
+    slashes: u64,
+    /// controls that become a backslash and a letter
+    short: u64,
+    /// characters that become a backslash, a `u` and four digits
+    long: u64,
+}
+
+impl Tally {
+    fn of(text: &str) -> Tally {
+        let mut out = Tally::default();
+        for c in text.chars() {
+            match c {
+                '"' => out.quotes += 1,
+                '\\' => out.slashes += 1,
+                '\u{8}' | '\t' | '\n' | '\u{C}' | '\r' => out.short += 1,
+                '\0'..='\u{1F}' | '\u{7F}' | '\u{FFFE}' | '\u{FFFF}' => out.long += 1,
+                c => out.plain += c.len_utf8() as u64,
+            }
+        }
+        out
+    }
+
+    fn plain(bytes: usize) -> Tally {
+        Tally {
+            plain: bytes as u64,
+            ..Tally::default()
+        }
+    }
+
+    /// The text as a quoted term with a datatype or a language of `suffix` bytes.
+    fn quoted(self, suffix: usize) -> Tally {
+        Tally {
+            plain: self
+                .plain
+                .saturating_add(self.short)
+                .saturating_add(self.long.saturating_mul(5))
+                .saturating_add(suffix as u64),
+            quotes: self.quotes.saturating_add(2),
+            slashes: self
+                .slashes
+                .saturating_mul(2)
+                .saturating_add(self.quotes)
+                .saturating_add(self.short)
+                .saturating_add(self.long),
+            short: 0,
+            long: 0,
+        }
+    }
+
+    fn and(self, other: Tally) -> Tally {
+        Tally {
+            plain: self.plain.saturating_add(other.plain),
+            quotes: self.quotes.saturating_add(other.quotes),
+            slashes: self.slashes.saturating_add(other.slashes),
+            short: self.short.saturating_add(other.short),
+            long: self.long.saturating_add(other.long),
+        }
+    }
+
+    /// The length of the text. A character of `long` has at most three bytes.
+    fn total(self) -> u64 {
+        self.plain
+            .saturating_add(self.quotes)
+            .saturating_add(self.slashes)
+            .saturating_add(self.short)
+            .saturating_add(self.long.saturating_mul(3))
+    }
+}
+
+/// The bytes of a term as an element of a list, at most.
+pub(crate) fn written(t: &Term) -> u64 {
+    match t {
+        Term::Literal(l) => Tally::of(l.value())
+            .quoted(l.datatype().as_str().len() + l.language().map_or(0, str::len) + 16)
+            .total(),
+        Term::Triple(t) => written(&t.object)
+            .saturating_add(t.predicate.as_str().len() as u64)
+            .saturating_add(match &t.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+            } as u64)
+            .saturating_add(32),
+        Term::NamedNode(n) => n.as_str().len() as u64 + 2,
+        Term::BlankNode(b) => b.as_str().len() as u64 + 2,
+    }
+}
 
 impl Const {
     /// The constant of a JSON value, admitted before it is built.
@@ -64,16 +159,61 @@ impl Const {
         })
     }
 
-    /// The bytes of the constant as a term of the algebra or a value of a row, at least.
+    /// The bytes that [`literal`](Const::literal) allocates for the constant, at most, or
+    /// those of its parts for a map. Saturates for a list too deep to write.
     pub fn weight(&self) -> u64 {
         let own = match self {
-            Const::Null | Const::Bool(_) | Const::Float(_) => 0,
-            Const::Int(s) | Const::Str(s) => s.len() as u64,
-            Const::List(l) => l.iter().map(Const::weight).sum(),
-            Const::Map(m) => m.iter().map(|(k, v)| k.len() as u64 + v.weight()).sum(),
+            Const::Null | Const::Bool(_) | Const::Int(_) | Const::Float(_) => self.text().total(),
+            Const::Str(s) => s.len() as u64,
+            // the text doubles as it grows, beside the texts of its elements and the
+            // vectors that hold their terms
+            Const::List(_) => self.text().total().saturating_mul(4).saturating_add(
+                self.elements()
+                    .saturating_mul(3 * size_of::<Option<Term>>() as u64),
+            ),
+            Const::Map(m) => m
+                .iter()
+                .map(|(k, v)| v.weight().saturating_add(k.len() as u64))
+                .fold(0, u64::saturating_add),
         };
-        // a term with its datatype, and the syntax around it in a list
-        own + 96
+        // the term and its allocations
+        own.saturating_add(96)
+    }
+
+    /// The text of the constant's literal, whose length is exact except for numbers.
+    fn text(&self) -> Tally {
+        match self {
+            Const::Null => Tally::plain(4),
+            Const::Bool(_) => Tally::plain(5),
+            Const::Int(s) => Tally::plain(s.len()),
+            // a double is written without an exponent
+            Const::Float(x) if *x == 0.0 || (1e-5..1e16).contains(&x.abs()) => Tally::plain(32),
+            Const::Float(_) => Tally::plain(352),
+            Const::Str(s) => Tally::of(s),
+            Const::List(l) => l.iter().fold(Tally::plain(2), |sum, c| {
+                let term = match c {
+                    Const::Null => c.text(),
+                    Const::Str(_) => c.text().quoted(0),
+                    Const::List(_) => c.text().quoted(LIST.len() + 4),
+                    // the longest datatype is `xsd:integer`
+                    _ => c.text().quoted(48),
+                };
+                sum.and(term).and(Tally::plain(1))
+            }),
+            // a map has no literal
+            Const::Map(_) => Tally::default(),
+        }
+    }
+
+    /// The elements of a list at every depth.
+    fn elements(&self) -> u64 {
+        match self {
+            Const::List(l) => l
+                .iter()
+                .map(Const::elements)
+                .fold(l.len() as u64, u64::saturating_add),
+            _ => 0,
+        }
     }
 
     /// The literal of a scalar or a list, or `None` for null, a map, and a list that
@@ -187,6 +327,32 @@ mod tests {
         assert_eq!(text(json!([1, {"a": 1}])), None);
         assert!(text(json!([1, null])).is_some_and(|t| t.contains(" null]")));
         assert_eq!(of(json!({"a": 1})).get("b"), Some(Const::Null));
+    }
+
+    /// The estimate covers the text that is built, however deep the escapes nest.
+    #[test]
+    fn a_nested_list_is_weighed_with_its_escapes() {
+        let mut nested = json!(["a\"b\\c\n\u{1}é", 1, 2.5, 1e300, true, null]);
+        for depth in 0..8 {
+            let c = of(nested.clone());
+            let text = c.literal().unwrap();
+            let length = text.value().len() as u64;
+            assert!(c.text().total() >= length, "{depth}");
+            assert!(
+                c.text().total() <= 2 * length + 1024,
+                "{depth}: {} for {length}",
+                c.text().total()
+            );
+            assert!(c.weight() >= 3 * length, "{depth}");
+            let term = Term::from(text);
+            assert!(written(&term) >= term.to_string().len() as u64, "{depth}");
+            nested = json!([nested]);
+        }
+        // each level doubles the text, so a hundred of them have no literal
+        for _ in 0..100 {
+            nested = json!([nested]);
+        }
+        assert_eq!(of(nested).weight(), u64::MAX);
     }
 
     #[test]

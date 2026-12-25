@@ -1014,3 +1014,47 @@ fn live_progress_counts_the_rows_of_the_answer_alone() {
     assert_eq!(rows(&answer).len(), 1);
     assert_eq!(telemetry.rows_emitted(), 1);
 }
+
+/// Each level of a nested list escapes the ones inside it, so its text doubles.
+#[test]
+fn a_deeply_nested_list_is_refused_before_it_is_written() {
+    let db = db("");
+    let mut nested = json!(["a"]);
+    for _ in 0..60 {
+        nested = json!([nested]);
+    }
+    let limited = Options {
+        query: memory(4 << 20),
+        ..Default::default()
+    };
+    for options in [Options::default(), limited] {
+        for q in [
+            "UNWIND [$list] AS x RETURN count(x)",
+            "MATCH (p:Person) WHERE p.name IN [$list] RETURN p.name",
+        ] {
+            let r = db.ask(q, json!({ "list": nested }), &options);
+            assert_eq!(stopped(r), Some(BudgetKind::Memory), "{q}");
+        }
+    }
+    let shallow = db.ask(
+        "UNWIND [$list] AS x RETURN x",
+        json!({ "list": [["a", [1, null]]] }),
+        &Options::default(),
+    );
+    assert_eq!(rows(&shallow.unwrap()), [json!([[["a", [1, null]]]])]);
+}
+
+#[test]
+fn a_long_membership_list_is_admitted_first() {
+    let db = db("");
+    let options = Options {
+        query: memory(16 << 20),
+        ..Default::default()
+    };
+    let list: Vec<u32> = (0..100_000).collect();
+    let q = "MATCH (p:Person) WHERE p.age IN $list RETURN count(p)";
+    let r = db.ask(q, json!({ "list": list }), &options);
+    assert_eq!(stopped(r), Some(BudgetKind::Memory));
+    let a = db.ask(q, json!({ "list": [34, 41] }), &options).unwrap();
+    assert_eq!(rows(&a), [json!([2])]);
+}
