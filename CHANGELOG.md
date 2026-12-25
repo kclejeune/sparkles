@@ -183,7 +183,10 @@
   definition of the name runs the stored update of `main`.
 - Runs of stored updates accept `ifVersion` and `ifDigest`, which refuse a definition
   that changed since it was reviewed. Their responses now carry `Sparkles-Query-Digest`.
-- The preconditions and the update share one timeout and one allowance of produced rows.
+- The preconditions and the update share one timeout and one allowance of produced rows. A
+  running precondition stops at the deadline of its write or when the write is cancelled.
+- **Rust compatibility.** `GateControls` has a new public field `cancellation`, and
+  `sparkles_shacl::with_gate_cancel` takes a `Cancellation` in place of a flag.
 - Governed runs name their definition in the commit message. The audit log records every
   run that is not a preview, with refusals by a grant, a pin or the review policy.
 - Fixed stored updates over MCP, which wrote to `main` for agents whose `sparql_update`

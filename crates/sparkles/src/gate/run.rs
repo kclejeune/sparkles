@@ -175,6 +175,10 @@ pub struct GateControls {
     /// An enclosing operation's cancel flag. A check that sees it set stops with
     /// `check-cancelled`, and the checks after it do not start.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Additional cancellation sources, intersected with `cancel`. A query and a SHACL or
+    /// ShEx validation see them while they run. The linter follows `cancel` and the
+    /// deadline while it runs, and sees these sources between its steps.
+    pub cancellation: Option<crate::task::Cancellation>,
     /// Retained validation results in one check, including SHACL result details.
     /// ShEx counts its expanded associations. Diagnostics count findings across
     /// the selected diagnostics and may report a proven violation if the cap is hit.
@@ -257,10 +261,21 @@ impl Bound<'_> {
         Ok(())
     }
 
+    /// Every cancellation source of the check, for a checker that takes one.
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    fn cancellation(&self) -> Option<crate::task::Cancellation> {
+        let flag = self.controls.cancel.clone();
+        flag.map(|flag| crate::task::Cancellation::from_flags([flag]))
+            .into_iter()
+            .chain(self.controls.cancellation.clone())
+            .reduce(|a, b| a.combine(&b))
+    }
+
     fn query_options(&self) -> crate::sparql::QueryOptions {
         let mut opts = crate::sparql::QueryOptions {
             deadline: self.deadline,
             cancel: self.controls.cancel.clone(),
+            cancellation: self.controls.cancellation.clone(),
             no_cache: true,
             forbid_service: true,
             work: self.work.clone(),
@@ -284,6 +299,10 @@ fn cancelled(controls: &GateControls) -> bool {
         .cancel
         .as_ref()
         .is_some_and(|c| c.load(Ordering::Relaxed))
+        || controls
+            .cancellation
+            .as_ref()
+            .is_some_and(|c| c.check().is_err())
 }
 
 fn cancelled_error() -> (&'static str, String) {
@@ -563,15 +582,14 @@ fn shacl(
     let mut exclude = vec![super::RUNS_GRAPH.to_string()];
     let shapes = match shapes {
         Shapes::Graph(g) => {
-            let Some(shapes) =
-                sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
-                    sparkles_shacl::Shapes::from_store_for_gate(
-                        inputs.before,
-                        g.as_str(),
-                        bound.deadline,
-                    )
-                })
-                .map_err(|e| failure(&e))?
+            let Some(shapes) = sparkles_shacl::with_gate_cancel(bound.cancellation(), || {
+                sparkles_shacl::Shapes::from_store_for_gate(
+                    inputs.before,
+                    g.as_str(),
+                    bound.deadline,
+                )
+            })
+            .map_err(|e| failure(&e))?
             else {
                 return Err((
                     "input-missing",
@@ -584,17 +602,15 @@ fn shacl(
             exclude.push(g.as_str().to_string());
             shapes
         }
-        Shapes::Inline(text) => {
-            sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
-                sparkles_shacl::Shapes::parse_for_gate(
-                    text,
-                    ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
-                    None,
-                    bound.deadline,
-                )
-            })
-            .map_err(|e| failure(&e))?
-        }
+        Shapes::Inline(text) => sparkles_shacl::with_gate_cancel(bound.cancellation(), || {
+            sparkles_shacl::Shapes::parse_for_gate(
+                text,
+                ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
+                None,
+                bound.deadline,
+            )
+        })
+        .map_err(|e| failure(&e))?,
     };
     bound.check()?;
     // a shape that `sh:deactivated true` turns off selects no focus node
@@ -631,11 +647,7 @@ fn shacl(
         extra_graphs: graphs.extra_graphs,
         exclude_graphs: graphs.exclude_graphs,
         deadline: bound.deadline,
-        cancellation: bound
-            .controls
-            .cancel
-            .clone()
-            .map(|flag| crate::task::Cancellation::from_flags([flag])),
+        cancellation: bound.cancellation(),
         max_results: bound.controls.max_results,
         ..Default::default()
     };
@@ -728,11 +740,7 @@ fn shex(schema: &str, map: &str, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outc
     bound.check()?;
     let opts = sparkles_shex::ValidateOptions {
         deadline: bound.deadline,
-        cancellation: bound
-            .controls
-            .cancel
-            .clone()
-            .map(|flag| crate::task::Cancellation::from_flags([flag])),
+        cancellation: bound.cancellation(),
         max_results: bound.controls.max_results,
         selector_query: Some(bound.query_options()),
         ..Default::default()

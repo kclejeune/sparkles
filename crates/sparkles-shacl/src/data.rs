@@ -550,22 +550,22 @@ pub(crate) fn set_deadline_checks_left(checks: Option<usize>) {
 }
 
 thread_local! {
-    /// The cancel flag of the gate check that reads shapes on this thread, if any.
-    static GATE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    /// The cancellation of the gate check that reads shapes on this thread, if any.
+    static GATE_CANCEL: std::cell::RefCell<Option<sparkles_core::task::Cancellation>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` with `cancel` as the cancel flag of the deadline checks on this thread, so
+/// Run `f` with `cancel` as the cancellation of the deadline checks on this thread, so
 /// that the gate readers and parsers that take a deadline
 /// ([`Shapes::from_store_for_gate`](crate::Shapes::from_store_for_gate) and
 /// [`Shapes::parse_for_gate`](crate::Shapes::parse_for_gate)) also stop with
-/// [`Error::Cancelled`](sparkles_core::Error::Cancelled) once it is set. The previous
-/// flag is restored when `f` returns or unwinds.
+/// [`Error::Cancelled`](sparkles_core::Error::Cancelled) once a source of it is set. The previous
+/// cancellation is restored when `f` returns or unwinds.
 pub fn with_gate_cancel<R>(
-    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<sparkles_core::task::Cancellation>,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    struct Restore(Option<sparkles_core::task::Cancellation>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
@@ -577,11 +577,7 @@ pub fn with_gate_cancel<R>(
 }
 
 fn gate_cancelled() -> bool {
-    GATE_CANCEL.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-    })
+    GATE_CANCEL.with(|c| c.borrow().as_ref().is_some_and(|c| c.check().is_err()))
 }
 
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> sparkles_core::Result<()> {
@@ -707,7 +703,8 @@ mod control_tests {
         let (_store, before, _after, _graph) = scan_fixture();
         let deadline = Instant::now().checked_add(std::time::Duration::from_secs(60));
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let read = with_gate_cancel(Some(flag), || {
+        let cancel = sparkles_core::task::Cancellation::from_flags([flag]);
+        let read = with_gate_cancel(Some(cancel), || {
             crate::Shapes::from_store_for_gate(&before, "urn:shapes", deadline)
         });
         assert!(
@@ -718,7 +715,7 @@ mod control_tests {
             "the shapes reader ignored the cancel: {:?}",
             read.as_ref().err()
         );
-        // the flag is gone once the scope ends
+        // the cancellation is gone once the scope ends
         assert!(!gate_cancelled());
     }
 

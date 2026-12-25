@@ -5296,7 +5296,8 @@ refusal adds the first violation. A condition that cannot be evaluated refuses t
 The conditions and the update share one timeout and one allowance of produced rows, so
 conditions that are affordable alone can exceed it together, and the update runs on what
 they leave. The row and memory budgets of one result apply to each condition. Conditions
-read the stored facts without inferences on read. Other writers wait while they run. `using-graph-uri` and `using-named-graph-uri` do not affect them.
+read the stored facts without inferences on read. Other writers wait while they run, so a
+running condition stops at the deadline of the write and when the write is cancelled. `using-graph-uri` and `using-named-graph-uri` do not affect them.
 
 A condition judges the whole dataset, so a caller whose grants cover only some graphs
 gets `403` for a definition with preconditions.

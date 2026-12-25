@@ -498,7 +498,9 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   conditions run through the evaluator of the merge gates, and an evaluation error
   refuses the write. `govern` turns the timeout into one deadline and gives the conditions
   and the update one counter of produced rows, which the gate evaluator and the update
-  executor both add to. HTTP, MCP, the CLI, the Rust handle and the Python, Node.js and JVM
+  executor both add to. A running ASK or SHACL condition follows the deadline and the
+  cancellation of the write as well as those of the query options, through
+  `GateControls::cancellation` for SHACL. HTTP, MCP, the CLI, the Rust handle and the Python, Node.js and JVM
   bindings all call `govern`.
 - **Permissions.** Conditions read the whole dataset. A caller with a graph view is
   refused, because the view could hide what a condition looks for and an unrestricted

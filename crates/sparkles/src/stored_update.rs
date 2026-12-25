@@ -17,6 +17,7 @@ use crate::guard::{Precondition, WriteOptions};
 use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::stored::{Bindings, Stored, UpdateCondition};
+use crate::task::Cancellation;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -36,7 +37,9 @@ pub fn commit_message(name: &str, stored: &Stored) -> String {
 ///
 /// The preconditions and the update are one run with one allowance. The timeout becomes a
 /// deadline that starts here, and the rows that every condition and the update produce
-/// count together against `max_rows_produced`.
+/// count together against `max_rows_produced`. A condition that is still running stops at
+/// the earlier of the run's deadline and the write's, and when a cancellation source of
+/// either is set, since it holds the writer lock meanwhile.
 ///
 /// `on_main` says whether the run writes `main`. A definition with `review` is refused
 /// there with [`Error::Conflict`] unless the run is a preview.
@@ -88,6 +91,18 @@ pub fn govern(
     if opts.max_rows_produced.is_some() {
         opts.work.get_or_insert_with(Default::default);
     }
+    let deadline = opts.write.deadline.into_iter().chain(opts.deadline).min();
+    let cancellation = [
+        opts.cancellation.clone(),
+        opts.write
+            .cancel
+            .clone()
+            .map(|flag| Cancellation::from_flags([flag])),
+        opts.write.cancellation.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| a.combine(&b));
     let earlier = opts.write.precondition.take();
     // The caller's budgets, deadline and cancellation hold, while its choice of USING
     // graphs and of the aggregates' reading must not decide a condition. Inferences on
@@ -101,6 +116,8 @@ pub fn govern(
         rdfs: None,
         reasoning: None,
         timeout: None,
+        deadline,
+        cancellation: cancellation.clone(),
         aggregate_errors: None,
         initial_bindings: Vec::new(),
         list_bindings: Vec::new(),
@@ -109,9 +126,9 @@ pub fn govern(
         ..opts.clone()
     };
     let write = WriteOptions {
-        deadline: opts.write.deadline.into_iter().chain(opts.deadline).min(),
-        cancel: opts.write.cancel.clone(),
-        cancellation: opts.write.cancellation.clone(),
+        deadline,
+        cancel: opts.cancel.clone(),
+        cancellation,
         ..Default::default()
     };
     opts.write.precondition = Some(Precondition::new(move |head: &Snapshot| {
@@ -173,6 +190,7 @@ fn check(
         },
         deadline: base.deadline,
         cancel: base.cancel.clone(),
+        cancellation: base.cancellation.clone(),
         pool: base.pool.clone(),
         work: base.work.clone(),
         ..Default::default()

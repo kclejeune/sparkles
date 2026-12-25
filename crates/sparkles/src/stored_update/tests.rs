@@ -331,6 +331,90 @@ ex:TaskShape a sh:NodeShape ; sh:targetClass ex:Task ;
     );
 }
 
+/// The precondition of a run of `condition` whose write options are `write`.
+fn precondition(ds: &Dataset, condition: &Value, write: WriteOptions) -> Precondition {
+    put(ds, json!({ "preconditions": [condition] }));
+    let stored = ds.queries().get("close", None).unwrap();
+    let bindings = ds.queries().bind_stored(&stored, &item("a")).unwrap();
+    let mut opts = QueryOptions {
+        write,
+        ..Default::default()
+    };
+    govern("close", &stored, &bindings, true, &mut opts).unwrap();
+    opts.write.precondition.expect("a precondition")
+}
+
+/// Check that a cancellation of the write reaches `condition` while it runs.
+fn cancelled_while_it_runs(condition: Value) {
+    let ds = numbered();
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel_at = |n: usize| {
+        let checks = checks.clone();
+        checks.store(0, Ordering::Relaxed);
+        WriteOptions {
+            cancellation: Some(Cancellation::from_check(move || {
+                checks.fetch_add(1, Ordering::Relaxed) >= n
+            })),
+            ..Default::default()
+        }
+    };
+    let head = ds.store().snapshot();
+    precondition(&ds, &condition, cancel_at(usize::MAX))
+        .check(&head)
+        .unwrap();
+    // the run checks once before the condition and once after it
+    let n = checks.load(Ordering::Relaxed);
+    assert!(n > 2, "the condition never checked the cancellation: {n}");
+    let r = precondition(&ds, &condition, cancel_at(n / 2)).check(&head);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+    // a flag of the write is a source too
+    let write = WriteOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..Default::default()
+    };
+    let r = precondition(&ds, &condition, write).check(&head);
+    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+}
+
+/// Check that `condition`, which takes minutes, stops at the deadline of the write.
+fn stops_at_the_write_deadline(condition: Value) {
+    let ds = numbered();
+    let start = Instant::now();
+    let write = WriteOptions {
+        deadline: Some(start + std::time::Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let r = precondition(&ds, &condition, write).check(&ds.store().snapshot());
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+/// A join of 50^6 rows of [`numbered`] that a filter over all of them empties.
+const LONG: &str = "?a <http://ex.org/n> ?u . ?b <http://ex.org/n> ?v . ?c <http://ex.org/n> ?w . ?d <http://ex.org/n> ?x . ?e <http://ex.org/n> ?y . ?f <http://ex.org/n> ?z FILTER(?u + ?v + ?w + ?x + ?y + ?z > 1000)";
+
+#[test]
+fn a_running_ask_stops_with_its_write() {
+    cancelled_while_it_runs(json!({ "ask": SCAN, "message": "ask" }));
+    stops_at_the_write_deadline(json!({ "ask": format!("ASK {{ {LONG} }}"), "message": "ask" }));
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn running_shapes_stop_with_their_write() {
+    let shapes = |pattern: &str| {
+        format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+ex:TaskShape a sh:NodeShape ; sh:targetClass ex:Task ;
+  sh:sparql [ sh:message \"a number is too large\" ;
+    sh:select \"SELECT $this WHERE {{ $this <http://ex.org/status> ?s . {pattern} }}\" ] ."
+        )
+    };
+    let short = "?a <http://ex.org/n> ?v . ?b <http://ex.org/n> ?w FILTER(?v + ?w > 1000)";
+    cancelled_while_it_runs(json!({ "shapes": shapes(short), "message": "shapes" }));
+    stops_at_the_write_deadline(json!({ "shapes": shapes(LONG), "message": "shapes" }));
+}
+
 #[test]
 fn the_update_runs_on_what_its_conditions_leave() {
     let ds = numbered();
