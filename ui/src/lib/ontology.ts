@@ -950,6 +950,11 @@ export type WriteOpts = {
   merge?: boolean;
   /** Optional entity IRI being co-edited, for conflict scoping and delta broadcast. */
   entity?: string | null;
+  /** with `dryRun`: the most changed quads the preview lists (default 50, at most 10,000) */
+  changes?: number;
+  /** with `dryRun`: compare the inferences, under `profile` or the recorded program */
+  entailments?: boolean;
+  profile?: string;
   signal?: AbortSignal;
 };
 
@@ -982,7 +987,15 @@ function writeHeaders(o: WriteOpts, json: boolean): Record<string, string> {
   return h;
 }
 
-const writeQuery = (o: WriteOpts) => (o.dryRun ? 'dryRun=true&changes=50' : 'receipt=true');
+const PREVIEW_CHANGES = 50;
+
+function writeQuery(o: WriteOpts): string {
+  if (!o.dryRun) return 'receipt=true';
+  const p = new URLSearchParams({ dryRun: 'true', changes: String(o.changes ?? PREVIEW_CHANGES) });
+  if (o.entailments) p.set('entailments', 'true');
+  if (o.entailments && o.profile) p.set('profile', o.profile);
+  return p.toString();
+}
 
 function withReceipt(j: EditAnswer): EditAnswer {
   const r = receiptOf(j as unknown as Record<string, unknown>);
@@ -1053,7 +1066,10 @@ export async function revertCommit(
   const { name, branch } = splitTarget(target);
   const p = new URLSearchParams({ branch, commit: String(commit) });
   const body = {
-    ...(o.dryRun ? { dryRun: true, changes: 50 } : {}),
+    ...(o.dryRun ? { dryRun: true, changes: o.changes ?? PREVIEW_CHANGES } : {}),
+    ...(o.dryRun && o.entailments
+      ? { entailments: true, ...(o.profile ? { profile: o.profile } : {}) }
+      : {}),
     ...(o.head != null || o.sourceId
       ? {
           expect: {

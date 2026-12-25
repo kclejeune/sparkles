@@ -2669,6 +2669,8 @@ export type MergeOutcome = {
   cells?: ConflictCell[];
   entailmentsUnavailable?: string;
   previewOutcome?: string;
+  /** The verdict of the target's required gate suites, when it has any. */
+  gate?: import('./merge-gate').GateVerdict | null;
 };
 
 /** `GET /$/merge/{ds}?source=&target=`: what merging would do. It never writes. */
@@ -2735,6 +2737,11 @@ export type GuardReport = {
   total?: number;
   truncated?: boolean;
   results?: Record<string, unknown>[];
+  /** grandfather mode: the blocking results the write introduced */
+  introduced?: number;
+  shapesError?: string;
+  /** a combined guard's sections, one per language */
+  guards?: GuardReport[];
 };
 
 /** The answer of a merge's dry run: the write preview of the merge commit. */

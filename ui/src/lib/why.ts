@@ -330,6 +330,14 @@ export function matchesPinnedMaterialization(
   return { ok: true };
 }
 
+/**
+ * Whether an explanation describes the data of `commit`: it read that commit, or fresh
+ * inferences of an earlier one whose inputs have not changed since.
+ */
+export function explainsCommit(e: Explanation, commit: number): boolean {
+  return e.commit === commit || (e.commit < commit && e.stale === false && !e.readAtHead);
+}
+
 /** The panel's footer: which derivation of how many, its depth and its commit. */
 export function footer(e: Explanation, index: number): string {
   const n = e.trees.length;
@@ -377,11 +385,18 @@ export function explainMissing(
   ds: string,
   triple: WhyTriple,
   signal?: AbortSignal,
+  opts: { maxMissing?: number; maxHypotheses?: number; profile?: string } = {},
 ): Promise<WhyNotExplanation> {
   return api.json<WhyNotExplanation>(`/$/reason/${encodeURIComponent(ds)}/explain`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ triple, mode: 'whyNot', maxMissing: 2, maxHypotheses: 10 }),
+    body: JSON.stringify({
+      triple,
+      mode: 'whyNot',
+      maxMissing: opts.maxMissing ?? 2,
+      maxHypotheses: opts.maxHypotheses ?? 10,
+      ...(opts.profile ? { source: 'demand', profile: opts.profile } : {}),
+    }),
     signal,
   });
 }
