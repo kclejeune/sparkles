@@ -751,8 +751,8 @@ unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
         let _ = DEALLOCATION.try_with(|watch| {
             let (watched, counter, _, count) = watch.get();
             if watched != 0 && watched == pointer as usize {
-                // SAFETY: `Watch` owns a cloned `Preparation` keeping `counter` live and
-                // clears `DEALLOCATION` in `Watch::drop` before dropping `Preparation`.
+                // SAFETY: `AllocationWatch` owns a cloned `Preparation` keeping `counter` live
+                // and clears `DEALLOCATION` in its `Drop` before dropping the `Preparation`.
                 let used = unsafe { &*(counter as *const std::sync::atomic::AtomicU64) }
                     .load(Ordering::Relaxed);
                 watch.set((0, counter, used, count + 1));

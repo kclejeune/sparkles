@@ -3150,7 +3150,7 @@ impl ChangeLog {
     /// order (newest first with `descending`), calling `visit` for each until it
     /// returns `false`. Returns the commits in the range whose changes are not
     /// recorded, and without `holes_after_stop` only those found before the scan stops.
-    /// With `paged`, each record is read by [`ChangeLog::read_admitted`] and released
+    /// With `paged`, each record is read by [`ChangeLog::read_with`] and released
     /// (an admission of 0) once its changes are visited, and the scan stops where the
     /// page is full, before the index of a segment is loaded and before a record is
     /// read; a read-only log is not read so.

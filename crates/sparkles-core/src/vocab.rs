@@ -1919,8 +1919,8 @@ impl Vocab {
 
     /// Bring `key` from the bytes it holds of the key before entry `e` to the first
     /// `need` bytes of the key of `e` (of id `id`), or all of it when `need` is
-    /// `usize::MAX`. `key` must hold at least `need.min(e.shared)` bytes, which
-    /// [`lookahead`] ensures.
+    /// `usize::MAX`. `key` must hold at least `need.min(e.shared)` bytes, which the
+    /// `needs` array in [`decode_block_with`](Self::decode_block_with) ensures.
     #[inline(always)]
     fn step<const F: bool>(
         &self,

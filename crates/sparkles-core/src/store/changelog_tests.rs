@@ -1075,7 +1075,7 @@ fn admitted_history_decode_checks_inside_large_records() {
 }
 
 /// Positional chunked reads bound each kernel read and advance between polls to 64 KiB,
-/// poll before retrying an `Interrupted` read, and stop file-backed `read_admitted` with
+/// poll before retrying an `Interrupted` read, and stop file-backed `ChangeLog::read_with` with
 /// the typed stop error.
 #[test]
 fn admitted_history_reads_check_between_chunks() {
@@ -1151,7 +1151,7 @@ fn admitted_history_reads_check_between_chunks() {
     assert_eq!(calls2, 2);
     assert_eq!(polls2, 3);
 
-    // 2. File-backed `ChangeLog::read_admitted` over a > 256 KiB record.
+    // 2. File-backed `ChangeLog::read_with` over a > 256 KiB record.
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
     store.change_log().unwrap().set_background(false);

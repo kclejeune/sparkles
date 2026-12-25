@@ -4014,7 +4014,7 @@ mod tests {
 
         // 3) Ctx::ann reranking polls cancellation mid-run while walking `<urn:heavy>`'s
         // 5,000 excluded-graph rows. First count polls during a normal run, then cancel on
-        // the poll that occurs inside rerank (after plan_ann + hnsw::search_with_admit).
+        // the poll that occurs inside rerank (after plan_ann + hnsw::search_retry).
         let base_polls = AtomicUsize::new(0);
         let (ok_hits, ok_info) = search(
             &snap,
