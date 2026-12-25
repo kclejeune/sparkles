@@ -1036,7 +1036,6 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
     let (store, tier, backend) = local(tmp.path(), 1 << 20);
     assert_eq!(store.tier_current().unwrap(), 6);
     drop(store);
-    let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
     // On a thread of its own, and on the only worker of a Rayon pool.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
@@ -1049,6 +1048,9 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
         "DESCRIBE ?s WHERE { ?s <urn:p> <urn:o> }",
     ];
     for (source, pooled) in sources.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        // The last run of a round maps the ranges, and an open store keeps recent mappings, so
+        // only a new store reads them from the cache again.
+        let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
         let run = |options: &QueryOptions| {
             let read = || query(store.snapshot(), source, options).map(drop);
             if pooled { pool.install(read) } else { read() }
