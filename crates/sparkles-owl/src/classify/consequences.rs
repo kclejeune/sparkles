@@ -154,7 +154,7 @@ impl NamedTypes {
                     return Ok(());
                 }
                 let mut of: Vec<u32> = Vec::new();
-                for t in types.by_ref() {
+                for t in &mut *types {
                     c.step()?;
                     if let Some(id) = signature.class(t) {
                         c.slot(&of)?;
