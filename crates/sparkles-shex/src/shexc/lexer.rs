@@ -10,11 +10,11 @@
 //! it decodes the token. Keywords are plain [`TokenKind::Word`]s, matched by the parser
 //! without regard to case.
 
+use sparkles_shaclc::w3c_lex::scan_iriref;
 pub use sparkles_shaclc::w3c_lex::{is_pn_chars, is_pn_chars_base, is_pn_chars_u};
 pub(crate) use sparkles_shaclc::w3c_lex::{
-    is_pn_local_esc_byte as is_local_escape, scan_uchar as uchar,
+    is_pn_prefix, scan_blank_node_label, scan_pn_local, scan_pn_prefix, scan_uchar as uchar,
 };
-use sparkles_shaclc::w3c_lex::{scan_blank_node_label, scan_iriref, scan_pn_local, scan_pn_prefix};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -454,6 +454,17 @@ fn string(rest: &str) -> Option<(TokenKind, usize)> {
         }
     }
     None
+}
+
+/// The text of a scanned `PN_LOCAL` with its `\` escapes removed (`%HH` stays as written).
+pub(crate) fn unescape_local(local: &str) -> String {
+    let mut out = String::with_capacity(local.len());
+    let mut chars = local.chars();
+    while let Some(c) = chars.next() {
+        // every `\` of a scanned local name starts an escape
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
 }
 
 /// A prefixed name whose `:` is at byte `colon`: `PNAME_NS`, or `PNAME_LN` when a

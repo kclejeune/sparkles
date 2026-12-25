@@ -8,6 +8,9 @@
 //! when the map is expanded.
 
 use crate::ir::PairKind;
+use crate::shexc::lexer::{
+    is_pn_chars, scan_blank_node_label, scan_pn_local, scan_pn_prefix, unescape_local,
+};
 use crate::{
     Association, CompiledSchema, NodeSelector, ParseError, PrefixMap, SchemaError, ShapeLabel,
     ShapeMap, ValidateOptions,
@@ -216,16 +219,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A keyword (case-insensitive) followed by something that cannot continue a name.
+    /// A keyword (case-insensitive) that is neither part of a longer word nor the start of
+    /// a prefixed name (`a.b:p`).
     fn keyword(&mut self, kw: &str) -> bool {
         let r = self.rest();
-        let ok = r.len() >= kw.len()
-            && r.is_char_boundary(kw.len())
-            && r[..kw.len()].eq_ignore_ascii_case(kw)
-            && !r[kw.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':'));
+        let ok = r
+            .get(..kw.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(kw))
+            && !r[kw.len()..].starts_with(is_pn_chars)
+            && !r[scan_pn_prefix(r)..].starts_with(':');
         if ok {
             self.pos += kw.len();
         }
@@ -252,7 +254,7 @@ impl<'a> Parser<'a> {
             } else if self.keyword("prefix") {
                 self.ws();
                 let start = self.pos;
-                let name = self.pn_prefix();
+                let name = self.take(scan_pn_prefix(self.rest())).to_string();
                 if !self.eat(':') {
                     return Err(self.error_at(start, "expected a prefix name ending in ':'"));
                 }
@@ -402,21 +404,18 @@ impl<'a> Parser<'a> {
 
     fn bnode_label(&mut self) -> Result<String, ParseError> {
         self.pos += 2;
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            let ok = c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-            if !ok {
-                break;
-            }
-            self.bump();
-        }
-        while self.src[start..self.pos].ends_with('.') {
-            self.pos -= 1;
-        }
-        if self.pos == start {
+        let label = self.take(scan_blank_node_label(self.rest()));
+        if label.is_empty() {
             return Err(self.error("expected a blank node label"));
         }
-        Ok(self.src[start..self.pos].to_string())
+        Ok(label.to_string())
+    }
+
+    /// The next `len` bytes.
+    fn take(&mut self, len: usize) -> &'a str {
+        let s = &self.rest()[..len];
+        self.pos += len;
+        s
     }
 
     /// An IRI: `<…>` or a prefixed name.
@@ -425,7 +424,7 @@ impl<'a> Parser<'a> {
             return self.iriref();
         }
         let start = self.pos;
-        let prefix = self.pn_prefix();
+        let prefix = self.take(scan_pn_prefix(self.rest()));
         if !self.eat(':') {
             return Err(self.error_at(start, "expected an IRI or a prefixed name"));
         }
@@ -485,57 +484,15 @@ impl<'a> Parser<'a> {
         Ok(c)
     }
 
-    fn pn_prefix(&mut self) -> String {
-        let start = self.pos;
-        if self.peek().is_some_and(|c| c.is_alphabetic()) {
-            while self
-                .peek()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            {
-                self.bump();
-            }
-            while self.src[start..self.pos].ends_with('.') {
-                self.pos -= 1;
-            }
-        }
-        self.src[start..self.pos].to_string()
-    }
-
-    /// The local part of a prefixed name, with `\` escapes and `%HH` kept as written.
+    /// The local part of a prefixed name, with `\` escapes removed and `%HH` kept as
+    /// written. An unescaped final `.` ends the association, not the name.
     fn pn_local(&mut self) -> Result<String, ParseError> {
-        let mut s = String::new();
-        loop {
-            match self.peek() {
-                Some(c) if c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') => {
-                    self.bump();
-                    s.push(c);
-                }
-                Some('%') => {
-                    self.bump();
-                    s.push('%');
-                    for _ in 0..2 {
-                        match self.bump() {
-                            Some(h) if h.is_ascii_hexdigit() => s.push(h),
-                            _ => return Err(self.error("invalid %-escape in a prefixed name")),
-                        }
-                    }
-                }
-                Some('\\') => {
-                    self.bump();
-                    match self.bump() {
-                        Some(c) if "_~.-!$&'()*+,;=/?#@%".contains(c) => s.push(c),
-                        _ => return Err(self.error("invalid escape in a prefixed name")),
-                    }
-                }
-                _ => break,
-            }
+        let local = self.take(scan_pn_local(self.rest()));
+        match self.peek() {
+            Some('%') => Err(self.error("invalid %-escape in a prefixed name")),
+            Some('\\') => Err(self.error("invalid escape in a prefixed name")),
+            _ => Ok(unescape_local(local)),
         }
-        // a final '.' ends the association, not the name
-        while s.ends_with('.') {
-            s.pop();
-            self.pos -= 1;
-        }
-        Ok(s)
     }
 
     /// A string in any of the four quote forms, unescaped.

@@ -146,3 +146,35 @@ fn split_node_constraints() {
         "LITERAL MINLENGTH 1 MAXINCLUSIVE 2.5"
     );
 }
+
+/// An IRI whose local part the lexer cannot read as a prefixed name is written in full,
+/// and a prefix that ShExC cannot declare is not used.
+#[test]
+fn awkward_iris_round_trip() {
+    for (local, written) in [
+        ("\u{b5}", "<http://ex.org/\u{b5}>"),
+        ("p", "ex:p"),
+        ("", "ex:"),
+        ("a.b", "ex:a.b"),
+        ("a:b", "ex:a:b"),
+        ("%41", "ex:%41"),
+        ("\u{e9}\u{b7}", "ex:\u{e9}\u{b7}"),
+        ("a\u{aa}", "<http://ex.org/a\u{aa}>"),
+        ("a.", "<http://ex.org/a.>"),
+        ("-a", "<http://ex.org/-a>"),
+        ("a/b", "<http://ex.org/a/b>"),
+    ] {
+        let w = round_trip(&format!(
+            "PREFIX ex: <http://ex.org/>\nex:S {{ <http://ex.org/{local}> . }}"
+        ));
+        assert!(w.contains(&format!("  {written} .")), "{local}: {w}");
+    }
+
+    let mut schema = parse("<http://ex.org/S> { <http://ex.org/p> . }", None).unwrap();
+    let plain = write(&schema);
+    schema.prefixes = vec![
+        ("\u{b5}".into(), "http://ex.org/".into()),
+        ("e.".into(), "http://ex.org/".into()),
+    ];
+    assert_eq!(write(&schema), plain);
+}

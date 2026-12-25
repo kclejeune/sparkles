@@ -1020,6 +1020,9 @@
   no longer offers `merged` as a status that `PATCH` can set on a change request.
 - The Rust client accepts `no_cache`, `max_result_mb` and `describe` on GET queries and
   `release_holds` on branch deletion in builds with debug assertions.
+- Shape maps read prefixed names as ShExC does, including an escaped final `.` and
+  prefixes such as `a.b:` and `true.x:`. The ShExC writer uses a prefixed name only when
+  ShExC can read it back.
 
 ### Performance recovery
 

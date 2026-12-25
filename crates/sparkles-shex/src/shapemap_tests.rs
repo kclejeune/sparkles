@@ -680,3 +680,91 @@ fn operation_controls_reach_sparql_selector_checks() {
         );
     }
 }
+
+/// Prefixed names at the edges of the grammar: the text after `PREFIX … ex: … a.b: …`, and
+/// the IRI it stands for.
+const AWKWARD_NAMES: &[(&str, &str)] = &[
+    (r"ex:S\.", "http://ex.org/S."),
+    (r"ex:S\.\.", "http://ex.org/S.."),
+    ("ex:S.x", "http://ex.org/S.x"),
+    (r"ex:\-S\,", "http://ex.org/-S,"),
+    ("ex:%41b", "http://ex.org/%41b"),
+    ("ex:a:b", "http://ex.org/a:b"),
+    ("ex:1", "http://ex.org/1"),
+    ("ex:\u{e9}\u{b7}", "http://ex.org/\u{e9}\u{b7}"),
+    ("ex:", "http://ex.org/"),
+    ("a.b:p", "http://ab.org/p"),
+    ("a:p", "http://a.org/p"),
+    ("true.x:p", "http://true.org/p"),
+    ("false:p", "http://false.org/p"),
+    ("start.x:p", "http://start.org/p"),
+    ("focus.x:p", "http://focus.org/p"),
+    ("sparql.x:p", "http://sparql.org/p"),
+    ("base.x:p", "http://base.org/p"),
+];
+
+const AWKWARD_PREFIXES: &str = "PREFIX ex: <http://ex.org/> PREFIX a.b: <http://ab.org/> \
+     PREFIX a: <http://a.org/> PREFIX true.x: <http://true.org/> PREFIX false: <http://false.org/> \
+     PREFIX start.x: <http://start.org/> PREFIX focus.x: <http://focus.org/> \
+     PREFIX sparql.x: <http://sparql.org/> PREFIX base.x: <http://base.org/>\n";
+
+/// A shape map reads a prefixed name as the ShExC parser does, wherever one may stand.
+#[test]
+fn prefixed_names_read_as_in_shexc() {
+    for (name, iri) in AWKWARD_NAMES {
+        let node = || NamedNode::new_unchecked(*iri);
+        let schema = crate::Schema::parse_shexc(
+            &format!("{AWKWARD_PREFIXES}<http://ex.org/T> {{ {name} . }}"),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            format!("{schema:?}").contains(&format!("{iri:?}")),
+            "{name}: {schema:?}"
+        );
+
+        let text = format!(
+            "{AWKWARD_PREFIXES}{name} @ex:T, ex:n@{name} . {{FOCUS {name} _}}@ex:T, \
+             {{FOCUS ex:p {name}}}@ex:T"
+        );
+        let map = parse(&text, &PrefixMap::new(), None).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let shape = || ShapeLabel::Iri(ex("T"));
+        let focus = |predicate, object| NodeSelector::Focus {
+            subject: None,
+            predicate,
+            object,
+            focus_is_subject: true,
+        };
+        assert_eq!(
+            map.0,
+            [
+                assoc(term(node()), shape()),
+                assoc(
+                    term(NamedNode::new_unchecked(ex("n"))),
+                    ShapeLabel::Iri((*iri).into())
+                ),
+                assoc(focus(node(), None), shape()),
+                assoc(
+                    focus(NamedNode::new_unchecked(ex("p")), Some(node().into())),
+                    shape()
+                ),
+            ],
+            "{name}"
+        );
+    }
+}
+
+/// U+00AA and U+00B5 are alphabetic in Unicode but not name characters in the grammar.
+#[test]
+fn names_outside_the_grammar_are_refused() {
+    for text in [
+        "ex:n@ex:\u{b5}",
+        "ex:n@ex:a\u{aa}",
+        "PREFIX \u{b5}: <http://ex.org/> ex:n@ex:S",
+        "_:\u{b5}@ex:S",
+        r"ex:n@ex:S\z",
+        "ex:n@ex:S%4",
+    ] {
+        assert!(parse(text, &schema_prefixes(), None).is_err(), "{text}");
+    }
+}

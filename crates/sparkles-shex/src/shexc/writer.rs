@@ -10,8 +10,8 @@
 //! constraint next to a shape is always joined with an explicit `AND`, so the nesting
 //! of the AST survives the round trip.
 
-use crate::PrefixMap;
 use crate::ast::*;
+use crate::shexc::lexer::{is_pn_prefix, scan_pn_local};
 use std::fmt::Write as _;
 
 const INDENT: &str = "  ";
@@ -19,13 +19,18 @@ const INDENT: &str = "  ";
 /// Write a schema as ShExC (see [`Schema::to_shexc`]).
 pub fn write(schema: &Schema) -> String {
     let w = W {
-        prefixes: &schema.prefixes,
+        prefixes: schema
+            .prefixes
+            .iter()
+            .filter(|(p, _)| p.is_empty() || is_pn_prefix(p))
+            .map(|(p, ns)| (p.as_str(), ns.as_str()))
+            .collect(),
     };
     let mut out = String::new();
     if let Some(b) = &schema.base {
         writeln!(out, "BASE {}", iriref(b)).unwrap();
     }
-    for (p, ns) in &schema.prefixes {
+    for (p, ns) in &w.prefixes {
         writeln!(out, "PREFIX {p}: {}", iriref(ns)).unwrap();
     }
     for i in &schema.imports {
@@ -121,18 +126,9 @@ fn code(c: &str) -> String {
     c.replace('\\', "\\\\").replace('%', "\\%")
 }
 
-/// A local name a prefixed name can carry as is.
+/// A local name that the lexer reads back whole and unchanged. A `\` would start an escape.
 fn plain_local(l: &str) -> bool {
-    let mut chars = l.chars();
-    match chars.next() {
-        None => true,
-        Some(c) if !(c.is_alphanumeric() || c == '_') => false,
-        _ => {
-            !l.ends_with('.')
-                && l.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        }
-    }
+    !l.contains('\\') && scan_pn_local(l) == l.len()
 }
 
 /// A cardinality, or nothing for the default.
@@ -151,14 +147,15 @@ fn card(min: Option<u32>, max: Option<i64>) -> String {
 }
 
 struct W<'a> {
-    prefixes: &'a PrefixMap,
+    /// the schema's prefixes that ShExC can declare
+    prefixes: Vec<(&'a str, &'a str)>,
 }
 
 impl W<'_> {
     fn iri(&self, iri: &str) -> String {
         self.prefixes
             .iter()
-            .filter_map(|(p, ns)| Some((p, ns, iri.strip_prefix(ns.as_str())?)))
+            .filter_map(|(p, ns)| Some((p, ns, iri.strip_prefix(*ns)?)))
             .filter(|(_, ns, l)| !ns.is_empty() && plain_local(l))
             .max_by_key(|(_, ns, _)| ns.len())
             .map_or_else(|| iriref(iri), |(p, _, l)| format!("{p}:{l}"))

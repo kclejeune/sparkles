@@ -12,7 +12,7 @@
 //! node constraint in a declaration (`<S> LITERAL %ex:a{ … %}`), but ShExJ 2.1 has no
 //! place for them, so the parser rejects them rather than drop them.
 
-use super::lexer::{Token, TokenKind, is_local_escape, lex, lex_until, uchar};
+use super::lexer::{Token, TokenKind, lex, lex_until, uchar, unescape_local};
 use crate::ast::*;
 use crate::check::check_facets;
 use crate::{ParseError, PrefixMap};
@@ -364,19 +364,7 @@ impl<'a> Parser<'a> {
         let Some((_, ns)) = self.prefixes.iter().rev().find(|(p, _)| p == prefix) else {
             return Err(self.error_at(at, format!("undeclared prefix '{prefix}:'")));
         };
-        let mut iri = String::with_capacity(ns.len() + local.len());
-        iri.push_str(ns);
-        let mut chars = local.chars().peekable();
-        while let Some(c) = chars.next() {
-            match chars.peek() {
-                Some(&e) if c == '\\' && e.is_ascii() && is_local_escape(e as u8) => {
-                    iri.push(e);
-                    chars.next();
-                }
-                _ => iri.push(c),
-            }
-        }
-        Ok(iri)
+        Ok(format!("{ns}{}", unescape_local(local)))
     }
 
     /// `shapeExprLabel` / `tripleExprLabel`: an IRI or a blank node.
