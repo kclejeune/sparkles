@@ -200,6 +200,42 @@ fn deletes_remove_a_report_and_unlinked_footprints() {
     );
 }
 
+/// Two report configurations whose runs read the same view share a footprint (spec
+/// C22b), and the one that drops it leaves it to the other.
+#[test]
+fn a_shared_footprint_outlives_one_of_its_reports_graphs() {
+    const OTHER: &str = "urn:x-sparkles:graphrag:other";
+    let fp = NamedNode::new_unchecked("urn:x-sparkles:graphrag:footprint:ab");
+    let dg = GraphName::NamedNode(NamedNode::new_unchecked(DISCLOSURE_GRAPH));
+    let quad =
+        |p: &str, o: Term| Quad::new(fp.clone(), NamedNode::new_unchecked(gr(p)), o, dg.clone());
+    let s = load(&[
+        quad("covers", NamedNode::new_unchecked(G).into()),
+        quad("covers", NamedNode::new_unchecked(OTHER).into()),
+        quad("footprint", Literal::new_simple_literal("x").into()),
+    ]);
+    let left = || {
+        rows(
+            &s,
+            &format!(
+                "SELECT ?o WHERE {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?s ?p ?o }} }} ORDER BY isIRI(?o)"
+            ),
+        )
+    };
+    sparql::update::update(&s, &delete_unlinked_footprints(G), &QueryOptions::default()).unwrap();
+    assert_eq!(
+        left(),
+        vec![vec!["\"x\"".to_string()], vec![format!("<{OTHER}>")]]
+    );
+    sparql::update::update(
+        &s,
+        &delete_unlinked_footprints(OTHER),
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(left().is_empty());
+}
+
 #[test]
 fn a_failed_report_keeps_its_reason() {
     let r = report(Body::Failed("every finding was dropped".into()));

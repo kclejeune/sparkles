@@ -420,7 +420,8 @@ pub fn write_delete_unreachable_reports(w: &mut impl std::fmt::Write, graph: &st
 }
 
 /// The SPARQL update that removes footprints of `graph` that no report or community
-/// links to.
+/// links to. A footprint is named by its content, so another configuration's reports graph
+/// may have the same one, which then keeps the footprint and loses only this link.
 pub fn delete_unlinked_footprints(graph: &str) -> String {
     let mut out = String::new();
     write_delete_unlinked_footprints(&mut out, graph);
@@ -431,7 +432,7 @@ pub fn delete_unlinked_footprints(graph: &str) -> String {
 pub fn write_delete_unlinked_footprints(w: &mut impl std::fmt::Write, graph: &str) {
     let _ = write!(
         w,
-        "DELETE {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?f ?p ?o }} }} WHERE {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?f <{GR}covers> <{graph}> ; ?p ?o }} FILTER NOT EXISTS {{ GRAPH <{graph}> {{ ?r <{GR}disclosure> ?f }} }} }}"
+        "DELETE {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?f ?p ?o }} }} WHERE {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?f <{GR}covers> <{graph}> ; ?p ?o }} FILTER NOT EXISTS {{ GRAPH <{graph}> {{ ?r <{GR}disclosure> ?f }} }} FILTER((?p = <{GR}covers> && ?o = <{graph}>) || NOT EXISTS {{ GRAPH <{DISCLOSURE_GRAPH}> {{ ?f <{GR}covers> ?other FILTER(?other != <{graph}>) }} }}) }}"
     );
 }
 
