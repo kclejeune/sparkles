@@ -1,6 +1,7 @@
 //! The tokens of a query, with their positions.
 
 use crate::error::{Pos, Result, syntax};
+use crate::meter::Meter;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
@@ -262,9 +263,12 @@ fn number(c: &mut Chars<'_>) -> Result<Tok> {
 }
 
 /// The tokens after the prologue that `c` has read.
-pub fn tokens(c: &mut Chars<'_>) -> Result<Vec<Token>> {
+pub fn tokens(c: &mut Chars<'_>, meter: &mut Meter) -> Result<Vec<Token>> {
     let mut out = Vec::new();
+    meter.many(c.rest().len(), 1)?;
     loop {
+        // the vector doubles when it is full
+        meter.many(1, 2 * size_of::<Token>())?;
         c.blank()?;
         let (start, pos) = (c.at, c.pos);
         let tok = match c.peek() {

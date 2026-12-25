@@ -2505,7 +2505,7 @@ name. `PREFIX` lines and names such as `ex::Person` select an IRI exactly. `--re
 takes `tsv` (the default), `csv`, `json`, `srj`, `xml` and `sparkles`, and `json` returns
 nodes and relationships with their properties. `--sparql` prints the SPARQL query that a
 Cypher query compiles to. Notifications, such as a name that nothing in the data has, go
-to standard error.
+to standard error after the rows.
 
 On a server, `POST /{ds}/cypher` runs a query, and `PUT /$/cypher/{ds}` sets the dataset's
 namespace, its names for IRIs, its language preference and its limit on path length:

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::ast::*;
 use crate::error::{Code, Diagnostic, Pos, Result, later, semantic};
-use crate::names::{RDF_REIFIES, Role, reifies};
+use crate::names::{Numbers, RDF_REIFIES, Role, reifies};
 use crate::value::Const;
 use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Variable};
@@ -14,6 +14,7 @@ use spargebra::algebra::{AggregateFunction, PropertyPathExpression};
 use spargebra::term::{GroundTerm, TriplePattern};
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// The IRI of a label or type that names nothing in the view. A pattern on it matches
 /// nothing.
@@ -117,6 +118,7 @@ impl Compiler<'_> {
             self.refuse_aggregate(f)?;
             list.extend(f.conjuncts().into_iter().cloned());
         }
+        self.shared = self.shared_reads(&core, &list)?;
         let mut rest = Vec::new();
         for e in list {
             if !self.fast(t, &mut core, &e, mode)? {
@@ -208,12 +210,16 @@ impl Compiler<'_> {
             ));
         }
         let mut core = self.core(t, std::slice::from_ref(part), Mode::Exists)?;
+        let list = std::mem::take(&mut core.conditions);
+        let shared = self.shared_reads(&core, &list)?;
+        let enclosing = std::mem::replace(&mut self.shared, shared);
         let mut rest = Vec::new();
-        for e in std::mem::take(&mut core.conditions) {
+        for e in list {
             if !self.fast(t, &mut core, &e, Mode::Exists)? {
                 rest.push(e);
             }
         }
+        self.shared = enclosing;
         self.generators(&mut core);
         let outer = std::mem::take(t);
         let mut inner = Table {
@@ -463,17 +469,20 @@ impl Compiler<'_> {
             return Ok(m.clone());
         }
         match self.constant(t, props)? {
-            Some(Const::Map(m)) => m
-                .into_iter()
-                .map(|(k, v)| {
-                    let name = Name {
-                        text: k,
-                        form: Form::Bare,
-                        pos: props.pos,
-                    };
-                    Ok((name, constant_expr(&v, props.pos)))
-                })
-                .collect(),
+            Some(Const::Map(m)) => {
+                self.meter.many(m.len(), 2 * size_of::<(Name, Expr)>())?;
+                m.iter()
+                    .map(|(k, v)| {
+                        self.meter.add(k.len() as u64)?;
+                        let name = Name {
+                            text: k.to_string(),
+                            form: Form::Bare,
+                            pos: props.pos,
+                        };
+                        Ok((name, plain(Kind::Const(v.clone()), props.pos)))
+                    })
+                    .collect()
+            }
             _ => Err(Diagnostic::new(
                 Code::Parameter,
                 "InvalidParameterUse",
@@ -795,8 +804,9 @@ impl Compiler<'_> {
             .iter()
             .enumerate()
             .any(|(i, other)| i != one.index && overlap(types, other));
+        // two steps of a trail are told apart by their reifiers, also in a predicate
         let lookup = self.names.facts.has_reifiers
-            && (mode != Mode::Exists || !props.is_empty() || one.types.len() > 1);
+            && (mode != Mode::Exists || !props.is_empty() || one.types.len() > 1 || max > 1);
         let list = rel.var.as_ref().map(|v| self.var(&v.name));
         let steps = one.named.then(|| self.var(&format!("{hint}_steps")));
         let count = usize::try_from(max).unwrap_or(0);
@@ -869,7 +879,7 @@ impl Compiler<'_> {
                 for r in &rels {
                     if let Some(r) = &r.r {
                         for (key, value) in &props {
-                            let c = self.has_value(r, key.as_ref(), value);
+                            let c = self.has_value(r, key.as_ref(), value)?;
                             branch.filters.push(c);
                         }
                     }
@@ -962,9 +972,15 @@ impl Compiler<'_> {
     }
 
     /// Whether some value of a property equals a constant.
-    fn has_value(&mut self, subject: &Variable, key: Option<&NamedNode>, value: &Const) -> E {
+    fn has_value(
+        &mut self,
+        subject: &Variable,
+        key: Option<&NamedNode>,
+        value: &Const,
+    ) -> Result<E> {
+        self.embed(value.weight())?;
         let (Some(key), Some(literal)) = (key, value.literal()) else {
-            return alg::boolean(false);
+            return Ok(alg::boolean(false));
         };
         let v = self.var("value");
         let mut test = alg::equal(alg::var(&v), E::Literal(literal));
@@ -972,10 +988,10 @@ impl Compiler<'_> {
         if let Some(tier) = self.tier(subject, key, &v) {
             test = alg::and(tier, test);
         }
-        alg::exists(alg::filter(
+        Ok(alg::exists(alg::filter(
             alg::bgp(vec![alg::tp(subject.clone(), key.clone(), v)]),
             Some(test),
-        ))
+        )))
     }
 
     /// An unbounded pattern as a property path (spec F01 §5.3).
@@ -1114,12 +1130,15 @@ impl Compiler<'_> {
                 else {
                     return Ok(false);
                 };
+                self.meter.rows(items.len())?;
                 let mut iris: Vec<NamedNode> = Vec::new();
-                for i in items {
+                let mut seen: HashSet<Arc<str>> = HashSet::new();
+                for i in &*items {
                     match i {
                         Const::Str(s) if !s.starts_with("_:") => {
-                            if let Ok(n) = NamedNode::new(s)
-                                && !iris.contains(&n)
+                            self.embed(i.weight() + 2 * size_of::<NamedNode>() as u64)?;
+                            if seen.insert(s.clone())
+                                && let Ok(n) = NamedNode::new(&**s)
                             {
                                 iris.push(n);
                             }
@@ -1140,6 +1159,42 @@ impl Compiler<'_> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// The multi-valued properties that more than one of the conditions reads. One choice
+    /// of the value must satisfy all of them (spec F01 §4.4), so a condition on such a
+    /// property is still tested with the others after it has narrowed the pattern.
+    fn shared_reads(
+        &mut self,
+        core: &Core,
+        list: &[Expr],
+    ) -> Result<HashSet<(Variable, NamedNode)>> {
+        let mut seen = HashSet::new();
+        let mut shared = HashSet::new();
+        for e in list {
+            let mut reads = Vec::new();
+            e.walk(&mut |x| {
+                if let Kind::Prop(base, key) = &x.kind
+                    && let Some(v) = self.own_node(core, base)
+                {
+                    reads.push((v, key));
+                }
+            });
+            let mut own = HashSet::new();
+            for (v, key) in reads {
+                if let Some(p) = self.resolve(Role::Key, key)?
+                    && !self.names.facts.single_valued(&p)
+                {
+                    own.insert((v, p));
+                }
+            }
+            for read in own {
+                if !seen.insert(read.clone()) {
+                    shared.insert(read);
+                }
+            }
+        }
+        Ok(shared)
     }
 
     /// The variable of a node that this clause binds.
@@ -1178,6 +1233,7 @@ impl Compiler<'_> {
             core.sink.filters.push(alg::boolean(false));
             return Ok(true);
         };
+        let alone = !self.shared.contains(&(v.clone(), p.clone()));
         // with a language preference, only some values of the property count
         let exact = self.config.languages.is_empty() || self.names.facts.single_valued(&p);
         if let Some(c) = self.constant(t, b)? {
@@ -1187,12 +1243,13 @@ impl Compiler<'_> {
                     true
                 }
                 Const::Str(_) if exact => {
+                    self.embed(c.weight())?;
                     if let Some(l) = c.literal() {
                         core.sink.bgp.push(alg::tp(v.clone(), p, l));
                         core.anchored.insert(v.clone());
                         core.touched.insert(v);
                     }
-                    true
+                    alone
                 }
                 _ => false,
             });
@@ -1217,14 +1274,32 @@ impl Compiler<'_> {
             core.sink.bgp.push(alg::tp(v.clone(), p, c.clone()));
             core.anchored.insert(v.clone());
             core.touched.insert(v);
-            return Ok(true);
+            return Ok(alone);
         }
         // equal values share a key, so the rows join on it before `=` is tested
+        let numbers = if x.ty.is_string() || x.ty == Ty::Bool {
+            Numbers::default()
+        } else {
+            self.names.facts.numbers(self.reader, &p)?
+        };
+        let coarse = numbers.floats;
+        let nths = match (coarse, numbers.wide && x.ty != Ty::Int) {
+            (true, _) => 0..3,
+            (false, true) => 0..2,
+            (false, false) => 0..1,
+        };
+        let key = |e: E, nth: i64| {
+            let mut args = vec![e];
+            if coarse || nth > 0 {
+                args.extend([alg::boolean(coarse), alg::integer(nth)]);
+            }
+            alg::spk("cypherKey", args)
+        };
         let k = self.var("join");
         t.extend(
             &k,
             E::Coalesce(vec![
-                alg::spk("cypherKey", vec![x.e]),
+                key(x.e, 0),
                 E::NamedNode(NamedNode::new_unchecked(alg::NULL_NODE)),
             ]),
         );
@@ -1233,10 +1308,20 @@ impl Compiler<'_> {
             alg::bgp(vec![alg::tp(v.clone(), p, o.clone())]),
             Some(alg::literal_check(&o)),
         );
-        core.sink.others.push(alg::distinct(alg::project(
-            alg::extend(read, &k, alg::spk("cypherKey", vec![alg::var(&o)])),
-            vec![v.clone(), k],
-        )));
+        // a stored number has every key that a number equal to it can have, of which one
+        // row meets one at most
+        let keyed = nths
+            .map(|nth| {
+                alg::filter(
+                    alg::extend(read.clone(), &k, key(alg::var(&o), nth)),
+                    Some(E::Bound(k.clone())),
+                )
+            })
+            .reduce(alg::union)
+            .unwrap_or_default();
+        core.sink
+            .others
+            .push(alg::distinct(alg::project(keyed, vec![v.clone(), k])));
         core.anchored.insert(v.clone());
         core.touched.insert(v);
         Ok(false)
@@ -1248,7 +1333,7 @@ impl Compiler<'_> {
             return Ok(false);
         };
         let text = match c {
-            Const::Str(s) => s.as_str(),
+            Const::Str(s) => &**s,
             // no identifier is of another type
             _ => "",
         };
@@ -1420,7 +1505,7 @@ impl Compiler<'_> {
     /// The reads of multi-valued properties in a condition.
     fn multi_reads(
         &mut self,
-        t: &Table,
+        t: &mut Table,
         e: &Expr,
         out: &mut Vec<((Variable, NamedNode), Expr)>,
     ) -> Result<()> {
@@ -1475,13 +1560,13 @@ impl Compiler<'_> {
         subject: &Variable,
         p: &NamedNode,
         e: &Expr,
-    ) -> Ex {
+    ) -> Result<Ex> {
         let wanted = (subject.clone(), p.clone());
         if let Some((_, v)) = self.choices.iter().find(|(k, _)| *k == wanted) {
-            return Ex::new(alg::var(v), Ty::Any, false);
+            return Ok(Ex::new(alg::var(v), Ty::Any, false));
         }
         if let Some((_, x)) = t.home(subject).props.iter().find(|(k, _)| *k == wanted) {
-            return x.clone();
+            return Ok(x.clone());
         }
         let direct = t.outer.is_none() || t.bound.contains(subject);
         let required = direct && self.strict_reads.contains(e);
@@ -1507,7 +1592,7 @@ impl Compiler<'_> {
             }
             let x = Ex::new(alg::var(&v), Ty::Any, required);
             home.props.push((wanted, x.clone()));
-            return x;
+            return Ok(x);
         }
         // the least value and how many there were, for each subject
         let item = self.var("value");
@@ -1533,6 +1618,8 @@ impl Compiler<'_> {
                 ),
             ],
         };
+        // the check below repeats the pattern so far with the constants in it
+        self.meter.add(self.embedded)?;
         let home = t.home(subject);
         home.flush();
         home.left_join(
@@ -1567,7 +1654,7 @@ impl Compiler<'_> {
             pos: e.pos,
             text,
         });
-        x
+        Ok(x)
     }
 }
 
@@ -1726,31 +1813,6 @@ fn strict_reads<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
         _ => {}
     }
-}
-
-/// A constant as an expression of the syntax tree.
-fn constant_expr(c: &Const, pos: Pos) -> Expr {
-    let kind = match c {
-        Const::Null => Kind::Null,
-        Const::Bool(b) => Kind::Bool(*b),
-        Const::Int(n) => Kind::Int(n.clone()),
-        Const::Float(x) => Kind::Float(*x),
-        Const::Str(s) => Kind::Str(s.clone()),
-        Const::List(l) => Kind::List(l.iter().map(|c| constant_expr(c, pos)).collect()),
-        Const::Map(m) => Kind::Map(
-            m.iter()
-                .map(|(k, c)| {
-                    let name = Name {
-                        text: k.clone(),
-                        form: Form::Bare,
-                        pos,
-                    };
-                    (name, constant_expr(c, pos))
-                })
-                .collect(),
-        ),
-    };
-    plain(kind, pos)
 }
 
 #[cfg(test)]

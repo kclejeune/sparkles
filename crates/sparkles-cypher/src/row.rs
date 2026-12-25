@@ -1,0 +1,516 @@
+//! The typed rows of a cursor (spec F01 §6.3 and §7.2). A value is complete before any
+//! format sees it: a node has its labels and properties, and a relationship its type,
+//! its ends and its properties. A protocol other than HTTP maps [`Value`] to its own
+//! types, and the formats of [`output`](crate::output) are two such mappings.
+
+use crate::error::{CypherError, Result};
+use crate::meter::Meter;
+use crate::names::RDF_REIFIES;
+use oxrdf::vocab::{rdf, xsd};
+use oxrdf::{Literal, NamedNode, Term, TermRef};
+use serde::ser::{Error as _, SerializeMap};
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
+use sparkles_core::sparql::cypher::list_literal;
+use std::io;
+use std::sync::Arc;
+
+/// The entries of a map in the order they are written.
+pub type Entries = Arc<[(Arc<str>, Value)]>;
+
+/// One value of a row. A copy shares its contents.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Value {
+    Null,
+    /// a scalar with its RDF datatype and language. [`Scalar::of`] reads it as a boolean,
+    /// a number or a string.
+    Literal(Arc<Literal>),
+    Node(Arc<Node>),
+    Relationship(Arc<Relationship>),
+    Path(Arc<Path>),
+    List(Arc<[Value]>),
+    Map(Entries),
+    /// a triple term that is no relationship
+    Triple(Arc<Term>),
+}
+
+/// The labels and properties of a node or a relationship.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Entity {
+    pub labels: Arc<[Value]>,
+    pub keys: Arc<[Value]>,
+    pub properties: Entries,
+}
+
+/// A node: an IRI or a blank node with its labels and properties.
+#[derive(Debug, PartialEq)]
+pub struct Node {
+    pub(crate) term: Term,
+    pub(crate) entity: Arc<Entity>,
+}
+
+impl Node {
+    /// The IRI or blank node.
+    pub fn term(&self) -> &Term {
+        &self.term
+    }
+
+    /// The identifier that `elementId()` returns (spec F01 §5.4).
+    pub fn element_id(&self) -> String {
+        element_id(&self.term)
+    }
+
+    /// The labels in the order of their names. A cursor of [`open_terms`] reads none.
+    ///
+    /// [`open_terms`]: crate::Prepared::open_terms
+    pub fn labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.entity.labels.iter().map(text_of)
+    }
+
+    /// The properties in the order of their names. One with several values is a list.
+    pub fn properties(&self) -> &[(Arc<str>, Value)] {
+        &self.entity.properties
+    }
+}
+
+/// A relationship with its type, its two nodes and its properties.
+#[derive(Debug, PartialEq)]
+pub struct Relationship {
+    pub(crate) term: Term,
+    pub(crate) start: Term,
+    pub(crate) end: Term,
+    pub(crate) kind: Arc<str>,
+    pub(crate) entity: Arc<Entity>,
+}
+
+impl Relationship {
+    /// The triple term that identifies the relationship (spec F01 §2.4).
+    pub fn term(&self) -> &Term {
+        &self.term
+    }
+
+    pub fn element_id(&self) -> String {
+        element_id(&self.term)
+    }
+
+    /// The name of its type.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn start(&self) -> &Term {
+        &self.start
+    }
+
+    pub fn end(&self) -> &Term {
+        &self.end
+    }
+
+    pub fn start_element_id(&self) -> String {
+        element_id(&self.start)
+    }
+
+    pub fn end_element_id(&self) -> String {
+        element_id(&self.end)
+    }
+
+    pub fn properties(&self) -> &[(Arc<str>, Value)] {
+        &self.entity.properties
+    }
+}
+
+/// A path: its nodes and relationships in turn, a node first and last.
+#[derive(Debug, PartialEq)]
+pub struct Path {
+    pub(crate) elements: Arc<[Value]>,
+}
+
+impl Path {
+    pub fn elements(&self) -> &[Value] {
+        &self.elements
+    }
+
+    /// The nodes in the order of the walk.
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
+        self.elements.iter().filter_map(|v| match v {
+            Value::Node(n) => Some(&**n),
+            _ => None,
+        })
+    }
+
+    /// The relationships in the order of the walk, each in its stored direction.
+    pub fn relationships(&self) -> impl Iterator<Item = &Relationship> {
+        self.elements.iter().filter_map(|v| match v {
+            Value::Relationship(r) => Some(&**r),
+            _ => None,
+        })
+    }
+}
+
+/// Consecutive rows of the answer. Their memory counts against the request until the
+/// batch drops, so a value copied out of it must not outlive it uncounted.
+pub struct Batch {
+    // before the account that pays for them
+    pub(crate) rows: Vec<Vec<Value>>,
+    pub(crate) _held: Meter,
+}
+
+impl Batch {
+    /// The rows, each with one value for each field.
+    pub fn rows(&self) -> &[Vec<Value>] {
+        &self.rows
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+fn text_of(v: &Value) -> &str {
+    match v {
+        Value::Literal(l) => l.value(),
+        _ => "",
+    }
+}
+
+/// The identifier of a node or relationship (spec F01 §5.4).
+pub(crate) fn element_id(t: &Term) -> String {
+    match t {
+        Term::NamedNode(n) => n.as_str().to_string(),
+        t => t.to_string(),
+    }
+}
+
+/// The parts of a relationship's identity term: its reifier, start, type and end.
+pub(crate) fn relationship(t: &Term) -> Option<(Option<Term>, Term, &NamedNode, &Term)> {
+    let Term::Triple(t) = t else { return None };
+    if t.predicate.as_str() != RDF_REIFIES {
+        return Some((None, t.subject.clone().into(), &t.predicate, &t.object));
+    }
+    let Term::Triple(inner) = &t.object else {
+        return None;
+    };
+    Some((
+        Some(t.subject.clone().into()),
+        inner.subject.clone().into(),
+        &inner.predicate,
+        &inner.object,
+    ))
+}
+
+// ----------------------------------------------------------------- RDF terms ------
+
+/// The RDF term of a value in a SPARQL format, borrowed where the value has it.
+pub(crate) enum Cell<'a> {
+    Ref(TermRef<'a>),
+    Own(Term),
+}
+
+impl Cell<'_> {
+    pub fn as_ref(&self) -> TermRef<'_> {
+        match self {
+            Cell::Ref(t) => *t,
+            Cell::Own(t) => t.as_ref(),
+        }
+    }
+}
+
+/// The exact term of a value: a list or a path is a `spk:list` literal and a map an
+/// `rdf:JSON` literal. What it builds is admitted to `scratch`.
+pub(crate) fn cell<'v>(v: &'v Value, scratch: &mut Meter) -> Result<Option<Cell<'v>>> {
+    Ok(Some(match v {
+        Value::Null => return Ok(None),
+        Value::Literal(l) => Cell::Ref((**l).as_ref().into()),
+        Value::Node(n) => Cell::Ref(n.term.as_ref()),
+        Value::Relationship(r) => Cell::Ref(r.term.as_ref()),
+        Value::Triple(t) => Cell::Ref((**t).as_ref()),
+        Value::List(l) => Cell::Own(list(l, scratch)?),
+        Value::Path(p) => Cell::Own(list(&p.elements, scratch)?),
+        Value::Map(_) => {
+            let mut out = Text {
+                bytes: Vec::new(),
+                scratch,
+                failure: None,
+            };
+            if let Err(e) = serde_json::to_writer(&mut out, v) {
+                return Err(out
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| CypherError::Engine(io::Error::from(e).into())));
+            }
+            let text = String::from_utf8(out.bytes)
+                .map_err(|e| CypherError::Engine(sparkles_core::Error::Invalid(e.to_string())))?;
+            Cell::Own(Literal::new_typed_literal(text, rdf::JSON).into())
+        }
+    }))
+}
+
+fn list(items: &[Value], scratch: &mut Meter) -> Result<Term> {
+    scratch.many(items.len(), size_of::<Option<Term>>())?;
+    let mut terms = Vec::with_capacity(items.len());
+    for v in items {
+        let t = match cell(v, scratch)? {
+            None => None,
+            Some(Cell::Own(t)) => Some(t),
+            Some(Cell::Ref(t)) => {
+                // the copy of a term is as long as the term
+                scratch.add(match v {
+                    Value::Literal(l) => text_bytes(l),
+                    Value::Node(n) => bytes(&n.term),
+                    Value::Relationship(r) => bytes(&r.term),
+                    Value::Triple(t) => bytes(t),
+                    _ => 0,
+                })?;
+                Some(t.into_owned())
+            }
+        };
+        // the element's text, in which every quote and backslash gains one more, in a
+        // buffer that grows by doubling
+        let text = t.as_ref().map_or(4, |t| bytes(t).saturating_mul(4));
+        scratch.add(text)?;
+        terms.push(t);
+    }
+    Ok(list_literal(terms.iter().map(Option::as_ref)).into())
+}
+
+/// The bytes of a term outside of its slot. A term too large to count is refused.
+pub(crate) fn bytes(t: &Term) -> u64 {
+    sparkles_core::sparql::output::term_bytes(t).unwrap_or(u64::MAX)
+}
+
+/// The bytes of a literal with its allocation.
+pub(crate) fn text_bytes(l: &Literal) -> u64 {
+    (l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len) + 128) as u64
+}
+
+/// A text that is admitted as it grows.
+struct Text<'m> {
+    bytes: Vec<u8>,
+    scratch: &'m mut Meter,
+    failure: Option<CypherError>,
+}
+
+impl io::Write for Text<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let end = self.bytes.len() + b.len();
+        if end > self.bytes.capacity() {
+            let to = end.max(self.bytes.capacity().saturating_mul(2)).max(256);
+            if let Err(e) = self.scratch.add(to as u64) {
+                self.failure = Some(e);
+                return Err(io::Error::other("the memory limit is reached"));
+            }
+            self.bytes.reserve_exact(to - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------- Cypher JSON ------
+
+/// What a literal is in a language without datatypes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Scalar<'a> {
+    Boolean(bool),
+    Integer(i64),
+    /// the digits of a decimal, or of an integer beyond 64 bits, as a JSON number
+    Number(&'a str),
+    Float(f64),
+    /// a string, and the lexical form of every other datatype and of an ill-typed literal
+    String(&'a str),
+}
+
+impl<'a> Scalar<'a> {
+    pub fn of(l: &'a Literal) -> Scalar<'a> {
+        let text = l.value();
+        let dt = l.datatype();
+        if dt == xsd::BOOLEAN {
+            return match text {
+                "true" | "1" => Scalar::Boolean(true),
+                "false" | "0" => Scalar::Boolean(false),
+                _ => Scalar::String(text),
+            };
+        }
+        if dt == xsd::DOUBLE || dt == xsd::FLOAT {
+            return match text.trim() {
+                "INF" | "+INF" => Scalar::Float(f64::INFINITY),
+                "-INF" => Scalar::Float(f64::NEG_INFINITY),
+                t => t.parse::<f64>().map_or(Scalar::String(text), Scalar::Float),
+            };
+        }
+        let name = dt
+            .as_str()
+            .strip_prefix("http://www.w3.org/2001/XMLSchema#");
+        match name {
+            Some("decimal") if is_json_number(text) => Scalar::digits(text),
+            Some("decimal") => match text.trim().parse::<f64>() {
+                Ok(x) if x.is_finite() => Scalar::Float(x),
+                _ => Scalar::String(text),
+            },
+            Some(
+                "integer" | "long" | "int" | "short" | "byte" | "nonNegativeInteger"
+                | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
+                | "unsignedInt" | "unsignedShort" | "unsignedByte",
+            ) => Scalar::digits(text),
+            _ => Scalar::String(text),
+        }
+    }
+
+    /// Digits of any length.
+    fn digits(text: &'a str) -> Scalar<'a> {
+        if let Ok(n) = text.parse::<i64>() {
+            return Scalar::Integer(n);
+        }
+        let t = text.trim().trim_start_matches('+');
+        if is_json_number(t) {
+            Scalar::Number(t)
+        } else {
+            Scalar::String(text)
+        }
+    }
+}
+
+/// Whether a text is a number of the JSON grammar.
+fn is_json_number(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (whole, fraction) = match s.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (s, None),
+    };
+    digits(whole) && (whole.len() == 1 || !whole.starts_with('0')) && fraction.is_none_or(digits)
+}
+
+impl Serialize for Scalar<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match *self {
+            Scalar::Boolean(b) => s.serialize_bool(b),
+            Scalar::Integer(n) => s.serialize_i64(n),
+            Scalar::Number(t) => RawValue::from_string(t.to_string())
+                .map_err(S::Error::custom)?
+                .serialize(s),
+            Scalar::Float(x) if x.is_finite() => s.serialize_f64(x),
+            // JSON has no infinities and no NaN, so those are strings
+            Scalar::Float(x) if x.is_nan() => s.serialize_str("NaN"),
+            Scalar::Float(x) => s.serialize_str(if x > 0.0 { "Infinity" } else { "-Infinity" }),
+            Scalar::String(t) => s.serialize_str(t),
+        }
+    }
+}
+
+/// The value in the Cypher JSON format (spec F01 §7.2).
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Value::Null => s.serialize_unit(),
+            Value::Literal(l) => Scalar::of(l).serialize(s),
+            Value::Node(n) => n.serialize(s),
+            Value::Relationship(r) => r.serialize(s),
+            Value::Path(p) => s.collect_seq(p.elements()),
+            Value::List(l) => s.collect_seq(&**l),
+            Value::Map(m) => Properties(m).serialize(s),
+            Value::Triple(t) => s.serialize_str(&t.to_string()),
+        }
+    }
+}
+
+struct Properties<'a>(&'a [(Arc<str>, Value)]);
+
+impl Serialize for Properties<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(k, v)| (&**k, v)))
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(3))?;
+        m.serialize_entry("elementId", &self.element_id())?;
+        m.serialize_entry("labels", &*self.entity.labels)?;
+        m.serialize_entry("properties", &Properties(self.properties()))?;
+        m.end()
+    }
+}
+
+impl Serialize for Relationship {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(5))?;
+        m.serialize_entry("elementId", &self.element_id())?;
+        m.serialize_entry("type", self.kind())?;
+        m.serialize_entry("startNodeElementId", &self.start_element_id())?;
+        m.serialize_entry("endNodeElementId", &self.end_element_id())?;
+        m.serialize_entry("properties", &Properties(self.properties()))?;
+        m.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meter::unlimited;
+
+    fn literal(l: Literal) -> Value {
+        Value::Literal(Arc::new(l))
+    }
+
+    fn json(v: &Value) -> String {
+        serde_json::to_string(v).unwrap()
+    }
+
+    #[test]
+    fn literals_become_the_json_values_of_their_types() {
+        let typed = |v: &str, t| json(&literal(Literal::new_typed_literal(v, t)));
+        assert_eq!(typed("+07", xsd::INTEGER), "7");
+        assert_eq!(
+            typed("123456789012345678901234567890", xsd::INTEGER),
+            "123456789012345678901234567890"
+        );
+        assert_eq!(typed("3.50", xsd::DECIMAL), "3.50");
+        assert_eq!(typed(".5", xsd::DECIMAL), "0.5");
+        assert_eq!(typed("INF", xsd::DOUBLE), "\"Infinity\"");
+        assert_eq!(typed("maybe", xsd::BOOLEAN), "\"maybe\"");
+        assert_eq!(typed("2020-01-02", xsd::DATE), "\"2020-01-02\"");
+        let tagged = Literal::new_language_tagged_literal("ACME", "en").unwrap();
+        assert_eq!(json(&literal(tagged)), "\"ACME\"");
+    }
+
+    #[test]
+    fn lists_and_maps_have_terms() {
+        let mut scratch = unlimited();
+        let one = literal(Literal::from(1));
+        let node = Value::Node(Arc::new(Node {
+            term: NamedNode::new_unchecked("urn:a").into(),
+            entity: Arc::default(),
+        }));
+        let l = Value::List([node.clone(), Value::Null, one.clone()].into());
+        let t = cell(&l, &mut scratch).unwrap().unwrap();
+        let TermRef::Literal(t) = t.as_ref() else {
+            panic!("a list is a literal");
+        };
+        assert_eq!(
+            t.value(),
+            "[<urn:a> null \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>]"
+        );
+        let m = Value::Map([("a".into(), one), ("b".into(), node)].into());
+        let t = cell(&m, &mut scratch).unwrap().unwrap();
+        let TermRef::Literal(t) = t.as_ref() else {
+            panic!("a map is a literal");
+        };
+        assert_eq!(t.datatype(), rdf::JSON);
+        assert_eq!(
+            t.value(),
+            r#"{"a":1,"b":{"elementId":"urn:a","labels":[],"properties":{}}}"#
+        );
+        assert!(cell(&Value::Null, &mut scratch).unwrap().is_none());
+    }
+}

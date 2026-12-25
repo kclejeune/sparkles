@@ -13,9 +13,11 @@ mod pattern;
 
 use crate::ast::*;
 use crate::error::{Code, Diagnostic, Notification, Pos, Result, later, semantic};
+use crate::meter::Meter;
 use crate::names::{Names, Role};
+use crate::read::Reader;
 use crate::settings::MultiValued;
-use crate::value::Const;
+use crate::value::{Const, Same};
 use alg::{E, P};
 use oxrdf::{NamedNode, Term, Variable};
 use serde_json::{Map, Value as J};
@@ -167,7 +169,7 @@ pub(crate) enum Segment {
 /// The rows of an `UNWIND` of maps.
 #[derive(Debug)]
 pub struct Rows {
-    pub(crate) values: Vec<Const>,
+    pub(crate) values: Arc<[Const]>,
     columns: Vec<(String, Variable, Ty, bool)>,
 }
 
@@ -241,6 +243,9 @@ pub(crate) struct Table {
     order: Vec<OrderExpression>,
     /// the properties already read, by subject and predicate
     props: Vec<((Variable, NamedNode), Ex)>,
+    /// the end nodes of relationships that may be null, by the variable that is unbound
+    /// with the relationship and the variable of the node
+    ends: Vec<((Variable, Variable), Variable)>,
     /// the names of relationship types already looked up, by the type's variable
     types: Vec<(Variable, Ex)>,
     /// for a node that may be null, the variable that is safe to join on
@@ -314,6 +319,7 @@ impl Table {
         self.bound = keep.iter().cloned().collect();
         self.nullable.retain(|v| keep.contains(v));
         self.props.clear();
+        self.ends.clear();
         self.types.clear();
         self.keys.clear();
     }
@@ -342,6 +348,8 @@ pub enum Shape {
     Const(Const),
     /// a node, a relationship, a scalar or a list, told apart by its term
     Cell(Variable),
+    /// a path, whose cell is a list of its nodes and relationships in turn
+    Path(Variable),
     /// a property that is read for the returned rows only
     Late {
         subject: Variable,
@@ -378,7 +386,9 @@ impl Shape {
     fn vars(&self) -> Vec<Variable> {
         match self {
             Shape::Const(_) => Vec::new(),
-            Shape::Cell(v) | Shape::Labels(v) | Shape::Row(v, _) => vec![v.clone()],
+            Shape::Cell(v) | Shape::Path(v) | Shape::Labels(v) | Shape::Row(v, _) => {
+                vec![v.clone()]
+            }
             Shape::Late { subject, .. } => vec![subject.clone()],
             Shape::Properties { subject, owner } | Shape::Keys { subject, owner } => {
                 vec![subject.clone(), owner.clone()]
@@ -418,6 +428,8 @@ pub struct Plan {
     pub seeds: Vec<(String, Term)>,
     pub checks: Vec<Check>,
     pub notifications: Vec<Notification>,
+    /// the account of the constants in the query and the shapes
+    pub(crate) _held: Meter,
 }
 
 /// The settings a compilation depends on.
@@ -432,6 +444,14 @@ pub(crate) struct Compiler<'a> {
     names: &'a Names,
     params: &'a Map<String, J>,
     config: &'a Config,
+    /// reads what the names do not say about the data
+    reader: &'a Reader,
+    meter: Meter,
+    /// the bytes of the constants in the algebra so far, which a copy of it repeats
+    embedded: u64,
+    /// the parameters already converted, and the lists of `range()` already built
+    converted: HashMap<String, Const>,
+    ranges: Vec<((i128, i128, usize), Const)>,
     used: HashSet<String>,
     anonymous: usize,
     branches: u64,
@@ -440,23 +460,32 @@ pub(crate) struct Compiler<'a> {
     notes: Vec<Notification>,
     /// the value of a multi-valued property that a condition is choosing
     choices: Vec<((Variable, NamedNode), Variable)>,
+    /// the multi-valued properties that several conditions of the clause in hand read
+    shared: HashSet<(Variable, NamedNode)>,
     /// property reads whose null makes the condition in hand false or null
     strict_reads: Vec<Expr>,
     /// whether the next projection hides how often a row occurs
     dedup: bool,
 }
 
-/// Compile a parsed query.
+/// Compile a parsed query. The meter pays for the constants of the plan, which keeps it.
 pub fn compile(
     query: &Query,
     names: &Names,
     params: &Map<String, J>,
     config: &Config,
+    reader: &Reader,
+    meter: Meter,
 ) -> Result<Plan> {
     let mut c = Compiler {
         names,
         params,
         config,
+        reader,
+        meter,
+        embedded: 0,
+        converted: HashMap::new(),
+        ranges: Vec::new(),
         used: HashSet::new(),
         anonymous: 0,
         branches: 1,
@@ -464,6 +493,7 @@ pub fn compile(
         checks: Vec::new(),
         notes: Vec::new(),
         choices: Vec::new(),
+        shared: HashSet::new(),
         strict_reads: Vec::new(),
         dedup: false,
     };
@@ -490,6 +520,18 @@ struct Branch {
 }
 
 impl Compiler<'_> {
+    /// Admit constants of `bytes` bytes that go into the algebra.
+    fn embed(&mut self, bytes: u64) -> Result<()> {
+        self.embedded = self.embedded.saturating_add(bytes);
+        self.meter.add(bytes)
+    }
+
+    /// A cell of a `VALUES` block, admitted before its term is built.
+    fn cell(&mut self, c: &Const, pos: Pos) -> Result<Option<GroundTerm>> {
+        self.embed(c.weight() + size_of::<Option<GroundTerm>>() as u64)?;
+        ground(c, pos)
+    }
+
     fn note(&mut self, code: &'static str, severity: &'static str, message: String, pos: Pos) {
         let n = Notification {
             code,
@@ -629,13 +671,20 @@ impl Compiler<'_> {
                 "UNWIND cannot hold an aggregate. Compute it in a WITH before.",
             ));
         }
+        if let Kind::Call { name, args, .. } = &list.kind
+            && name == "range"
+        {
+            // the row limit refuses a long range before it is built
+            let (.., count) = self.range_bounds(t, list.pos, args)?;
+            self.meter.rows(count)?;
+        }
         let Some(value) = self.constant(t, list)? else {
             // report a wrong name before the missing feature
             self.expr(t, list)?;
             return Err(later(list.pos, "UNWIND of a computed list"));
         };
         let items = match value {
-            Const::Null => Vec::new(),
+            Const::Null => Arc::default(),
             Const::List(items) => items,
             _ => {
                 let d = Diagnostic::new(
@@ -650,14 +699,18 @@ impl Compiler<'_> {
                 return Err(d.kind("SyntaxError").at(list.pos).into());
             }
         };
+        self.meter.rows(items.len())?;
+        // a row's vector, and its place in the vector of rows
+        const ROW: usize = 2 * size_of::<Vec<Option<GroundTerm>>>();
         let maps = items.iter().filter(|c| matches!(c, Const::Map(_))).count();
         let binding = if maps == 0 {
             let v = self.var(&name.name);
             let mut ty = Ty::Null;
+            self.meter.many(items.len(), ROW)?;
             let mut rows = Vec::with_capacity(items.len());
-            for c in &items {
+            for c in &*items {
                 ty = ty.or(Ty::of(c));
-                rows.push(vec![ground(c, list.pos)?]);
+                rows.push(vec![self.cell(c, list.pos)?]);
             }
             let nullable = items.contains(&Const::Null);
             t.join(alg::values(vec![v.clone()], rows));
@@ -667,11 +720,15 @@ impl Compiler<'_> {
             Binding::Cell(v, if items.is_empty() { Ty::Any } else { ty })
         } else if maps == items.iter().filter(|c| **c != Const::Null).count() {
             let row = self.var(&name.name);
-            let mut keys: Vec<String> = Vec::new();
-            for c in &items {
+            let mut keys: Vec<Arc<str>> = Vec::new();
+            let mut seen: HashSet<Arc<str>> = HashSet::new();
+            for c in &*items {
                 if let Const::Map(m) = c {
-                    for (k, _) in m {
-                        if !keys.contains(k) {
+                    for (k, _) in &**m {
+                        self.meter.tick()?;
+                        if !seen.contains(k) {
+                            self.meter.many(1, 4 * size_of::<Arc<str>>())?;
+                            seen.insert(k.clone());
                             keys.push(k.clone());
                         }
                     }
@@ -679,36 +736,42 @@ impl Compiler<'_> {
             }
             let mut columns = Vec::new();
             for k in keys {
-                let cells: Vec<Const> = items
-                    .iter()
-                    .map(|c| c.get(&k).unwrap_or(Const::Null))
-                    .collect();
+                self.meter.many(items.len(), size_of::<Const>())?;
+                let mut cells: Vec<Const> = Vec::with_capacity(items.len());
+                for c in &*items {
+                    self.meter.tick()?;
+                    cells.push(c.get(&k).unwrap_or(Const::Null));
+                }
                 // a nested map has no term, and reading its column is refused
-                if cells
-                    .iter()
-                    .any(|c| *c != Const::Null && c.literal().is_none())
-                {
+                if cells.iter().any(Const::has_map) {
                     continue;
                 }
                 let ty = cells.iter().fold(Ty::Null, |t, c| t.or(Ty::of(c)));
                 let nullable = cells.contains(&Const::Null);
                 let v = self.var(&format!("{}_{k}", name.name));
-                columns.push((k, v, ty, nullable, cells));
+                columns.push((k.to_string(), v, ty, nullable, cells));
             }
+            self.meter.many(
+                items.len(),
+                ROW + columns.len() * size_of::<Option<GroundTerm>>()
+                    + 2 * size_of::<(Same<'_>, usize)>(),
+            )?;
             let mut rows = Vec::with_capacity(items.len());
-            let mut first: HashMap<String, usize> = HashMap::new();
+            let mut first: HashMap<Same<'_>, usize> = HashMap::with_capacity(items.len());
             for (i, c) in items.iter().enumerate() {
+                self.embed(Const::Null.weight())?;
                 // equal maps are one value, so they share the number of the first
-                let id = *first.entry(format!("{c:?}")).or_insert(i);
+                let id = *first.entry(Same(c)).or_insert(i);
                 let mut line = vec![
                     (*c != Const::Null)
                         .then(|| GroundTerm::Literal(oxrdf::Literal::from(id as u64))),
                 ];
                 for (.., cells) in &columns {
-                    line.push(ground(&cells[i], list.pos)?);
+                    line.push(self.cell(&cells[i], list.pos)?);
                 }
                 rows.push(line);
             }
+            drop(first);
             let vars = std::iter::once(row.clone())
                 .chain(columns.iter().map(|(_, v, ..)| v.clone()))
                 .collect();
@@ -1424,15 +1487,15 @@ impl Compiler<'_> {
                     .map(|(k, b)| Entry::Key(k.clone(), self.shape_binding(b, k, post)))
                     .collect(),
             ),
-            Binding::Rel(_) | Binding::Path(_) => {
-                let e = match b {
-                    Binding::Rel(r) => r.identity(),
-                    Binding::Path(p) => path(p),
-                    _ => unreachable!("matched above"),
-                };
+            Binding::Rel(r) => {
                 let v = self.var(name);
-                post.push((v.clone(), e));
+                post.push((v.clone(), r.identity()));
                 Shape::Cell(v)
+            }
+            Binding::Path(p) => {
+                let v = self.var(name);
+                post.push((v.clone(), path(p)));
+                Shape::Path(v)
             }
         }
     }
@@ -1495,8 +1558,11 @@ impl Compiler<'_> {
             }
             Kind::Call { name: f, args, .. } => match (f.as_str(), args.as_slice()) {
                 ("labels" | "keys" | "properties", [arg]) if !flat || f == "properties" => {
-                    if let Some(owner) = self.entity(t, arg)? {
-                        return self.whole(f, &owner, e.pos, flat);
+                    match self.entity(t, arg)? {
+                        // without reifiers the keys are the empty list, an expression
+                        Some(Entity::Rel(r)) if f == "keys" && r.r.is_none() => {}
+                        Some(owner) => return self.whole(f, &owner, e.pos, flat),
+                        None => {}
                     }
                     // the properties of a map are its entries
                     if f == "properties" && matches!(arg.kind, Kind::Map(_) | Kind::Projection(..))
@@ -1570,7 +1636,6 @@ impl Compiler<'_> {
                 match (subject, f) {
                     (Some(subject), "keys") => Shape::Keys { subject, owner },
                     (Some(subject), _) => Shape::Properties { subject, owner },
-                    (None, "keys") => Shape::Const(Const::List(Vec::new())),
                     (None, _) => Shape::Map(Some(owner), Vec::new()),
                 }
             }
@@ -1673,7 +1738,7 @@ impl Compiler<'_> {
             let flat = parts.iter().all(|p| {
                 p.shapes
                     .iter()
-                    .all(|s| matches!(s, Shape::Cell(_) | Shape::Const(_)))
+                    .all(|s| matches!(s, Shape::Cell(_) | Shape::Path(_) | Shape::Const(_)))
             });
             if !flat {
                 let pos = parts[0].fields.first().map_or(Pos::default(), |(_, p)| *p);
@@ -1697,10 +1762,22 @@ impl Compiler<'_> {
         } else if aligned || distinct {
             // the parts share their columns
             let cells = !aligned;
+            // a column is one of paths only when every part returns a path there
+            let paths: Vec<bool> = (0..fields.len())
+                .map(|i| {
+                    parts
+                        .iter()
+                        .all(|p| matches!(p.shapes.get(i), Some(Shape::Path(_))))
+                })
+                .collect();
             for mut p in parts {
                 if cells {
-                    for (s, name) in p.shapes.iter_mut().zip(&fields) {
+                    for ((s, name), path) in p.shapes.iter_mut().zip(&fields).zip(&paths) {
+                        if let (Shape::Path(v), false) = (&*s, *path) {
+                            *s = Shape::Cell(v.clone());
+                        }
                         if let Shape::Const(c) = s {
+                            self.embed(c.weight())?;
                             let e = match c {
                                 Const::Null => alg::null(),
                                 c => match c.literal() {
@@ -1784,6 +1861,7 @@ impl Compiler<'_> {
             seeds: self.seeds,
             checks: self.checks,
             notifications: self.notes,
+            _held: self.meter,
         })
     }
 }
@@ -1929,7 +2007,9 @@ fn alike(a: &Branch, b: &Branch) -> bool {
     fn same(a: &Shape, b: &Shape) -> bool {
         match (a, b) {
             (Shape::Const(x), Shape::Const(y)) => x == y,
-            (Shape::Cell(_), Shape::Cell(_)) | (Shape::Labels(_), Shape::Labels(_)) => true,
+            (Shape::Cell(_), Shape::Cell(_))
+            | (Shape::Path(_), Shape::Path(_))
+            | (Shape::Labels(_), Shape::Labels(_)) => true,
             (Shape::Keys { .. }, Shape::Keys { .. })
             | (Shape::Properties { .. }, Shape::Properties { .. }) => true,
             (Shape::Late { key: x, .. }, Shape::Late { key: y, .. }) => x == y,
@@ -1959,6 +2039,7 @@ fn rename(s: &Shape, next: &mut dyn FnMut() -> Option<Variable>) -> Shape {
     match s {
         Shape::Const(c) => Shape::Const(c.clone()),
         Shape::Cell(v) => Shape::Cell(take(v)),
+        Shape::Path(v) => Shape::Path(take(v)),
         Shape::Labels(v) => Shape::Labels(take(v)),
         Shape::Row(v, r) => Shape::Row(take(v), r.clone()),
         Shape::Late {

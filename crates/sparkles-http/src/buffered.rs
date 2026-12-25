@@ -4,8 +4,7 @@ use sparkles::{Budget, BudgetKind, Error};
 use sparkles_runtime::linked_data::MemoryCharge;
 use std::io::{self, Write};
 
-/// A body under the memory and result-size budgets of its request.
-pub struct Buffer {
+struct Buffer {
     data: Vec<u8>,
     memory: MemoryCharge,
     limit: Option<u64>,
@@ -69,26 +68,17 @@ pub fn json(
     memory: MemoryCharge,
     limit: Option<u64>,
 ) -> sparkles::Result<Bytes> {
-    write(memory, limit, |buf| {
-        serde_json::to_writer(buf, value).map_err(|e| Error::Invalid(e.to_string()))
-    })
-}
-
-/// The body that `f` writes. A budget that stopped it is the error, whatever `f` makes of
-/// the failed write.
-pub fn write<E: From<Error>>(
-    memory: MemoryCharge,
-    limit: Option<u64>,
-    f: impl FnOnce(&mut Buffer) -> Result<(), E>,
-) -> Result<Bytes, E> {
     let mut buf = Buffer {
         data: Vec::new(),
         memory,
         limit,
         failure: None,
     };
-    if let Err(e) = f(&mut buf) {
-        return Err(buf.failure.take().map_or(e, E::from));
+    if let Err(e) = serde_json::to_writer(&mut buf, value) {
+        return Err(buf
+            .failure
+            .take()
+            .unwrap_or_else(|| Error::Invalid(e.to_string())));
     }
     // Formatter scratch storage dies with the blocking call. A slow receiver
     // only needs to retain the encoded buffer's capacity.

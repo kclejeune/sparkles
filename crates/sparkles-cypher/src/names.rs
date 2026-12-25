@@ -3,14 +3,18 @@
 //! caller's own options, so a class or predicate of a hidden graph never shows.
 
 use crate::ast::{Form, Name};
+use crate::compile::alg;
 use crate::error::{Code, CypherError, Diagnostic, Result};
+use crate::meter::Meter;
+use crate::read::Reader;
 use crate::settings::Settings;
-use oxrdf::vocab::{rdf, rdfs};
-use oxrdf::{NamedNode, Term};
+use oxrdf::vocab::{rdf, rdfs, xsd};
+use oxrdf::{NamedNode, Term, Variable};
 use parking_lot::Mutex;
 use spargebra::SparqlParser;
+use spargebra::algebra::Function;
 use sparkles_core::access::GraphAccess;
-use sparkles_core::sparql::{QueryOptions, execute_query};
+use sparkles_core::sparql::QueryOptions;
 use sparkles_core::store::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
@@ -36,37 +40,43 @@ pub struct ViewFacts {
     /// for each predicate, whether no subject has two values
     single: HashMap<String, bool>,
     pub has_reifiers: bool,
+    /// what the numbers of a predicate need as join keys, read when a query first asks
+    numbers: Mutex<HashMap<NamedNode, Numbers>>,
+}
+
+/// Which numbers a predicate has that equal another number whose double differs from
+/// theirs (spec F01 §4.2).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Numbers {
+    /// it has `xsd:float` values
+    pub floats: bool,
+    /// it has integers or decimals that a float rounds
+    pub wide: bool,
 }
 
 impl ViewFacts {
-    /// Read the facts of `snap` as a query with `opts` sees it.
-    pub fn read(snap: &Arc<Snapshot>, opts: &QueryOptions) -> Result<ViewFacts> {
-        let mut o = opts.clone();
-        // a table of names is not an answer, so the caps on an answer do not apply; the
-        // memory budget, the deadline and the cancellation do
-        o.max_rows = None;
-        o.max_rows_produced = None;
-        o.work = None;
-        o.initial_bindings = Vec::new();
-        o.no_plan_patterns = true;
+    /// Read the facts of the reader's snapshot as its queries see it.
+    pub(crate) fn read(reader: &Reader) -> Result<ViewFacts> {
         let mut out = ViewFacts::default();
-        let run = |text: &str| {
-            let q = SparqlParser::new()
+        let parsed = |text: &str| -> Result<spargebra::Query> {
+            Ok(SparqlParser::new()
                 .parse_query(text)
-                .map_err(sparkles_core::Error::from)?;
-            execute_query(snap.clone(), &q, &o, 0.0)
+                .map_err(sparkles_core::Error::from)?)
         };
-        let r = run(
-            "SELECT ?p (COUNT(*) AS ?n) (COUNT(DISTINCT ?s) AS ?d) WHERE { ?s ?p ?o } GROUP BY ?p",
-        )?;
+        // a name is stored in a list of its local name, and with it in a table
+        let mut meter = Meter::new(&reader.budget)?;
         let number = |t: &Option<Term>| match t {
             Some(Term::Literal(l)) => l.value().parse::<u64>().ok(),
             _ => None,
         };
-        for row in r.rows()?.iter() {
-            let [Some(Term::NamedNode(p)), n, d] = row.values() else {
-                continue;
+        let predicates = parsed(
+            "SELECT ?p (COUNT(*) AS ?n) (COUNT(DISTINCT ?s) AS ?d) WHERE { ?s ?p ?o } GROUP BY ?p",
+        )?;
+        reader.facts(&predicates, &mut |row| {
+            let [Some(Term::NamedNode(p)), n, d] = row else {
+                return Ok(());
             };
+            meter.many(3, p.as_str().len() + 64)?;
             if p.as_str() == RDF_REIFIES {
                 out.has_reifiers = true;
             } else if p.as_ref() != rdf::TYPE {
@@ -78,24 +88,53 @@ impl ViewFacts {
                     .or_default()
                     .push(p.clone());
             }
-        }
-        let r = run(
+            Ok(())
+        })?;
+        let classes = parsed(
             "SELECT DISTINCT ?c WHERE { ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?c }",
         )?;
-        for row in r.rows()?.iter() {
-            if let [Some(Term::NamedNode(c))] = row.values()
+        reader.facts(&classes, &mut |row| {
+            if let [Some(Term::NamedNode(c))] = row
                 && c.as_ref() != rdfs::RESOURCE
             {
+                meter.many(2, c.as_str().len() + 64)?;
                 out.classes
                     .entry(local_name(c.as_str()).to_string())
                     .or_default()
                     .push(c.clone());
             }
-        }
+            Ok(())
+        })?;
         for v in out.classes.values_mut().chain(out.predicates.values_mut()) {
             v.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
         }
         Ok(out)
+    }
+
+    /// What the numbers of `p` need as join keys.
+    pub(crate) fn numbers(&self, reader: &Reader, p: &NamedNode) -> Result<Numbers> {
+        if let Some(n) = self.numbers.lock().get(p) {
+            return Ok(*n);
+        }
+        let (s, v) = (Variable::new_unchecked("s"), Variable::new_unchecked("v"));
+        let having = |test: alg::E| {
+            let read = alg::bgp(vec![alg::tp(s.clone(), p.clone(), v.clone())]);
+            reader.any(alg::filter(read, Some(test)), &v)
+        };
+        let float = alg::same(
+            alg::call(Function::Datatype, vec![alg::var(&v)]),
+            alg::iri(&xsd::FLOAT.into_owned()),
+        );
+        let second = alg::spk(
+            "cypherKey",
+            vec![alg::var(&v), alg::boolean(false), alg::integer(1)],
+        );
+        let found = Numbers {
+            floats: having(alg::holds(float))?,
+            wide: having(alg::holds(alg::spk("cypherBound", vec![second])))?,
+        };
+        self.numbers.lock().insert(p.clone(), found);
+        Ok(found)
     }
 
     /// Whether `n.p` has at most one value for every node of the view.
@@ -181,9 +220,9 @@ impl std::fmt::Debug for FactsCache {
 const CACHED_VIEWS: usize = 16;
 
 impl FactsCache {
-    pub fn get(&self, snap: &Arc<Snapshot>, opts: &QueryOptions) -> Result<Arc<ViewFacts>> {
-        let Some(key) = Key::of(snap, opts) else {
-            return ViewFacts::read(snap, opts).map(Arc::new);
+    pub(crate) fn get(&self, reader: &Reader) -> Result<Arc<ViewFacts>> {
+        let Some(key) = Key::of(&reader.snap, &reader.options) else {
+            return ViewFacts::read(reader).map(Arc::new);
         };
         {
             let mut entries = self.entries.lock();
@@ -195,7 +234,7 @@ impl FactsCache {
             }
         }
         // two first requests may both read the facts, which costs time and is correct
-        let facts = Arc::new(ViewFacts::read(snap, opts)?);
+        let facts = Arc::new(ViewFacts::read(reader)?);
         let mut entries = self.entries.lock();
         entries.retain(|(k, _)| k.snap.strong_count() > 0 && !k.same(&key));
         if entries.len() >= CACHED_VIEWS {

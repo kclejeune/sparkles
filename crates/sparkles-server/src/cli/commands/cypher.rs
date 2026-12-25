@@ -187,24 +187,31 @@ fn local(
         Format::Sparql(_) if profile => Format::Json,
         f => f,
     };
-    let answer = prepared.run(format == Format::Json).map_err(failed)?;
-    if matches!(format, Format::Sparql(_)) {
-        notify(answer.notifications());
+    let mut cursor = match format {
+        Format::Json => prepared.open(),
+        Format::Sparkles | Format::Sparql(_) => prepared.open_terms(),
     }
-    let meta = json!({"timing": {
-        "compileMs": compile_ms,
-        "execMs": answer.exec_ms,
-        "totalMs": compile_ms + answer.exec_ms,
-    }});
+    .map_err(failed)?;
     report::read_stdout(|out| {
-        answer
-            .write(&mut *out, format, meta, profile)
+        cursor
+            .write(&mut *out, format, profile, |c| {
+                json!({"timing": {
+                    "compileMs": compile_ms,
+                    "execMs": c.exec_ms(),
+                    "totalMs": compile_ms + c.exec_ms(),
+                }})
+            })
             .map_err(failed)?;
         if !matches!(args.results, Format::Sparql(_)) || profile {
             writeln!(out)?;
         }
         Ok(())
-    })
+    })?;
+    if matches!(format, Format::Sparql(_)) {
+        // the rows can add notifications, and these formats have no place for them
+        notify(cursor.notifications());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "auth")]

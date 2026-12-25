@@ -146,6 +146,8 @@ fn stream_timeouts(st: &AppState) -> stream::Timeouts {
 }
 #[cfg(any(feature = "shacl", feature = "shex"))]
 mod quality;
+#[cfg(feature = "cypher")]
+mod query_body;
 mod tabular;
 mod timeline;
 mod validation;

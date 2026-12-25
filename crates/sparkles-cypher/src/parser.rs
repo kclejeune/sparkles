@@ -4,6 +4,8 @@
 use crate::ast::*;
 use crate::error::{Pos, Result, later, syntax, unsupported};
 use crate::lexer::{Chars, Tok, Token, tokens};
+use crate::meter::Meter;
+use std::cell::RefCell;
 
 /// The greatest height of an expression tree and of the parser's recursion.
 pub const MAX_NESTING: u32 = 256;
@@ -18,13 +20,18 @@ struct Parser<'a> {
     at: usize,
     depth: u32,
     hints: Vec<Pos>,
+    /// the request's account, looked at for each expression
+    meter: RefCell<&'a mut Meter>,
 }
 
-/// Parse one query.
-pub fn parse(text: &str) -> Result<Query> {
+/// Parse one query. The meter pays for the tokens and the tree.
+pub fn parse(text: &str, meter: &mut Meter) -> Result<Query> {
     let mut chars = Chars::new(text);
     let (mode, prefixes) = prologue(&mut chars)?;
-    let toks = tokens(&mut chars)?;
+    let toks = tokens(&mut chars, meter)?;
+    // a token makes one expression at most, and its text is copied into the tree
+    meter.many(toks.len(), 2 * size_of::<Expr>())?;
+    meter.many(text.len(), 1)?;
     let mut open = Vec::new();
     let mut closing = vec![usize::MAX; toks.len()];
     for (i, t) in toks.iter().enumerate() {
@@ -45,6 +52,7 @@ pub fn parse(text: &str) -> Result<Query> {
         at: 0,
         depth: 0,
         hints: Vec::new(),
+        meter: RefCell::new(meter),
     };
     let mut parts = vec![p.single()?];
     let mut all = None;
@@ -510,7 +518,6 @@ impl Parser<'_> {
     }
 
     fn node(&mut self) -> Result<NodePattern> {
-        let pos = self.pos();
         self.need("(")?;
         let var =
             if matches!(self.peek(), Tok::Ident(_) | Tok::Quoted(_)) && !self.at_keyword("WHERE") {
@@ -533,12 +540,7 @@ impl Parser<'_> {
             return Err(later(self.pos(), "WHERE inside a pattern"));
         }
         self.need(")")?;
-        Ok(NodePattern {
-            var,
-            labels,
-            props,
-            pos,
-        })
+        Ok(NodePattern { var, labels, props })
     }
 
     fn relationship(&mut self) -> Result<RelPattern> {
@@ -632,6 +634,7 @@ impl Parser<'_> {
     // ----------------------------------------------------------- expressions ------
 
     fn make(&self, kind: Kind, pos: Pos) -> Result<Expr> {
+        self.meter.borrow_mut().tick()?;
         let mut e = Expr {
             kind,
             pos,

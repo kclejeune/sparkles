@@ -3,12 +3,12 @@
 //! answer, and an engine function of the Cypher view elsewhere.
 
 use super::alg::{self, E, P};
-use super::{Binding, Compiler, Entity, Ex, Table, Ty, Type, find, path};
+use super::{Binding, Compiler, Entity, Ex, Rel, Table, Ty, Type, find, path};
 use crate::ast::*;
 use crate::error::{Code, Diagnostic, Pos, Result, later, semantic};
 use crate::names::Role;
 use crate::parser::unknown_function;
-use crate::value::Const;
+use crate::value::{Const, TEXT};
 use oxrdf::Variable;
 use spargebra::algebra::{AggregateExpression, AggregateFunction, Function, OrderExpression};
 use spargebra::term::GroundTerm;
@@ -31,14 +31,35 @@ fn no_properties(pos: Pos) -> crate::error::CypherError {
     .into()
 }
 
-fn literal(c: &Const) -> Option<Ex> {
-    match c {
-        Const::Null => Some(Ex::null()),
-        c => c.literal().map(|l| Ex::new(E::Literal(l), Ty::of(c), true)),
-    }
-}
-
 impl Compiler<'_> {
+    /// A constant in the algebra, or `None` for a map.
+    fn literal(&mut self, c: &Const) -> Result<Option<Ex>> {
+        self.embed(c.weight())?;
+        Ok(match c {
+            Const::Null => Some(Ex::null()),
+            c => c.literal().map(|l| Ex::new(E::Literal(l), Ty::of(c), true)),
+        })
+    }
+
+    /// The value of a parameter, converted once.
+    fn parameter(&mut self, name: &str, pos: Pos) -> Result<Const> {
+        if let Some(c) = self.converted.get(name) {
+            return Ok(c.clone());
+        }
+        let Some(v) = self.params.get(name) else {
+            return Err(Diagnostic::new(
+                Code::Parameter,
+                "MissingParameter",
+                format!("the parameter ${name} has no value"),
+            )
+            .at(pos)
+            .into());
+        };
+        let c = Const::from_json(v, &mut self.meter)?;
+        self.converted.insert(name.to_string(), c.clone());
+        Ok(c)
+    }
+
     pub(super) fn lookup<'t>(&self, t: &'t Table, name: &str, pos: Pos) -> Result<&'t Binding> {
         find(&t.scope, name).ok_or_else(|| {
             if t.dropped.contains(name) {
@@ -60,23 +81,13 @@ impl Compiler<'_> {
     /// The value of an expression that is known before the query runs.
     pub(super) fn constant(&mut self, t: &Table, e: &Expr) -> Result<Option<Const>> {
         Ok(Some(match &e.kind {
+            Kind::Const(c) => c.clone(),
             Kind::Null => Const::Null,
             Kind::Bool(b) => Const::Bool(*b),
-            Kind::Int(n) => Const::Int(n.clone()),
+            Kind::Int(n) => Const::Int(n.as_str().into()),
             Kind::Float(x) => Const::Float(*x),
-            Kind::Str(s) => Const::Str(s.clone()),
-            Kind::Param(p) => match self.params.get(p) {
-                Some(v) => Const::from_json(v),
-                None => {
-                    return Err(Diagnostic::new(
-                        Code::Parameter,
-                        "MissingParameter",
-                        format!("the parameter ${p} has no value"),
-                    )
-                    .at(e.pos)
-                    .into());
-                }
-            },
+            Kind::Str(s) => Const::Str(s.as_str().into()),
+            Kind::Param(p) => self.parameter(p, e.pos)?,
             Kind::Var(v) => match find(&t.scope, v) {
                 Some(Binding::Const(c)) => c.clone(),
                 _ => return Ok(None),
@@ -89,17 +100,17 @@ impl Compiler<'_> {
                         None => return Ok(None),
                     }
                 }
-                Const::List(out)
+                Const::List(out.into())
             }
             Kind::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
                 for (k, v) in m {
                     match self.constant(t, v)? {
-                        Some(c) => out.push((k.text.clone(), c)),
+                        Some(c) => out.push((k.text.as_str().into(), c)),
                         None => return Ok(None),
                     }
                 }
-                Const::Map(out)
+                Const::Map(out.into())
             }
             Kind::Prop(base, key) => {
                 let Some(c) = self.constant(t, base)? else {
@@ -118,18 +129,44 @@ impl Compiler<'_> {
             },
             Kind::Neg(a) => match self.constant(t, a)? {
                 Some(Const::Int(n)) => Const::Int(match n.strip_prefix('-') {
-                    Some(n) => n.to_string(),
-                    None => format!("-{n}"),
+                    Some(n) => n.into(),
+                    None => format!("-{n}").into(),
                 }),
                 Some(Const::Float(x)) => Const::Float(-x),
                 _ => return Ok(None),
             },
-            Kind::Call { name, args, .. } if name == "range" => return self.range(t, e.pos, args),
+            Kind::Call { name, args, .. } if name == "range" => self.range(t, e.pos, args)?,
             _ => return Ok(None),
         }))
     }
 
-    fn range(&mut self, t: &Table, pos: Pos, args: &[Expr]) -> Result<Option<Const>> {
+    /// The list of a `range()`, admitted before it is built.
+    fn range(&mut self, t: &Table, pos: Pos, args: &[Expr]) -> Result<Const> {
+        let bounds = self.range_bounds(t, pos, args)?;
+        if let Some((_, c)) = self.ranges.iter().find(|(b, _)| *b == bounds) {
+            return Ok(c.clone());
+        }
+        let (from, step, count) = bounds;
+        self.meter.many(count, 2 * size_of::<Const>() + TEXT + 20)?;
+        let mut out = Vec::with_capacity(count);
+        let mut n = from;
+        for _ in 0..count {
+            self.meter.tick()?;
+            out.push(Const::Int(n.to_string().into()));
+            n += step;
+        }
+        let list = Const::List(out.into());
+        self.ranges.push((bounds, list.clone()));
+        Ok(list)
+    }
+
+    /// The first number of a `range()`, its step and its length.
+    pub(super) fn range_bounds(
+        &mut self,
+        t: &Table,
+        pos: Pos,
+        args: &[Expr],
+    ) -> Result<(i128, i128, usize)> {
         if !(2..=3).contains(&args.len()) {
             return Err(arity(pos, "range"));
         }
@@ -174,12 +211,9 @@ impl Compiler<'_> {
             .at(pos)
             .into());
         }
-        let count = if empty { 0 } else { count };
-        Ok(Some(Const::List(
-            (0..count)
-                .map(|i| Const::Int((from + i * step).to_string()))
-                .collect(),
-        )))
+        // at most `MAX_RANGE`
+        let count = if empty { 0 } else { count as usize };
+        Ok((from, step, count))
     }
 
     /// Report an undefined variable of an expression that is refused for another reason.
@@ -196,28 +230,50 @@ impl Compiler<'_> {
     }
 
     /// The node or relationship an expression names, if it names one directly.
-    pub(super) fn entity(&mut self, t: &Table, e: &Expr) -> Result<Option<Entity>> {
-        let computed = t.subst.iter().find(|(x, _)| x == e).map(|(_, b)| b);
+    pub(super) fn entity(&mut self, t: &mut Table, e: &Expr) -> Result<Option<Entity>> {
+        let computed = t.subst.iter().find(|(x, _)| x == e).map(|(_, b)| b.clone());
         let binding = match (computed, &e.kind) {
             (Some(b), _) => b,
-            (None, Kind::Var(v)) => self.lookup(t, v, e.pos)?,
+            (None, Kind::Var(v)) => self.lookup(t, v, e.pos)?.clone(),
             (None, Kind::Call { name, args, .. })
                 if matches!(name.as_str(), "startnode" | "endnode") && args.len() == 1 =>
             {
-                return Ok(match self.entity(t, &args[0])? {
-                    Some(Entity::Rel(r)) => {
-                        Some(Entity::Node(if name == "startnode" { r.s } else { r.o }))
-                    }
-                    _ => None,
-                });
+                let Some(Entity::Rel(r)) = self.entity(t, &args[0])? else {
+                    return Ok(None);
+                };
+                return Ok(Some(Entity::Node(self.endpoint(t, &r, name))));
             }
             _ => return Ok(None),
         };
         Ok(match binding {
-            Binding::Node(v) => Some(Entity::Node(v.clone())),
-            Binding::Rel(r) => Some(Entity::Rel(r.clone())),
+            Binding::Node(v) => Some(Entity::Node(v)),
+            Binding::Rel(r) => Some(Entity::Rel(r)),
             _ => None,
         })
+    }
+
+    /// The node that `startNode()` or `endNode()` gives. A node of the rows so far stays
+    /// bound when an OPTIONAL MATCH from it fails, so the end of a relationship that may
+    /// be null is a variable of its own, which is null with the relationship.
+    fn endpoint(&mut self, t: &mut Table, r: &Rel, name: &str) -> Variable {
+        let end = if name == "startnode" { &r.s } else { &r.o };
+        let presence = r.presence();
+        if *end == presence || !t.is_nullable(&presence) {
+            return end.clone();
+        }
+        let wanted = (presence, end.clone());
+        if let Some((_, v)) = t.home(&wanted.0).ends.iter().find(|(k, _)| *k == wanted) {
+            return v.clone();
+        }
+        let v = self.var(&format!("{}_{name}", end.as_str()));
+        let home = t.home(&wanted.0);
+        home.extend(
+            &v,
+            alg::iff(E::Bound(wanted.0.clone()), alg::var(end), alg::null()),
+        );
+        home.nullable.insert(v.clone());
+        home.ends.push((wanted, v.clone()));
+        v
     }
 
     fn value(&mut self, t: &Table, b: &Binding, pos: Pos) -> Result<Ex> {
@@ -226,7 +282,7 @@ impl Compiler<'_> {
             Binding::Cell(v, ty) => Ex::new(alg::var(v), *ty, !t.is_nullable(v)),
             Binding::Rel(r) => Ex::new(r.identity(), Ty::Rel, !t.is_nullable(&r.presence())),
             Binding::Path(p) => Ex::new(path(p), Ty::List, false),
-            Binding::Const(c) => match literal(c) {
+            Binding::Const(c) => match self.literal(c)? {
                 Some(x) => x,
                 None => return Err(later(pos, "a map as a value outside the final RETURN")),
             },
@@ -243,7 +299,8 @@ impl Compiler<'_> {
             return self.value(t, &b, e.pos);
         }
         if let Some(c) = self.constant(t, e)? {
-            return literal(&c)
+            return self
+                .literal(&c)?
                 .ok_or_else(|| later(e.pos, "a map as a value outside the final RETURN"));
         }
         match &e.kind {
@@ -320,7 +377,8 @@ impl Compiler<'_> {
                 self.check(t, e)?;
                 Err(later(e.pos, "a map as a value outside the final RETURN"))
             }
-            Kind::Null
+            Kind::Const(_)
+            | Kind::Null
             | Kind::Bool(_)
             | Kind::Int(_)
             | Kind::Float(_)
@@ -338,7 +396,7 @@ impl Compiler<'_> {
             let Some(subject) = owner.subject().cloned() else {
                 return Ok(Ex::null());
             };
-            return Ok(self.property(t, &subject, &p, e));
+            return self.property(t, &subject, &p, e);
         }
         if let Kind::Var(v) = &base.kind {
             match self.lookup(t, v, base.pos)?.clone() {
@@ -349,7 +407,7 @@ impl Compiler<'_> {
                         return Ok(Ex::new(alg::var(v), *ty, !nullable && !t.is_nullable(v)));
                     }
                     let nested = rows.values.iter().any(
-                        |r| matches!(r, Const::Map(m) if m.iter().any(|(k, _)| *k == key.text)),
+                        |r| matches!(r, Const::Map(m) if m.iter().any(|(k, _)| **k == *key.text)),
                     );
                     if nested {
                         return Err(later(e.pos, "a nested map in the rows of UNWIND"));
@@ -679,7 +737,7 @@ impl Compiler<'_> {
             && let Some(Const::Str(s)) = self.constant(t, a)?
         {
             let wanted = Name {
-                text: s,
+                text: s.to_string(),
                 form: Form::Quoted,
                 pos: a.pos,
             };
@@ -717,9 +775,10 @@ impl Compiler<'_> {
         }
         let mut plain = true;
         let mut list = Vec::with_capacity(items.len());
-        for c in &items {
+        self.meter.many(items.len(), size_of::<E>())?;
+        for c in &*items {
             plain &= x.ty.comparable(Ty::of(c));
-            list.push(match literal(c) {
+            list.push(match self.literal(c)? {
                 Some(l) => l.e,
                 None => return Err(later(b.pos, "a map inside a list value")),
             });
@@ -741,10 +800,13 @@ impl Compiler<'_> {
         arms: &[(Expr, Expr)],
         otherwise: Option<&Expr>,
     ) -> Result<Ex> {
+        let before = self.embedded;
         let operand = match operand {
             Some(e) => Some(self.expr(t, e)?),
             None => None,
         };
+        // each arm repeats the operand with its constants
+        let repeated = self.embedded - before;
         let mut out = match otherwise {
             Some(e) => self.expr(t, e)?,
             None => Ex::null(),
@@ -752,7 +814,10 @@ impl Compiler<'_> {
         for (test, value) in arms.iter().rev() {
             let c = self.expr(t, test)?;
             let c = match &operand {
-                Some(x) => self.equality(x.clone(), c),
+                Some(x) => {
+                    self.embed(repeated)?;
+                    self.equality(x.clone(), c)
+                }
                 None => {
                     let some = c.some;
                     Ex::new(self.boolean(c, test.pos)?, Ty::Bool, some)
@@ -1081,19 +1146,29 @@ impl Compiler<'_> {
                             )
                         }
                     }
-                    Type::Var(v) => self.type_name(t, v, some),
+                    Type::Var(v) => self.type_name(t, v, some)?,
                 }
             }
-            ("startnode", Entity::Rel(r)) => {
-                Ex::new(alg::var(&r.s), Ty::Node, !t.is_nullable(&r.s))
+            ("startnode" | "endnode", Entity::Rel(r)) => {
+                let v = self.endpoint(t, &r, name);
+                Ex::new(alg::var(&v), Ty::Node, !t.is_nullable(&v))
             }
-            ("endnode", Entity::Rel(r)) => Ex::new(alg::var(&r.o), Ty::Node, !t.is_nullable(&r.o)),
-            ("labels", Entity::Node(v)) => self.name_list(t, &v, Role::Label),
-            ("keys", Entity::Node(v)) => self.name_list(t, &v, Role::Key),
-            ("keys", Entity::Rel(r)) => match &r.r {
-                Some(v) => self.name_list(t, v, Role::Key),
-                None => Ex::new(alg::spk("cypherList", Vec::new()), Ty::List, true),
-            },
+            ("labels", Entity::Node(v)) => {
+                let list = self.name_list(t, &v, Role::Label)?;
+                self.unless_null(t, v, list)
+            }
+            ("keys", Entity::Node(v)) => {
+                let list = self.name_list(t, &v, Role::Key)?;
+                self.unless_null(t, v, list)
+            }
+            ("keys", Entity::Rel(r)) => {
+                // a reifier is null for a relationship without one, which has no keys
+                let list = match &r.r {
+                    Some(v) => self.name_list(t, v, Role::Key)?,
+                    None => alg::spk("cypherList", Vec::new()),
+                };
+                self.unless_null(t, r.presence(), list)
+            }
             ("properties", _) => {
                 return Err(later(e.pos, "properties() outside the final RETURN"));
             }
@@ -1112,6 +1187,19 @@ impl Compiler<'_> {
         })
     }
 
+    /// A list of an entity, null when the entity is.
+    fn unless_null(&self, t: &Table, guard: Variable, list: E) -> Ex {
+        if t.is_nullable(&guard) {
+            Ex::new(
+                alg::iff(E::Bound(guard), list, alg::null()),
+                Ty::List,
+                false,
+            )
+        } else {
+            Ex::new(list, Ty::List, true)
+        }
+    }
+
     fn binding_of(&self, t: &Table, e: &Expr) -> Option<Binding> {
         match &e.kind {
             Kind::Var(v) => find(&t.scope, v).cloned(),
@@ -1120,8 +1208,12 @@ impl Compiler<'_> {
     }
 
     /// The name of the predicate that a variable holds.
-    fn type_name(&mut self, t: &mut Table, v: &Variable, some: bool) -> Ex {
+    fn type_name(&mut self, t: &mut Table, v: &Variable, some: bool) -> Result<Ex> {
+        if let Some((_, x)) = t.home(v).types.iter().find(|(w, _)| w == v) {
+            return Ok(x.clone());
+        }
         let facts = self.names.facts.clone();
+        self.embed_names(facts.predicates())?;
         let mut rows: Vec<Vec<Option<GroundTerm>>> = facts
             .predicates()
             .map(|p| {
@@ -1137,9 +1229,6 @@ impl Compiler<'_> {
         let on = self.key(t, v);
         let name = self.var(&format!("{}_name", v.as_str()));
         let home = t.home(v);
-        if let Some((_, x)) = home.types.iter().find(|(w, _)| w == v) {
-            return x.clone();
-        }
         home.left_join(alg::values(vec![on, name.clone()], rows), None);
         home.bound.insert(name.clone());
         if !some {
@@ -1147,16 +1236,27 @@ impl Compiler<'_> {
         }
         let x = Ex::new(alg::var(&name), Ty::Plain, some);
         home.types.push((v.clone(), x.clone()));
-        x
+        Ok(x)
+    }
+
+    /// Admit a `VALUES` table of the names of `list`.
+    fn embed_names<'n>(&mut self, list: impl Iterator<Item = &'n oxrdf::NamedNode>) -> Result<()> {
+        let mut bytes = 0;
+        for i in list {
+            // the name is at most the IRI with a prefix
+            bytes += 2 * i.as_str().len() as u64 + 256;
+        }
+        self.embed(bytes)
     }
 
     /// `labels(n)` or `keys(n)` as a list of names, in the order of the names.
-    fn name_list(&mut self, t: &mut Table, v: &Variable, role: Role) -> Ex {
+    fn name_list(&mut self, t: &mut Table, v: &Variable, role: Role) -> Result<E> {
         let facts = self.names.facts.clone();
         let list: Vec<&oxrdf::NamedNode> = match role {
             Role::Label => facts.classes().collect(),
             _ => facts.predicates().collect(),
         };
+        self.embed_names(list.iter().copied())?;
         let rows = list
             .into_iter()
             .map(|i| {
@@ -1205,22 +1305,14 @@ impl Compiler<'_> {
                 },
             )],
         };
-        let nullable = t.is_nullable(v);
-        // a reifier is null for a relationship without one, which has no keys
         let home = t.home(v);
         home.left_join(alg::project(group, vec![on, out.clone()]), None);
         home.bound.insert(out.clone());
         home.nullable.insert(out.clone());
-        let list = E::Coalesce(vec![alg::var(&out), alg::spk("cypherList", Vec::new())]);
-        if nullable && role == Role::Label {
-            Ex::new(
-                alg::iff(E::Bound(v.clone()), list, alg::null()),
-                Ty::List,
-                false,
-            )
-        } else {
-            Ex::new(list, Ty::List, true)
-        }
+        Ok(E::Coalesce(vec![
+            alg::var(&out),
+            alg::spk("cypherList", Vec::new()),
+        ]))
     }
 }
 

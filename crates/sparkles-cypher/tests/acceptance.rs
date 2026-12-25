@@ -2,13 +2,14 @@
 //! section. A test is named after its example.
 
 use serde_json::{Map, Value as J, json};
-use sparkles_core::Error;
 use sparkles_core::io::{RdfFormat, Source};
-use sparkles_core::sparql::QueryOptions;
+use sparkles_core::sparql::{QueryOptions, QueryTelemetry};
 use sparkles_core::store::Store;
+use sparkles_core::{BudgetKind, Error};
 use sparkles_cypher::settings::{NameMap, Settings};
 use sparkles_cypher::{
-    CypherError, FactsCache, Format, MultiValued, Options, QueryResultsFormat, prepare,
+    CypherError, FactsCache, Format, MultiValued, Options, Prepared, QueryResultsFormat, Scalar,
+    Value, prepare,
 };
 use std::sync::Arc;
 
@@ -66,7 +67,7 @@ fn object(v: J) -> Map<String, J> {
 
 impl Db {
     fn ask(&self, query: &str, parameters: J, options: &Options) -> Result<J, CypherError> {
-        let answer = prepare(
+        let mut answer = prepare(
             self.store.snapshot(),
             &self.facts,
             self.settings.clone(),
@@ -77,6 +78,20 @@ impl Db {
         .run(true)?;
         let bytes = answer.write(Vec::new(), Format::Json, json!({}), false)?;
         Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn prepared(&self, query: &str, limits: QueryOptions) -> Result<Prepared, CypherError> {
+        prepare(
+            self.store.snapshot(),
+            &self.facts,
+            self.settings.clone(),
+            query,
+            &Map::new(),
+            &Options {
+                query: limits,
+                ..Default::default()
+            },
+        )
     }
 
     fn get(&self, query: &str) -> J {
@@ -102,7 +117,7 @@ impl Db {
     }
 
     fn formatted(&self, query: &str, format: QueryResultsFormat) -> String {
-        let answer = prepare(
+        let mut answer = prepare(
             self.store.snapshot(),
             &self.facts,
             self.settings.clone(),
@@ -673,4 +688,329 @@ fn explain_and_profile() {
     let j: J = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(rows(&j).len(), 4);
     assert!(j["plan"].is_object() && j["sparql"].is_string(), "{j}");
+}
+
+// ----------------------------------------------------- limits and the cursor ------
+
+/// The limit that stopped a query.
+fn stopped<T>(r: Result<T, CypherError>) -> Option<BudgetKind> {
+    match r {
+        Err(CypherError::Engine(Error::BudgetExceeded(b))) => Some(b.kind),
+        _ => None,
+    }
+}
+
+fn memory(bytes: u64) -> QueryOptions {
+    QueryOptions {
+        max_memory_bytes: Some(bytes),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn constants_are_admitted_before_they_are_built() {
+    let db = db("");
+    let ten = QueryOptions {
+        max_rows: Some(10),
+        ..Default::default()
+    };
+    let unwind = "UNWIND range(1, 1000000) AS x RETURN count(x)";
+    assert_eq!(
+        stopped(db.prepared(unwind, ten.clone())),
+        Some(BudgetKind::Rows)
+    );
+    assert!(
+        db.prepared("UNWIND range(1, 10) AS x RETURN count(x)", ten)
+            .is_ok()
+    );
+    let limit = 4 << 20;
+    for q in [unwind, "RETURN size(range(1, 1000000))"] {
+        assert_eq!(
+            stopped(db.prepared(q, memory(limit))),
+            Some(BudgetKind::Memory),
+            "{q}"
+        );
+    }
+    let options = Options {
+        query: memory(limit),
+        ..Default::default()
+    };
+    let list: Vec<u32> = (0..200_000).collect();
+    let long = db.ask(
+        "UNWIND $list AS x RETURN count(x)",
+        json!({ "list": list }),
+        &options,
+    );
+    assert_eq!(stopped(long), Some(BudgetKind::Memory));
+    // the limit is enough for a query without them
+    let a = db
+        .ask(
+            "UNWIND $list AS x MATCH (p:Person) RETURN count(x)",
+            json!({ "list": [1, 2] }),
+            &options,
+        )
+        .unwrap();
+    assert_eq!(rows(&a), [json!([8])]);
+}
+
+/// Eighty nodes, each with a text of 100 kB.
+fn heavy() -> Db {
+    let mut text = String::from("PREFIX ex: <http://example.org/>\n");
+    for i in 0..80 {
+        let long = format!("{i:03}").repeat(33_334);
+        text += &format!("ex:n{i} a ex:Big ; ex:text \"{long}\" .\n");
+    }
+    db_with(&text, Some("http://example.org/"))
+}
+
+#[test]
+fn the_memory_limit_covers_the_whole_request() {
+    let db = heavy();
+    let limit = 4 << 20;
+    // the nodes alone fit, and their properties do not
+    let ids = db
+        .prepared("MATCH (n:Big) RETURN n", memory(limit))
+        .and_then(|p| p.run(false))
+        .unwrap();
+    assert_eq!(ids.len(), 80);
+    drop(ids);
+    for q in [
+        "MATCH (n:Big) RETURN n",
+        "MATCH (n:Big) RETURN n.text",
+        "MATCH (n:Big) RETURN {text: n.text}",
+    ] {
+        let whole = db.prepared(q, memory(limit)).and_then(|p| p.run(true));
+        assert_eq!(stopped(whole), Some(BudgetKind::Memory), "{q}");
+        // a consumer that lets each batch go needs the memory of one
+        let mut cursor = db.prepared(q, memory(limit)).unwrap().open().unwrap();
+        let mut count = 0;
+        while let Some(batch) = cursor.next_batch(1).unwrap_or_else(|e| panic!("{q}: {e}")) {
+            count += batch.len();
+        }
+        assert_eq!(count, 80, "{q}");
+        let peak = cursor.stats().mem_peak_bytes;
+        assert!((100_000..=limit).contains(&peak), "{q}: {peak}");
+    }
+}
+
+#[test]
+fn a_cursor_resumes_with_typed_rows() {
+    let db = db("");
+    let mut cursor = db
+        .prepared(
+            "MATCH (p:Person) RETURN p, p.age AS age ORDER BY p.name",
+            QueryOptions::default(),
+        )
+        .unwrap()
+        .open()
+        .unwrap();
+    assert_eq!(cursor.fields(), ["p", "age"]);
+    let batch = cursor.next_batch(1).unwrap().unwrap();
+    let [row] = batch.rows() else {
+        panic!("one row was asked for");
+    };
+    let [Value::Node(alice), Value::Literal(age)] = row.as_slice() else {
+        panic!("not a node and a number: {row:?}");
+    };
+    assert_eq!(alice.element_id(), "http://example.org/alice");
+    assert_eq!(alice.labels().collect::<Vec<_>>(), ["Person"]);
+    let keys: Vec<&str> = alice.properties().iter().map(|(k, _)| &**k).collect();
+    assert_eq!(keys, ["age", "name"]);
+    assert_eq!(Scalar::of(age), Scalar::Integer(34));
+    assert_eq!(cursor.stats().emitted_rows, 1);
+
+    // looking ahead loses no row
+    assert!(cursor.has_more().unwrap());
+    assert!(cursor.has_more().unwrap());
+    let batch = cursor.next_batch(2).unwrap().unwrap();
+    let ids: Vec<String> = batch
+        .rows()
+        .iter()
+        .map(|r| match &r[0] {
+            Value::Node(n) => n.element_id(),
+            v => panic!("not a node: {v:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["http://example.org/bob", "http://example.org/carol"]);
+    let last = cursor.next_batch(100).unwrap().unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last.rows()[0][1], Value::Null);
+    assert!(!cursor.has_more().unwrap());
+    assert!(cursor.next_batch(100).unwrap().is_none());
+    assert_eq!(cursor.stats().emitted_rows, 4);
+}
+
+#[test]
+fn a_cursor_can_be_discarded() {
+    let db = db("");
+    let mut cursor = db
+        .prepared("MATCH (p:Person) RETURN p", QueryOptions::default())
+        .unwrap()
+        .open()
+        .unwrap();
+    assert_eq!(cursor.next_batch(1).unwrap().unwrap().len(), 1);
+    cursor.close();
+    assert!(cursor.next_batch(1).unwrap().is_none());
+    assert!(!cursor.has_more().unwrap());
+}
+
+#[test]
+fn relationships_paths_and_maps_are_typed() {
+    let db = db("");
+    let answer = db
+        .prepared(
+            "MATCH p = (a:Person {name: 'Alice'})-[k:KNOWS]->(b) RETURN k, p, {to: b, ids: [1, null]} AS m",
+            QueryOptions::default(),
+        )
+        .unwrap()
+        .run(true)
+        .unwrap();
+    let all: Vec<&[Value]> = answer.rows().collect();
+    let [[Value::Relationship(k), Value::Path(p), Value::Map(m)]] = all.as_slice() else {
+        panic!("{all:?}");
+    };
+    assert_eq!(k.kind(), "KNOWS");
+    assert_eq!(k.start_element_id(), "http://example.org/alice");
+    assert_eq!(k.end_element_id(), "http://example.org/bob");
+    assert_eq!(k.properties().len(), 1);
+    assert_eq!(&*k.properties()[0].0, "since");
+    assert_eq!(p.nodes().count(), 2);
+    assert_eq!(p.relationships().count(), 1);
+    assert_eq!(p.elements().len(), 3);
+    assert!(matches!(&m[0], (name, Value::Node(_)) if &**name == "to"));
+    assert!(
+        matches!(&m[1], (_, Value::List(l)) if matches!(&**l, [Value::Literal(_), Value::Null]))
+    );
+}
+
+/// The deadline is one point in time for the names, the query and every pull.
+#[test]
+fn the_timeout_counts_from_the_start() {
+    let db = db("");
+    let limits = QueryOptions {
+        timeout: Some(std::time::Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let late = db
+        .prepared("MATCH (p:Person) RETURN p", limits)
+        .and_then(|p| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            p.run(true)
+        });
+    assert!(matches!(late, Err(CypherError::Engine(Error::Timeout))));
+}
+
+// ---------------------------------------------------------- matching and null ------
+
+#[test]
+fn a_predicate_walks_parallel_relationships() {
+    let db = db("");
+    assert_eq!(
+        db.rows("MATCH (a:Person) WHERE exists((a)-[:WORKS_FOR*2]-(a)) RETURN a.name"),
+        [json!(["Carol"])]
+    );
+    // one relationship is not walked twice
+    assert!(
+        db.rows("MATCH (a:Person) WHERE exists((a)-[:KNOWS*2]-(a)) RETURN a.name")
+            .is_empty()
+    );
+}
+
+#[test]
+fn conditions_share_one_choice_of_a_value() {
+    let db = db("");
+    for q in [
+        "MATCH (n:Person) WHERE n.name = 'Bob' AND n.name = 'Robert' RETURN elementId(n)",
+        "MATCH (n:Person {name: 'Bob'}) WHERE n.name = 'Robert' RETURN elementId(n)",
+        "MATCH (n:Person) WHERE n.name = 'Bob' AND n.name STARTS WITH 'R' RETURN elementId(n)",
+        "UNWIND ['Bob'] AS x MATCH (n:Person) WHERE n.name = x AND n.name = 'Robert' RETURN elementId(n)",
+    ] {
+        assert!(db.rows(q).is_empty(), "{q}");
+    }
+    let bob = [json!(["http://example.org/bob"])];
+    for q in [
+        "MATCH (n:Person) WHERE n.name = 'Bob' AND n.name STARTS WITH 'B' RETURN elementId(n)",
+        "MATCH (n:Person) WHERE n.name = 'Robert' AND n.age = 41 RETURN elementId(n)",
+        "MATCH (n:Person {name: 'Robert'}) RETURN elementId(n)",
+    ] {
+        assert_eq!(db.rows(q), bob, "{q}");
+    }
+}
+
+/// SPARQL compares an integer with an `xsd:float` as floats, which round.
+#[test]
+fn a_join_finds_every_equal_number() {
+    let db = db_with(
+        r#"PREFIX ex: <http://example.org/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+ex:x a ex:T ; ex:id "x" ; ex:v "16777216"^^xsd:float .
+ex:y a ex:T ; ex:id "y" ; ex:v 16777217 .
+ex:z a ex:T ; ex:id "z" ; ex:v 16777219 .
+"#,
+        Some("http://example.org/"),
+    );
+    let equal = [json!(["x"]), json!(["y"])];
+    assert_eq!(
+        sorted(db.rows("UNWIND [16777217] AS k MATCH (n:T) WHERE n.v = k RETURN n.id")),
+        equal
+    );
+    for from in ["x", "y"] {
+        let q = format!(
+            "MATCH (a:T {{id: '{from}'}}) WITH a.v AS k MATCH (n:T) WHERE n.v = k RETURN n.id"
+        );
+        assert_eq!(sorted(db.rows(&q)), equal, "{q}");
+    }
+    assert_eq!(
+        db.rows("UNWIND [16777219] AS k MATCH (n:T) WHERE n.v = k RETURN n.id"),
+        [json!(["z"])]
+    );
+}
+
+#[test]
+fn the_ends_of_a_null_relationship_are_null() {
+    let db = db("");
+    let dave = "MATCH (a:Person {name: 'Dave'})";
+    for (pattern, end) in [
+        ("(a)-[r:KNOWS]->(b)", "startNode"),
+        ("(a)<-[r:WORKS_FOR]-(b)", "endNode"),
+    ] {
+        for with in ["", " WITH r"] {
+            let from = format!("{dave} OPTIONAL MATCH {pattern}{with}");
+            for value in ["", ".name", ".age"] {
+                let q = format!("{from} RETURN {end}(r){value}");
+                assert_eq!(db.rows(&q), [json!([null])], "{q}");
+            }
+            for f in ["properties", "keys", "labels", "elementId"] {
+                let q = format!("{from} RETURN {f}({end}(r))");
+                assert_eq!(db.rows(&q), [json!([null])], "{q}");
+            }
+            let q = format!("{from} RETURN {end}(r) IS NULL AS n");
+            assert_eq!(db.rows(&q), [json!([true])], "{q}");
+        }
+    }
+    assert_eq!(
+        db.rows(
+            "MATCH (a:Person {name: 'Alice'}) OPTIONAL MATCH (a)-[r:KNOWS]->(b) RETURN startNode(r).name, endNode(r).age"
+        ),
+        [json!(["Alice", 41])]
+    );
+}
+
+#[test]
+fn live_progress_counts_the_rows_of_the_answer_alone() {
+    let db = db("");
+    let telemetry = Arc::new(QueryTelemetry::new());
+    let options = Options {
+        query: QueryOptions {
+            telemetry: Some(telemetry.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // the labels and the properties of one node are more rows than the answer has
+    let answer = db
+        .ask("MATCH (c:Company) RETURN c", J::Null, &options)
+        .unwrap();
+    assert_eq!(rows(&answer).len(), 1);
+    assert_eq!(telemetry.rows_emitted(), 1);
 }

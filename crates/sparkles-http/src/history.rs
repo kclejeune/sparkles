@@ -7,7 +7,7 @@ use sparkles::history::{
 
 pub use sparkles_runtime::http::history_ctx::{
     SPARKLES_AT, SPARKLES_HEAD, at_param, gone_body, history_headers, metrics, ranges, reject_at,
-    snapshot_for, snapshot_for_limited, snapshot_for_read,
+    snapshot_for, snapshot_for_controlled, snapshot_for_limited, snapshot_for_read,
 };
 
 fn code_err(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {

@@ -6,8 +6,8 @@
 
 use super::sparql::{SPARKLES_GRAPH_SCOPE, graph_scope};
 use super::{
-    AdminBody, ApiError, ApiResult, Params, QueryBody, St, blocking, budgets, buffered,
-    cancel_on_drop, content_type, dataset, err, format_param, history, negotiate, query_reasoning,
+    AdminBody, ApiError, ApiResult, Params, QueryBody, St, blocking, budgets, cancel_on_drop,
+    content_type, dataset, err, format_param, history, negotiate, query_body, query_reasoning,
     read_receipt, truthy, with_commit, with_reasoning, with_timeout,
 };
 use axum::extract::Path;
@@ -19,7 +19,6 @@ use serde_json::{Map, Value as J, json};
 use sparkles_cypher::settings::{check_language, check_namespace};
 use sparkles_cypher::{CypherError, Format, Mode, MultiValued, Options, Settings};
 use sparkles_runtime::auth::{Endpoint, Principal};
-use sparkles_runtime::linked_data::MemoryCharge;
 use sparkles_runtime::obs::{Op, RequestReport};
 use sparkles_runtime::reasoning::SPARKLES_INFERENCES;
 use sparkles_runtime::state::AppState;
@@ -245,8 +244,6 @@ async fn run(
     let limit = asked.result_limit(st.limits.max_result_bytes);
     let at = history::at_param(&params)?;
     let timeout = qopts.timeout;
-    // one deadline for the past state, the names, the query and the shaping of its rows
-    qopts.deadline = timeout.and_then(|t| began.checked_add(t));
     let (cancel, guard) = cancel_on_drop();
     qopts.cancel = Some(cancel);
     let id = headers
@@ -254,16 +251,40 @@ async fn run(
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_else(sparkles_runtime::obs::new_request_id);
+    // the inventory of running queries shows the timeout, so it is still one here
     let running = st.running.register(&p, &ds, id, guard, &mut qopts);
+    // one deadline for the past state, the names, the query and the shaping of its rows
+    if let Some(end) = timeout.and_then(|t| began.checked_add(t)) {
+        qopts.deadline = Some(qopts.deadline.map_or(end, |d| d.min(end)));
+        qopts.timeout = None;
+    }
     let query_id = HeaderValue::from_str(running.id())
         .expect("validated request or server-generated query id");
     let revision = read_receipt::revision(&ds, &qopts);
     options.query = qopts;
     let mut resp = blocking(move || {
-        let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &options.query)?;
+        // the past state, the query, its rows and the body share one memory account
+        options.query.pin_grant();
+        let grant = options.query.grant.clone();
+        let (snap, resolved) = match &at {
+            None => history::snapshot_for(&ds, None, &options.query)?,
+            Some(at) => {
+                let replay = sparkles::access::Preparation::for_request(&options.query)?;
+                let read = history::snapshot_for_controlled(&ds, Some(at), &replay)?;
+                // the snapshot keeps what its replay holds, so the query gets the rest
+                options.query.max_memory_bytes = options
+                    .query
+                    .max_memory_bytes
+                    .map(|limit| limit.saturating_sub(replay.used()));
+                read
+            }
+        };
+        let trim = || {
+            if let Some(grant) = &grant {
+                grant.trim_to_used();
+            }
+        };
         let commit = snap.commit;
-        let mut memory =
-            MemoryCharge::new(options.query.grant.clone(), options.query.max_memory_bytes);
         let prepared = ds
             .dataset
             .cypher()
@@ -271,8 +292,11 @@ async fn run(
             .map_err(failed)?;
         if prepared.mode == Mode::Explain {
             let explained = prepared.explain().map_err(failed)?;
-            let bytes = buffered::write(memory, limit, |buf| explained.write(buf).map(|_| ()))
-                .map_err(failed)?;
+            let bytes = query_body::write(explained.budget().clone(), limit, |buf| {
+                explained.write(buf).map(|_| ())
+            })
+            .map_err(failed)?;
+            trim();
             let resp = with_commit(body_of(Format::Json, bytes), &ds, commit);
             return Ok(history::history_headers(resp, resolved.as_ref(), &uri));
         }
@@ -283,50 +307,59 @@ async fn run(
             f => f,
         };
         let compile_ms = prepared.compile_ms;
-        let answer = prepared.run(format == Format::Json).map_err(failed)?;
-        let meta = json!({
-            "commit": commit,
-            "timing": {
-                "compileMs": compile_ms,
-                "execMs": answer.exec_ms,
-                "totalMs": began.elapsed().as_secs_f64() * 1000.0,
-            },
-        });
-        // the rows are live until the body is whole
-        memory.set_external(answer.result().live_memory_bytes());
-        let writing = Instant::now();
-        let bytes = buffered::write(memory, limit, |buf| {
-            answer.write(buf, format, meta, profile).map(|_| ())
-        })
+        let mut cursor = match format {
+            Format::Json => prepared.open(),
+            Format::Sparkles | Format::Sparql(_) => prepared.open_terms(),
+        }
         .map_err(failed)?;
-        let serialize_ms = writing.elapsed().as_secs_f64() * 1000.0;
-        let result = answer.result();
-        let mut timing = result.timing.clone();
-        timing.serialize_ms = serialize_ms;
-        let report = RequestReport {
-            operation: Some(Op::Cypher),
-            rows: Some(answer.len() as u64),
-            timing: Some(timing),
-            serialize_ms: Some(serialize_ms),
-            response_bytes: Some(bytes.len() as u64),
-            mem_peak_bytes: Some(result.mem_peak_bytes),
-            rows_produced: Some(result.rows_produced),
-            ..Default::default()
-        };
-        let resp = with_commit(body_of(format, bytes), &ds, commit);
-        let historical = resolved.as_ref().is_some_and(|r| r.historical);
+        let derived = cursor.reasoning();
         let read = read_receipt::Read {
             ds: &ds,
             query: NO_GRAPH,
             opts: &options.query,
-            execution: result.reading(),
+            execution: cursor.reading(),
             commit,
-            historical,
-            applied: result.reasoning(),
+            historical: resolved.as_ref().is_some_and(|r| r.historical),
+            applied: derived.as_deref(),
             revision,
         };
         let inferences = read.inferences(read.sources(false), false);
-        let mut resp = with_reasoning(resp, result.reasoning());
+        let (writing, opened_ms) = (Instant::now(), cursor.exec_ms());
+        let bytes = query_body::write(cursor.budget().clone(), limit, |buf| {
+            cursor
+                .write(buf, format, profile, |c| {
+                    json!({
+                        "commit": commit,
+                        "timing": {
+                            "compileMs": compile_ms,
+                            "execMs": c.exec_ms(),
+                            "totalMs": began.elapsed().as_secs_f64() * 1000.0,
+                        },
+                    })
+                })
+                .map(|_| ())
+        })
+        .map_err(failed)?;
+        // the rows are read while the body is written
+        let pulled_ms = cursor.exec_ms() - opened_ms;
+        let serialize_ms = (writing.elapsed().as_secs_f64() * 1000.0 - pulled_ms).max(0.0);
+        let stats = cursor.stats();
+        drop(cursor);
+        trim();
+        let mut timing = stats.timing;
+        timing.serialize_ms = serialize_ms;
+        let report = RequestReport {
+            operation: Some(Op::Cypher),
+            rows: Some(stats.emitted_rows),
+            timing: Some(timing),
+            serialize_ms: Some(serialize_ms),
+            response_bytes: Some(bytes.len() as u64),
+            mem_peak_bytes: Some(stats.mem_peak_bytes),
+            rows_produced: Some(stats.rows_produced),
+            ..Default::default()
+        };
+        let resp = with_commit(body_of(format, bytes), &ds, commit);
+        let mut resp = with_reasoning(resp, derived.as_deref());
         if let Some(value) = inferences.header() {
             resp.headers_mut().insert(SPARKLES_INFERENCES, value);
         }

@@ -819,6 +819,73 @@ fn cypher_settings_and_queries() {
     );
 }
 
+/// A past state is read on the memory and within the deadline of its request.
+#[cfg(feature = "cypher")]
+#[test]
+fn a_past_cypher_state_spends_the_request_limits() {
+    use sparkles::access::Preparation;
+    use sparkles::handles::cypher::{CypherError, Options};
+    use sparkles::sparql::QueryOptions;
+    use sparkles::{BudgetKind, Error};
+    let (dir, ds) = persistent();
+    let mut bulk = String::new();
+    for i in 0..60_000 {
+        bulk += &format!("<http://ex.org/b{i}> <http://ex.org/bulk> {i} .\n");
+    }
+    ds.load_str(&bulk, RdfFormat::Turtle).unwrap();
+    let at = At::Commit(ds.head_commit().seq);
+    ds.update("DELETE WHERE { ?s <http://ex.org/bulk> ?o }")
+        .unwrap();
+    drop(ds);
+    // each read opens the dataset anew, so that no cache holds the past state
+    let open = || Dataset::open(dir.path().join("db")).unwrap();
+    let replay = {
+        let ds = open();
+        let preparation = Preparation::for_request(&QueryOptions::default()).unwrap();
+        let _past = ds
+            .store()
+            .snapshot_at_controlled(&at, &preparation)
+            .unwrap();
+        preparation.used()
+    };
+    assert!(replay > 1 << 20, "{replay}");
+
+    let ds = open();
+    let ask = |at: Option<&At>, query: QueryOptions| {
+        let options = Options {
+            query,
+            ..Default::default()
+        };
+        ds.cypher()
+            .prepare(
+                "MATCH (n) RETURN count(n)",
+                &Default::default(),
+                at,
+                &options,
+            )
+            .and_then(|p| p.run(true))
+    };
+    let half = QueryOptions {
+        max_memory_bytes: Some(replay / 2),
+        ..Default::default()
+    };
+    ask(None, half.clone()).unwrap();
+    assert!(matches!(
+        ask(Some(&at), half),
+        Err(CypherError::Engine(Error::BudgetExceeded(b))) if b.kind == BudgetKind::Memory
+    ));
+    let late = QueryOptions {
+        timeout: Some(Duration::from_secs(3600)),
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ask(Some(&at), late),
+        Err(CypherError::Engine(Error::Timeout))
+    ));
+    ask(Some(&at), QueryOptions::default()).unwrap();
+}
+
 /// Every file below `dir`.
 #[cfg(feature = "cypher")]
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

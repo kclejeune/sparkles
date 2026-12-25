@@ -1,41 +1,38 @@
-//! Running a compiled query, and the reads that complete its rows (spec F01 §6.3): the
-//! labels and properties of returned nodes, the properties of returned relationships, and
-//! the properties that only the final `RETURN` names. They go through the snapshot, graph
-//! view and budgets of the query itself.
+//! Compiling a query against a snapshot and running it as a resumable cursor.
+//!
+//! One account covers a request from its text to its last row: the parser, the compiler,
+//! the query, the reads that complete its rows and the rows themselves charge one memory
+//! limit and stop at one deadline.
 
-use crate::compile::{Config, Entry, Plan, Shape, compile, select};
+use crate::ast;
+use crate::compile::{Config, Plan, compile};
 use crate::error::{Code, CypherError, Diagnostic, Notification, Pos, Result};
-use crate::names::{FactsCache, Names, RDF_REIFIES, Role};
+use crate::meter::Meter;
+use crate::names::{FactsCache, Names, Role};
+use crate::parser;
+use crate::read::Reader;
+use crate::row::{Batch, element_id};
 use crate::settings::{MultiValued, Settings};
-use crate::value::Const;
-use crate::{ast, compile::alg, parser};
-use oxrdf::vocab::{rdf, rdfs};
-use oxrdf::{NamedNode, Term, Variable};
+use crate::shape::{self, Shown};
+use oxrdf::{Literal, NamedNode, Term, Variable};
 use serde_json::{Map, Value as J};
-use spargebra::algebra::{GraphPattern, OrderExpression};
-use spargebra::term::GroundTerm;
-use sparkles_core::sparql::cypher::list_items;
-use sparkles_core::sparql::output::{OutputReservation, OwnedTerm};
+use sparkles_core::sparql::evidence::Reading;
+use sparkles_core::sparql::output::{OutputBudget, OwnedRow};
+use sparkles_core::sparql::reasoning::Applied;
 use sparkles_core::sparql::{
-    AggregateErrors, PlanInfo, QueryOptions, QueryResult, depth, execute_query, explain_query,
+    AggregateErrors, CursorStats, PlanInfo, QueryCursor, QueryOptions, depth, explain_query,
 };
 use sparkles_core::store::Snapshot;
-use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Stack for the levels of the parser's and the compiler's recursion, in plan levels.
 const STACK: usize = 1024;
 
-/// How many subjects one lookup reads.
-const BATCH: usize = 4096;
-
-/// How many blank nodes one lookup reads. Each needs a branch of a `UNION`.
-const BLANKS: usize = 128;
-
-/// How many rows are decoded at a time.
-pub(crate) const PAGE: usize = 1024;
+/// The most rows of one batch, whose nodes and relationships are completed together.
+pub const PAGE: usize = 4096;
 
 /// What a request asks besides its text, on top of the dataset's settings.
 #[derive(Clone, Debug, Default)]
@@ -56,12 +53,11 @@ pub struct Options {
 
 /// A compiled query with everything it needs to run on one snapshot.
 pub struct Prepared {
-    snap: Arc<Snapshot>,
-    options: QueryOptions,
-    names: Names,
+    pub(crate) reader: Reader,
+    pub(crate) names: Names,
     languages: Vec<String>,
     multi_valued: MultiValued,
-    plan: Plan,
+    pub(crate) plan: Plan,
     /// what the query's first word asks for
     pub mode: ast::Mode,
     pub compile_ms: f64,
@@ -80,8 +76,7 @@ pub fn prepare(
     let mut query = options.query.clone();
     // one deadline, one count of rows and one reading of aggregates for every query of
     // the request
-    if let Some(t) = query.timeout.take() {
-        let end = started + t;
+    if let Some(end) = query.timeout.take().and_then(|t| started.checked_add(t)) {
         query.deadline = Some(query.deadline.map_or(end, |d| d.min(end)));
     }
     query.work.get_or_insert_with(Default::default);
@@ -90,8 +85,11 @@ pub fn prepare(
     query.initial_bindings.clear();
     // terms are matched as written, not resolved against the prefixes of the request
     query.prefixes.clear();
-    let ast = depth::with_stack(STACK, || parser::parse(text))?;
-    let facts = facts.get(&snap, &query)?;
+    let reader = Reader::new(snap, query)?;
+    // the syntax tree lives until the query is compiled
+    let mut tree = Meter::new(&reader.budget)?;
+    let ast = depth::with_stack(STACK, || parser::parse(text, &mut tree))?;
+    let facts = facts.get(&reader)?;
     let config = Config {
         languages: options
             .languages
@@ -124,10 +122,13 @@ pub fn prepare(
             .cloned()
             .collect::<Vec<_>>(),
     );
-    let plan = depth::with_stack(STACK, || compile(&ast, &names, parameters, &config))?;
+    let held = Meter::new(&reader.budget)?;
+    let plan = depth::with_stack(STACK, || {
+        compile(&ast, &names, parameters, &config, &reader, held)
+    })?;
+    reader.budget.check()?;
     Ok(Prepared {
-        snap,
-        options: query,
+        reader,
         names,
         languages: config.languages,
         multi_valued: config.multi_valued,
@@ -137,34 +138,6 @@ pub fn prepare(
     })
 }
 
-/// The properties of a subject in the order of their names, each with its values in
-/// SPARQL's order, and a node's labels.
-#[derive(Default)]
-pub(crate) struct Entity {
-    pub labels: Vec<String>,
-    pub props: Vec<(String, Vec<OwnedTerm>)>,
-}
-
-#[allow(
-    clippy::mutable_key_type,
-    reason = "OwnedTerm hashes and compares its immutable term, not its owner"
-)]
-type ByTerm<T> = HashMap<OwnedTerm, T>;
-
-/// The answer of a query. Its rows are shaped as they are written.
-pub struct Answer {
-    pub(crate) prepared: Prepared,
-    pub(crate) result: QueryResult,
-    /// the column of each variable
-    pub(crate) columns: HashMap<Variable, usize>,
-    pub(crate) entities: ByTerm<Entity>,
-    pub(crate) late: HashMap<NamedNode, ByTerm<Vec<OwnedTerm>>>,
-    notifications: Vec<Notification>,
-    pub exec_ms: f64,
-    // after the maps whose storage it admits
-    _held: OutputReservation,
-}
-
 /// What [`Prepared::explain`] returns, in the order its members are written.
 #[derive(serde::Serialize)]
 pub struct Explained {
@@ -172,14 +145,39 @@ pub struct Explained {
     pub algebra: String,
     pub plan: PlanInfo,
     pub notifications: Vec<Notification>,
+    /// pays for the texts
+    #[serde(skip)]
+    _held: Meter,
 }
 
-/// The subjects whose properties a result needs.
-#[derive(Default)]
-#[allow(clippy::mutable_key_type)]
-struct Wanted {
-    entities: HashSet<OwnedTerm>,
-    late: HashMap<NamedNode, HashSet<OwnedTerm>>,
+impl Explained {
+    /// The request's account, for the body that a caller writes.
+    pub fn budget(&self) -> &OutputBudget {
+        self._held.budget()
+    }
+}
+
+/// A text that the request's account admits as it grows.
+struct Text<'m> {
+    text: String,
+    held: &'m mut Meter,
+    failure: Option<CypherError>,
+}
+
+impl std::fmt::Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.text.len() + s.len();
+        if end > self.text.capacity() {
+            let to = end.max(self.text.capacity().saturating_mul(2)).max(256);
+            if let Err(e) = self.held.add(to as u64) {
+                self.failure = Some(e);
+                return Err(std::fmt::Error);
+            }
+            self.text.reserve_exact(to - self.text.len());
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
 }
 
 impl Prepared {
@@ -193,6 +191,25 @@ impl Prepared {
         depth::with_stack(STACK, || self.plan.query.to_sse())
     }
 
+    /// Both texts of the query within the request's memory limit.
+    pub(crate) fn texts(&self, held: &mut Meter) -> Result<(String, String)> {
+        let mut out = Text {
+            text: String::new(),
+            held: &mut *held,
+            failure: None,
+        };
+        let done = depth::with_stack(STACK, || write!(out, "{}", self.plan.query));
+        let Text { text, failure, .. } = out;
+        if done.is_err() {
+            return Err(failure.unwrap_or_else(|| {
+                sparkles_core::Error::Invalid("the query has no text".into()).into()
+            }));
+        }
+        // the algebra has the same terms with other words around them
+        held.many(2, text.len() + 1024)?;
+        Ok((text, self.algebra()))
+    }
+
     pub fn fields(&self) -> &[String] {
         &self.plan.fields
     }
@@ -203,71 +220,50 @@ impl Prepared {
 
     /// Plan the query without running it.
     pub fn explain(self) -> Result<Explained> {
-        let mut o = self.options.clone();
+        let mut held = Meter::new(&self.reader.budget)?;
+        let (sparql, algebra) = self.texts(&mut held)?;
+        // the planner writes the algebra once more
+        held.many(1, algebra.len())?;
+        drop(algebra);
+        let mut o = self.reader.options.clone();
         o.initial_bindings = self.plan.seeds.clone();
-        let (algebra, plan) = explain_query(self.snap.clone(), &self.plan.query, &o)?;
+        let (algebra, plan) = explain_query(self.reader.snap.clone(), &self.plan.query, &o)?;
         Ok(Explained {
-            sparql: self.sparql(),
+            sparql,
             algebra,
             plan,
             notifications: self.plan.notifications,
+            _held: held,
         })
     }
 
-    fn execute(&self, query: &spargebra::Query, seeds: Vec<(String, Term)>) -> Result<QueryResult> {
-        let mut o = self.options.clone();
-        o.initial_bindings = seeds;
-        // a lookup is not the answer, whose rows alone the row budget counts
-        o.max_rows = None;
-        o.no_plan_patterns = true;
-        Ok(execute_query(self.snap.clone(), query, &o, 0.0)?)
+    /// Open the query as a cursor of typed rows. Each batch completes its own nodes and
+    /// relationships, so the first rows do not wait for the last.
+    pub fn open(self) -> Result<Cursor> {
+        Cursor::new(self, true)
     }
 
-    /// Run the query and read what its rows need. With `whole`, returned nodes and
+    /// Like [`Prepared::open`] for a consumer that writes RDF terms. A returned node or
+    /// relationship comes without its labels and properties, and a returned list or path
+    /// as its `spk:list` literal, which saves the reads that a term does not show.
+    pub fn open_terms(self) -> Result<Cursor> {
+        Cursor::new(self, false)
+    }
+
+    /// Run the query to its end and keep every row. With `whole`, returned nodes and
     /// relationships are read with their labels and properties, which only the JSON
     /// format shows.
     pub fn run(self, whole: bool) -> Result<Answer> {
-        let started = Instant::now();
-        let mut o = self.options.clone();
-        o.initial_bindings = self.plan.seeds.clone();
-        let result = execute_query(self.snap.clone(), &self.plan.query, &o, self.compile_ms)?;
-        let mut notifications = self.plan.notifications.clone();
-        for c in &self.plan.checks {
-            let r = self.execute(&c.query, self.plan.seeds.clone())?;
-            if r.table().is_empty() {
-                continue;
-            }
-            let rows = r.rows_range(0..1)?;
-            let node = rows
-                .iter()
-                .next()
-                .and_then(|r| r.values().first().cloned().flatten());
-            self.several(&mut notifications, &c.key, &c.text, c.pos, node.as_ref())?;
+        let mut cursor = Cursor::new(self, whole)?;
+        let mut batches = Vec::new();
+        while let Some(b) = cursor.next_batch(PAGE)? {
+            batches.push(b);
         }
-        let columns: HashMap<Variable, usize> = result
-            .variables()
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (Variable::new_unchecked(v.as_str()), i))
-            .collect();
-        let held = result.output_budget().reserve(0)?;
-        let mut answer = Answer {
-            prepared: self,
-            result,
-            columns,
-            entities: ByTerm::default(),
-            late: HashMap::new(),
-            notifications,
-            exec_ms: 0.0,
-            _held: held,
-        };
-        answer.complete(whole)?;
-        answer.exec_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(answer)
+        Ok(Answer { batches, cursor })
     }
 
     /// Report a property with several values where the query needs one.
-    fn several(
+    pub(crate) fn several(
         &self,
         notes: &mut Vec<Notification>,
         key: &NamedNode,
@@ -304,20 +300,19 @@ impl Prepared {
     }
 
     /// The values that count under the language preference.
-    fn preferred<'v>(&self, values: &'v [OwnedTerm]) -> Vec<&'v OwnedTerm> {
-        for want in &self.languages {
-            let hit: Vec<&OwnedTerm> = values
-                .iter()
-                .filter(|v| {
-                    matches!(v.as_term(), Term::Literal(l)
-                        if l.language().is_some_and(|t| in_range(t, want)))
-                })
-                .collect();
-            if !hit.is_empty() {
-                return hit;
-            }
-        }
-        values.iter().collect()
+    pub(crate) fn preferred<'v>(
+        &self,
+        values: &'v [Arc<Literal>],
+    ) -> impl Iterator<Item = &'v Arc<Literal>> + use<'v> {
+        let fits = |l: &Literal, want: &str| l.language().is_some_and(|t| in_range(t, want));
+        let range = self
+            .languages
+            .iter()
+            .find(|want| values.iter().any(|l| fits(l, want)))
+            .cloned();
+        values
+            .iter()
+            .filter(move |l| range.as_deref().is_none_or(|want| fits(l, want)))
     }
 }
 
@@ -330,397 +325,234 @@ fn in_range(tag: &str, range: &str) -> bool {
             && tag.as_bytes().get(range.len()) == Some(&b'-')
 }
 
-/// The identifier of a node or relationship (spec F01 §5.4).
-pub(crate) fn element_id(t: &Term) -> String {
-    match t {
-        Term::NamedNode(n) => n.as_str().to_string(),
-        t => t.to_string(),
-    }
+/// A running query whose rows come in batches, on demand (spec F01 §6.3 and F29 §10).
+///
+/// A pull goes on where the last one ended, after any pause. The cursor keeps the
+/// snapshot, the graph view, the memory account and the absolute deadline of its request,
+/// and the deadline also counts the time between two pulls. [`Cursor::close`] discards the
+/// rows that are left. After an error the cursor has no more rows.
+pub struct Cursor {
+    inner: QueryCursor,
+    /// the column of each variable
+    columns: HashMap<Variable, usize>,
+    /// a row read to learn whether there is one more
+    ahead: Option<OwnedRow>,
+    reads: Vec<(NamedNode, Pos, String)>,
+    notifications: Vec<Notification>,
+    shown: Shown,
+    whole: bool,
+    failed: bool,
+    rows: usize,
+    exec: Duration,
+    prepared: Prepared,
 }
 
-/// The parts of a relationship's identity term: its reifier, start, type and end.
-pub(crate) fn relationship(t: &Term) -> Option<(Option<Term>, Term, &NamedNode, &Term)> {
-    let Term::Triple(t) = t else { return None };
-    if t.predicate.as_str() != RDF_REIFIES {
-        return Some((None, t.subject.clone().into(), &t.predicate, &t.object));
+impl Cursor {
+    fn new(prepared: Prepared, whole: bool) -> Result<Cursor> {
+        let started = Instant::now();
+        let plan = &prepared.plan;
+        let reader = &prepared.reader;
+        let mut notifications = plan.notifications.clone();
+        for c in &plan.checks {
+            let mut node: Option<Option<Term>> = None;
+            reader.each(&c.query, plan.seeds.clone(), &mut |row| {
+                node.get_or_insert_with(|| row.first().cloned().flatten());
+                Ok(())
+            })?;
+            if let Some(node) = node {
+                prepared.several(&mut notifications, &c.key, &c.text, c.pos, node.as_ref())?;
+            }
+        }
+        let inner = reader.answer(&plan.query, &plan.seeds, prepared.compile_ms)?;
+        let columns = inner
+            .variables()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (Variable::new_unchecked(v.as_str()), i))
+            .collect();
+        Ok(Cursor {
+            inner,
+            columns,
+            ahead: None,
+            reads: shape::late_reads(plan),
+            notifications,
+            shown: Shown::new(Meter::new(&reader.budget)?),
+            whole,
+            failed: false,
+            rows: 0,
+            exec: started.elapsed(),
+            prepared,
+        })
     }
-    let Term::Triple(inner) = &t.object else {
-        return None;
-    };
-    Some((
-        Some(t.subject.clone().into()),
-        inner.subject.clone().into(),
-        &inner.predicate,
-        &inner.object,
-    ))
-}
 
-impl Answer {
+    /// The names of the columns.
     pub fn fields(&self) -> &[String] {
-        &self.prepared.plan.fields
-    }
-
-    pub fn notifications(&self) -> &[Notification] {
-        &self.notifications
-    }
-
-    pub fn result(&self) -> &QueryResult {
-        &self.result
+        self.prepared.fields()
     }
 
     pub fn prepared(&self) -> &Prepared {
         &self.prepared
     }
 
+    /// The notifications so far. A batch can add one, so the list is complete after the
+    /// last row.
+    pub fn notifications(&self) -> &[Notification] {
+        &self.notifications
+    }
+
+    /// The next rows, at most `rows` of them and at most [`PAGE`], or `None` after the
+    /// last. A batch is shorter than that only at the end.
+    pub fn next_batch(&mut self, rows: usize) -> Result<Option<Batch>> {
+        self.timed(|c| c.pull(rows.clamp(1, PAGE)))
+    }
+
+    /// Whether a row is left. This can read one row ahead, which the next batch returns.
+    pub fn has_more(&mut self) -> Result<bool> {
+        self.timed(|c| {
+            if c.ahead.is_none() {
+                c.ahead = c.lines(1)?.pop();
+            }
+            Ok(c.ahead.is_some())
+        })
+    }
+
+    fn timed<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.failed {
+            return Err(sparkles_core::Error::Invalid(
+                "the query failed, and its cursor has no more rows".into(),
+            )
+            .into());
+        }
+        let started = Instant::now();
+        let out = f(self);
+        self.exec += started.elapsed();
+        if out.is_err() {
+            self.failed = true;
+            self.close();
+        }
+        out
+    }
+
+    /// Read rows of the query, fewer than asked only at its end.
+    fn lines(&mut self, rows: usize) -> Result<Vec<OwnedRow>> {
+        let mut lines: Vec<OwnedRow> = self.ahead.take().into_iter().collect();
+        while lines.len() < rows {
+            let Some(batch) = self.inner.next_batch_at_most(rows - lines.len())? else {
+                break;
+            };
+            for i in 0..batch.len() {
+                lines.push(batch.row(i)?);
+            }
+            // the row limit counts the answer, however it is divided
+            self.budget().check_rows(self.rows + lines.len())?;
+        }
+        Ok(lines)
+    }
+
+    fn pull(&mut self, rows: usize) -> Result<Option<Batch>> {
+        let mut held = Meter::new(self.budget())?;
+        held.many(rows, 2 * size_of::<OwnedRow>())?;
+        let lines = self.lines(rows)?;
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let count = lines.len();
+        let (rows, held) = shape::complete(
+            &self.prepared,
+            &self.columns,
+            &self.reads,
+            lines,
+            self.whole,
+            &mut self.shown,
+            &mut self.notifications,
+        )?;
+        self.rows += count;
+        Ok(Some(Batch { rows, _held: held }))
+    }
+
+    /// Stop the query and discard the rows that are left.
+    pub fn close(&mut self) {
+        self.ahead = None;
+        self.inner.close();
+    }
+
+    /// Close the cursor and take the plan with the counts of the run, once.
+    pub fn finish_plan(&mut self) -> Result<PlanInfo> {
+        self.ahead = None;
+        Ok(self.inner.finish_plan()?)
+    }
+
+    /// What the query did so far. The rows are those of the batches, and the peak of
+    /// memory is that of the whole request.
+    pub fn stats(&self) -> CursorStats {
+        let mut stats = self.inner.stats();
+        stats.emitted_rows = self.rows as u64;
+        stats.mem_peak_bytes = self.budget().peak_bytes();
+        stats
+    }
+
+    /// The time spent on opening the cursor and on its pulls.
+    pub fn exec_ms(&self) -> f64 {
+        self.exec.as_secs_f64() * 1000.0
+    }
+
+    /// The request's account, for what a consumer keeps beside the batches.
+    pub fn budget(&self) -> &OutputBudget {
+        &self.prepared.reader.budget
+    }
+
+    /// What query-time reasoning derived for the query.
+    pub fn reasoning(&self) -> Option<Arc<Applied>> {
+        self.inner.reasoning()
+    }
+
+    /// What the caller of this query sees of the materialized inferences.
+    #[doc(hidden)]
+    pub fn reading(&self) -> Reading<'_> {
+        self.inner.reading()
+    }
+}
+
+/// The whole answer of a query, for a caller that wants every row at once.
+pub struct Answer {
+    pub(crate) batches: Vec<Batch>,
+    pub(crate) cursor: Cursor,
+}
+
+impl Answer {
+    pub fn fields(&self) -> &[String] {
+        self.cursor.fields()
+    }
+
+    pub fn batches(&self) -> &[Batch] {
+        &self.batches
+    }
+
+    /// The rows in order.
+    pub fn rows(&self) -> impl Iterator<Item = &[crate::row::Value]> {
+        self.batches
+            .iter()
+            .flat_map(|b| b.rows().iter().map(Vec::as_slice))
+    }
+
+    pub fn notifications(&self) -> &[Notification] {
+        self.cursor.notifications()
+    }
+
+    pub fn stats(&self) -> CursorStats {
+        self.cursor.stats()
+    }
+
+    pub fn exec_ms(&self) -> f64 {
+        self.cursor.exec_ms()
+    }
+
     pub fn len(&self) -> usize {
-        self.result.table().len()
+        self.cursor.rows
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The shapes of a row, by the part of the `UNION` it comes from.
-    pub(crate) fn shapes(&self, row: &[Option<Term>]) -> &[Shape] {
-        let plan = &self.prepared.plan;
-        let part = plan
-            .part
-            .as_ref()
-            .and_then(|v| self.cell(row, v))
-            .and_then(|t| match t {
-                Term::Literal(l) => l.value().parse::<usize>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0);
-        plan.shapes.get(part).map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn cell<'r>(&self, row: &'r [Option<Term>], v: &Variable) -> Option<&'r Term> {
-        self.columns
-            .get(v)
-            .and_then(|i| row.get(*i))
-            .and_then(Option::as_ref)
-    }
-
-    /// Read the labels and properties that the rows need.
-    #[allow(clippy::mutable_key_type)]
-    fn complete(&mut self, whole: bool) -> Result<()> {
-        let mut wanted = Wanted::default();
-        let count = self.len();
-        let budget = self.result.output_budget();
-        let mut start = 0;
-        while start < count {
-            let end = (start + PAGE).min(count);
-            let rows = self.result.rows_range(start..end)?;
-            for row in rows.iter() {
-                let row = row.values();
-                for s in self.shapes(row) {
-                    self.want(s, row, whole, &budget, &mut wanted)?;
-                }
-            }
-            // a set entry is a handle, its hash and its share of the table
-            let entries =
-                wanted.entities.len() + wanted.late.values().map(HashSet::len).sum::<usize>();
-            self._held.grow_to(entries as u64 * 48)?;
-            start = end;
-        }
-        for (key, subjects) in wanted.late {
-            let mut found: ByTerm<Vec<OwnedTerm>> = ByTerm::default();
-            let subjects: Vec<OwnedTerm> = subjects.into_iter().collect();
-            self.lookup(&subjects, Some(&key), |s, _, v, _| {
-                found.entry(s).or_default().push(v);
-                Ok(())
-            })?;
-            self.late.insert(key, found);
-        }
-        let subjects: Vec<OwnedTerm> = wanted.entities.into_iter().collect();
-        let mut entities: ByTerm<Entity> = ByTerm::default();
-        let names = &self.prepared.names;
-        // an IRI is written with one name however often it occurs
-        let mut shown: HashMap<(bool, NamedNode), String> = HashMap::new();
-        self.lookup(&subjects, None, |s, p, v, kind| {
-            let e = entities.entry(s).or_default();
-            if kind {
-                if let Term::NamedNode(c) = v.as_term()
-                    && c.as_ref() != rdfs::RESOURCE
-                {
-                    let name = shown
-                        .entry((true, c.clone()))
-                        .or_insert_with(|| names.show(Role::Label, c));
-                    e.labels.push(name.clone());
-                }
-                return Ok(());
-            }
-            let name = shown
-                .entry((false, p.clone()))
-                .or_insert_with(|| names.show(Role::Key, p));
-            match e.props.iter_mut().find(|(n, _)| n == name) {
-                Some((_, values)) => values.push(v),
-                None => e.props.push((name.clone(), vec![v])),
-            }
-            Ok(())
-        })?;
-        for e in entities.values_mut() {
-            e.labels.sort_unstable();
-            e.props.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        self.entities = entities;
-        self.report_late()
-    }
-
-    /// Notify of, or refuse, the late properties with several values.
-    fn report_late(&mut self) -> Result<()> {
-        fn walk<'s>(s: &'s Shape, out: &mut Vec<(&'s NamedNode, Pos, &'s str)>) {
-            match s {
-                Shape::Late { key, pos, text, .. } => out.push((key, *pos, text.as_str())),
-                Shape::List(l) => l.iter().for_each(|s| walk(s, out)),
-                Shape::Split(a, b) => {
-                    walk(a, out);
-                    walk(b, out);
-                }
-                Shape::Map(_, m) => m.iter().for_each(|e| {
-                    if let Entry::Key(_, s) = e {
-                        walk(s, out);
-                    }
-                }),
-                _ => {}
-            }
-        }
-        let mut reads = Vec::new();
-        for s in self.prepared.plan.shapes.iter().flatten() {
-            walk(s, &mut reads);
-        }
-        let mut notes = std::mem::take(&mut self.notifications);
-        for (key, pos, text) in reads {
-            let Some(found) = self.late.get(key) else {
-                continue;
-            };
-            // the node of the message does not depend on the order of the table
-            let several = found
-                .iter()
-                .filter(|(_, v)| self.prepared.preferred(v).len() > 1)
-                .map(|(s, _)| s.as_term())
-                .min_by_key(|t| t.to_string());
-            if let Some(node) = several {
-                self.prepared
-                    .several(&mut notes, key, text, pos, Some(node))?;
-            }
-        }
-        self.notifications = notes;
-        Ok(())
-    }
-
-    #[allow(clippy::mutable_key_type)]
-    fn want(
-        &self,
-        s: &Shape,
-        row: &[Option<Term>],
-        whole: bool,
-        budget: &sparkles_core::sparql::output::OutputBudget,
-        out: &mut Wanted,
-    ) -> Result<()> {
-        let entity = |t: &Term, out: &mut Wanted| -> Result<()> {
-            if !out.entities.contains(t) {
-                out.entities.insert(budget.copy_term(t.as_ref())?);
-            }
-            Ok(())
-        };
-        match s {
-            Shape::Const(_) | Shape::Row(..) => {}
-            Shape::Cell(v) if whole => {
-                if let Some(t) = self.cell(row, v) {
-                    want_term(t, &mut |t: &Term| entity(t, out))?;
-                }
-            }
-            Shape::Cell(_) => {}
-            Shape::Late { subject, key, .. } => {
-                if let Some(t) = self.cell(row, subject) {
-                    let set = out.late.entry(key.clone()).or_default();
-                    if !set.contains(t) {
-                        set.insert(budget.copy_term(t.as_ref())?);
-                    }
-                }
-            }
-            Shape::Properties { subject, .. } | Shape::Keys { subject, .. } => {
-                if let Some(t) = self.cell(row, subject) {
-                    entity(t, out)?;
-                }
-            }
-            Shape::Labels(v) => {
-                if let Some(t) = self.cell(row, v) {
-                    entity(t, out)?;
-                }
-            }
-            Shape::Split(a, b) => {
-                self.want(a, row, false, budget, out)?;
-                self.want(b, row, false, budget, out)?;
-            }
-            Shape::List(l) => {
-                for s in l {
-                    self.want(s, row, whole, budget, out)?;
-                }
-            }
-            Shape::Map(_, m) => {
-                for e in m {
-                    match e {
-                        // a map is JSON in every format
-                        Entry::Key(_, s) => self.want(s, row, true, budget, out)?,
-                        Entry::All(v) => {
-                            if let Some(t) = self.cell(row, v) {
-                                entity(t, out)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the literal values of `key`, or every property and class, of the subjects.
-    /// `f` receives the subject, the predicate, the value and whether it is a class. The
-    /// values of one subject and predicate arrive in SPARQL's order.
-    fn lookup(
-        &self,
-        subjects: &[OwnedTerm],
-        key: Option<&NamedNode>,
-        mut f: impl FnMut(OwnedTerm, &NamedNode, OwnedTerm, bool) -> Result<()>,
-    ) -> Result<()> {
-        let (blank, named): (Vec<&OwnedTerm>, Vec<&OwnedTerm>) = subjects
-            .iter()
-            .partition(|t| matches!(t.as_term(), Term::BlankNode(_)));
-        for (batch, blanks) in named
-            .chunks(BATCH)
-            .map(|b| (b, false))
-            .chain(blank.chunks(BLANKS).map(|b| (b, true)))
-        {
-            let var = |n: &str| Variable::new_unchecked(n);
-            let (s, p, v) = (var("s"), var("p"), var("v"));
-            let mut seeds = Vec::new();
-            let subjects = if blanks {
-                let mut out: Option<GraphPattern> = None;
-                for (i, t) in batch.iter().enumerate() {
-                    let seed = var(&format!("b{i}"));
-                    seeds.push((seed.as_str().to_string(), t.as_term().clone()));
-                    let one = alg::extend(GraphPattern::default(), &s, alg::var(&seed));
-                    out = Some(match out.take() {
-                        None => one,
-                        Some(o) => alg::union(o, one),
-                    });
-                }
-                out.unwrap_or_default()
-            } else {
-                let rows = batch
-                    .iter()
-                    .filter_map(|t| match t.as_term() {
-                        Term::NamedNode(n) => Some(vec![Some(GroundTerm::NamedNode(n.clone()))]),
-                        _ => None,
-                    })
-                    .collect();
-                alg::values(vec![s.clone()], rows)
-            };
-            let (read, columns, test) = match key {
-                Some(k) => (
-                    alg::tp(s.clone(), k.clone(), v.clone()),
-                    vec![s.clone(), v.clone()],
-                    alg::literal_check(&v),
-                ),
-                None => (
-                    alg::tp(s.clone(), p.clone(), v.clone()),
-                    vec![s.clone(), v.clone(), p.clone()],
-                    alg::or(
-                        alg::literal_check(&v),
-                        alg::same(alg::var(&p), alg::iri(&rdf::TYPE.into_owned())),
-                    ),
-                ),
-            };
-            let pattern = alg::filter(alg::join(subjects, alg::bgp(vec![read])), Some(test));
-            let query = select(alg::project(
-                GraphPattern::OrderBy {
-                    inner: Box::new(pattern),
-                    expression: vec![OrderExpression::Asc(alg::var(&v))],
-                },
-                columns,
-            ));
-            let r = self.prepared.execute(&query, seeds)?;
-            let table = r.table();
-            for i in 0..table.len() {
-                if i.is_multiple_of(PAGE) {
-                    r.output_budget().check()?;
-                }
-                let (Some(subject), Some(value)) =
-                    (r.term(table.get(i, 0)?)?, r.term(table.get(i, 1)?)?)
-                else {
-                    continue;
-                };
-                match key {
-                    Some(k) => f(subject, k, value, false)?,
-                    None => {
-                        let Some(p) = r.term(table.get(i, 2)?)? else {
-                            continue;
-                        };
-                        let Term::NamedNode(p) = p.as_term() else {
-                            continue;
-                        };
-                        let class = p.as_ref() == rdf::TYPE;
-                        // a literal object of `rdf:type` is neither a label nor a value
-                        f(subject, p, value, class)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The value of a late property: the least of the values that count.
-    pub(crate) fn late_value(&self, key: &NamedNode, subject: &Term) -> Option<&Term> {
-        let values = self.late.get(key)?.get(subject)?;
-        self.prepared.preferred(values).first().map(|t| t.as_term())
-    }
-
-    pub(crate) fn names(&self) -> &Names {
-        &self.prepared.names
-    }
-}
-
-/// The subjects of the properties of a value: a node itself, a relationship's
-/// reifier, and those of a list's elements.
-fn want_term(t: &Term, f: &mut dyn FnMut(&Term) -> Result<()>) -> Result<()> {
-    match t {
-        Term::NamedNode(_) | Term::BlankNode(_) => f(t),
-        Term::Triple(_) => match relationship(t) {
-            Some((Some(r), ..)) => f(&r),
-            _ => Ok(()),
-        },
-        Term::Literal(l) => {
-            if l.datatype().as_str() == sparkles_core::sparql::cypher::LIST {
-                for item in list_terms(l.value())?.iter().flatten() {
-                    want_term(item, f)?;
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-/// The terms of a list value, `None` for null.
-pub(crate) fn list_terms(lex: &str) -> Result<Vec<Option<Term>>> {
-    let bad = || CypherError::Engine(sparkles_core::Error::Invalid("malformed list value".into()));
-    list_items(lex)
-        .ok_or_else(bad)?
-        .into_iter()
-        .map(|item| match item {
-            "null" => Ok(None),
-            item => Term::from_str(item).map(Some).map_err(|_| bad()),
-        })
-        .collect()
-}
-
-/// The value of a constant row of an `UNWIND` of maps.
-pub(crate) fn row_value<'c>(rows: &'c [Const], cell: Option<&Term>) -> Option<&'c Const> {
-    match cell {
-        Some(Term::Literal(l)) => l.value().parse::<usize>().ok().and_then(|i| rows.get(i)),
-        _ => None,
     }
 }
 
@@ -734,15 +566,5 @@ mod tests {
         assert!(in_range("DE", "de"));
         assert!(!in_range("den", "de"));
         assert!(!in_range("en", "de"));
-    }
-
-    #[test]
-    fn list_terms_read_back_nested_values() {
-        let l = "[<urn:a> null \"x y\"@en <<( <urn:s> <urn:p> _:b1 )>>]";
-        let t = list_terms(l).unwrap();
-        assert_eq!(t.len(), 4);
-        assert_eq!(t[1], None);
-        assert!(relationship(t[3].as_ref().unwrap()).is_some());
-        assert!(list_terms("[<urn:a").is_err());
     }
 }

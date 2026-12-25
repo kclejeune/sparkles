@@ -189,7 +189,7 @@ fn ask(graph: &Graph, query: &str, parameters: &Map<String, J>) -> Result<J, (Cy
     .map_err(|e| (e, true))?;
     let bytes = prepared
         .run(true)
-        .and_then(|a| a.write(Vec::new(), Format::Json, J::Null, false))
+        .and_then(|mut a| a.write(Vec::new(), Format::Json, J::Null, false))
         .map_err(|e| (e, false))?;
     Ok(serde_json::from_slice(&bytes).expect("the answer is JSON"))
 }

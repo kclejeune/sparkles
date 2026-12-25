@@ -16,6 +16,8 @@
   `serve --cypher-max-path-length`.
 - Write clauses and unsupported features fail before any data is read, with the code
   `cypher-unsupported`.
+- The Rust API opens a Cypher query as a resumable cursor of typed rows. The past state,
+  the names, the query and its results share one deadline and one memory limit.
 - Added `mise run test:tck`, which runs the read scenarios of the openCypher TCK.
 
 ### Identity provider outages

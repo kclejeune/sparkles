@@ -341,6 +341,47 @@ async fn at_reads_a_past_state() {
     assert_eq!(r.json()["meta"]["commit"], 1);
 }
 
+/// Reading a past state spends the time and the memory of its request.
+#[tokio::test]
+async fn a_past_state_is_read_within_the_limits() {
+    let s = server_with(|st| st.limits.query_memory_bytes = Some(1 << 20));
+    let ds = s.state.get("t").unwrap();
+    let mut bulk = String::new();
+    for i in 0..60_000 {
+        bulk += &format!("<http://example.org/b{i}> <http://example.org/bulk> {i} .\n");
+    }
+    ds.store
+        .load(&[Source::from_bytes(
+            bulk.into_bytes(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let full = ds.dataset.head_commit().seq;
+    ds.dataset
+        .update("DELETE WHERE { ?s <http://example.org/bulk> ?o }")
+        .unwrap();
+    let q = "MATCH (p:Person) RETURN count(p)";
+    assert_eq!(ask(&s.app, q).await.values(), json!([[3]]));
+    let r = post(
+        &s.app,
+        json!({ "query": q, "at": format!("commit:{full}") }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.body);
+    assert_eq!(r.json()["budget"], "memory");
+
+    // an absolute deadline holds beside a timeout that would allow more
+    let at = sparkles::history::At::Commit(full);
+    let options = sparkles::sparql::QueryOptions {
+        timeout: Some(Duration::from_secs(3600)),
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    let late = crate::history::snapshot_for(&ds, Some(&at), &options);
+    assert!(matches!(late, Err(sparkles::Error::Timeout)));
+}
+
 #[tokio::test]
 async fn settings_are_stored_and_used() {
     let s = server();
@@ -378,4 +419,39 @@ async fn settings_are_stored_and_used() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{refused}: {}", r.body);
     }
     assert_eq!(get(&s.app, uri).await.json(), settings);
+}
+
+/// The header says what `/t/sparql` says of the same read.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn an_answer_from_stale_inferences_says_so() {
+    let s = server();
+    let ds = s.state.get("t").unwrap();
+    let load = |text: &str| {
+        let source = Source::from_bytes(text.as_bytes().to_vec(), oxrdfio::RdfFormat::Turtle, None);
+        ds.store.load(&[source]).unwrap();
+    };
+    load(
+        "PREFIX ex: <http://example.org/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+ex:Manager rdfs:subClassOf ex:Employee .",
+    );
+    let request = sparkles::reasoning::ReasonRequest::default();
+    ds.dataset.reasoning().run(&request).unwrap();
+    let query = "MATCH (e:Employee) RETURN elementId(e) AS id";
+    let r = ask(&s.app, query).await;
+    assert_eq!(r.values(), json!([["http://example.org/carol"]]));
+    assert_eq!(r.header("sparkles-inferences"), "");
+
+    load("<http://example.org/dave> a <http://example.org/Manager> .");
+    let r = ask(&s.app, query).await;
+    assert_eq!(r.values(), json!([["http://example.org/carol"]]));
+    assert_eq!(
+        r.header("sparkles-inferences"),
+        "stale; commits-since=1",
+        "{}",
+        r.body
+    );
+    let r = post(&s.app, json!({ "query": query, "reasoning": false })).await;
+    assert_eq!(r.header("sparkles-inferences"), "");
 }

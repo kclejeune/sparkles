@@ -728,12 +728,6 @@ impl QueryResult {
         self.inner.ctx.read_warning
     }
 
-    /// What this result's caller sees of the materialized inferences.
-    #[doc(hidden)]
-    pub fn reading(&self) -> evidence::Reading<'_> {
-        evidence::Reading(&self.inner.ctx)
-    }
-
     /// Borrow query-time reasoning metadata while the actual result stays live.
     pub fn reasoning(&self) -> Option<&reasoning::Applied> {
         self.inner

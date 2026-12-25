@@ -6340,13 +6340,17 @@ An error has the members of every Sparkles error, a `code`, the line and column,
 
 **Limits and access.** The rows of the answer and the lookups that build its nodes, maps
 and lists count against `max-rows-produced`, and the response against `max-result-mb`.
-Both parts share one deadline. Names resolve against what the caller may read, so an error
+The lists of `range()` and `UNWIND` and the parameters count against `memory-mb` before
+they are built. The replay of a past state, name resolution, the query and the construction
+of its results share one deadline and one memory limit. Names resolve against what the caller may read, so an error
 or a notification never names a hidden class or predicate. Requests use the `query` class of
 rate limits and are logged with `operation=cypher`.
 
 `sparkles cypher` runs the same queries on a database directory or a server (see
 [Usage](USAGE.md#cypher)). The Rust API is the crate `sparkles-cypher` and
-`Dataset::cypher()` of the `sparkles` crate.
+`Dataset::cypher()` of the `sparkles` crate. `Cypher::cursor` returns typed rows as they
+are pulled, and reads the labels and properties of the nodes and relationships of one batch
+at a time. A batch has at most 4,096 rows. The deadline also counts the time between pulls.
 
 ## `application/x-sparkles+json` (UI result format)
 
