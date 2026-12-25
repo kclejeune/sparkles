@@ -10,7 +10,7 @@ fn a_dropped_token_is_refused() {
     const FAULT: (&str, &str) = ("SPARKLES_FMT_FAULT", "drop-token");
     if std::env::var(FAULT.0).as_deref() != Ok(FAULT.1) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_dropped_token_is_refused"])
+            .args(["--exact", "a_dropped_token_is_refused", "--nocapture"])
             .env(FAULT.0, FAULT.1)
             .output()
             .unwrap();

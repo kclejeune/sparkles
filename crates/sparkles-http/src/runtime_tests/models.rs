@@ -40,7 +40,11 @@ fn models(providers: Value, secrets: &[(&str, &str)]) -> Models {
 /// to `value`. Tests run beside each other in this process, so none may set a variable.
 fn run_with_env(name: &str, var: &str, value: &str) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("runtime_tests::models::{name}")])
+        .args([
+            "--exact",
+            &format!("runtime_tests::models::{name}"),
+            "--nocapture",
+        ])
         .env(var, value)
         .output()
         .unwrap();

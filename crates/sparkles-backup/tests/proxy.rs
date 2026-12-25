@@ -76,7 +76,11 @@ async fn head_missing(endpoint: String, with_policy: bool) {
 async fn head_missing_in_child(endpoint: u16, proxy: u16, with_policy: bool) {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
-        .args(["--exact", "policies_bypass_environment_proxies"])
+        .args([
+            "--exact",
+            "policies_bypass_environment_proxies",
+            "--nocapture",
+        ])
         .env(ENDPOINT, format!("http://127.0.0.1:{endpoint}"))
         .env("SPARKLES_TEST_KEY", "k")
         .env("SPARKLES_TEST_SECRET", "s");

@@ -12,6 +12,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConnection, ServerConfig, ServerConnection};
 use sparkles_tls::client_auth::{ClientAuth, ClientAuthOptions, VerifiedCert};
 use sparkles_tls::{ClientOptions, Profile};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -88,18 +90,27 @@ fn keys_on_a_token_sign_handshakes() {
     // SoftHSM finds its configuration through the environment, so the test runs again in a
     // child process that starts with the variable set.
     const CHILD: &str = "SPARKLES_TEST_PKCS11_DIR";
+    // The parent writes a random value to this file and to the variable, which shows the
+    // child that the tokens it initializes are in the parent's fixture.
+    const MARKER: &str = "pkcs11-fixture";
+    const OWNER: &str = "SPARKLES_TEST_PKCS11_NONCE";
+    let config = |dir: &Path| format!("directories.tokendir = {}/tokens\n", dir.display());
     let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("softhsm2.conf");
         std::fs::create_dir(dir.path().join("tokens")).unwrap();
-        std::fs::write(
-            &conf,
-            format!("directories.tokendir = {}/tokens\n", dir.path().display()),
-        )
-        .unwrap();
+        std::fs::write(&conf, config(dir.path())).unwrap();
+        let nonce = format!("{:016x}", RandomState::new().build_hasher().finish());
+        std::fs::write(dir.path().join(MARKER), &nonce).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "keys_on_a_token_sign_handshakes"])
+            .args([
+                "--ignored",
+                "--exact",
+                "keys_on_a_token_sign_handshakes",
+                "--nocapture",
+            ])
             .env(CHILD, dir.path())
+            .env(OWNER, &nonce)
             .env("SOFTHSM2_CONF", &conf)
             .output()
             .unwrap();
@@ -111,6 +122,15 @@ fn keys_on_a_token_sign_handshakes() {
         );
         return;
     };
+    let nonce = std::env::var(OWNER).expect("the parent test names its fixture");
+    assert!(!nonce.is_empty());
+    assert_eq!(std::fs::read_to_string(dir.join(MARKER)).unwrap(), nonce);
+    let conf = dir.join("softhsm2.conf");
+    assert_eq!(
+        std::env::var_os("SOFTHSM2_CONF").as_deref(),
+        Some(conf.as_os_str())
+    );
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), config(&dir));
     let module = PathBuf::from(
         std::env::var_os("SPARKLES_TEST_SOFTHSM").expect("SPARKLES_TEST_SOFTHSM is not set"),
     );

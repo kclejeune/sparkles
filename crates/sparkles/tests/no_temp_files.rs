@@ -7,6 +7,8 @@ use oxrdf::{GraphName, NamedNode, Quad};
 use sparkles::Dataset;
 use sparkles::codec::{Codec, Level};
 use sparkles::jena_formats::{JenaFormat, RdfWriter};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -49,13 +51,24 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 #[test]
 fn no_entry_point_writes_a_copy_of_a_jena_file() {
     const CHILD: &str = "SPARKLES_TEST_NO_TEMP_FILES_DIR";
+    // The parent writes a random value to this file and to the variable, which shows the
+    // child that the directory it removes files from is the parent's fixture.
+    const MARKER: &str = "no-temp-files-fixture";
+    const OWNER: &str = "SPARKLES_TEST_NO_TEMP_FILES_NONCE";
     let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let dir = tempfile::tempdir().unwrap();
         let temp = dir.path().join("temp");
         std::fs::create_dir(&temp).unwrap();
+        let nonce = format!("{:016x}", RandomState::new().build_hasher().finish());
+        std::fs::write(dir.path().join(MARKER), &nonce).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "no_entry_point_writes_a_copy_of_a_jena_file"])
+            .args([
+                "--exact",
+                "no_entry_point_writes_a_copy_of_a_jena_file",
+                "--nocapture",
+            ])
             .env(CHILD, dir.path())
+            .env(OWNER, &nonce)
             .env("TMPDIR", &temp)
             .output()
             .unwrap();
@@ -67,6 +80,14 @@ fn no_entry_point_writes_a_copy_of_a_jena_file() {
         );
         return;
     };
+    let nonce = std::env::var(OWNER).expect("the parent test names its fixture");
+    assert!(!nonce.is_empty());
+    assert_eq!(std::fs::read_to_string(dir.join(MARKER)).unwrap(), nonce);
+    let temp = dir.join("temp");
+    assert_eq!(
+        std::env::var_os("TMPDIR").as_deref(),
+        Some(temp.as_os_str())
+    );
     // an in-memory dataset builds its bulk loads in the temporary directory, so the
     // datasets are on disk, and they exist before the temporary directory becomes unusable
     let mut datasets: Vec<Dataset> = (0..ALL.len() * 5)
@@ -81,7 +102,7 @@ fn no_entry_point_writes_a_copy_of_a_jena_file() {
         std::fs::write(&zipped, gzip(&bytes)).unwrap();
         files.push((format, bytes, plain, zipped));
     }
-    std::fs::remove_dir_all(dir.join("temp")).unwrap();
+    std::fs::remove_dir_all(&temp).unwrap();
     assert!(
         tempfile::NamedTempFile::new().is_err(),
         "the temporary directory is unusable"
