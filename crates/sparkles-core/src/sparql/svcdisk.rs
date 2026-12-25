@@ -24,6 +24,13 @@
 //! release may read it, and it counts toward the cap and is evicted like any other. Every
 //! length is checked against the bytes left before anything is allocated.
 //!
+//! A file whose read fails when the tier opens may be of either kind. It is kept and
+//! counted, and each lookup, listing, write and removal that meets it reads its head
+//! again first. While that still fails, the file answers nothing, a write does not
+//! replace it and a removal reports that it stays. The tier remembers such a write or
+//! removal of its key, so that the file is removed, and not answered from, once it proves
+//! to be an entry of this version.
+//!
 //! The tier's index and its files change together under one lock, so a write, a removal
 //! and an eviction never interleave, and a file that cannot be removed stays in the index
 //! and is not counted as removed. A read takes the file's generation from the index
@@ -100,6 +107,15 @@ fn unhex(s: &str) -> Option<Digest32> {
     Some(d)
 }
 
+/// What the head of a file showed it to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// an entry of this version, with the digest of its scope
+    Entry(Digest32),
+    /// a file of another version
+    Foreign,
+}
+
 /// What the tier knows of one file without reading it.
 struct FileInfo {
     size: u64,
@@ -107,8 +123,10 @@ struct FileInfo {
     used: u64,
     /// the id of the entry, which `se:cacheLs` shows
     id: u64,
-    /// the digest of the entry's scope, or `None` for a file of another version
-    scope: Option<Digest32>,
+    /// what the file is, or `None` while its head cannot be read
+    class: Option<Class>,
+    /// whether a write or a removal of the key met the file while it could not be read
+    superseded: bool,
     /// seconds since the Unix epoch when the entry was stored
     stored: u64,
     /// the generation of the file, new on every write
@@ -218,15 +236,17 @@ impl DiskTier {
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             match read_prefix(&e.path()) {
                 Ok(Prefix::Entry(scope, stored)) => {
-                    found.push((mtime, d, meta.len(), Some(scope), stored));
+                    found.push((mtime, d, meta.len(), Some(Class::Entry(scope)), stored));
                 }
                 // another version: kept, and counted
-                Ok(Prefix::OtherVersion) => found.push((mtime, d, meta.len(), None, 0)),
+                Ok(Prefix::OtherVersion) => {
+                    found.push((mtime, d, meta.len(), Some(Class::Foreign), 0));
+                }
                 Ok(Prefix::Damaged) => {
                     let _ = std::fs::remove_file(e.path());
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                // the file may be whole: kept, and counted, but it answers nothing
+                // the file may be whole: kept, and counted, and read again when it is met
                 Err(err) => {
                     tracing::warn!(
                         target: "sparkles::sparql::svcdisk",
@@ -239,7 +259,7 @@ impl DiskTier {
         }
         found.sort_by_key(|f| f.0);
         let mut index = Index::default();
-        for (_, d, size, scope, stored) in found {
+        for (_, d, size, class, stored) in found {
             let used = index.next_tick();
             let ver = index.next_ver();
             index.insert(
@@ -248,7 +268,8 @@ impl DiskTier {
                     size,
                     used,
                     id: super::svccache::next_id(),
-                    scope,
+                    class,
+                    superseded: false,
                     stored,
                     ver,
                 },
@@ -339,6 +360,60 @@ impl DiskTier {
         }
     }
 
+    /// What the file of `d` is, or `None` when there is none, under the index lock. The
+    /// head of a file that could not be read before is read again, and a file that then
+    /// proves damaged or superseded is removed. An error means that it still cannot be
+    /// read, or not be removed.
+    fn classify(&self, index: &mut Index, d: &Digest32) -> std::io::Result<Option<Class>> {
+        let superseded = match index.files.get(d) {
+            None => return Ok(None),
+            Some(i) if i.class.is_some() => return Ok(i.class),
+            Some(i) => i.superseded,
+        };
+        let (class, stored) = match read_prefix(&self.path(d)) {
+            Ok(Prefix::Entry(scope, stored)) if !superseded => (Class::Entry(scope), stored),
+            Ok(Prefix::OtherVersion) => (Class::Foreign, 0),
+            Ok(Prefix::Entry(..) | Prefix::Damaged) => {
+                return match self.drop_file(index, d) {
+                    true => Ok(None),
+                    false => Err(std::io::Error::other("it cannot be removed")),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                index.take(d);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(info) = index.files.get_mut(d) {
+            info.class = Some(class);
+            info.stored = stored;
+        }
+        Ok(Some(class))
+    }
+
+    /// [`DiskTier::classify`] for every file that could not be read before. Returns those
+    /// that still cannot be.
+    fn classify_all(&self, index: &mut Index) -> Vec<Digest32> {
+        let mut unread: Vec<Digest32> = index
+            .files
+            .iter()
+            .filter(|(_, i)| i.class.is_none())
+            .map(|(d, _)| *d)
+            .collect();
+        unread.retain(|d| self.classify(index, d).is_err());
+        unread
+    }
+
+    /// Note that a write or a removal of the key of `d` could not act on its file, which
+    /// cannot be read.
+    fn supersede(&self, index: &mut Index, d: &Digest32, e: &std::io::Error) {
+        if let Some(info) = index.files.get_mut(d) {
+            info.superseded = true;
+        }
+        self.read_failed(d, e);
+    }
+
     /// Report a file that could not be read, which stays where it is.
     fn read_failed(&self, d: &Digest32, e: &std::io::Error) {
         tracing::warn!(
@@ -370,13 +445,18 @@ impl DiskTier {
             if self.is_retired() {
                 return Ok(None);
             }
+            match self.classify(&mut index, &d) {
+                Ok(Some(Class::Entry(_))) => {}
+                Ok(_) => return Ok(None),
+                Err(e) => {
+                    self.read_failed(&d, &e);
+                    return Ok(None);
+                }
+            }
             let tick = index.next_tick();
             let Some(info) = index.files.get_mut(&d) else {
                 return Ok(None);
             };
-            if info.scope.is_none() {
-                return Ok(None);
-            }
             info.used = tick;
             (info.id, info.ver, info.size)
         };
@@ -416,16 +496,23 @@ impl DiskTier {
     }
 
     /// Write the entry `e`, unless its file would be larger than an eighth of the cap or
-    /// a file of another version holds its key. The entry keeps its id. A failed write
-    /// leaves the tier as it was.
+    /// a file of another version, or one that cannot be read and so may be of one, holds
+    /// its key. The entry keeps its id. A failed write leaves the tier as it was.
     pub fn put(&self, e: &Entry) {
         let d = digest(e.key().as_bytes());
         let Some(bytes) = encode(e, self.max_entry_bytes()) else {
             // the entry replaces the request's earlier one, which must not answer for it
             // from disk when the new one is kept in memory only
             let mut index = self.lock();
-            if !self.is_retired() && index.files.get(&d).is_some_and(|i| i.scope.is_some()) {
-                self.drop_file(&mut index, &d);
+            if self.is_retired() {
+                return;
+            }
+            match self.classify(&mut index, &d) {
+                Ok(Some(Class::Entry(_))) => {
+                    self.drop_file(&mut index, &d);
+                }
+                Ok(_) => {}
+                Err(e) => self.supersede(&mut index, &d, &e),
             }
             return;
         };
@@ -441,10 +528,15 @@ impl DiskTier {
             return;
         }
         let mut index = self.lock();
-        if self.is_retired()
-            || index.files.get(&d).is_some_and(|i| i.scope.is_none())
-            || std::fs::rename(&tmp, &path).is_err()
-        {
+        let replace = !self.is_retired()
+            && match self.classify(&mut index, &d) {
+                Ok(class) => class != Some(Class::Foreign),
+                Err(e) => {
+                    self.supersede(&mut index, &d, &e);
+                    false
+                }
+            };
+        if !replace || std::fs::rename(&tmp, &path).is_err() {
             drop(index);
             let _ = std::fs::remove_file(&tmp);
             return;
@@ -457,7 +549,8 @@ impl DiskTier {
                 size: bytes.len() as u64,
                 used,
                 id: e.id,
-                scope: Some(digest(e.scope().as_bytes())),
+                class: Some(Class::Entry(digest(e.scope().as_bytes()))),
+                superseded: false,
                 stored: secs(e.stored),
                 ver,
             },
@@ -490,17 +583,29 @@ impl DiskTier {
 
     /// Drop the entry of the request `key`, with the directory synced after. A file
     /// of another version stays, since a newer release may read it, and only a clear
-    /// and eviction remove it. The error is that of a file that stays or of the sync.
+    /// and eviction remove it. The error is that of a file that stays, which one that
+    /// cannot be read does, or of the sync.
     pub fn remove(&self, key: &str) -> std::io::Result<()> {
         let d = digest(key.as_bytes());
         let mut index = self.lock();
-        if self.is_retired() || !index.files.get(&d).is_some_and(|i| i.scope.is_some()) {
+        if self.is_retired() || !index.files.contains_key(&d) {
             return Ok(());
         }
-        if !self.drop_file(&mut index, &d) {
-            return Err(std::io::Error::other(
-                "a SERVICE cache file cannot be removed",
-            ));
+        match self.classify(&mut index, &d) {
+            Ok(Some(Class::Foreign)) => return Ok(()),
+            Ok(Some(Class::Entry(_))) => {
+                if !self.drop_file(&mut index, &d) {
+                    return Err(std::io::Error::other(
+                        "a SERVICE cache file cannot be removed",
+                    ));
+                }
+            }
+            // removed by the classification, or gone already
+            Ok(None) => {}
+            Err(e) => {
+                self.supersede(&mut index, &d, &e);
+                return Err(e);
+            }
         }
         drop(index);
         self.sync()
@@ -522,13 +627,22 @@ impl DiskTier {
         type Candidate = (Digest32, u64, u64, u64);
         // an expired file is passed over without reading it
         let mine: Vec<Candidate> = {
-            let index = self.lock();
+            let mut index = self.lock();
             if self.is_retired() {
                 return Ok(Vec::new());
             }
+            let unread = index.files.values().filter(|i| i.class.is_none()).count();
+            admit((unread as u64).saturating_mul(size_of::<Digest32>() as u64))?;
+            for d in self.classify_all(&mut index) {
+                tracing::debug!(
+                    target: "sparkles::sparql::svcdisk",
+                    "{}: a SERVICE cache file that cannot be read is not listed",
+                    self.path(&d).display()
+                );
+            }
             let live = |(d, i): &(&Digest32, &FileInfo)| {
                 let stored = UNIX_EPOCH.checked_add(Duration::from_secs(i.stored));
-                i.scope == Some(scope)
+                i.class == Some(Class::Entry(scope))
                     && !skip.contains(*d)
                     && stored.is_some_and(|s| !expired(s, ttl))
             };
@@ -585,17 +699,20 @@ impl DiskTier {
 
     /// Remove the entries of `scope`, or with `id` only the entry with that id, with
     /// one sync of the directory after them. Files of another version are not in any
-    /// scope and stay.
+    /// scope and stay. A file that cannot be read may be in the scope, so a removal of the
+    /// whole scope names it as one that it could not remove.
     pub(crate) fn remove_in_scope(&self, scope: &str, id: Option<u64>) -> Removal {
         let scope = digest(scope.as_bytes());
         let mut index = self.lock();
         if self.is_retired() {
             return Removal::none();
         }
+        let before = index.files.len();
+        let unread = self.classify_all(&mut index);
         let victims: Vec<Digest32> = index
             .files
             .iter()
-            .filter(|(_, i)| i.scope == Some(scope) && id.is_none_or(|id| i.id == id))
+            .filter(|(_, i)| i.class == Some(Class::Entry(scope)) && id.is_none_or(|id| i.id == id))
             .map(|(d, _)| *d)
             .collect();
         let mut out = Removal::none();
@@ -606,8 +723,18 @@ impl DiskTier {
                 out.stuck.insert(d);
             }
         }
+        if id.is_none() && !unread.is_empty() {
+            tracing::warn!(
+                target: "sparkles::sparql::svcdisk",
+                "{}: {} SERVICE cache files cannot be read and stay, whether or not a removal by scope covers them",
+                self.dir.display(),
+                unread.len()
+            );
+            out.stuck.extend(unread);
+        }
+        let changed = index.files.len() != before;
         drop(index);
-        if !out.removed.is_empty() {
+        if changed {
             out.synced = self.sync();
         }
         out
@@ -1214,6 +1341,130 @@ mod tests {
         assert!(found.is_some(), "the entry was lost to a failed read");
     }
 
+    /// The tier of a directory whose only file, that of `e`, could not be read when it
+    /// opened, and a function that makes the file readable (`true`) or not. A directory in
+    /// place of the file makes its reads fail.
+    #[cfg(unix)]
+    fn unread_tier(dir: &Path, e: &Entry) -> (DiskTier, impl Fn(bool) + use<>) {
+        let root = dir.join(DIR);
+        let t = DiskTier::open(root.clone(), 1 << 20).unwrap();
+        t.put(e);
+        let path = t.path(&digest(e.key().as_bytes()));
+        drop(t);
+        let aside = dir.join("aside");
+        let readable = move |yes: bool| {
+            if yes {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::rename(&aside, &path).unwrap();
+            } else {
+                std::fs::rename(&path, &aside).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+        };
+        readable(false);
+        let t = DiskTier::open(root, 1 << 20).unwrap();
+        assert_eq!(t.entries(), 1);
+        (t, readable)
+    }
+
+    /// Once a file that could not be read at open can be, it is the entry it always was:
+    /// a lookup and a listing answer from it, a write replaces it and both kinds of
+    /// removal remove it, also for a tier that opens later.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_becomes_readable_is_replaced_and_removed() {
+        let old = entry(
+            "alice",
+            "?s ?p ?o",
+            SystemTime::now() - Duration::from_secs(100),
+        );
+        let new = entry("alice", "?s ?p ?o", SystemTime::now());
+        let get = |t: &DiskTier| t.get(old.key(), Duration::ZERO, &|_| Ok(())).unwrap();
+        let list = |t: &DiskTier| {
+            t.list("alice", Duration::ZERO, &HashSet::new(), &|_| Ok(()))
+                .unwrap()
+                .len()
+        };
+        type Act<'a> = &'a dyn Fn(&DiskTier);
+        let acts: [(&str, usize, Act<'_>); 5] = [
+            ("get", 1, &|t| assert!(get(t).is_some())),
+            ("list", 1, &|t| assert_eq!(list(t), 1)),
+            ("put", 1, &|t| {
+                t.put(&new);
+                assert_eq!(t.stored(new.key()), Some(secs(new.stored)));
+            }),
+            ("remove", 0, &|t| t.remove(old.key()).unwrap()),
+            ("remove by scope", 0, &|t| {
+                assert_eq!(t.remove_in_scope("bob", None).count(), 0);
+                assert_eq!(t.remove_in_scope("alice", None).count(), 1);
+            }),
+        ];
+        for (what, left, act) in acts {
+            let dir = tempfile::tempdir().unwrap();
+            let (t, readable) = unread_tier(dir.path(), &old);
+            readable(true);
+            act(&t);
+            assert_eq!(t.entries(), left, "{what}");
+            drop(t);
+            let t = DiskTier::open(dir.path().join(DIR), 1 << 20).unwrap();
+            assert_eq!(t.entries(), left, "{what}: after reopening");
+            let stored = if what == "put" { &new } else { &old };
+            assert_eq!(
+                t.stored(old.key()),
+                (left == 1).then(|| secs(stored.stored)),
+                "{what}"
+            );
+        }
+    }
+
+    /// A write and a removal that meet a file while it cannot be read leave it, and say
+    /// so where they can, and it does not answer after them once it can be read.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_does_not_outlast_its_replacement_or_removal() {
+        let e = entry("alice", "?s ?p ?o", SystemTime::now());
+        for removal in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (t, readable) = unread_tier(dir.path(), &e);
+            let r = t.remove_in_scope("alice", None);
+            assert!(r.count() == 0 && r.stuck(e.key()));
+            if removal {
+                assert!(t.remove(e.key()).is_err());
+            } else {
+                t.put(&e);
+            }
+            assert_eq!(t.entries(), 1);
+            readable(true);
+            assert!(
+                t.get(e.key(), Duration::ZERO, &|_| Ok(()))
+                    .unwrap()
+                    .is_none(),
+                "removal {removal}"
+            );
+            assert_eq!(t.entries(), 0, "removal {removal}");
+        }
+    }
+
+    /// A file of another version that could not be read at open is kept as one that
+    /// could.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_of_another_version_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = entry("alice", "?s ?p ?o", SystemTime::now());
+        let (t, readable) = unread_tier(dir.path(), &e);
+        t.put(&e);
+        readable(true);
+        let path = t.path(&digest(e.key().as_bytes()));
+        let mut newer = std::fs::read(&path).unwrap();
+        newer[8..12].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        std::fs::write(&path, &newer).unwrap();
+        t.put(&e);
+        t.remove(e.key()).unwrap();
+        assert_eq!(t.remove_in_scope("alice", None).count(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+    }
+
     #[test]
     fn an_entry_is_read_back_as_written() {
         let dir = tempfile::tempdir().unwrap();
@@ -1364,7 +1615,8 @@ mod tests {
                     size: n as u64,
                     used: 0,
                     id: 1,
-                    scope: Some([0; 32]),
+                    class: Some(Class::Entry([0; 32])),
+                    superseded: false,
                     stored: 0,
                     ver: 0,
                 },
