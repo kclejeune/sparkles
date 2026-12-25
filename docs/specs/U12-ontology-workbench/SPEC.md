@@ -424,8 +424,11 @@ first five.
   does not match a commit again when a newer result is kept, which item 1799 covers. A kept
   result that cannot be read holds the branch's cursor for up to 60 seconds, so that a
   refused reservation or a slow disk loses no match. The bound keeps an unreadable file
-  from ending the other watches of the branch, and the inferred watches then get an
-  unverified match in place of those they may have missed. Only
+  from ending the other watches of the branch, and a corrupt file counts as unreadable.
+  After the wait, a match that an inferred watch has by assertion is not exact, and one
+  unverified match stands for the other commits the watch may have missed. That match is
+  the owner's own only when every one of those commits is, so that mail about another
+  author's commit is not lost. Only
   an owner who reads every graph without triple protections may use the scope, because the
   kept classification has the same rule.
 - An owner's triple protections apply to the matching (item 807), as they apply to the

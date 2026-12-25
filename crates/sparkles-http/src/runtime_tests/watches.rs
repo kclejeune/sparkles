@@ -805,6 +805,8 @@ async fn a_classification_that_cannot_be_read_holds_the_commits_back() {
         ids.push(w["id"].as_str().unwrap().to_string());
     }
     let file = unreadable_classification(&s);
+    // one that was cut short holds the commits as one of a newer release does
+    std::fs::write(&file, b"SPKCLSF").unwrap();
     s.update("alice", "main", &label("urn:Dog", "Hound")).await;
     let dog = s.head();
     for _ in 0..2 {
@@ -852,6 +854,105 @@ async fn a_classification_that_stays_unreadable_leaves_an_unverified_match() {
     let m = s.matched("bob", &ids[0]).await;
     assert_eq!(commits(&m), vec![last, s.head()]);
     assert_eq!(m[1]["inferred"], true);
+}
+
+/// A hierarchy past its bound is dropped and leaves its names behind, so the follower
+/// starts again at each step, and the wait for a classification still ends.
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn the_wait_for_a_classification_ends_when_the_hierarchy_is_over_its_bound() {
+    const WAIT: Duration = Duration::from_secs(1);
+    let mut s = server();
+    s.f.set_hold(WAIT);
+    let many: String = (0..=sparkles_runtime::watches::MAX_GRAPH_EDGES)
+        .map(|i| format!("<urn:n{i}> <{RDFS}subClassOf> <urn:top> . "))
+        .collect();
+    s.update(
+        "alice",
+        "main",
+        &format!("INSERT DATA {{ GRAPH <{G}> {{ {many} }} }}"),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (entity, scope) in [("urn:Pet", "inferred"), ("urn:Dog", "entity")] {
+        let body = json!({"dataset": "ds", "graph": G, "entity": entity, "scope": scope});
+        let w = s.watch("bob", body).await;
+        ids.push(w["id"].as_str().unwrap().to_string());
+    }
+    unreadable_classification(&s);
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let dog = s.head();
+    assert!(s.matched("bob", &ids[1]).await.is_empty());
+    assert!(s.f.names() > 64, "the next step starts the follower again");
+    tokio::time::sleep(WAIT).await;
+    assert_eq!(commits(&s.matched("bob", &ids[1]).await), vec![dog]);
+    let m = s.matched("bob", &ids[0]).await;
+    assert_eq!(commits(&m), vec![dog]);
+    assert_eq!(m[0]["exact"], false);
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn an_asserted_match_is_not_exact_without_the_classification() {
+    let mut s = server();
+    s.f.set_hold(Duration::ZERO);
+    pets(&s).await;
+    let mut ids = Vec::new();
+    for scope in ["inferred", "subtree"] {
+        let body = json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": scope});
+        let w = s.watch("bob", body).await;
+        ids.push(w["id"].as_str().unwrap().to_string());
+    }
+    unreadable_classification(&s);
+    // Pet is the entity, and only the classification places Dog below it
+    let both = format!(
+        "INSERT DATA {{ GRAPH <{G}> {{ <urn:Pet> <{RDFS}label> \"Pet\" . <urn:Dog> <{RDFS}label> \"Dog\" }} }}"
+    );
+    s.update("alice", "main", &both).await;
+    for (id, exact) in ids.iter().zip([false, true]) {
+        let m = s.matched("bob", id).await;
+        assert_eq!(commits(&m), vec![s.head()]);
+        assert_eq!(m[0]["members"], json!(["urn:Pet"]));
+        assert_eq!(m[0]["exact"], exact);
+    }
+}
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn an_unverified_match_is_mailed_unless_every_commit_is_the_owners() {
+    let mut s = server();
+    s.f.set_hold(Duration::ZERO);
+    mailing(&s, 9).await;
+    pets(&s).await;
+    let body = json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": "inferred"});
+    let id = s.watch("bob", body).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    unreadable_classification(&s);
+    for l in ["Rock", "Stone"] {
+        s.update("bob", "main", &label("urn:Rock", l)).await;
+    }
+    let own = s.head();
+    let m = s.matched("bob", &id).await;
+    assert_eq!(commits(&m), vec![own]);
+    assert_eq!(
+        (&m[0]["own"], &m[0]["author"]),
+        (&json!(true), &json!("bob"))
+    );
+    assert!(s.st.watches.batches.waiting().is_empty());
+    // the last commit is bob's, and the one before it is not
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    s.update("bob", "main", &label("urn:Rock", "Pebble")).await;
+    let last = s.head();
+    let m = s.matched("bob", &id).await;
+    assert_eq!(commits(&m), vec![own, last]);
+    assert_eq!(m[1]["exact"], false);
+    assert!(m[1].get("own").is_none(), "{}", m[1]);
+    assert!(m[1].get("author").is_none(), "{}", m[1]);
+    let batch = s.st.watches.batches.waiting().pop().unwrap();
+    assert_eq!(batch.refs, vec![(id, last)]);
+    assert!(build(&s, &batch, Utc::now()).is_ok());
 }
 
 #[tokio::test]

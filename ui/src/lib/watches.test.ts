@@ -61,7 +61,8 @@ describe('watch helpers', () => {
     expect(w.matchText({ ...m, summary: true, count: 1500 })).toBe(
       '1500 changes under the watched entity',
     );
-    expect(w.matchText({ ...m, exact: false })).toContain('not listed');
+    expect(w.matchText({ ...m, count: 0, exact: false })).toContain('not listed');
+    expect(w.matchText({ ...m, members: ['urn:a'], exact: false })).toContain('may be more');
   });
 });
 

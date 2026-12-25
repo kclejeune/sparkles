@@ -17081,7 +17081,7 @@ export interface components {
             commit: number;
             /** @description How many watched IRIs the commit's changes named. */
             count: number;
-            /** @description `false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read, so it may or may not change the entity. */
+            /** @description `false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read. Without members it may or may not change what is watched, and with them it may change more. */
             exact: boolean;
             /** @description Some of the members are below the entity in the kept classification alone. */
             inferred?: boolean;

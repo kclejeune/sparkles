@@ -175,6 +175,8 @@ export function parseDepth(s: string): number | undefined | 'invalid' {
 
 /** What a match lists: its members, "N changes" for a summary, or that it is unverified. */
 export function matchText(m: WatchMatch): string {
+  if (!m.exact && m.count)
+    return `${m.count} found without the classification, which could not be read, so there may be more`;
   if (!m.exact)
     return 'Changes not listed (a bulk commit, a gap or an unread classification), so this may not touch it';
   if (m.summary) return `${m.count} changes under the watched entity`;

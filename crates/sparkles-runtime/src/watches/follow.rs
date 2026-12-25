@@ -27,8 +27,9 @@
 //! commit than those matched, and a commit is not matched again when a newer one is
 //! kept. Only an owner who reads the whole dataset sees it. A classification that is kept
 //! but cannot be read holds the branch at the commit, which is read again at the next
-//! step. After [`HOLD`] the other matches go on, and an inferred watch gets an unverified
-//! match in place of those it may have missed.
+//! step. After [`HOLD`] the other matches go on. A commit that matches an inferred watch
+//! without the classification is then marked as not exact, and the watch gets one
+//! unverified match in place of the other commits it may have missed.
 
 use super::http::{Sight, graph_term};
 use super::{MATCH_MEMBERS, MAX_GRAPH_EDGES, Match, Owner, Scope, Watch, now_text};
@@ -158,7 +159,7 @@ impl Followers {
             if f.bloated() {
                 // names of hierarchy nodes and watches that are gone: start again from
                 // the follower's cursor, reading the hierarchy there
-                *f = Follower::new(f.cursor);
+                *f = f.rebuilt();
             }
             if f.version != version {
                 f.sync(ws, version, cursor);
@@ -248,9 +249,18 @@ pub struct Out {
     pub cursor: u64,
     pub found: Vec<(String, Match)>,
     pub truncated: BTreeMap<String, bool>,
-    /// watch → the last commit it may have matched through a kept classification that
-    /// could not be read
-    unsure: BTreeMap<usize, u64>,
+    /// watch → the commits it may have matched through a kept classification that could
+    /// not be read
+    unsure: BTreeMap<usize, Unsure>,
+}
+
+/// Commits that one unverified match stands for.
+struct Unsure {
+    /// the last of them
+    last: u64,
+    /// who made all of them, `None` when they have several authors, so that the match is
+    /// the watch owner's own only when every commit is
+    author: Option<String>,
 }
 
 /// One watch as the follower reads it.
@@ -463,6 +473,15 @@ impl Follower {
             binding: Binding::default(),
             sub: None,
             unread: None,
+        }
+    }
+
+    /// A new follower at this one's cursor. A wait for a kept classification goes on
+    /// with it, since a hierarchy past [`MAX_GRAPH_EDGES`] starts it again at each step.
+    fn rebuilt(&self) -> Follower {
+        Follower {
+            unread: self.unread,
+            ..Follower::new(self.cursor)
         }
     }
 
@@ -849,10 +868,10 @@ impl Follower {
                 self.cursor = c.seq;
             }
         }
-        for (i, seq) in std::mem::take(&mut out.unsure) {
-            let (time, author) = meta(store, seq);
+        for (i, Unsure { last, author }) in std::mem::take(&mut out.unsure) {
+            let (time, _) = meta(store, last);
             // the owner of an inferred watch hides nothing
-            let m = unverified_match(&self.watches[i], seq, time, author, None);
+            let m = unverified_match(&self.watches[i], last, time, author, None);
             out.found.push((self.watches[i].id.clone(), m));
         }
         for w in &self.watches {
@@ -975,6 +994,8 @@ impl Follower {
             }
             self.probe(views, &named, bounds, &mut hits);
         }
+        // the inferred watches that this commit is not checked against in full
+        let mut unchecked: BTreeSet<usize> = BTreeSet::new();
         for view in &views.list {
             if !views.unread.contains(&view.graph)
                 || !changes
@@ -983,17 +1004,22 @@ impl Follower {
             {
                 continue;
             }
-            for i in &view.inferred {
-                if !hits.contains_key(i) {
-                    out.unsure.insert(*i, c.seq);
-                }
-            }
+            unchecked.extend(&view.inferred);
         }
-        if hits.is_empty() {
+        if hits.is_empty() && unchecked.is_empty() {
             return true;
         }
         let (time, author) = meta(store, c.seq);
-        let exact = true;
+        for &i in unchecked.iter().filter(|i| !hits.contains_key(i)) {
+            let u = out.unsure.entry(i).or_insert_with(|| Unsure {
+                last: c.seq,
+                author: author.clone(),
+            });
+            u.last = c.seq;
+            if u.author != author {
+                u.author = None;
+            }
+        }
         let mut hits: Vec<_> = hits.into_iter().collect();
         hits.sort_by_key(|(i, _)| *i);
         for (i, hit) in hits {
@@ -1023,7 +1049,8 @@ impl Follower {
                     count,
                     summary,
                     partial,
-                    exact,
+                    // the classification may place more of the commit's names below it
+                    exact: !unchecked.contains(&i),
                     inferred,
                     view: views.list[v].sight.view.clone(),
                 },

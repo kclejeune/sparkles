@@ -47,7 +47,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"count": int() => "How many watched IRIs the commit's changes named.",
         "summary": boolean() => "The commit named more IRIs than the `largeCommit` bound, so it is one entry without members.",
         "partial": boolean() => "An ancestor walk stopped at the `maxAncestors` bound, so members may be missing.",
-        *"exact": boolean() => "`false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read, so it may or may not change the entity.",
+        *"exact": boolean() => "`false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read. Without members it may or may not change what is watched, and with them it may change more.",
         "own": boolean() => "The caller made the commit.",
         "inferred": boolean() => "Some of the members are below the entity in the kept classification alone.",
         *"unread": boolean(),

@@ -202,7 +202,9 @@
                             {#if m.author}<span class="small">{m.author}</span>{/if}
                             {#if m.own}<span class="badge">yours</span>{/if}
                             {#if m.unread}<span class="badge unread">new</span>{/if}
-                            {#if !m.exact}<span class="badge">unverified</span>{/if}
+                            {#if !m.exact}<span class="badge"
+                                >{m.count ? 'incomplete' : 'unverified'}</span
+                              >{/if}
                             {#if m.inferred}<span
                                 class="badge"
                                 title="Some of these are below the entity in the kept classification alone"

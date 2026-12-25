@@ -18960,23 +18960,25 @@ from which the entity is reachable upward through `rdfs:subClassOf`,
 asserted hierarchy before or after the commit. A class moved into or out of the subtree
 therefore matches, and so does one deleted from it. Imports are not followed.
 
-An `inferred` watch follows the asserted subtree together with the
-[kept classification](#reading-a-kept-classification) of an ontology whose requested
-graphs include the watched one, so a class or property that a reasoner placed below the
-entity also matches. Equivalent names are at the same level, an unsatisfiable class is below nothing,
-and a match that needed the classification has `inferred: true`. The newest kept result
-in memory is used, whichever commit it classified. After a restart a result is read from
-disk when it classified the watched graph alone, with or without its imports. Without a
-result the watch follows the asserted subtree. A result that is kept and cannot be read,
-for example because its memory is refused or a newer release wrote it, holds back every
-match of the branch for up to 60 seconds while the read is tried again. After that the
-other matches go on, and the `inferred` watch gets one match with `exact: false` for the
-commits it could not check. Each commit is matched once, against the
-result kept at that time, so a commit that makes a reasoner place a class below the
-entity matches only when it also names a class that is already there. The scope needs
-access to every graph of the dataset without triple protections. An owner who loses that
-access is matched on the asserted subtree only, and the matches with `inferred` are
-withheld.
+An `inferred` watch follows the asserted subtree together with the [kept
+classification](#reading-a-kept-classification) of an ontology whose requested graphs
+include the watched one, so a class or property that a reasoner placed below the entity
+also matches. Equivalent names are at the same level, an unsatisfiable class is below
+nothing, and a match that needed the classification has `inferred: true`. The newest kept
+result in memory is used, whichever commit it classified. After a restart a result is read
+from disk when it classified the watched graph alone, with or without its imports. Without
+a result the watch follows the asserted subtree. A result that is kept and cannot be read,
+for example because its memory is refused, its file is corrupt or a newer release wrote
+it, holds back every match of the branch for up to 60 seconds while the read is tried
+again. After that the other matches go on. A commit that matches the `inferred` watch by
+the asserted subtree then has `exact: false`, since it may name more members, and the
+other commits that the watch could not check get one match with `exact: false`. That match
+names the last of them, and it has an `author` only when one author made them all, so a
+commit by someone else among them is mailed. Each commit is matched once, against the
+result kept at that time, so a commit that makes a reasoner place a class below the entity
+matches only when it also names a class that is already there. The scope needs access to
+every graph of the dataset without triple protections. An owner who loses that access is
+matched on the asserted subtree only, and the matches with `inferred` are withheld.
 
 A watch matches only the changes that its owner's triple protections show. A hidden change
 does not match, and a hidden hierarchy triple does not extend a subtree. The protections
@@ -18987,14 +18989,15 @@ Other matches are withheld, since they may tell of a hidden change.
 
 A match has `commit`, `time`, `author`, `members` (at most 20 of the IRIs the commit
 named, in IRI order), `count`, `exact`, and `own` when the caller made the commit. A
-commit that names more members of one watch than the `largeCommit` bound is one entry
-with `summary: true` and no members. `partial` says that an ancestor walk stopped at the
+commit that names more members of one watch than the `largeCommit` bound is one entry with
+`summary: true` and no members. `partial` says that an ancestor walk stopped at the
 `maxAncestors` bound. `exact: false` marks a commit whose changes were not listed, such as
 a bulk load, a stretch of history that is no longer readable, or commits of an `inferred`
-watch whose kept classification could not be read, which may or may not change the entity. A watch keeps its 200 newest matches and then shows `overflow`. A
-graph with more than 2,000,000 hierarchy edges is not followed, and its subtree watches
-show `truncated` and match only the entity and, for an `inferred` watch, what the kept
-classification places below it.
+watch whose kept classification could not be read. Without members it may or may not
+change what is watched, and with them it may change more. A watch keeps its 200 newest
+matches and then shows `overflow`. A graph with more than 2,000,000 hierarchy edges is not
+followed, and its subtree watches show `truncated` and match only the entity and, for an
+`inferred` watch, what the kept classification places below it.
 
 The bounds are the `watches` member of the `notifications` kind: `maxAncestors`
 (default 10,000), `largeCommit` (default 1,000), `identityMaxAgeDays` (default 30) and

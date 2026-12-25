@@ -42,7 +42,11 @@ pub const MAX_WATCHES: usize = 20_000;
 /// The most matched commits a watch keeps; older ones are dropped and `overflow` set.
 pub const MAX_MATCHES: usize = 200;
 /// The most hierarchy edges kept for one watched graph.
-pub const MAX_GRAPH_EDGES: usize = 2_000_000;
+pub const MAX_GRAPH_EDGES: usize = if cfg!(any(test, feature = "failpoints")) {
+    4096
+} else {
+    2_000_000
+};
 /// The members a match lists.
 pub const MATCH_MEMBERS: usize = 20;
 /// How long a cursor that moved without a match may wait before it is saved.
@@ -236,10 +240,12 @@ pub struct Match {
     /// members
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
-    /// `false` when the commit's changes were not listed (a bulk commit or a gap), so
-    /// it may or may not change the entity
+    /// `false` when the commit's changes were not listed (a bulk commit or a gap) or the
+    /// kept classification of an inferred watch was not read. Without members the commit
+    /// may or may not change what is watched, and with them there may be more.
     pub exact: bool,
-    /// made by the watch's owner
+    /// made by the watch's owner, as is every commit an unread classification left
+    /// unchecked that the match stands for
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// some of the members are below the entity in the kept classification alone, so the
