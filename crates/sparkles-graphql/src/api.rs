@@ -183,6 +183,21 @@ pub fn sdl(m: &Mapping, mutations: bool) -> String {
             );
             let args = field_args(m, f);
             let _ = writeln!(out, "  {}{args}: {}", f.name, f.ty);
+            if let Target::Object(o) = &f.target
+                && m.has_connection(t, f)
+            {
+                desc(
+                    &mut out,
+                    "  ",
+                    Some(&format!("The values of {} as pages with cursors.", f.name)),
+                );
+                let _ = writeln!(
+                    out,
+                    "  {}Connection({}): {o}Connection!",
+                    f.name,
+                    connection_args(o)
+                );
+            }
         }
         out.push_str("}\n\n");
         let n = &t.name;
@@ -205,7 +220,7 @@ pub fn sdl(m: &Mapping, mutations: bool) -> String {
         out.push_str("}\n\n");
         let _ = writeln!(
             out,
-            "type {n}Connection {{\n  edges: [{n}Edge!]!\n  nodes: [{n}!]!\n  pageInfo: PageInfo!\n  \"The number of members that match the filter\"\n  totalCount: Int!\n}}\n\ntype {n}Edge {{\n  cursor: String!\n  node: {n}!\n}}\n"
+            "type {n}Connection {{\n  edges: [{n}Edge!]!\n  nodes: [{n}!]!\n  pageInfo: PageInfo!\n  \"The number of nodes that match the filter\"\n  totalCount: Int!\n}}\n\ntype {n}Edge {{\n  cursor: String!\n  node: {n}!\n}}\n"
         );
     }
     desc(&mut out, "", m.query_description.as_deref());
@@ -219,8 +234,9 @@ pub fn sdl(m: &Mapping, mutations: bool) -> String {
                 r.ty.clone().unwrap_or_else(|| t.clone())
             ),
             RootKind::Connection(t) => format!(
-                "{}(filter: {t}Filter, orderBy: [{t}OrderBy!], first: Int, after: String, last: Int, before: String, offset: Int): {}",
+                "{}({}): {}",
                 r.name,
+                connection_args(t),
                 r.ty.clone().unwrap_or_else(|| format!("{t}Connection!"))
             ),
             RootKind::List(t) => format!(
@@ -329,6 +345,13 @@ fn mutation_sdl(m: &Mapping, used: &BTreeSet<Scalar>, out: &mut String) {
         out,
         "\n\"The changes of one request run in order and are committed together, or not at all.\"\ntype Mutation {{\n{roots}}}"
     );
+}
+
+/// The arguments of a connection of `t`.
+fn connection_args(t: &str) -> String {
+    format!(
+        "filter: {t}Filter, orderBy: [{t}OrderBy!], first: Int, after: String, last: Int, before: String, offset: Int"
+    )
 }
 
 fn field_args(m: &Mapping, f: &FieldMap) -> String {

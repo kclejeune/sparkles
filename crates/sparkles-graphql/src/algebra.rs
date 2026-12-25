@@ -4,7 +4,7 @@
 
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, Mapping, Target};
-use crate::plan::{Group, GroupKind, OrderKey};
+use crate::plan::{Group, GroupKind, OrderKey, Span, ValueField};
 use crate::scalars::{RDF_TYPE, RDFS_SUBCLASS_OF, Scalar, id_growth, input_term};
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use serde_json::Value as J;
@@ -14,6 +14,8 @@ use spargebra::algebra::{
     OrderExpression, PropertyPathExpression,
 };
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
+use sparkles_core::sparql::output::OwnedTerm;
+use sparkles_core::sparql::seed::Seed;
 
 pub fn var(s: &str) -> Variable {
     Variable::new_unchecked(s)
@@ -506,18 +508,73 @@ pub fn seed(
     out
 }
 
-fn order_exprs(keys: &[OrderKey], cols: &[Option<Variable>], n: &Variable) -> Vec<OrderExpression> {
+/// The parent nodes of a group.
+#[derive(Clone, Copy)]
+pub enum Parents<'a> {
+    /// written in the query
+    Terms(&'a [OwnedTerm]),
+    /// by id, as the query's [`Seed`] for `?p`
+    Seeded,
+}
+
+impl Parents<'_> {
+    fn pattern(self, p: &Variable, bindings: &mut Vec<(String, Term)>) -> P {
+        match self {
+            Parents::Terms(ids) => {
+                let ids: Vec<&Term> = ids.iter().map(OwnedTerm::as_term).collect();
+                seed(p, &ids, bindings)
+            }
+            Parents::Seeded => Seed::placeholder(p.clone()),
+        }
+    }
+}
+
+/// What the engine does with a request's queries.
+#[derive(Clone, Copy, Debug)]
+pub struct Mode {
+    /// the window of each parent's list is part of the query; otherwise the query reads
+    /// the whole lists
+    pub windows: bool,
+    /// a triple pattern may repeat a solution, as RDFS on read does for a statement that
+    /// follows from two others
+    pub repeats: bool,
+}
+
+fn direction(desc: bool, e: E) -> OrderExpression {
+    if desc {
+        OrderExpression::Desc(e)
+    } else {
+        OrderExpression::Asc(e)
+    }
+}
+
+/// The keys of an order, or with `reverse` those of the opposite order.
+fn order_exprs(
+    keys: &[OrderKey],
+    cols: &[Option<Variable>],
+    n: &Variable,
+    reverse: bool,
+) -> Vec<OrderExpression> {
     keys.iter()
         .zip(cols)
         .map(|(k, c)| {
             let e = E::Variable(c.clone().unwrap_or_else(|| n.clone()));
-            if k.desc {
-                OrderExpression::Desc(e)
-            } else {
-                OrderExpression::Asc(e)
-            }
+            direction(k.desc != reverse, e)
         })
         .collect()
+}
+
+/// How the nodes of a pattern are listed.
+#[derive(Clone, Copy, Default)]
+struct Listing<'a> {
+    /// the variable of the parent node, whose list each node belongs to
+    parent: Option<&'a Variable>,
+    /// the page read of the whole result
+    slice: Option<(usize, Option<usize>)>,
+    /// the page is read from the end of the order
+    reverse: bool,
+    /// the pattern has one solution per node (and parent)
+    distinct: bool,
 }
 
 /// The ordered (and, for a page, sliced) nodes of `base`: `?n` alone, or with `?p` for
@@ -527,10 +584,15 @@ fn ordered(
     base: P,
     keys: &[OrderKey],
     n: &Variable,
-    parent: Option<&Variable>,
-    slice: Option<(usize, Option<usize>)>,
+    listing: Listing<'_>,
     fresh: &mut Fresh,
 ) -> (P, Vec<Option<Variable>>) {
+    let Listing {
+        parent,
+        slice,
+        reverse,
+        distinct,
+    } = listing;
     let mut group_vars: Vec<Variable> = parent.into_iter().cloned().collect();
     group_vars.push(n.clone());
     let mut cols = Vec::new();
@@ -561,7 +623,16 @@ fn ordered(
     }
     let mut out_vars = group_vars.clone();
     out_vars.extend(cols.iter().flatten().cloned());
-    let grouped = if aggs.is_empty() {
+    let grouped = if aggs.is_empty() && distinct {
+        inner
+    } else if aggs.is_empty() && parent.is_some() && slice.is_some() {
+        // the batched window reads groups, not DISTINCT
+        P::Group {
+            inner: Box::new(inner),
+            variables: group_vars.clone(),
+            aggregates: aggs,
+        }
+    } else if aggs.is_empty() {
         P::Distinct {
             inner: Box::new(P::Project {
                 inner: Box::new(inner),
@@ -576,10 +647,11 @@ fn ordered(
         }
     };
     let mut order = Vec::new();
-    if let Some(p) = parent {
+    // a window lists one parent's nodes
+    if let (Some(p), None) = (parent, slice) {
         order.push(OrderExpression::Asc(E::Variable(p.clone())));
     }
-    order.extend(order_exprs(keys, &cols, n));
+    order.extend(order_exprs(keys, &cols, n, reverse));
     let mut p = P::Project {
         inner: Box::new(P::OrderBy {
             inner: Box::new(grouped),
@@ -728,13 +800,30 @@ pub fn triples_of(graph: &NamedNode, id: &Term, incoming: bool) -> NodeRead {
     }
 }
 
-/// The query of a group that yields nodes (lookup, node, collection, child). `ids` are
-/// the parent nodes of a child group; `slice` the page of a collection.
+fn lateral(left: P, right: P) -> P {
+    P::Lateral {
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+fn edge(pred: &NamedNode, inverse: bool, p: &Variable, n: &Variable) -> P {
+    if inverse {
+        bgp(vec![tp(n.clone(), pred, p.clone())])
+    } else {
+        bgp(vec![tp(p.clone(), pred, n.clone())])
+    }
+}
+
+/// The query of a group that yields nodes (lookup, node, collection, child). `parents`
+/// are the parent nodes of a child group, and `span` the page of a collection or of each
+/// parent's list.
 pub fn node_query(
     m: &Mapping,
     g: &Group,
-    ids: &[impl std::borrow::Borrow<Term>],
-    slice: Option<(usize, Option<usize>)>,
+    parents: Parents<'_>,
+    span: Option<&Span>,
+    mode: Mode,
 ) -> Result<Built, GqlError> {
     let n = var("n");
     let p = var("p");
@@ -743,10 +832,7 @@ pub fn node_query(
     let (page, order_cols, keys, parent): (P, Vec<Option<Variable>>, Vec<OrderKey>, bool) =
         match &g.kind {
             GroupKind::Lookup { ty, id } => {
-                let base = match id {
-                    Term::BlankNode(_) => seed(&n, std::slice::from_ref(id), &mut bindings),
-                    _ => seed(&n, std::slice::from_ref(id), &mut bindings),
-                };
+                let base = seed(&n, std::slice::from_ref(id), &mut bindings);
                 let mem = members(m, ty, &n, &mut fresh);
                 (filter(base, exists(mem)), Vec::new(), Vec::new(), false)
             }
@@ -763,7 +849,12 @@ pub fn node_query(
             } => {
                 let base = members(m, ty, &n, &mut fresh);
                 let base = with_filter(m, base, ty, flt.as_ref(), &n, &mut fresh)?;
-                let (pg, cols) = ordered(base, order, &n, None, slice, &mut fresh);
+                let listing = Listing {
+                    slice: span.map(Span::slice),
+                    reverse: span.is_some_and(|s| s.from_end),
+                    ..Default::default()
+                };
+                let (pg, cols) = ordered(base, order, &n, listing, &mut fresh);
                 (pg, cols, order.clone(), false)
             }
             GroupKind::Child {
@@ -771,21 +862,33 @@ pub fn node_query(
                 inverse,
                 filter: flt,
                 order,
+                ..
             } => {
-                let s = seed(&p, ids, &mut bindings);
-                let edge = if *inverse {
-                    bgp(vec![tp(n.clone(), pred, p.clone())])
-                } else {
-                    bgp(vec![tp(p.clone(), pred, n.clone())])
+                let s = parents.pattern(&p, &mut bindings);
+                let edge = edge(pred, *inverse, &p, &n);
+                let window = span.filter(|_| mode.windows);
+                let mut base = match window {
+                    Some(_) => edge,
+                    None => join(s.clone(), edge),
                 };
-                let mut base = join(s, edge);
                 if let Some((ty, f)) = flt {
                     base = with_filter(m, base, ty, Some(f), &n, &mut fresh)?;
                 }
-                let (pg, cols) = ordered(base, order, &n, Some(&p), None, &mut fresh);
+                let listing = Listing {
+                    parent: Some(&p),
+                    slice: window.map(Span::slice),
+                    reverse: window.is_some_and(|s| s.from_end),
+                    distinct: window.is_some() && flt.is_none() && !mode.repeats,
+                };
+                let (pg, cols) = ordered(base, order, &n, listing, &mut fresh);
+                // the page of each parent's list, which the engine reads in one pass
+                let pg = match window {
+                    Some(_) => lateral(s, pg),
+                    None => pg,
+                };
                 (pg, cols, order.clone(), true)
             }
-            GroupKind::Count { .. } | GroupKind::Values => {
+            GroupKind::Count { .. } | GroupKind::ChildCount { .. } | GroupKind::Values => {
                 return Err(GqlError::new(Code::Internal, "not a node group"));
             }
         };
@@ -820,7 +923,7 @@ pub fn node_query(
         order.push(OrderExpression::Asc(E::Variable(p.clone())));
     }
     if has_order {
-        order.extend(order_exprs(&keys, &order_cols, &n));
+        order.extend(order_exprs(&keys, &order_cols, &n, false));
     }
     let mut body = pat;
     if !order.is_empty() {
@@ -840,19 +943,65 @@ pub fn node_query(
     })
 }
 
+/// The total order of a node's values: SPARQL's, then the lexical form, the language and
+/// the datatype, so that the values a window leaves out do not depend on the plan.
+fn value_order(v: &Variable, desc: bool) -> Vec<OrderExpression> {
+    let x = || E::Variable(v.clone());
+    [
+        x(),
+        call(Function::Str, vec![x()]),
+        call(Function::Lang, vec![x()]),
+        call(Function::Datatype, vec![x()]),
+    ]
+    .into_iter()
+    .map(|e| direction(desc, e))
+    .collect()
+}
+
 /// The values group of a node group: one `UNION` branch per field, tagged with its
-/// number.
+/// number, with the first values of each node where a field has a limit.
 pub fn values_query(
-    vfields: &[NamedNode],
-    ids: &[impl std::borrow::Borrow<Term>],
+    vfields: &[ValueField],
+    parents: Parents<'_>,
+    mode: Mode,
 ) -> (Query, Vec<(String, Term)>) {
     let (p, f, v) = (var("p"), var("f"), var("v"));
     let mut bindings = Vec::new();
-    let s = seed(&p, ids, &mut bindings);
+    let s = parents.pattern(&p, &mut bindings);
     let mut branches: Option<P> = None;
-    for (i, pr) in vfields.iter().enumerate() {
+    for (i, field) in vfields.iter().enumerate() {
+        let values = bgp(vec![tp(p.clone(), &field.pred, v.clone())]);
+        let inner = match field.limit.filter(|_| mode.windows) {
+            None => join(s.clone(), values),
+            Some(limit) => {
+                let pair = vec![p.clone(), v.clone()];
+                let values = if mode.repeats {
+                    P::Group {
+                        inner: Box::new(values),
+                        variables: pair.clone(),
+                        aggregates: Vec::new(),
+                    }
+                } else {
+                    values
+                };
+                lateral(
+                    s.clone(),
+                    P::Slice {
+                        inner: Box::new(P::Project {
+                            inner: Box::new(P::OrderBy {
+                                inner: Box::new(values),
+                                expression: value_order(&v, field.desc),
+                            }),
+                            variables: pair,
+                        }),
+                        start: 0,
+                        length: Some(usize::try_from(limit).unwrap_or(usize::MAX)),
+                    },
+                )
+            }
+        };
         let b = P::Extend {
-            inner: Box::new(bgp(vec![tp(p.clone(), pr, v.clone())])),
+            inner: Box::new(inner),
             variable: f.clone(),
             expression: E::Literal(Literal::from(i as i64)),
         };
@@ -864,16 +1013,17 @@ pub fn values_query(
             },
         });
     }
-    let body = join(s, branches.unwrap_or_else(|| bgp(Vec::new())));
+    let body = branches.unwrap_or(s);
+    let mut order = vec![
+        OrderExpression::Asc(E::Variable(p.clone())),
+        OrderExpression::Asc(E::Variable(f.clone())),
+    ];
+    order.extend(value_order(&v, false));
     let q = select(P::Distinct {
         inner: Box::new(P::Project {
             inner: Box::new(P::OrderBy {
                 inner: Box::new(body),
-                expression: vec![
-                    OrderExpression::Asc(E::Variable(p.clone())),
-                    OrderExpression::Asc(E::Variable(f.clone())),
-                    OrderExpression::Asc(E::Variable(v.clone())),
-                ],
+                expression: order,
             }),
             variables: vec![p, f, v],
         }),
@@ -887,11 +1037,38 @@ pub fn count_query(m: &Mapping, ty: &str, flt: Option<&J>) -> Result<Query, GqlE
     let mut fresh = Fresh::default();
     let base = members(m, ty, &n, &mut fresh);
     let base = with_filter(m, base, ty, flt, &n, &mut fresh)?;
+    Ok(count(base, Vec::new(), n))
+}
+
+/// `totalCount` of a nested connection: per parent `?p`, the distinct nodes that match
+/// the filter. A parent without any has no row.
+pub fn child_count_query(
+    m: &Mapping,
+    pred: &NamedNode,
+    inverse: bool,
+    flt: Option<&(String, J)>,
+    parents: Parents<'_>,
+) -> Result<(Query, Vec<(String, Term)>), GqlError> {
+    let (p, n) = (var("p"), var("n"));
+    let mut fresh = Fresh::default();
+    let mut bindings = Vec::new();
+    let s = parents.pattern(&p, &mut bindings);
+    let mut base = join(s, edge(pred, inverse, &p, &n));
+    if let Some((ty, f)) = flt {
+        base = with_filter(m, base, ty, Some(f), &n, &mut fresh)?;
+    }
+    Ok((count(base, vec![p], n), bindings))
+}
+
+/// The distinct `n` of `base` per value of `by`, as `?c`.
+fn count(base: P, by: Vec<Variable>, n: Variable) -> Query {
     let c = var("c");
-    Ok(select(P::Project {
+    let mut variables = by.clone();
+    variables.push(c.clone());
+    select(P::Project {
         inner: Box::new(P::Group {
             inner: Box::new(base),
-            variables: Vec::new(),
+            variables: by,
             aggregates: vec![(
                 c.clone(),
                 AggregateExpression::FunctionCall {
@@ -901,8 +1078,8 @@ pub fn count_query(m: &Mapping, ty: &str, flt: Option<&J>) -> Result<Query, GqlE
                 },
             )],
         }),
-        variables: vec![c],
-    }))
+        variables,
+    })
 }
 
 /// Refuse a filter that does not compile, before any group runs. A group without parents

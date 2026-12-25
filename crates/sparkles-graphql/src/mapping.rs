@@ -216,6 +216,35 @@ impl Mapping {
         Vec::new()
     }
 
+    /// The list field whose connection a type also offers under `name`
+    /// (`knowsConnection` for `knows`): a list of a mapped type, unless the SDL gives the
+    /// name to a field of its own.
+    pub fn connection_field<'a>(&'a self, t: &'a TypeMap, name: &str) -> Option<&'a FieldMap> {
+        let f = t.field(name.strip_suffix(CONNECTION)?)?;
+        self.has_connection(t, f).then_some(f)
+    }
+
+    /// Whether `t` offers the list field `f` as a connection too. An interface offers it
+    /// only when each of its implementations does with the same target, since a
+    /// connection type has no subtypes.
+    pub fn has_connection(&self, t: &TypeMap, f: &FieldMap) -> bool {
+        let Target::Object(target) = &f.target else {
+            return false;
+        };
+        f.list
+            && self.ty(target).is_some()
+            && t.field(&format!("{}{CONNECTION}", f.name)).is_none()
+            && (!t.interface
+                || self
+                    .types
+                    .iter()
+                    .filter(|x| x.name != t.name && self.implements(&x.name, &t.name))
+                    .all(|x| {
+                        x.field(&f.name)
+                            .is_some_and(|g| g.target == f.target && self.has_connection(x, g))
+                    }))
+    }
+
     fn implements(&self, ty: &str, iface: &str) -> bool {
         let Some(t) = self.ty(ty) else { return false };
         t.implements
@@ -223,6 +252,9 @@ impl Mapping {
             .any(|i| i == iface || self.implements(i, iface))
     }
 }
+
+/// The suffix of a list field's connection.
+pub const CONNECTION: &str = "Connection";
 
 /// Whether a write-time guard backs a non-null field: the class of the type, the
 /// field's predicate and whether it is read inverted.

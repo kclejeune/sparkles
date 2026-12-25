@@ -671,6 +671,42 @@ fn create_update_delete() {
     assert_eq!(o["population"], "3000000000");
 }
 
+/// A mutation's nested connection is read from the commit it makes, where the cursors of
+/// an earlier commit mean nothing. Those are refused before anything is written.
+#[test]
+fn mutations_answer_nested_connections_without_cursors() {
+    let (c, s) = (writable(SDL), store());
+    let b = change(
+        &c,
+        &s,
+        r#"mutation { updatePerson(id: "ex:p1", input: { age: 32 }) {
+             age knowsConnection(first: 1) { totalCount edges { cursor node { name } } pageInfo { hasNextPage } } } }"#,
+    );
+    let conn = &data(&b)["updatePerson"]["knowsConnection"];
+    assert_eq!(conn["totalCount"], 2, "{b:#}");
+    assert_eq!(conn["edges"][0]["node"]["name"], "Bob");
+    assert_eq!(conn["pageInfo"]["hasNextPage"], true);
+    let at = conn["edges"][0]["cursor"].as_str().unwrap();
+    // a query goes on from the commit of the mutation
+    let b = run(
+        &c,
+        &s,
+        &format!(
+            r#"{{ person(id: "ex:p1") {{ knowsConnection(first: 1, after: "{at}") {{ nodes {{ name }} }} }} }}"#
+        ),
+    );
+    assert_eq!(
+        data(&b)["person"]["knowsConnection"]["nodes"],
+        json!([{ "name": "Cy" }])
+    );
+    for arg in ["first: 1, after", "last: 1, before"] {
+        let q = format!(
+            r#"mutation {{ updatePerson(id: "ex:p1", input: {{ age: 33 }}) {{ knowsConnection({arg}: "{at}") {{ nodes {{ name }} }} }} }}"#
+        );
+        assert_eq!(refused(&c, &s, &q), ["CURSOR_INVALID"], "{arg}");
+    }
+}
+
 #[test]
 fn mutations_of_a_request_are_one_write() {
     let (c, s) = (writable(SDL), store());
@@ -1423,4 +1459,237 @@ fn engine_failures_are_redacted() {
     let e = GqlError::from_engine(Error::invalid("the pattern is wrong"));
     assert_eq!(e.code, Code::BadUserInput);
     assert_eq!(e.message, "the pattern is wrong");
+}
+
+/// `parents` people who each know `known` others.
+fn crowd(parents: usize, known: usize) -> Store {
+    let mut ttl = String::from("@prefix ex: <http://example.org/> .\n");
+    for i in 0..parents {
+        ttl.push_str(&format!(
+            "ex:c{i:04} a ex:Person ; ex:name \"C{i}\" ; ex:age {} .\n",
+            i % 50
+        ));
+        for k in 1..=known {
+            ttl.push_str(&format!(
+                "ex:c{i:04} ex:knows ex:c{:04} .\n",
+                (i + k) % parents
+            ));
+        }
+    }
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        ttl.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s
+}
+
+/// The rows each fetch group of kind `kind` returned.
+fn rows_of(b: &J, kind: &str) -> Vec<u64> {
+    b["extensions"]["sparkles"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["kind"] == kind)
+        .map(|g| g["rows"].as_u64().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_child_group_reads_a_window_per_parent() {
+    let c = compiled(SDL);
+    let s = crowd(1000, 40);
+    let b = run(
+        &c,
+        &s,
+        "{ allPerson(first: 1000) { nodes { name knows(first: 10) { name } } } }",
+    );
+    let nodes = data(&b)["allPerson"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1000);
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n["knows"].as_array().unwrap().len() == 10)
+    );
+    // the 40,000 edges are not rows of the group
+    assert_eq!(rows_of(&b, "child"), [10_000]);
+    // a connection reads one row more per parent for hasNextPage, and one count
+    let b = run(
+        &c,
+        &s,
+        "{ allPerson(first: 100) { nodes { knowsConnection(first: 2, orderBy: [AGE_DESC]) { totalCount nodes { age } pageInfo { hasNextPage } } } } }",
+    );
+    let one = &data(&b)["allPerson"]["nodes"][0]["knowsConnection"];
+    assert_eq!(one["totalCount"], 40);
+    assert_eq!(one["nodes"], json!([{"age": 40}, {"age": 39}]));
+    assert_eq!(one["pageInfo"]["hasNextPage"], true);
+    assert_eq!(rows_of(&b, "child"), [300]);
+}
+
+#[test]
+fn nested_groups_stay_under_the_budgets() {
+    let c = compiled(SDL);
+    let s = crowd(300, 40);
+    let q = "{ allPerson(first: 300) { nodes { knowsConnection(first: 5) { totalCount nodes { name } } } } }";
+    let with = |query: sparkles_core::sparql::QueryOptions| {
+        execute_on(
+            &c,
+            s.snapshot(),
+            &Request {
+                query: q.into(),
+                ..Default::default()
+            },
+            &Options {
+                query,
+                ..Default::default()
+            },
+        )
+        .body
+    };
+    data(&with(Default::default()));
+    for (budget, query) in [
+        (
+            "rows-produced",
+            sparkles_core::sparql::QueryOptions {
+                max_rows_produced: Some(400),
+                ..Default::default()
+            },
+        ),
+        (
+            "memory",
+            sparkles_core::sparql::QueryOptions {
+                max_memory_bytes: Some(4096),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let b = with(query);
+        assert_eq!(codes(&b), ["BUDGET_EXCEEDED"], "{b:#}");
+        assert_eq!(b["errors"][0]["extensions"]["budget"], budget, "{b:#}");
+    }
+}
+
+#[test]
+fn nested_cursors_belong_to_a_parent_and_a_field() {
+    let c = compiled(SDL);
+    let s = store();
+    let b = run(
+        &c,
+        &s,
+        r#"{ person(id: "ex:p1") { knowsConnection(first: 1) { edges { cursor node { name } } pageInfo { hasNextPage } } } }"#,
+    );
+    let conn = &data(&b)["person"]["knowsConnection"];
+    assert_eq!(conn["edges"][0]["node"]["name"], "Bob");
+    let at = conn["edges"][0]["cursor"].as_str().unwrap().to_string();
+    let next = |id: &str, field: &str| {
+        run(
+            &c,
+            &s,
+            &format!(
+                "{{ person(id: \"{id}\") {{ {field}(first: 1, after: \"{at}\") {{ nodes {{ name }} }} }} }}"
+            ),
+        )
+    };
+    assert_eq!(
+        data(&next("ex:p1", "knowsConnection"))["person"]["knowsConnection"]["nodes"],
+        json!([{ "name": "Cy" }])
+    );
+    assert_eq!(codes(&next("ex:p2", "knowsConnection")), ["CURSOR_INVALID"]);
+    assert_eq!(
+        codes(&next("ex:p1", "knownByConnection")),
+        ["CURSOR_INVALID"]
+    );
+    // a parent without values has an empty connection
+    let b = run(
+        &c,
+        &s,
+        r#"{ org(id: "ex:o1") { name } person(id: "ex:p2") { knownByConnection(filter: {age: {gt: 90}}) { totalCount nodes { id } pageInfo { hasNextPage hasPreviousPage startCursor } } } }"#,
+    );
+    assert_eq!(
+        data(&b)["person"]["knownByConnection"],
+        json!({ "totalCount": 0, "nodes": [], "pageInfo": { "hasNextPage": false, "hasPreviousPage": false, "startCursor": null } })
+    );
+}
+
+/// Blank nodes are parents and values like IRIs, which the seed carries as ids.
+#[test]
+fn blank_nodes_have_nested_connections() {
+    let c = compiled(SDL);
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        br#"@prefix ex: <http://example.org/> .
+_:a a ex:Person ; ex:name "A" ; ex:knows _:b , ex:c .
+_:b a ex:Person ; ex:name "B" ; ex:knows _:a .
+ex:c a ex:Person ; ex:name "C" ."#
+            .to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let b = run(
+        &c,
+        &s,
+        "{ allPerson(orderBy: [NAME_ASC]) { nodes { name knowsConnection(orderBy: [NAME_ASC], first: 1) { totalCount nodes { name knows { name } } } } } }",
+    );
+    assert_eq!(
+        data(&b)["allPerson"]["nodes"],
+        json!([
+            { "name": "A", "knowsConnection": { "totalCount": 2, "nodes": [{ "name": "B", "knows": [{ "name": "A" }] }] } },
+            { "name": "B", "knowsConnection": { "totalCount": 1, "nodes": [{ "name": "A", "knows": [{ "name": "B" }, { "name": "C" }] }] } },
+            { "name": "C", "knowsConnection": { "totalCount": 0, "nodes": [] } },
+        ]),
+        "{b:#}"
+    );
+}
+
+/// RDFS on read derives a statement once per rule, and a window counts it once.
+#[test]
+fn windows_count_a_derived_edge_once() {
+    use sparkles_core::sparql::rdfs::RdfsOnRead;
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        br#"@prefix ex: <http://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:likes rdfs:subPropertyOf ex:knows .
+ex:a a ex:Person ; ex:likes ex:b, ex:c ; ex:knows ex:b, ex:c, ex:d .
+ex:b a ex:Person ; ex:name "B" . ex:c a ex:Person ; ex:name "C" . ex:d a ex:Person ; ex:name "D" ."#
+            .to_vec(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let c = compiled(SDL);
+    let r = execute_on(
+        &c,
+        s.snapshot(),
+        &Request {
+            query: r#"{ person(id: "ex:a") {
+                 knows(first: 2) { name }
+                 knowsConnection(first: 2, offset: 1) { totalCount nodes { name } pageInfo { hasNextPage } } } }"#
+                .into(),
+            ..Default::default()
+        },
+        &Options {
+            query: sparkles_core::sparql::QueryOptions {
+                rdfs: Some(Arc::new(RdfsOnRead::new(
+                    sparkles_core::sparql::rdfs::SchemaSource::Graph(None),
+                ))),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        data(&r.body)["person"],
+        json!({
+            "knows": [{ "name": "B" }, { "name": "C" }],
+            "knowsConnection": {
+                "totalCount": 3,
+                "nodes": [{ "name": "C" }, { "name": "D" }],
+                "pageInfo": { "hasNextPage": false }
+            }
+        })
+    );
 }

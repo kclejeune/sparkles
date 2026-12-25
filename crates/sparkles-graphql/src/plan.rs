@@ -90,6 +90,128 @@ pub struct Window {
     pub offset: u64,
     /// the cursor hash of this field (connections)
     pub hash: String,
+    /// the parent node the cursors name (nested connections)
+    pub parent: Option<String>,
+    /// one more item tells whether there is a next page (connections)
+    pub connection: bool,
+}
+
+/// The items a window reads of one ordered list, and what they say about its page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// the first item read, or with `from_end` the first item the page may hold
+    pub start: u64,
+    /// the most items on the page
+    pub len: u64,
+    /// the items are the last `len` of the list, read backwards
+    pub from_end: bool,
+    /// read one more item than the page holds
+    probe: bool,
+    /// the page is the last items of those read
+    last: Option<u64>,
+    /// the list goes on after the window, as a `before` cursor names an item there
+    before: bool,
+}
+
+/// Which of the items read are the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    pub items: std::ops::Range<usize>,
+    /// the position of the first item of the page in the list
+    pub base: u64,
+    pub has_next: bool,
+    pub has_prev: bool,
+}
+
+impl Window {
+    /// The window counts from the end of the list, so its positions need the count.
+    pub fn needs_count(&self) -> bool {
+        self.last.is_some() && self.first.is_none() && self.before.is_none()
+    }
+
+    pub fn span(&self) -> Span {
+        let start = self.after.unwrap_or(0).saturating_add(self.offset);
+        if self.needs_count() {
+            return Span {
+                start,
+                len: self.last.unwrap_or(0),
+                from_end: true,
+                probe: false,
+                last: None,
+                before: false,
+            };
+        }
+        // the items before the `before` cursor's item
+        let end = self.before.map(|b| b.saturating_sub(1));
+        let first = self.first.map(|f| start.saturating_add(f));
+        let (stop, open) = match (first, end) {
+            (Some(f), Some(e)) if e <= f => (e, false),
+            (Some(f), _) => (f, true),
+            (None, e) => (e.unwrap_or(start), false),
+        };
+        let mut span = Span {
+            start,
+            len: stop.saturating_sub(start),
+            from_end: false,
+            probe: open && self.connection,
+            last: None,
+            before: self.before.is_some(),
+        };
+        if let Some(last) = self.last {
+            if open {
+                span.last = Some(last);
+            } else {
+                // the items up to a cursor exist, so the last ones are known
+                span.start = start.max(stop.saturating_sub(last));
+                span.len = stop.saturating_sub(span.start);
+            }
+        }
+        span
+    }
+}
+
+impl Span {
+    /// The `OFFSET` and `LIMIT` of the read, in the order of the list or, with
+    /// `from_end`, in the opposite one.
+    pub fn slice(&self) -> (usize, Option<usize>) {
+        let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        if self.from_end {
+            (0, Some(size(self.len)))
+        } else {
+            let fetch = self.len.saturating_add(u64::from(self.probe));
+            (size(self.start), Some(size(fetch)))
+        }
+    }
+
+    /// Place `n` items, which [`slice`](Self::slice) read of a list of `total`, in the
+    /// order of the list.
+    pub fn place(&self, n: usize, total: Option<u64>) -> Placed {
+        if self.from_end {
+            let first = total.unwrap_or(n as u64).saturating_sub(n as u64);
+            let skip = self.start.saturating_sub(first).min(n as u64);
+            let base = first + skip;
+            return Placed {
+                items: skip as usize..n,
+                base,
+                has_next: false,
+                has_prev: base > 0,
+            };
+        }
+        let len = usize::try_from(self.len).unwrap_or(usize::MAX);
+        let more = n > len;
+        let n = n.min(len);
+        let skip = self.last.map_or(0, |l| {
+            n.saturating_sub(usize::try_from(l).unwrap_or(usize::MAX))
+        });
+        let base = self.start.saturating_add(skip as u64);
+        let end = base.saturating_add((n - skip) as u64);
+        Placed {
+            items: skip..n,
+            base,
+            has_next: more || self.before || total.is_some_and(|t| end < t),
+            has_prev: base > 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,12 +226,17 @@ pub enum GroupKind {
         filter: Option<J>,
         order: Vec<OrderKey>,
         window: Window,
-        connection: bool,
-        /// the count group the window needs (`last` without `before`)
+        /// the group with the count of the members
         count: Option<usize>,
     },
     /// `totalCount`
     Count { ty: String, filter: Option<J> },
+    /// `totalCount` of a nested connection, per parent node
+    ChildCount {
+        pred: NamedNode,
+        inverse: bool,
+        filter: Option<(String, J)>,
+    },
     /// an object field of the parent group's nodes
     Child {
         pred: NamedNode,
@@ -117,6 +244,11 @@ pub enum GroupKind {
         /// the mapped type the filter applies to, with the filter
         filter: Option<(String, J)>,
         order: Vec<OrderKey>,
+        /// the part of each parent's list that the field returns; `None` for a
+        /// single-valued field, whose number of values decides its answer
+        window: Option<Window>,
+        /// the group with the count per parent
+        count: Option<usize>,
     },
     /// the multi-valued value fields of the parent group's nodes
     Values,
@@ -145,13 +277,26 @@ pub enum FieldPlan {
     Object {
         group: usize,
         field: FieldMap,
-        first: u64,
-        offset: u64,
+    },
+    /// the connection of an object field: a child group, and a count per parent
+    Connection {
+        group: usize,
+        count: Option<usize>,
     },
     /// `Resource._types`
     Types {
         fno: usize,
     },
+}
+
+/// A field of a values group.
+#[derive(Clone, Debug)]
+pub struct ValueField {
+    pub pred: NamedNode,
+    pub desc: bool,
+    /// the most values of a node the field can use, in its order; `None` when a
+    /// language preference picks among them
+    pub limit: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,8 +311,8 @@ pub struct Group {
     pub flags: Vec<String>,
     /// the values group of this group's nodes
     pub values: Option<usize>,
-    /// a values group's predicates, by field number
-    pub vfields: Vec<NamedNode>,
+    /// a values group's fields, by field number
+    pub vfields: Vec<ValueField>,
     /// how each field of each concrete type is answered
     pub fields: HashMap<String, HashMap<Key, FieldPlan>>,
     /// the declared type is an object type, so every node has it
@@ -228,8 +373,9 @@ pub struct Planner<'a> {
     pub vars: &'a JsonMap,
     pub limits: Limits,
     plan: Plan,
-    /// child groups already planned for a selection, by its key and parent group
-    children: HashMap<(usize, Key), usize>,
+    /// child groups already planned for a selection, by its fields and parent group,
+    /// with their count groups
+    children: HashMap<(usize, Vec<Key>), (usize, Option<usize>)>,
     /// asked before argument values are copied into the plan
     pub(crate) charge: Charge<'a>,
     /// the largest contribution to the estimate, and its path
@@ -532,6 +678,10 @@ fn number(what: &std::fmt::Arguments<'_>, n: &str) -> Result<(), String> {
         .map_err(|_| format!("{what}: {n} is out of range"))
 }
 
+fn has_total(parts: &IndexMap<&Name, Vec<&Field>>) -> bool {
+    parts.values().flatten().any(|f| f.name == "totalCount")
+}
+
 fn eval_if(sel: &Selection, directive: &str, vars: &JsonMap) -> Option<bool> {
     match sel
         .directives()
@@ -823,7 +973,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn value_field(&mut self, g: usize, p: &NamedNode) -> Result<usize, GqlError> {
+    fn value_field(
+        &mut self,
+        g: usize,
+        p: &NamedNode,
+        desc: bool,
+        limit: Option<u64>,
+    ) -> Result<usize, GqlError> {
         let vg = match self.plan.groups[g].values {
             Some(v) => v,
             None => {
@@ -834,10 +990,20 @@ impl<'a> Planner<'a> {
             }
         };
         let grp = &mut self.plan.groups[vg];
-        Ok(match grp.vfields.iter().position(|x| x == p) {
-            Some(i) => i,
+        let same = |x: &ValueField| x.pred == *p && x.desc == desc;
+        Ok(match grp.vfields.iter().position(same) {
+            Some(i) => {
+                // aliases of one field read the longest prefix that any of them needs
+                let old = &mut grp.vfields[i].limit;
+                *old = old.zip(limit).map(|(a, b)| a.max(b));
+                i
+            }
             None => {
-                grp.vfields.push(p.clone());
+                grp.vfields.push(ValueField {
+                    pred: p.clone(),
+                    desc,
+                    limit,
+                });
                 grp.vfields.len() - 1
             }
         })
@@ -892,7 +1058,8 @@ impl<'a> Planner<'a> {
                 }
                 if ty == "Resource" {
                     if name == "_types" {
-                        let fno = self.value_field(g, &NamedNode::new_unchecked(RDF_TYPE))?;
+                        let fno =
+                            self.value_field(g, &NamedNode::new_unchecked(RDF_TYPE), false, None)?;
                         self.plan.groups[g]
                             .fields
                             .entry(ty.clone())
@@ -901,10 +1068,37 @@ impl<'a> Planner<'a> {
                     }
                     continue;
                 }
-                let Some(field) = self.c.mapping.ty(ty).and_then(|t| t.field(name)).cloned() else {
+                let mut args = self.arguments(f0)?;
+                let keys = || (g, fs.iter().map(|f| key(f)).collect::<Vec<Key>>());
+                let m = &self.c.mapping;
+                let Some(t) = m.ty(ty) else { continue };
+                let Some(field) = t.field(name).cloned() else {
+                    let Some(field) = m.connection_field(t, name).cloned() else {
+                        continue;
+                    };
+                    let (group, count) = match self.children.get(&keys()) {
+                        Some(&planned) => planned,
+                        None => {
+                            let planned = self.nested_connection(
+                                g,
+                                &field,
+                                &fs,
+                                &mut args,
+                                depth + 1,
+                                mult,
+                                &path,
+                            )?;
+                            self.children.insert(keys(), planned);
+                            planned
+                        }
+                    };
+                    self.plan.groups[g]
+                        .fields
+                        .entry(ty.clone())
+                        .or_default()
+                        .insert(k, FieldPlan::Connection { group, count });
                     continue;
                 };
-                let mut args = self.arguments(f0)?;
                 let plan = match &field.target {
                     Target::Object(target) => {
                         let first = if field.list {
@@ -918,8 +1112,8 @@ impl<'a> Planner<'a> {
                         } else {
                             0
                         };
-                        let child = match self.children.get(&(g, k)) {
-                            Some(&c) => c,
+                        let child = match self.children.get(&keys()) {
+                            Some(&(c, _)) => c,
                             None => {
                                 let filter = if self.c.mapping.ty(target).is_some() {
                                     self.filter(target, &mut args, f0)?
@@ -943,10 +1137,16 @@ impl<'a> Planner<'a> {
                                         inverse: field.inverse,
                                         filter,
                                         order,
+                                        window: field.list.then(|| Window {
+                                            first: Some(first),
+                                            offset,
+                                            ..Default::default()
+                                        }),
+                                        count: None,
                                     },
                                     target,
                                 ))?;
-                                self.children.insert((g, k), c);
+                                self.children.insert(keys(), (c, None));
                                 let n = if field.list {
                                     mult.saturating_mul(first)
                                 } else {
@@ -960,20 +1160,21 @@ impl<'a> Planner<'a> {
                         FieldPlan::Object {
                             group: child,
                             field: field.clone(),
-                            first,
-                            offset,
                         }
                     }
                     _ if field.list => {
-                        let fno = self.value_field(g, &field.predicate)?;
                         let first = self
                             .page_size(&args, "first", f0)?
                             .unwrap_or(self.limits.default_first as u64);
                         let offset = self.offset(&args, f0)?;
                         let desc = args.get("orderBy").and_then(J::as_str) == Some("DESC");
+                        let lang = self.lang(&field, &args);
+                        let limit =
+                            crate::exec::any_lang(&lang).then(|| offset.saturating_add(first));
+                        let fno = self.value_field(g, &field.predicate, desc, limit)?;
                         FieldPlan::Multi {
                             fno,
-                            lang: self.lang(&field, &args),
+                            lang,
                             field: field.clone(),
                             first,
                             offset,
@@ -999,6 +1200,7 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// The page of a connection that its arguments ask for.
     fn window(&mut self, f: &Field, args: &Map<String, J>, hash: &str) -> Result<Window, GqlError> {
         let first = self.page_size(args, "first", f)?;
         let last = self.page_size(args, "last", f)?;
@@ -1008,41 +1210,151 @@ impl<'a> Planner<'a> {
             last,
             offset,
             hash: hash.to_string(),
+            connection: true,
             ..Default::default()
         };
-        for (k, slot) in [("after", &mut w.after), ("before", &mut w.before)] {
+        let invalid =
+            |msg: String| GqlError::new(Code::CursorInvalid, msg).at(location(f, self.doc));
+        for k in ["after", "before"] {
             let Some(s) = args.get(k).and_then(J::as_str) else {
                 continue;
             };
-            let c: Cursor = cursor::decode(s).map_err(|e| {
-                GqlError::new(Code::CursorInvalid, format!("{k}: {e}")).at(location(f, self.doc))
-            })?;
+            let c: Cursor = cursor::decode(s).map_err(|e| invalid(format!("{k}: {e}")))?;
             if c.h != hash {
-                return Err(GqlError::new(
-                    Code::CursorInvalid,
-                    format!("{k}: the cursor belongs to another field, other arguments or another schema version"),
-                )
-                .at(location(f, self.doc)));
+                return Err(invalid(format!(
+                    "{k}: the cursor belongs to another field, other arguments or another schema version"
+                )));
             }
+            if w.parent.is_some() && w.parent != c.p {
+                return Err(invalid(
+                    "after and before are cursors of different parent nodes".into(),
+                ));
+            }
+            w.parent = c.p;
             match self.plan.commit {
                 Some(x) if x != c.c => {
-                    return Err(GqlError::new(
-                        Code::CursorInvalid,
-                        format!(
-                            "the cursors of the request name different commits ({x} and {})",
-                            c.c
-                        ),
-                    )
-                    .at(location(f, self.doc)));
+                    return Err(invalid(format!(
+                        "the cursors of the request name different commits ({x} and {})",
+                        c.c
+                    )));
                 }
                 _ => self.plan.commit = Some(c.c),
             }
-            *slot = Some(c.o);
+            if k == "after" {
+                w.after = Some(c.o);
+            } else {
+                w.before = Some(c.o);
+            }
         }
         if w.first.is_none() && w.last.is_none() {
             w.first = Some(self.limits.default_first as u64);
         }
         Ok(w)
+    }
+
+    /// The parts of a connection of `ty` that the merged fields `fs` select.
+    fn parts<'d>(&self, ty: &str, fs: &[&'d Field]) -> IndexMap<&'d Name, Vec<&'d Field>>
+    where
+        'a: 'd,
+    {
+        self.grouped(&format!("{ty}{}", crate::mapping::CONNECTION), fs)
+    }
+
+    /// Plan the nodes that the parts of a connection at `depth` select, `size` in all.
+    fn plan_parts(
+        &mut self,
+        g: usize,
+        ty: &str,
+        parts: IndexMap<&'a Name, Vec<&'a Field>>,
+        depth: u32,
+        size: u64,
+        path: &str,
+    ) -> Result<(), GqlError> {
+        for (_, cfs) in parts {
+            let at = format!("{path}.{}", cfs[0].response_key());
+            match cfs[0].name.as_str() {
+                "nodes" => {
+                    self.depth(depth + 1, &at)?;
+                    self.plan_nodes(g, &cfs, depth + 1, size, &at)?;
+                }
+                "edges" => {
+                    self.depth(depth + 1, &at)?;
+                    for (_, efs) in self.grouped(&format!("{ty}Edge"), &cfs) {
+                        if efs[0].name == "node" {
+                            let at = format!("{at}.{}", efs[0].response_key());
+                            self.depth(depth + 2, &at)?;
+                            self.plan_nodes(g, &efs, depth + 2, size, &at)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan the connection of the list field `field` on the nodes of group `g`: its
+    /// child group, and the group with the counts when the selection or the window
+    /// needs them.
+    #[allow(clippy::too_many_arguments)]
+    fn nested_connection(
+        &mut self,
+        g: usize,
+        field: &FieldMap,
+        fs: &[&'a Field],
+        args: &mut Map<String, J>,
+        depth: u32,
+        mult: u64,
+        path: &str,
+    ) -> Result<(usize, Option<usize>), GqlError> {
+        let Target::Object(target) = &field.target else {
+            return Err(GqlError::new(Code::Internal, "a connection of values"));
+        };
+        let f0 = fs[0];
+        // fields of one name on two types may read different predicates
+        let id = format!(
+            "{}\0{}{}",
+            f0.name,
+            if field.inverse { "^" } else { "" },
+            field.predicate.as_str()
+        );
+        let hash = cursor::field_hash(&id, args, self.c.version);
+        let window = self.window(f0, args, &hash)?;
+        let order = self.order(target, args, f0)?;
+        let filter = self.filter(target, args, f0)?.map(|f| (target.clone(), f));
+        let parts = self.parts(target, fs);
+        let count = if window.needs_count() || has_total(&parts) {
+            Some(self.add_group(Group::new(
+                format!("{path}.totalCount"),
+                Some(g),
+                GroupKind::ChildCount {
+                    pred: field.predicate.clone(),
+                    inverse: field.inverse,
+                    filter: filter.clone(),
+                },
+                target,
+            ))?)
+        } else {
+            None
+        };
+        let size = window.first.or(window.last).unwrap_or(0);
+        let child = self.add_group(Group::new(
+            path.to_string(),
+            Some(g),
+            GroupKind::Child {
+                pred: field.predicate.clone(),
+                inverse: field.inverse,
+                filter,
+                order,
+                window: Some(window),
+                count,
+            },
+            target,
+        ))?;
+        let size = mult.saturating_mul(size);
+        self.count_nodes(size, path)?;
+        self.plan_parts(child, target, parts, depth, size, path)?;
+        Ok((child, count))
     }
 
     /// The root fields of an operation on the root type `ty`, by response key.
@@ -1152,7 +1464,6 @@ impl<'a> Planner<'a> {
                             filter: self.filter(ty, &mut args, f0)?,
                             order: self.order(ty, &args, f0)?,
                             window,
-                            connection: false,
                             count: None,
                         },
                         ty,
@@ -1166,11 +1477,8 @@ impl<'a> Planner<'a> {
                     let window = self.window(f0, &args, &hash)?;
                     let order = self.order(ty, &args, f0)?;
                     let filter = self.filter(ty, &mut args, f0)?;
-                    let conn = format!("{ty}Connection");
-                    let parts = self.grouped(&conn, &fs);
-                    let wants_count = parts.values().flatten().any(|f| f.name == "totalCount")
-                        || (window.last.is_some() && window.before.is_none());
-                    let count = if wants_count {
+                    let parts = self.parts(ty, &fs);
+                    let count = if window.needs_count() || has_total(&parts) {
                         Some(self.add_group(Group::new(
                             format!("{path}.totalCount"),
                             None,
@@ -1192,33 +1500,12 @@ impl<'a> Planner<'a> {
                             filter,
                             order,
                             window,
-                            connection: true,
                             count,
                         },
                         ty,
                     ))?;
                     self.count_nodes(size, &path)?;
-                    for (_, cfs) in parts {
-                        match cfs[0].name.as_str() {
-                            "nodes" => {
-                                let at = format!("{path}.{}", cfs[0].response_key());
-                                self.depth(2, &at)?;
-                                self.plan_nodes(g, &cfs, 2, size, &at)?;
-                            }
-                            "edges" => {
-                                let edges = format!("{path}.{}", cfs[0].response_key());
-                                self.depth(2, &edges)?;
-                                for (_, efs) in self.grouped(&format!("{ty}Edge"), &cfs) {
-                                    if efs[0].name == "node" {
-                                        let at = format!("{edges}.{}", efs[0].response_key());
-                                        self.depth(3, &at)?;
-                                        self.plan_nodes(g, &efs, 3, size, &at)?;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.plan_parts(g, ty, parts, 1, size, &path)?;
                     self.plan
                         .roots
                         .insert(k, RootPlan::Connection { group: g, count });
@@ -1226,5 +1513,80 @@ impl<'a> Planner<'a> {
             }
         }
         Ok(self.plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every window on lists of 0 to 7 items against the slicing algorithm of the Cursor
+    /// Connections specification (EdgesToReturn, after `offset`).
+    #[test]
+    fn spans_follow_the_connection_algorithm() {
+        let opt = |n: u64| (0..=n).map(Some).chain([None]).collect::<Vec<_>>();
+        for total in 0..=7u64 {
+            let cursors: Vec<Option<u64>> = (1..=total).map(Some).chain([None]).collect();
+            for (after, before) in cursors
+                .iter()
+                .flat_map(|a| cursors.iter().map(|b| (*a, *b)))
+            {
+                for (first, last) in opt(4)
+                    .into_iter()
+                    .flat_map(|f| opt(4).into_iter().map(move |l| (f, l)))
+                {
+                    for offset in 0..=2 {
+                        if first.is_none() && last.is_none() {
+                            continue;
+                        }
+                        let w = Window {
+                            after,
+                            before,
+                            first,
+                            last,
+                            offset,
+                            connection: true,
+                            ..Default::default()
+                        };
+                        // the positions of the items the specification returns
+                        let mut want: Vec<u64> = (0..total)
+                            .filter(|p| *p >= after.unwrap_or(0) + offset)
+                            .filter(|p| before.is_none_or(|b| *p + 1 < b))
+                            .collect();
+                        if let Some(f) = first {
+                            want.truncate(f as usize);
+                        }
+                        if let Some(l) = last {
+                            want.drain(..want.len().saturating_sub(l as usize));
+                        }
+                        let span = w.span();
+                        let (skip, take) = span.slice();
+                        let mut read: Vec<u64> = (0..total).collect();
+                        if span.from_end {
+                            read.reverse();
+                        }
+                        let mut read: Vec<u64> =
+                            read.into_iter().skip(skip).take(take.unwrap()).collect();
+                        if span.from_end {
+                            read.reverse();
+                        }
+                        let counts = if w.needs_count() {
+                            vec![Some(total)]
+                        } else {
+                            vec![Some(total), None]
+                        };
+                        for count in counts {
+                            let p = span.place(read.len(), count);
+                            assert_eq!(read[p.items.clone()], want, "{w:?} of {total}");
+                            if let (Some(a), Some(b)) = (want.first(), want.last()) {
+                                assert_eq!(p.base, *a, "{w:?} of {total}");
+                                assert_eq!(p.has_prev, *a > 0, "{w:?} of {total}");
+                                assert_eq!(p.has_next, *b + 1 < total, "{w:?} of {total}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

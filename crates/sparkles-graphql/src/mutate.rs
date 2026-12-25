@@ -564,6 +564,13 @@ fn prepare<'a>(
         });
     }
     let plan = planner.finish();
+    if plan.commit.is_some() {
+        return Err(GqlError::new(
+            Code::CursorInvalid,
+            "a mutation's selections are answered from the commit it makes, so they take no after or before",
+        )
+        .into());
+    }
     Ok(Prepared {
         steps,
         steps_held,

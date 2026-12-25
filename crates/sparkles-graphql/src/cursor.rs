@@ -1,5 +1,6 @@
 //! Connection cursors (§5.2): base64url JSON naming the commit a page was read at, a
-//! hash of the field and its arguments, and the position after the item.
+//! hash of the field and its arguments, the position after the item and, for a nested
+//! connection, the parent node whose list the position counts.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as J};
@@ -15,6 +16,9 @@ pub struct Cursor {
     pub h: String,
     /// the position after the item
     pub o: u64,
+    /// the parent node of a nested connection
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p: Option<String>,
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -100,6 +104,7 @@ mod tests {
                 c: 1287,
                 h: "4f2a".into(),
                 o,
+                p: (o == 200).then(|| "http://example.org/p1".into()),
             };
             assert_eq!(decode(&encode(&c)).unwrap(), c);
         }

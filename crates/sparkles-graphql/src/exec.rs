@@ -4,11 +4,11 @@
 //! resolvers read the rows and never query.
 
 use crate::Compiled;
-use crate::algebra::{self, Built};
+use crate::algebra::{self, Built, Mode, Parents};
 use crate::cursor::{self, Cursor};
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, OnMany, Target};
-use crate::plan::{FieldPlan, GroupKind, Plan, RootPlan, key};
+use crate::plan::{FieldPlan, GroupKind, Plan, RootPlan, Span, key};
 use crate::scalars::{id_of, lang_matches, tag_of, term_cmp, to_json};
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::executable::Operation;
@@ -17,8 +17,10 @@ use apollo_compiler::response::JsonMap;
 use apollo_compiler::validation::Valid;
 use oxrdf::Term;
 use serde_json::{Map, Value as J, json};
+use sparkles_core::id::Id;
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::output::OwnedTerm;
+use sparkles_core::sparql::seed::Seed;
 use sparkles_core::store::Snapshot;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,10 +31,12 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct Rec {
     pub node: OwnedTerm,
+    /// the node in the request's snapshot, which a later group is seeded with
+    id: Id,
     /// distinct values per single column
     pub singles: Vec<Vec<OwnedTerm>>,
     pub flags: Vec<bool>,
-    /// the position in the collection (connections)
+    /// the position in the collection or in the parent's list (connections)
     pub pos: u64,
 }
 
@@ -49,7 +53,11 @@ pub struct Data {
     /// values groups: per node, the values of each field number
     pub values: HashMap<OwnedTerm, Vec<Vec<OwnedTerm>>>,
     pub count: Option<u64>,
+    /// nested counts, per parent; a parent without nodes has no entry
+    pub counts: HashMap<OwnedTerm, u64>,
     pub page: Page,
+    /// nested connections: the pages of the parents that have nodes
+    pub pages: HashMap<OwnedTerm, Page>,
     pub rows: usize,
     pub ms: f64,
     pub sparql: Option<String>,
@@ -79,6 +87,39 @@ fn engine(e: sparkles_core::Error) -> GqlError {
     GqlError::from_engine(e)
 }
 
+/// The parent nodes of a group: the seed of its query, or the terms when the ids of the
+/// nodes mean nothing outside the query that read them.
+struct Input {
+    nodes: Vec<OwnedTerm>,
+    seed: Option<Arc<Seed>>,
+}
+
+impl Input {
+    fn new(snap: &Snapshot, parent: Option<&Data>, seeded: bool) -> Input {
+        let Some(d) = parent else {
+            return Input {
+                nodes: Vec::new(),
+                seed: None,
+            };
+        };
+        let ids = || d.recs.iter().filter(|r| is_node(r.node.as_term()));
+        Input {
+            nodes: node_ids(d),
+            seed: seeded
+                .then(|| Seed::new(snap, "p", ids().map(|r| r.id)))
+                .flatten()
+                .map(Arc::new),
+        }
+    }
+
+    fn parents(&self) -> Parents<'_> {
+        match &self.seed {
+            Some(_) => Parents::Seeded,
+            None => Parents::Terms(&self.nodes),
+        }
+    }
+}
+
 struct Run<'a> {
     snap: Arc<Snapshot>,
     opts: &'a QueryOptions,
@@ -90,6 +131,7 @@ impl Run<'_> {
         &self,
         built_q: &spargebra::Query,
         bindings: Vec<(String, Term)>,
+        seed: Option<Arc<Seed>>,
     ) -> Result<sparkles_core::sparql::QueryResult, GqlError> {
         let mut o = self.opts.clone();
         if let Some(d) = self.deadline {
@@ -100,6 +142,7 @@ impl Run<'_> {
             o.timeout = Some(left);
         }
         o.initial_bindings = bindings;
+        o.seed = seed;
         sparkles_core::sparql::execute_query(self.snap.clone(), built_q, &o, 0.0).map_err(engine)
     }
 }
@@ -146,8 +189,13 @@ fn decode_nodes(
         let idx = match index.get(&(p.clone(), node.clone())) {
             Some(&x) => x,
             None => {
+                let id = match nc {
+                    Some(nc) => r.table().get(i, nc).map_err(engine)?,
+                    None => Id::UNDEF,
+                };
                 d.recs.push(Rec {
                     node: node.clone(),
+                    id,
                     singles: vec![Vec::new(); sc.len()],
                     flags: fc
                         .iter()
@@ -176,6 +224,64 @@ fn decode_nodes(
     Ok(())
 }
 
+fn count_of(t: &OwnedTerm) -> Option<u64> {
+    match t.as_term() {
+        Term::Literal(l) => l.value().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Keep the page of each parent's list, with positions, and drop the other records, so
+/// that no later group reads for them. `windowed` tells whether the query read the
+/// window of `span` or the whole lists.
+fn place_children(d: &mut Data, span: &Span, windowed: bool, counts: Option<&Data>) {
+    let mut kept: Vec<Option<u64>> = vec![None; d.recs.len()];
+    for (parent, items) in &mut d.by_parent {
+        if !windowed {
+            let (skip, take) = span.slice();
+            let n = items.len();
+            let skip = if span.from_end {
+                n.saturating_sub(take.unwrap_or(n))
+            } else {
+                skip.min(n)
+            };
+            items.drain(..skip);
+            items.truncate(take.unwrap_or(n));
+        }
+        let total = counts.and_then(|c| c.counts.get(parent).copied());
+        let placed = span.place(items.len(), total);
+        *items = items[placed.items].to_vec();
+        for (i, rec) in items.iter().enumerate() {
+            kept[*rec] = Some(placed.base + i as u64);
+        }
+        d.pages.insert(
+            parent.clone(),
+            Page {
+                has_next: placed.has_next,
+                has_prev: placed.has_prev,
+            },
+        );
+    }
+    let mut at = Vec::with_capacity(kept.len());
+    let mut next = 0;
+    for k in &kept {
+        at.push(next);
+        next += usize::from(k.is_some());
+    }
+    let mut old = 0;
+    d.recs.retain_mut(|r| {
+        let pos = kept[old];
+        old += 1;
+        r.pos = pos.unwrap_or(0);
+        pos.is_some()
+    });
+    for items in d.by_parent.values_mut() {
+        for i in items {
+            *i = at[*i];
+        }
+    }
+}
+
 /// Run every group of a plan.
 pub fn run_groups(
     c: &Compiled,
@@ -191,31 +297,65 @@ pub fn run_groups(
         opts,
         deadline,
     };
+    // Query-time reasoning rewrites or derives per pattern, and RDFS on read repeats a
+    // statement with two derivations. Neither reads the ids of a seed.
+    let seeded = opts.reasoning.is_none() && opts.rdfs.is_none();
+    let mode = Mode {
+        windows: opts.reasoning.is_none(),
+        repeats: opts.rdfs.is_some(),
+    };
     let mut out: Vec<Data> = Vec::with_capacity(plan.groups.len());
     for g in &plan.groups {
         let t0 = Instant::now();
         let mut d = Data::default();
-        let ids = || g.parent.map(|p| node_ids(&out[p])).unwrap_or_default();
-        let text;
+        let input = Input::new(&run.snap, g.parent.map(|p| &out[p]), seeded);
+        // the text of the query, with the parent nodes as terms
+        let mut text = None;
         match &g.kind {
             GroupKind::Count { ty, filter } => {
                 let q = algebra::count_query(m, ty, filter.as_ref())?;
-                let r = run.run(&q, Vec::new())?;
-                d.count = cell(&r, col(&r, "c"), 0)?.and_then(|t| match t.as_term() {
-                    Term::Literal(l) => l.value().parse().ok(),
-                    _ => None,
-                });
+                let r = run.run(&q, Vec::new(), None)?;
+                d.count = cell(&r, col(&r, "c"), 0)?.as_ref().and_then(count_of);
                 d.rows = r.table().len();
-                text = q.to_string();
+                if explain {
+                    text = Some(q.to_string());
+                }
             }
-            GroupKind::Values => {
-                let ids = ids();
-                let (q, bindings) = algebra::values_query(&g.vfields, &ids);
-                text = q.to_string();
-                if ids.is_empty() {
+            GroupKind::ChildCount {
+                pred,
+                inverse,
+                filter,
+            } => {
+                let query = |ps| algebra::child_count_query(m, pred, *inverse, filter.as_ref(), ps);
+                if explain {
+                    text = Some(query(Parents::Terms(&input.nodes))?.0.to_string());
+                }
+                if input.nodes.is_empty() {
                     d.skipped = true;
                 } else {
-                    let r = run.run(&q, bindings)?;
+                    let (q, bindings) = query(input.parents())?;
+                    let r = run.run(&q, bindings, input.seed.clone())?;
+                    let (pc, cc) = (col(&r, "p"), col(&r, "c"));
+                    for i in 0..r.table().len() {
+                        if let (Some(p), Some(c)) = (cell(&r, pc, i)?, cell(&r, cc, i)?)
+                            && let Some(c) = count_of(&c)
+                        {
+                            d.counts.insert(p, c);
+                        }
+                    }
+                    d.rows = r.table().len();
+                }
+            }
+            GroupKind::Values => {
+                let query = |ps| algebra::values_query(&g.vfields, ps, mode);
+                if explain {
+                    text = Some(query(Parents::Terms(&input.nodes)).0.to_string());
+                }
+                if input.nodes.is_empty() {
+                    d.skipped = true;
+                } else {
+                    let (q, bindings) = query(input.parents());
+                    let r = run.run(&q, bindings, input.seed.clone())?;
                     let (pc, fc, vc) = (col(&r, "p"), col(&r, "f"), col(&r, "v"));
                     for i in 0..r.table().len() {
                         let (Some(p), Some(field), Some(v)) =
@@ -241,70 +381,71 @@ pub fn run_groups(
                 }
             }
             GroupKind::Collection { window, count, .. } => {
-                let total = count.and_then(|i| out[i].count);
-                let lo = window.after.unwrap_or(0).saturating_add(window.offset);
-                // items before the `before` cursor's item
-                let mut hi = window.before.map(|b| b.saturating_sub(1));
-                let mut probe = false;
-                if let Some(f) = window.first {
-                    let h = lo.saturating_add(f);
-                    if hi.is_none_or(|x| h < x) {
-                        hi = Some(h);
-                        probe = true;
-                    }
+                let span = window.span();
+                let b = algebra::node_query(m, g, Parents::Terms(&[]), Some(&span), mode)?;
+                if explain {
+                    text = Some(b.query.to_string());
                 }
-                let mut lo = lo;
-                if let Some(l) = window.last {
-                    let h = hi.or(total).unwrap_or(lo);
-                    if hi.is_none() {
-                        hi = Some(h);
-                    }
-                    lo = lo.max(h.saturating_sub(l));
-                    probe = false;
-                }
-                let hi = hi.unwrap_or(lo).max(lo);
-                let len = (hi - lo) as usize;
-                let fetch = len + usize::from(probe);
-                let b =
-                    algebra::node_query(m, g, &[] as &[Term], Some((lo as usize, Some(fetch))))?;
-                text = b.query.to_string();
-                let r = run.run(&b.query, b.bindings.clone())?;
+                let r = run.run(&b.query, b.bindings.clone(), None)?;
                 decode_nodes(&r, &b, false, &mut d)?;
                 d.rows = r.table().len();
-                let more = d.recs.len() > len;
-                d.recs.truncate(len);
+                let placed = span.place(d.recs.len(), count.and_then(|i| out[i].count));
+                d.recs.truncate(placed.items.end);
+                d.recs.drain(..placed.items.start);
                 for (i, rec) in d.recs.iter_mut().enumerate() {
-                    rec.pos = lo + i as u64;
+                    rec.pos = placed.base + i as u64;
                 }
                 d.page = Page {
-                    has_prev: lo > 0,
-                    has_next: more || window.before.is_some() || total.is_some_and(|t| hi < t),
+                    has_prev: placed.has_prev,
+                    has_next: placed.has_next,
                 };
             }
             GroupKind::Lookup { .. } | GroupKind::Node { .. } => {
-                let b = algebra::node_query(m, g, &[] as &[Term], None)?;
-                text = b.query.to_string();
-                let r = run.run(&b.query, b.bindings.clone())?;
+                let b = algebra::node_query(m, g, Parents::Terms(&[]), None, mode)?;
+                if explain {
+                    text = Some(b.query.to_string());
+                }
+                let r = run.run(&b.query, b.bindings.clone(), None)?;
                 decode_nodes(&r, &b, false, &mut d)?;
                 d.rows = r.table().len();
             }
-            GroupKind::Child { .. } => {
-                let ids = ids();
-                let b = algebra::node_query(m, g, &ids, None)?;
-                text = b.query.to_string();
-                if ids.is_empty() {
+            GroupKind::Child { window, count, .. } => {
+                let span = window.as_ref().map(|w| w.span());
+                let query = |ps| algebra::node_query(m, g, ps, span.as_ref(), mode);
+                if explain {
+                    text = Some(query(Parents::Terms(&input.nodes))?.query.to_string());
+                }
+                // a cursor counts the list of the parent it was read under
+                if let Some(p) = window.as_ref().and_then(|w| w.parent.as_ref())
+                    && input
+                        .nodes
+                        .iter()
+                        .any(|n| id_of(n.as_term()).as_ref() != Some(p))
+                {
+                    return Err(GqlError::new(
+                        Code::CursorInvalid,
+                        format!(
+                            "{}: the cursor belongs to the list of another node than those the field is read on; select one node, such as with node(id:)",
+                            g.path
+                        ),
+                    ));
+                }
+                if input.nodes.is_empty() {
                     d.skipped = true;
                 } else {
-                    let r = run.run(&b.query, b.bindings.clone())?;
+                    let b = query(input.parents())?;
+                    let r = run.run(&b.query, b.bindings.clone(), input.seed.clone())?;
                     decode_nodes(&r, &b, true, &mut d)?;
                     d.rows = r.table().len();
+                    if let Some(span) = &span {
+                        let counts = count.map(|i| &out[i]);
+                        place_children(&mut d, span, mode.windows, counts);
+                    }
                 }
             }
         }
         d.ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if explain {
-            d.sparql = Some(text);
-        }
+        d.sparql = text;
         out.push(d);
     }
     Ok(out)
@@ -452,24 +593,37 @@ impl ObjectValue for RootObj<'_> {
             RootPlan::Connection { group, count } => Ok(ResolvedValue::object(ConnObj {
                 cx,
                 group,
-                count,
+                recs: (0..cx.data[group].recs.len()).collect::<Vec<_>>().into(),
+                page: cx.data[group].page.clone(),
+                total: count.and_then(|c| cx.data[c].count),
+                parent: None,
                 ty: format!("{}Connection", cx.plan.groups[group].declared),
             })),
         }
     }
 }
 
+/// A connection: the page of a root collection, or of one parent's list.
 struct ConnObj<'a> {
     cx: &'a Cx<'a>,
     group: usize,
-    count: Option<usize>,
+    /// the page's records
+    recs: std::borrow::Cow<'a, [usize]>,
+    page: Page,
+    total: Option<u64>,
+    /// the parent node of a nested connection
+    parent: Option<String>,
     ty: String,
 }
 
 impl ConnObj<'_> {
     fn cursor(&self, rec: usize) -> String {
         let hash = match &self.cx.plan.groups[self.group].kind {
-            GroupKind::Collection { window, .. } => window.hash.clone(),
+            GroupKind::Collection { window, .. }
+            | GroupKind::Child {
+                window: Some(window),
+                ..
+            } => window.hash.clone(),
             _ => String::new(),
         };
         cursor::encode(&Cursor {
@@ -477,6 +631,7 @@ impl ConnObj<'_> {
             c: self.cx.commit,
             h: hash,
             o: self.cx.data[self.group].recs[rec].pos + 1,
+            p: self.parent.clone(),
         })
     }
 }
@@ -490,49 +645,34 @@ impl ObjectValue for ConnObj<'_> {
         info: &'a ResolveInfo<'a>,
     ) -> Result<ResolvedValue<'a>, FieldError> {
         let cx = self.cx;
-        let d = &cx.data[self.group];
         match info.field_name() {
             "nodes" => {
-                let items: Vec<_> = (0..d.recs.len()).map(|i| cx.node(self.group, i)).collect();
+                let items: Vec<_> = self.recs.iter().map(|i| cx.node(self.group, *i)).collect();
                 Ok(ResolvedValue::List(Box::new(items.into_iter())))
             }
             "edges" => {
                 let edge_ty = format!("{}Edge", cx.plan.groups[self.group].declared);
-                let items: Vec<Result<ResolvedValue<'a>, FieldError>> = (0..d.recs.len())
+                let items: Vec<Result<ResolvedValue<'a>, FieldError>> = self
+                    .recs
+                    .iter()
                     .map(|i| {
                         Ok(ResolvedValue::object(EdgeObj {
                             conn: self,
-                            rec: i,
+                            rec: *i,
                             ty: edge_ty.clone(),
                         }))
                     })
                     .collect();
                 Ok(ResolvedValue::List(Box::new(items.into_iter())))
             }
-            "totalCount" => {
-                let n = self.count.and_then(|c| cx.data[c].count).unwrap_or(0);
-                Ok(leaf(J::from(n)))
-            }
+            "totalCount" => Ok(leaf(J::from(self.total.unwrap_or(0)))),
             "pageInfo" => {
+                let end = |r: Option<&usize>| r.map_or(J::Null, |r| self.cursor(*r).into());
                 let mut map = Map::new();
-                map.insert("hasNextPage".into(), d.page.has_next.into());
-                map.insert("hasPreviousPage".into(), d.page.has_prev.into());
-                map.insert(
-                    "startCursor".into(),
-                    if d.recs.is_empty() {
-                        J::Null
-                    } else {
-                        self.cursor(0).into()
-                    },
-                );
-                map.insert(
-                    "endCursor".into(),
-                    if d.recs.is_empty() {
-                        J::Null
-                    } else {
-                        self.cursor(d.recs.len() - 1).into()
-                    },
-                );
+                map.insert("hasNextPage".into(), self.page.has_next.into());
+                map.insert("hasPreviousPage".into(), self.page.has_prev.into());
+                map.insert("startCursor".into(), end(self.recs.first()));
+                map.insert("endCursor".into(), end(self.recs.last()));
                 Ok(ResolvedValue::object(JsonObj {
                     ty: "PageInfo".into(),
                     map,
@@ -572,9 +712,14 @@ struct NodeObj<'a> {
     ty: &'a str,
 }
 
+/// Whether a language preference accepts every value.
+pub fn any_lang(ranges: &[String]) -> bool {
+    ranges.is_empty() || ranges == ["*"]
+}
+
 /// Values in the first language range that has any (§4.5).
 fn by_lang<'t>(values: &'t [OwnedTerm], ranges: &[String]) -> Vec<&'t Term> {
-    if ranges.is_empty() || ranges.iter().any(|r| r == "*") && ranges.len() == 1 {
+    if any_lang(ranges) {
         return values.iter().map(OwnedTerm::as_term).collect();
     }
     for r in ranges {
@@ -735,8 +880,9 @@ impl ObjectValue for NodeObj<'_> {
                 desc,
             } => {
                 let mut vals = by_lang(self.values_of(*fno), lang);
+                // the group reads the values in ascending order, which is total
                 if *desc {
-                    vals.sort_by(|a, b| term_cmp(b, a));
+                    vals.reverse();
                 }
                 let items: Vec<_> = slice(vals, *offset, *first)
                     .into_iter()
@@ -753,12 +899,40 @@ impl ObjectValue for NodeObj<'_> {
                     .collect();
                 Ok(ResolvedValue::List(Box::new(items.into_iter())))
             }
-            FieldPlan::Object {
-                group,
-                field,
-                first,
-                offset,
-            } => {
+            FieldPlan::Connection { group, count } => {
+                let d = &cx.data[*group];
+                let node = &self.rec().node;
+                let total = count.map(|c| cx.data[c].counts.get(node).copied().unwrap_or(0));
+                let recs = d.by_parent.get(node).map(Vec::as_slice).unwrap_or(&[]);
+                let page = d.pages.get(node).cloned().unwrap_or_else(|| {
+                    match &cx.plan.groups[*group].kind {
+                        GroupKind::Child {
+                            window: Some(w), ..
+                        } => {
+                            let placed = w.span().place(0, total);
+                            Page {
+                                has_next: placed.has_next,
+                                has_prev: placed.has_prev,
+                            }
+                        }
+                        _ => Page::default(),
+                    }
+                });
+                Ok(ResolvedValue::object(ConnObj {
+                    cx,
+                    group: *group,
+                    recs: recs.into(),
+                    page,
+                    total,
+                    parent: id_of(node.as_term()),
+                    ty: format!(
+                        "{}{}",
+                        cx.plan.groups[*group].declared,
+                        crate::mapping::CONNECTION
+                    ),
+                }))
+            }
+            FieldPlan::Object { group, field } => {
                 let d = &cx.data[*group];
                 let recs: &[usize] = d
                     .by_parent
@@ -766,10 +940,8 @@ impl ObjectValue for NodeObj<'_> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 if field.list {
-                    let items: Vec<_> = slice(recs.to_vec(), *offset, *first)
-                        .into_iter()
-                        .map(|r| cx.node(*group, r))
-                        .collect();
+                    // the group kept the field's window of the list
+                    let items: Vec<_> = recs.iter().map(|r| cx.node(*group, *r)).collect();
                     return Ok(ResolvedValue::List(Box::new(items.into_iter())));
                 }
                 match recs.len() {
@@ -888,7 +1060,7 @@ pub fn explain(plan: &Plan, data: &[Data]) -> J {
                         GroupKind::Lookup { .. } => "lookup",
                         GroupKind::Node { .. } => "node",
                         GroupKind::Collection { .. } => "collection",
-                        GroupKind::Count { .. } => "count",
+                        GroupKind::Count { .. } | GroupKind::ChildCount { .. } => "count",
                         GroupKind::Child { .. } => "child",
                         GroupKind::Values => "values",
                     },
@@ -929,6 +1101,7 @@ mod retained_input_tests {
         let mut data = Data::default();
         data.recs.push(Rec {
             node: node.clone(),
+            id: Id::UNDEF,
             singles: vec![vec![value.clone()]],
             flags: vec![],
             pos: 0,
