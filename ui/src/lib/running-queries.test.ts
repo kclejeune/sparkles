@@ -6,6 +6,7 @@ import {
   followQuery,
   listRunning,
   memoryUsage,
+  queryFollowers,
   timeUsage,
   usage,
   type RunningQuery,
@@ -130,5 +131,50 @@ describe('followQuery', () => {
     );
     expect(followedId(undefined, 'q-1')).toBe('q-1');
     expect(followedId(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('queryFollowers', () => {
+  const alice = { ...query, principal: 'user:alice', registration: 's' };
+  let listed: RunningQuery[];
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(listed)),
+    );
+  });
+
+  // Each call stands for the page showing the tab of that execution.
+  it('keeps an ambiguous execution unresolved across a tab switch', async () => {
+    const show = queryFollowers();
+    const [run, otherTab] = [new AbortController(), new AbortController()];
+    listed = [alice, query];
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toBeUndefined();
+    // The caller's query ends while another tab is shown, and its comparison runs on.
+    const other = { ...query, id: 'q-2', registration: 'o' };
+    listed = [alice, other];
+    await expect(show(otherTab, 'wiki', 'q-2')()).resolves.toEqual(other);
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toBeUndefined();
+  });
+  it('keeps the registration across a tab switch', async () => {
+    const show = queryFollowers();
+    const [run, otherTab] = [new AbortController(), new AbortController()];
+    listed = [query];
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toEqual(query);
+    await show(otherTab, 'wiki', 'q-2')();
+    listed = [alice, query];
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toEqual(query);
+    listed = [alice];
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toBeUndefined();
+  });
+  it('starts over for a new run and for the id that the server assigned', async () => {
+    const show = queryFollowers();
+    const run = new AbortController();
+    const assigned = { ...query, id: 'assigned' };
+    listed = [alice, query, assigned];
+    await expect(show(run, 'wiki', 'q-1')()).resolves.toBeUndefined();
+    await expect(show(run, 'wiki', 'assigned')()).resolves.toEqual(assigned);
+    listed = [query];
+    await expect(show(new AbortController(), 'wiki', 'q-1')()).resolves.toEqual(query);
   });
 });

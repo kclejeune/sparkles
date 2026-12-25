@@ -61,10 +61,29 @@ export function followQuery(target: string, id: string) {
         (q.branch || MAIN) === branch &&
         (registration === undefined || q.registration === registration),
     );
-    ambiguous = matches.length > 1;
+    if (matches.length > 1) ambiguous = true;
     if (matches.length !== 1) return undefined;
     registration = matches[0].registration;
     return matches[0];
+  };
+}
+
+/**
+ * The readers of pending executions, each kept under an object that lives as long as its
+ * execution. What a reader learned then outlasts the display, which stops asking while
+ * another tab is shown. An execution has one reader at a time, and a new id or target
+ * starts another. A reader goes with its execution's object.
+ */
+export function queryFollowers() {
+  type Reader = { target: string; id: string; follow: ReturnType<typeof followQuery> };
+  const readers = new WeakMap<object, Reader>();
+  return (execution: object, target: string, id: string) => {
+    let reader = readers.get(execution);
+    if (reader?.target !== target || reader.id !== id) {
+      reader = { target, id, follow: followQuery(target, id) };
+      readers.set(execution, reader);
+    }
+    return reader.follow;
   };
 }
 

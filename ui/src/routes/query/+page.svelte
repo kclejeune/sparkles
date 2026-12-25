@@ -15,7 +15,7 @@
   import { diffGraphHref } from '$lib/diff-graph';
   import type { TimeFailure } from '$lib/timeline';
   import { poll } from '$lib/poll';
-  import { followedId, followQuery, type RunningQuery } from '$lib/running-queries';
+  import { followedId, queryFollowers, type RunningQuery } from '$lib/running-queries';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
   import {
     CHANGE_FILTERS,
@@ -238,6 +238,8 @@
     pendingRead?: { target: string; selection: TimeChange };
     /** The id of the running read, which the server lists it under. */
     requestId?: string;
+    /** The main read has answered, while the comparison's other read still runs. */
+    readEnded?: boolean;
     /** A background refusal, reported once when this outcome is selected. */
     notice?: TimeFailure;
     /** The row limit (`send`) the query ran with, for pinned reasoning comparisons. */
@@ -2270,6 +2272,7 @@
       // The ids of the read shown so far would follow a query that has ended.
       requestId: undefined,
       queryId: undefined,
+      readEnded: undefined,
       selection: k === 'UPDATE' ? undefined : keepShown?.selection,
       pendingRead: k === 'UPDATE' ? undefined : { target: dsTarget, selection },
       runningSince: started,
@@ -2350,7 +2353,12 @@
         // comparison runs both reads eagerly, since it compares whole results or counts.
         const execution: api.QueryOptions['execution'] = compareOn ? 'auto' : 'server';
         const [current, earlier] = await Promise.all([
-          read({ ...opts, execution }),
+          read({ ...opts, execution }).then((answer) => {
+            // Its query has left the server's list, where another may hold its id.
+            const pending = outcomes[tabId];
+            if (owns() && pending?.controller === controller) pending.readEnded = true;
+            return answer;
+          }),
           compareOn
             ? against
               ? read({ ...opts, execution, at: undefined }, onBranch(dsName, against))
@@ -3543,13 +3551,17 @@
 
   // What the server reports about a read that runs for longer than a second.
   let serverProgress = $state<RunningQuery>();
-  const runningRead = $derived(outcome?.status === 'running' ? outcome : undefined);
+  // The controller stands for one run, and its reader outlasts a switch to another tab.
+  const followers = queryFollowers();
+  const runningRead = $derived(
+    outcome?.status === 'running' && !outcome.readEnded ? outcome : undefined,
+  );
+  const runningExecution = $derived(runningRead?.controller);
   const runningId = $derived(followedId(runningRead?.queryId, runningRead?.requestId));
   const runningTarget = $derived(runningRead?.pendingRead?.target);
   $effect(() => {
-    if (!runningId || !runningTarget) return;
-    // A new id starts over, so that nothing learned under the requested id remains.
-    const follow = followQuery(runningTarget, runningId);
+    if (!runningExecution || !runningId || !runningTarget) return;
+    const follow = followers(runningExecution, runningTarget, runningId);
     const controller = new AbortController();
     const poller = poll(
       async () => {
