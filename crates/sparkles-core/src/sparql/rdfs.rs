@@ -2740,8 +2740,11 @@ fn dedup(mut v: Vec<Variable>) -> Vec<Variable> {
     v
 }
 
-/// Turn the blank nodes of every pattern into variables (`__rdfsb_<label>`).
+/// Turn the blank nodes of every pattern that [`Rewriter::walk`] rewrites into variables,
+/// those of an `EXISTS` in any expression included. A remote endpoint answers SERVICE, so
+/// its pattern stays as written.
 fn blank_to_var(gp: &mut GraphPattern) {
+    use super::walk::{AlgebraMut, Visit, rewrite_algebra};
     use GraphPattern as G;
     fn term(t: &mut TermPattern) {
         match t {
@@ -2755,100 +2758,28 @@ fn blank_to_var(gp: &mut GraphPattern) {
                 term(&mut tr.subject);
                 term(&mut tr.object);
             }
-            _ => {}
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_) => {}
         }
     }
-    fn expr(e: &mut Expression) {
-        use Expression as E;
-        match e {
-            E::Exists(p) => blank_to_var(p),
-            E::Or(a, b)
-            | E::And(a, b)
-            | E::Equal(a, b)
-            | E::SameTerm(a, b)
-            | E::Greater(a, b)
-            | E::GreaterOrEqual(a, b)
-            | E::Less(a, b)
-            | E::LessOrEqual(a, b)
-            | E::Add(a, b)
-            | E::Subtract(a, b)
-            | E::Multiply(a, b)
-            | E::Divide(a, b) => {
-                expr(a);
-                expr(b);
+    rewrite_algebra(AlgebraMut::Pattern(gp), &mut |item| {
+        match item {
+            AlgebraMut::Pattern(G::Service { .. }) => return Visit::SkipChildren,
+            AlgebraMut::Pattern(G::Bgp { patterns }) => {
+                for t in patterns {
+                    term(&mut t.subject);
+                    term(&mut t.object);
+                }
             }
-            E::In(a, l) => {
-                expr(a);
-                l.iter_mut().for_each(expr);
+            AlgebraMut::Pattern(G::Path {
+                subject, object, ..
+            }) => {
+                term(subject);
+                term(object);
             }
-            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr(a),
-            E::If(a, b, c) => {
-                expr(a);
-                expr(b);
-                expr(c);
-            }
-            E::Coalesce(l) | E::FunctionCall(_, l) => l.iter_mut().for_each(expr),
-            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            AlgebraMut::Pattern(_) | AlgebraMut::Expr(_) => {}
         }
-    }
-    match gp {
-        G::Bgp { patterns } => {
-            for t in patterns {
-                term(&mut t.subject);
-                term(&mut t.object);
-            }
-        }
-        G::Path {
-            subject, object, ..
-        } => {
-            term(subject);
-            term(object);
-        }
-        G::Join { left, right }
-        | G::Lateral { left, right }
-        | G::Union { left, right }
-        | G::Minus { left, right }
-        | G::SemiJoin { left, right }
-        | G::AntiJoin { left, right } => {
-            blank_to_var(left);
-            blank_to_var(right);
-        }
-        G::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            blank_to_var(left);
-            blank_to_var(right);
-            if let Some(e) = expression {
-                expr(e);
-            }
-        }
-        G::Filter { expr: e, inner } => {
-            expr(e);
-            blank_to_var(inner);
-        }
-        G::Extend {
-            inner, expression, ..
-        }
-        | G::Assign {
-            inner, expression, ..
-        }
-        | G::Unfold {
-            inner, expression, ..
-        } => {
-            expr(expression);
-            blank_to_var(inner);
-        }
-        G::Graph { inner, .. }
-        | G::Project { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Slice { inner, .. }
-        | G::OrderBy { inner, .. }
-        | G::Group { inner, .. } => blank_to_var(inner),
-        G::Service { .. } | G::Values { .. } => {}
-    }
+        Visit::Continue
+    });
 }
 
 /// The prefix of the variables that stand for the query's blank nodes after the rewrite.
@@ -3211,6 +3142,93 @@ mod bgp_rewrite_tests {
             .collect();
         rows.sort();
         rows
+    }
+
+    /// The blank nodes of a pattern become variables in every expression position, not
+    /// only in those that a filter or a BIND holds.
+    #[test]
+    fn blank_nodes_become_variables_in_every_position() {
+        use crate::sparql::walk::tests::{POSITIONS, pattern};
+        for (text, patterns) in POSITIONS {
+            let mut p = pattern(text);
+            blank_to_var(&mut p);
+            let shown = format!("{p:?}");
+            assert!(!shown.contains("BlankNode"), "{text}: {shown}");
+            assert_eq!(shown.matches(BLANK_PREFIX).count(), *patterns, "{text}");
+        }
+        // SERVICE keeps its text
+        let mut p = pattern("SELECT * { SERVICE <urn:e> { ?s <urn:p> _:b1 } }");
+        blank_to_var(&mut p);
+        assert!(format!("{p:?}").contains("BlankNode"));
+    }
+
+    /// A blank node that joins two patterns of an EXISTS joins them wherever the EXISTS
+    /// stands: `:x`, which `:a` reaches through the subproperty, has no `:k`.
+    #[test]
+    fn exists_joins_its_blank_nodes_in_order_by_and_aggregates() {
+        let n = |name| iri(EX, name);
+        let one = oxrdf::Literal::from(1);
+        let schema = RdfsSchema::from_triples(&[Triple::new(
+            n("q"),
+            rdfs::SUB_PROPERTY_OF.into_owned(),
+            n("p"),
+        )]);
+        let store = load_quads(&[
+            Quad::new(n("a"), n("q"), n("x"), GraphName::DefaultGraph),
+            Quad::new(n("y"), n("k"), one, GraphName::DefaultGraph),
+            Quad::new(
+                n("a"),
+                n("v"),
+                oxrdf::Literal::from(2),
+                GraphName::DefaultGraph,
+            ),
+            Quad::new(
+                n("b"),
+                n("v"),
+                oxrdf::Literal::from(1),
+                GraphName::DefaultGraph,
+            ),
+        ]);
+        let opts = QueryOptions {
+            rdfs: Some(Arc::new(RdfsOnRead::fixed(schema))),
+            ..Default::default()
+        };
+        let e = "EXISTS { ?s ex:p _:b . _:b ex:k 1 }";
+        let ordered = |q: &str| -> Vec<String> {
+            query(store.snapshot(), &format!("PREFIX ex: <{EX}> {q}"), &opts)
+                .unwrap()
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    row.values()[0]
+                        .as_ref()
+                        .map_or("-".into(), |t| t.to_string())
+                })
+                .collect()
+        };
+        // no subject has the EXISTS, so ?o alone orders the rows
+        assert!(ordered(&format!("SELECT ?s {{ ?s ex:v ?o FILTER {e} }}")).is_empty());
+        assert_eq!(
+            ordered(&format!("SELECT ?s {{ ?s ex:v ?o }} ORDER BY DESC({e}) ?o")),
+            [n("b").to_string(), n("a").to_string()]
+        );
+        let sum = ordered(&format!(
+            "SELECT (SUM(IF({e}, 1, 0)) AS ?n) {{ ?s ex:v ?o }}"
+        ));
+        assert!(sum[0].starts_with("\"0\""), "{sum:?}");
+        for fold in [
+            format!("FOLD(IF({e}, 9, ?o) ORDER BY ?o)"),
+            format!("FOLD(?s, IF({e}, 9, ?o))"),
+            format!("FOLD(?o ORDER BY DESC({e}) ?o)"),
+        ] {
+            let plain = fold.replace(e, "false");
+            assert_eq!(
+                ordered(&format!("SELECT ({fold} AS ?l) {{ ?s ex:v ?o }}")),
+                ordered(&format!("SELECT ({plain} AS ?l) {{ ?s ex:v ?o }}")),
+                "{fold}"
+            );
+        }
     }
 
     #[test]

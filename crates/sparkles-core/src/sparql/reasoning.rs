@@ -25,10 +25,7 @@ use crate::index::Perm;
 use crate::store::Snapshot;
 use oxrdf::{Term, Variable};
 use rustc_hash::FxHashMap;
-use spargebra::algebra::{
-    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
-    QueryDataset,
-};
+use spargebra::algebra::{GraphPattern, PropertyPathExpression, QueryDataset};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -794,94 +791,42 @@ struct Collect {
 }
 
 impl Collect {
+    /// Collect from `gp` and from the patterns inside its expressions, in every position
+    /// that the evaluation reads.
     fn walk(&mut self, gp: &GraphPattern) {
+        use super::walk::{Algebra, Visit, visit_algebra_in_order};
         use GraphPattern as G;
-        match gp {
-            G::Bgp { patterns } => {
-                if !patterns.is_empty() {
-                    self.groups.push(patterns.clone());
-                }
-            }
-            G::Path {
-                subject,
-                path,
-                object,
-            } => {
-                let both_const =
-                    matches!(subject, TermPattern::NamedNode(_) | TermPattern::Literal(_))
-                        && matches!(object, TermPattern::NamedNode(_) | TermPattern::Literal(_));
-                self.path(path, !both_const);
-            }
-            G::Join { left, right }
-            | G::Lateral { left, right }
-            | G::Union { left, right }
-            | G::Minus { left, right }
-            | G::SemiJoin { left, right }
-            | G::AntiJoin { left, right } => {
-                self.walk(left);
-                self.walk(right);
-            }
-            G::LeftJoin {
-                left,
-                right,
-                expression,
-            } => {
-                self.walk(left);
-                self.walk(right);
-                if let Some(e) = expression {
-                    self.expr(e);
-                }
-            }
-            G::Filter { expr, inner } => {
-                self.expr(expr);
-                self.walk(inner);
-            }
-            G::Extend {
-                inner, expression, ..
-            }
-            | G::Assign {
-                inner, expression, ..
-            }
-            | G::Unfold {
-                inner, expression, ..
-            } => {
-                self.expr(expression);
-                self.walk(inner);
-            }
-            G::Project { inner, .. }
-            | G::Distinct { inner }
-            | G::Reduced { inner }
-            | G::Slice { inner, .. } => self.walk(inner),
-            G::OrderBy { inner, expression } => {
-                for o in expression {
-                    match o {
-                        OrderExpression::Asc(e) | OrderExpression::Desc(e) => self.expr(e),
+        let done: std::result::Result<(), std::convert::Infallible> =
+            visit_algebra_in_order(Algebra::Pattern(gp), |item| {
+                match item {
+                    // derived facts are in the default graph; SERVICE runs remotely
+                    Algebra::Pattern(G::Graph { .. } | G::Service { .. }) => {
+                        return Ok(Visit::SkipChildren);
                     }
-                }
-                self.walk(inner);
-            }
-            G::Group {
-                inner, aggregates, ..
-            } => {
-                for (_, a) in aggregates {
-                    match a {
-                        AggregateExpression::CountSolutions { .. } => {}
-                        AggregateExpression::FunctionCall { expr, .. } => self.expr(expr),
-                        AggregateExpression::Call { args, .. } => {
-                            args.iter().for_each(|x| self.expr(x));
-                        }
-                        AggregateExpression::Fold { expr, value, .. } => {
-                            self.expr(expr);
-                            if let Some(v) = value {
-                                self.expr(v);
-                            }
+                    Algebra::Pattern(G::Bgp { patterns }) => {
+                        if !patterns.is_empty() {
+                            self.groups.push(patterns.clone());
                         }
                     }
+                    Algebra::Pattern(G::Path {
+                        subject,
+                        path,
+                        object,
+                    }) => {
+                        let both_const =
+                            matches!(subject, TermPattern::NamedNode(_) | TermPattern::Literal(_))
+                                && matches!(
+                                    object,
+                                    TermPattern::NamedNode(_) | TermPattern::Literal(_)
+                                );
+                        self.path(path, !both_const);
+                    }
+                    Algebra::Pattern(_) | Algebra::Expr(_) | Algebra::Aggregate(_) => {}
                 }
-                self.walk(inner);
-            }
-            // derived facts are in the default graph; SERVICE runs remotely
-            G::Graph { .. } | G::Service { .. } | G::Values { .. } => {}
+                Ok(Visit::Continue)
+            });
+        match done {
+            Ok(()) => {}
         }
     }
 
@@ -909,40 +854,6 @@ impl Collect {
             P::NegatedPropertySet(_) => self.paths.push(None),
             #[allow(unreachable_patterns)]
             _ => self.paths.push(None),
-        }
-    }
-
-    fn expr(&mut self, e: &Expression) {
-        use Expression as E;
-        match e {
-            E::Exists(p) => self.walk(p),
-            E::Or(a, b)
-            | E::And(a, b)
-            | E::Equal(a, b)
-            | E::SameTerm(a, b)
-            | E::Greater(a, b)
-            | E::GreaterOrEqual(a, b)
-            | E::Less(a, b)
-            | E::LessOrEqual(a, b)
-            | E::Add(a, b)
-            | E::Subtract(a, b)
-            | E::Multiply(a, b)
-            | E::Divide(a, b) => {
-                self.expr(a);
-                self.expr(b);
-            }
-            E::In(a, l) => {
-                self.expr(a);
-                l.iter().for_each(|x| self.expr(x));
-            }
-            E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => self.expr(a),
-            E::If(a, b, c) => {
-                self.expr(a);
-                self.expr(b);
-                self.expr(c);
-            }
-            E::Coalesce(l) | E::FunctionCall(_, l) => l.iter().for_each(|x| self.expr(x)),
-            E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
         }
     }
 }
@@ -2200,6 +2111,26 @@ mod tests {
             estimate,
             materialized,
             cached,
+        }
+    }
+
+    /// The derivation demands the patterns of every position the evaluation reads.
+    #[test]
+    fn patterns_are_collected_from_every_position() {
+        use crate::sparql::walk::tests::{POSITIONS, pattern};
+        for (text, patterns) in POSITIONS {
+            let mut c = Collect::default();
+            c.walk(&pattern(text));
+            let found = c.groups.iter().map(Vec::len).sum::<usize>() + c.paths.len();
+            assert_eq!(found, *patterns, "{text}");
+        }
+        for text in [
+            "SELECT * { GRAPH ?g { ?s <urn:p> ?o } }",
+            "SELECT * { SERVICE <urn:e> { ?s <urn:p> ?o } }",
+        ] {
+            let mut c = Collect::default();
+            c.walk(&pattern(text));
+            assert!(c.groups.is_empty() && c.paths.is_empty(), "{text}");
         }
     }
 

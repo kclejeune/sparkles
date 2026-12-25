@@ -1967,3 +1967,24 @@ fn restarted_proofs_and_demand_follow_the_last_subclass_support() {
         assert_eq!(rows(&run(&s, q, &materialized())), rebuilt);
     }
 }
+
+/// An EXISTS that stands only in the order keys of a FOLD derives its facts too.
+#[test]
+fn fold_order_keys_read_derived_facts() {
+    let s = store(
+        "ex:Sub rdfs:subClassOf ex:Derived . ex:a ex:p 1 . ex:b ex:p 2 ; a ex:Sub . ex:c ex:p 3 .",
+    );
+    let r = reasoner(&Profile::Rdfs);
+    let fold = |key: &str| {
+        rows(&run(
+            &s,
+            &format!(
+                "SELECT (FOLD(?x ORDER BY {key} ?y) AS ?l) {{ SELECT ?x ?y {{ ?x ex:p ?y }} }}"
+            ),
+            &demand(&r),
+        ))
+    };
+    let derived_first = fold("DESC(EXISTS { ?x a ex:Derived })");
+    assert_eq!(derived_first, fold("DESC(?x = ex:b)"));
+    assert_ne!(derived_first, fold(""));
+}
