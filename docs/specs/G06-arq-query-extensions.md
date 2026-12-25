@@ -1030,7 +1030,8 @@ read and never supplies triples of its own.
 panic, an error or an operation on the dataset that the query reads fails the query, also
 when the callback catches the refusal. So does a result that the engine refuses, such as a
 text that is no local, deterministic CONSTRUCT, calls a registered extension or exceeds the
-memory limit. Inside a write transaction each of these aborts the transaction. A Python
+memory limit, and so does a returned query that fails while it runs. Inside a write
+transaction each of these aborts the transaction. A Python
 query with a callback runs once, also when a signal arrives, since a second attempt would
 repeat the callback's effects. Cancellation and the deadline are checked before and after each call and take
 precedence over the callback's own error. The engine cannot interrupt a callback that is

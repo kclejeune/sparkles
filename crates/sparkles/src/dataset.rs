@@ -1857,40 +1857,6 @@ impl Dataset {
         })
     }
 
-    pub(crate) fn describe_handler(
-        &self,
-        mode: &crate::sparql::describe::DescribeMode,
-    ) -> Result<Option<crate::sparql::describe::StoredHandler>> {
-        use crate::sparql::describe::{DescribeMode, StoredHandler};
-        let DescribeMode::Query(mode) = mode else {
-            return Ok(None);
-        };
-        let name = mode
-            .strip_prefix("query:")
-            .ok_or_else(|| Error::invalid("invalid handler name"))?;
-        let stored = self
-            .queries()
-            .get(name, None)
-            .filter(|s| s.definition.visibility.is_dataset())
-            .ok_or_else(|| Error::invalid("DESCRIBE requires a dataset-visible stored query"))?;
-        let def = stored.definition;
-        if def.parameters.len() != 1
-            || !def.parameters.get("resource").is_some_and(|p| {
-                matches!(
-                    p.kind,
-                    crate::stored::ParamType::Term | crate::stored::ParamType::Iri
-                )
-            })
-        {
-            return Err(Error::invalid(
-                "the handler must declare one resource parameter",
-            ));
-        }
-        let prefixes = self.store().prefixes().into_iter().collect::<Vec<_>>();
-        let q = crate::sparql::parse_query(&def.query, None, &prefixes)?;
-        Ok(Some(StoredHandler::new(mode.clone(), q)?))
-    }
-
     /// Build default [`QueryOptions`] from already-sampled dataset and store settings
     /// without re-reading mutable setting locks.
     pub fn query_options_from_sampled(
@@ -1941,21 +1907,20 @@ impl Dataset {
         opts.stored_describe = self.stored_describe(&opts.describe.mode);
     }
 
-    // Query options are sampled before the statement is parsed, so the stored query is
-    // resolved only when a DESCRIBE requests a resource.
-    fn stored_describe(
+    /// The dataset's stored query for a `query:NAME` mode. Query options are sampled before
+    /// the statement is parsed, so the catalog is read only when a DESCRIBE requests a
+    /// resource.
+    pub(crate) fn stored_describe(
         &self,
         mode: &crate::sparql::describe::DescribeMode,
     ) -> Option<crate::sparql::describe::StoredDescribe> {
-        if !matches!(mode, crate::sparql::describe::DescribeMode::Query(_)) {
+        let crate::sparql::describe::DescribeMode::Query(mode) = mode else {
             return None;
-        }
-        let (dataset, mode) = (self.clone(), mode.clone());
-        Some(crate::sparql::describe::StoredDescribe::new(move || {
-            dataset
-                .describe_handler(&mode)?
-                .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))
-        }))
+        };
+        Some(crate::sparql::describe::StoredDescribe::new(
+            mode.clone(),
+            self.inner.queries.clone(),
+        ))
     }
 
     /// `opts` under the dataset's memory pool, unless they name a pool or a grant.

@@ -27,6 +27,7 @@ use crate::error::{BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::Perm;
 use crate::store::Chunk;
+use crate::stored::{Catalog, ParamType};
 use oxrdf::{Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -117,41 +118,65 @@ impl DescribeHandler for StoredHandler {
     }
 }
 
-type Lookup = dyn Fn() -> Result<StoredHandler> + Send + Sync;
-
-/// The stored query that a dataset keeps for a `query:NAME` mode, looked up when a DESCRIBE
-/// first describes a resource. The lookup reads the dataset, which the callback boundary
-/// refuses, so the engine holds it apart from the handlers that applications supply, and
-/// one of those always takes its place. Only `sparkles::Dataset` makes one.
+/// The stored query that a dataset keeps for a `query:NAME` mode, looked up in the catalog
+/// when a DESCRIBE first describes a resource. It holds data alone and runs no code of the
+/// application, so the engine reads it outside the callback boundary. A handler that an
+/// application supplies always takes its place.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct StoredDescribe {
-    lookup: Arc<Lookup>,
+    mode: String,
+    catalog: Arc<Catalog>,
     resolved: Arc<std::sync::OnceLock<StoredHandler>>,
 }
 
 impl std::fmt::Debug for StoredDescribe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StoredDescribe")
+        f.debug_struct("StoredDescribe")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
     }
 }
 
 impl StoredDescribe {
-    pub fn new(lookup: impl Fn() -> Result<StoredHandler> + Send + Sync + 'static) -> Self {
+    /// The query of `catalog` that `mode` names with its `query:` prefix.
+    pub fn new(mode: String, catalog: Arc<Catalog>) -> Self {
         Self {
-            lookup: Arc::new(lookup),
+            mode,
+            catalog,
             resolved: Default::default(),
         }
     }
 
-    fn query(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>> {
+    /// The checked query, or why the catalog has none that can describe a resource.
+    pub fn resolve(&self) -> Result<&StoredHandler> {
         if let Some(handler) = self.resolved.get() {
-            return handler.construct(mode, resource);
+            return Ok(handler);
         }
-        let handler = (self.lookup)()?;
-        self.resolved
-            .get_or_init(|| handler)
-            .construct(mode, resource)
+        let name = self
+            .mode
+            .strip_prefix("query:")
+            .ok_or_else(|| Error::invalid("invalid handler name"))?;
+        let def = self
+            .catalog
+            .get(name, None)
+            .map(|stored| stored.definition)
+            .filter(|def| def.visibility.is_dataset())
+            .ok_or_else(|| Error::invalid("DESCRIBE requires a dataset-visible stored query"))?;
+        if def.parameters.len() != 1
+            || !def
+                .parameters
+                .get("resource")
+                .is_some_and(|p| matches!(p.kind, ParamType::Term | ParamType::Iri))
+        {
+            return Err(Error::invalid(
+                "the handler must declare one resource parameter",
+            ));
+        }
+        // The catalog keeps only queries that declare the prefixes they use.
+        let query = super::parse_query(&def.query, None, &[])?;
+        let handler = StoredHandler::new(self.mode.clone(), query)?;
+        Ok(self.resolved.get_or_init(|| handler))
     }
 }
 
@@ -849,8 +874,9 @@ impl Describer<'_> {
             return self.describe_all(resources, last);
         };
         let application = ctx.describe_handler.as_deref();
-        // A result that the engine refuses is a failure of the callback, which an enclosing
-        // write transaction may not outlive, even when its caller drops the error.
+        // A result that the engine refuses, or a query that fails while it runs, is a failure
+        // of the callback, which an enclosing write transaction may not outlive, even when its
+        // caller drops the error.
         let latch = |e: &Error| {
             if application.is_some() {
                 ctx.fail_extension(ScalarError::from_engine(e));
@@ -870,7 +896,7 @@ impl Describer<'_> {
             };
             let query = match (application, &ctx.stored_describe) {
                 (Some(handler), _) => call_handler(ctx, handler, mode, &term).inspect_err(latch)?,
-                (None, Some(stored)) => stored.query(mode, &term)?,
+                (None, Some(stored)) => stored.resolve()?.construct(mode, &term)?,
                 (None, None) => return Err(Error::invalid("unavailable DESCRIBE handler")),
             };
             if prepared
@@ -920,7 +946,7 @@ impl Describer<'_> {
             // The names of the query's variables stay in the context when the query is gone.
             let first = ctx.nvars();
             let names = ctx.charge(q.bytes).inspect_err(latch)?;
-            super::depth::with_stack(q.depth, || ctx.with_group_plans(run))?;
+            super::depth::with_stack(q.depth, || ctx.with_group_plans(run)).inspect_err(latch)?;
             ctx.retain_var_names(first, names).inspect_err(latch)?;
             if self.truncated {
                 break;

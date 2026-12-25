@@ -6,6 +6,7 @@ use crate::io::Source as LoadSource;
 use crate::sparql::pool::QueryPool;
 use crate::sparql::{CursorOptions, QueryExecution, QueryOptions, query, query_cursor};
 use crate::store::{Store, StoreOptions};
+use crate::stored::Viewer;
 use oxrdfio::RdfFormat;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -334,6 +335,55 @@ fn a_refused_callback_result_aborts_the_enclosing_transaction() {
     txn.commit().unwrap();
 }
 
+/// A valid query that fails while it runs is a failure of the callback too, on both
+/// execution paths.
+#[test]
+fn a_callback_query_over_its_budget_aborts_the_enclosing_transaction() {
+    // Five independent patterns over four triples make 1024 rows.
+    const WIDE: &str = "CONSTRUCT { ?a <urn:x> ?b . ?c <urn:x> ?d . ?e <urn:x> ?resource } \
+        WHERE { ?a <urn:p> ?v . ?b <urn:p> ?w . ?c <urn:p> ?x . ?d <urn:p> ?y . ?e <urn:p> ?z }";
+    let store = store();
+    for (text, stream) in [(WIDE, false), (WIDE, true), (COPY, false), (COPY, true)] {
+        let mut txn = store.write();
+        let mut term = |iri: &str| {
+            let iri = oxrdf::NamedNode::new_unchecked(iri);
+            txn.intern(&iri.into()).unwrap()
+        };
+        let (s, p) = (term("urn:pending"), term("urn:p"));
+        txn.insert([s, p, s, Id::DEFAULT_GRAPH]).unwrap();
+        let mut opts = options(move |_, _| Ok(text.into()));
+        opts.max_rows_produced = Some(1000);
+        let view = Arc::new(txn.view());
+        let result = if stream {
+            let drain = || -> Result<()> {
+                let execution = query_cursor(view, DESCRIBE, &opts, &Default::default())?;
+                let QueryExecution::Graph(mut cursor) = execution else {
+                    panic!("expected a graph cursor");
+                };
+                while cursor.next_batch()?.is_some() {}
+                Ok(())
+            };
+            drain()
+        } else {
+            query(view, DESCRIBE, &opts).map(drop)
+        };
+        if text == COPY {
+            // The same budget is enough for a small query, and the transaction commits.
+            result.unwrap();
+            txn.commit().unwrap();
+            assert_eq!(store.snapshot().len(), 4, "stream: {stream}");
+            continue;
+        }
+        let error = result.expect_err("the budget");
+        let Error::BudgetExceeded(budget) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(budget.kind, BudgetKind::RowsProduced);
+        assert!(txn.commit().is_err(), "stream: {stream}");
+        assert_eq!(store.snapshot().len(), 3, "stream: {stream}");
+    }
+}
+
 /// The query's context knows the extensions of its own pattern only, so a handler's query
 /// that calls one is refused before it runs.
 #[test]
@@ -376,21 +426,27 @@ fn a_callback_query_may_not_call_a_registered_extension() {
 #[test]
 fn an_applications_handler_replaces_the_stored_query() {
     let store = store();
-    let mode = DescribeMode::parse("query:test").unwrap();
-    let handler = |predicate: &str| {
-        let text = format!("CONSTRUCT {{ ?resource <{predicate}> 1 }} WHERE {{}}");
-        let query = crate::sparql::parse_query(&text, None, &[]).unwrap();
-        StoredHandler::new("query:test".into(), query)
-    };
+    let catalog = Catalog::open(None).unwrap();
+    let definition = serde_json::from_value(serde_json::json!({
+        "query": "CONSTRUCT { ?resource <urn:stored> ?o } WHERE { ?resource <urn:p> ?o }",
+        "parameters": { "resource": { "type": "term" } },
+    }))
+    .unwrap();
+    catalog
+        .put("test", definition, Default::default(), Viewer::TRUSTED)
+        .unwrap();
     let mut opts = QueryOptions {
-        stored_describe: Some(StoredDescribe::new(move || handler("urn:stored"))),
+        stored_describe: Some(StoredDescribe::new("query:test".into(), Arc::new(catalog))),
         ..Default::default()
     };
-    opts.describe.mode = mode;
+    opts.describe.mode = DescribeMode::parse("query:test").unwrap();
     let got = eager(&store, DESCRIBE, &opts).unwrap();
     assert!(got.iter().all(|t| t.contains("urn:stored")), "{got:?}");
     assert_eq!(streamed(&store, DESCRIBE, &opts).unwrap(), got);
-    opts.describe_handler = Some(Arc::new(handler("urn:given").unwrap()));
+    let given = "CONSTRUCT { ?resource <urn:given> 1 } WHERE {}";
+    let given = crate::sparql::parse_query(given, None, &[]).unwrap();
+    let given = StoredHandler::new("query:test".into(), given).unwrap();
+    opts.describe_handler = Some(Arc::new(given));
     let got = eager(&store, DESCRIBE, &opts).unwrap();
     assert_eq!(got.len(), 3);
     assert!(got.iter().all(|t| t.contains("urn:given")), "{got:?}");

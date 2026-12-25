@@ -250,7 +250,9 @@ impl DescribeSetting {
     }
 
     pub fn set(&self, o: DescribeOptions) -> Result<()> {
-        self.ds.describe_handler(&o.mode)?;
+        if let Some(stored) = self.ds.stored_describe(&o.mode) {
+            stored.resolve()?;
+        }
         self.ds.store().set_describe_settings(Some(o))
     }
 
