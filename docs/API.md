@@ -5891,15 +5891,17 @@ under a shared in-flight byte cap of at most 64 MiB, and each chunk buffer grows
 cutoff and into an unnamed temporary file past it.
 
 An RDF/XML document of 4 MiB or more whose root is `rdf:RDF` is cut between the root's
-children, and the bulk loader parses the pieces on several threads, each of at least
-2 MiB. This holds for a plain file of any size, which is read from its mapping, and for a
-document that is in memory or that buffered mode reads whole. The result is that of one
-parse of the document. The pieces share its blank node labels and its
-[entity budget](#nesting-limits), and the error reported is the first in the document. A
-document is parsed on one thread when it uses `rdf:ID` or `rdf:bagID`, when its document
-type and root start tag take more than 256 KiB, or when the load is lenient. So is a
-compressed document or a stream past the cutoff, for which a larger `--auto-buffer-bytes`
-or `--parse-mode buffered` allows the cut.
+children, and the bulk loader parses the pieces on several threads. It cuts at most one
+piece for every 2 MiB of the document and aims at pieces of equal size. A piece ends
+with a whole element, so the last piece can be smaller than 2 MiB. This holds for a
+plain file of any size, which is read from its mapping, and for a document that is in
+memory or that buffered mode reads whole. The result is that of one parse of the
+document. The pieces share its blank node labels and its [entity
+budget](#nesting-limits), and the error reported is the first in the document. A
+document is parsed on one thread when it uses `rdf:ID` or an attribute that could stand
+for it, when its document type and root start tag take more than 256 KiB, or when the
+load is lenient. So is a compressed document or a stream past the cutoff, for which a
+larger `--auto-buffer-bytes` or `--parse-mode buffered` allows the cut.
 
 `guard::WriteOptions::before_publish`
 takes a `PublishHook` that the store runs after a write is parsed, indexed and validated,

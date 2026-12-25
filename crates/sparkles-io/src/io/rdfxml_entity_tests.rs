@@ -176,6 +176,48 @@ fn each_limit_of_the_declarations_is_exact() {
 }
 
 #[test]
+fn references_to_characters_count_as_the_characters() {
+    let used = node("<e:p>&e;</e:p>");
+    for (reference, character) in [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&#65;", "A"),
+        ("&#xE9;", "\u{e9}"),
+        ("&#x20AC;", "\u{20ac}"),
+        ("&#128512;", "\u{1f600}"),
+    ] {
+        // as many characters as fit, and `x` for the bytes left over
+        let n = MAX_ENTITY_BYTES / character.len();
+        let rest = "x".repeat(MAX_ENTITY_BYTES % character.len());
+        let value = reference.repeat(n) + &rest;
+        let quads = parse(&document(&entity("e", &value), &used)).unwrap();
+        let want = character.repeat(n) + &rest;
+        assert_eq!(want.len(), MAX_ENTITY_BYTES);
+        assert!(quads[0].contains(&want), "{reference}");
+        refused(
+            &document(&entity("e", &(value + "x")), &used),
+            "An entity expands to more than",
+        );
+    }
+    // they count the same towards the budget of the document
+    let full = |n: usize| -> String {
+        (0..n)
+            .map(|i| entity(&format!("e{i}"), &"&amp;".repeat(MAX_ENTITY_BYTES)))
+            .collect()
+    };
+    let n = MAX_ENTITY_EXPANSION / MAX_ENTITY_BYTES;
+    assert_eq!(parse(&document(&full(n), "")).unwrap().len(), 0);
+    refused(
+        &document(&full(n + 1), ""),
+        "entities of the document expand",
+    );
+    // a reference to no character is refused as before
+    for reference in ["&#0;", "&#+65;", "&#xD800;", "&#;"] {
+        assert!(parse(&document(&entity("e", reference), &used)).is_err());
+    }
+}
+
+#[test]
 fn quadratic_expansion_is_refused_wherever_the_references_are() {
     let declarations = entity("e", &"x".repeat(MAX_ENTITY_BYTES));
     let n = 2 * MAX_ENTITY_EXPANSION / MAX_ENTITY_BYTES;

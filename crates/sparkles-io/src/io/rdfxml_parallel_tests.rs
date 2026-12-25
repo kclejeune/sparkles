@@ -221,6 +221,80 @@ fn the_pieces_share_one_entity_budget() {
     }
 }
 
+/// The second piece uses up most of the budget while the first one waits. The error is
+/// still the first of the document, a syntax error or the budget, and the sinks get no
+/// more expanded values than the budget allows.
+#[test]
+fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
+    struct Late<'a>(&'a AtomicUsize);
+    impl QuadSink for Late<'_> {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            if q.subject.to_string() == "<urn:s0>" {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if let oxrdf::Term::Literal(l) = &q.object {
+                self.0.fetch_add(l.value().len(), Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let most = (MAX_ENTITY_EXPANSION - MAX_ENTITY_BYTES) / (MAX_ENTITY_BYTES - 256);
+    // either half is within the budget, and the two are over it
+    let n = 2 * most - 4;
+    let doc = expanding(n);
+    let broken = |i: usize| {
+        let child = format!("<rdf:Description rdf:about=\"urn:s{i}\">");
+        assert!(doc.contains(&child));
+        doc.replacen(&child, &format!("{child}<x:q>&nope;</x:q>"), 1)
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for (doc, message) in [
+        // in the first piece, before the document is over the budget
+        (broken(most / 2), "nope"),
+        // in the second piece, before and after
+        (broken(most - 1), "nope"),
+        (broken(most + 4), "entities of the document expand"),
+        (doc.clone(), "entities of the document expand"),
+    ] {
+        let want = parse(&whole(&doc), 1).unwrap_err().to_string();
+        assert!(want.contains(message), "{want}");
+        let handed = AtomicUsize::new(0);
+        let src = source(&doc);
+        let got = pool
+            .install(|| parse_source(&src, 2, || Late(&handed)))
+            .unwrap_err();
+        assert_eq!(got.to_string(), want);
+        assert!(handed.into_inner() <= MAX_ENTITY_EXPANSION);
+        let got = pool.install(|| parse_triples(&src, 2)).unwrap_err();
+        assert_eq!(got.to_string(), want);
+    }
+}
+
+#[test]
+fn an_id_in_a_divided_namespace_is_used_once_in_the_document() {
+    let id = |doc: &str, i: usize| {
+        let about = format!("rdf:about=\"&go;{i}\"");
+        assert!(doc.contains(&about));
+        doc.replacen(&about, "i:D=\"same\"", 1)
+    };
+    let doc = document(120).replacen(
+        "xml:lang=\"en\"",
+        "xml:lang=\"en\" xmlns:i=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#I\"",
+        1,
+    );
+    let doc = id(&id(&doc, 10), 110);
+    let want = parse(&whole(&doc), 1).unwrap_err().to_string();
+    assert!(want.contains("already been used"), "{want}");
+    assert_eq!(parse(&source(&doc), 8).unwrap_err().to_string(), want);
+}
+
 /// The sink of the last piece fails. The others are stopped, mostly as they read, and the
 /// error reported is the one of the sink although their pieces come first.
 #[test]

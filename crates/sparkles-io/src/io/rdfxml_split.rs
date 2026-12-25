@@ -9,7 +9,7 @@
 //! triples that the run gives in the whole document, since RDF/XML ties a triple to the
 //! elements around it and to the root's attributes only. `rdf:nodeID` labels are kept as
 //! written, so references between pieces hold. Two things span the document: the check that an `rdf:ID` is used
-//! once, so a document with an `ID` attribute is not cut, and the order of the triples,
+//! once, so a document with an attribute that may be `rdf:ID` is not cut, and the order of the triples,
 //! which the caller keeps by joining the pieces in order.
 //!
 //! The scanner reads the markup of well-formed XML: the prolog with its document type
@@ -35,7 +35,9 @@ impl<'a> Pieces<'a> {
     /// which includes a prolog or root start tag that `parser` refuses.
     pub(super) fn cut(parser: oxrdfxml::RdfXmlParser, doc: &'a [u8], n: usize) -> Option<Self> {
         let split = split(doc, n)?;
-        let fragments = parser.for_fragments(&doc[..split.head]).ok()?;
+        let fragments = parser
+            .for_fragments(&doc[..split.head], split.runs.len())
+            .ok()?;
         Some(Pieces {
             doc,
             split,
@@ -66,9 +68,20 @@ impl<'a> Pieces<'a> {
         (&self.doc[start..end], to - from)
     }
 
-    /// A parser of `reader`, which reads one of the pieces.
-    pub(super) fn parser<R: Read>(&self, reader: R) -> oxrdfxml::ReaderRdfXmlParser<R> {
-        self.fragments.for_reader(reader)
+    /// The parser of the `i`th piece, which `reader` reads.
+    pub(super) fn parser<R: Read>(&self, i: usize, reader: R) -> oxrdfxml::ReaderRdfXmlParser<R> {
+        self.fragments.for_reader(i, reader)
+    }
+
+    /// Whether the pieces together have used up the budget for expanding entities, so that
+    /// the document is refused.
+    pub(super) fn is_over_budget(&self) -> bool {
+        self.fragments.is_over_budget()
+    }
+
+    /// The error of the budget if the pieces up to the `i`th have used it up.
+    pub(super) fn check_budget(&self, i: usize) -> Result<(), oxrdfxml::RdfXmlSyntaxError> {
+        self.fragments.check_budget(i)
     }
 }
 
@@ -177,9 +190,21 @@ fn split(doc: &[u8], n: usize) -> Option<Split> {
     (runs.len() >= 2).then_some(Split { head, runs, end })
 }
 
-/// Whether an attribute name is `ID` in some namespace, as `rdf:ID` is.
+const RDF_ID: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#ID";
+
+/// Whether an attribute with this name is `rdf:ID` in some scope of namespaces.
+///
+/// The parser joins the namespace and the local name, whatever is after the first colon,
+/// and expands the references of the two together. The local name may therefore be any end
+/// of the IRI, such as `D` in a namespace that ends in `#I`. One with a reference, which is
+/// not a name in XML, is taken for `rdf:ID` too. The parser ignores names that start with
+/// `xml`.
 fn is_id(name: &[u8]) -> bool {
-    name == b"ID" || name.ends_with(b":ID")
+    if name.starts_with(b"xml") {
+        return false;
+    }
+    let local = memchr::memchr(b':', name).map_or(name, |colon| &name[colon + 1..]);
+    RDF_ID.ends_with(local) || memchr::memchr2(b'&', b';', local).is_some()
 }
 
 enum Markup {
@@ -307,7 +332,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// A start tag of an element under the root, past its `>`: whether it is empty
-    /// (`/>`), or `None` when it has an `ID` attribute or is not closed.
+    /// (`/>`), or `None` when it may have an `rdf:ID` attribute or is not
+    /// closed.
     fn tag(&mut self) -> Option<bool> {
         let start = self.i;
         loop {
@@ -417,23 +443,27 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// Whether a start tag has an attribute whose local name is `ID` or `bagID`, in any
-/// namespace, as `rdf:ID` and `rdf:bagID` are: a name before an `=` outside the quoted
-/// values, with any white space between the two.
+/// Whether a start tag has an attribute that [`is_id`]: a name before an `=` outside the
+/// quoted values, with any white space between the two.
 fn has_id(tag: &[u8]) -> bool {
+    let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
     let mut quote = None;
+    // the end of the last quoted value, which a name may follow at once
+    let mut from = 0;
     for (i, &c) in tag.iter().enumerate() {
         match quote {
-            Some(q) if c == q => quote = None,
+            Some(q) if c == q => {
+                quote = None;
+                from = i + 1;
+            }
             Some(_) => {}
             None if c == b'"' || c == b'\'' => quote = Some(c),
             None if c == b'=' => {
-                let name = tag[..i].trim_ascii_end();
-                let at = name
-                    .iter()
-                    .rposition(|b| b.is_ascii_whitespace() || *b == b':')
-                    .map_or(0, |j| j + 1);
-                if matches!(&name[at..], b"ID" | b"bagID") {
+                let before = &tag[from..i];
+                let end = before.iter().rposition(|c| !space(c)).map_or(0, |j| j + 1);
+                let name = &before[..end];
+                let start = name.iter().rposition(space).map_or(0, |j| j + 1);
+                if is_id(&name[start..]) {
                     return true;
                 }
             }
@@ -492,7 +522,6 @@ mod tests {
             DOC.replace("rdf:about=\"B\"", "rdf:ID=\"B\""),
             DOC.replace("rdf:about=\"B\"", "rdf:ID\t=\"B\""),
             DOC.replace("rdf:about=\"B\"", "r:ID\n =\r\"B\""),
-            DOC.replace("rdf:about=\"B\"", "rdf:bagID=\"B\""),
             DOC.replace("<rdf:RDF ", "<RDF ")
                 .replace("</rdf:RDF>", "</RDF>"),
             DOC.replace("<!-- after -->", "<x/>"),
@@ -508,6 +537,9 @@ mod tests {
             assert!(split(d.as_bytes(), 3).is_none(), "{d}");
         }
         assert!(split(DOC.as_bytes(), 1).is_none());
+        // the parser checks `rdf:bagID` on its own element only
+        let bag = DOC.replace("rdf:about=\"B\"", "rdf:bagID=\"B\"");
+        assert!(split(bag.as_bytes(), 3).is_some());
         // a long prolog would be read again for each piece
         let long = DOC.replace("a comment with", &"x".repeat(MAX_HEAD));
         assert!(split(long.as_bytes(), 3).is_none());
@@ -616,7 +648,53 @@ mod tests {
             assert_eq!(parse(&b, 8).unwrap_err().to_string(), want, "{spacing:?}");
         }
         assert!(!has_id(b"<x a=\"rdf:ID=\" b='ID = 1'>"));
-        assert!(has_id(b"<x a=\"1\" ID =\"2\">"));
+        assert!(has_id(b"<x a=\"1\" r:ID =\"2\">"));
+        assert!(has_id(b"<x a=\"1\"r:ID=\"2\">"));
+        for ignored in [
+            &b"<x xmlns:ID='1'>"[..],
+            b"<x xmlns='1'>",
+            b"<x r:bagID='1'>",
+            b"<x r:id='1'>",
+        ] {
+            assert!(!has_id(ignored));
+        }
+    }
+
+    /// The parser takes an attribute for `rdf:ID` by its namespace and local name joined
+    /// and expanded, however the IRI is divided between the two.
+    #[test]
+    fn an_id_is_recognized_however_its_name_is_divided() {
+        let ns = "http://www.w3.org/1999/02/22-rdf-syntax-ns";
+        for (namespace, attribute) in [
+            (format!("{ns}#"), "i:ID"),
+            (format!("{ns}#I"), "i:D"),
+            (format!("{ns}#ID"), "i:"),
+            (ns.to_owned(), "i:#ID"),
+            ("&rdfi;".to_owned(), "i:D"),
+            (format!("{ns}#"), "i:&#73;D"),
+            (format!("{ns}#&#7"), "i:3;D"),
+        ] {
+            let d = document(300)
+                .replacen("[ ", &format!("[ <!ENTITY rdfi \"{ns}#I\" > "), 1)
+                .replacen(
+                    "xml:lang=",
+                    &format!("xmlns:i=\"{namespace}\" xml:lang="),
+                    1,
+                );
+            assert!(split(d.as_bytes(), 8).is_some());
+            let id = |d: &str, class: &str, id: &str| {
+                let about = format!("<owl:Class rdf:about=\"&obo;{class}\">");
+                assert!(d.contains(&about));
+                d.replacen(&about, &format!("<owl:Class {attribute}=\"{id}\">"), 1)
+            };
+            let one = id(&d, "C10", "same");
+            let twice = id(&one, "C250", "same");
+            let want = parse(&twice, 1).unwrap_err().to_string();
+            assert!(want.contains("already been used"), "{attribute}: {want}");
+            assert_eq!(parse(&twice, 8).unwrap_err().to_string(), want);
+            let other = id(&one, "C250", "other");
+            assert_eq!(parse(&other, 8).unwrap(), parse(&other, 1).unwrap());
+        }
     }
 
     #[test]

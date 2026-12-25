@@ -1,5 +1,5 @@
 use crate::canonical::CanonicalLiteral;
-use crate::entities::Entities;
+use crate::entities::{Budget, Entities};
 use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
 use crate::utils::*;
 use oxilangtag::LanguageTag;
@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::io::{BufReader, Read};
 use std::str;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, BufReader as AsyncBufReader};
 
@@ -209,15 +208,23 @@ impl RdfXmlParser {
         }
     }
 
-    /// Sparkles patch: prepares to parse a document in fragments, such as on several
-    /// threads. `head` is the document up to the end of its `rdf:RDF` start tag.
+    /// Sparkles patch: prepares to parse a document in `fragments` fragments, such as on
+    /// several threads. `head` is the document up to the end of its `rdf:RDF` start tag.
     ///
     /// Each fragment is a document of its own that starts with `head`, continues with some
     /// of the children of the root and ends with the root's end tag. The fragments share
     /// the entities that `head` declares and one entity expansion budget, so the limits
-    /// hold for the whole document however many fragments it is parsed in. The check that
+    /// hold for the whole document however many fragments it is parsed in. A fragment is
+    /// refused only for what it and the fragments before it expand, so that a later one
+    /// cannot take the place of its own errors. The caller therefore asks
+    /// [`RdfXmlFragments::is_over_budget`] before it keeps a triple, and
+    /// [`RdfXmlFragments::check_budget`] for each fragment in order at the end. The check that
     /// an `rdf:ID` is used once covers only one fragment at a time.
-    pub fn for_fragments(self, head: &[u8]) -> Result<RdfXmlFragments, RdfXmlParseError> {
+    pub fn for_fragments(
+        self,
+        head: &[u8],
+        fragments: usize,
+    ) -> Result<RdfXmlFragments, RdfXmlParseError> {
         let mut parser = self.clone().for_slice(head);
         while parser.parser.state.len() == 1 && !parser.parser.is_end {
             parser.parse_step()?;
@@ -231,10 +238,13 @@ impl RdfXmlParser {
         if !matches!(state.last(), Some(RdfXmlState::Rdf { .. })) {
             return Err(RdfXmlSyntaxError::msg("The root element is not rdf:RDF").into());
         }
+        // what the head expands counts for the first fragment, and so for all
+        let shared = Budget::new(fragments);
+        shared.add(0, expanded.total());
         Ok(RdfXmlFragments {
             parser: self,
             entities,
-            expanded,
+            expanded: Arc::new(shared),
         })
     }
 
@@ -247,8 +257,8 @@ impl RdfXmlParser {
                 base_iri: self.base.clone(),
             }],
             entities: Arc::default(),
-            expanded: Arc::default(),
-            fragment: false,
+            expanded: Arc::new(Budget::new(1)),
+            fragment: None,
             in_literal_depth: 0,
             known_rdf_id: HashSet::default(),
             is_end: false,
@@ -264,17 +274,30 @@ impl RdfXmlParser {
 pub struct RdfXmlFragments {
     parser: RdfXmlParser,
     entities: Arc<Entities>,
-    expanded: Arc<AtomicUsize>,
+    expanded: Arc<Budget>,
 }
 
 impl RdfXmlFragments {
-    /// Parses one fragment. The parsers can run at the same time.
-    pub fn for_reader<R: Read>(&self, reader: R) -> ReaderRdfXmlParser<R> {
+    /// Parses the fragment at `index` in the document, once. The parsers can run at the
+    /// same time.
+    pub fn for_reader<R: Read>(&self, index: usize, reader: R) -> ReaderRdfXmlParser<R> {
         let mut reader = self.parser.clone().for_reader(reader);
         reader.parser.entities = Arc::clone(&self.entities);
         reader.parser.expanded = Arc::clone(&self.expanded);
-        reader.parser.fragment = true;
+        reader.parser.fragment = Some(index);
         reader
+    }
+
+    /// Whether the fragments together have used up the entity expansion budget. The
+    /// document is then refused, and no more of its triples are to be kept.
+    pub fn is_over_budget(&self) -> bool {
+        self.entities.is_over(&self.expanded)
+    }
+
+    /// The error of the budget if the fragments up to `index` have used it up. It comes
+    /// before an error that the parser of this fragment gave.
+    pub fn check_budget(&self, index: usize) -> Result<(), RdfXmlSyntaxError> {
+        self.entities.check(&self.expanded, index)
     }
 }
 
@@ -876,9 +899,9 @@ struct InternalRdfXmlParser<R> {
     state: Vec<RdfXmlState>,
     entities: Arc<Entities>,
     /// Sparkles patch: the bytes counted against the entity expansion budget
-    expanded: Arc<AtomicUsize>,
-    /// Sparkles patch: this is a parser of [`RdfXmlFragments`]
-    fragment: bool,
+    expanded: Arc<Budget>,
+    /// Sparkles patch: the index of the fragment for a parser of [`RdfXmlFragments`]
+    fragment: Option<usize>,
     in_literal_depth: usize,
     known_rdf_id: HashSet<String>,
     is_end: bool,
@@ -2223,10 +2246,11 @@ impl<R> InternalRdfXmlParser<R> {
     /// expanded, against the budget of the document. What a fragment repeats of the
     /// document, the prolog and the root start tag, was counted when it was first read.
     fn charge_expansion(&self, raw: &[u8]) -> Result<(), RdfXmlSyntaxError> {
-        if self.fragment && self.state.len() == 1 {
+        if self.fragment.is_some() && self.state.len() == 1 {
             return Ok(());
         }
-        self.entities.charge(raw, &self.expanded)
+        self.entities
+            .charge(raw, &self.expanded, self.fragment.unwrap_or(0))
     }
 
     /// Sparkles patch: counts what the canonical form of a start tag expands, which is

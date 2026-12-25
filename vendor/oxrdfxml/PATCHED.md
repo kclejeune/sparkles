@@ -53,7 +53,8 @@ modules `src/canonical.rs` and `src/entities.rs`.
 - **Fragments of one document.** `RdfXmlParser::for_fragments` reads the prolog and the
   root start tag of a document once and gives parsers for pieces of it that run on
   several threads. They share the declared entities and one expansion budget, so cutting
-  a document does not multiply its limits.
+  a document does not multiply its limits. A fragment is refused only for what it and the
+  fragments before it expand, so the first error of the document can be told.
 
 An `rdf:datatype` literal keeps the lexical form of its text, as §7.2.16 says, whatever
 its datatype, so `rdf:datatype="&rdf;XMLLiteral"` content is the same term as the same

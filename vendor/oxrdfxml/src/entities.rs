@@ -46,6 +46,36 @@ struct Entity {
     depth: usize,
 }
 
+/// The bytes counted against the expansion budget of a document, for each of the fragments
+/// it is parsed in. Each fragment is counted by one parser.
+pub struct Budget {
+    total: AtomicUsize,
+    spent: Box<[AtomicUsize]>,
+}
+
+impl Budget {
+    pub fn new(fragments: usize) -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            spent: (0..fragments.max(1)).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Adds to the count of `fragment`, which stops just past the budget so that no sum
+    /// overflows.
+    pub fn add(&self, fragment: usize, counted: usize) {
+        let spent = &self.spent[fragment];
+        let before = spent.load(Ordering::Relaxed);
+        let after = before.saturating_add(counted).min(MAX_ENTITY_EXPANSION + 1);
+        spent.store(after, Ordering::Relaxed);
+        self.total.fetch_add(after - before, Ordering::Relaxed);
+    }
+}
+
 /// The entities a document type declares.
 #[derive(Default)]
 pub struct Entities {
@@ -99,11 +129,14 @@ impl Entities {
         Ok(())
     }
 
-    /// Counts the expansion of `raw`, an attribute value, a text or a name, against the
-    /// budget, of which `spent` bytes are used. It is called before `raw` is expanded.
-    /// The parsers of one document's fragments share `spent`. Whatever order they count
-    /// in, one of them is refused exactly when the whole document is over the budget.
-    pub fn charge(&self, raw: &[u8], spent: &AtomicUsize) -> Result<(), RdfXmlSyntaxError> {
+    /// Counts the expansion of `raw`, an attribute value, a text or a name in one fragment
+    /// of the document, against the budget. It is called before `raw` is expanded.
+    pub fn charge(
+        &self,
+        raw: &[u8],
+        budget: &Budget,
+        fragment: usize,
+    ) -> Result<(), RdfXmlSyntaxError> {
         if self.values.is_empty() {
             return Ok(());
         }
@@ -115,15 +148,27 @@ impl Entities {
         if counted == 0 {
             return Ok(());
         }
-        // neither is added once the budget is passed, so the sum cannot overflow
-        if counted > MAX_ENTITY_EXPANSION || spent.load(Ordering::Relaxed) > MAX_ENTITY_EXPANSION {
-            return Err(exceeded());
-        }
-        let spent = spent.fetch_add(counted, Ordering::Relaxed) + counted;
+        budget.add(fragment, counted);
+        self.check(budget, fragment)
+    }
+
+    /// Refuses `fragment` once it and the fragments before it have used up the budget,
+    /// which is where a parse of the whole document is refused at the latest.
+    pub fn check(&self, budget: &Budget, fragment: usize) -> Result<(), RdfXmlSyntaxError> {
+        let spent: usize = budget.spent[..=fragment]
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .sum();
         if self.declared + spent > MAX_ENTITY_EXPANSION {
             return Err(exceeded());
         }
         Ok(())
+    }
+
+    /// Whether all fragments together have used up the budget, so that the document is
+    /// refused, although an earlier fragment may still hold the first error.
+    pub fn is_over(&self, budget: &Budget) -> bool {
+        self.declared + budget.total() > MAX_ENTITY_EXPANSION
     }
 
     /// The most bytes that `raw` takes once its references are expanded, and the depth of
@@ -138,17 +183,37 @@ impl Entities {
                 break; // the expansion refuses it
             };
             let name = &rest[..end];
-            if resolve_xml_entity(name).is_none() {
-                if let Some(entity) = self.values.get(name) {
-                    // the reference is `&`, the name and `;`
-                    bytes = (bytes - (end + 2)).saturating_add(entity.value.len());
-                    depth = depth.max(entity.depth);
-                }
+            // what the reference stands for, or `None` if the expansion refuses it
+            let decoded = if let Some(number) = name.strip_prefix('#') {
+                character(number).map(char::len_utf8)
+            } else if let Some(value) = resolve_xml_entity(name) {
+                Some(value.len())
+            } else if let Some(entity) = self.values.get(name) {
+                depth = depth.max(entity.depth);
+                Some(entity.value.len())
+            } else {
+                None
+            };
+            if let Some(decoded) = decoded {
+                // the reference is `&`, the name and `;`
+                bytes = (bytes - (end + 2)).saturating_add(decoded);
             }
             rest = &rest[end + 1..];
         }
         (bytes, depth)
     }
+}
+
+/// The character that `&#number;` refers to.
+fn character(number: &str) -> Option<char> {
+    let (digits, radix) = match number.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    if digits.starts_with('+') {
+        return None; // which `from_str_radix` would accept
+    }
+    char::from_u32(u32::from_str_radix(digits, radix).ok()?).filter(|c| *c != '\0')
 }
 
 fn exceeded() -> RdfXmlSyntaxError {
