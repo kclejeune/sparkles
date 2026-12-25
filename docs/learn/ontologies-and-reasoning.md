@@ -27,9 +27,8 @@ acts on conflicting beliefs.
 
 ## Turning deployment policy into derived facts and proofs
 
-How do facts split across the default catalog and live telemetry produce both an inferred
-approval requirement and a hard stop on a conflicting agent write? The diagram below traces
-the full OWL 2 RL chain before running the commands that build it.
+Facts split across the default catalog and live telemetry combine under OWL 2 RL rules to
+derive a deployment approval requirement and catch a conflicting agent write.
 
 ```mermaid
 flowchart TD
@@ -37,20 +36,24 @@ flowchart TD
         rw["ops:refund-worker"] -->|"ops:dependsOn (default)"| pg["ops:payments-gateway"]
         pg -->|"owl:sameAs (telemetry)"| ba["ops:billing-api"]
         ba -->|"ops:dependsOn (default)"| ld["ops:ledger-db"]
-        ld -->|"a ops:PiiStore"| ss["ops:SensitiveStore"]
+        ld -->|"rdf:type"| pii["ops:PiiStore"]
+        pii -->|"rdfs:subClassOf"| ss["ops:SensitiveStore"]
     end
     subgraph inferred["Derived by OWL 2 RL rules"]
         step1["eq-rep-o: refund-worker dependsOn billing-api"]
         step2["prp-trp: refund-worker dependsOn ledger-db"]
-        req["ops:refund-worker a ops:RequiresHumanApproval"]
+        step3["cax-sco: ledger-db a SensitiveStore"]
+        req["cls-svf1 + cax-sco: refund-worker a RequiresHumanApproval"]
         step1 --> step2 --> req
+        step3 --> req
     end
     pg -.-> step1
     ba -.-> step1
     ld -.-> step2
-    ss -.-> req
-    agent["Agent write: ops:refund-worker a ops:AutoDeployEligible"] --> conflict["cax-dw contradiction (exit 1)"]
-    req -->|"owl:disjointWith"| conflict
+    pii -.-> step3
+    ss -.-> step3
+    agent["Agent write: ops:refund-worker a ops:AutoDeployEligible"] --> conflict["cax-dw disjointness conflict (exit 1)"]
+    req --> conflict
 ```
 
 Every derived step follows mechanically from six standard OWL and RDFS constructs written as
@@ -132,9 +135,10 @@ Reading bottom to top, each rule points back to its source graph:
 
 - **`eq-rep-o`:** resolves the alias from `ops:telemetry-feed`.
 - **`prp-trp`:** chains transitivity to `ops:ledger-db`.
-- **`cax-sco` and `cls-svf1`:** promote the PII class and fire the policy restriction.
+- **`cax-sco` and `cls-svf1`:** promote `ops:PiiStore` to `ops:SensitiveStore` and apply the
+  policy restriction.
 
-Disputing the conclusion points directly to the source triple or axiom to edit.
+The proof identifies the source triple or axiom to edit if the conclusion is disputed.
 
 ## Catching a contradiction before an agent acts
 
@@ -179,8 +183,8 @@ catalog.
 - **RDFS and OWL reasoning:** derives what logically follows from facts and axioms, treating
   missing values as unknown and producing inferred triples or contradictions.
 - **SHACL and ShEx validation:** checks whether the current data satisfies a structural
-  contract, reporting each failing focus node and constraint path when required values are
-  missing.
+  contract, reporting each failing focus node and, when a constraint specifies one, the
+  failing path.
 
 ### Validating completeness with SHACL
 
@@ -229,24 +233,24 @@ Submission. Each OWL 2 profile guarantees polynomial-time complexity for its tar
 
 ### RDFS
 
-Covers `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, and `rdfs:range`. Fits
-workloads that need taxonomy inheritance without transitivity, identity aliases, existential
-restrictions, or disjointness.
+RDFS covers `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, and `rdfs:range`. It
+fits workloads that need taxonomy inheritance without transitivity, identity aliases,
+existential restrictions, or disjointness.
 
 ### OWL 2 RL (Rule Language)
 
-Targets large instance graphs where derived facts are materialized for fast SPARQL queries.
-It covers transitivity, `owl:sameAs`, inverse properties, disjointness checks, and
+OWL 2 RL targets large instance graphs where derived facts are materialized for fast SPARQL
+queries. It covers transitivity, `owl:sameAs`, inverse properties, disjointness checks, and
 existential restrictions on the left-hand side of subclass axioms, as used in
-`ops-policy.ttl`. Entailment runs in polynomial time in ontology and data size under the OWL
-2 RL/RDF syntactic conditions and omits existential conclusions that invent unnamed
-individuals. RDFS or OWL 2 RL is the standard starting point for application and
-agent-memory graphs.
+`ops-policy.ttl`. Entailment runs in polynomial time in ontology and data size, and is
+complete for ground facts under the OWL 2 RL/RDF syntactic conditions. The profile omits
+existential conclusions that invent unnamed individuals. RDFS or OWL 2 RL is the standard
+starting point for application and agent-memory graphs.
 
 ### OWL 2 EL (Existential Language)
 
-Targets ontologies with tens or hundreds of thousands of classes, such as medical and
-engineering taxonomies. It guarantees polynomial-time classification and consistency
+OWL 2 EL targets ontologies with tens or hundreds of thousands of classes, such as medical
+and engineering taxonomies. It guarantees polynomial-time classification and consistency
 checking with existential restrictions on both sides of subclass and equivalence axioms plus
 property chains, while omitting inverse properties, class unions, negation, and general
 cardinality. For axioms outside EL, Sparkles reports
@@ -288,17 +292,17 @@ purely from definitions. Computing the full inferred class hierarchy is called
 
 ### OWL 2 QL (Query Language)
 
-Targets read-heavy stores that keep instance data unmaterialized and answer schema-aware
-queries by **rewriting** each incoming SPARQL query against lightweight axioms, achieving
-polynomial data complexity. It covers basic right-hand existential claims while omitting
-transitivity, property chains, and counting.
+OWL 2 QL targets read-heavy stores that keep instance data unmaterialized and answer
+schema-aware queries by **rewriting** each incoming SPARQL query against lightweight axioms,
+achieving polynomial data complexity. It covers basic right-hand existential claims while
+omitting transitivity, property chains, and counting.
 
 ### OWL 2 DL (Description Logic)
 
-Full decidable description logic for ontologies needing class unions (`owl:unionOf`),
-complements (`owl:complementOf`), or exact cardinality restrictions. Expressiveness trades
-away polynomial worst-case bounds, and Sparkles's DL classifier reports completeness with
-its inferred hierarchy.
+OWL 2 DL is the full decidable description logic for ontologies needing class unions
+(`owl:unionOf`), complements (`owl:complementOf`), or exact cardinality restrictions.
+Expressiveness trades away polynomial worst-case bounds, and Sparkles's DL classifier
+reports completeness with its inferred hierarchy.
 
 ### DL-safe SWRL (Semantic Web Rule Language)
 

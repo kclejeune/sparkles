@@ -44,8 +44,8 @@ agent boundaries.
 
 ### The Semantic Web stack
 
-Four W3C layers address those gaps together. RDF, SPARQL, RDFS, OWL, and SHACL are W3C
-Recommendations, and ShEx is a W3C Community Group specification.
+The Semantic Web layers address those gaps together. RDF, SPARQL, RDFS, OWL, and SHACL are
+W3C Recommendations, and ShEx is a W3C Community Group specification.
 
 ```mermaid
 flowchart LR
@@ -59,19 +59,17 @@ flowchart LR
     derived --> shapes
 ```
 
-Asserted graphs and domain axioms feed the same engine, so queries and validation see both
-explicit facts and their logical consequences.
-
 - **RDF:** stores every statement as an atomic edge with global identifiers, merging
   independent feeds automatically while named graphs and annotations preserve provenance.
 - **SPARQL:** matches graph patterns with variables, follows paths of arbitrary length,
   scopes reads across named graphs, updates atomically, and queries historical commits in
   Sparkles.
 - **RDFS and OWL:** store domain rules as triples beside the data so a reasoner derives
-  implied edges deterministically, prints step-by-step proofs, and exits non-zero on
-  contradictions.
+  implied edges deterministically, prints step-by-step proofs, and exits non-zero when a
+  consistency check (`--check`) finds a contradiction.
 - **SHACL and ShEx:** verify closed-world structural contracts, returning reports with each
-  failing node and constraint path and blocking invalid writes when enabled as a guard.
+  failing node and, when a constraint specifies one, the failing path, and blocking invalid
+  writes when enabled as a guard.
 
 ## The running example
 

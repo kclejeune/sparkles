@@ -83,7 +83,8 @@ ops:billing-api a ops:Service ;
 ops:ledger-db a ops:PiiStore .
 ```
 
-Repeating `ops:billing-api` and `ops:ledger-db` links those seven statements into one graph:
+Repeating `ops:billing-api` and `ops:ledger-db` links those statements into one connected
+graph (labels omitted):
 
 ```mermaid
 flowchart LR
@@ -185,8 +186,8 @@ batch, RDF isolates it in a **named graph**, turning each triple into a four-tup
 `(graph, subject, predicate, object)` called a **quad**. Every dataset has one unnamed
 **default graph** plus zero or more named graphs identified by an IRI or blank node.
 
-Keeping the curated catalog separate from live telemetry leaves two gaps across graph
-boundaries:
+Keeping the curated catalog separate from live telemetry splits the alias link across a
+graph boundary:
 
 ```mermaid
 flowchart LR
@@ -201,9 +202,9 @@ flowchart LR
     end
 ```
 
-In the default graph, `ops:refund-worker` stops at `ops:payments-gateway` and has no
-runbook. The alias link connecting it to `ops:billing-api` lives only inside
-`ops:telemetry-feed`.
+In the default graph, `ops:refund-worker` stops at `ops:payments-gateway`, while the alias
+linking it to `ops:billing-api` lives only inside `ops:telemetry-feed`. Separately, the
+catalog omits a runbook for that service.
 
 **TriG** extends Turtle with `GRAPH` blocks so one file can populate both default and named
 graphs. Create `ops-memory.trig` and load it into a fresh local Sparkles store:
@@ -301,22 +302,22 @@ model. Adopt only the layers a workload needs.
 
 ### RDF
 
-Provides the graph representation itself: triples, IRIs, literals, blank nodes, triple
+RDF provides the graph representation itself: triples, IRIs, literals, blank nodes, triple
 terms, and named graphs. Every layer above is encoded as RDF triples.
 
 ### RDFS
 
-Adds class and property hierarchies (`rdfs:subClassOf`, `rdfs:subPropertyOf`), domains,
-ranges, and labels. Fits workloads needing basic inheritance and self-describing terms.
+RDFS adds class and property hierarchies (`rdfs:subClassOf`, `rdfs:subPropertyOf`), domains,
+ranges, and labels. It fits workloads needing basic inheritance and self-describing terms.
 
 ### SKOS
 
-Models editorial taxonomies, subject headings, and synonym lists (`skos:Concept`,
+SKOS models editorial taxonomies, subject headings, and synonym lists (`skos:Concept`,
 `skos:prefLabel`, `skos:altLabel`, `skos:broader`) for search facets and tagging.
 
 ### OWL
 
-Adds description-logic axioms such as transitive properties, `owl:sameAs`, property
+OWL adds description-logic axioms such as transitive properties, `owl:sameAs`, property
 restrictions, and disjoint classes so a reasoner can derive edges and detect contradictions.
 
 ### Upper ontologies and BFO

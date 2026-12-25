@@ -6,9 +6,9 @@ description: Query and update RDF graphs from scratch with SPARQL patterns, filt
 
 **SPARQL** is the W3C query and update language for RDF graphs. A query defines a graph
 pattern with placeholder **variables** (names starting with `?`, such as `?service` or
-`?dep`), and evaluation returns every assignment of stored terms that matches the pattern,
-combined with relational operators such as projection, filtering, optional joins, union, and
-aggregation.
+`?dep`), and evaluation returns every assignment of stored terms that matches the pattern.
+Queries combine pattern matching with relational operators such as projection, filtering,
+optional joins, union, and aggregation.
 
 Every command on this page runs against the `./ops-memory` store created in
 [Named graphs and loading the operations memory](rdf-graphs.md#named-graphs-and-loading-the-operations-memory).
