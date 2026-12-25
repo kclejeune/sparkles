@@ -59,7 +59,6 @@ This page consolidates the current technical and operational boundaries across a
 - Homonymous entities can collide in Ask; context chips seed entity linking when `groundAbout` is enabled, and pinned saved answers require unrestricted access when their backing reports or policy view cannot be verified.
 - Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
-- Denied admin MCP calls emit `sparkles:admin` scope challenges, except deleting a broken branch without `sparkles:admin` currently returns `503`.
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship framework adapters or A2A skills.
 - Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool.
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.

@@ -25,7 +25,7 @@ async fn server(flags: Option<Vec<&'static str>>, oidc: bool) -> (AuthServer, Ar
 datasets = { "team-a" = "read" }
 
 [roles.branch-admin]
-datasets = { wiki = "admin" }
+datasets = { wiki = "admin", damaged = "admin" }
 
 [roles.catalog-admin]
 server = ["server-admin"]
@@ -450,6 +450,52 @@ async fn protected_branch_and_non_creator_handoff_challenge_only_branch_admins()
     assert!(ds.store.branch_info("review").is_ok());
     let deleted = tool(&s, &admin("sparkles:admin:wiki"), "delete_branch", args).await;
     assert_ne!(deleted["isError"], true, "{deleted}");
+}
+
+/// A protected branch whose directory is gone cannot open, and its deletion still needs
+/// `sparkles:admin`, so the caller is challenged for it rather than told to retry. An
+/// unprotected one needs no more than `sparkles:update`, as any other branch.
+#[tokio::test]
+async fn deleting_a_broken_protected_branch_challenges_for_the_admin_scope() {
+    let (s, m) = server(Some(vec!["--mcp-allow-update"]), true).await;
+    let path = s.dir.path().join("databases").join("damaged");
+    {
+        let ds = sparkles::Dataset::open(&path).unwrap();
+        let ids = ["kept", "draft"].map(|name| {
+            ds.create_branch(name, &Default::default())
+                .unwrap()
+                .id
+                .to_string()
+        });
+        ds.set_branch_protected("kept", true).unwrap();
+        drop(ds);
+        for id in ids {
+            std::fs::remove_dir_all(path.join("branches").join(id)).unwrap();
+        }
+    }
+    let ds = s
+        .state
+        .attach("damaged", DbType::Persistent, Some(&path))
+        .unwrap();
+    for name in ["kept", "draft"] {
+        assert!(ds.store.branch_info(name).unwrap().broken, "{name}");
+    }
+    let auth = |scope| bearer_of(&token_for(&m, "branch@example.org", json!(RESOURCE), scope));
+    let args = |name: &str| json!({"dataset": "damaged", "name": name});
+    let r = mcp(
+        &s,
+        Some(&auth("sparkles:update")),
+        "tools/call",
+        json!({"name": "delete_branch", "arguments": args("kept")}),
+    )
+    .await;
+    assert_eq!(challenged_scope(&r), "sparkles:admin");
+    assert!(ds.store.branch_info("kept").is_ok(), "nothing was deleted");
+    for (scope, name) in [("sparkles:update", "draft"), ("sparkles:admin", "kept")] {
+        let deleted = tool(&s, &auth(scope), "delete_branch", args(name)).await;
+        assert_ne!(deleted["isError"], true, "{deleted}");
+        assert!(ds.store.branch_info(name).is_err(), "{name}");
+    }
 }
 
 /// A write tool with only `sparkles:read` gets the scope challenge, though the tool is

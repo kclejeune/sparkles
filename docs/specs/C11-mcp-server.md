@@ -1763,8 +1763,12 @@ of each message in `mcp/http.rs`.
 before dispatch. It challenges for `sparkles:admin` on a protected deletion or a
 scratch handoff by a non-creator only when the principal has the branch grants.
 The lookup holds a request slot and runs on a blocking worker with a 250 ms
-deadline. It reads the scratch mark or protection flag without taking a branch
-writer lock. The tool still authorizes the mutation against live branch metadata.
+deadline. It reads the scratch mark and the protection flag from the branch table,
+without opening the branch or taking its writer lock. A protected branch whose
+directory is missing therefore gets the same challenge, and its deletion runs once the
+token carries the scope (item 1758). An unprotected broken branch needs only
+`sparkles:update`, like any other branch. The tool still authorizes the mutation
+against live branch metadata.
 
 **Deviations.**
 

@@ -2841,6 +2841,26 @@ impl Store {
         Ok((id, epoch))
     }
 
+    /// Whether branch `name` refuses writes other than merges, read from the branch
+    /// table without opening any branch store or taking any writer lock, so it also
+    /// answers for a branch whose directory is missing. Waiting for the table honors
+    /// `o`'s deadline and cancellation controls.
+    pub fn branch_protected_until(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        o.check()?;
+        let set = self.owned_set()?;
+        let t = crate::budgeted::Control::lock(o, &set.table)?;
+        if name == MAIN {
+            return Ok(t.main.protected);
+        }
+        t.by_name(name)
+            .map(|e| e.protected)
+            .ok_or_else(|| branch::no_such_branch(name))
+    }
+
     /// The name of branch `name`'s nearest listed upstream branch, read from the
     /// branch table without opening any branch store or taking any writer lock (`None`
     /// for `main` or when no listed upstream remains).

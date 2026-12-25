@@ -115,6 +115,11 @@
   common terms up without copying them, on a dataset in memory in Node and Python.
 - Added `quads_by_ids` and `contains_by_ids` to `sparkles::embed` for patterns of term ids.
 
+### MCP authorization
+
+- Deleting a protected branch whose directory is missing answers an MCP token without
+  `sparkles:admin` with the scope challenge instead of `503`.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

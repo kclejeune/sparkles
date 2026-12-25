@@ -15307,7 +15307,8 @@ help, so the tool answers as it does for any caller, for example with `unknown-d
 `sparkles:read` sees them and steps up when it calls one. Deleting a protected
 branch or handing off another creator's scratch branch challenges for
 `sparkles:admin` when the principal has the required branch grants and the token
-lacks that scope. The branch lookup uses an MCP request slot and has a 250 ms
+lacks that scope. A protected branch whose directory is missing is challenged the same
+way. The branch lookup uses an MCP request slot and has a 250 ms
 deadline. If no slot is available or the lookup times out, the server returns
 `503` before the tool runs. The tool checks the branch again before changing it.
 

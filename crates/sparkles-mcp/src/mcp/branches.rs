@@ -429,9 +429,9 @@ pub(super) fn admin_scope_check(
                 return Ok(None);
             }
         }
-        // Only deletion needs the protection flag. Resolve the store under
-        // the deadline, then read its flag without taking the writer lock.
-        if deleting && !ds.store.branch_until(&name, &options)?.branch_protected() {
+        // Only deletion needs the protection flag. The branch table holds it, so a
+        // broken branch, whose store cannot open, is challenged like any other.
+        if deleting && !ds.store.branch_protected_until(&name, &options)? {
             return Ok(None);
         }
         Ok(Some(ds.name.clone()))
