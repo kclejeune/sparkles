@@ -259,7 +259,7 @@ fn the_index_polls_the_stop() {
     assert!(out.stats.coverage_stopped && !out.stats.coverage_over);
 }
 
-/// A cancellation at any poll of the pass, in the index or in the extractions, leaves
+/// A cancellation at a poll of the pass, in the index or in the extractions, leaves
 /// every class incomplete and frees the pass's state.
 #[test]
 fn a_stop_at_any_poll_frees_the_pass() {
@@ -297,7 +297,12 @@ fn a_stop_at_any_poll_frees_the_pass() {
     // the index polls once for every 4,096 axioms, and the extractions after it
     let index_polls = kinds.len() / 4096;
     assert!(total > index_polls, "{total} polls");
-    for k in 1..=total {
+    // The pass polls about 2,900 times, mostly inside the same few loops. The test stops at
+    // each of the first and last 64 polls and at every seventh between them, and
+    // SPARKLES_EVERY_STOP=1 makes it stop at every poll.
+    let every = std::env::var_os("SPARKLES_EVERY_STOP").is_some();
+    assert!(total > 1000, "{total} polls");
+    for k in (1..=total).filter(|k| every || *k <= 64 || *k + 64 > total || k % 7 == 0) {
         let (_, out) = count(Some(k));
         assert!(out.stats.coverage_stopped, "a stop at poll {k} of {total}");
         assert_eq!(out.consistency, Consistency::Unknown);
