@@ -1338,7 +1338,7 @@ mod tests {
             0
         );
         assert!(!h.take_thrown_error().0);
-        assert!(h.direct_bytes().iter().all(|&b| b == 0));
+        assert!(h.direct_bytes(small).iter().all(|&b| b == 0));
 
         let exact = h.direct_buffer(expected.len());
         assert_eq!(
@@ -1351,8 +1351,26 @@ mod tests {
             ),
             (expected.len() as jlong) << 1
         );
-        assert_eq!(h.direct_bytes(), expected);
+        assert_eq!(h.direct_bytes(exact), expected);
         c.free().unwrap();
+    }
+
+    /// A lease keeps its own memory when the harness makes another buffer, and when another
+    /// harness starts on the thread.
+    #[test]
+    fn a_direct_buffer_lease_outlives_later_buffers_and_harnesses() {
+        let h = Harness::new();
+        let first = h.direct_buffer(4);
+        let mut lease = h.env().direct_buffer(first).unwrap();
+        let second = h.direct_buffer(8);
+        assert!(lease.write(&[1, 2]));
+        let other = Harness::new();
+        let third = other.direct_buffer(8);
+        assert!(lease.write(&[3]));
+        assert!(!lease.write(&[0; 5]), "the lease keeps its own capacity");
+        assert_eq!(h.direct_bytes(first), [3, 2, 0, 0]);
+        assert_eq!(h.direct_bytes(second), [0; 8]);
+        assert_eq!(other.direct_bytes(third), [0; 8]);
     }
 
     /// `queryDirect` copies a batch into the buffer with its length in `out[2]`, and returns
@@ -1389,11 +1407,11 @@ mod tests {
             assert!(!pending, "{err:?}");
             assert_eq!(array.is_null(), fits);
             if fits {
-                assert_eq!(h.direct_bytes(), expected);
+                assert_eq!(h.direct_bytes(buffer), expected);
                 assert_eq!(h.long_out()[2], expected.len() as jlong);
             } else {
                 assert_eq!(h.bytes_of(array), expected);
-                assert!(h.direct_bytes().iter().all(|&b| b == 0));
+                assert!(h.direct_bytes(buffer).iter().all(|&b| b == 0));
             }
             q.free().unwrap();
         }

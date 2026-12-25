@@ -546,7 +546,7 @@ pub mod mock_jni {
         JNINativeInterface_, jarray, jboolean, jbyteArray, jlongArray, jmethodID, jobjectArray,
         jthrowable,
     };
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{c_char, c_void};
     use uniffi::Lift;
 
@@ -564,11 +564,21 @@ pub mod mock_jni {
         pub arrays: Vec<Vec<u8>>,
         pub long_array_len: jsize,
         pub object_out: Option<jbyteArray>,
-        pub direct: Vec<u8>,
     }
 
     thread_local! {
         static STATE: RefCell<MockState> = RefCell::new(MockState::default());
+        /// The memory of every direct buffer made on this thread. It is leaked and the list
+        /// only grows, so a lease stays valid, and a reference keeps naming its own buffer,
+        /// whatever buffers or harnesses are made later. The cells let a test read memory
+        /// that a lease still writes.
+        static DIRECT: RefCell<Vec<&'static [Cell<u8>]>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The memory behind a reference that `Harness::direct_buffer` made.
+    fn direct_memory(buffer: jobject) -> &'static [Cell<u8>] {
+        let idx = (buffer as usize).checked_sub(DIRECT_BUFFER_TAG).unwrap();
+        DIRECT.with(|d| d.borrow()[idx])
     }
 
     // SAFETY: zero-arg placeholder installed into unused mock JNI slots only; it is NOT
@@ -728,17 +738,15 @@ pub mod mock_jni {
         0
     }
 
-    // Test mock of JNI `GetDirectBufferCapacity`, which reads only `STATE`.
+    // Test mock of JNI `GetDirectBufferCapacity`.
     extern "system" fn get_direct_buffer_capacity(_env: Env, buffer: jobject) -> jlong {
-        assert_eq!(buffer as usize, DIRECT_BUFFER_TAG);
-        STATE.with(|s| s.borrow().direct.len() as jlong)
+        direct_memory(buffer).len() as jlong
     }
 
-    // Test mock of JNI `GetDirectBufferAddress`. The address stays valid until the next
-    // `Harness::direct_buffer` or `Harness::new` on the thread replaces the memory.
+    // Test mock of JNI `GetDirectBufferAddress`. The memory is never freed, and its cells
+    // allow writes through the address.
     extern "system" fn get_direct_buffer_address(_env: Env, buffer: jobject) -> *mut c_void {
-        assert_eq!(buffer as usize, DIRECT_BUFFER_TAG);
-        STATE.with(|s| s.borrow_mut().direct.as_mut_ptr().cast::<c_void>())
+        direct_memory(buffer).as_ptr().cast_mut().cast::<c_void>()
     }
 
     pub const LONG_ARRAY_TAG: usize = 0x10000;
@@ -831,14 +839,18 @@ pub mod mock_jni {
             }
         }
 
-        /// A direct buffer of `len` zeroed bytes, which replaces the one before it.
+        /// A new direct buffer of `len` zeroed bytes. Buffers made before it stay valid.
         pub fn direct_buffer(&self, len: usize) -> JByteBuffer<'_> {
-            STATE.with(|s| s.borrow_mut().direct = vec![0; len]);
-            tagged(DIRECT_BUFFER_TAG as jobject)
+            let memory: &'static [Cell<u8>] = Box::leak(vec![Cell::new(0); len].into_boxed_slice());
+            tagged(DIRECT.with(|d| {
+                let mut d = d.borrow_mut();
+                d.push(memory);
+                (DIRECT_BUFFER_TAG + d.len() - 1) as jobject
+            }))
         }
 
-        pub fn direct_bytes(&self) -> Vec<u8> {
-            STATE.with(|s| s.borrow().direct.clone())
+        pub fn direct_bytes(&self, buffer: JByteBuffer<'_>) -> Vec<u8> {
+            direct_memory(buffer.raw).iter().map(Cell::get).collect()
         }
 
         pub fn push_bytes(&self, bytes: &[u8]) -> JByteArray<'_> {
