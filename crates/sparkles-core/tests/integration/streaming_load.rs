@@ -123,6 +123,57 @@ fn streamed_load_preserves_base_named_graphs_and_blank_node_scope() {
     }
 }
 
+/// A plain RDF/XML file large enough for the bulk loader to parse it in pieces.
+#[test]
+fn a_large_rdf_xml_file_loads_in_pieces_with_one_blank_node_scope() {
+    let n = 30_000;
+    let mut doc = String::from(
+        r#"<!DOCTYPE rdf:RDF [<!ENTITY e "http://e/">]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="&e;" xml:base="http://b/" xml:lang="en">
+"#,
+    );
+    for i in 0..n {
+        let comment = "c".repeat(300);
+        doc.push_str(&format!(
+            "<rdf:Description rdf:about=\"s{i}\"><!--{comment}--><e:p rdf:nodeID=\"shared\"/>\
+             <e:q>v{i}</e:q></rdf:Description>\n"
+        ));
+    }
+    doc.push_str("</rdf:RDF>\n");
+    assert!(doc.len() > 9 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.rdf");
+    std::fs::write(&path, &doc).unwrap();
+    let mut loaded = Vec::new();
+    for mode in [ParseMode::Streaming, ParseMode::Auto, ParseMode::Buffered] {
+        let store = Store::open(
+            dir.path().join(format!("{mode:?}")),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut src = Source::from_path(&path, None).unwrap();
+        src.parse_mode = mode;
+        assert_eq!(store.load(&[src]).unwrap(), 2 * n, "{mode:?}");
+        let mut dump = Vec::new();
+        store.dump_nquads(&mut dump).unwrap();
+        let text = String::from_utf8(dump).unwrap();
+        let nodes: std::collections::HashSet<&str> = text
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(2).filter(|o| o.starts_with("_:")))
+            .collect();
+        assert_eq!(nodes.len(), 1, "{mode:?}");
+        let node = *nodes.iter().next().unwrap();
+        let mut lines: Vec<String> = text.lines().map(|l| l.replace(node, "_:shared")).collect();
+        lines.sort();
+        assert!(lines.contains(&"<http://b/s7> <http://e/q> \"v7\"@en .".to_owned()));
+        loaded.push(lines);
+    }
+    assert!(loaded.iter().all(|l| *l == loaded[0]));
+}
+
 #[test]
 fn small_first_post_and_file_load_survive_reopen() {
     use sparkles_core::commit::CommitKind;

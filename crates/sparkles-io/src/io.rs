@@ -14,10 +14,12 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(test)]
 mod rdfxml_entity_tests;
+#[cfg(test)]
+mod rdfxml_parallel_tests;
 mod rdfxml_split;
 
 /// Minimum bytes per chunk before splitting a document for parallel parsing.
@@ -1122,6 +1124,21 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         }
         _ => None,
     };
+    // a plain RDF/XML file past the buffering cutoff is cut from its mapping, and one that
+    // cannot be cut is streamed below
+    if format == RdfFormat::RdfXml
+        && rung == Rung::Rdf
+        && let Some(size) = mapped_size.filter(|n| *n >= buffer_limit as u64)
+    {
+        let n = xml_pieces(src, usize::try_from(size).unwrap_or(0), parallelism);
+        if n > 1 {
+            let bytes = load_bytes::<E>(src)?;
+            if let Some(pieces) = cut_rdfxml(src, bytes.as_ref(), n) {
+                // the mapping has no reader that reports its bytes
+                return parse_rdfxml_pieces(src, &pieces, src.on_read, make_sink);
+            }
+        }
+    }
     // a buffered source is parsed from the whole document, after the checks above
     if rung == Rung::Buffered {
         return parse_slice(
@@ -1340,19 +1357,17 @@ pub fn parse_triples_ref<E: FromIoError>(
             Ok((triples, prefixes))
         }
         RdfFormat::RdfXml => {
-            let Some(split) = rdfxml_split::split(slice, n) else {
+            let Some(pieces) = cut_rdfxml(src, slice, n) else {
                 return whole(parser);
             };
-            let pieces = split.pieces(slice);
             let last = pieces.len() - 1;
-            let parts: Vec<Option<Part>> = pieces
-                .par_iter()
-                .enumerate()
-                .map(|(i, piece)| {
-                    let mut p = parser.clone().for_slice(piece);
+            let parts: Vec<Option<Part>> = (0..pieces.len())
+                .into_par_iter()
+                .map(|i| {
+                    let mut p = pieces.parser(pieces.reader(i));
                     let mut out = Vec::new();
-                    for q in p.by_ref() {
-                        out.push(triple(q.ok()?));
+                    for t in p.by_ref() {
+                        out.push(t.ok()?);
                     }
                     // the last piece ends as the document does, so its prefixes are the
                     // ones a parse of the whole document ends with
@@ -1814,32 +1829,12 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
 ) -> std::result::Result<BTreeMap<String, String>, E> {
     let format = src.rdf_format()?;
     let on_read = src.on_read.filter(|_| meter);
-    crate::nesting::check(format, slice, src.name)?;
-    // Each XML run needs a contiguous slice. Bound the sum of the runs,
-    // repeated prologs and closing tags even for mapped and buffered inputs.
-    const XML_COPY_LIMIT: usize = 8 << 20;
-    const XML_MIN_CHUNK: usize = 2 << 20;
-    // A bulk sink may already have emitted rows when another piece
-    // fails. Never retry a split after handing a piece to a sink.
     if format == RdfFormat::RdfXml
-        && !src.lenient
-        && slice.len() <= XML_COPY_LIMIT
-        && let Some(split) =
-            rdfxml_split::split(slice, parallelism.min(slice.len() / XML_MIN_CHUNK))
-        && split.copy_bytes(slice.len()) <= XML_COPY_LIMIT
+        && let Some(pieces) = cut_rdfxml(src, slice, xml_pieces(src, slice.len(), parallelism))
     {
-        let pieces = split.pieces(slice);
-        let prefixes = pieces
-            .par_iter()
-            .map(|piece| {
-                let mut sink = make_sink();
-                let prefixes = parse_whole_slice(src, parser.clone(), piece, |q| sink.quad(q))?;
-                sink.finish()?;
-                Ok(prefixes)
-            })
-            .collect::<std::result::Result<Vec<_>, E>>()?;
-        return Ok(prefixes.into_iter().last().unwrap_or_default());
+        return parse_rdfxml_pieces(src, &pieces, on_read, make_sink);
     }
+    crate::nesting::check(format, slice, src.name)?;
     let prefixes = Mutex::new(BTreeMap::new());
     let splittable = !src.lenient
         && matches!(
@@ -1886,6 +1881,136 @@ fn parse_slice<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         sink.finish()?;
         Ok(prefixes)
     }
+}
+
+/// The fewest bytes of an RDF/XML document for each piece the loader cuts it into, and
+/// fewer in tests so that small documents are cut.
+const XML_MIN_CHUNK: usize = if cfg!(test) { 512 } else { 2 << 20 };
+
+/// The most pieces the loader cuts an RDF/XML document of `bytes` into. One is a document
+/// that is parsed whole, as a lenient one is.
+fn xml_pieces(src: &SourceRef<'_>, bytes: usize, parallelism: usize) -> usize {
+    if src.lenient {
+        1
+    } else {
+        parallelism.min(bytes / XML_MIN_CHUNK).max(1)
+    }
+}
+
+/// Cut the RDF/XML document `doc` of `src` into at most `n` pieces (see `rdfxml_split`).
+fn cut_rdfxml<'a>(
+    src: &SourceRef<'_>,
+    doc: &'a [u8],
+    n: usize,
+) -> Option<rdfxml_split::Pieces<'a>> {
+    let mut parser = oxrdfxml::RdfXmlParser::new();
+    if let Some(base) = src.base {
+        parser = parser.with_base_iri(base).ok()?;
+    }
+    if src.lenient {
+        parser = parser.lenient();
+    }
+    rdfxml_split::Pieces::cut(parser, doc, n)
+}
+
+/// A reader of one piece of a document that fails once the piece is to stop, so that a
+/// long run without a triple stops too. The parser asks for at most a few KiB at a time.
+struct Stoppable<'a, R> {
+    inner: R,
+    stopped: &'a (dyn Fn() -> bool + 'a),
+}
+
+impl<R: Read> Read for Stoppable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.stopped)() {
+            return Err(std::io::Error::other(Error::Cancelled));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Parse the pieces of an RDF/XML document in parallel, with one sink for each, and
+/// return the prefixes the document ends with. The pieces are never parsed again as one
+/// document, since a sink may already have handed on what it got.
+///
+/// A syntax error stops the pieces after the one that has it, and the pieces before it go
+/// on, so the error reported is the first in the document. A sink that fails, which is
+/// also how a load is cancelled or refused for its memory, stops every piece.
+///
+/// `on_read` is given when no reader reported the document's bytes. Each piece then
+/// estimates its position in its own share of them.
+fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &SourceRef<'_>,
+    pieces: &rdfxml_split::Pieces<'_>,
+    on_read: Option<OnRead<'_>>,
+    make_sink: F,
+) -> std::result::Result<BTreeMap<String, String>, E> {
+    let graph = match src.graph {
+        Some(g) => GraphName::NamedNode(g.clone()),
+        None => GraphName::DefaultGraph,
+    };
+    // the pieces from this one on are to stop
+    let stop_from = AtomicUsize::new(usize::MAX);
+    let sink_failed = |e: E| {
+        stop_from.store(0, Ordering::Relaxed);
+        e
+    };
+    // the prefixes a piece ends with, or `None` for a piece that was stopped
+    type Parsed = Option<BTreeMap<String, String>>;
+    let parse = |i: usize| -> std::result::Result<Parsed, E> {
+        let stopped = || stop_from.load(Ordering::Relaxed) <= i;
+        if stopped() {
+            return Ok(None);
+        }
+        let reader = Stoppable {
+            inner: pieces.reader(i),
+            stopped: &stopped,
+        };
+        let mut parser = pieces.parser(crate::nesting::Guarded::<_, Error>::rdf(
+            reader,
+            RdfFormat::RdfXml,
+            src.name,
+        ));
+        let mut sink = make_sink();
+        let (run, share) = pieces.share(i);
+        let mut meter = SliceMeter::new(on_read, run, share);
+        for t in parser.by_ref() {
+            // checked before the result, which is the reader's own error in a stopped piece
+            // and must not hide the error that stopped it
+            if stopped() {
+                return Ok(None);
+            }
+            let t = t.map_err(|e| {
+                stop_from.fetch_min(i + 1, Ordering::Relaxed);
+                match e {
+                    oxrdfxml::RdfXmlParseError::Io(e) => E::from_io_error(e),
+                    e => E::from(Error::RdfParse(format!("{}: {e}", src.name))),
+                }
+            })?;
+            sink.quad(t.in_graph(graph.clone())).map_err(sink_failed)?;
+            meter.quad();
+        }
+        if stopped() {
+            return Ok(None);
+        }
+        meter.finish();
+        sink.finish().map_err(sink_failed)?;
+        Ok(Some(
+            parser
+                .prefixes()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        ))
+    };
+    let parsed: Vec<_> = (0..pieces.len()).into_par_iter().map(parse).collect();
+    let mut prefixes = BTreeMap::new();
+    for piece in parsed {
+        // a stopped piece comes with an error, which this returns
+        if let Some(last) = piece? {
+            prefixes = last;
+        }
+    }
+    Ok(prefixes)
 }
 
 /// Parse all of `slice` as one document into `sink` and return its prefixes. The caller
@@ -3487,7 +3612,7 @@ mod tests {
     }
 
     #[test]
-    fn bulk_xml_limits_total_copies_including_repeated_prologs() {
+    fn bulk_xml_with_a_long_prolog_is_parsed_whole() {
         for (padding, sinks) in [(0, 2), (2 << 20, 1), (4 << 20, 1)] {
             let mut data = b"<!--".to_vec();
             data.resize(data.len() + padding, b'x');

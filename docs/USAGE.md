@@ -1242,7 +1242,8 @@ a document is held in memory:
 `--auto-buffer-bytes BYTES` changes the cutoff for `auto`, and zero skips the size check. The
 cutoff applies to each source, so lower it when several loads share a memory budget. In
 `auto`, plain Turtle is parsed from a memory-mapped file, and compressed N-Triples and N-Quads
-are parsed in bounded parallel blocks. Streaming the parse does not reduce the memory that
+are parsed in bounded parallel blocks. The bulk loader also parses plain RDF/XML files of 4 MiB
+or more on several threads, as [the API reference](API.md#compression) describes. Streaming the parse does not reduce the memory that
 index building or a transactional change needs.
 
 ```sh

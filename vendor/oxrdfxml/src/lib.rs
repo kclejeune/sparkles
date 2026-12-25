@@ -15,7 +15,9 @@ pub use entities::{MAX_ENTITIES, MAX_ENTITY_BYTES, MAX_ENTITY_DEPTH, MAX_ENTITY_
 pub use error::{RdfXmlParseError, RdfXmlSyntaxError};
 #[cfg(feature = "async-tokio")]
 pub use parser::TokioAsyncReaderRdfXmlParser;
-pub use parser::{RdfXmlParser, RdfXmlPrefixesIter, ReaderRdfXmlParser, SliceRdfXmlParser};
+pub use parser::{
+    RdfXmlFragments, RdfXmlParser, RdfXmlPrefixesIter, ReaderRdfXmlParser, SliceRdfXmlParser,
+};
 #[cfg(feature = "async-tokio")]
 pub use serializer::TokioAsyncWriterRdfXmlSerializer;
 pub use serializer::{RdfXmlSerializer, WriterRdfXmlSerializer};

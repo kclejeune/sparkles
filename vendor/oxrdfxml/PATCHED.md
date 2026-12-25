@@ -50,6 +50,11 @@ modules `src/canonical.rs` and `src/entities.rs`.
   expansion is measured before it is made (`entities.rs`), and a document past a limit is
   a syntax error. The limits are public constants of the crate.
 
+- **Fragments of one document.** `RdfXmlParser::for_fragments` reads the prolog and the
+  root start tag of a document once and gives parsers for pieces of it that run on
+  several threads. They share the declared entities and one expansion budget, so cutting
+  a document does not multiply its limits.
+
 An `rdf:datatype` literal keeps the lexical form of its text, as §7.2.16 says, whatever
 its datatype, so `rdf:datatype="&rdf;XMLLiteral"` content is the same term as the same
 spelling in Turtle or N-Triples.

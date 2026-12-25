@@ -3,10 +3,12 @@
 //!
 //! Each piece is the document's prolog and root start tag, a run of the root's children
 //! and the root's end tag, so it is a document of its own that declares the same
-//! namespaces, base, language and entities. A piece parses to the triples that the run
-//! gives in the whole document, since RDF/XML ties a triple to the elements around it and
-//! to the root's attributes only. `rdf:nodeID` labels are kept as written, so references
-//! between pieces hold. Two things span the document: the check that an `rdf:ID` is used
+//! namespaces, base and language. The pieces are read from the document in place. Their
+//! parsers share the entities that the prolog declares and one budget for expanding them,
+//! which holds for the whole document whatever the number of pieces. A piece parses to the
+//! triples that the run gives in the whole document, since RDF/XML ties a triple to the
+//! elements around it and to the root's attributes only. `rdf:nodeID` labels are kept as
+//! written, so references between pieces hold. Two things span the document: the check that an `rdf:ID` is used
 //! once, so a document with an `ID` attribute is not cut, and the order of the triples,
 //! which the caller keeps by joining the pieces in order.
 //!
@@ -15,56 +17,93 @@
 //! values, and counts the depth of the elements. Anything it does not expect at the top
 //! level, such as text beside the root's children, an end tag that does not close the
 //! root last or content after the root, refuses the cut. A malformed element inside a
-//! piece makes that piece fail to parse, and the caller then parses the whole document
-//! as one, which gives its answer or its error.
+//! piece makes that piece fail to parse with the error that the whole document gives,
+//! provided that the pieces before it parse. A caller that collects the triples can also
+//! parse the whole document as one when a piece fails.
+
+use std::io::Read;
+
+/// A document cut into pieces, with the parser of each.
+pub(super) struct Pieces<'a> {
+    doc: &'a [u8],
+    split: Split,
+    fragments: oxrdfxml::RdfXmlFragments,
+}
+
+impl<'a> Pieces<'a> {
+    /// Cut `doc` into at most `n` pieces, or `None` when it has to be parsed as one,
+    /// which includes a prolog or root start tag that `parser` refuses.
+    pub(super) fn cut(parser: oxrdfxml::RdfXmlParser, doc: &'a [u8], n: usize) -> Option<Self> {
+        let split = split(doc, n)?;
+        let fragments = parser.for_fragments(&doc[..split.head]).ok()?;
+        Some(Pieces {
+            doc,
+            split,
+            fragments,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.split.runs.len()
+    }
+
+    /// The `i`th piece as a document.
+    pub(super) fn reader(&self, i: usize) -> impl Read + use<'a> {
+        self.split.piece(self.doc, i)
+    }
+
+    /// The run of children in the `i`th piece, and the piece's share of the document's
+    /// bytes. The first piece has the head in its share and the last one has the end, so
+    /// the shares sum to the length of the document although each piece reads the head.
+    pub(super) fn share(&self, i: usize) -> (&'a [u8], usize) {
+        let (start, end) = self.split.runs[i];
+        let from = if i == 0 { 0 } else { start };
+        let to = if i + 1 == self.len() {
+            self.doc.len()
+        } else {
+            end
+        };
+        (&self.doc[start..end], to - from)
+    }
+
+    /// A parser of `reader`, which reads one of the pieces.
+    pub(super) fn parser<R: Read>(&self, reader: R) -> oxrdfxml::ReaderRdfXmlParser<R> {
+        self.fragments.for_reader(reader)
+    }
+}
 
 /// A document cut into pieces: the bytes before the root's children, the ranges of the
 /// runs of children, and where the root's end tag starts.
-pub(super) struct Split {
+struct Split {
     head: usize,
     runs: Vec<(usize, usize)>,
     end: usize,
 }
 
+/// The longest prolog and root start tag of a document that is cut, since each piece
+/// reads them again.
+const MAX_HEAD: usize = 256 << 10;
+
 const RDF_NS: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 impl Split {
-    /// The runs cover the original document once. Only the extra wrappers repeat.
-    pub(super) fn copy_bytes(&self, bytes: usize) -> usize {
-        bytes.saturating_add(
-            self.runs
-                .len()
-                .saturating_sub(1)
-                .saturating_mul(self.head.saturating_add(b"</rdf:RDF>".len())),
-        )
-    }
-
-    /// The pieces as documents, in order: the head, a run and an end tag, with the
-    /// document's own end on the last one.
-    pub(super) fn pieces(&self, doc: &[u8]) -> Vec<Vec<u8>> {
-        let last = self.runs.len().saturating_sub(1);
-        self.runs
-            .iter()
-            .enumerate()
-            .map(|(i, &(a, b))| {
-                let tail: &[u8] = if i == last {
-                    &doc[self.end..]
-                } else {
-                    b"</rdf:RDF>"
-                };
-                let mut v = Vec::with_capacity(self.head + (b - a) + tail.len());
-                v.extend_from_slice(&doc[..self.head]);
-                v.extend_from_slice(&doc[a..b]);
-                v.extend_from_slice(tail);
-                v
-            })
-            .collect()
+    /// The `i`th piece: the head, a run and an end tag, with the document's own end on
+    /// the last one.
+    fn piece<'a>(&self, doc: &'a [u8], i: usize) -> impl Read + use<'a> {
+        let (start, end) = self.runs[i];
+        let tail: &'a [u8] = if i + 1 == self.runs.len() {
+            &doc[self.end..]
+        } else {
+            b"</rdf:RDF>"
+        };
+        let (head, run): (&'a [u8], &'a [u8]) = (&doc[..self.head], &doc[start..end]);
+        head.chain(run).chain(tail)
     }
 }
 
 /// Cut `doc` into at most `n` pieces of whole top-level elements, or `None` when the
 /// document is not one the scanner can cut or has fewer than two pieces.
-pub(super) fn split(doc: &[u8], n: usize) -> Option<Split> {
+fn split(doc: &[u8], n: usize) -> Option<Split> {
     if n < 2 {
         return None;
     }
@@ -84,8 +123,15 @@ pub(super) fn split(doc: &[u8], n: usize) -> Option<Split> {
         return None;
     }
     let head = s.i;
-    // the boundaries between the root's children: after each top-level element
-    let mut ends: Vec<usize> = Vec::new();
+    if head > MAX_HEAD {
+        return None;
+    }
+    // runs of about equal size, cut after whole elements
+    let size = (doc.len() - head).div_ceil(n);
+    let mut runs = Vec::with_capacity(n);
+    let mut start = head;
+    // whether an element ends after `start`
+    let mut open = false;
     let end = loop {
         s.space();
         match s.peek_markup()? {
@@ -100,7 +146,12 @@ pub(super) fn split(doc: &[u8], n: usize) -> Option<Split> {
             }
             Markup::Start => {
                 s.element()?;
-                ends.push(s.i);
+                open = true;
+                if s.i - start >= size {
+                    runs.push((start, s.i));
+                    start = s.i;
+                    open = false;
+                }
             }
             Markup::Cdata | Markup::Doctype | Markup::Text => return None,
         }
@@ -117,24 +168,10 @@ pub(super) fn split(doc: &[u8], n: usize) -> Option<Split> {
             _ => return None,
         }
     }
-    if ends.len() < 2 {
-        return None;
-    }
-    // runs of about equal size, cut after whole elements
-    let size = (end - head).div_ceil(n);
-    let mut runs = Vec::new();
-    let mut start = head;
-    for &e in &ends {
-        if e - start >= size {
-            runs.push((start, e));
-            start = e;
-        }
-    }
     // the rest up to the root's end tag: a run of its own when it holds an element, else
     // the end of the last run
-    let last_element = ends.last().copied().unwrap_or(head);
     match runs.last_mut() {
-        Some(last) if start >= last_element => last.1 = end,
+        Some(last) if !open => last.1 = end,
         _ => runs.push((start, end)),
     }
     (runs.len() >= 2).then_some(Split { head, runs, end })
@@ -433,14 +470,10 @@ mod tests {
     fn a_document_cuts_between_top_level_elements() {
         let doc = DOC.as_bytes();
         let s = split(doc, 3).expect("a cut");
-        let pieces = s.pieces(doc);
-        assert!(pieces.len() >= 2);
-        assert_eq!(
-            s.copy_bytes(doc.len()),
-            pieces.iter().map(Vec::len).sum::<usize>()
-        );
-        for p in &pieces {
-            let p = std::str::from_utf8(p).unwrap();
+        assert!((2..=3).contains(&s.runs.len()));
+        for i in 0..s.runs.len() {
+            let mut p = String::new();
+            s.piece(doc, i).read_to_string(&mut p).unwrap();
             assert!(p.starts_with("<?xml"), "{p}");
             assert!(p.trim_end().ends_with("</rdf:RDF>") || p.ends_with("<!-- after -->\n"));
         }
@@ -475,6 +508,9 @@ mod tests {
             assert!(split(d.as_bytes(), 3).is_none(), "{d}");
         }
         assert!(split(DOC.as_bytes(), 1).is_none());
+        // a long prolog would be read again for each piece
+        let long = DOC.replace("a comment with", &"x".repeat(MAX_HEAD));
+        assert!(split(long.as_bytes(), 3).is_none());
     }
 
     /// The triples with their blank nodes named by first appearance, which two parses

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### RDF/XML loads on several threads
+
+- The bulk loader parses plain RDF/XML files of any size from 4 MiB on several threads. It
+  cuts the document between the children of `rdf:RDF`, and the quads, blank nodes, prefixes
+  and first error are those of one parse. Before, only documents of at most 8 MiB were cut.
+- The pieces are read in place instead of from copies, and they share the document's budget
+  for expanding entities.
+- Documents with `rdf:ID`, lenient loads, and compressed or streamed documents past the
+  buffering cutoff are still parsed on one thread.
+
 ### Post-quantum key wrapping for encrypted backups
 
 - Encrypted backup repositories can wrap their master key to an offline recovery identity

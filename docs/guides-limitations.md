@@ -82,6 +82,7 @@ This page consolidates the current technical and operational boundaries across a
 - GraphQL lacks subscriptions, persisted queries, and a UI page. Mutations change one graph and run over HTTP only.
 - The resource catalog requires admin access and lacks automatic remote mirroring and Croissant export ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
 - P-core placement targets Linux hybrid Intel CPUs.
+- RDF/XML loads use one thread for documents with `rdf:ID`, lenient loads, transactional writes, and [compressed documents or streams](API.md#compression) of 8 MiB or more in automatic mode.
 - RDF/XML entities expand within [fixed limits](API.md#nesting-limits), so a document that repeats an entity longer than about 256 bytes many times can be refused.
 - Live RDF files stay unencrypted on disk, and repository keys lack KMS, Vault, and age support. A [recovery identity](USAGE.md#recovery-identities-and-key-policies) opens a repository read-only and cannot authenticate who wrote it.
 - [Replication](operations/README.md#replication) follows one dataset's `main` branch asynchronously and does not provide branch families, encrypted captures, continuous archiving, synchronous quorum, or automatic failover.

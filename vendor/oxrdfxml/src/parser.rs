@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufReader, Read};
 use std::str;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, BufReader as AsyncBufReader};
@@ -208,6 +209,35 @@ impl RdfXmlParser {
         }
     }
 
+    /// Sparkles patch: prepares to parse a document in fragments, such as on several
+    /// threads. `head` is the document up to the end of its `rdf:RDF` start tag.
+    ///
+    /// Each fragment is a document of its own that starts with `head`, continues with some
+    /// of the children of the root and ends with the root's end tag. The fragments share
+    /// the entities that `head` declares and one entity expansion budget, so the limits
+    /// hold for the whole document however many fragments it is parsed in. The check that
+    /// an `rdf:ID` is used once covers only one fragment at a time.
+    pub fn for_fragments(self, head: &[u8]) -> Result<RdfXmlFragments, RdfXmlParseError> {
+        let mut parser = self.clone().for_slice(head);
+        while parser.parser.state.len() == 1 && !parser.parser.is_end {
+            parser.parse_step()?;
+        }
+        let InternalRdfXmlParser {
+            state,
+            entities,
+            expanded,
+            ..
+        } = parser.parser;
+        if !matches!(state.last(), Some(RdfXmlState::Rdf { .. })) {
+            return Err(RdfXmlSyntaxError::msg("The root element is not rdf:RDF").into());
+        }
+        Ok(RdfXmlFragments {
+            parser: self,
+            entities,
+            expanded,
+        })
+    }
+
     fn into_internal<T>(self, reader: T) -> InternalRdfXmlParser<T> {
         let mut reader = NsReader::from_reader(reader);
         reader.config_mut().expand_empty_elements = true;
@@ -216,13 +246,35 @@ impl RdfXmlParser {
             state: vec![RdfXmlState::Doc {
                 base_iri: self.base.clone(),
             }],
-            entities: Entities::default(),
-            expanded: AtomicUsize::new(0),
+            entities: Arc::default(),
+            expanded: Arc::default(),
+            fragment: false,
             in_literal_depth: 0,
             known_rdf_id: HashSet::default(),
             is_end: false,
             lenient: self.lenient,
         }
+    }
+}
+
+/// Sparkles patch: parses the fragments of one document.
+///
+/// Can be built using [`RdfXmlParser::for_fragments`].
+#[must_use]
+pub struct RdfXmlFragments {
+    parser: RdfXmlParser,
+    entities: Arc<Entities>,
+    expanded: Arc<AtomicUsize>,
+}
+
+impl RdfXmlFragments {
+    /// Parses one fragment. The parsers can run at the same time.
+    pub fn for_reader<R: Read>(&self, reader: R) -> ReaderRdfXmlParser<R> {
+        let mut reader = self.parser.clone().for_reader(reader);
+        reader.parser.entities = Arc::clone(&self.entities);
+        reader.parser.expanded = Arc::clone(&self.expanded);
+        reader.parser.fragment = true;
+        reader
     }
 }
 
@@ -822,9 +874,11 @@ enum RdfXmlState {
 struct InternalRdfXmlParser<R> {
     reader: NsReader<R>,
     state: Vec<RdfXmlState>,
-    entities: Entities,
+    entities: Arc<Entities>,
     /// Sparkles patch: the bytes counted against the entity expansion budget
-    expanded: AtomicUsize,
+    expanded: Arc<AtomicUsize>,
+    /// Sparkles patch: this is a parser of [`RdfXmlFragments`]
+    fragment: bool,
     in_literal_depth: usize,
     known_rdf_id: HashSet<String>,
     is_end: bool,
@@ -877,6 +931,10 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     fn parse_doctype(&mut self, dt: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
+        // Sparkles patch: a fragment shares the entities of its document, already read
+        let Some(entities) = Arc::get_mut(&mut self.entities) else {
+            return Ok(());
+        };
         // we extract entities
         for input in self
             .reader
@@ -906,7 +964,7 @@ impl<R> InternalRdfXmlParser<R> {
 
                 // Sparkles patch: resolves custom entities within the current entity
                 // definition, within the limits of the expansion.
-                self.entities.declare(entity_name, entity_value)?;
+                entities.declare(entity_name, entity_value)?;
             }
         }
         Ok(())
@@ -2162,8 +2220,12 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     /// Sparkles patch: counts the entity references of `raw`, which is about to be
-    /// expanded, against the budget of the document.
+    /// expanded, against the budget of the document. What a fragment repeats of the
+    /// document, the prolog and the root start tag, was counted when it was first read.
     fn charge_expansion(&self, raw: &[u8]) -> Result<(), RdfXmlSyntaxError> {
+        if self.fragment && self.state.len() == 1 {
+            return Ok(());
+        }
         self.entities.charge(raw, &self.expanded)
     }
 

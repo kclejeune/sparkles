@@ -101,6 +101,8 @@ impl Entities {
 
     /// Counts the expansion of `raw`, an attribute value, a text or a name, against the
     /// budget, of which `spent` bytes are used. It is called before `raw` is expanded.
+    /// The parsers of one document's fragments share `spent`. Whatever order they count
+    /// in, one of them is refused exactly when the whole document is over the budget.
     pub fn charge(&self, raw: &[u8], spent: &AtomicUsize) -> Result<(), RdfXmlSyntaxError> {
         if self.values.is_empty() {
             return Ok(());
