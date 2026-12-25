@@ -1,5 +1,5 @@
 import { termKey } from './rdf';
-import type { AskGlobal } from './ask-api';
+import type { AskGlobal, ListRanks, SearchedLists } from './ask-api';
 import {
   buildVectorSearch,
   fmtScore,
@@ -229,12 +229,32 @@ export function hitSignals(hit: RankedHit, rank: number, s: HitSearch): Signal[]
   ];
 }
 
-/** Recall fuses its searches on the server and gives each entity one seed number. */
-export function recallSignals(e: { seed?: number; hop: number }, s: ReadScopeText): Signal[] {
+/**
+ * Recall fuses its searches on the server. Each entity it started from has a seed number and
+ * its rank in each search that found it. An older server gives no `searched` and no ranks.
+ */
+export function recallSignals(
+  e: ListRanks & { seed?: number; hop: number },
+  s: ReadScopeText,
+  searched?: SearchedLists,
+): Signal[] {
   const found = e.seed != null;
+  const part = (key: 'text' | 'vector', label: string, rank: number | undefined): Signal => {
+    if (!searched) return { key, label, state: 'unknown', value: 'not reported' };
+    if (!searched[key] || !found) return { key, label, state: 'unused', value: 'not used' };
+    return rank != null
+      ? { key, label, state: 'used', value: `#${rank}` }
+      : {
+          key,
+          label,
+          state: 'absent',
+          value: 'not ranked',
+          note: `The ${key} search did not return this entity.`,
+        };
+  };
   return [
-    { key: 'text', label: TEXT, state: 'unknown', value: 'not reported' },
-    { key: 'vector', label: VECTOR, state: 'unknown', value: 'not reported' },
+    part('text', TEXT, e.textRank),
+    part('vector', VECTOR, e.vectorRank),
     scopeSignal({ searched: 'visible', ...s }),
     {
       key: 'fused',
@@ -242,7 +262,9 @@ export function recallSignals(e: { seed?: number; hop: number }, s: ReadScopeTex
       state: found ? 'used' : 'unused',
       value: found ? `#${e.seed}` : `${e.hop} hop${e.hop === 1 ? '' : 's'} from a hit`,
       note: found
-        ? 'Recall reports this rank only, not whether its text search, its vector search or both found the entity.'
+        ? searched
+          ? 'The place of the entity among those recall started from.'
+          : 'Recall reports this rank only, not whether its text search, its vector search or both found the entity.'
         : 'The entity is not one of the hits recall started from. It is linked to one.',
     },
   ];
@@ -291,19 +313,45 @@ export function querySignals(s: ReadScopeText, query = ''): Signal[] {
 
 /** How a global answer chose its reports. A stored answer keeps none of it. */
 export function reportSignals(g: AskGlobal, cites: number[]): Signal[] {
-  const { ranking, level, reportsGraph } = g.global;
-  const component = (key: 'text' | 'vector', label: string): Signal =>
-    ranking === 'search'
+  const { ranking, search, level, reportsGraph } = g.global;
+  const cited = new Set(g.points.filter((p) => cites.includes(p.n)).flatMap((p) => p.reports));
+  const shown = cited.size ? g.reports.filter((r) => cited.has(r.iri)) : g.reports;
+  const searched = (key: 'text' | 'vector', label: string): Signal => {
+    if (!search?.[key]) return { key, label, state: 'unused', value: 'not used' };
+    const ranks = shown
+      .map((r) => (key === 'text' ? r.textRank : r.vectorRank))
+      .filter((n) => n != null)
+      .sort((a, b) => a - b);
+    return ranks.length
       ? {
           key,
           label,
-          state: 'unknown',
-          value: 'not reported',
-          note: 'The reports were ranked by a search. The server does not say whether text, vectors or both ranked them.',
+          state: 'used',
+          value: ranks.map((n) => `#${n}`).join(', '),
+          note: `Where the ${key} search ranked the reports behind this sentence.`,
         }
-      : ranking === 'rating'
-        ? { key, label, state: 'unused', value: 'not used' }
-        : { key, label, state: 'unknown', value: 'not kept' };
+      : {
+          key,
+          label,
+          state: 'absent',
+          value: 'not ranked',
+          note: `The ${key} search did not return the reports behind this sentence.`,
+        };
+  };
+  const component = (key: 'text' | 'vector', label: string): Signal =>
+    search
+      ? searched(key, label)
+      : ranking === 'search'
+        ? {
+            key,
+            label,
+            state: 'unknown',
+            value: 'not reported',
+            note: 'The reports were ranked by a search. The server does not say whether text, vectors or both ranked them.',
+          }
+        : ranking === 'rating'
+          ? { key, label, state: 'unused', value: 'not used' }
+          : { key, label, state: 'unknown', value: 'not kept' };
   return [
     component('text', TEXT),
     component('vector', VECTOR),

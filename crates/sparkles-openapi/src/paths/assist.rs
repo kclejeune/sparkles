@@ -51,10 +51,11 @@ pub(super) fn assist(p: &mut Paths) {
             "/{ds}/recall",
             "recallFacts",
             "Recall facts",
-            "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.",
+            "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations, the place of each found entity in either search and, when the dataset names agent memory graphs, the review status of each fact. The request may choose a branch, and a body that names a different one is a `400`. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.",
             "RecallRequest",
             "RecallResult",
         )
+        .param("branch")
         .errors(&[409, 503]),
     );
 

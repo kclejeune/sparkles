@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use sparkles::error::Error;
 
 pub use sparkles::agent_memory::recall::{
-    ResolutionDoc, ResolvedDoc, Status, policy_error, rank_terms,
+    HitRanks, ResolutionDoc, ResolvedDoc, Searched, Status, policy_error, rank_terms,
 };
 
 /// The memory an evidence view of a recall may hold while it selects its pair.

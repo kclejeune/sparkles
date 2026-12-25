@@ -340,11 +340,24 @@ test('thread selection wins a reversed response and confirmed deletion retries o
       json: { asks: t ? records.filter((r) => r.thread === t) : records.slice().reverse() },
     });
   });
+  await page.route('**/org@dev/recall', (route) =>
+    route.fulfill({
+      json: {
+        dataset: 'org',
+        commit: 4,
+        entities: [],
+        citations: [],
+        conflicts: [],
+        truncated: false,
+        prefixes: {},
+      },
+    }),
+  );
   await openAsk(page);
   const list = page.getByRole('complementary', { name: 'Threads' });
   const recalls: string[] = [];
   page.on('request', (req) => {
-    if (new URL(req.url()).pathname.endsWith('/recall')) recalls.push(req.url());
+    if (new URL(req.url()).pathname.endsWith('/recall')) recalls.push(new URL(req.url()).pathname);
   });
   const first = page.waitForRequest(/asks\/org\?.*thread=first/);
   await list.getByRole('button', { name: /Question a/ }).click();
@@ -355,8 +368,9 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   await expect(thread(page)).toContainText('dev · commit:4');
   const selected = turn(thread(page), 'Question b');
   await selected.getByRole('button', { name: /^Sources/ }).click();
-  await expect(selected).toContainText('Recall is available only on the main branch');
-  expect(recalls).toEqual([]);
+  await expect(selected).toContainText('Memory holds no facts with a source');
+  // the evidence comes from the branch the answer read, never from main
+  expect(new Set(recalls)).toEqual(new Set(['/org@dev/recall']));
   const remove = thread(page).getByRole('button', { name: 'Delete', exact: true });
   page.once('dialog', (d) => d.dismiss());
   await remove.click();

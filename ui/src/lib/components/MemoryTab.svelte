@@ -60,7 +60,6 @@
   let slider: TimeSlider | undefined = $state();
   /** The facts at the left handle, while comparing. */
   let before = $state<askApi.RecallResult | null>(null);
-  const unavailable = $derived(askApi.recallUnavailable(ds));
   const latest = new LatestRun();
   onDestroy(() => latest.abortAll());
 
@@ -136,12 +135,6 @@
     policy = '';
   });
   $effect(() => {
-    if (unavailable) {
-      latest.abortAll();
-      loading = false;
-      comparisonError = '';
-      return;
-    }
     // comparing reads the facts at both handles
     const earlier = timeOpen && compare && from ? from : null;
     void load(ds, iri, timeOpen ? asOf : at, earlier);
@@ -189,46 +182,43 @@
 </script>
 
 <div class="memory" aria-label="Memory">
-  {#if !unavailable}
-    <div class="filters">
-      {#if result}<MemoryFilters {result} {before} bind:filter />{/if}
-      <form
-        onsubmit={(e) => {
-          e.preventDefault();
-          appliedPolicy = policy.trim();
-        }}
+  <div class="filters">
+    {#if result}<MemoryFilters {result} {before} bind:filter />{/if}
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        appliedPolicy = policy.trim();
+      }}
+    >
+      <label class="small"
+        >Review policy <input class="input sm" size="12" bind:value={policy} /></label
       >
-        <label class="small"
-          >Review policy <input class="input sm" size="12" bind:value={policy} /></label
-        >
-        <button class="btn sm" disabled={loading}>Apply</button>
-      </form>
-      <a
-        href={resolve('/memory') + '?ds=' + encodeURIComponent(splitTarget(ds).name) + '&tab=inbox'}
-        >Open live review queue</a
-      >
-      <label class="row small check">
-        <input type="checkbox" bind:checked={showSuperseded} /> Show superseded
-      </label>
-      <button
-        class="btn sm"
-        aria-pressed={timeOpen}
-        title="Show memory as of an earlier commit"
-        onclick={() => {
-          timeOpen = !timeOpen;
-          if (timeOpen) asOf = at;
-          else {
-            compare = false;
-            from = '';
-            asOf = '';
-          }
-        }}
-      >
-        <Icon name="clock" size={13} /> As of{asOf ? ` ${asOf.replace('commit:', 'commit ')}` : ''}
-      </button>
-    </div>
-  {/if}
-  {#if timeOpen && !unavailable}
+      <button class="btn sm" disabled={loading}>Apply</button>
+    </form>
+    <a href={resolve('/memory') + '?ds=' + encodeURIComponent(splitTarget(ds).name) + '&tab=inbox'}
+      >Open live review queue</a
+    >
+    <label class="row small check">
+      <input type="checkbox" bind:checked={showSuperseded} /> Show superseded
+    </label>
+    <button
+      class="btn sm"
+      aria-pressed={timeOpen}
+      title="Show memory as of an earlier commit"
+      onclick={() => {
+        timeOpen = !timeOpen;
+        if (timeOpen) asOf = at;
+        else {
+          compare = false;
+          from = '';
+          asOf = '';
+        }
+      }}
+    >
+      <Icon name="clock" size={13} /> As of{asOf ? ` ${asOf.replace('commit:', 'commit ')}` : ''}
+    </button>
+  </div>
+  {#if timeOpen}
     <TimeSlider
       bind:this={slider}
       {ds}
@@ -261,8 +251,7 @@
         ? ' · partial evidence'
         : ''}
     </p>{/if}
-  {#if unavailable}<p class="faint">{unavailable}</p>
-  {:else if loading}
+  {#if loading}
     <p class="faint row"><span class="spinner"></span> Loading memory…</p>
   {:else if error}
     <div class="error-box">{error}</div>

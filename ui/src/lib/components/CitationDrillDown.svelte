@@ -237,9 +237,7 @@
               phase={evidence.phase}
               what="the evidence"
               error={evidence.error}
-              unsupported={evidence.error instanceof Error && own.branch && own.branch !== MAIN
-                ? errorMessage(evidence.error)
-                : 'This server cannot recall the evidence of a fact.'}
+              unsupported="This server cannot recall the evidence of a fact."
               onretry={() => trace.retry()}
             />
           {:else if quotes.length || documents.length}

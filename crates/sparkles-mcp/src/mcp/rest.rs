@@ -6,7 +6,9 @@
 //! principal's view, with the limits the MCP endpoint would apply, so HTTP and MCP keep
 //! one code path. The JSON body is the tool's arguments without `dataset`, which the
 //! path names. A tool error is answered with its HTTP status and `{error, code,
-//! hint?}`. The tools read `main` only, so another branch is refused.
+//! hint?}`. `recall` reads the branch the request chose, by `?branch=` or by the path
+//! form, or the one its body names. The other routes refuse a request that chose a
+//! branch other than `main`.
 //!
 //! Phase 3m-a adds `POST /{ds}/facts` (`assert_facts`, which may name a `branch` in its
 //! body as the tool does) and `POST /{ds}/memory/brief` (the brief of §8.10.9, a
@@ -377,9 +379,9 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
         headers,
         body: AdminBody(body),
     } = req;
-    if let Some(b) = crate::http::branches::current()
-        && b != sparkles::branch::MAIN
-    {
+    // the principal is already on the branch the request chose
+    let chosen = crate::http::branches::current().filter(|b| b != sparkles::branch::MAIN);
+    if chosen.is_some() && tool != "recall" {
         return Err(err_code(
             StatusCode::BAD_REQUEST,
             "invalid-branch",
@@ -412,6 +414,15 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
             StatusCode::BAD_REQUEST,
             "bad-argument",
             "the path names the dataset; leave dataset out of the body",
+        ));
+    }
+    if let Some(b) = &chosen
+        && args.get("branch").is_some_and(|x| x != b.as_str())
+    {
+        return Err(err_code(
+            StatusCode::BAD_REQUEST,
+            "bad-argument",
+            "the request and its body name different branches",
         ));
     }
     if let Some((k, v)) = fixed {

@@ -22,7 +22,7 @@
     restoreVector,
   } from '$lib/retrieval';
   import { buildTextQuery } from '$lib/textsearch';
-  import { recall, recallUnavailable, type RecallResult } from '$lib/ask-api';
+  import { recall, type RecallResult } from '$lib/ask-api';
   import HitAttribution from '$components/HitAttribution.svelte';
   import RecallView from '$components/RecallView.svelte';
   import { branchParam, onBranch } from '$lib/branches';
@@ -315,11 +315,9 @@
     ownVectors?.map((v) => parseVector(v)?.length ?? null).filter((n) => n != null) ?? [],
   );
 
-  const unavailable = $derived(ds && kind === 'recall' ? recallUnavailable(ds) : null);
   /** What is wrong with the query, in words; null when it can run. */
   const problem = $derived.by((): string | null => {
     if (!ds) return 'Pick a dataset.';
-    if (unavailable) return unavailable;
     if (kind !== 'vector' && !words.trim()) return 'Enter search text.';
     if (!needsVector) return null;
     if (!predicate) return target === 'other' ? 'Type the embedding predicate.' : 'Pick an index.';
@@ -625,9 +623,7 @@
             <option value="recall">Recall</option>
           </select>
         </label>
-        {#if unavailable}
-          <p class="muted">{unavailable}</p>
-        {:else if kind !== 'vector'}
+        {#if kind !== 'vector'}
           <label class="field"
             >Search text<input class="input" data-similar-search bind:value={words} /></label
           >
@@ -893,7 +889,7 @@
           result={recalled}
           {prefixes}
           onopen={(iri) => goto(exploreHref(iri))}
-          attribution={(e) => recallSignals(e, readState)}
+          attribution={(e) => recallSignals(e, readState, recalled?.search)}
         />
       {:else if result}
         {#if comparison}

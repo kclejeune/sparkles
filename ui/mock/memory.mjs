@@ -454,6 +454,8 @@ function recall(live, body) {
 
   // the seeds: the given IRIs, then labels that contain the words of the text
   const seeds = [...(body.seeds ?? [])];
+  // the place of each hit in the text search, ties sharing one; the mock has no vectors
+  const textRank = new Map();
   if (body.query) {
     const words = String(body.query)
       .toLowerCase()
@@ -472,6 +474,8 @@ function recall(live, body) {
       if (reified?.object.termType === 'Quad') subject = reified.object.subject.value;
       hits.set(subject, Math.max(hits.get(subject) ?? 0, score));
     }
+    const scores = [...hits.values()];
+    for (const [iri, score] of hits) textRank.set(iri, 1 + scores.filter((s) => s > score).length);
     for (const [iri] of [...hits]
       .sort((a, b) => b[1] - a[1])
       .slice(0, Number(body.seedLimit ?? 10)))
@@ -531,7 +535,10 @@ function recall(live, body) {
       const e = { iri: c.iri(iri), types: [...new Set(types)], hop, facts: [] };
       const label = labelOf(store, iri);
       if (label) e.label = label;
-      if (seed) e.seed = seed;
+      if (seed) {
+        e.seed = seed;
+        if (textRank.has(iri)) e.textRank = textRank.get(iri);
+      }
       for (const q of quads) {
         if (q.predicate.value === `${RDF}type` || q.predicate.value === `${RDF}reifies`) continue;
         if (total >= maxTriples) {
@@ -573,6 +580,7 @@ function recall(live, body) {
   const out = {
     dataset: ds.name,
     commit: readSeq,
+    ...(body.query ? { search: { text: true, vector: false } } : {}),
     entities,
     citations,
     conflicts: [],

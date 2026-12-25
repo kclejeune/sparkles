@@ -10,7 +10,9 @@
 use crate::graphrag::read::{self, Filter, ReportRef};
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::memory::link::unavailable;
-use crate::mcp::memory::recall::{ResolutionDoc, ResolvedDoc, policy_error, rank_terms};
+use crate::mcp::memory::recall::{
+    HitRanks, ResolutionDoc, ResolvedDoc, Searched, policy_error, rank_terms,
+};
 use crate::mcp::memory::text::plain_query;
 use crate::mcp::memory::{Reader, ReaderSource};
 use crate::mcp::tools::{Tools, bounded, parse};
@@ -344,6 +346,8 @@ pub enum Selection {
         levels: Vec<(u32, u64)>,
         /// `search` or `rating`
         ranking: &'static str,
+        /// the searches that ran for the query, when there was one
+        searched: Option<Searched>,
         reports: Vec<ReportRef>,
     },
 }
@@ -482,6 +486,10 @@ pub fn report_json(r: &ReportRef, resolution: Option<(&ResolutionDoc, &[String],
     if let Some(s) = r.score {
         v["score"] = json!(s);
     }
+    r.ranks.put(&mut v);
+    if let Some(n) = r.source_commit {
+        v["sourceCommit"] = json!(n);
+    }
     if let Some(p) = &r.review_policy {
         v["reviewPolicy"] = json!({
             "iri": p.iri,
@@ -511,6 +519,20 @@ pub(super) struct ReportSelectParams<'a> {
     pub(super) limit: usize,
     pub(super) findings: bool,
     pub(super) review_policy_name: Option<&'a str>,
+}
+
+/// A report a search found.
+struct ReportHit {
+    report: String,
+    /// the fused score
+    score: f64,
+    ranks: HitRanks,
+}
+
+struct ReportHits {
+    /// best first
+    hits: Vec<ReportHit>,
+    searched: Searched,
 }
 
 struct ReportSearchScope<'a> {
@@ -612,6 +634,7 @@ impl CommunityTools<'_> {
                 level,
                 levels,
                 ranking,
+                searched,
                 reports,
             } => {
                 let mut resolved_entities: Vec<Value> = Vec::new();
@@ -676,6 +699,9 @@ impl CommunityTools<'_> {
                         })
                         .collect::<Vec<_>>(),
                 });
+                if let Some(s) = searched {
+                    j["search"] = s.json();
+                }
                 if let Some(doc) = &resolution {
                     j["resolution"] = resolution_json(doc, &resolved_entities);
                 }
@@ -749,9 +775,10 @@ impl CommunityTools<'_> {
         };
         let levels: Vec<(u32, u64)> = counts.iter().map(|(l, n)| (*l, *n)).collect();
         let mut ranking = "rating";
+        let mut searched = None;
         let mut reports = Vec::new();
         if let Some(q) = query {
-            let hits = self
+            let found = self
                 .report_hits(
                     ds,
                     r,
@@ -764,19 +791,22 @@ impl CommunityTools<'_> {
                     },
                 )
                 .map_err(eng)?;
+            searched = Some(found.searched);
+            let hits = found.hits;
             if !hits.is_empty() {
-                let names: Vec<String> = hits.iter().map(|(r, _)| r.clone()).collect();
-                let found = r
+                let names: Vec<String> = hits.iter().map(|h| h.report.clone()).collect();
+                let named = r
                     .reports_named_at(&opts, &graph, &names, level, filter)
                     .map_err(eng)?;
                 let by: HashMap<&str, &ReportRef> =
-                    found.iter().map(|x| (x.iri.as_str(), x)).collect();
-                for (iri, score) in &hits {
-                    if let Some(rep) = by.get(iri.as_str())
+                    named.iter().map(|x| (x.iri.as_str(), x)).collect();
+                for h in &hits {
+                    if let Some(rep) = by.get(h.report.as_str())
                         && rep.level == level
                     {
                         let mut rep = (*rep).clone();
-                        rep.score = Some(*score);
+                        rep.score = Some(h.score);
+                        rep.ranks = h.ranks;
                         reports.push(rep);
                     }
                 }
@@ -808,20 +838,22 @@ impl CommunityTools<'_> {
             level,
             levels,
             ranking,
+            searched,
             reports,
         })
     }
 
     /// The eligible reports at `level` matching `filter` that a search for `q` finds in
-    /// `graph`, best first, with their fused scores. A hit on a finding counts for its
-    /// report, and eligibility is applied before the search limit and rank fusion so
-    /// excluded hits consume no slots and cannot change eligible ranks or scores.
+    /// `graph`, best first, with their fused scores and their rank in each search. A hit
+    /// on a finding counts for its report, and eligibility is applied before the search
+    /// limit and rank fusion so excluded hits consume no slots and cannot change eligible
+    /// ranks or scores.
     fn report_hits(
         &self,
         ds: &crate::state::Dataset,
         r: &Reader,
         scope: ReportSearchScope<'_>,
-    ) -> Result<Vec<(String, f64)>, sparkles::error::Error> {
+    ) -> Result<ReportHits, sparkles::error::Error> {
         let ReportSearchScope {
             q,
             graph,
@@ -859,7 +891,8 @@ impl CommunityTools<'_> {
                     })
                     .collect())
             };
-        let mut lists: Vec<HashMap<String, usize>> = Vec::new();
+        let mut searched = Searched::default();
+        let mut text: HashMap<String, usize> = HashMap::new();
         if let Some(hits) = self.eligible_text_hits(
             ds,
             r,
@@ -870,12 +903,13 @@ impl CommunityTools<'_> {
                 filter,
                 limit: depth,
             },
-        )? && !hits.is_empty()
-        {
-            lists.push(rank_terms(hits.into_iter()));
+        )? {
+            searched.text = true;
+            text = rank_terms(hits.into_iter());
         }
         // every index that may embed report text, each its own ranked list, restricted
         // to the eligible report and finding subjects via candidates:join
+        let mut vectors: Vec<HashMap<String, usize>> = Vec::new();
         let vec_k = depth.saturating_mul(4);
         for pred in report_embeddings(ds) {
             let call = format!(
@@ -884,16 +918,33 @@ impl CommunityTools<'_> {
                 Literal::new_simple_literal(q)
             );
             match run_ranked(&call) {
-                Ok(h) if !h.is_empty() => lists.push(rank_terms(h.into_iter())),
-                Ok(_) => {}
+                Ok(h) => {
+                    searched.vector = true;
+                    vectors.push(rank_terms(h.into_iter()));
+                }
                 Err(e) if unavailable(&e) => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(sparkles::rank::fuse_rrf(
-            lists.into_iter().map(|l| (1.0, l)),
+        let hits = sparkles::rank::fuse_rrf(
+            std::iter::once(&text)
+                .chain(&vectors)
+                .filter(|l| !l.is_empty())
+                .map(|l| (1.0, l.iter().map(|(r, rank)| (r.clone(), *rank)))),
             crate::mcp::memory::RRF_K,
-        ))
+        )
+        .into_iter()
+        .map(|(report, score)| ReportHit {
+            ranks: HitRanks {
+                text: text.get(&report).copied(),
+                // the best place over the embedding indexes
+                vector: vectors.iter().filter_map(|l| l.get(&report)).min().copied(),
+            },
+            report,
+            score,
+        })
+        .collect();
+        Ok(ReportHits { hits, searched })
     }
 
     /// Eligible-only streaming BM25 text ranking over the report and finding literals

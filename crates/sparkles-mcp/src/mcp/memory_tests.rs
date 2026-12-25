@@ -951,6 +951,48 @@ async fn memory_tools_with_embeddings() {
     assert!(m.contains("vector") && m.contains("exact"), "{s}");
     let t = c.text("recall", json!({"query": "Ana Souza"})).await;
     assert!(t.contains("## ex:ana2 \"Ana Souza\""), "{t}");
+    // the JSON form gives each entity a search found its place in either list
+    let entity = |v: &Value, iri: &str| {
+        v["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["iri"] == iri)
+            .unwrap_or_else(|| panic!("{iri} in {v}"))
+            .clone()
+    };
+    let t = c
+        .text("recall", json!({"query": "Ana Souza", "format": "json"}))
+        .await;
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v["search"], json!({"text": true, "vector": true}), "{v}");
+    let ana = entity(&v, "ex:ana2");
+    assert_eq!(ana["textRank"], 1, "{v}");
+    assert_eq!(ana["vectorRank"], 1, "{v}");
+    for e in v["entities"].as_array().unwrap() {
+        let ranked = e.get("textRank").is_some() || e.get("vectorRank").is_some();
+        assert_eq!(ranked, e.get("seed").is_some(), "{e}");
+    }
+    // seeds alone search nothing, and a given seed that a search also finds is ranked
+    let t = c
+        .text("recall", json!({"seeds": ["ex:ana2"], "format": "json"}))
+        .await;
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert!(v.get("search").is_none(), "{v}");
+    assert!(entity(&v, "ex:ana2").get("textRank").is_none(), "{v}");
+    let t = c
+        .text(
+            "recall",
+            json!({"seeds": ["ex:ana2"], "query": "Ana Souza", "format": "json"}),
+        )
+        .await;
+    let v: Value = serde_json::from_str(&t).unwrap();
+    let ana = entity(&v, "ex:ana2");
+    assert_eq!(
+        (&ana["seed"], &ana["textRank"]),
+        (&json!(1), &json!(1)),
+        "{v}"
+    );
     // the endpoint fails: text alone
     mock.state().fail = Some(500);
     let s = c
@@ -971,6 +1013,17 @@ async fn memory_tools_with_embeddings() {
     assert_eq!(verdict(&s, 0), "exact", "{s}");
     let t = c.text("recall", json!({"query": "payments team"})).await;
     assert!(t.contains("## <urn:uuid:pay>"), "{t}");
+    let t = c
+        .text(
+            "recall",
+            json!({"query": "payments team", "format": "json"}),
+        )
+        .await;
+    let v: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(v["search"], json!({"text": true, "vector": false}), "{v}");
+    let pay = entity(&v, "<urn:uuid:pay>");
+    assert!(pay["textRank"].is_u64(), "{v}");
+    assert!(pay.get("vectorRank").is_none(), "{v}");
 }
 
 /// An embedding index on `rdfs:label` of `mem`, under `urn:x-sparkles:test:emb`, whose

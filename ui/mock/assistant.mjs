@@ -160,7 +160,13 @@ const GLOBAL = {
       ],
     },
   ],
-  global: { level: 1, ranking: 'rating', selected: 2, batches: 1 },
+  global: {
+    level: 1,
+    ranking: 'rating',
+    search: { text: false, vector: false },
+    selected: 2,
+    batches: 1,
+  },
 };
 
 function settingsOf(name) {

@@ -9,6 +9,7 @@
 
 use super::guard::gr;
 use super::store::{self, Status};
+use crate::mcp::memory::recall::HitRanks;
 use oxrdf::Term;
 use sparkles::error::Error;
 use sparkles::sparql::{self, QueryOptions};
@@ -57,6 +58,10 @@ pub struct ReportRef {
     pub member_count: u64,
     /// the relevance to a search, when one ranked the reports
     pub score: Option<f64>,
+    /// the report's place in each search, when one found it
+    pub ranks: HitRanks,
+    /// the commit of the dataset the report was built from
+    pub source_commit: Option<u64>,
     pub findings: Vec<FindingRef>,
     pub review_policy: Option<ReviewPolicyRef>,
 }
@@ -314,7 +319,7 @@ fn reports_at_in(
             ),
         };
         let q = format!(
-            "SELECT ?r ?c ?l ?title ?summary ?status ?rating ?n ?policy ?version ?configuration WHERE {{ {values} GRAPH <{graph}> {{ ?c a <{community}> ; <{level_pred}> ?l ; <{report}> ?r ; <{count}> ?n . FILTER(isIRI(?c) && isIRI(?r)) {level_filter} ?r <{status}> ?status ; <{label}> ?title ; <{summary}> ?summary{policy_clause} . {rating_clause} OPTIONAL {{ ?r <{policy}> ?policy }} OPTIONAL {{ ?r <{version}> ?version }} OPTIONAL {{ ?r <{configuration}> ?configuration }} {cursor_filter} }} }} ORDER BY DESC(?rating) ?r ?c ?status LIMIT {page_limit}",
+            "SELECT ?r ?c ?l ?title ?summary ?status ?rating ?n ?policy ?version ?configuration ?source WHERE {{ {values} GRAPH <{graph}> {{ ?c a <{community}> ; <{level_pred}> ?l ; <{report}> ?r ; <{count}> ?n . FILTER(isIRI(?c) && isIRI(?r)) {level_filter} ?r <{status}> ?status ; <{label}> ?title ; <{summary}> ?summary{policy_clause} . {rating_clause} OPTIONAL {{ ?r <{policy}> ?policy }} OPTIONAL {{ ?r <{version}> ?version }} OPTIONAL {{ ?r <{configuration}> ?configuration }} OPTIONAL {{ ?r <{source}> ?source }} {cursor_filter} }} }} ORDER BY DESC(?rating) ?r ?c ?status LIMIT {page_limit}",
             values = filter.values(),
             community = gr("Community"),
             level_pred = gr("level"),
@@ -326,6 +331,7 @@ fn reports_at_in(
             policy = gr("reviewPolicy"),
             version = gr("policyVersion"),
             configuration = gr("evidenceConfiguration"),
+            source = gr("sourceCommit"),
         );
         let rows = rows_in(input, opts, &q)?;
         let raw_count = rows.len();
@@ -371,6 +377,8 @@ fn reports_at_in(
                 rating,
                 member_count: int(&r[7]).unwrap_or(0),
                 score: None,
+                ranks: HitRanks::default(),
+                source_commit: int(&r[11]),
                 findings: Vec::new(),
                 review_policy,
             });
@@ -580,11 +588,13 @@ fn reports_where_in(
         policy: Option<String>,
         version: Option<u64>,
         configuration: Option<String>,
+        source_commit: Option<u64>,
     }
-    let (policy_pred, version_pred, config_pred) = (
+    let (policy_pred, version_pred, config_pred, source_pred) = (
         gr("reviewPolicy"),
         gr("policyVersion"),
         gr("evidenceConfiguration"),
+        gr("sourceCommit"),
     );
     let rep_preds = [
         label_pred,
@@ -594,6 +604,7 @@ fn reports_where_in(
         policy_pred.as_str(),
         version_pred.as_str(),
         config_pred.as_str(),
+        source_pred.as_str(),
     ];
     let rep_chunk_size = (PROP_BRANCH_BATCH / rep_preds.len()).max(1);
     let mut rep_meta: HashMap<String, RepMeta> = HashMap::with_capacity(selected.len());
@@ -653,6 +664,10 @@ fn reports_where_in(
                 if let Some(v) = int(&row[2]) {
                     entry.version = Some(entry.version.map_or(v, |cur| cur.min(v)));
                 }
+            } else if p == source_pred {
+                if let Some(v) = int(&row[2]) {
+                    entry.source_commit = Some(entry.source_commit.map_or(v, |cur| cur.min(v)));
+                }
             } else if p == config_pred
                 && let Some(v) = lit(&row[2])
                 && entry.configuration.as_ref().is_none_or(|cur| v < *cur)
@@ -687,6 +702,8 @@ fn reports_where_in(
             rating: rm.rating,
             member_count: cm.and_then(|m| m.member_count).unwrap_or(0),
             score: None,
+            ranks: HitRanks::default(),
+            source_commit: rm.source_commit,
             findings: Vec::new(),
             review_policy: rm.policy.map(|p| ReviewPolicyRef {
                 iri: p,

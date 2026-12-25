@@ -337,6 +337,47 @@ struct SeedSearch<'a> {
     half_life: Option<f64>,
 }
 
+/// The searches that ran for a query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Searched {
+    pub text: bool,
+    pub vector: bool,
+}
+
+impl Searched {
+    pub fn json(self) -> Value {
+        json!({ "text": self.text, "vector": self.vector })
+    }
+}
+
+/// The place of a hit in each search, from 1, `None` when that search did not find it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitRanks {
+    pub text: Option<usize>,
+    pub vector: Option<usize>,
+}
+
+impl HitRanks {
+    /// Adds the ranks to the JSON object of a hit.
+    pub fn put(self, hit: &mut Value) {
+        if let Some(n) = self.text {
+            hit["textRank"] = n.into();
+        }
+        if let Some(n) = self.vector {
+            hit["vectorRank"] = n.into();
+        }
+    }
+}
+
+/// What a search for seeds found.
+#[derive(Default)]
+struct FoundSeeds {
+    seeds: Vec<(Term, Option<Fact>)>,
+    /// the ranks of each subject found, by its term
+    ranks: HashMap<String, HitRanks>,
+    searched: Searched,
+}
+
 /// Execute `recall` against any [`MemoryHost`].
 pub fn recall<H: MemoryHost + ?Sized>(
     host: &H,
@@ -476,9 +517,11 @@ fn recall_with<H: MemoryHost + ?Sized>(
         .iter()
         .map(|s| (Term::NamedNode(s.clone()), None))
         .collect();
+    let mut hit_ranks: HashMap<String, HitRanks> = HashMap::new();
+    let mut searched: Option<Searched> = None;
     if let Some(q) = query {
         let weigh = (has_agent_graphs && weight < 1.0).then_some(weight);
-        for found in search_seeds(
+        let found = search_seeds(
             host,
             &ds,
             &r,
@@ -492,11 +535,14 @@ fn recall_with<H: MemoryHost + ?Sized>(
                 half_life,
             },
             &ctx,
-        )? {
-            if !seeds.iter().any(|(t, _)| *t == found.0) {
-                seeds.push(found);
+        )?;
+        for hit in found.seeds {
+            if !seeds.iter().any(|(t, _)| *t == hit.0) {
+                seeds.push(hit);
             }
         }
+        hit_ranks = found.ranks;
+        searched = Some(found.searched);
     }
 
     // a matching policy's cluster members join their seed at its rank
@@ -723,6 +769,8 @@ fn recall_with<H: MemoryHost + ?Sized>(
         communities: a.communities.then_some(&communities),
         claims: claims.as_ref(),
         resolution: resolution.as_ref(),
+        hit_ranks: &hit_ranks,
+        searched,
     };
     // the most facts that fit in maxTriples and maxBytes
     let total = facts.len().min(max_triples);
@@ -800,14 +848,14 @@ pub fn first_embedding(ds: &crate::Dataset) -> Option<NamedNode> {
 /// The seeds a search finds for `q`: the best rows of the full-text index and of
 /// the embedding index, fused by reciprocal rank as `spk:hybridSearch` fuses them,
 /// one per subject. A hit on a reifier counts as a hit on its triple's subject, and
-/// brings that fact along.
+/// brings that fact along. A subject keeps the ranks of its best hit in each list.
 fn search_seeds<H: MemoryHost + ?Sized>(
     host: &H,
     ds: &H::Dataset,
     r: &Reader,
     search: SeedSearch<'_>,
     ctx: &ErrorContext,
-) -> Result<Vec<(Term, Option<Fact>)>, ToolError> {
+) -> Result<FoundSeeds, ToolError> {
     let mds = host.memory_dataset(ds);
     let SeedSearch {
         q,
@@ -838,7 +886,7 @@ fn search_seeds<H: MemoryHost + ?Sized>(
     let vector = first_embedding(&mds.dataset);
     if text.is_none() && vector.is_none() {
         if have_seeds {
-            return Ok(Vec::new());
+            return Ok(FoundSeeds::default());
         }
         return Err(ToolError::new(
             "no-search-index",
@@ -850,33 +898,41 @@ fn search_seeds<H: MemoryHost + ?Sized>(
         )
         .hint("pass seeds (entity IRIs, for example from link_entities), or ask an administrator to enable full-text search"));
     }
-    let mut lists: Vec<HashMap<String, usize>> = Vec::new();
+    let mut text_list: Option<HashMap<String, usize>> = None;
+    let mut vector_list: Option<HashMap<String, usize>> = None;
     let mut failure: Option<Error> = None;
     if let (Some(preds), Some(plain)) = (&text, plain_query(q)) {
         match text_hits(r, preds, &plain, graphs) {
-            Ok(hits) => lists.push(rank_terms(hits.into_iter().map(|(s, sc, _)| (s, sc)))),
+            Ok(hits) => {
+                text_list = Some(rank_terms(hits.into_iter().map(|(s, sc, _)| (s, sc))));
+            }
             Err(e) if unavailable(&e) => failure = Some(e),
             Err(e) => return Err(eng(e)),
         }
     }
     if let Some(pred) = &vector {
         match vector_hits(r, pred, q, graphs) {
-            Ok(hits) => lists.push(rank_terms(hits.into_iter())),
+            Ok(hits) => vector_list = Some(rank_terms(hits.into_iter())),
             Err(e) if unavailable(&e) => {
                 failure.get_or_insert(e);
             }
             Err(e) => return Err(eng(e)),
         }
     }
-    if lists.is_empty()
+    let searched = Searched {
+        text: text_list.is_some(),
+        vector: vector_list.is_some(),
+    };
+    if searched == Searched::default()
         && let Some(e) = failure
         && !have_seeds
     {
         return Err(eng(e));
     }
     let mut hits: Vec<(String, f64)> = crate::rank::fuse_rrf(
-        lists
-            .iter()
+        [&text_list, &vector_list]
+            .into_iter()
+            .flatten()
             .map(|l| (1.0, l.iter().map(|(s, rank)| (s.clone(), *rank)))),
         RRF_K,
     );
@@ -928,14 +984,30 @@ fn search_seeds<H: MemoryHost + ?Sized>(
     let hit_iris: Vec<NamedNode> = hits.iter().map(|(s, _)| iri(s)).collect();
     let reified = reified_by(r, &hit_iris, graphs).map_err(eng)?;
     let mut out: Vec<(Term, Option<Fact>)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut ranks: HashMap<String, HitRanks> = HashMap::new();
+    let rank_in = |list: &Option<HashMap<String, usize>>, s: &str| {
+        list.as_ref().and_then(|l| l.get(s).copied())
+    };
+    let best = |a: Option<usize>, b: Option<usize>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     for (s, _) in &hits {
         let (subject, fact) = match reified.get(s) {
             Some(f) => (f.s.clone(), Some(f.clone())),
             None => (Term::NamedNode(iri(s)), None),
         };
-        if seen.insert(subject.to_string()) {
-            out.push((subject, fact));
+        let (text, vector) = (rank_in(&text_list, s), rank_in(&vector_list, s));
+        match ranks.entry(subject.to_string()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(HitRanks { text, vector });
+                out.push((subject, fact));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let r = e.get_mut();
+                r.text = best(r.text, text);
+                r.vector = best(r.vector, vector);
+            }
         }
     }
     // the types the seeds must have
@@ -970,7 +1042,11 @@ fn search_seeds<H: MemoryHost + ?Sized>(
         });
     }
     out.truncate(limit);
-    Ok(out)
+    Ok(FoundSeeds {
+        seeds: out,
+        ranks,
+        searched,
+    })
 }
 
 /// An entity's types, its sampled outgoing and incoming facts, and whether it is a
@@ -1592,6 +1668,10 @@ struct Doc<'a> {
     communities: Option<&'a Communities>,
     claims: Option<&'a ClaimsDoc>,
     resolution: Option<&'a ResolutionDoc>,
+    /// the ranks of the subjects the search found, by term
+    hit_ranks: &'a HashMap<String, HitRanks>,
+    /// the searches that ran, when the call had a query
+    searched: Option<Searched>,
 }
 
 fn plain(t: &Term, terms: &mut Terms, allowed: fn(char) -> bool) -> String {
@@ -1940,6 +2020,9 @@ impl Doc<'_> {
                 }
                 if let Some(s) = e.seed {
                     j["seed"] = s.into();
+                    if let Some(r) = self.hit_ranks.get(&e.term.to_string()) {
+                        r.put(&mut j);
+                    }
                 }
                 if let Some(x) = self.resolved(e) {
                     j["resolution"] = json!({
@@ -2019,6 +2102,9 @@ impl Doc<'_> {
             "conflicts": conflicts,
             "truncated": truncated,
         });
+        if let Some(s) = self.searched {
+            out["search"] = s.json();
+        }
         if !self.superseded.is_empty() {
             out["superseded"] = self
                 .superseded

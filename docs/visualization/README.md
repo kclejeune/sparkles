@@ -52,7 +52,7 @@ IRI.
 | Explore and WebGL | Partial | No server layout cache; WebGL omits clickable badges, parallel predicates and self-loops; overlays stop at 1,500 nodes. |
 | Ontology, SKOS and SHACL | Core complete | Schema diagrams stay read-only; `skosxl:labelRelation` and multi-graph notes stay read-only; no co-edit broadcast. |
 | Embedding map | Partial | No saved Leiden colouring, `Shift+M` or restricted-caller support. |
-| History scrub and Ask | Partial | Scrub reads under current rules only; stored Ask threads drop rows and `recall` reads `main` only. |
+| History scrub and Ask | Partial | Scrub reads under current rules only; stored Ask threads drop rows. |
 
 The dataset page includes the [Quality card](../USAGE.md#the-quality-card) of validation results over commits. Actions depend on branch permissions and grants. See
 [web workbench limits](../guides-limitations.md#web-workbench) for the complete list.

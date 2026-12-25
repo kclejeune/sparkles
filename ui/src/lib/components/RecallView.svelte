@@ -374,7 +374,8 @@
     background: color-mix(in srgb, var(--ok) 14%, transparent);
     color: var(--ok);
   }
-  .badge.status.unreviewed {
+  .badge.status.unreviewed,
+  .badge.status.proposed {
     background: color-mix(in srgb, var(--warn) 14%, transparent);
     color: var(--warn);
   }

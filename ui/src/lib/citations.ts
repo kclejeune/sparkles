@@ -299,6 +299,7 @@ export function globalCitation(
         iri,
         title: r?.title ?? iri,
         ...(r?.status ? { status: r.status } : {}),
+        ...(r?.sourceCommit != null ? { builtFrom: r.sourceCommit } : {}),
         findings: (r?.findings ?? []).map((f) => ({
           iri: f.iri,
           text: f.text,
@@ -316,7 +317,12 @@ export function answerReports(g: AskGlobal, cites: number[]): CitedReport[] {
   const cited = globalCitation(cites, g).reports;
   return cited.length
     ? cited
-    : g.reports.map((r) => ({ iri: r.iri, title: r.title, findings: [] }));
+    : g.reports.map((r) => ({
+        iri: r.iri,
+        title: r.title,
+        ...(r.sourceCommit != null ? { builtFrom: r.sourceCommit } : {}),
+        findings: [],
+      }));
 }
 
 /** A community report as the chain needs it, with all of its findings. */

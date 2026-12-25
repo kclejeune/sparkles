@@ -197,13 +197,22 @@ fn ask_with(f: &Fixture, mode: AskMode, reviewed_only: bool) -> (Value, Vec<Stri
 /// citations, best rated first without a search index.
 #[tokio::test(flavor = "multi_thread")]
 async fn community_reports_lists_reports_with_findings() {
-    let f = build(built("local")).await;
+    let f = built("local");
+    let built_from = f.st.get("org").unwrap().store.head_commit().seq;
+    let f = build(f).await;
     tokio::task::spawn_blocking(move || {
         let v = tool(&f, "community_reports", json!({ "query": "people" }));
         assert_eq!(v["available"], true, "{v}");
         assert_eq!(v["ranking"], "rating");
         let reports = v["reports"].as_array().unwrap();
         assert_eq!(reports.len(), 2, "{v}");
+        // no index is there to search, and each report names the commit it was built from
+        assert_eq!(v["search"], json!({"text": false, "vector": false}), "{v}");
+        for r in reports {
+            assert_eq!(r["sourceCommit"], json!(built_from), "{v}");
+            assert!(r.get("textRank").is_none(), "{v}");
+            assert!(r.get("vectorRank").is_none(), "{v}");
+        }
         let f0 = &reports[0]["findings"][0];
         assert!(f0["text"].as_str().is_some_and(|t| !t.is_empty()), "{v}");
         assert!(
@@ -263,6 +272,14 @@ async fn report_search_uses_the_index_over_summaries() {
         );
         assert_eq!(r["available"], true, "{r}");
         assert_eq!(r["ranking"], "search", "{r}");
+        // the vector index ranked the reports, and there is no full-text index
+        assert_eq!(r["search"], json!({"text": false, "vector": true}), "{r}");
+        let reports = r["reports"].as_array().unwrap();
+        assert_eq!(reports[0]["vectorRank"], 1, "{r}");
+        assert!(reports.iter().all(|x| x.get("textRank").is_none()), "{r}");
+        // a call without a query searches nothing
+        let r = tool(&f, "community_reports", json!({}));
+        assert!(r.get("search").is_none(), "{r}");
     })
     .await
     .unwrap();
@@ -355,6 +372,21 @@ async fn a_global_question_is_answered_from_reports() {
         assert_eq!(out["summary"]["citations"], json!([1]), "{out}");
         let rep = &out["reports"][0];
         assert!(rep["iri"].as_str().is_some(), "{out}");
+        // the answer says which commit its reports describe and what ranked them
+        let listed = tool(&f, "community_reports", json!({}));
+        let same = listed["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["iri"] == rep["iri"])
+            .unwrap();
+        assert!(rep["sourceCommit"].is_u64(), "{out}");
+        assert_eq!(rep["sourceCommit"], same["sourceCommit"], "{out}");
+        assert_eq!(
+            out["global"]["search"],
+            json!({"text": false, "vector": false}),
+            "{out}"
+        );
         assert!(
             rep["findings"][0]["cites"]
                 .as_array()

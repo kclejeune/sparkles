@@ -4,7 +4,7 @@
 // the one before, and one failed read leaves what the others found on screen.
 
 import { ApiError } from './api';
-import { recall, recallUnavailable } from './ask-api';
+import { recall } from './ask-api';
 import { onBranch } from './branches';
 import {
   citedReport,
@@ -165,11 +165,6 @@ export class CitationTrace {
 
   async #loadEvidence(request: CitationRequest, owns: () => boolean, signal: AbortSignal) {
     const target = onBranch(request.ds, request.branch);
-    const reason = recallUnavailable(target);
-    if (reason) {
-      this.evidence = { phase: 'unsupported', error: new Error(reason) };
-      return;
-    }
     const read = (seeds: string[], at: string | undefined) =>
       recall(target, { seeds, hops: 0, maxTriples: 200, at, reasoning: request.reasoning }, signal);
     if (request.rows.length) {

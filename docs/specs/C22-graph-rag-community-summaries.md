@@ -848,6 +848,21 @@ registry error and is not evidence of this feature's implementation.
 
 ## Outcome
 
+### Ranks and source commits of reports (item 1770)
+
+`community_reports` returns `search`, which says whether the full-text and the vector
+search ran for the query, and each report they found carries its rank in either one. The
+ranks come from the lists that the fusion reads, which hold eligible reports only, so a
+report that a filter or a review policy leaves out changes no rank. When several vector
+indexes cover the reports, `vectorRank` is the best place in any of them. Each report also
+carries `sourceCommit`, the `gr:sourceCommit` its build stored. A global answer passes
+these members on in its `reports` and `global` events and in its result, and the citation
+view reads the evidence of a report at that commit even after a later build replaced it.
+
+The JSON form of `recall` returns the same two ranks and `search` for the entities it
+started from. `POST /{ds}/recall` reads the branch that the request or its body names, and
+refuses a request in which the two differ. The text form of `recall` is unchanged.
+
 ### Whole-graph questions in auto mode (item 262)
 
 The scoped draft includes examples of synthesis across communities and contrasts

@@ -845,6 +845,7 @@ impl Asking<'_, '_> {
                     "iri": r["iri"], "title": r["title"], "level": r["level"],
                     "status": r["status"], "rating": r["rating"],
                 });
+                copy_origin(r, &mut item);
                 if fenced
                     && let Some(p) = r.get("reviewPolicy")
                 {
@@ -853,6 +854,9 @@ impl Asking<'_, '_> {
                 item
             }).collect::<Vec<_>>(),
         });
+        if let Some(s) = sel.get("search") {
+            reports_event["search"] = s.clone();
+        }
         if let Some(p) = sel.get("reviewPolicy") {
             reports_event["reviewPolicy"] = p.clone();
         }
@@ -1152,6 +1156,7 @@ impl Asking<'_, '_> {
                         "rating": rep["rating"],
                         "findings": kept_findings,
                     });
+                    copy_origin(rep, &mut v);
                     if let Some(p) = rep.get("reviewPolicy") {
                         v["reviewPolicy"] = p.clone();
                     }
@@ -1208,6 +1213,9 @@ impl Asking<'_, '_> {
             "selected": reports.len(),
             "batches": groups.len(),
         });
+        if let Some(s) = sel.get("search") {
+            global["search"] = s.clone();
+        }
         if let Some(p) = sel.get("reviewPolicy") {
             global["reviewPolicy"] = p.clone();
         }
@@ -1324,6 +1332,16 @@ impl Asking<'_, '_> {
             out["resolution"] = res;
         }
         out
+    }
+}
+
+/// Copies what `community_reports` says about where a report came from: its place in
+/// each search and the commit it was built from.
+fn copy_origin(report: &Value, to: &mut Value) {
+    for k in ["textRank", "vectorRank", "sourceCommit"] {
+        if let Some(v) = report.get(k) {
+            to[k] = v.clone();
+        }
     }
 }
 

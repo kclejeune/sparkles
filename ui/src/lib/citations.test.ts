@@ -157,11 +157,15 @@ describe('turnCitation', () => {
         { n: 1, text: 'P', score: 90, reports: ['urn:r'], findings: ['urn:r#1'] },
         { n: 2, text: 'Q', score: 10, reports: ['urn:x'], findings: [] },
       ],
-      reports: [{ iri: 'urn:r', title: 'R', level: 0, status: 'reviewed', findings: [] }],
+      reports: [
+        { iri: 'urn:r', title: 'R', level: 0, status: 'reviewed', sourceCommit: 3, findings: [] },
+      ],
       global: { ranking: 'rating' },
     } as AskGlobal;
     const r = turnCitation(turn({ global }), 'org', 'S', [1]);
     expect([r.points.map((p) => p.n), r.reports.map((x) => x.iri)]).toEqual([[1], ['urn:r']]);
+    // the evidence of a report is read at the commit the report was written from
+    expect(r.reports[0].builtFrom).toBe(3);
   });
 });
 

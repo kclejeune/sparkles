@@ -47,7 +47,6 @@
   const vars = $derived(turn.result?.results?.vars ?? []);
   const cited = $derived([...new Set(turn.summary?.citations ?? [])].filter((n) => rows[n - 1]));
   const target = $derived(onBranch(ds, turn.branch));
-  const unavailable = $derived(askApi.recallUnavailable(target));
   const seeds = $derived(
     [...new Set([...citedIris(turn, 8), ...(turn.entities ?? [])])].slice(0, 10),
   );
@@ -77,7 +76,7 @@
   $effect(() => {
     facts = null;
     recallError = null;
-    if (unavailable || !seeds.length) {
+    if (!seeds.length) {
       facts = [];
       return;
     }
@@ -162,8 +161,7 @@
 
   {#if seeds.length}
     <h4>Memory and documents</h4>
-    {#if unavailable}<p class="faint small">{unavailable}</p>
-    {:else if facts == null}
+    {#if facts == null}
       <p class="faint small" role="status">Reading memory…</p>
     {:else if facts.length}
       <ul class="list facts">

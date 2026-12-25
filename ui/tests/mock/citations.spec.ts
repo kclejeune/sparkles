@@ -563,7 +563,8 @@ test('a text hit and a recalled entity name the signals they did not use', async
   await form.getByRole('button', { name: 'Search', exact: true }).click();
   await expect(results.locator('summary').first()).toContainText('Fused #1');
   await results.locator('summary').first().click();
-  await expect(results.locator('[data-signal="vector"]').first()).toContainText('not reported');
+  await expect(results.locator('[data-signal="text"]').first()).toContainText('#1');
+  await expect(results.locator('[data-signal="vector"]').first()).toContainText('not used');
 });
 
 test.describe('on a phone', () => {

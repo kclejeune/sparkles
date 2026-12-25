@@ -2,7 +2,6 @@
 // the memory settings, the suggested examples of stored queries, and from Phase 2 asking
 // the server a question, the assistant settings and the history of asked questions.
 
-import { MAIN, splitTarget } from './branches';
 import { RESULT_BYTES } from './query-stream';
 import { json, normalizeResult, request, type SparklesResult } from './api';
 
@@ -106,7 +105,14 @@ export function diagnoseQuery(
   return json<Diagnosis>(`/${enc(ds)}/sparql/diagnose`, post({ query, ...rest }, signal));
 }
 
-export type FactStatus = 'reviewed' | 'unreviewed';
+/** `proposed`: a branch asserts the fact and `main` does not. */
+export type FactStatus = 'reviewed' | 'unreviewed' | 'proposed';
+
+/** Which searches ran for a query. A server that does not say leaves it out. */
+export type SearchedLists = { text: boolean; vector: boolean };
+
+/** The place of a hit in each search, from 1, absent when that search did not find it. */
+export type ListRanks = { textRank?: number; vectorRank?: number };
 
 export type RecallFact = {
   s: string;
@@ -116,7 +122,7 @@ export type RecallFact = {
   status?: FactStatus;
 };
 
-export type RecallEntity = {
+export type RecallEntity = ListRanks & {
   iri: string;
   label?: string;
   types: string[];
@@ -169,6 +175,8 @@ export type RecallConflict = {
 export type RecallResult = {
   dataset: string;
   commit?: number;
+  /** The searches that ran, when the request had a query. */
+  search?: SearchedLists;
   entities: RecallEntity[];
   citations: RecallCitation[];
   superseded?: RecallSuperseded[];
@@ -209,18 +217,9 @@ export type RecallRequest = {
   timeoutSeconds?: number;
 };
 
-export function recallUnavailable(target: string): string | null {
-  const { branch } = splitTarget(target);
-  return branch === MAIN
-    ? null
-    : `Recall is available only on the main branch. The selected branch is ${branch}.`;
-}
-
-export function recall(ds: string, req: RecallRequest, signal?: AbortSignal) {
-  const reason = recallUnavailable(ds);
-  if (reason) return Promise.reject(new Error(reason));
-  return json<RecallResult>(`/${enc(ds)}/recall`, post(req, signal));
-}
+/** Recall on a dataset target, `name` or `name@branch`. */
+export const recall = (ds: string, req: RecallRequest, signal?: AbortSignal) =>
+  json<RecallResult>(`/${enc(ds)}/recall`, post(req, signal));
 
 /** `GET /$/memory/{ds}`: which graphs hold unreviewed agent memory. */
 export type MemorySettings = {
@@ -347,12 +346,14 @@ export type AskFinding = {
 };
 
 /** A report a global answer used (C22 §7.2). */
-export type AskReport = {
+export type AskReport = ListRanks & {
   iri: string;
   title: string;
   level: number;
   status: string;
   rating?: number | null;
+  /** The commit the report was written from. */
+  sourceCommit?: number;
   reviewPolicy?: { iri: string; version?: number | null; configuration?: string | null };
   identities?: AskResolvedIdentity[];
   findings: AskFinding[];
@@ -374,6 +375,8 @@ export type AskGlobal = {
   global: {
     level?: number;
     ranking?: 'search' | 'rating';
+    /** The searches that ran for the question. */
+    search?: SearchedLists;
     reportsGraph?: string;
     selected?: number;
     batches?: number;
@@ -486,10 +489,8 @@ export type AskEvent =
       data: {
         level?: number;
         ranking?: string;
-        reports: Pick<
-          AskReport,
-          'iri' | 'title' | 'level' | 'status' | 'rating' | 'reviewPolicy'
-        >[];
+        search?: SearchedLists;
+        reports: Omit<AskReport, 'findings' | 'identities'>[];
         reviewPolicy?: { name: string; iri: string; version: number };
         resolution?: { policy: string; version: number; revision: string | null; number: number };
       };

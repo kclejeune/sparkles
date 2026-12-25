@@ -579,3 +579,49 @@ async fn http_routes() {
     .await;
     assert_eq!(s, 400, "{v}");
 }
+
+/// Item 1770: `POST /{ds}/recall` reads the branch the request chose, so a fact that only
+/// the branch holds is returned there and not on `main`.
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_route_reads_the_chosen_branch() {
+    let server = org(McpConfig::default());
+    let ds = server.state.get("org").unwrap();
+    ds.store.create_branch("dev", &Default::default()).unwrap();
+    let dev = server.state.branch_dataset(&ds, "dev").unwrap();
+    dev.store
+        .load(&[sparkles::io::Source::from_bytes(
+            br#"<http://example.org/resource/ana> <http://example.org/ontology#leads> <http://example.org/resource/payments> ."#
+                .to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let app = crate::http::router(server.state.clone());
+    let body = json!({"seeds": ["http://example.org/resource/ana"], "hops": 0});
+    let leads = |v: &Value| {
+        v["entities"][0]["facts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .any(|f| f["p"] == "ex:leads")
+    };
+    let (s, v) = post(&app, "/org/recall", &body.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(!leads(&v), "{v}");
+    for path in ["/org/recall?branch=dev", "/org@dev/recall"] {
+        let (s, v) = post(&app, path, &body.to_string()).await;
+        assert_eq!(s, 200, "{path}: {v}");
+        assert!(leads(&v), "{path}: {v}");
+    }
+    // the body may name the same branch and no other
+    let mut same = body.clone();
+    same["branch"] = "dev".into();
+    let (s, v) = post(&app, "/org/recall?branch=dev", &same.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(leads(&v), "{v}");
+    same["branch"] = "main".into();
+    let (s, v) = post(&app, "/org/recall?branch=dev", &same.to_string()).await;
+    assert_eq!((s, v["code"].clone()), (400, json!("bad-argument")), "{v}");
+    let (s, v) = post(&app, "/org/recall?branch=nope", &body.to_string()).await;
+    assert_eq!(s, 404, "{v}");
+}

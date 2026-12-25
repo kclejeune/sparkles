@@ -238,6 +238,12 @@
   the commit they were read or built from.
 - Hits in Similar, Text search and Recall show their text rank, vector rank, graph filter
   and fused rank, and name the signals that were not used or not reported.
+- `POST /{ds}/recall` reads the branch the request chose, so the web console shows memory
+  and the passages behind an answer on any branch the caller may read.
+- The JSON form of `recall` gives each entity a search found its `textRank` and
+  `vectorRank`, and `search` names the searches that ran. `community_reports` and global
+  answers do the same for reports, and also give the `sourceCommit` each report was built
+  from.
 
 ### Console replication and storage pages
 

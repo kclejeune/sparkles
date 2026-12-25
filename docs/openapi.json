@@ -2238,7 +2238,7 @@
           },
           "global": {
             "additionalProperties": true,
-            "description": "In a global answer, the `level`, `ranking`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`.",
+            "description": "In a global answer, the `level`, `ranking`, the `search` lists that ran as `{text, vector}`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`.",
             "type": "object"
           },
           "mode": {
@@ -2312,7 +2312,7 @@
             "description": "In a global answer, the reports it used.",
             "items": {
               "additionalProperties": true,
-              "description": "A report with `iri`, `title`, `level`, `status`, `rating` and the `findings` the answer uses, each with its `cites` (and `claims`, `decisions`, `about` and report `reviewPolicy` or `identities` when present).",
+              "description": "A report with `iri`, `title`, `level`, `status`, `rating`, the `sourceCommit` it was built from, its `textRank` and `vectorRank` when a search found it, and the `findings` the answer uses, each with its `cites` (and `claims`, `decisions`, `about` and report `reviewPolicy` or `identities` when present).",
               "type": "object"
             },
             "type": "array"
@@ -28318,6 +28318,7 @@
             "type": "integer"
           },
           "branch": {
+            "description": "The branch to read, `main` by default. The request's own branch, when it chose one, must agree.",
             "type": "string"
           },
           "communities": {
@@ -28770,11 +28771,19 @@
                 "seed": {
                   "type": "integer"
                 },
+                "textRank": {
+                  "description": "The entity's place in the full-text search, from 1, when that search found it.",
+                  "type": "integer"
+                },
                 "types": {
                   "items": {
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "vectorRank": {
+                  "description": "The entity's place in the vector search, from 1, when that search found it.",
+                  "type": "integer"
                 }
               },
               "required": [
@@ -28816,6 +28825,22 @@
               "version",
               "revision",
               "number"
+            ],
+            "type": "object"
+          },
+          "search": {
+            "description": "With `query`, the searches that ran.",
+            "properties": {
+              "text": {
+                "type": "boolean"
+              },
+              "vector": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "text",
+              "vector"
             ],
             "type": "object"
           },
@@ -84626,7 +84651,7 @@
     },
     "/{ds}/recall": {
       "post": {
-        "description": "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.",
+        "description": "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations, the place of each found entity in either search and, when the dataset names agent memory graphs, the review status of each fact. The request may choose a branch, and a body that names a different one is a `400`. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
         },
@@ -84634,6 +84659,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "requestBody": {

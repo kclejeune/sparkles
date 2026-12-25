@@ -57,7 +57,7 @@ flowchart TD
     rrf --> join["SPARQL join"]
 ```
 
-In the web UI, Similar, Text search, and Recall hits expand to show text rank, vector rank or distance, graph filter, and fused rank. Missing components read **not ranked**; unreported components (such as behind `recall`) read **not reported**.
+In the web UI, Similar, Text search, and Recall hits expand to show text rank, vector rank or distance, graph filter, and fused rank. A search that ran without finding the entity reads **not ranked**, and one that did not run reads **not used**. Ranks that an older server or a stored answer leaves out read **not reported**.
 
 - **Exact and HNSW search:** `spk:vector` and `spk:vectorB64` support cosine, dot-product, and Euclidean similarity. Ordering by similarity with a limit runs exact search; `spk:vectorSearch` uses filtered memory-mapped HNSW `.spkv` v2 files ([vector API](../API.md#vector-indexes)). Quantization defaults to 8-bit scalar and accepts 32-bit, 16-bit, binary, and product quantization with exact rescoring and a 32 MiB per-generation cache.
 - **Embeddings:** background workers embed changed literals via OpenAI-compatible endpoints or local Candle models (BERT, XLM-RoBERTa, NomicBERT, Qwen3; [embeddings API](../API.md#embeddings-on-write)).

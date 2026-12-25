@@ -255,8 +255,8 @@ fn asking(put: &mut dyn FnMut(&str, J)) {
         "claims": any_object("With `reviewPolicy` in a local answer, the claim occurrences the summary read, in the `claims` form of `recall`: `version` 1, `policy`, `occurrences` and `truncated`."),
         "resolution": any_object("With `matchingPolicy`, the map revision read (`policy`, `version`, `revision` and `number`), plus `entities` for mapped identities referenced by the returned reports in a global answer."),
         "points": array(obj_schema! { *"n": int(), *"text": string(), *"score": int(), *"reports": strings(), *"findings": strings() }) => "In a global answer, the points the reduce step read. The summary's citations number them.",
-        "reports": array(any_object("A report with `iri`, `title`, `level`, `status`, `rating` and the `findings` the answer uses, each with its `cites` (and `claims`, `decisions`, `about` and report `reviewPolicy` or `identities` when present).")) => "In a global answer, the reports it used.",
-        "global": any_object("In a global answer, the `level`, `ranking`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`."),
+        "reports": array(any_object("A report with `iri`, `title`, `level`, `status`, `rating`, the `sourceCommit` it was built from, its `textRank` and `vectorRank` when a search found it, and the `findings` the answer uses, each with its `cites` (and `claims`, `decisions`, `about` and report `reviewPolicy` or `identities` when present).")) => "In a global answer, the reports it used.",
+        "global": any_object("In a global answer, the `level`, `ranking`, the `search` lists that ran as `{text, vector}`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`."),
         "clarify": any_object("`{id, question, choices: [{label, value}]}`."),
         "error": obj_schema! { *"code": string(), *"message": string() },
         "attempts": array(any_object("One draft with its check and run.")),
@@ -479,7 +479,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
     }};
     put_closed! { put, "RecallRequest", "The arguments of `recall` without `dataset`.", a => {
         ..read_args(),
-        "branch": string(),
+        "branch": string() => "The branch to read, `main` by default. The request's own branch, when it chose one, must agree.",
         "query": string() => "The question or the words to search for. Give query, seeds or both.",
         "seeds": strings() => "Entity IRIs to start from.",
         "types": strings() => "Class IRIs that seeds found by search must have.",
@@ -503,11 +503,14 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "RecallResult", "The facts around the seeds, with a citation for each.", a => {
         *"dataset": string(),
         *"commit": int(),
+        "search": obj_schema! { *"text": boolean(), *"vector": boolean() } => "With `query`, the searches that ran.",
         *"entities": array(obj_schema! {
             *"iri": string(),
             "label": string(),
             *"types": strings(),
             "seed": int(),
+            "textRank": int() => "The entity's place in the full-text search, from 1, when that search found it.",
+            "vectorRank": int() => "The entity's place in the vector search, from 1, when that search found it.",
             *"hop": int(),
             "resolution": obj_schema! { *"representative": string(), *"members": strings(), *"membersComplete": boolean() }
                 => "With `matchingPolicy`, the entity's cluster when the map names it.",

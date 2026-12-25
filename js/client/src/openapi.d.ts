@@ -5118,7 +5118,7 @@ export interface paths {
         put?: never;
         /**
          * Recall facts
-         * @description The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.
+         * @description The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations, the place of each found entity in either search and, when the dataset names agent memory graphs, the review status of each fact. The request may choose a branch, and a body that names a different one is a `400`. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.
          */
         post: operations["recallFacts"];
         delete?: never;
@@ -5601,7 +5601,7 @@ export interface components {
                 code: string;
                 message: string;
             };
-            /** @description In a global answer, the `level`, `ranking`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`. */
+            /** @description In a global answer, the `level`, `ranking`, the `search` lists that ran as `{text, vector}`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`. */
             global?: {
                 [key: string]: unknown;
             };
@@ -13514,6 +13514,7 @@ export interface components {
             at?: number | string;
             /** @description Read the snapshot of this commit. */
             atCommit?: number;
+            /** @description The branch to read, `main` by default. The request's own branch, when it chose one, must agree. */
             branch?: string;
             /** @description Add the GraphRAG community report of each seed's community. */
             communities?: boolean;
@@ -13649,7 +13650,11 @@ export interface components {
                     representative: string;
                 };
                 seed?: number;
+                /** @description The entity's place in the full-text search, from 1, when that search found it. */
+                textRank?: number;
                 types: string[];
+                /** @description The entity's place in the vector search, from 1, when that search found it. */
+                vectorRank?: number;
             }[];
             /** @description The prefixes the compact terms use. */
             prefixes: {
@@ -13661,6 +13666,11 @@ export interface components {
                 policy: string;
                 revision: string | null;
                 version: number;
+            };
+            /** @description With `query`, the searches that ran. */
+            search?: {
+                text: boolean;
+                vector: boolean;
             };
             superseded?: {
                 at?: string;
@@ -36168,7 +36178,10 @@ export interface operations {
     };
     recallFacts: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */

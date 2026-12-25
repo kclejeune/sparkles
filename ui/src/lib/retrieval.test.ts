@@ -159,6 +159,50 @@ it('does not invent the ranks recall and a stored global answer leave out', () =
   expect(stored).toMatchObject({ text: ['unknown', 'not kept'], fused: ['unknown', 'not kept'] });
   expect(stored.point).toBeUndefined();
 });
+it('names the list that found a recalled entity', () => {
+  const both = { text: true, vector: true };
+  expect(states(recallSignals({ seed: 1, hop: 0, textRank: 2 }, {}, both))).toMatchObject({
+    text: ['used', '#2'],
+    vector: ['absent', 'not ranked'],
+    fused: ['used', '#1'],
+  });
+  expect(
+    states(recallSignals({ seed: 1, hop: 0, textRank: 1 }, {}, { text: true, vector: false })),
+  ).toMatchObject({ text: ['used', '#1'], vector: ['unused', 'not used'] });
+  // an entity reached over a link was not one of the hits
+  expect(states(recallSignals({ hop: 1 }, {}, both))).toMatchObject({
+    text: ['unused', 'not used'],
+    vector: ['unused', 'not used'],
+    fused: ['unused', '1 hop from a hit'],
+  });
+});
+it('names the searches that ranked the reports of a global answer', () => {
+  const report = (iri: string, ranks: object) => ({
+    iri,
+    title: iri,
+    level: 0,
+    status: 'unreviewed',
+    findings: [],
+    ...ranks,
+  });
+  const point = (n: number, ...reports: string[]) => ({
+    n,
+    text: '',
+    score: 5,
+    reports,
+    findings: [],
+  });
+  const g = {
+    points: [point(1, 'a', 'b'), point(2, 'c')],
+    reports: [report('a', { textRank: 4 }), report('b', { textRank: 1 }), report('c', {})],
+    global: { ranking: 'search' as const, search: { text: true, vector: false } },
+  };
+  expect(states(reportSignals(g, [1]))).toMatchObject({
+    text: ['used', '#1, #4'],
+    vector: ['unused', 'not used'],
+  });
+  expect(states(reportSignals(g, [2])).text).toEqual(['absent', 'not ranked']);
+});
 it('names what was searched without a graph filter', () => {
   const note = (signals: ReturnType<typeof hitSignals>) =>
     signals.find((s) => s.key === 'scope')!.note;

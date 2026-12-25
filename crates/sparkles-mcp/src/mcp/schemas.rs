@@ -1356,7 +1356,7 @@ fn community_reports_output() -> Value {
         .str_arrs("cites about claims decisions");
     let report = obj_req("iri community level title summary status memberCount findings")
         .strs("iri community title summary")
-        .ints("level memberCount")
+        .ints("level memberCount textRank vectorRank sourceCommit")
         .nums("score")
         .e("status", "unreviewed reviewed stale")
         .nullables("integer", "rating")
@@ -1388,6 +1388,12 @@ fn community_reports_output() -> Value {
         .e("reason", "off unavailable no-reports")
         .a("levels", obj().req_ints("level reports"))
         .e("ranking", "search rating")
+        .p(
+            "search",
+            obj()
+                .desc("With query, the searches that ran. A report they found carries its textRank and vectorRank")
+                .req_bools("text vector"),
+        )
         .p(
             "reviewPolicy",
             obj()

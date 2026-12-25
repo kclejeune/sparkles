@@ -106,12 +106,13 @@ describe('an answer over rows', () => {
     expect([trace.phase, trace.evidence.error]).toEqual([phase, e]);
   });
 
-  it('says a branch has no recall without asking for one', async () => {
+  it('recalls the evidence on the branch the answer read', async () => {
     headAt(4);
-    const recall = vi.spyOn(askApi, 'recall');
+    const recall = vi.spyOn(askApi, 'recall').mockResolvedValue(recalled(4));
     trace.open(rowRequest({ branch: 'dev' }));
     await settled();
-    expect([trace.phase, recall.mock.calls.length]).toEqual(['unsupported', 0]);
+    expect(trace.phase).toBe('ready');
+    expect(recall.mock.calls.map((c) => c[0])).toEqual(['org@dev']);
   });
 
   it('reads nothing for a sentence whose rows are gone', () => {

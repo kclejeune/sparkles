@@ -303,23 +303,29 @@ test('production citations keep agent attribution separate from unavailable meta
   await expect(m.getByLabel('Scope', { exact: true })).toHaveCount(0);
 });
 
-test('branch recall stays disabled in Similar, Memory and Explore without reading main', async ({
+test('recall in Similar, Memory and Explore reads the selected branch and not main', async ({
   page,
 }) => {
   const calls: string[] = [];
   page.on('request', (req) => {
-    if (new URL(req.url()).pathname.endsWith('/recall')) calls.push(req.url());
+    const { pathname } = new URL(req.url());
+    if (pathname.endsWith('/recall')) calls.push(pathname);
   });
-  const why = page.getByText(/Recall is available only on the main branch/);
+  const read = async () => {
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    expect(new Set(calls)).toEqual(new Set(['/org@scratch-s2/recall']));
+    calls.length = 0;
+  };
   await page.goto('/ui/similar?ds=org&branch=scratch-s2&mode=recall&q=team');
-  await expect(why).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await read();
   await page.goto('/ui/memory?ds=org&branch=scratch-s2');
-  await expect(why).toBeVisible();
-  await expect(page.getByRole('searchbox', { name: 'Search memory' })).toHaveCount(0);
+  const search = page.getByRole('searchbox', { name: 'Search memory' });
+  await search.fill('team');
+  await search.press('Enter');
+  await read();
   await page.goto(
     '/ui/explore?ds=org&branch=scratch-s2&iri=' + encodeURIComponent(ANA) + '&view=memory',
   );
-  await expect(why).toBeVisible();
-  expect(calls).toEqual([]);
+  await read();
 });
