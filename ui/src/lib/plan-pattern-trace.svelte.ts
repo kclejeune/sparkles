@@ -22,6 +22,8 @@ export type TraceSource = {
   /** the text the plan is of, or null when the page does not have it (a saved query) */
   text: string | null;
   executed: boolean;
+  /** the query still runs, so the plan's numbers change */
+  running?: boolean;
 };
 
 type Parsed = { text: string; answer: PatternOk | null; problem: string | null };
@@ -100,7 +102,11 @@ export class PlanTrace {
 
   status = $derived.by<ProfileStatus>(() => {
     const s = this.#source();
-    return profileStatus(s?.plan, this.#ops, { executed: !!s?.executed, stale: this.stale });
+    return profileStatus(s?.plan, this.#ops, {
+      executed: !!s?.executed,
+      stale: this.stale,
+      running: s?.running,
+    });
   });
 
   /** Why no pattern can be highlighted at all, or null. */

@@ -3,7 +3,7 @@
 
 import { request, type CursorPlan, type PlanNode } from './api';
 export { isCursorPlan, planOf } from './api';
-import { SseParser } from './ask-api';
+import { readEvents } from './ask-api';
 
 const enc = encodeURIComponent;
 
@@ -102,28 +102,13 @@ export async function explainStream(
     body: JSON.stringify(body),
     signal,
   });
-  const parser = new SseParser();
-  const deliver = (text: string) => {
-    for (const { event, data } of parser.push(text)) {
-      try {
-        on({ event, data: JSON.parse(data) } as ExplainEvent);
-      } catch {
-        /* not JSON: skipped */
-      }
+  await readEvents(res, (event, data) => {
+    try {
+      on({ event, data: JSON.parse(data) } as ExplainEvent);
+    } catch {
+      /* not JSON: skipped */
     }
-  };
-  const reader = res.body?.getReader();
-  if (!reader) {
-    deliver((await res.text()) + '\n\n');
-    return;
-  }
-  const dec = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    deliver(dec.decode(value, { stream: true }));
-  }
-  deliver(dec.decode() + '\n\n');
+  });
 }
 
 const RANK: Record<Severity, number> = { high: 0, warning: 1, info: 2 };

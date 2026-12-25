@@ -1282,6 +1282,8 @@ export type QueryOptions = {
   onQueryId?: (id: string) => void;
   /** The id the read asks the server to use, before it is sent. It needs `onQueryId`. */
   onRequestId?: (id: string) => void;
+  /** Ask the server to report the operators while the query runs (`lib/progress.ts`). */
+  progress?: boolean;
   preview?: Preview;
   /** Repeated SPARQL protocol dataset selectors, in request order. */
   defaultGraphUris?: readonly string[];
@@ -1434,6 +1436,7 @@ export async function queryWithReplay(
     maxBytes?: number,
     definition = expected,
     requestId: string | undefined = newRequestId(),
+    progress = false,
   ) =>
     request(
       path + suffix,
@@ -1443,6 +1446,7 @@ export async function queryWithReplay(
           'Content-Type': contentType,
           Accept: accept,
           ...(requestId ? { 'X-Request-Id': requestId } : {}),
+          ...(progress ? { 'Sparkles-Progress': 'true' } : {}),
           ...(definition ? { 'Sparkles-Query-Digest': definition } : {}),
           ...(stored && input.owner ? { 'Sparkles-Query-Owner': input.owner } : {}),
         },
@@ -1464,6 +1468,8 @@ export async function queryWithReplay(
     opts.maxResponseBytes ?? opts.preview?.bytes,
     expected,
     requestId,
+    // without an id of the client's own, nobody can follow the query
+    !!opts.progress && !!requestId,
   );
   const queryId = res.headers.get('Sparkles-Query-Id');
   if (queryId) opts.onQueryId?.(queryId);

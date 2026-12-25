@@ -528,6 +528,29 @@ export class SseParser {
   }
 }
 
+/** Calls `on` for each server-sent event of a response as it arrives, until it ends. */
+export async function readEvents(
+  res: Response,
+  on: (event: string, data: string) => void,
+): Promise<void> {
+  const parser = new SseParser();
+  const deliver = (text: string) => {
+    for (const { event, data } of parser.push(text)) on(event, data);
+  };
+  const reader = res.body?.getReader();
+  if (!reader) {
+    deliver((await res.text()) + '\n\n');
+    return;
+  }
+  const dec = new TextDecoder();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    deliver(dec.decode(value, { stream: true }));
+  }
+  deliver(dec.decode() + '\n\n');
+}
+
 /**
  * `POST /{ds}/ask` over server-sent events. It calls `on` for each event as it arrives
  * and resolves when the stream ends. A refusal before the stream starts, such as

@@ -3,6 +3,7 @@
   import { json, errorMessage } from '$lib/api';
   import { retryKey } from '$lib/dataset-operations';
   import { listRunning, type RunningQuery } from '$lib/running-queries';
+  import RunningPlanDialog from './RunningPlanDialog.svelte';
   import RunningQueryProgress from './RunningQueryProgress.svelte';
   import ViewsPanel from './ViewsPanel.svelte';
   let {
@@ -35,7 +36,8 @@
     busy = $state(false);
   let jobs = $state<Run[]>([]),
     deliveries = $state<Delivery[]>([]),
-    queries = $state<RunningQuery[]>([]);
+    queries = $state<RunningQuery[]>([]),
+    watched = $state<RunningQuery | null>(null);
   let cursor = $state<number>(),
     more = $state(false),
     detail = $state<Run>();
@@ -155,6 +157,7 @@
           <code>{q.id}</code>
           {q.principal} · {q.branch} · {q.state}
           <RunningQueryProgress query={q} />
+          <button class="btn sm" onclick={() => (watched = q)}>Live plan</button>
           <button
             class="btn sm"
             disabled={busy || q.state === 'cancelling'}
@@ -221,6 +224,11 @@
       <pre>{JSON.stringify(detail, null, 2)}</pre>{/if}
   </div>
 </section>
+{#if watched}<RunningPlanDialog
+    id={watched.id}
+    registration={watched.registration}
+    onclose={() => (watched = null)}
+  />{/if}
 
 <style>
   .row {

@@ -14,6 +14,8 @@
   import { commitParent, receiptSummary } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
   import type { TimeFailure } from '$lib/timeline';
+  import { LiveRun } from '$lib/live-run.svelte';
+  import { stoppedError } from '$lib/progress';
   import { poll } from '$lib/poll';
   import { followedId, queryFollowers, type RunningQuery } from '$lib/running-queries';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
@@ -87,6 +89,7 @@
   import { chooseRenderer, hasWebGL2, seed, type Renderer } from '$lib/overview';
   import Icon from '$components/Icon.svelte';
   import ExplainedPlan from '$components/ExplainedPlan.svelte';
+  import LivePlan from '$components/LivePlan.svelte';
   import PlanProfile from '$components/PlanProfile.svelte';
   import PlanView from '$components/PlanView.svelte';
   import ResultMap from '$components/ResultMap.svelte';
@@ -231,6 +234,8 @@
     runningSince?: number;
     elapsed?: number;
     controller?: AbortController;
+    /** The operators of the running query, and of one that **Stop** ended. */
+    live?: LiveRun;
     diagnosis?: EmptyDiagnosis;
     /** The answer (`TabQuestion.answered`) that brought this result. A run has none. */
     answerKey?: string;
@@ -356,7 +361,17 @@
     const c = o.result?.meta.commit;
     return `${typeof c === 'number' ? `commit ${c}` : 'the head'}${o.branch ? ` on ${o.branch}` : ''}`;
   }
-  /** The plan of the active tab's outcome and the text it is of, when there is one: the
+  /** The live plan on screen (spec U04 §2.1): the plan of a running query, unless a result
+   * is shown or another tab was chosen, and the plan of a query that was stopped. */
+  const liveRun = $derived.by(() => {
+    const o = outcomes[activeId];
+    if (!o?.live?.progress) return null;
+    return o.status !== 'running' || (o.live.chosen ?? !o.result) ? o.live : null;
+  });
+  /** The selected result tab. */
+  const viewShown = $derived(liveRun ? 'plan' : outcomes[activeId]?.view);
+  /** The plan of the active tab's outcome and the text it is of, when there is one: the live
+   * plan while it is on screen, the
    * plan of a failed query while **Explain why** is open, the explanation when the Explain
    * view is open or there is no result's plan, since an Explain keeps the result of the run
    * before it, and else the result's. A saved query's run has a plan but no text here, so its
@@ -364,6 +379,16 @@
   const planSource = $derived.by(() => {
     const o = outcomes[activeId];
     if (!o) return null;
+    if (liveRun?.plan)
+      return {
+        kind: 'live' as const,
+        plan: liveRun.plan,
+        text: liveRun.text,
+        executed: true,
+        running: o.status === 'running',
+        header: o.status === 'running' ? 'the running query' : 'the stopped query',
+        run: liveRun,
+      };
     const failed = o.error instanceof api.ApiError ? o.error.body : undefined;
     if (o.status === 'error' && o.whyOpen && failed?.plan && o.query)
       return {
@@ -395,7 +420,8 @@
   });
   // a new plan starts with nothing selected; the source is a new object whenever the view
   // changes, so the reset follows the plan itself
-  const planShown = $derived(planSource?.plan);
+  // a live plan is another object after each event, and the same plan until its run ends
+  const planShown = $derived(planSource?.kind === 'live' ? planSource.run : planSource?.plan);
   $effect(() => {
     void planShown;
     planSel = null;
@@ -413,7 +439,12 @@
   const planOpen = $derived.by(() => {
     const o = outcomes[activeId];
     if (!o || !planSource) return false;
-    if (planSource.kind === 'error' || (planOnPattern && patternShown)) return true;
+    if (
+      planSource.kind === 'live' ||
+      planSource.kind === 'error' ||
+      (planOnPattern && patternShown)
+    )
+      return true;
     // an error covers the views of the run before it
     if (o.status === 'error') return false;
     if (planSource.kind === 'explain') return o.view === 'explain';
@@ -435,8 +466,9 @@
   function showInPlan(id: string, kind = planSource?.kind) {
     planSel = id;
     const o = outcomes[activeId];
-    // a failed query's tree is open already, since the numbers come from it
-    if (o && kind && kind !== 'error') o.view = kind === 'explain' ? 'explain' : 'plan';
+    // the tree of a failed or a running query is open already, since the numbers come from it
+    if (o && kind && kind !== 'error' && kind !== 'live')
+      o.view = kind === 'explain' ? 'explain' : 'plan';
   }
 
   /** Alt+P: open the pane and focus it, or move focus back to the editor, or close it. */
@@ -2218,6 +2250,7 @@
     const prevView = outcomes[tabId]?.view;
     const prevKind = outcomes[tabId]?.result?.queryType;
     const started = performance.now();
+    const live = k === 'UPDATE' ? undefined : new LiveRun(stored ? null : text);
     // Keep the completed read intact, including main's null branch and omitted
     // reasoning settings. Only the pending request owns the timer and Cancel.
     outcomes[tabId] = {
@@ -2239,6 +2272,7 @@
       runningSince: started,
       view: prevView ?? 'table',
       controller,
+      live,
     };
     try {
       if (k === 'UPDATE') {
@@ -2288,8 +2322,12 @@
           const i = progress.push({ rows: 0, bytes: 0 }) - 1;
           return api.queryWithReplay(target, stored ?? text, {
             ...o,
+            // the live plan is of the main read alone
+            progress: i === 0,
             onRequestId(id) {
-              if (i === 0 && owns()) outcomes[tabId].requestId = id;
+              if (i !== 0) return;
+              if (owns()) outcomes[tabId].requestId = id;
+              live?.follow(id);
             },
             onQueryId(id) {
               if (i === 0 && owns()) outcomes[tabId].queryId = id;
@@ -2366,7 +2404,7 @@
                     },
               }
             : {}),
-          view: keep ? prevView! : defaultView(result),
+          view: live?.chosen ? 'plan' : keep ? prevView! : defaultView(result),
           startedAt: started,
           elapsed,
           reasoning,
@@ -2395,6 +2433,22 @@
     } catch (e) {
       controller.abort();
       if (!canFinish()) return;
+      if (live?.stopping && live.progress && !keepShown) {
+        // the tree of a query that was stopped keeps its last counts
+        delete lastShown[tabId];
+        outcomes[tabId] = {
+          status: 'done',
+          ds: dsName,
+          branch: dsBranch,
+          kind: k,
+          query: live.text ?? undefined,
+          view: 'plan',
+          startedAt: started,
+          elapsed: performance.now() - started,
+          live,
+        };
+        return;
+      }
       const current = tabId === activeId;
       const previewing = current && slider?.previewing();
       if (e instanceof DOMException && e.name === 'AbortError') {
@@ -2450,6 +2504,8 @@
         active.query === text
       )
         editor?.showError(e.line, e.column);
+    } finally {
+      live?.close();
     }
   }
 
@@ -2555,8 +2611,18 @@
     outcome?.controller?.abort();
   }
 
+  /** Stop the running query by its id and keep its plan with the last counts. */
+  async function stopLive(how: 'stop' | 'explain') {
+    const o = outcome;
+    await o?.live?.stop(how);
+    o?.controller?.abort();
+  }
+
   function setView(v: View) {
-    if (outcomes[activeId]) outcomes[activeId].view = v;
+    const o = outcomes[activeId];
+    if (!o) return;
+    if (o.status === 'running' && o.live) o.live.chosen = v === 'plan';
+    o.view = v;
   }
 
   // --- linked views: the shared selection and the facets (U11) ----------------------
@@ -4541,7 +4607,7 @@
               <button
                 class="tab"
                 role="tab"
-                aria-selected={outcome.view === 'table'}
+                aria-selected={viewShown === 'table'}
                 onclick={() => setView('table')}
               >
                 <Icon name="table" size={14} /> Table
@@ -4564,7 +4630,7 @@
                 <button
                   class="tab"
                   role="tab"
-                  aria-selected={outcome.view === 'graph'}
+                  aria-selected={viewShown === 'graph'}
                   onclick={() => setView('graph')}
                 >
                   <Icon name="graph" size={14} /> Graph
@@ -4574,7 +4640,7 @@
                 <button
                   class="tab"
                   role="tab"
-                  aria-selected={outcome.view === 'map'}
+                  aria-selected={viewShown === 'map'}
                   onclick={() => setView('map')}
                 >
                   <Icon name="map" size={14} /> Map
@@ -4584,7 +4650,7 @@
                 <button
                   class="tab"
                   role="tab"
-                  aria-selected={outcome.view === 'facets'}
+                  aria-selected={viewShown === 'facets'}
                   title="Histograms of the properties of a variable's values"
                   onclick={() => setView('facets')}
                 >
@@ -4594,7 +4660,7 @@
               <button
                 class="tab"
                 role="tab"
-                aria-selected={outcome.view === 'plan'}
+                aria-selected={viewShown === 'plan'}
                 onclick={() => setView('plan')}
               >
                 <Icon name="plan" size={14} /> Plan
@@ -4603,7 +4669,7 @@
                 <button
                   class="tab"
                   role="tab"
-                  aria-selected={outcome.view === 'pattern'}
+                  aria-selected={viewShown === 'pattern'}
                   onclick={() => setView('pattern')}
                 >
                   <Icon name="graph" size={14} /> Pattern
@@ -4612,7 +4678,7 @@
               <button
                 class="tab"
                 role="tab"
-                aria-selected={outcome.view === 'raw'}
+                aria-selected={viewShown === 'raw'}
                 onclick={() => setView('raw')}
               >
                 <Icon name="code" size={14} /> Raw
@@ -4622,7 +4688,7 @@
               <button
                 class="tab"
                 role="tab"
-                aria-selected={outcome.view === 'explain'}
+                aria-selected={viewShown === 'explain'}
                 onclick={() => setView('explain')}
               >
                 <Icon name="zap" size={14} /> Explain
@@ -4983,6 +5049,44 @@
               />
             </div>
           {/if}
+        {:else if liveRun?.progress && outcome.status === 'running'}
+          <LivePlan
+            progress={liveRun.progress}
+            plan={liveRun.plan}
+            elapsedMs={now - (outcome.runningSince ?? outcome.startedAt)}
+            stopping={!!liveRun.stopping}
+            onstop={() => void stopLive('stop')}
+            onexplain={liveRun.text == null ? undefined : () => void stopLive('explain')}
+            {prefixes}
+            selected={planSel}
+            lit={planPoint ? new Set([planPoint]) : null}
+            onselect={selectOperator}
+            onhover={(id) => (planHover = id)}
+            onclear={() => (planSel = null)}
+            footer={planProfile}
+          />
+        {:else if liveRun?.progress}
+          <div class="stopped">
+            <div class="notice" role="status">
+              Stopped after {fmtMs(liveRun.progress.elapsedMs)}. The counts are partial.
+            </div>
+            <div class="why-plan">
+              <ExplainedPlan
+                ds={onBranch(outcome.ds, outcome.branch)}
+                query={outcome.query}
+                plan={liveRun.plan ?? liveRun.progress.plan}
+                error={stoppedError(liveRun.progress)}
+                {prefixes}
+                open={liveRun.stopping === 'explain'}
+                select={planSel}
+                light={planPoint}
+                onselectop={selectOperator}
+                onhoverop={(id) => (planHover = id)}
+                onclearop={() => (planSel = null)}
+                profile={planProfile}
+              />
+            </div>
+          </div>
         {:else if outcome.updated}
           <div class="empty">
             <Icon name="check" size={22} />
@@ -6345,6 +6449,12 @@
   .pad {
     padding: 14px;
     flex: none !important;
+  }
+  .stopped {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
   }
   .why-plan {
     flex: 1;

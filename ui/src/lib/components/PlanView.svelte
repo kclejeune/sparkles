@@ -5,6 +5,7 @@
   import { misestimate as misestimateOf } from '$lib/plan-pattern';
   import { partialNode, reportedOf, treeMove } from '$lib/plan-pattern-profile';
   import { fmtCompact, fmtInt, fmtMs } from '$lib/format';
+  import { hotOperator, hotText, overText, type LiveProgress } from '$lib/progress';
   import { shorten, type PrefixMap } from '$lib/rdf';
   import Icon from './Icon.svelte';
 
@@ -20,6 +21,7 @@
     onclear,
     toolbar,
     footer,
+    live = null,
   }: {
     /** An eager `PlanNode` tree or a streamed `CursorPlan` tree. */
     plan: PlanNode | CursorPlan;
@@ -39,6 +41,8 @@
     toolbar?: Snippet;
     /** What shows under the tree or the flame view, such as the operator's profile. */
     footer?: Snippet;
+    /** The progress that `plan` was made from, while its query runs (`livePlan`). */
+    live?: LiveProgress | null;
   } = $props();
 
   /** Why the plan is not shown, when it is in a format this client does not know. */
@@ -102,8 +106,13 @@
 
   const rows = $derived(all.filter((r) => ![...collapsed].some((c) => r.id.startsWith(c + '.'))));
 
+  /** The operator with over half of the time so far. A running query ranks no others. */
+  const hottest = $derived(live ? hotOperator(live) : null);
+  const at = (id: string) => live?.nodes.get(id);
+
   /** The slowest nodes by self time (top 3 with a meaningful share). */
   const hot = $derived.by(() => {
+    if (live) return new Map<string, number>(hottest ? [[hottest.id, 0]] : []);
     if (!executed) return new Map<string, number>();
     const total = plan.timeMs || 1;
     const ranked = [...all]
@@ -124,7 +133,9 @@
   }
 
   /** Ratio of actual to estimated rows, for big misestimates (the rule of `plan-pattern`). */
-  const misestimate = (n: PlanNode) => misestimateOf(n, executed);
+  const misestimate = (n: PlanNode) =>
+    // rows still arriving can only be over their estimate, which the server marks
+    live ? (at(n.id ?? '')?.overEstimate ?? null) : misestimateOf(n, executed);
 
   // Icicle layout: x/width in [0,1] proportional to time (or cost when not executed).
   type Box = { id: string; node: PlanNode; x: number; w: number; depth: number };
@@ -160,7 +171,7 @@
   const depth = $derived(Math.max(...boxes.map((b) => b.depth)) + 1);
 
   /** Counts that a failure cut short. */
-  const partial = (n: PlanNode) => partialNode(n, executed);
+  const partial = (n: PlanNode) => !live && partialNode(n, executed);
   const anyPartial = $derived(all.some((r) => partial(r.node)));
   const MARK: Record<Severity, string> = { high: '●', warning: '⚠', info: 'ⓘ' };
 
@@ -207,7 +218,9 @@
     const n = r.node;
     const parts = [`level ${r.depth + 1}`];
     if (n.estimatedRows >= 0) parts.push(`estimated ${fmtInt(n.estimatedRows)} rows`);
-    if (n.skipped) parts.push('skipped');
+    if (live && at(r.id)) parts.push(at(r.id)!.state);
+    if (hottest?.id === r.id) parts.push(hotText(hottest));
+    if (n.skipped) parts.push(...(live ? [] : ['skipped']));
     else if (executed)
       parts.push(
         n.actualRows < 0
@@ -246,7 +259,10 @@
         </button>
       </div>
       <span class="spacer"></span>
-      {#if executed}
+      {#if live}
+        <span class="legend"><span class="mark high">●</span>over half of the time so far</span>
+        <span class="legend"><span class="mark warning">⚠</span>≥10× its estimate</span>
+      {:else if executed}
         <span class="legend"><span class="sw hot0"></span>slowest self time</span>
         <span class="legend"><span class="sw mis"></span>estimate off ≥10×</span>
         {#if anyPartial}<span class="legend" title="Counted until the query stopped"
@@ -270,7 +286,7 @@
           <span>Operator</span>
           <span class="num">Est. rows</span>
           {#if executed}
-            <span class="num">Actual rows</span>
+            <span class="num">{live ? 'Rows so far' : 'Actual rows'}</span>
             <span class="num">Self</span>
             <span class="num">Total</span>
           {/if}
@@ -280,6 +296,7 @@
           {@const h = hot.get(r.id)}
           {@const mis = misestimate(r.node)}
           {@const mark = marks.get(r.id)}
+          {@const now = at(r.id)}
           <div
             class="tr"
             class:hot={h != null}
@@ -332,11 +349,25 @@
                 onblur={() => onhover?.(null)}
                 title="Node {r.id}">{r.node.operator}</button
               >
+              {#if now}
+                <span class="state" data-state={now.state}
+                  >{now.state === 'running' ? '▶ ' : ''}{now.state}</span
+                >
+                {#if now.fraction != null && now.state === 'running'}
+                  <progress
+                    max="1"
+                    value={now.fraction}
+                    aria-label="Part of its range read"
+                    title="{Math.round(now.fraction * 100)}% of its range read"
+                  ></progress>
+                {/if}
+              {/if}
               <span class="desc" title={r.node.description}>{desc(r.node.description)}</span>
               {#if r.node.cached}<span class="badge ok" title="Served from the result cache"
                   >cached</span
                 >{/if}
-              {#if r.node.skipped}<span class="badge" title={r.node.skipped}>skipped</span>{/if}
+              {#if r.node.skipped && !now}<span class="badge" title={r.node.skipped}>skipped</span
+                >{/if}
               {#if r.node.stoppedEarly}<span
                   class="badge"
                   title="Stopped once it had enough rows for a LIMIT, ASK or EXISTS"
@@ -352,7 +383,9 @@
                   title={r.node.reason ?? 'Reads its whole input before its first row'}
                   >materializes</span
                 >{/if}
-              {#if h != null}<span class="badge spark">#{h + 1} slowest</span>{/if}
+              {#if hottest?.id === r.id}<span class="badge spark"
+                  ><span aria-hidden="true">●</span> {hotText(hottest)}</span
+                >{:else if h != null}<span class="badge spark">#{h + 1} slowest</span>{/if}
             </div>
             {#if r.node.estimatedRows < 0}
               <span class="num faint" title="Hidden because your access is restricted">hidden</span>
@@ -367,8 +400,13 @@
               <span
                 class="num"
                 class:mis={mis != null}
-                title={mis ? `Off by ${mis.toFixed(0)}× vs estimate` : undefined}
+                title={mis
+                  ? live
+                    ? overText(mis)
+                    : `Off by ${mis.toFixed(0)}× vs estimate`
+                  : undefined}
               >
+                {#if live && mis}<span aria-hidden="true">⚠</span>{/if}
                 {r.node.actualRows < 0 ? '—' : fmtInt(r.node.actualRows)}{#if partial(r.node)}<sup
                     title="Partial: counted until the query stopped">p</sup
                   >{/if}
@@ -542,6 +580,30 @@
   }
   .mark.info {
     color: var(--text-3);
+  }
+  .state {
+    flex: none;
+    font-size: var(--fs-sm);
+    color: var(--text-3);
+  }
+  .state[data-state='running'] {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .op progress {
+    flex: none;
+    width: 48px;
+    height: 4px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .state[data-state='running'] {
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      50% {
+        opacity: 0.6;
+      }
+    }
   }
   .tr.hot {
     background: color-mix(in srgb, var(--spark) 9%, transparent);

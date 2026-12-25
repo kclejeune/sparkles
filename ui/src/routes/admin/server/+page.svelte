@@ -13,6 +13,7 @@
   import Icon from '$components/Icon.svelte';
   import ModelsSettings from '$components/ModelsSettings.svelte';
   import NotificationsSettings from '$components/NotificationsSettings.svelte';
+  import RunningQueries from '$components/RunningQueries.svelte';
   import TaskList from '$components/TaskList.svelte';
 
   /** Delta or write-ahead log size past which the Readiness panel offers compaction. */
@@ -555,6 +556,8 @@
     <ModelsSettings />
     <NotificationsSettings />
   {/if}
+
+  <RunningQueries />
 
   <section class="panel">
     <div class="panel-head"><h2>Tasks</h2></div>

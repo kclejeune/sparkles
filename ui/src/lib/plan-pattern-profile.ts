@@ -33,6 +33,7 @@ const STATES: Record<ProfileState, [string, string]> = {
   unavailable: ['Unavailable', 'The server sent no measurements for this plan.'],
 };
 
+const RUNNING = ['Running', 'The query is running, so its numbers still change.'] as const;
 const NO_ROWS = 'The server sent times or memory for this plan, but no row counts.';
 
 const count = (v: unknown): number | null =>
@@ -70,10 +71,12 @@ const anything = (r: Reported) => Object.values(r).some((v) => v != null);
 export function profileStatus(
   plan: PlanNode | CursorPlan | null | undefined,
   ops: Op[],
-  o: { executed: boolean; stale?: boolean },
+  o: { executed: boolean; stale?: boolean; running?: boolean },
 ): ProfileStatus {
   const problem = plan ? planFormatProblem(plan) : 'The server did not return a plan.';
   const reported = ops.map((x) => ({ node: x.node, r: reportedOf(x.node, o.executed) }));
+  if (o.running && !problem && ops.length)
+    return { state: 'partial', stale: !!o.stale, label: RUNNING[0], detail: RUNNING[1] };
   let state: ProfileState;
   let why = problem;
   if (problem || !ops.length) state = 'unavailable';
