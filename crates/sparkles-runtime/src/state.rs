@@ -3479,11 +3479,11 @@ impl TaskHandle {
         self.publish(p);
     }
 
-    /// Like [`progress`](Self::progress) for a fraction that follows the work done, so
-    /// that the task gets an estimate without a count in the message.
-    pub fn measured(&self, p: f32, msg: &str) {
+    /// Like [`progress`](Self::progress) for a fraction that follows the work done up to
+    /// `end`, so that the task gets an estimate without a count in the message.
+    pub fn measured(&self, p: f32, end: f32, msg: &str) {
         let mut tracker = self.tracker.lock();
-        let p = tracker.measured(p, msg);
+        let p = tracker.measured(p, end, msg);
         self.publish(p);
     }
 

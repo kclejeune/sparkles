@@ -340,10 +340,11 @@ impl Bar {
         }
     }
 
-    /// Report a fraction that follows the work done, so that it gets an estimate.
-    pub(crate) fn measured(&self, fraction: f32, message: &str) {
+    /// Report a fraction that follows the work done up to `end`, so that it gets an
+    /// estimate.
+    pub(crate) fn measured(&self, fraction: f32, end: f32, message: &str) {
         if let Some(painter) = &self.0 {
-            lock(painter).measured(fraction, message);
+            lock(painter).measured(fraction, end, message);
         }
     }
 
@@ -428,8 +429,8 @@ impl<W: Write> Painter<W> {
         self.show(Instant::now(), &p);
     }
 
-    fn measured(&mut self, fraction: f32, message: &str) {
-        let p = self.tracker.measured(fraction, message);
+    fn measured(&mut self, fraction: f32, end: f32, message: &str) {
+        let p = self.tracker.measured(fraction, end, message);
         self.show(Instant::now(), &p);
     }
 
@@ -568,7 +569,7 @@ mod tests {
     #[test]
     fn a_failed_operation_ends_its_line_and_a_silent_one_draws_nothing() {
         let mut bar = painter();
-        bar.measured(0.5, "building");
+        bar.measured(0.5, 1.0, "building");
         bar.end();
         let out = text(bar);
         assert!(out.ends_with("\r\n") && !out.contains("done"), "{out:?}");
@@ -688,7 +689,7 @@ mod tests {
     fn a_quiet_bar_reports_nowhere() {
         let bar = Bar::new(true);
         assert!(!bar.control().progress.is_some());
-        bar.measured(0.5, "building");
+        bar.measured(0.5, 1.0, "building");
         bar.finish();
     }
 

@@ -255,7 +255,7 @@ fn start_wait(
             let s = sparkles::progress::observed(
                 || indexes.wait(&name),
                 move || sampled.build_progress(&of),
-                |p| h.measured(p, what),
+                |p| h.measured(p, 1.0, what),
             )
             .ok_or_else(|| TaskFailure::error(format!("vector index {name} was dropped")))?;
             if s.state == "over-budget" {

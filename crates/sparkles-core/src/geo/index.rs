@@ -745,7 +745,8 @@ pub(crate) fn build_base(
         }
         drop(held);
         let d = done.fetch_add(k as u64, Ordering::Relaxed) + k as u64;
-        set_progress(ctl.progress, 0.1 + 0.8 * (d as f32 / total));
+        let counted = crate::task::INDEX_BUILD_COUNTED - 0.1;
+        set_progress(ctl.progress, 0.1 + counted * (d as f32 / total));
         Ok(())
     })?;
     drop(objs);

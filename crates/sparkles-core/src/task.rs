@@ -23,7 +23,9 @@ mod operation;
 pub use load::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count};
 pub(crate) use load::{LoadInput, LoadTracker};
 pub use names::{display_name, printable_name};
-pub use operation::{OperationProgress, OperationTracker, counted, counted_bytes};
+pub use operation::{
+    INDEX_BUILD_COUNTED, OperationProgress, OperationTracker, counted, counted_bytes,
+};
 
 use crate::error::{Error, Result};
 use std::sync::Arc;
