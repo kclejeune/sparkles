@@ -144,8 +144,13 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
     // the index is built in memory when the store opens: report it once built
     let bar = Bar::new(a.quiet.quiet);
     let sample = || geo.build_progress();
-    let counted = sparkles::task::INDEX_BUILD_COUNTED;
-    let report = |f| bar.measured(f, counted, "building the spatial index");
+    let report = |f| {
+        bar.measured(
+            f,
+            sparkles::task::GEO_INDEX_COUNTED,
+            "building the spatial index",
+        )
+    };
     let current = observed(|| geo.wait(), sample, report);
     if a.status {
         println!(

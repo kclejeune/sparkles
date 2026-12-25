@@ -19,6 +19,7 @@
 use super::human_count;
 use super::load::Eta;
 use crate::error::human_bytes;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Separates the phase of a message from its detail.
@@ -31,9 +32,13 @@ const MAX_PHASE: usize = 64;
 /// a late report from another thread.
 const RESTART: f64 = 0.02;
 
-/// Where the counted work of a full-text or spatial index build ends in the fraction that
-/// the build publishes. Writing the index follows and counts nothing.
-pub const INDEX_BUILD_COUNTED: f32 = 0.9;
+/// The counted work of a full-text index build in the fraction that the build publishes.
+/// Writing the index follows and counts nothing.
+pub const TEXT_INDEX_COUNTED: Range<f32> = 0.0..0.9;
+
+/// The counted work of a spatial index build in the fraction that the build publishes.
+/// Finding the geometries comes before it, and packing the tree follows. Neither counts.
+pub const GEO_INDEX_COUNTED: Range<f32> = 0.1..0.9;
 
 /// The state of an operation at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,10 +105,16 @@ impl OperationTracker {
     }
 
     /// Like [`report`](Self::report) for a fraction that is known to follow the work done
-    /// up to `end`, whatever the message says. The estimate predicts when it reaches `end`.
-    pub fn measured(&mut self, fraction: f32, end: f32, message: &str) -> OperationProgress {
-        let part = f64::from(fraction) / f64::from(end);
-        self.report_at(Instant::now(), fraction, message, Some(part))
+    /// within `counted`, whatever the message says. The estimate predicts when it reaches
+    /// the end of that range. There is none before the range starts.
+    pub fn measured(
+        &mut self,
+        fraction: f32,
+        counted: Range<f32>,
+        message: &str,
+    ) -> OperationProgress {
+        let part = part_of(fraction, &counted);
+        self.report_at(Instant::now(), fraction, message, part)
     }
 
     fn report_at(
@@ -160,6 +171,13 @@ impl OperationTracker {
             .update(elapsed, done)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
     }
+}
+
+/// The part of `counted` that `fraction` has covered, or `None` before its start.
+fn part_of(fraction: f32, counted: &Range<f32>) -> Option<f64> {
+    let (start, end) = (f64::from(counted.start), f64::from(counted.end));
+    let part = (f64::from(fraction) - start) / (end - start);
+    (part >= 0.0).then_some(part)
 }
 
 /// The message of measured work, such as `copying quads · 1.2M of 8.4M quads`.
@@ -345,15 +363,36 @@ mod tests {
     #[test]
     fn a_measured_fraction_is_estimated_to_the_end_of_its_range() {
         let mut t = OperationTracker::new();
-        assert_eq!(t.measured(0.0, 0.9, "building").estimated_remaining, None);
+        assert_eq!(
+            t.measured(0.0, 0.0..0.9, "building").estimated_remaining,
+            None
+        );
         t.work.as_mut().unwrap().since -= Duration::from_secs(10);
         // half of the counted range took 10 s
-        let p = t.measured(0.45, 0.9, "building");
+        let p = t.measured(0.45, 0.0..0.9, "building");
         assert!((9.9..10.5).contains(&secs(&p)), "{p:?}");
         assert_eq!(p.fraction, 0.45);
         // the steps after the range count nothing
-        assert_eq!(t.measured(0.9, 0.9, "building").estimated_remaining, None);
-        assert_eq!(t.measured(0.95, 0.9, "building").estimated_remaining, None);
+        for fraction in [0.9, 0.95] {
+            let p = t.measured(fraction, 0.0..0.9, "building");
+            assert_eq!(p.estimated_remaining, None);
+        }
+    }
+
+    #[test]
+    fn the_work_before_a_counted_range_is_not_measured() {
+        let mut t = OperationTracker::new();
+        for fraction in [0.0, 0.05] {
+            let p = t.measured(fraction, GEO_INDEX_COUNTED, "building");
+            assert_eq!(p.estimated_remaining, None);
+            assert!(t.work.is_none());
+        }
+        // the measurement starts where the range does
+        t.measured(0.1, GEO_INDEX_COUNTED, "building");
+        t.work.as_mut().unwrap().since -= Duration::from_secs(10);
+        // a quarter of the range took 10 s
+        let p = t.measured(0.3, GEO_INDEX_COUNTED, "building");
+        assert!((29.9..30.5).contains(&secs(&p)), "{p:?}");
     }
 
     #[test]
@@ -367,7 +406,10 @@ mod tests {
         }
         assert_eq!(t.report(f32::NAN, "x").fraction, 0.0);
         assert_eq!(t.report(7.0, "x").fraction, 1.0);
-        assert_eq!(t.measured(1.0, 1.0, "x").estimated_remaining, None);
-        assert_eq!(t.measured(f32::NAN, 1.0, "x").estimated_remaining, None);
+        assert_eq!(t.measured(1.0, 0.0..1.0, "x").estimated_remaining, None);
+        assert_eq!(
+            t.measured(f32::NAN, 0.0..1.0, "x").estimated_remaining,
+            None
+        );
     }
 }

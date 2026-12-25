@@ -24,7 +24,8 @@ pub use load::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, h
 pub(crate) use load::{LoadInput, LoadTracker};
 pub use names::{display_name, printable_name};
 pub use operation::{
-    INDEX_BUILD_COUNTED, OperationProgress, OperationTracker, counted, counted_bytes,
+    GEO_INDEX_COUNTED, OperationProgress, OperationTracker, TEXT_INDEX_COUNTED, counted,
+    counted_bytes,
 };
 
 use crate::error::{Error, Result};

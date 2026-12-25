@@ -86,9 +86,9 @@ mod unit_tests {
             // a step without a count leaves nothing of the estimate
             h.progress(0.9, "checking");
             let checking = listed(h);
-            h.measured(0.9, 1.0, "building");
+            h.measured(0.9, 0.0..1.0, "building");
             std::thread::sleep(Duration::from_millis(1_100));
-            h.measured(0.95, 1.0, "building");
+            h.measured(0.95, 0.0..1.0, "building");
             done.send([planning, uploading, checking, listed(h)])
                 .unwrap();
             Ok("backed up".into())

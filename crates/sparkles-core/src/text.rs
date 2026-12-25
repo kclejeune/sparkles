@@ -4088,7 +4088,7 @@ mod imp {
 
     /// The part of a build's progress that the scan of the quads covers. The index
     /// writer's commit and its merges follow, and report nothing.
-    const SCAN_SHARE: f32 = crate::task::INDEX_BUILD_COUNTED;
+    const SCAN_SHARE: f32 = crate::task::TEXT_INDEX_COUNTED.end;
 
     /// Build the index of `snap`. `progress` hears the part done, from 0 to
     /// [`SCAN_SHARE`].

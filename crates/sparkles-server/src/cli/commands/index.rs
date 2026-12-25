@@ -201,8 +201,13 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
     let t = Instant::now();
     let bar = Bar::new(quiet.quiet);
     let sample = || store.text_build_progress();
-    let counted = sparkles::task::INDEX_BUILD_COUNTED;
-    let report = |f| bar.measured(f, counted, "building the full-text index");
+    let report = |f| {
+        bar.measured(
+            f,
+            sparkles::task::TEXT_INDEX_COUNTED,
+            "building the full-text index",
+        )
+    };
     let s = match store.text_status() {
         Some(_) if !configured && rebuild => observed(|| store.rebuild_text(), sample, report)?,
         Some(s)

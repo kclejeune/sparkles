@@ -2160,8 +2160,16 @@ pub(crate) fn build_index(
             None => &seg_space,
         };
         let n = nodes.len().max(1);
-        let progress =
-            |d: usize| (ctl.progress)(hnsw_share + (1.0 - hnsw_share) * d as f32 / n as f32);
+        // The workers count in one order and report in another, so a late report is left
+        // out.
+        let reported = parking_lot::Mutex::new(0usize);
+        let progress = |d: usize| {
+            let mut reported = reported.lock();
+            if d > *reported {
+                *reported = d;
+                (ctl.progress)(hnsw_share + (1.0 - hnsw_share) * d as f32 / n as f32);
+            }
+        };
         let params = hnsw::Params {
             m: h.m,
             ef_construction: h.ef_construction,

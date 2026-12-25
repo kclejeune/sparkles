@@ -224,7 +224,7 @@ fn wait_build(
     let s = sparkles::progress::observed(
         || vector.wait(name),
         || vector.build_progress(name),
-        |f| bar.measured(f, 1.0, BUILDING),
+        |f| bar.measured(f, 0.0..1.0, BUILDING),
     )
     .context("the index was dropped")?;
     if s.state == "ready" {
@@ -615,7 +615,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
                 return Ok(s);
             }
             if let Some(done) = s["progress"].as_f64() {
-                bar.measured(done as f32, 1.0, BUILDING);
+                bar.measured(done as f32, 0.0..1.0, BUILDING);
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }

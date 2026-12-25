@@ -305,7 +305,7 @@ fn start_build(
             let s = sparkles::progress::observed(
                 || build(&ds),
                 move || geo.build_progress(),
-                |p| h.measured(p, sparkles::task::INDEX_BUILD_COUNTED, what),
+                |p| h.measured(p, sparkles::task::GEO_INDEX_COUNTED, what),
             )?;
             Ok(format!(
                 "spatial index: {} rows, {}",

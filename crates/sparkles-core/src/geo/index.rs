@@ -718,7 +718,6 @@ pub(crate) fn build_base(
             }
         })?;
     }
-    set_progress(ctl.progress, 0.1);
     let mut objs: Vec<u64> = rows
         .iter()
         .map(|r| r.o)
@@ -727,6 +726,10 @@ pub(crate) fn build_base(
     objs.sort_unstable();
     objs.dedup();
     let total = objs.len().max(1) as f32;
+    // the counted work starts here, with its total known
+    let counted = crate::task::GEO_INDEX_COUNTED;
+    let share = counted.end - counted.start;
+    set_progress(ctl.progress, counted.start);
     let done = AtomicU64::new(0);
     let used = AtomicU64::new(rows.len() as u64 * row_bytes);
     let mut column = Column::build(snap, &objs, cfg, reuse, &|k, bytes| {
@@ -737,16 +740,15 @@ pub(crate) fn build_base(
         if u > ctl.budget {
             return Err(over_budget(ctl.budget, u));
         }
-        // Workers can report progress in a different order from fetch_add.
+        // The lock also orders the reports of the workers, so the progress never falls.
         let mut held = lease.lock();
         if let Some(l) = held.as_ref() {
             let need = l.bytes().saturating_add(bytes);
             retained.resize(&mut held, need)?;
         }
-        drop(held);
         let d = done.fetch_add(k as u64, Ordering::Relaxed) + k as u64;
-        let counted = crate::task::INDEX_BUILD_COUNTED - 0.1;
-        set_progress(ctl.progress, 0.1 + counted * (d as f32 / total));
+        set_progress(ctl.progress, counted.start + share * (d as f32 / total));
+        drop(held);
         Ok(())
     })?;
     drop(objs);

@@ -88,7 +88,7 @@ fn build_text(
     sparkles::progress::observed(
         || build(&text),
         move || sampled.build_progress(),
-        |p| h.measured(p, sparkles::task::INDEX_BUILD_COUNTED, what),
+        |p| h.measured(p, sparkles::task::TEXT_INDEX_COUNTED, what),
     )
 }
 

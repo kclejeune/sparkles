@@ -7,6 +7,7 @@
 
 use sparkles::task::{Control, OperationProgress, OperationTracker, Progress};
 use std::io::{IsTerminal, Stderr, Write};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -340,11 +341,11 @@ impl Bar {
         }
     }
 
-    /// Report a fraction that follows the work done up to `end`, so that it gets an
+    /// Report a fraction that follows the work done within `counted`, so that it gets an
     /// estimate.
-    pub(crate) fn measured(&self, fraction: f32, end: f32, message: &str) {
+    pub(crate) fn measured(&self, fraction: f32, counted: Range<f32>, message: &str) {
         if let Some(painter) = &self.0 {
-            lock(painter).measured(fraction, end, message);
+            lock(painter).measured(fraction, counted, message);
         }
     }
 
@@ -429,8 +430,8 @@ impl<W: Write> Painter<W> {
         self.show(Instant::now(), &p);
     }
 
-    fn measured(&mut self, fraction: f32, end: f32, message: &str) {
-        let p = self.tracker.measured(fraction, end, message);
+    fn measured(&mut self, fraction: f32, counted: Range<f32>, message: &str) {
+        let p = self.tracker.measured(fraction, counted, message);
         self.show(Instant::now(), &p);
     }
 
@@ -569,7 +570,7 @@ mod tests {
     #[test]
     fn a_failed_operation_ends_its_line_and_a_silent_one_draws_nothing() {
         let mut bar = painter();
-        bar.measured(0.5, 1.0, "building");
+        bar.measured(0.5, 0.0..1.0, "building");
         bar.end();
         let out = text(bar);
         assert!(out.ends_with("\r\n") && !out.contains("done"), "{out:?}");
@@ -699,7 +700,7 @@ mod tests {
     fn a_quiet_bar_reports_nowhere() {
         let bar = Bar::new(true);
         assert!(!bar.control().progress.is_some());
-        bar.measured(0.5, 1.0, "building");
+        bar.measured(0.5, 0.0..1.0, "building");
         bar.finish();
     }
 
