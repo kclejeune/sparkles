@@ -1871,12 +1871,22 @@ mod tests {
     }
 
     fn context(limit: u64, spill: Option<&Arc<crate::spill::Spill>>) -> Arc<Ctx> {
+        context_with(limit, spill, |_| {})
+    }
+
+    /// [`context`] with `set` applied before the context is shared.
+    fn context_with(
+        limit: u64,
+        spill: Option<&Arc<crate::spill::Spill>>,
+        set: impl FnOnce(&mut Ctx),
+    ) -> Arc<Ctx> {
         let store = Store::in_memory(StoreOptions::default());
         let mut ctx = Ctx::new(store.snapshot());
         for name in ["key", "shared", "left", "right"] {
             ctx.var(name);
         }
         ctx.mem_limit = limit;
+        set(&mut ctx);
         ctx.spill = spill.map(|s| Arc::new(s.query(None)));
         ctx.enable_cursor_accounting().unwrap();
         let ctx = Arc::new(ctx);
@@ -2546,7 +2556,11 @@ mod tests {
                             .unwrap()
                             .0,
                     );
-                    let ctx = context(limit, Some(&spill));
+                    // The key set of a filtering join fits the larger budget, so these
+                    // joins build the row index to spill in every case.
+                    let ctx = context_with(limit, Some(&spill), |ctx| {
+                        ctx.opt.keyset_filter = false;
+                    });
                     let mut op =
                         Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
                             .unwrap();
