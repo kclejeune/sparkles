@@ -132,7 +132,8 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
         .map_or(1, |n| n.get() / 4)
         .clamp(1, 4);
     let id = st.next_task_id();
-    let task = st.start_task_opts(id, "backup", &name, None, true, move |h| {
+    let scope = sparkles_runtime::state::BranchScope::of(&ds);
+    let task = st.start_task_on(id, "backup", &name, scope, None, true, move |h| {
         let ctl = h.control();
         let t = std::time::Instant::now();
         let ts = sparkles::builder::now_rfc3339().replace(':', "-");
@@ -193,15 +194,16 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
     }
     // a task acts on a whole dataset: hidden from callers who see only some of its graphs
     let sees = |ds: &str| p.can(ds, Level::Read) && !p.restricted(ds);
+    // Readers of the dataset that a clone or a restore creates follow it from there. The
+    // target of any other task is no dataset, such as the name of a backup or a branch.
+    let creates_seen = matches!(t.kind.as_str(), "clone" | "backup-restore")
+        && t.target.as_deref().is_some_and(sees);
     // A task whose detail shows branches, such as a merge's gate verdict and conflicts,
     // is visible only to callers who may read each of those branches whole. A grant on
     // a name follows the branch listed under it now, so once the dataset or a branch
     // was replaced or renamed, only server admins see the task.
     if !t.branches.is_empty() {
-        // readers of the dataset that a clone or a restore creates follow it from there
-        if matches!(t.kind.as_str(), "clone" | "backup-restore")
-            && t.target.as_deref().is_some_and(sees)
-        {
+        if creates_seen {
             return true;
         }
         let same = st.get(&t.dataset).is_some_and(|ds| {
@@ -225,7 +227,7 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
             p.level(&q).is_some_and(|l| l >= Level::Read) && !p.restricted(&q)
         });
     }
-    sees(&t.dataset) || t.target.as_deref().is_some_and(sees)
+    sees(&t.dataset) || creates_seen
 }
 
 /// A task as `p` sees it: without `server-admin`, absolute paths in its message and in

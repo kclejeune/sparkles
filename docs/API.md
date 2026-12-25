@@ -988,8 +988,10 @@ finished ones. An automatic compaction starts only when a slot is free, and neve
 **Tasks on a branch.** A clone, an index build, a reasoning run, a vector projection or a
 backup task that was started with `?branch=` belongs to that branch. Only callers with
 `read` on the whole branch see it, and `admin` on the branch cancels it. Callers whose
-grants cover `main` alone get `404`. Readers of the dataset that a clone or a restore
-creates see the task as well.
+grants cover `main` alone get `404`. A verification or a restore belongs to the branch that
+its backup was taken of, also when the request names `main`. Only server administrators see
+a task whose branch was renamed or deleted after it started. Readers of the dataset that a
+clone or a restore creates see the task as well.
 
 ### Task progress
 

@@ -2513,6 +2513,33 @@ async fn selected_branch_backups_follow_identity_and_authorization_after_rename(
     let copy = s.st.get("copy").unwrap();
     assert_eq!(copy.store.snapshot().len(), 2);
     assert_eq!(copy.store.branches().unwrap().len(), 1);
+
+    // The task belongs to the branch of the backup, although the request chose `main`.
+    let owner = ds.store.dataset_id();
+    let branch = ds.store.branch_id_of("renamed").unwrap();
+    assert_eq!(restored.dataset_id, Some(owner));
+    assert_eq!(restored.branches, [("renamed".to_string(), branch)]);
+    // Once the branch is deleted, the readers of `main` do not take its place.
+    ds.dataset.delete_branch("renamed", true).unwrap();
+    for (action, body) in [
+        ("verify", json!({})),
+        ("restore", json!({"target":"again"})),
+    ] {
+        let uri = format!("/$/backups/wiki/local/branch/{action}");
+        let task = run_as(&s, "alice", &uri, body).await;
+        assert_eq!(task.state, "done", "{:?}", task.message);
+        assert_eq!(task.dataset_id, Some(owner));
+        assert_eq!(task.branches, [("work".to_string(), branch)]);
+        let uri = format!("/$/tasks/{}", task.id);
+        for (user, status) in [
+            ("alice", StatusCode::OK),
+            ("dave", StatusCode::NOT_FOUND),
+            ("carol", StatusCode::NOT_FOUND),
+        ] {
+            let r = call(&s.app, "GET", &uri, Some(user), J::Null).await;
+            assert_eq!(r.status, status, "{action} as {user}");
+        }
+    }
 }
 
 #[test]

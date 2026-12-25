@@ -1260,6 +1260,7 @@ async fn enqueue_restore(
         )
         .into());
     }
+    let scope = manifest_scope(&st, &ds, &m);
     let target = req.target.clone().unwrap_or_else(|| ds.clone());
     if !crate::state::valid_name(&target) {
         return Err(BackupError::new(
@@ -1391,7 +1392,6 @@ async fn enqueue_restore(
         principal: p.id(),
     };
     let t2 = target.clone();
-    let scope = selected_scope(&st, &ds);
     let task = st.start_task_on(
         id,
         "backup-restore",
@@ -1415,9 +1415,45 @@ async fn enqueue_restore(
     ))
 }
 
-/// The scope of a task on a backup of dataset `ds`, on the branch the request selected.
-fn selected_scope(st: &AppState, ds: &str) -> Option<BranchScope> {
-    crate::http::errors::selected_dataset(st, ds).and_then(|ds| BranchScope::of(&ds))
+/// The scope of a task on the backup `m` that a request found under dataset `ds`: the
+/// branch that `m` was taken of, which the request need not name and which may have been
+/// renamed or deleted since. `None` for a backup of `main`. Only server admins see a task
+/// whose branch is no longer listed, and never the readers of `main` in its place.
+fn manifest_scope(st: &AppState, ds: &str, m: &Manifest) -> Option<BranchScope> {
+    if ds.is_empty() {
+        return None;
+    }
+    let Some(branch) = &m.dataset.branch else {
+        // The caller reached a backup without a branch through a branch. Its own id
+        // decides whether it is that branch.
+        let selected = crate::http::branches::current().filter(|b| b != "main")?;
+        return Some(BranchScope {
+            dataset_id: st
+                .get(ds)
+                .map_or(m.dataset.id, |d| d.store.owner_dataset_id()),
+            branches: vec![(selected, m.dataset.id)],
+            branch_epoch: None,
+            starter: None,
+        });
+    };
+    let listed = st
+        .get(ds)
+        .filter(|d| d.store.owner_dataset_id() == branch.dataset_id)
+        .and_then(|d| {
+            let name = d.store.listed_branch_names().remove(&branch.id)?;
+            let (id, epoch) = d.store.branch_incarnation(&name).ok()?;
+            (id == branch.id).then_some((name, epoch))
+        });
+    let (name, branch_epoch) = match listed {
+        Some((name, epoch)) => (name, Some(epoch)),
+        None => (branch.name.clone(), None),
+    };
+    Some(BranchScope {
+        dataset_id: branch.dataset_id,
+        branches: vec![(name, branch.id)],
+        branch_epoch,
+        starter: None,
+    })
 }
 
 /// `POST /$/backups/{ds}/{repo}/{backup}/verify` (body `VerifyRequest`) → `202` task
@@ -1430,7 +1466,8 @@ async fn verify_backup(
 ) -> Res {
     let b = backups(&st)?;
     let req: VerifyRequest = parse(&body)?;
-    find_backup(&st, &b, &p, &ds, &repo, &name).await?;
+    let (_, m) = find_backup(&st, &b, &p, &ds, &repo, &name).await?;
+    let scope = manifest_scope(&st, &ds, &m);
     let admission = b.admit()?;
     let id = st.next_task_id();
     let claim = b.claim(
@@ -1444,7 +1481,6 @@ async fn verify_backup(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let st2 = st.clone();
     let n2 = name.clone();
-    let scope = selected_scope(&st, &ds);
     let task = st.start_task_on(
         id,
         "backup-verify",

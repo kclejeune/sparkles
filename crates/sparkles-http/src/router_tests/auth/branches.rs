@@ -2130,6 +2130,10 @@ branches = ["{branch}"]
     if cfg!(feature = "geo") {
         starts.push(("geo-index", "/$/geo/br", ""));
     }
+    // the dump of Fuseki's `/$/backup`, which a request without a JSON body starts
+    if cfg!(feature = "backup") {
+        starts.push(("backup", "/$/backups/br", ""));
+    }
     starts.push((
         "vector-index",
         "/$/vector/br/v",
@@ -2142,6 +2146,9 @@ branches = ["{branch}"]
             let uri = format!("{uri}{query}");
             let r = if kind == "clone" {
                 post_json(&s.app, "starter", &uri, body).await
+            } else if kind == "backup" {
+                let auth = b("starter");
+                call(&s.app, "POST", &uri, &[("authorization", &auth)], body).await
             } else {
                 put_json(&s.app, "starter", &uri, body).await
             };
@@ -2170,6 +2177,45 @@ branches = ["{branch}"]
             );
             assert_eq!(ended(&s, &id).state, "cancelled", "{uri}");
         }
+    }
+    release.send(()).unwrap();
+}
+
+/// A task's target is a dataset only when the task creates one. A backup may have the name
+/// of a dataset that others read.
+#[tokio::test(start_paused = true)]
+async fn the_name_of_a_backup_shows_its_task_to_no_reader_of_that_dataset() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "nightly"
+password = "{}"
+datasets = {{ nightly = "read" }}
+"#,
+        user_pw("nightly")
+    ));
+    let release = hold_tasks(&s);
+    for (kind, sees) in [
+        ("backup-create", false),
+        ("backup-verify", false),
+        ("backup-restore", true),
+        ("clone", true),
+    ] {
+        let id = s.state.next_task_id();
+        let target = Some("nightly");
+        s.state
+            .start_task_opts(id.clone(), kind, "br", target, true, |_| Ok("done".into()));
+        let r = get_as(&s.app, "/$/tasks", Some(&b("nightly"))).await;
+        let tasks = r.json();
+        let listed = tasks.as_array().unwrap().iter().any(|t| t["id"] == *id);
+        assert_eq!(listed, sees, "{kind}");
+        let r = get_as(&s.app, &format!("/$/tasks/{id}"), Some(&b("nightly"))).await;
+        let want = if sees {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(r.status, want, "{kind}");
     }
     release.send(()).unwrap();
 }
