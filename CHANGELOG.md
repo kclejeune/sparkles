@@ -10,7 +10,8 @@
   text under that id. Failed tasks show the same message with the task's id.
 - A restored backup that does not open keeps the code `restore-mismatch` in the restore
   task and in the verification's report, without the text of the storage failure. The
-  check report of a verification no longer names the server's staging directory.
+  check report of a verification no longer names the server's staging directory. Neither
+  do the errors for an existing restore directory and for too little free disk space.
 - The errors `catalog-unreadable`, `catalog-write-failed`, `governance-unavailable`,
   `governance-not-saved`, `watches-unavailable`, `watches-not-saved`,
   `import-map-unwritten` and `locked` keep their codes and no longer include file paths or

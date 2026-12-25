@@ -137,7 +137,9 @@ class Advisories(unittest.TestCase):
 
         def status(added, expires):
             day = lambda n: str(today + datetime.timedelta(days=n))
-            text = EXCEPTION.replace("2026-12-01", day(added)).replace("2026-12-31", day(expires))
+            # each field by name, since one new date can equal the other old one
+            text = EXCEPTION.replace("added = 2026-12-01", f"added = {day(added)}")
+            text = text.replace("expires = 2026-12-31", f"expires = {day(expires)}")
             with tempfile.TemporaryDirectory() as d:
                 root = pathlib.Path(d)
                 (root / ".github").mkdir()

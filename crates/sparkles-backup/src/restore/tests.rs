@@ -589,6 +589,14 @@ async fn unknown_backups_existing_targets_and_disk_space() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), Code::InvalidRequest);
+    assert_eq!(e.message(), "the restore directory already exists");
+    // the path is for the log only
+    let root = dir.path().display().to_string();
+    let private = |e: &BackupError| {
+        assert!(!e.body().to_string().contains(&root), "{}", e.body());
+        assert!(e.to_string().contains(&root), "{e}");
+    };
+    private(&e);
     assert_eq!(entries(&existing), ["keep"]);
 
     // a backup larger than the free disk space
@@ -610,6 +618,7 @@ async fn unknown_backups_existing_targets_and_disk_space() {
         (e.code(), e.http_status()),
         (Code::InsufficientStorage, 507)
     );
+    private(&e);
     assert!(!dir.path().join("t").exists());
 
     // a backup that fits, but would leave less than the store's disk reserve free
@@ -626,6 +635,7 @@ async fn unknown_backups_existing_targets_and_disk_space() {
         .unwrap_err();
     assert_eq!(e.code(), Code::InsufficientStorage);
     assert!(e.message().contains("--min-free-disk-mb"), "{e}");
+    private(&e);
     assert!(!dir.path().join("t").exists());
 }
 
@@ -764,6 +774,66 @@ async fn verify_at_the_restore_level() {
         repo.verify_restore("nope", &o).await.unwrap_err().code(),
         Code::NoSuchBackup
     );
+}
+
+/// A relative destination named like a word of the report changes no word of it. The
+/// restore runs in a child process, whose working directory holds the destination.
+#[tokio::test]
+async fn a_relative_destination_leaves_the_check_report_intact() {
+    const CHILD: &str = "SPARKLES_RELATIVE_RESTORE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let cwd = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_relative_destination_leaves_the_check_report_intact")
+            .current_dir(cwd.path())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // the child did restore
+        assert!(cwd.path().join("ok/CURRENT").is_file());
+        return;
+    }
+    let (_dir, repo, _) = setup().await;
+    let r = repo
+        .restore("b1", Path::new("ok"), &RestoreOptions::default())
+        .await
+        .unwrap();
+    let check = r.check.unwrap();
+    assert_eq!(check["root"], ".");
+    assert_eq!(check["status"], "ok", "{check:#}");
+    for c in check["checks"].as_array().unwrap() {
+        assert_eq!(c["status"], "ok", "{c:#}");
+    }
+}
+
+#[test]
+fn hiding_the_directory_changes_only_paths_and_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("ok");
+    fixture::make_db(&dir);
+    let mut report = sparkles_core::check::check(&dir, &CheckOptions { quick: true }).unwrap();
+    let name = report.checks[0].name.clone();
+    let text = |d: &str| format!("the token is ok, {d}/CURRENT is not");
+    let full = text(&dir.display().to_string());
+    report.checks[0].summary = full.clone();
+    report.checks[0].issues = vec![sparkles_core::check::Issue {
+        status: Status::Warning,
+        message: full.clone(),
+        file: Some(dir.join("CURRENT").display().to_string()),
+        offset: None,
+        block: None,
+        row: None,
+        seq: None,
+        id: Some("ok".into()),
+    }];
+    hide_dir(&mut report, &dir);
+    assert_eq!(report.root, Path::new("."));
+    let c = &report.checks[0];
+    assert_eq!((&c.name, &c.summary), (&name, &text(".")));
+    assert_eq!(c.issues[0].message, text("."));
+    assert_eq!(c.issues[0].file.as_deref(), Some("./CURRENT"));
+    assert_eq!(c.issues[0].id.as_deref(), Some("ok"));
 }
 
 #[tokio::test]

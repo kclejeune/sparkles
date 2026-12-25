@@ -20,7 +20,7 @@ use crate::{
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, ObjectStore};
 use serde_json::Value as J;
-use sparkles_core::check::{CheckOptions, Status};
+use sparkles_core::check::{CheckOptions, CheckReport, Status};
 use sparkles_core::commit::ForkedFrom;
 use sparkles_core::store::{ProcessLock, Store};
 use std::fs::{File, OpenOptions};
@@ -101,14 +101,21 @@ impl From<sparkles_core::Error> for Failure {
 pub(crate) const DOES_NOT_OPEN: &str =
     "the restored database does not open with its recorded history; use another backup";
 
-/// Replace the staging directory `dir` with `.` in every string of a check report, which
-/// a task's detail shows.
-fn hide_dir(v: &mut J, dir: &str) {
-    match v {
-        J::String(s) if s.contains(dir) => *s = s.replace(dir, "."),
-        J::Array(a) => a.iter_mut().for_each(|v| hide_dir(v, dir)),
-        J::Object(o) => o.values_mut().for_each(|v| hide_dir(v, dir)),
-        _ => {}
+/// Replace the staging directory `dir` with `.` in a check report, which a task's detail
+/// shows. Only the paths and the diagnostic text change. `dir` is the absolute path the
+/// check ran on, since a relative one such as `ok` also matches ordinary words.
+fn hide_dir(report: &mut CheckReport, dir: &Path) {
+    report.root = PathBuf::from(".");
+    let dir = dir.display().to_string();
+    let hide = |s: &mut String| *s = s.replace(&dir, ".");
+    for c in &mut report.checks {
+        hide(&mut c.summary);
+        for i in &mut c.issues {
+            hide(&mut i.message);
+            if let Some(file) = &mut i.file {
+                hide(file);
+            }
+        }
     }
 }
 
@@ -253,16 +260,13 @@ impl Repository {
             builder.mode(0o700);
         }
         builder.create(tmp).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                let msg = format!("the restore directory {} already exists", tmp.display());
-                BackupError::new(Code::InvalidRequest, msg)
+            let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "the restore directory already exists"
             } else {
-                BackupError::caused(
-                    Code::InvalidRequest,
-                    "the restore directory cannot be created",
-                    format!("{}: {e}", tmp.display()),
-                )
-            }
+                "the restore directory cannot be created"
+            };
+            let cause = format!("{}: {e}", tmp.display());
+            BackupError::caused(Code::InvalidRequest, msg, cause)
         })?;
         let r = match lock::acquire(self, LockKind::Shared, op, &o.ctl).await {
             Ok(lock) => {
@@ -538,14 +542,15 @@ impl Repository {
             crate::CheckLevel::None => None,
             level => {
                 o.ctl.report(0.9, "checking");
-                let dir = tmp.to_path_buf();
+                let dir = std::path::absolute(tmp)?;
                 let quick = level == crate::CheckLevel::Quick;
                 let report = blocking(move || {
-                    Ok(sparkles_core::check::check(&dir, &CheckOptions { quick })?)
+                    let mut report = sparkles_core::check::check(&dir, &CheckOptions { quick })?;
+                    hide_dir(&mut report, &dir);
+                    Ok(report)
                 })
                 .await?;
-                let mut json = serde_json::to_value(&report).expect("a check report serializes");
-                hide_dir(&mut json, &tmp.display().to_string());
+                let json = serde_json::to_value(&report).expect("a check report serializes");
                 if report.status == Status::Error {
                     return Err(Failure::Check { report: json });
                 }
@@ -1068,13 +1073,13 @@ fn reserve_restore_space(
 ) -> Result<sparkles_core::disk::Reservation> {
     let need = logical.saturating_add(logical / 10);
     sparkles_core::disk::Reservation::new(dir, reserve, need).map_err(|e| match e {
-        sparkles_core::Error::StorageFull(msg) => BackupError::new(
+        sparkles_core::Error::StorageFull(msg) => BackupError::caused(
             Code::InsufficientStorage,
             format!(
-                "{what} needs {} of free disk space at {}: {msg} (--min-free-disk-mb)",
-                sparkles_core::error::human_bytes(need),
-                dir.display()
+                "{what} needs {} of free disk space: {msg} (--min-free-disk-mb)",
+                sparkles_core::error::human_bytes(need)
             ),
+            dir.display(),
         ),
         other => other.into(),
     })
