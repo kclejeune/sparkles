@@ -17,9 +17,8 @@
 import { test as base, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { encodeHandoff } from '../../src/lib/handoff';
 import { ontologyUrl } from '../helpers/workbench';
-import { OUT, settle, shoot } from '../shoot';
+import { settle, shoot, shotPath, type ShotTheme } from '../shoot';
 import { worldFlights } from '../../mock/world.mjs';
-import { join } from 'node:path';
 
 const DATASET = 'org';
 const PREFIXES = `PREFIX ex: <http://example.org/ontology#>
@@ -30,12 +29,16 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 `;
 
 const test = base.extend({
-  page: async ({ page }, use) => {
-    await page.addInitScript((ds) => {
-      localStorage.setItem('sparkles.theme', 'dark');
-      localStorage.setItem('sparkles.dataset', ds);
-      localStorage.removeItem('sparkles.queryTabs');
-    }, DATASET);
+  page: async ({ page, colorScheme }, use) => {
+    const theme: ShotTheme = colorScheme === 'light' ? 'light' : 'dark';
+    await page.addInitScript(
+      ({ ds, t }) => {
+        localStorage.setItem('sparkles.theme', t);
+        localStorage.setItem('sparkles.dataset', ds);
+        localStorage.removeItem('sparkles.queryTabs');
+      },
+      { ds: DATASET, t: theme },
+    );
     await use(page);
   },
 });
@@ -59,7 +62,13 @@ const history = (page: Page) =>
   });
 
 test.beforeAll(async ({ request }) => {
-  // a branch that was merged back, and one whose changes clash with main's
+  // a branch that was merged back, and one whose changes clash with main's (seeded once
+  // across the dark and light projects)
+  const existing = await request.get(`/$/branches/${DATASET}`);
+  if (existing.ok()) {
+    const body = (await existing.json()) as { branches?: { name: string }[] };
+    if (body.branches?.some((b) => b.name === 'reorg-2027')) return;
+  }
   const branch = (name: string, note: string) =>
     request
       .post(`/$/branches/${DATASET}`, { data: { name, note } })
@@ -683,10 +692,18 @@ SELECT ?name ?teamName WHERE {
 
 test('diff-graph', async ({ page, request }) => {
   // a commit of `world` that adds and removes triples, drawn as a graph of its own
-  await update(
-    request,
-    'world',
-    `PREFIX w: <${WORLD}>
+  const commitMessage = 'Northgate Rail reorganises its terminals';
+  const commitsRes = await request.get('/$/commits/world?limit=5');
+  const alreadyUpdated =
+    commitsRes.ok() &&
+    ((await commitsRes.json()) as { commits?: { message?: string }[] }).commits?.some(
+      (c) => c.message === commitMessage,
+    );
+  if (!alreadyUpdated) {
+    await update(
+      request,
+      'world',
+      `PREFIX w: <${WORLD}>
 DELETE DATA {
   w:marcus-hill w:jobTitle "Terminal manager"@en .
   w:olivia-chen w:livesIn w:vancouver .
@@ -698,8 +715,9 @@ INSERT DATA {
   w:nora-quinn a w:Person ; rdfs:label "Nora Quinn"@en ; w:jobTitle "Terminal manager"@en ;
     w:worksFor w:northgate ; w:livesIn w:toronto ; w:knows w:marcus-hill .
 }`,
-    'Northgate Rail reorganises its terminals',
-  );
+      commitMessage,
+    );
+  }
   await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'world'));
   await page.goto('/ui/explore?ds=world&diff=head');
   const view = page.locator('.dg');
@@ -1011,7 +1029,10 @@ SELECT ?person ?name WHERE {
   await page.mouse.move(0, 0);
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   await page.waitForTimeout(500);
-  await page.screenshot({ path: join(OUT, 'pattern-edit.png'), animations: 'disabled' });
+  const theme: ShotTheme = await page.evaluate(() =>
+    document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
+  );
+  await page.screenshot({ path: shotPath('pattern-edit', theme), animations: 'disabled' });
 });
 
 // the validation overlay (docs/specs/U07-data-quality-and-schema-diagram.md §11): a team
@@ -1240,18 +1261,20 @@ test('models-settings-errors', async ({ page, request }) => {
 test('explore-why-not', async ({ page, request }) => {
   const ds = 'staff-why-not';
   const created = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'persistent' } });
-  expect(created.ok()).toBe(true);
-  const updated = await request.post(`/${ds}/update`, {
-    headers: { 'Content-Type': 'application/sparql-update' },
-    data: `${PREFIXES} INSERT DATA {
-      ex:Manager rdfs:subClassOf ex:Employee .
-      ex:manages rdfs:domain ex:Manager .
-      res:alice a ex:Manager ; ex:manages res:team7 ; rdfs:label "Alice Ng" .
-      res:team7 rdfs:label "Team 7" .
-    }`,
-  });
-  expect(updated.ok()).toBe(true);
-  await request.post(`/$/reason/${ds}`, { form: { profile: 'rdfs' } });
+  expect(created.ok() || created.status() === 409).toBe(true);
+  if (created.ok()) {
+    const updated = await request.post(`/${ds}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `${PREFIXES} INSERT DATA {
+        ex:Manager rdfs:subClassOf ex:Employee .
+        ex:manages rdfs:domain ex:Manager .
+        res:alice a ex:Manager ; ex:manages res:team7 ; rdfs:label "Alice Ng" .
+        res:team7 rdfs:label "Team 7" .
+      }`,
+    });
+    expect(updated.ok()).toBe(true);
+    await request.post(`/$/reason/${ds}`, { form: { profile: 'rdfs' } });
+  }
   await page.goto(
     `/ui/explore?ds=${ds}&iri=${encodeURIComponent('http://example.org/resource/alice')}`,
   );
@@ -1324,7 +1347,12 @@ test('reasoning-support-preview', async ({ page }) => {
     if (route.request().method() !== 'POST') return route.fallback();
     return route.fulfill({
       status: 201,
-      json: { name: route.request().postDataJSON().name, id, head: 42 },
+      json: {
+        name: route.request().postDataJSON().name,
+        id,
+        head: 42,
+        from: { branch: 'main', seq: 7, branchId: 'original' },
+      },
     });
   });
   await page.route(/\/org(?:%40|@)support-[^/]+\/patch\?/, (route) =>
@@ -1453,6 +1481,9 @@ test('ontology-dl-query', async ({ page }) => {
 });
 
 test('ontology-preview', async ({ page }) => {
+  await page.route('**/$/ontology/uni/iri-policy*', (route) =>
+    route.fulfill({ json: { policies: [] } }),
+  );
   await page.goto(`/ui/workbench/ontology?ds=uni&iri=${encodeURIComponent(`${UNI}Employee`)}`);
   await expect(page.locator('.frame')).toBeVisible({ timeout: 30_000 });
   await page.getByRole('button', { name: 'New', exact: true }).click();
@@ -1752,7 +1783,9 @@ test('ontology-imports', async ({ page, request }) => {
     }`,
   });
   expect(u.ok(), await u.text()).toBe(true);
+  const etag = async () => (await request.get('/$/ontology/uni/imports')).headers()['etag'] ?? '';
   const m = await request.patch('/$/ontology/uni/imports', {
+    headers: { 'If-Match': await etag() },
     data: { set: { 'http://example.org/people': 'http://example.org/people-v2' } },
   });
   expect(m.ok(), await m.text()).toBe(true);
@@ -1767,6 +1800,7 @@ test('ontology-imports', async ({ page, request }) => {
   await expect(page.getByLabel('Imports closure').getByText('cycle')).toHaveCount(2);
   await shoot(page, 'ontology-imports');
   await request.patch('/$/ontology/uni/imports', {
+    headers: { 'If-Match': await etag() },
     data: { remove: ['http://example.org/people', 'http://imports.mock/units.ttl'] },
   });
   await request.delete(`/$/branches/uni/${branch}?force=true`);

@@ -40,12 +40,13 @@ test.afterAll(async ({ request }) => {
 
 test.use({ viewport: { width: 1600, height: 880 }, reducedMotion: 'reduce' });
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, colorScheme }) => {
+  const theme = colorScheme === 'light' ? 'light' : 'dark';
   await page.addInitScript(seedLayout);
-  await page.addInitScript(() => {
-    localStorage.setItem('sparkles.theme', 'dark');
+  await page.addInitScript((t) => {
+    localStorage.setItem('sparkles.theme', t);
     localStorage.setItem('sparkles.dataset', 'campus');
-  });
+  }, theme);
   await page.goto(`/ui/explore?ds=campus&iri=${encodeURIComponent(course)}`);
   await expect(page.getByTestId('graph-counts')).toContainText('6 nodes, 5 edges', {
     timeout: 30_000,
