@@ -24,8 +24,8 @@ impl Snapshot {
     }
 
     /// [`contains_all`](Self::contains_all), calling `check` before each block is read and
-    /// at least once for every 1024 quads looked up. An error of `check` ends the call and is
-    /// returned. The sort of the batch is not interrupted.
+    /// at least once for every 1024 quads given, known or not. An error of `check` ends
+    /// the call and is returned. The sort of the batch is not interrupted.
     pub fn contains_all_checked(
         &self,
         quads: &[Option<[Id; 4]>],
@@ -46,7 +46,13 @@ impl Snapshot {
         let held = held.saturating_add(quads.len() as u64);
         limit.check(held)?;
         let mut found = vec![false; quads.len()];
-        let known = quads.iter().flatten().count();
+        // Each pass checks at the stride of the input, so a long run of unknown quads is
+        // stopped as one of known quads is.
+        let mut known = 0;
+        for run in quads.chunks(PROBE_CHECK_STRIDE) {
+            limit.check(held)?;
+            known += run.iter().flatten().count();
+        }
         let spo = Perm::Spo.index();
         let (ins, del) = (&self.delta.ins[spo], &self.delta.del[spo]);
         let base = self.perm(Perm::Spo);
@@ -58,13 +64,15 @@ impl Snapshot {
                 .map(|n| Some(n != 0)),
             _ => Ok(None),
         };
-        let known_quads = quads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, quad)| quad.as_ref().map(|quad| (i, quad)));
 
         if known < SORT_FROM {
-            for (i, quad) in known_quads {
+            for (i, quad) in quads.iter().enumerate() {
+                if i.is_multiple_of(PROBE_CHECK_STRIDE) {
+                    limit.check(held)?;
+                }
+                let Some(quad) = quad else {
+                    continue;
+                };
                 let key = Perm::Spo.to_key(quad);
                 found[i] = match derived(quad, key, held)? {
                     Some(there) => there,
@@ -79,10 +87,13 @@ impl Snapshot {
         let held = held.saturating_add((known * size_of::<KeyProbe>()) as u64);
         limit.check(held)?;
         let mut probes: Vec<KeyProbe> = Vec::with_capacity(known);
-        for (n, (i, quad)) in known_quads.enumerate() {
-            if n.is_multiple_of(PROBE_CHECK_STRIDE) {
+        for (i, quad) in quads.iter().enumerate() {
+            if i.is_multiple_of(PROBE_CHECK_STRIDE) {
                 limit.check(held)?;
             }
+            let Some(quad) = quad else {
+                continue;
+            };
             let key = Perm::Spo.to_key(quad);
             match derived(quad, key, held)? {
                 Some(there) => found[i] = there,
@@ -279,6 +290,28 @@ mod tests {
         check(&after);
         // the earlier snapshot still answers from its own state
         check(&before);
+
+        // half of the deleted base quads put back, which takes their deletions out of the
+        // delta and leaves the base to answer for them
+        write(&store, |s, _, o, g| {
+            (g != "urn:h" && o % 2 == 0 && s % 6 == 0).then_some(true)
+        });
+        let restored = store.snapshot();
+        assert!(restored.delta.deletes() > 0);
+        assert!(restored.delta.deletes() < after.delta.deletes());
+        assert_eq!(restored.delta.inserts(), after.delta.inserts());
+        let [s, p] = ["urn:s0", "urn:p0"].map(|iri| restored.lookup_iri(iri).unwrap());
+        let batch: Batch = (0..10)
+            .rev()
+            .flat_map(|o| [Some([s, p, Id::from_i64(2 * o).unwrap(), Id::DEFAULT_GRAPH]); 2])
+            .collect();
+        assert!(batch.len() >= SORT_FROM);
+        for (snap, there) in [(&before, true), (&after, false), (&restored, true)] {
+            assert_eq!(snap.contains_all(&batch).unwrap(), [there; 20]);
+            assert_eq!(one_by_one(snap, &batch), [there; 20]);
+        }
+        check(&restored);
+        check(&after);
     }
 
     #[test]
@@ -315,6 +348,40 @@ mod tests {
         assert_eq!(snap.contains_all(&batch).unwrap(), expected);
         for few in batch.chunks(SORT_FROM - 1) {
             assert_eq!(snap.contains_all(few).unwrap(), one_by_one(&snap, few));
+        }
+    }
+
+    /// Quads with unknown terms are looked up nowhere, and a batch of them still checks at
+    /// the stride of the input, in the passes before and after the threshold is applied.
+    #[test]
+    fn a_batch_of_unknown_quads_stops_at_its_check() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let stop_at = |batch: &[Option<[Id; 4]>], stop: usize| {
+            let calls = Cell::new(0);
+            let answer = snap.contains_all_checked(batch, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == stop {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            (answer, calls.get())
+        };
+        let unknown: Batch = vec![None; 4096];
+        let (answer, calls) = stop_at(&unknown, 2);
+        assert!(matches!(answer, Err(Error::Cancelled)));
+        assert_eq!(calls, 2);
+
+        // the same number of unknown quads after enough known ones to be sorted
+        let mut mixed = vec![Some([Id::DEFAULT_GRAPH; 4]); SORT_FROM];
+        mixed.extend(&unknown);
+        for batch in [&unknown, &mixed] {
+            let (answer, calls) = stop_at(batch, usize::MAX);
+            assert_eq!(answer.unwrap(), vec![false; batch.len()]);
+            // once to start, and at the stride in the count and in the pass after it
+            assert!(calls > 2 * (batch.len() / PROBE_CHECK_STRIDE), "{calls}");
         }
     }
 

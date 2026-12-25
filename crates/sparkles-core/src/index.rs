@@ -4046,9 +4046,35 @@ mod tests {
         let few: Vec<Key> = (0..100).map(row).collect();
         assert_eq!(answer(&cache, &few), [true; 100]);
         assert_eq!((cache.hits(), cache.misses()), (0, 4));
+        // how many of the first block's columns the cache holds whole
+        let whole = |cache: &BlockCache| {
+            (0..4)
+                .filter(|c| cache.holds_whole(&idx, 0, 1u8 << *c))
+                .count()
+        };
+        assert_eq!(whole(&cache), 0);
 
         assert!(answer(&cache, &[]).is_empty());
         assert_eq!((cache.hits(), cache.misses()), (0, 4));
+
+        // cold, with a key in a quarter of the block's segments: those segments alone
+        let segments = idx.segs.count(0);
+        assert_eq!(segments % SPARSE_SEGMENTS_DIV, 0);
+        let quarter = segments / SPARSE_SEGMENTS_DIV;
+        let firsts: Vec<Key> = (0..=quarter).map(|s| idx.segs.first_key(0, s)).collect();
+        let cache = BlockCache::new(64 << 20);
+        assert_eq!(answer(&cache, &firsts[..quarter]), vec![true; quarter]);
+        assert_eq!((cache.hits(), cache.misses()), (0, 4 * quarter as u64));
+        assert_eq!(whole(&cache), 0);
+        for s in 0..segments {
+            assert_eq!(cache.has_segment(&idx, 0, s, ALL_COLS), s < quarter, "{s}");
+        }
+
+        // cold, with a key in one segment more: the four columns whole
+        let cache = BlockCache::new(64 << 20);
+        assert_eq!(answer(&cache, &firsts), vec![true; quarter + 1]);
+        assert_eq!((cache.hits(), cache.misses()), (0, 4));
+        assert_eq!(whole(&cache), 4);
     }
 
     /// The same sorted keys written segmented, as every generation is, and in the
