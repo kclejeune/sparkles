@@ -20,7 +20,7 @@ do not predict production latency.
 
 ![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest plotted median on all 28 plotted queries.](benchmarks/synthetic/figures/10.5m-warm.svg)
 
-- Sparkles holds the lowest plotted median on all 28 queries (27 of 28 warm means in the
+- On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 queries (27 of 28 warm means in the
   recovered table), ahead of QLever on all 28 (median 3.8×), Fuseki on all 28 completed
   queries and Oxigraph with 26 wins and 2 ties (median 100×).
 - Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and ties
@@ -53,18 +53,18 @@ ELK 0.6.0, Konclude 0.7.0-1138, HermiT 1.4.5.519, Nemo 0.10.1 and Ontop 5.5.0 fo
 - Synthetic (Forge, 1.05M and 10.5M): 16-client `star-join` reaches 1,205 and 239 q/s
   versus 475 and 90 q/s for QLever; 13 of 28 warm means at 10.5M exceed 10 ms
   ([methodology](benchmarks/synthetic/README.md), [results](benchmarks/synthetic/RESULTS.md)).
-- WatDiv (Forge, 10.97M, 20 templates): 4.63 ms geometric mean versus 6.97 ms for Fluree
+- WatDiv e-commerce join shapes (Forge, 10.97M, 20 templates): 4.63 ms geometric mean versus 6.97 ms for Fluree
   and 13.6 ms for Fuseki, leading 19 templates and tying Fluree on `S7`
   ([methodology](benchmarks/watdiv/README.md), [results](benchmarks/watdiv/RESULTS.md#watdiv)).
-- SP²Bench (Forge, 10M, 12 GiB cap): completes all 17 queries within 600 s (`q5a` in
+- SP²Bench bibliographic joins (Forge, 10M, 12 GiB cap): completes all 17 queries within 600 s (`q5a` in
   3.95 s where all peers time out), using a 4 GiB response cap for `q4` and tying Oxigraph
   on `q12b` ([methodology](benchmarks/sp2bench/README.md),
   [results](benchmarks/sp2bench/RESULTS.md)).
-- DBpedia (Forge, 50M and 1.24B lines): 1.01B distinct triples run under a 14 GiB cap at
+- DBpedia Wikipedia graph (Forge, 50M and 1.24B lines): 1.01B distinct triples run under a 14 GiB cap at
   1,517 q/s on `entity-facts-1` versus 1,064 q/s for QLever; QLever leads cold
   `outlink-classes-2` (34.9 vs 43.8 ms) and ties `people-no-birthdate`
   ([methodology](benchmarks/dbpedia/README.md), [results](benchmarks/dbpedia/RESULTS.md)).
-- BSBM (Forge, 10M): lowest median on every ranked Explore and BI template; BI `q4` ties
+- BSBM e-commerce Explore and BI (Forge, 10M): lowest median on every ranked Explore and BI template; BI `q4` ties
   Fluree within 10%, and no engine completed a qualified BI driver run
   ([methodology](benchmarks/bsbm/README.md), [results](benchmarks/bsbm/RESULTS.md)).
 
@@ -85,15 +85,15 @@ ELK 0.6.0, Konclude 0.7.0-1138, HermiT 1.4.5.519, Nemo 0.10.1 and Ontop 5.5.0 fo
 
 ### Reasoning and ontology classification
 
-- OWL 2 EL (Forge): 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and
+- OWL 2 EL hierarchy classification (Forge): 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and
   393 ms on ChEBI lite (ELK 2,591 ms), with all 298 ORE 2015 EL ontologies finishing in
   73.84 s at 4 threads; ELK remains faster on large structural removals
   ([methodology](benchmarks/el-classification/README.md), [EL report](benchmarks/owl-el.md)).
-- OWL 2 DL (Forge, 4T, 120 s and 10 GiB caps): all 591 ORE 2015 DL ontologies finish in
+- OWL 2 DL full-profile classification (Forge, 4T, 120 s and 10 GiB caps): all 591 ORE 2015 DL ontologies finish in
   292.37 s (zero timeouts or OOMs), beating Konclude 0.7.0-1138 across 580 common strict
   files at 184.26 versus 904.27 s (552/580 wins); 1 of 580 lacks a carried-over oracle entry
   ([methodology](benchmarks/el-classification/README.md), [DL report](benchmarks/owl-dl.md)).
-- OWL 2 RL and QL (Forge): LUBM(100) RL closure finishes in 21.08 s at 20T versus 305.34 s
+- OWL 2 RL materialization and QL rewriting (Forge): LUBM(100) RL closure finishes in 21.08 s at 20T versus 305.34 s
   total for single-threaded Nemo 0.10.1, and QL rewriting beats Ontop 5.5.0 on verified
   LUBM (14/14, 25.58× geomean) and NPD (26/31 exact bags, 71.35× geomean); OWL2Bench `q20`
   is excluded for extra reflexive rows ([methodology](benchmarks/reasoning/README.md),
@@ -122,7 +122,7 @@ ELK 0.6.0, Konclude 0.7.0-1138, HermiT 1.4.5.519, Nemo 0.10.1 and Ontop 5.5.0 fo
   aggregations over TDB2, TIM, `pyoxigraph`, `rdflib`, Oxigraph JS and Comunica, while direct
   in-runtime calls win tiny lookups ([methodology](benchmarks/bindings/README.md),
   [results](benchmarks/bindings/RESULTS.md)).
-- Ask on DBpedia (development laptop, DBpedia 2022.12.01): on 150 unseen QALD-9-plus
+- Ask natural-language-to-SPARQL on DBpedia (development laptop, DBpedia 2022.12.01): on 150 unseen QALD-9-plus
   questions, strict accuracy reaches 63% for Haiku 5.5 ($0.0032/correct), 71% for GPT-6
   Luna ($0.0029) and 75% for GPT-6.1 Sol ($0.0437); timings reflect a shared laptop
   ([methodology](benchmarks/natural-language/README.md),

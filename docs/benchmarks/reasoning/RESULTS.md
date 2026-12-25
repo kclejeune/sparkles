@@ -8,7 +8,7 @@ description: OWL 2 QL query answers and OWL 2 RL materialization on LUBM and OWL
 
 ## Comparison summary
 
-All five engines returned the same answers to 14 queries over the materialized
+LUBM (Lehigh University Benchmark) and OWL2Bench test reasoning over synthetic university graphs, while NPD tests query rewriting over oil-and-gas schemas. All five engines returned the same answers to 14 queries over the materialized
 LUBM graph. The separate [Nemo comparison](#against-nemo) measures materialization
 time and memory on LUBM and OWL2Bench.
 
@@ -283,14 +283,14 @@ the [128-vertex](records/closure-1753/n-128.jsonl) and
 
 | Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
 |---:|---|---:|---:|---:|---|
-| 128 | Cycle | **3.529** | 3.748 | 1.0111 | 0.9823–1.0509 |
-| 128 | Chord | **3.472** | 3.600 | 1.0008 | 0.9629–1.0669 |
-| 128 | Chain | **2.240** | 2.274 | 1.0154 | 0.9829–1.0430 |
-| 128 | Mixed | **2.451** | 2.478 | **0.9885** | 0.9741–1.0373 |
+| 128 | Cycle | 3.529 | 3.748 | 1.0111 | 0.9823–1.0509 |
+| 128 | Chord | 3.472 | 3.600 | 1.0008 | 0.9629–1.0669 |
+| 128 | Chain | 2.240 | 2.274 | 1.0154 | 0.9829–1.0430 |
+| 128 | Mixed | 2.451 | 2.478 | 0.9885 | 0.9741–1.0373 |
 | 1,024 | Cycle | **89.590** | 91.530 | 1.0261 | 1.0023–1.0456 |
 | 1,024 | Chord | **90.259** | 91.338 | 1.0111 | 1.0002–1.0258 |
 | 1,024 | Chain | 46.559 | **45.400** | **0.9733** | 0.9524–0.9884 |
-| 1,024 | Mixed | 51.377 | **51.233** | 1.0001 | 0.9790–1.0293 |
+| 1,024 | Mixed | 51.377 | 51.233 | 1.0001 | 0.9790–1.0293 |
 
 The shortcut slowed its target cycle by 2.6% at 1,024 vertices. Finding one
 component takes little work compared with emitting 1,047,552 derived facts.
@@ -307,14 +307,14 @@ the [source hashes](records/closure-1753-d359588bd/sources.txt) and
 
 | Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
 |---:|---|---:|---:|---:|---|
-| 128 | Cycle | 3.755 | **3.708** | **0.9939** | 0.9167–1.0310 |
-| 128 | Chord | **3.768** | 3.792 | **0.9887** | 0.9464–1.0552 |
+| 128 | Cycle | 3.755 | 3.708 | 0.9939 | 0.9167–1.0310 |
+| 128 | Chord | 3.768 | 3.792 | 0.9887 | 0.9464–1.0552 |
 | 128 | Chain | 2.388 | **2.220** | **0.9319** | 0.9121–0.9460 |
 | 128 | Mixed | 2.508 | **2.445** | **0.9729** | 0.9613–0.9990 |
-| 1,024 | Cycle | **95.429** | 96.637 | 1.0209 | 0.9988–1.0380 |
-| 1,024 | Chord | **95.309** | 97.004 | 1.0143 | 0.9954–1.0317 |
+| 1,024 | Cycle | 95.429 | 96.637 | 1.0209 | 0.9988–1.0380 |
+| 1,024 | Chord | 95.309 | 97.004 | 1.0143 | 0.9954–1.0317 |
 | 1,024 | Chain | 49.809 | **45.449** | **0.9188** | 0.9001–0.9336 |
-| 1,024 | Mixed | 52.431 | **51.231** | **0.9816** | 0.9587–1.0098 |
+| 1,024 | Mixed | 52.431 | 51.231 | 0.9816 | 0.9587–1.0098 |
 
 Every `cycle` and `chord` 95% interval spans `1.0`, which is noise under the
 Intel comparison rule. Meanwhile `d359588bd` is 6.8% to 8.1% faster on `chain`

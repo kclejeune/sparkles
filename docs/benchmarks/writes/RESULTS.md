@@ -8,7 +8,7 @@ description: Published write and update results covering serial latency, group c
 
 ## Comparison summary
 
-On the 5,000 single-triple churn test, Sparkles sustains 778 and 935 durable commits/s against 809 and 744 for unsynced Oxigraph at 1.05M, and 681 and 684 against 715 at 10.5M. Under sixteen unpaced readers, Oxigraph commits roughly five times faster at 1.05M while dropping to 12 to 16 reads/s against Sparkles' 2,101 to 2,198 reads/s. The [focused serial assessment](#serial-writes-with-reader-work) predates write-through fences.
+Write benchmarks measure durable commit latency, multi-writer group-commit throughput, read/write interference under concurrency, compaction, backups and incremental view updates. On the 5,000 single-triple churn test, Sparkles sustains 778 and 935 durable commits/s against 809 and 744 for unsynced Oxigraph at 1.05M, and 681 and 684 against 715 at 10.5M. Under sixteen unpaced readers, Oxigraph commits roughly five times faster at 1.05M while dropping to 12 to 16 reads/s against Sparkles' 2,101 to 2,198 reads/s. The [focused serial assessment](#serial-writes-with-reader-work) predates write-through fences.
 
 ## Writes and updates
 
@@ -348,9 +348,9 @@ On 200,000 typed resources, `Diff::group_by_class` groups single-commit changes 
 
 | Changes | Diff | Grouping by class |
 |---:|---:|---:|
-| 1,000 | **0.68 ms** | 1.30 ms |
-| 10,000 | **5.35 ms** | 11.21 ms |
-| 100,000 | **78.63 ms** | 119.54 ms |
+| 1,000 | 0.68 ms | 1.30 ms |
+| 10,000 | 5.35 ms | 11.21 ms |
+| 100,000 | 78.63 ms | 119.54 ms |
 
 Grouping adds roughly 1.2 µs per change, scaling with diff size rather than store size.
 
@@ -397,8 +397,8 @@ With 0, 10 and 100 views across 2,000 commits, commit latency does not grow beca
 
 | Views | Commit median ms | Commit p99 ms | Commits per second | Catch-up after the last commit ms |
 |---:|---:|---:|---:|---:|
-| 0 | 0.324 | 1.908 | 1,609 | **0** |
-| 10 | **0.229** | **0.355** | **4,175** | 64 |
+| 0 | 0.324 | 1.908 | 1,609 | 0 |
+| 10 | 0.229 | 0.355 | 4,175 | 64 |
 | 100 | 0.230 | 0.370 | 4,128 | 5,352 |
 
 Views over RDFS-on-read or materialized inferences re-evaluate the full query on touching commits and skip unrelated commits in at most 0.053 ms (`inferred_pass_against_query`, medians of three runs on `forge` CPUs 0–11). A materialized class-count view skipped 166 of 200 commits and matched one-off query times on the 34 touching commits (3.8 vs 3.8 ms at 200k, 12.6 vs 12.5 ms at 1M).

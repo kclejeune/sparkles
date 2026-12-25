@@ -9,7 +9,7 @@ This is a [manual report](../README.md#evidence-and-generated-reports). Read the
 
 ## Engine features and overheads
 
-These sections measure single features of the engine, mostly with Sparkles alone.
+These microbenchmarks isolate internal Sparkles subsystems (optimizer switches, result serialization, cardinality estimation, vocabulary codecs, instruction counts and streaming W3C conformance) to attribute speed and memory costs.
 
 ### Query execution features
 
@@ -463,7 +463,7 @@ from 17 to 49 at 8,192 sets and that of `F4-2` from 9 to 58, and at 16,384 sets 
 `abtime.py` timed `main` without vs with correlation-aware estimates on quiet `forge`
 (bench lock; both builds from `wally`, no learned incremental reuse, four A,B,B,A rounds,
 12 pinned CPUs/threads, result cache off, 3 warm-ups and 20 timed requests). Ratios are
-geometric means of per-query server plan+exec medians. SELECT fingerprints agreed; graph
+geometric means of per-query server plan+exec medians. The change ran on stores it loaded itself. SELECT fingerprints agreed; graph
 output for the six BSBM Explore CONSTRUCT/DESCRIBE queries was not digested. Flagged
 synthetic and DBpedia queries reran in eight rounds ([Run environment](#run-environment)).
 

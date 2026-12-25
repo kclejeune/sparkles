@@ -4,7 +4,7 @@ description: Published OWL 2 DL classification results on the full 591-ontology 
 
 # OWL 2 DL classification
 
-Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds and module tableaux. All headline ORE 2015 DL comparisons below ran on the dedicated Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM) on Sparkles build `daed58f82` (Linux 7.3.3), compared against reused Konclude and HermiT measurements recorded on the same `forge` host (Linux 7.2.9).
+OWL 2 DL classification computes complete class hierarchies across expressive ontologies with disjunction, inverses and cardinality restrictions from the standard 591-ontology ORE 2015 DL corpus. Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds and module tableaux. All headline ORE 2015 DL comparisons below ran on the dedicated Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM) on Sparkles build `daed58f82` (Linux 7.3.3), compared against reused Konclude and HermiT measurements recorded on the same `forge` host (Linux 7.2.9).
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 

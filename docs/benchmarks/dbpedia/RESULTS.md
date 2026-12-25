@@ -8,7 +8,7 @@ description: Published Sparkles results on the 50M-triple slice and full English
 
 ## Comparison summary
 
-All five engines agreed on the 27 queries checked for content on the 50M slice.
+DBpedia extracts structured RDF facts from Wikipedia, testing real-world label searches, entity lookups, aggregations and datasets larger than RAM. All five engines agreed on the 27 queries checked for content on the 50M slice.
 On the full dataset, Fluree returned 165 groups for `births-by-decade` while
 Sparkles and QLever returned 171. The rankings exclude this disagreement
 and [two queries with different triple counts](#difference-in-count-all-and-predicate-counts).
@@ -168,13 +168,13 @@ warm queries while completing all 31 cold queries.
 | query (cold) | sparkles (ms) | qlever (ms) | fluree (ms) |
 |---|---:|---:|---:|
 | abstract-contains | **721.0** | 4296.2 | 4195.1 |
-| births-by-decade | **101.8** | 165.2 | 6108.5 |
+| births-by-decade | 101.8 | 165.2 | 6108.5 † |
 | category-people-1 | **118.6** | 224.0 | 2886.2 |
 | category-people-2 | **154.1** | 166.2 | 2172.0 |
 | category-tree | **368.9** | 2098.1 | 4559.3 |
 | class-counts | **6.4** | 177.8 | 9581.4 |
 | costar-birthplace | **146.6** | 183.0 | 4358.2 |
-| count-all | **5.5** | 4630.4 | 1273.3 |
+| count-all | 5.5 † | 4630.4 † | 1273.3 |
 | country-population | **31.6** | 45.6 | 4324.1 |
 | entity-facts-1 | **18.7** | 36.4 | 1312.2 |
 | entity-facts-2 | **25.0** | 40.4 | 837.6 |
@@ -193,7 +193,7 @@ warm queries while completing all 31 cold queries.
 | place-births-2 | **85.8** | 361.5 | 3956.5 |
 | place-union-1 | **34.3** | 220.3 | 1235.7 |
 | place-union-2 | **30.9** | 217.4 | 1244.6 |
-| predicate-counts | **32.0** | 5880.8 | 81502.3 |
+| predicate-counts | 32.0 † | 5880.8 † | 81502.3 |
 | redirect-target-1 | **21.9** | 45.9 | 1290.5 |
 | redirect-target-2 | **20.4** | 48.0 | 1276.7 |
 | sameas-subjects | **9.4** | 38.2 | 772.8 |

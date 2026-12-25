@@ -8,7 +8,7 @@ description: Published benchmark results for the Sparkles JVM, Python and Node.j
 
 ## Comparison summary
 
-The same 28 queries run through JVM, Python and Node.js bindings. The checks
+Language binding benchmarks measure in-process query, load and point-lookup latency including host-language boundary overhead across JVM (Jena), Python and Node.js clients on the same 28 synthetic queries. The checks
 compare returned values except for `export-500k`, which checks row counts only.
 
 ## Bindings

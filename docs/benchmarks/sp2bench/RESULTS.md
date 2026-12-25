@@ -10,7 +10,7 @@ description: Published Sparkles results on SP²Bench queries over generated bibl
 
 ### SP2Bench at 10M triples
 
-Sparkles completes all 17 SP²Bench queries at 10M triples under a 600 s request budget and
+SP²Bench evaluates DBLP-style bibliographic queries designed to stress OPTIONAL blocks, filters, unions, duplicates and multi-gigabyte join outputs. Sparkles completes all 17 SP²Bench queries at 10M triples under a 600 s request budget and
 12 GiB server cap, using a benchmark-only 4 GiB response cap (`--max-result-mb 4096`)
 for `q4`'s 1.82 GiB TSV answer rather than the 1 GiB default. Sparkles is the only engine
 completing `q5a` within 600 s. On `q12b`, Sparkles and Oxigraph tie within 10%.

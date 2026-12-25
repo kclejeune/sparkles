@@ -4,7 +4,7 @@ description: Published OWL 2 EL classification results on GO, ChEBI lite and ORE
 
 # OWL 2 EL classification
 
-Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation engine. Every comparison below ran on the quiet Intel `forge` benchmark host unless noted otherwise.
+OWL 2 EL classification computes the full subclass and equivalence hierarchy of ontologies written in the polynomial-time EL profile, using the Gene Ontology, ChEBI lite and the 298-ontology ORE 2015 EL corpus. Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation engine. Every comparison below ran on the quiet Intel `forge` benchmark host unless noted otherwise.
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 

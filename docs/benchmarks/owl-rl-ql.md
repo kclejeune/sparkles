@@ -4,7 +4,7 @@ description: Published OWL 2 RL materialization results against Nemo and OWL 2 Q
 
 # OWL 2 RL and QL
 
-Sparkles supports forward-chaining OWL 2 RL and RDFS materialization with incremental maintenance alongside query-time OWL 2 QL rewriting. All `forge` results below ran on the quiet Intel Core i5-13500 benchmark host (20 logical CPUs, 15.6 GiB RAM).
+This benchmark measures rule-based forward chaining (OWL 2 RL and RDFS) on university benchmarks (LUBM, OWL2Bench) and query-time ontology rewriting (OWL 2 QL) on LUBM, NPD and OWL2Bench. Sparkles supports forward-chaining OWL 2 RL and RDFS materialization with incremental maintenance alongside query-time OWL 2 QL rewriting. All `forge` results below ran on the quiet Intel Core i5-13500 benchmark host (20 logical CPUs, 15.6 GiB RAM).
 
 [Comparison methods](reference/README.md) · [Full reasoning report](reasoning/RESULTS.md) · [Methodology](reasoning/README.md)
 

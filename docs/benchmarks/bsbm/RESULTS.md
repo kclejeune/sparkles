@@ -8,7 +8,7 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 ## Comparison summary
 
-At 10M triples, Sparkles holds the lowest median across every ranked Explore and Business
+BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median across every ranked Explore and Business
 Intelligence (BI) template. Fluree's Explore and BI driver throughput stays unranked
 because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`,
 `q8` in BI). No engine completed a qualified BI driver run.

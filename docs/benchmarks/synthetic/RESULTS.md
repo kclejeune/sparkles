@@ -373,8 +373,10 @@ flags (0% short-query threshold) and 5 wall-time flags (`>= 0.3 ms`):
   `star-lookup`, `subquery-agg` (including `subquery-agg` 1.090 / +13.6 µs, `not-exists`
   1.012 / +3.2 µs).
 - 1T wall (2): `exists-join` (2.457 to 2.808 ms, 1.143; flat `execMs` 0.766 to 0.772 ms;
-  `base-eager` 2.795, `tip-default` 2.806) and `expr-agg-arg` (3.268 to 3.812 ms, 1.166;
-  flat `execMs` 1.926 to 1.934 ms; `base-eager` 3.397, `tip-default` 3.226).
+  `base-streaming` is the low outlier beside `base-eager` 2.795 and `tip-default` 2.806)
+  and `expr-agg-arg` (3.268 to 3.812 ms, 1.166; flat `execMs` 1.926 to 1.934 ms;
+  `tip-streaming` is the client-side outlier beside `base-eager` 3.397 and `tip-default`
+  3.226).
 - 12T wall (3): `count-all` (1.127), `subquery-agg` (1.080), `class-predicates` (1.067).
 
 All 10 sub-0.3 ms 1T queries are qualified below; the 10 12T exec cells and 3 12T wall
@@ -516,7 +518,7 @@ quads.
 
 | Revision | Runs | Throughput range (commits/s) | Median commits/s | p50 range (ms) | Median p50 (ms) | p99 range (ms) | Cold reopen quads |
 |---|---:|---|---:|---|---:|---|---:|
-| `55cfccef0` | 4 | 1,421.9–1,480.7 | **1,460.5** | 0.644–0.652 | **0.648** | 1.108–1.796 | 1,053,001 (run 1) |
+| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (run 1) |
 | `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (run 2) |
 
 Throughput and p50 latency ranges overlap across the two revisions, indicating

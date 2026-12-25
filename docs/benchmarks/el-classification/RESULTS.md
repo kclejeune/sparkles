@@ -6,6 +6,8 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 [Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Run environment and provenance](#run-environment-and-provenance)
 
+These suites measure ontology classification (computing every implied subclass and equivalence relation) across biomedical ontologies (Gene Ontology, ChEBI lite), the standard ORE 2015 EL and DL corpora, incremental edits and restart reloads.
+
 ## Result index
 
 - [Quiet forge ORE 2015 DL and EL corpus](#quiet-forge-ore-2015-dl-and-el-corpus)
@@ -360,13 +362,13 @@ Full logs are stored in the [DL agreement](runs/item-823-rooted-default/ore-dev-
 
 | File | Outside (`--no-rooted` to default) | `--no-rooted` 4t ms | Default 4t ms | HermiT 1.4.5.519 parity |
 |---|---:|---:|---:|---|
-| `ore_ont_10321` | 1 to 0 | **0.6** | 1.0 | Exact match, complete |
-| `ore_ont_10362` | 3 to 0 | **1.0** | 12.6 | Exact match, complete |
-| `ore_ont_5857` | 38 to 0 | **770.4** | 1,819.3 | Exact match, complete |
-| `ore_ont_9904` | 6 to 0 | **0.9** | 38.6 | Exact match, complete |
-| `ore_ont_15803` | 16 to 0 | **941.1** | 3,117.2 | Complete. HermiT timed out at 120 s on Boat. Taxonomy matched `--no-rooted`. |
-| `ore_ont_3250` | 19 to 15 | **0.5** | 118.5 | Sound partial (0 extra pairs) |
-| `ore_ont_10006` | 12 to 2 | **69.4** | 1,817.9 | Sound partial (byte-equal to unrooted) |
+| `ore_ont_10321` | 1 to 0 | 0.6 | 1.0 | Exact match, complete |
+| `ore_ont_10362` | 3 to 0 | 1.0 | 12.6 | Exact match, complete |
+| `ore_ont_5857` | 38 to 0 | 770.4 | 1,819.3 | Exact match, complete |
+| `ore_ont_9904` | 6 to 0 | 0.9 | 38.6 | Exact match, complete |
+| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete. HermiT timed out at 120 s on Boat. Taxonomy matched `--no-rooted`. |
+| `ore_ont_3250` | 19 to 15 | 0.5 | 118.5 | Sound partial (0 extra pairs) |
+| `ore_ont_10006` | 12 to 2 | 69.4 | 1,817.9 | Sound partial (byte-equal to unrooted) |
 
 Pinned P-core Atlas ABBA timing on EL inputs ([record](runs/item-823-rooted-default/intel-el-atlas-r3.json))
 found 7 of 10 configurations within noise and +0.67% to +0.72% on three single-thread ORE
@@ -374,16 +376,16 @@ files:
 
 | File | Threads | `--no-rooted` median ms | Default median ms | Paired median ratio | 95% bootstrap interval | Delta ms |
 |---|---:|---:|---:|---:|---|---:|
-| `go.ofn` | 1 | 308.35 | **307.60** | 0.9977x | `[0.9945, 1.0016]` | -0.74 |
-| `go.ofn` | 4 | 108.96 | **108.94** | 1.0004x | `[0.9950, 1.0040]` | -0.01 |
-| `chebi_lite.ofn` | 1 | 765.17 | **765.15** | 1.0002x | `[0.9978, 1.0051]` | -0.03 |
-| `chebi_lite.ofn` | 4 | 291.94 | **291.09** | 0.9980x | `[0.9937, 1.0051]` | -0.84 |
-| `ore_ont_15059.owl` | 1 | **1,016.05** | 1,016.69 | 1.0002x | `[0.9957, 1.0054]` | +0.64 |
+| `go.ofn` | 1 | 308.35 | 307.60 | 0.9977x | `[0.9945, 1.0016]` | -0.74 |
+| `go.ofn` | 4 | 108.96 | 108.94 | 1.0004x | `[0.9950, 1.0040]` | -0.01 |
+| `chebi_lite.ofn` | 1 | 765.17 | 765.15 | 1.0002x | `[0.9978, 1.0051]` | -0.03 |
+| `chebi_lite.ofn` | 4 | 291.94 | 291.09 | 0.9980x | `[0.9937, 1.0051]` | -0.84 |
+| `ore_ont_15059.owl` | 1 | 1,016.05 | 1,016.69 | 1.0002x | `[0.9957, 1.0054]` | +0.64 |
 | `ore_ont_1559.owl` | 1 | **926.80** | 931.26 | 1.0070x | `[1.0040, 1.0142]` | +4.46 |
-| `ore_ont_3836.owl` | 1 | **465.88** | 468.97 | 1.0053x | `[0.9874, 1.0075]` | +3.09 |
+| `ore_ont_3836.owl` | 1 | 465.88 | 468.97 | 1.0053x | `[0.9874, 1.0075]` | +3.09 |
 | `ore_ont_3524.owl` | 1 | **535.41** | 538.95 | 1.0067x | `[1.0048, 1.0120]` | +3.54 |
 | `ore_ont_13482.owl` | 1 | **909.40** | 916.77 | 1.0072x | `[1.0045, 1.0099]` | +7.37 |
-| `ore_ont_868.owl` | 1 | **1,459.28** | 1,460.31 | 1.0011x | `[0.9990, 1.0021]` | +1.02 |
+| `ore_ont_868.owl` | 1 | 1,459.28 | 1,460.31 | 1.0011x | `[0.9990, 1.0021]` | +1.02 |
 
 ## Per-holder witness inequalities beside counted loops
 
@@ -396,8 +398,8 @@ unsound subsumptions:
 | Counting, 1T | **440** | **604** | **532** | 2 |
 | Counting, 4T | **440** | **604** | **532** | 2 |
 | Counting eager, 4T | **440** | **604** | **532** | 2 |
-| Counting, no number order, 1T | 438 | 604 | 545 | 4 |
-| Counting, no number order, 4T | 438 | 604 | 545 | 4 |
+| Counting, no number order, 1T | 438 | **604** | 545 | 4 |
+| Counting, no number order, 4T | 438 | **604** | 545 | 4 |
 
 ## Counting by default on ORE 2015 DL development files
 

@@ -8,7 +8,7 @@ description: Published bulk loading, compressed input, validation and compaction
 
 ## Loading and index builds
 
-Sparkles builds all index permutations in one parallel pass over 64M-quad chunks without
+Loading benchmarks measure wall time, peak RAM and disk size to parse RDF files into queryable indexes, compressed inputs, secondary indexes and mapped tabular datasets. Sparkles builds all index permutations in one parallel pass over 64M-quad chunks without
 re-reading input files.
 
 ### Bulk loading
@@ -132,7 +132,7 @@ Shared-Atlas medians (3 rounds, approximate, 1M rows to 4M triples,
 |---|---:|---:|
 | `sparkles csv convert`, the default CSV mapping | 2.81 s | **39 MB** |
 | `sparkles map run`, the YARRRML mapping | **1.61 s** | 41 MB |
-| `sparkles load`, the default CSV mapping | 4.12 s | 830 MB |
+| `sparkles load`, the default CSV mapping | 4.12 s | **830 MB** |
 | `sparkles load --mapping`, the YARRRML mapping | **2.88 s** | 834 MB |
 
 A 10M-row, 227 MB Parquet file mapped to 20M triples in 11.6 s at 46 MB peak memory.

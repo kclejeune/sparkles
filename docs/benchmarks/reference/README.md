@@ -28,7 +28,7 @@ exception (such as memory caps for full DBpedia, separate hosts or model evaluat
 | Storage | `fstrim` runs before each timed batch. Runs before 2026-10-23 relied on weekly trim. |
 | Page cache | Warm OS page cache except cold runs, which restart the server and evict engine files via `posix_fadvise`. |
 | Query latency | Hyperfine 1.20 times SPARQL HTTP POSTs (TSV, mean ± σ ms, 10 runs after 2 warm-ups, ~3.5 ms `curl` overhead). |
-| Serialization | SELECT timers request TSV. Fluree returns unquoted TSV while typed checks use JSON, so Fluree ratios are native endpoint times. |
+| Serialization | SELECT timers request TSV. Fluree returns unquoted TSV while typed checks use JSON, so Fluree latencies are native endpoint times, not format-matched ratios. |
 | Update latency | Untimed `DELETE DATA` precedes single-triple `INSERT DATA` into a named graph; ASK verifies state before and after. |
 | Throughput and memory | Sixteen unpinned `curl` clients send 160 `star-join` requests. Peak RSS during the run and RSS 2 s later are recorded. |
 | Ranking | Differences within 10% count as ties. Reference tables omit significance tests and confidence intervals. |
@@ -68,21 +68,21 @@ Reports count these verified failures as engine results rather than omitting the
 
 ### Coverage limits
 
-- Scale: English DBpedia (1.24B lines, 28.7 GiB index under a 14 GiB cap) is the only
-  dataset exceeding RAM.
-- Compression: QLever targets 10⁹–10¹¹ triples where FSST and IRI encoding dominate;
-  Sparkles' FSST runs stop at DBpedia 50M.
-- Memory overflow: cursor sorts, groupings, DISTINCT and joins spill when enabled; eager
-  state above its budget fails.
-- Standard suites and scales: BSBM BI driver cells lack qualified peer runs; 100M BSBM,
-  100M SP²Bench and LUBM(1000) lack peer query comparisons. OWL2Bench covers QL vs Ontop
-  5.5.0 and RL vs Nemo 0.10.1.
-- Workload gaps: the 28 synthetic queries use a regular graph; LDBC, WatDiv stress and
-  Wikidata logs lack harnesses. Multi-hour writes ran only at smoke scale.
-- Unranked features: GeoSPARQL and on-demand RL/RDFS have no peer comparisons; all
-  published runs disable result caches.
-- Hardware: most reference runs use Intel Core i5-13500 (`forge` and `atlas`); cloud,
-  Boat and laptop runs are labeled separately.
+- English DBpedia (1.24B lines, 28.7 GiB index under a 14 GiB cap) is the only dataset
+  exceeding RAM.
+- QLever targets 10⁹–10¹¹ triples where FSST and IRI encoding dominate; Sparkles' FSST
+  runs stop at DBpedia 50M.
+- Cursor sorts, groupings, DISTINCT and joins spill when enabled; eager state above its
+  budget fails.
+- BSBM BI driver cells lack qualified peer runs, and 100M BSBM, 100M SP²Bench and
+  LUBM(1000) lack peer query comparisons. OWL2Bench covers QL vs Ontop 5.5.0 and RL vs
+  Nemo 0.10.1.
+- The 28 synthetic queries use a regular graph; LDBC, WatDiv stress and Wikidata logs
+  lack harnesses, and multi-hour writes ran only at smoke scale.
+- GeoSPARQL and on-demand RL/RDFS have no peer comparisons, and all published runs
+  disable result caches.
+- Most reference runs use Intel Core i5-13500 (`forge` and `atlas`); cloud, Boat and
+  laptop runs are labeled separately.
 
 ### Reproducing
 

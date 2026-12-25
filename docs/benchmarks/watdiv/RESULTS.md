@@ -8,7 +8,7 @@ description: Published Sparkles results on WatDiv query templates and instances 
 
 ## Comparison summary
 
-Across 20 templates (88 instances) at 10.97M triples, Sparkles holds the lowest displayed
+WatDiv (Waterloo SPARQL Diversity Test) measures how engines handle diverse e-commerce SPARQL shapes across linear, star, snowflake and complex joins. Across 20 templates (88 instances) at 10.97M triples, Sparkles holds the lowest displayed
 mean on 19 templates and ties Fluree on `S7` within the [10% tie rule](../../BENCHMARKS.md#reading-the-comparisons).
 A [paired rerun](#l1-l3-and-s7-rerun) on `L1`, `L3` and `S7` gave Sparkles the lower
 geometric mean on all three in every round.

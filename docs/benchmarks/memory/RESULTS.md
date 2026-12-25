@@ -8,7 +8,7 @@ description: Published memory and disk measurements for Sparkles across index, c
 
 ## Memory and disk
 
-Sparkles trades resident memory (decoded-block cache, eager execution and mimalloc) for
+Memory benchmarks measure server RAM, on-disk index sizes, decoded-block cache sizing, streaming versus eager execution, external disk spill and compression codecs. Sparkles trades resident memory (decoded-block cache, eager execution and mimalloc) for
 query speed, using more RAM than QLever and less than Jena and Oxigraph on most reference runs. Result
 caching (`--result-cache-mb`, 256 MiB default shared across datasets, 64 MiB in `small`)
 was off throughout. See [Run environment](#run-environment) for revisions and records.

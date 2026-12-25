@@ -8,7 +8,7 @@ description: Published spatial query and GeoSPARQL compliance results for Sparkl
 
 ## Spatial queries
 
-Sparkles-only means ± σ in ms (`scripts/bench-geo.sh`, identical coordinate-normalized
+Spatial benchmarks measure how R-tree indexing speeds up GeoSPARQL containment, distance, nearest-neighbor and polygon queries, plus conformance against the 206-query GeoSPARQL 1.0 suite. Sparkles-only means ± σ in ms (`scripts/bench-geo.sh`, identical coordinate-normalized
 answers with index on and off, index builds in 0.54 s at 13.8 MiB). No peer engine is
 measured.
 

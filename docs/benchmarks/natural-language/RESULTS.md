@@ -8,7 +8,7 @@ description: Published natural-language question answering results with stated d
 
 ## Natural-language questions
 
-Evaluations run `sparkles ask` and GraphRAG global answering through a local cost-capped proxy ([Methodology](README.md)). Shared hosts (development laptop, `stanley`, `wally`) make wall times contextual only.
+Natural-language benchmarks test translating English questions into executable SPARQL queries (QALD-9-plus and Text2SPARQL'25 over DBpedia, plus eight domain RDF packs) and answering whole-graph summary questions via GraphRAG. Evaluations run `sparkles ask` and GraphRAG global answering through a local cost-capped proxy ([Methodology](README.md)). Shared hosts (development laptop, `stanley`, `wally`) make wall times contextual only.
 
 Initial baselines used local data on a shared laptop (Ask: 2026-10-31 to 2026-11-01, commit `7b3b6df5`, Claude Haiku/Sonnet/Opus 5.5, medium effort, 200k context, $39.22 under a $45 cap; GraphRAG: 2026-10-24, commit `847d8d0b`, Sonnet 5.5 with Opus 5.5 judge, $11.25). Later sections state their own host, build and budget.
 
@@ -87,12 +87,11 @@ Guarded scores matched strict scores in every run. Exploration (redrafting once 
 
 Anthropic and OpenAI runs enabled exploration only, with OpenAI repeating the first draft message to reuse prompt caching. The primary held-out benchmark is 150 uninspected QALD-9-plus training questions, while QALD test and db25 act as regression checks. Guarded uses `rdf-term-set-projected-guarded-lenient-v3` over valid gold items. Opus answered unseen in three 50-question blocks to fit per-block cost admission.
 
-Measurement context:
-
-- Date and host: 2026-11-01 and 2026-11-02 on a shared development laptop (binaries built on `atlas`).
-- Builds: Anthropic `dfc799dc` and OpenAI `3a138901`.
-- Settings: medium effort, 200,000-token context, answered clarifications and six concurrent questions.
-- Cost: $51.72 Anthropic and $33.95 OpenAI total campaign spend, including omitted runs.
+These runs executed on 2026-11-01 and 2026-11-02 on a shared development laptop
+(binaries built on `atlas`), using Anthropic `dfc799dc` and OpenAI `3a138901` with medium
+effort, a 200,000-token context, answered clarifications and six concurrent questions.
+Total campaign spend was $51.72 for Anthropic and $33.95 for OpenAI, including omitted
+runs.
 
 Gemini 4 Hydrogen and Neon ran on `stanley` through Google AI Studio's OpenAI-compatible endpoint against a reloaded format-2 DBpedia store with matching quad, vocabulary and text counts, identical settings and a 16,384-token completion cap (see [Run environment](#run-environment)). On unseen, Neon hit 13 provider timeouts and one Ask deadline (counted wrong). The Gemini ledger settled $28.52 of its $40 cap (including $2.23 held for five timed-out Neon requests), leaving insufficient budget headroom to admit Neon's QALD and db25 blocks.
 
@@ -252,10 +251,10 @@ A multi-provider GraphRAG sweep on `wally` (Sparkles binary SHA-256 `e50d361d3d1
 | Build and answer model | Judge model | vs Local (C / D / E / Dir) | vs BM25 (C / D / E / Dir) | vs Coarse (C / D / E / Dir) | Order agreement | Median fine latency | Status and spend |
 |---|---|---|---|---|---|---|---|
 | GPT-6.2 Sol | GPT-6.1 Terra | 0.85 / 0.86 / 0.83 / 0.68 | 0.93 / 0.92 / 0.90 / 0.83 | 0.78 / 0.57 / 0.66 / 0.67 | 655/720 (91.0%) | 17.5 s | Complete ($4.79) |
-| GPT-6.1 Terra | GPT-6.2 Sol | 0.78 / 0.93 / 0.80 / 0.63 | 0.92 / 0.90 / 0.88 / 0.81 | 0.67 / 0.63 / 0.65 / 0.63 | **670/720 (93.1%)** | **13.7 s** | Verdicts complete (**$2.67**) |
+| GPT-6.1 Terra | GPT-6.2 Sol | 0.78 / 0.93 / 0.80 / 0.63 | 0.92 / 0.90 / 0.88 / 0.81 | 0.67 / 0.63 / 0.65 / 0.63 | 670/720 (93.1%) | **13.7 s** | Verdicts complete ($2.67) |
 | Claude Opus 5.6 | Claude Sonnet 5.6 | 0.93 / 0.97 / 0.92 / 0.66 | 0.95 / 0.97 / 0.97 / 0.92 | 0.74 / 0.59 / 0.75 / 0.67 | 654/720 (90.8%) | 25.0 s | Verdicts complete ($14.42) |
 
-Columns abbreviate comprehensiveness (C), diversity (D), empowerment (E) and directness (Dir). Win rates use different judge models per row, so only judge-independent metrics (order agreement, fine latency and spend) are bolded. Point estimates favour fine-level global answers over local Ask, BM25 and coarse-level summaries on every criterion. GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (`0.308` to `0.575`) includes `0.5`, and the partial GPT-6.1 Terra and Claude Opus 5.6 records carry no bootstrap intervals. Local Ask win rates reflect a confounder: local Ask answered only 12/30 global questions for GPT-6.1 Terra and 15/30 for Claude Opus 5.6, with the remaining responses sent to the judge as clarification prompts or unanswerable replies, and the archived GPT-6.2 Sol record retains no local outcome breakdown.
+Columns abbreviate comprehensiveness (C), diversity (D), empowerment (E) and directness (Dir). Win rates and order agreement depend on each row's judge model, and spend covers different completed phases, so only median fine latency is bolded as comparable across rows. Point estimates favour fine-level global answers over local Ask, BM25 and coarse-level summaries on every criterion. GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (`0.308` to `0.575`) includes `0.5`, and the partial GPT-6.1 Terra and Claude Opus 5.6 records carry no bootstrap intervals. Local Ask win rates reflect a confounder: local Ask answered only 12/30 global questions for GPT-6.1 Terra and 15/30 for Claude Opus 5.6, with the remaining responses sent to the judge as clarification prompts or unanswerable replies, and the archived GPT-6.2 Sol record retains no local outcome breakdown.
 
 GPT-6.2 Sol completed every evaluation phase (`complete: true`):
 
