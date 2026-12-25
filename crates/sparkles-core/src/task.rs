@@ -16,9 +16,11 @@
 //! source.
 
 mod load;
+mod names;
 
 pub use load::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count};
 pub(crate) use load::{LoadInput, LoadTracker};
+pub use names::{display_name, printable_name};
 
 use crate::error::{Error, Result};
 use std::sync::Arc;

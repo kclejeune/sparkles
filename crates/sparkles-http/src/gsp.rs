@@ -1,6 +1,7 @@
 //! Graph Store Protocol (GSP) and multipart/raw upload handlers.
 
 use super::*;
+use sparkles::task::display_name;
 
 /// Report of a write: its operation and the quads it changed.
 pub(super) fn write_report(op: Op, quads: u64) -> RequestReport {
@@ -1139,28 +1140,33 @@ pub(super) async fn upload(
         let tables = tabular::convert(&mut files, &mappings, &params, &cx)?;
         let sources = files
             .iter()
-            .map(|p| {
-                Source::from_path(p, g.clone()).map(|mut s| {
-                    if given.as_ref().is_some_and(|given| !given.contains(p)) {
-                        s.stored_nodes = Some(sparkles::tabular::template::lookup_id);
-                    }
-                    if let Some((name, base)) = bases.remove(p) {
-                        s.name = name;
-                        s.base = Some(base);
-                    } else {
-                        // a table that was converted, or a plain body
-                        s.name = tabular::client_name(p);
-                    }
-                    if let Some(format) = plain_format {
-                        s.format = format.into();
-                    }
-                    // an upload aimed at one graph is a graph, as a Graph Store write is
-                    s.triples_only = g.is_some();
-                    s.max_decompressed = st.limits.max_decompressed_bytes;
-                    s
-                })
+            .map(|p| -> sparkles::Result<Source> {
+                let (name, base) = match bases.remove(p) {
+                    Some((name, base)) => (name, Some(base)),
+                    // a table that was converted, or a plain body
+                    None => (tabular::client_name(p), None),
+                };
+                let name = display_name(&name);
+                // The only failure is an unknown format, whose error names the spooled path.
+                let mut s = Source::from_path(p, g.clone()).map_err(|_| {
+                    Error::invalid(format!("cannot determine RDF format of {name}"))
+                })?;
+                if given.as_ref().is_some_and(|given| !given.contains(p)) {
+                    s.stored_nodes = Some(sparkles::tabular::template::lookup_id);
+                }
+                s.name = name;
+                if base.is_some() {
+                    s.base = base;
+                }
+                if let Some(format) = plain_format {
+                    s.format = format.into();
+                }
+                // an upload aimed at one graph is a graph, as a Graph Store write is
+                s.triples_only = g.is_some();
+                s.max_decompressed = st.limits.max_decompressed_bytes;
+                Ok(s)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<sparkles::Result<Vec<_>>>()?;
         let result =
             ds.store
                 .load_counted_with(&sources, sparkles::commit::CommitKind::Upload, &wopts);

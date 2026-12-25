@@ -2,8 +2,7 @@
 
 use super::{AppState, Dataset, Task, TaskHandle, finish, now, task_state};
 use parking_lot::Mutex;
-use sparkles::task::{LoadFileState, LoadObserver, LoadProgress};
-use std::borrow::Cow;
+use sparkles::task::{LoadFileState, LoadObserver, LoadProgress, display_name};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -203,17 +202,14 @@ impl Inner {
 }
 
 /// Add the files of the load at `p` to its task's `detail`. A name is cut to its last
-/// component, since the path of a spooled upload says nothing to a client.
+/// component and made safe to show, since it can be a server path or a client's own text.
 fn describe_files(detail: &mut serde_json::Value, p: &LoadProgress) {
     let files: Vec<_> = p
         .shown_files(FILES_LISTED)
         .into_iter()
         .map(|f| {
-            let name = std::path::Path::new(&*f.name)
-                .file_name()
-                .map_or(Cow::Borrowed(&*f.name), |n| n.to_string_lossy());
             let mut file = serde_json::json!({
-                "name": name,
+                "name": display_name(&f.name),
                 "state": f.state.as_str(),
                 "bytes": f.bytes,
                 "quads": f.quads,
@@ -358,6 +354,21 @@ mod tests {
         task.finish(Err(&sparkles::Error::Cancelled));
         assert_eq!(detail()["files"][1]["state"], "parsing");
         assert!(detail()["files"][1].get("estimatedRemainingMs").is_none());
+    }
+
+    #[test]
+    fn the_name_of_a_file_is_safe_to_show() {
+        let (_dir, state, ds) = server();
+        let task = LoadTask::new(&state, &ds, None);
+        let mut p = progress(LoadPhase::Parsing, 0.2, 3, None);
+        p.files = [r"C:\Users\ann\a.ttl", "b\u{202e}\x1b[2J.nt", "/", "/tmp/x/"]
+            .map(|name| file(name, LoadFileState::Pending, 0, None))
+            .into();
+        task.report(&p);
+        let detail = state.tasks.lock()[0].detail.clone().unwrap();
+        let files = detail["files"].as_array().unwrap();
+        let names: Vec<_> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a.ttl", "b??[2J.nt", "unnamed", "x"]);
     }
 
     #[test]

@@ -397,3 +397,53 @@ async fn post_and_upload_distinguish_input_from_net_insertions() {
         }
     }
 }
+
+/// The server's directories say nothing to a client, and a name cannot reorder the text
+/// that shows it.
+#[tokio::test]
+async fn upload_errors_name_the_file_as_the_client_may_see_it() {
+    let s = server();
+    let spool = std::env::temp_dir().display().to_string();
+    let format = "cannot determine RDF format of";
+    for (file, body, start) in [
+        ("notes.xyz", "x", format!("{format} notes.xyz")),
+        ("/home/ann/notes", "x", format!("{format} notes")),
+        ("C:\\data\\notes.xyz", "x", format!("{format} notes.xyz")),
+        ("a\u{202e}b.xyz", "x", format!("{format} a?b.xyz")),
+        (
+            "C:\\data\\bad\u{202e}.nt",
+            "<urn:s> .\n",
+            "bad?.nt: ".into(),
+        ),
+        ("bad\u{202e}.csv", "", "bad?.csv: ".into()),
+    ] {
+        let parts = [
+            ("file", Some("good.nt"), "<urn:s> <urn:p> <urn:o> .\n"),
+            ("file", Some(file), body),
+        ];
+        let uri = "/ds/upload?base=http://example.org/";
+        let r = send(&s.app, super::multipart(uri, &parts)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{file:?}: {}", r.text());
+        let json = r.json();
+        let error = json["error"].as_str().unwrap();
+        assert!(error.contains(&start), "{file:?}: {error:?}");
+        let text = r.text();
+        for leaked in ["sparkles-upload-", spool.as_str(), "C:", "home", "\u{202e}"] {
+            assert!(!text.contains(leaked), "{file:?}: {text}");
+        }
+        assert_eq!(s.state.get("ds").unwrap().store.snapshot().len(), 0);
+    }
+}
+
+/// Only what a client sees of a name changes. The document's base still holds all of it.
+#[tokio::test]
+async fn an_upload_with_a_windows_path_keeps_its_base() {
+    let s = server();
+    let parts = [("file", Some("C:\\data\\a.ttl"), "<> <urn:p> <urn:o> .")];
+    let r = send(&s.app, super::multipart("/ds/upload", &parts)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let mut base = url::Url::parse("file:///").unwrap();
+    base.path_segments_mut().unwrap().push("C:\\data\\a.ttl");
+    let ask = format!("SELECT * {{ <{base}> <urn:p> <urn:o> }}");
+    assert_eq!(super::select_rows(&s.app, &ask).await, 1);
+}

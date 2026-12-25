@@ -201,6 +201,9 @@
   remaining time of each file. The **Upload data** panel shows a bar for each file.
 - `LoadProgress::files` holds a `task::LoadFile` for each source of a load. A load that
   fails because of one source makes a last report in which that source is `Failed`.
+- Upload errors name a file by its last component, for Windows paths too, and with a `?` for
+  each control or bidirectional formatting character. An upload in an unknown format no
+  longer shows the server's temporary path. The new `task::display_name` gives this form.
 - Added `WriteOptions::load_progress`, `task::LoadObserver`, `Store::load_with_control` and
   `Dataset::load_sources_with_control` to the Rust API. Code that builds `WriteOptions` with
   every field named must set the new field.

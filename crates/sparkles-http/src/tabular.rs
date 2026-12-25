@@ -15,6 +15,7 @@ use serde_json::{Value as J, json};
 use sparkles::guard::WriteOptions;
 use sparkles::mapping::{self as engine, MappingKind};
 use sparkles::tabular::{self, Mapping, Options};
+use sparkles::task::display_name;
 use sparkles_runtime::state::AppState;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -138,7 +139,8 @@ pub(super) async fn read_part(
     })
 }
 
-/// The name a client gave an uploaded file (the spooled file is `{n}-{name}`).
+/// The name a client gave an uploaded file (the spooled file is `{n}-{name}`). A mapping
+/// matches it as it is, and [`display_name`] makes it safe to show.
 pub(super) fn client_name(p: &Path) -> String {
     let n = p
         .file_name()
@@ -149,6 +151,31 @@ pub(super) fn client_name(p: &Path) -> String {
             rest.to_string()
         }
         _ => n,
+    }
+}
+
+/// The error `e` of the table spooled at `path`, naming the file as a client may see it.
+fn table_error(e: sparkles::Error, path: &Path) -> sparkles::Error {
+    use sparkles::Error;
+    let name = client_name(path);
+    let shown = display_name(&name);
+    let path = path.to_string_lossy();
+    let clean = |m: String| {
+        let m = m.replace(&*path, &shown);
+        if name.is_empty() || name == shown {
+            m
+        } else {
+            m.replace(&name, &shown)
+        }
+    };
+    match e {
+        Error::Invalid(m) => Error::Invalid(clean(m)),
+        Error::Unsupported(m) => Error::Unsupported(clean(m)),
+        Error::RdfParse(m) => Error::RdfParse(clean(m)),
+        Error::Io(e) if e.to_string().contains(&*path) => {
+            Error::Io(std::io::Error::new(e.kind(), clean(e.to_string())))
+        }
+        e => e,
     }
 }
 
@@ -324,7 +351,7 @@ pub(super) fn convert(
         for &i in &order {
             let k = tabular::tabular_kind(&files[i]).expect("a table");
             let t = tabular::table_index(meta, &options(i, &files[i], k))
-                .map_err(|e| bad(e.to_string()))?;
+                .map_err(|e| bad(table_error(e, &files[i]).to_string()))?;
             indexed.push((t, i));
         }
         let tables: Vec<usize> = indexed.iter().map(|(t, _)| *t).collect();
@@ -365,7 +392,8 @@ pub(super) fn convert(
                 (Some(out), file)
             }
         };
-        let input = tabular::open(f, st.limits.max_decompressed_bytes)?;
+        let input =
+            tabular::open(f, st.limits.max_decompressed_bytes).map_err(|e| table_error(e, f))?;
         let w = Reserve {
             inner: std::io::BufWriter::with_capacity(1 << 20, file),
             dir: cx.dir.to_path_buf(),
@@ -378,9 +406,10 @@ pub(super) fn convert(
             w,
             oxrdfio::RdfFormat::NTriples,
             None,
-        ))?;
+        ))
+        .map_err(|e| table_error(e, f))?;
         let mut r = json!({
-            "file": name,
+            "file": display_name(&name),
             "rows": stats.rows,
             "triples": stats.triples,
             "warnings": stats.warnings,

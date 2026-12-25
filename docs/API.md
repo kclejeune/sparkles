@@ -1059,7 +1059,7 @@ type LoadDetail = {
   fileCount?: number;       // the files of the load
   filesDone?: number;       // those that are parsed
   files?: {                 // at most 100, in the order of the load
-    name: string;           // without its directory
+    name: string;           // without its directory, and safe to show
     state: "pending" | "parsing" | "done" | "failed";
     bytes: number;          // read so far, before decompression
     totalBytes?: number;    // the stored size, when it is known
@@ -1072,10 +1072,12 @@ type LoadDetail = {
 A bulk load can parse several files at the same time and counts their quads in batches, so
 `quads` can lag behind `bytes`. A file is `done` once it is parsed, while its data becomes
 visible only when the whole load ends. A file that cannot be parsed is `failed` and ends
-the load. The other files then keep the state that they had. When a load has more than 100
-files, the list prefers failed files, then files being parsed, then waiting ones. A Graph
-Store write has one file, named `<request body>`. Everyone who can see the task sees the
-names of the uploaded files, while `message` never contains one.
+the load. This includes a stream that fails before its parsing starts. The other files
+then keep the state that they had, and a load that is cancelled or times out marks no
+file. A `name` has a `?` for each control or bidirectional formatting character. When a
+load has more than 100 files, the list prefers failed files, then files being parsed, then
+waiting ones. A Graph Store write has one file, named `<request body>`. Everyone who can
+see the task sees the names of the uploaded files, while `message` never contains one.
 
 In Rust, `guard::WriteOptions::load_progress` takes a `task::LoadObserver` for the same
 reports, with the phase, the fraction, the input bytes, the quads,

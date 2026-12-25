@@ -3,7 +3,9 @@
 //! line of the load, up to a number of files that leaves room on the terminal.
 
 use sparkles::error::human_bytes;
-use sparkles::task::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count};
+use sparkles::task::{
+    LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count, printable_name,
+};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -341,7 +343,11 @@ fn file_lines(p: &LoadProgress, size: Size) -> Vec<String> {
     // Keep a line for the count, one for the load and two for what was printed before.
     let shown = p.shown_files(FILE_ROWS.min(size.rows.saturating_sub(4)));
     // The width follows all the files, so that it stays the same while others are shown.
-    let names = p.files.iter().map(|f| width(&printable(&f.name))).max();
+    let names = p
+        .files
+        .iter()
+        .map(|f| width(&printable_name(&f.name)))
+        .max();
     let columns = names.unwrap_or(0).min(NAME_WIDTH).min(size.columns / 3);
     let mut lines: Vec<_> = shown.iter().map(|f| file_line(f, columns)).collect();
     if shown.len() < p.files.len() {
@@ -381,7 +387,7 @@ fn file_line(f: &LoadFile, columns: usize) -> String {
 
 /// `name` in exactly `columns` columns. A long name keeps its end, where paths differ.
 fn fit_name(name: &str, columns: usize) -> String {
-    let mut name = printable(name);
+    let mut name = printable_name(name);
     if width(&name) > columns {
         let mut left = columns.saturating_sub(1);
         let mut kept: Vec<char> = name
@@ -400,17 +406,6 @@ fn fit_name(name: &str, columns: usize) -> String {
     }
     let pad = columns.saturating_sub(width(&name));
     name + &" ".repeat(pad)
-}
-
-/// `name` without characters that would move the cursor or reorder the line.
-fn printable(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => '?',
-            c if c.is_control() => '?',
-            c => c,
-        })
-        .collect()
 }
 
 /// The start of `line` that fits in `columns`.

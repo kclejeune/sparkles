@@ -707,7 +707,7 @@ pub(super) async fn run(
             let extra: Vec<String> = files
                 .iter()
                 .filter(|f| given.contains(f))
-                .map(|f| tabular::client_name(f))
+                .map(|f| sparkles::task::display_name(&tabular::client_name(f)))
                 .collect();
             return Err(err(
                 StatusCode::BAD_REQUEST,
@@ -741,6 +741,7 @@ pub(super) async fn run(
                     graph.clone()
                 };
                 sparkles::io::Source::from_path(p, g).map(|mut s| {
+                    s.name = sparkles::task::display_name(&tabular::client_name(p));
                     s.max_decompressed = st.limits.max_decompressed_bytes;
                     s
                 })
