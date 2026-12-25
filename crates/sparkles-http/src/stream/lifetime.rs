@@ -2,6 +2,7 @@
 use super::{Chunk, body_error, copy_error};
 use futures_util::Stream;
 use parking_lot::Mutex;
+use sparkles::sparql::progress::Outcome;
 use sparkles_runtime::ratelimit::Held;
 use std::io;
 use std::pin::Pin;
@@ -59,6 +60,8 @@ struct Shared {
 struct AbortAction {
     receiver: Option<mpsc::Receiver<Chunk>>,
     waker: Option<Waker>,
+    /// The outcome of the first failure, which need not be the one that aborts the body.
+    outcome: Outcome,
 }
 
 impl Shared {
@@ -79,6 +82,7 @@ impl Shared {
         Some(AbortAction {
             receiver: state.receiver.take(),
             waker: state.waker.take(),
+            outcome: Outcome::of(state.failure.as_ref().unwrap_or(error)),
         })
     }
     fn complete_abort(&self, action: Option<AbortAction>) {
@@ -88,7 +92,7 @@ impl Shared {
             drop(action.receiver);
             self.aborted.store(true, Ordering::Release);
             self.cancelled.store(true, Ordering::Relaxed);
-            self.abort.fire();
+            self.abort.fire(action.outcome);
             if let Some(waker) = action.waker {
                 waker.wake();
             }

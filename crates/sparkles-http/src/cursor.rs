@@ -434,6 +434,9 @@ fn finish_serialized_response(
             if let Some((key, _)) = quick {
                 QUICK.record(key, f64::INFINITY);
             }
+            if let Some(abort) = &abort {
+                guard.end_on(abort);
+            }
             Body::from_stream(CancelBody::new(guard, body.into_data_stream()))
         }
     };
@@ -1666,7 +1669,9 @@ pub(super) async fn serve(
     )
 }
 
-/// A body that keeps its query registered until the client has read it or gone away.
+/// A body that keeps its query registered until the client has read it or gone away. The
+/// abort of a timed body ends a watched query before that
+/// ([`end_on`](Registration::end_on)), since nobody may poll or drop the body then.
 struct CancelBody {
     /// Dropped before the body, so that the query is cancelled and its end is settled
     /// before the producer finds that nobody reads.

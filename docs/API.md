@@ -1101,7 +1101,9 @@ the code `no-progress`.
 an `ASK` or a `send` limit that needed only some of the rows, and `budget` when the
 response went over its size limit. A query that was cancelled is `cancelled`, and so is one
 whose client went away before it had read the whole answer, also when the query itself had
-finished. An answer that the server sends whole, with a `Content-Length`, counts as
+finished. A streamed answer that its reader leaves unread past the idle or transfer limit
+is `timeout`, and its end is published at that moment, although the connection may stay
+open. An answer that the server sends whole, with a `Content-Length`, counts as
 written once it is handed to the connection. The outcome and the counts of an ended query
 do not change.
 

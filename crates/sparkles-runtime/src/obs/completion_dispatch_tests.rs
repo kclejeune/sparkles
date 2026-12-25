@@ -188,6 +188,11 @@ fn a_dropped_body_logs_the_end_that_was_latched_first() {
             );
         });
         let abort = StreamAbort::default();
+        let cause = if limit_first {
+            sparkles::sparql::progress::Outcome::Timeout
+        } else {
+            sparkles::sparql::progress::Outcome::Cancelled
+        };
         let body = deferred.wrap(axum::body::Body::from("unread"), Some(abort.clone()));
         let report = deferred.clone();
         abort.bind_end_observation(move |dropped| report.abort_body(dropped));
@@ -202,10 +207,10 @@ fn a_dropped_body_logs_the_end_that_was_latched_first() {
             Outcome::Cancelled
         };
         if callback_first {
-            abort.fire();
+            abort.fire(cause);
         }
         drop(body);
-        abort.fire();
+        abort.fire(cause);
         deferred.producer_done(RequestReport {
             operation: Some(Op::Query),
             outcome: Some(outcome),

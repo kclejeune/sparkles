@@ -632,6 +632,41 @@ fn a_published_end_does_not_change() {
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
 }
 
+/// The end can be published after the plan is and before every operator has its handle.
+#[test]
+fn operators_that_register_after_the_end_do_not_change_it() {
+    let store = people(500);
+    let q = "SELECT * { ?p ex:age ?a FILTER(?a > 3) }";
+    let (_, options) = watched();
+    let execution = open(&store, q, &options).unwrap();
+    let QueryExecution::Select(cursor) = &execution else {
+        panic!("a SELECT")
+    };
+    let mut plan = CursorPlan::default();
+    plan.children.push(cursor.plan().clone());
+    let ctx = Arc::new(Ctx::new(store.snapshot()));
+    let written = |progress: &Progress| serde_json::to_value(progress.snapshot()).unwrap();
+    for sealed in [true, false] {
+        let progress = Progress::new();
+        let root = progress.plan(&ctx, &plan).unwrap().unwrap();
+        if sealed {
+            progress.seal(true, true);
+        }
+        let before = written(&progress);
+        assert!(
+            before["nodes"][1].get("memoryBytes").is_none(),
+            "{before:#}"
+        );
+        let child = root.child(0).unwrap();
+        if sealed {
+            assert_eq!(written(&progress), before);
+        } else {
+            assert!(written(&progress)["nodes"][1].get("memoryBytes").is_some());
+        }
+        drop(child);
+    }
+}
+
 #[test]
 fn a_plan_is_measured_without_allocating() {
     let store = people(500);

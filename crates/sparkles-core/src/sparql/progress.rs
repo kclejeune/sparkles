@@ -569,9 +569,14 @@ pub(super) struct Pulled<'a> {
 }
 
 impl Handle {
-    /// The handle of `node`, which a cursor operator now reports to.
+    /// The handle of `node`, which a cursor operator now reports to. The end can be
+    /// published between the plan and this, and then the node stays as it was.
     fn new(progress: &Arc<Progress>, ctx: &Arc<Ctx>, node: u32) -> Self {
-        progress.live.lock().nodes[node as usize].tracked = true;
+        let mut live = progress.live.lock();
+        if !live.sealed {
+            live.nodes[node as usize].tracked = true;
+        }
+        drop(live);
         Self {
             progress: progress.clone(),
             ctx: ctx.clone(),

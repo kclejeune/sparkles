@@ -67,7 +67,7 @@ async fn late_binding_after_timer_expiry_contains_both_fixed_finalizer_panics() 
             }
         }))
         .is_err();
-        shared.abort.fire();
+        shared.abort.fire(Outcome::Error);
         let duplicates: Vec<_> = [true, false]
             .into_iter()
             .map(|admission| {
@@ -96,7 +96,7 @@ async fn late_binding_after_timer_expiry_contains_both_fixed_finalizer_panics() 
             .is_err()
         );
     }
-    pending.fire();
+    pending.fire(Outcome::Error);
     assert_eq!(
         facts,
         vec![(false, 2, true, true, vec![true, true]); 2],
@@ -238,7 +238,7 @@ async fn late_binding_preserves_real_budget_deferred_report_and_finalization() {
         let notified = shared.changed.notified();
         tokio::pin!(notified);
         let notified = futures_util::poll!(notified).is_ready();
-        shared.abort.fire();
+        shared.abort.fire(Outcome::Error);
         let metrics = sparkles_runtime::obs::render_prometheus(&state);
         let sample = |outcome| {
             metrics.contains(&format!(
@@ -314,7 +314,7 @@ async fn callback_panic_does_not_skip_other_callback_wake_or_notify() {
         }))
         .is_err();
         let notified = futures_util::poll!(notified).is_ready();
-        shared.abort.fire();
+        shared.abort.fire(Outcome::Error);
         facts.push((
             escaped,
             calls.load(Ordering::Relaxed),
@@ -829,7 +829,7 @@ async fn earlier_failure_and_late_callbacks_are_preserved_once_outside_locks() {
             }),
         );
     }
-    shared.abort.fire();
+    shared.abort.fire(Outcome::Error);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert!(
         shared
@@ -869,5 +869,41 @@ async fn the_first_end_of_a_body_decides_between_timeout_and_cancelled() {
         } else {
             assert!(matches!(state.failure, Some(sparkles::Error::Timeout)));
         }
+    }
+}
+
+/// Whoever ends a request with its aborted body hears of the first failure, whether it
+/// bound before the abort or after it.
+#[test]
+fn an_abort_tells_the_outcome_of_the_first_failure() {
+    let budget = sparkles::Error::BudgetExceeded(sparkles::Budget {
+        kind: sparkles::BudgetKind::ResultBytes,
+        limit: 1,
+        requested: 2,
+    });
+    for (first, outcome) in [
+        (None, Outcome::Timeout),
+        (Some(sparkles::Error::Cancelled), Outcome::Cancelled),
+        (Some(budget), Outcome::Budget),
+    ] {
+        let (shared, _tx) = shared(timeouts());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let bind = || {
+            let heard = heard.clone();
+            shared
+                .abort
+                .bind_registration(move |outcome| heard.lock().push(outcome));
+        };
+        bind();
+        if let Some(first) = &first {
+            Shared::remember(&mut shared.state.lock(), first);
+        }
+        let action = shared.abort_locked(&mut shared.state.lock(), &sparkles::Error::Timeout);
+        assert!(heard.lock().is_empty());
+        shared.complete_abort(action);
+        assert_eq!(*heard.lock(), [outcome]);
+        shared.abandoned();
+        bind();
+        assert_eq!(*heard.lock(), [outcome, outcome]);
     }
 }

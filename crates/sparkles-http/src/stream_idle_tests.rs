@@ -4,7 +4,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use sparkles::io::Source;
+use sparkles::sparql::progress::Outcome;
 use sparkles::store::StoreOptions;
+use sparkles_runtime::auth::Principal;
 use sparkles_runtime::obs::Phase;
 use sparkles_runtime::state::{AppState, DbType};
 use std::sync::Arc;
@@ -18,6 +20,10 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_with(Duration::from_millis(20))
+}
+
+fn server_with(idle: Duration) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut state = AppState::with_memory(
         dir.path(),
@@ -26,7 +32,7 @@ fn server() -> Server {
         Some(64 << 20),
     )
     .unwrap();
-    state.stream_idle_timeout = Duration::from_millis(20);
+    state.stream_idle_timeout = idle;
     assert!(state.stream_transfer_timeout.is_none());
     let mut config = sparkles_runtime::ratelimit::Config::default();
     config.apply_flag("query=concurrency=1").unwrap();
@@ -68,16 +74,27 @@ impl Drop for HeldBody {
 }
 
 async fn response(s: &Server) -> HeldBody {
+    response_with(s, &[]).await
+}
+
+async fn response_with(s: &Server, headers: &[(&str, &str)]) -> HeldBody {
     let gate = Arc::new(super::algo::probe::Gate::default());
     let release = super::algo::probe::Release(gate.clone());
     let probe = super::algo::probe::Probe {
         producer: Some(gate.clone()),
         ..Default::default()
     };
-    let response = super::algo::probe::CURRENT.scope(probe, s.app.clone().oneshot(
-        Request::get("/ds/sparql?query=SELECT%20%3Fo%20WHERE%20%7B%3Curn%3Alarge%3E%20%3Curn%3Ap%3E%20%3Fo%7D&execution=streaming&format=tsv&timeout=30")
-            .body(Body::empty()).unwrap(),
-    )).await.unwrap();
+    let mut request = Request::get(
+        "/ds/sparql?query=SELECT%20%3Fo%20WHERE%20%7B%3Curn%3Alarge%3E%20%3Curn%3Ap%3E%20%3Fo%7D&execution=streaming&format=tsv&timeout=30",
+    );
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let response = super::algo::probe::CURRENT
+        .scope(probe, s.app.clone().oneshot(request))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
@@ -139,6 +156,63 @@ async fn independent_idle_releases_query_grant_without_polling_body() {
         released_while_body_held,
         "independent idle limit left the unread producer's query grant live"
     );
+}
+
+/// The idle limit also ends the live progress of a watched query (U04), whose connection
+/// may never poll or drop the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_idle_ends_live_progress_without_polling_body() {
+    use futures_util::StreamExt;
+
+    // long enough for a reader to subscribe before it
+    let s = server_with(Duration::from_secs(2));
+    let watched = [("x-request-id", "stalled"), ("sparkles-progress", "true")];
+    let first = response_with(&s, &watched).await;
+    assert_eq!(first.response.as_ref().unwrap().status(), StatusCode::OK);
+    let admin = Principal::local();
+    assert_eq!(s.state.running.visible(&admin).len(), 1);
+    let stream = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/$/running/stalled")
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream = stream.into_body().into_data_stream();
+    let plan = stream.next().await.unwrap().unwrap();
+    assert!(plan.starts_with(b"event: plan"), "{plan:?}");
+
+    first.gate.release();
+    assert!(producer_finished(&first.gate).await);
+    let mut events = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            events.push_str(std::str::from_utf8(&event.unwrap()).unwrap());
+        }
+    })
+    .await
+    .expect("the stream ends while the body is held");
+    let end = events.split("event: end").nth(1).expect("an end event");
+    let end = end.lines().find_map(|l| l.strip_prefix("data:")).unwrap();
+    let end: serde_json::Value = serde_json::from_str(end.trim()).unwrap();
+    assert_eq!(end["outcome"], "timeout", "{end:#}");
+    assert!(s.state.running.visible(&admin).is_empty());
+    assert!(
+        grant_released(&s, Duration::from_secs(5)).await,
+        "the unread body left the query's progress charged"
+    );
+
+    // the body goes at last, and the published end stays
+    drop(first);
+    let ended = s.state.running.ended(&admin);
+    assert_eq!(ended.len(), 1);
+    let progress = &ended[0].watch.as_ref().unwrap().progress;
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

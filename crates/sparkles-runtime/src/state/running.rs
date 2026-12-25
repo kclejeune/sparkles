@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::auth::{Endpoint, Level, Principal, ServerPerm, on_branch};
+use crate::http::StreamAbort;
 use crate::obs::CancelOnDrop;
 use sparkles::sparql::progress::{Outcome, Progress};
 use sparkles::sparql::{QueryOptions, QueryTelemetry};
@@ -52,6 +53,8 @@ pub struct Query {
 pub struct Watch {
     pub progress: Arc<Progress>,
     ended: watch::Sender<bool>,
+    /// Whether the response or the abort of its transfer has begun to publish the end.
+    ending: AtomicBool,
     epoch: Option<u64>,
     /// The key of the caller's view, `None` when it read every quad.
     view: Option<String>,
@@ -62,6 +65,7 @@ impl Watch {
         Self {
             progress,
             ended: watch::Sender::new(false),
+            ending: AtomicBool::new(false),
             epoch: p.access_epoch(),
             view: p.view(target, Endpoint::Query).map(|v| v.view_key()),
         }
@@ -191,6 +195,22 @@ impl Registration {
         }
     }
 
+    /// End a watched query as soon as its transfer is aborted, with the outcome of the
+    /// transfer's first failure. The connection of a client that stopped reading may
+    /// neither poll nor drop the body, so the end cannot wait for this registration.
+    pub fn end_on(&self, abort: &StreamAbort) {
+        let Some(query) = self.watched.clone() else {
+            return;
+        };
+        let (registry, key) = (self.registry.clone(), self.key.clone());
+        abort.bind_registration(move |outcome| {
+            if let Some(watch) = &query.watch {
+                watch.progress.conclude(outcome);
+            }
+            registry.end(&key, &query);
+        });
+    }
+
     fn progress(&self) -> Option<&Progress> {
         let watch = self.watched.as_ref()?.watch.as_ref()?;
         Some(&watch.progress)
@@ -210,30 +230,36 @@ impl Drop for Registration {
         if self.waiting {
             self.gone();
         }
-        let watched = self.watched.take();
-        if let Some(query) = &watched
-            && let Some(watch) = &query.watch
-        {
-            // the outcome is final before a reader can see the end
-            watch
-                .progress
-                .seal(false, query.cancel.load(Ordering::Relaxed));
-            // It is among the ended queries before it leaves the active ones, so a reader
-            // that looks at the active ones first always finds it.
-            let bytes = watch.progress.retained_bytes();
-            let gone = self.registry.ended.lock().keep(query.clone(), bytes);
-            drop(gone);
-            // the ended queries account for it now
-            watch.progress.release();
-        }
-        self.registry.entries.lock().remove(&self.key);
-        if let Some(watch) = watched.as_ref().and_then(|query| query.watch.as_ref()) {
-            watch.ended.send_replace(true);
+        match &self.watched {
+            Some(query) => self.registry.end(&self.key, query),
+            None => drop(self.registry.entries.lock().remove(&self.key)),
         }
     }
 }
 
 impl RunningQueries {
+    /// Publish the end of the watched `query` and give back its memory. Only the first call
+    /// does anything, as another query may have taken over the key by the next one.
+    fn end(&self, key: &(String, String), query: &Arc<Query>) {
+        let Some(watch) = &query.watch else { return };
+        if watch.ending.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // the outcome is final before a reader can see the end
+        watch
+            .progress
+            .seal(false, query.cancel.load(Ordering::Relaxed));
+        // It is among the ended queries before it leaves the active ones, so a reader
+        // that looks at the active ones first always finds it.
+        let bytes = watch.progress.retained_bytes();
+        let gone = self.ended.lock().keep(query.clone(), bytes);
+        drop(gone);
+        // the ended queries account for it now
+        watch.progress.release();
+        self.entries.lock().remove(key);
+        watch.ended.send_replace(true);
+    }
+
     /// Never replace a live cancellation handle when a client reuses a request id.
     /// The registration takes the limits of `opts` and gives the query the telemetry
     /// that the registry reads, so `opts` must hold the request's final limits.
@@ -485,6 +511,47 @@ mod tests {
         registration.disconnect.0.store(true, Ordering::Relaxed);
         drop(registration);
         assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+    }
+
+    #[test]
+    fn an_aborted_transfer_ends_its_query_while_its_body_is_held() {
+        for late in [false, true] {
+            let registry = Arc::new(RunningQueries::default());
+            let (mut held, progress) = registered(&registry, "stalled");
+            let ended = held.watched.as_ref().unwrap().watch.as_ref().unwrap();
+            let ended = ended.ended();
+            progress.conclude(Outcome::Ok);
+            let abort = StreamAbort::default();
+            if late {
+                abort.fire(Outcome::Timeout);
+            }
+            held.end_on(&abort);
+            held.answering();
+            assert_eq!(*ended.borrow(), late);
+            abort.fire(Outcome::Timeout);
+            assert!(*ended.borrow());
+            assert!(registry.entries.lock().is_empty());
+            assert_eq!(ids(&registry.ended.lock()), ["stalled"]);
+
+            // the body goes later, and leaves a new query with the same ID alone
+            let (next, _) = registered(&registry, "stalled");
+            drop(held);
+            assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+            assert_eq!(registry.entries.lock().len(), 1);
+            assert_eq!(ids(&registry.ended.lock()), ["stalled"]);
+            drop(next);
+            assert!(registry.entries.lock().is_empty());
+        }
+        // the end of a body that was dropped first stays
+        let registry = Arc::new(RunningQueries::default());
+        let (mut left, progress) = registered(&registry, "left");
+        let abort = StreamAbort::default();
+        left.end_on(&abort);
+        left.answering();
+        drop(left);
+        abort.fire(Outcome::Timeout);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+        assert_eq!(ids(&registry.ended.lock()), ["left"]);
     }
 
     fn ids(ended: &Ended) -> Vec<&str> {
