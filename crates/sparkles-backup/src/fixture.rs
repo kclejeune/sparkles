@@ -80,6 +80,16 @@ pub async fn memory_repo() -> Repository {
     repo_with(memory_store(), |_| {}).await
 }
 
+/// The `file` URL of the absolute path `path`, such as `file:///C:/dir` on Windows.
+pub fn file_url(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) {
+        format!("file:///{}", path.replace('\\', "/"))
+    } else {
+        format!("file://{path}")
+    }
+}
+
 /// An `fs` repository in `dir`.
 #[cfg(feature = "fs")]
 pub async fn fs_repo(dir: &Path) -> Repository {

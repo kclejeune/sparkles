@@ -113,8 +113,19 @@ const SECRET_PARAMS: [&str; 10] = [
     "service_account_key",
 ];
 
+/// The filesystem path of a decoded `file` URL path. On Windows the slash before a drive
+/// letter belongs to the URL, so `/C:/dir` names `C:/dir`.
+fn file_url_path(path: String, windows: bool) -> String {
+    match path.as_bytes() {
+        [b'/', drive, b':', b'/' | b'\\', ..] if windows && drive.is_ascii_alphabetic() => {
+            path[1..].to_string()
+        }
+        _ => path,
+    }
+}
+
 impl RepoConfig {
-    /// A configuration from a `--repo` URL: `file:///abs/dir`,
+    /// A configuration from a `--repo` URL: `file:///abs/dir` (`file:///C:/dir` on Windows),
     /// `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true`,
     /// `memory://`, and (with their features) `gs://bucket/prefix`, `az://container/prefix`.
     /// Userinfo and credential query parameters are refused (`400 invalid-config`), as
@@ -169,7 +180,7 @@ impl RepoConfig {
                 if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
                     return Err(invalid("url", "file URLs name no host: file:///abs/dir"));
                 }
-                c.path = Some(decode(path)?);
+                c.path = Some(file_url_path(decode(path)?, cfg!(windows)));
             }
             RepoType::Memory => {
                 if !authority.is_empty() || !path.trim_matches('/').is_empty() {
@@ -2095,5 +2106,34 @@ mod instrumented {
             self.stats.record(RequestOp::Put, ok(&r));
             r
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_url_names_a_drive_only_on_windows() {
+        for (path, windows) in [
+            ("/C:/repo dir", "C:/repo dir"),
+            ("/c:/", "c:/"),
+            ("/repo", "/repo"),
+            ("/C:", "/C:"),
+            ("/CC:/repo", "/CC:/repo"),
+            ("/1:/repo", "/1:/repo"),
+            ("", ""),
+        ] {
+            assert_eq!(file_url_path(path.into(), true), windows);
+            assert_eq!(file_url_path(path.into(), false), path);
+        }
+    }
+
+    #[test]
+    fn a_file_url_round_trips_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RepoConfig::from_url("t", &crate::fixture::file_url(dir.path())).unwrap();
+        config.validate(&[]).unwrap();
+        assert_eq!(Path::new(config.path.as_deref().unwrap()), dir.path());
     }
 }

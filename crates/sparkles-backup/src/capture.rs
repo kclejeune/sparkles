@@ -301,7 +301,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let repo_dir = tmp.path().join("repo");
-            let url = format!("file://{}", repo_dir.display());
+            let url = crate::fixture::file_url(&repo_dir);
             let cfg = RepoConfig::from_url("t", &url).unwrap();
             let repo = Repository::open(&cfg, &OpenEnv::default()).await.unwrap();
             let o = |name: &str| CreateOptions {
