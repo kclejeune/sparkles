@@ -2303,7 +2303,6 @@ impl<'a> Reader<'a> {
                 self.take()?;
                 return Err(self.error("the ontology is not closed with ')'"));
             }
-            self.depth = 0;
             if let Some(ax) = self.axiom_or_skip()? {
                 return Ok(Some(ax));
             }

@@ -258,16 +258,6 @@ fn writer_nesting() -> Nesting<impl FnMut() -> Result<(), std::convert::Infallib
 }
 
 #[doc(hidden)]
-pub fn max_ce_depth(c: &ClassExpression, d: usize) -> usize {
-    writer_nesting().class(c, d).unwrap()
-}
-
-#[doc(hidden)]
-pub fn max_dr_depth(r: &DataRange, d: usize) -> usize {
-    writer_nesting().range(r, d).unwrap()
-}
-
-#[doc(hidden)]
 pub fn max_ann_depth(a: &Annotation, d: usize) -> usize {
     writer_nesting().annotation(a, d).unwrap()
 }

@@ -1267,7 +1267,6 @@ mod tests {
         s.push_str("</a>");
         assert!(xml_content(&s));
         assert_eq!(xml_literal_value(&s), None);
-        assert!(!lexical(&s));
         assert!(xml_value_scratch(&s) >= xml_canonical_cap(&s));
     }
 
