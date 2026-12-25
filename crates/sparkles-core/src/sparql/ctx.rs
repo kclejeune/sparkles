@@ -7252,6 +7252,7 @@ impl Drop for OutputCredit {
 }
 
 /// Weak retained state never owns the context, grant or ledger.
+#[derive(Debug)]
 pub(crate) struct RetainedCharge {
     owner: Weak<Ctx>,
     id: Option<u64>,

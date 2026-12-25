@@ -1051,7 +1051,7 @@ impl SolutionSource for CursorSolutions<'_, '_> {
                 })?
         };
         if remaining == 0 {
-            self.cursor.close();
+            self.cursor.enough();
         }
         self.cursor.check()
     }
@@ -1385,7 +1385,7 @@ impl GraphSource for CursorGraph<'_> {
             }
         }
         if send.is_some_and(|max| sent >= max) {
-            cursor.close();
+            cursor.enough();
         }
         Ok(())
     }

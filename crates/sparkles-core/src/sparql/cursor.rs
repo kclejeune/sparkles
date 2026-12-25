@@ -2168,7 +2168,7 @@ fn finish_ask_with_plan(
 }
 
 fn finish_ask_result(mut cursor: QueryCursor, boolean: bool) -> Result<QueryResult> {
-    cursor.close();
+    cursor.enough();
     let stats = cursor.stats();
     let plan = depth::with_stack(cursor.depth, || cursor.take_plan_info())?;
     super::ResultParts {
@@ -2440,11 +2440,11 @@ fn deliver_watched(
         )?;
         let graph = matches!(kind, QueryKind::Construct | QueryKind::Describe);
         if let Some(progress) = progress.filter(|_| !graph) {
-            where_cursor.watch(progress);
+            where_cursor.watch(progress)?;
         }
         let mut execution = execution_of(where_cursor, spec, kind, query.len())?;
         if let (Some(progress), QueryExecution::Graph(cursor)) = (progress, &mut execution) {
-            cursor.watch(progress);
+            cursor.watch(progress)?;
         }
         if collected {
             let result = execution.collect()?;
@@ -2699,10 +2699,11 @@ impl QueryCursor {
     }
 
     /// Report the operators to `progress`, from before their first pull.
-    fn watch(&mut self, progress: &Arc<progress::Progress>) {
-        let root = depth::with_stack(self.depth, || progress.plan(&self.ctx, &self.plan));
+    fn watch(&mut self, progress: &Arc<progress::Progress>) -> Result<()> {
+        let root = depth::with_stack(self.depth, || progress.plan(&self.ctx, &self.plan))?;
         self.watch_root(root);
         self.progress = Some(progress.clone());
+        Ok(())
     }
 
     /// Report the operators to the nodes from `root` on.
@@ -3214,9 +3215,21 @@ impl QueryCursor {
         self.ctx.release_cursor_work();
     }
 
+    /// End a cursor that has not reached its end. A [`progress::Progress`] reports the query
+    /// as cancelled.
     pub fn close(&mut self) {
         if self.status == CursorStatus::Open {
             self.terminate(CursorStatus::Stopped);
+        }
+    }
+
+    /// [`close`](Self::close) for a consumer that has every row it asked for.
+    pub(super) fn enough(&mut self) {
+        if self.status == CursorStatus::Open {
+            if let Some(progress) = &self.progress {
+                progress.satisfied();
+            }
+            self.close();
         }
     }
 

@@ -790,13 +790,14 @@ impl GraphCursor {
         }
     }
     /// Report the operators to `progress`, from before their first pull.
-    pub(super) fn watch(&mut self, progress: &Arc<Progress>) {
+    pub(super) fn watch(&mut self, progress: &Arc<Progress>) -> Result<()> {
         let ctx = self.where_cursor.ctx.clone();
-        let root = depth::with_stack(self.where_cursor.depth, || progress.plan(&ctx, &self.plan));
+        let root = depth::with_stack(self.where_cursor.depth, || progress.plan(&ctx, &self.plan))?;
         if let Some(root) = root {
             self.where_cursor.watch_root(root.child(0));
             self.progress = Some(Owner(root));
         }
+        Ok(())
     }
     fn failed(&mut self, error: &Error) {
         self.failure = Some(error.to_string());
@@ -845,9 +846,20 @@ impl GraphCursor {
         self.failed(error);
         self.finish(CursorStatus::Failed);
     }
+    /// End a cursor that has not reached its end. A [`Progress`] reports the query as
+    /// cancelled.
     pub fn close(&mut self) {
         if self.status == CursorStatus::Open {
             self.finish(CursorStatus::Stopped);
+        }
+    }
+    /// [`close`](Self::close) for a consumer that has every statement it asked for.
+    pub(in crate::sparql) fn enough(&mut self) {
+        if self.status == CursorStatus::Open {
+            if let Some(progress) = &self.progress {
+                progress.0.progress().satisfied();
+            }
+            self.close();
         }
     }
 }

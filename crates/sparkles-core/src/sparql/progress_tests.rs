@@ -99,7 +99,8 @@ fn agrees(s: &ProgressSnapshot) {
         .collect();
     assert_eq!(written.len(), s.nodes.len(), "{plan:#}\n{:#?}", s.nodes);
     for node in &s.nodes {
-        let p = written[&*node.id];
+        // a plan node holds its operator's own fields one level down
+        let p = &written[&*node.id]["operator"];
         assert_eq!(p["operator"], *node.operator, "{}", node.id);
         if p.get("skipped").is_some() {
             assert_eq!(node.state, NodeState::Skipped, "{p:#}");
@@ -269,8 +270,11 @@ fn the_slow_operator_is_the_hotspot() {
     let slow = s.nodes.iter().find(|n| n.id == hot.id).unwrap();
     // 40 rows of 3 ms each. The thread sleeps, so it uses no processor time.
     assert!(slow.self_ms >= 120.0, "{slow:#?}");
-    #[cfg(unix)]
-    assert!(slow.cpu_ms.unwrap() < slow.self_ms / 2.0, "{slow:#?}");
+    assert_eq!(slow.cpu_ms.is_some(), processor::MEASURED);
+    assert!(
+        slow.cpu_ms.is_none_or(|cpu| cpu < slow.self_ms / 2.0),
+        "{slow:#?}"
+    );
     assert!(s.hotspots.len() <= MAX_HOTSPOTS);
     assert!(s.hotspots.iter().skip(1).all(|h| !h.hot));
     assert!(s.hotspots.is_sorted_by(|a, b| a.self_ms >= b.self_ms));
@@ -385,6 +389,154 @@ fn failures_have_their_own_outcomes() {
     );
     progress.abandon(false);
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Error));
+}
+
+#[test]
+fn only_a_consumer_that_got_what_it_asked_for_ends_ok() {
+    use super::super::results::{CursorWriteOptions, CursorWriter, Format, SolutionsFormat};
+    let store = people(3000);
+    let select = "SELECT * { ?p ex:age ?a }";
+    let construct = "CONSTRUCT { ?p ex:old ?a } { ?p ex:age ?a }";
+    for q in [select, construct] {
+        // closed, or dropped, before its last row
+        for close in [true, false] {
+            let (progress, options) = watched();
+            let mut execution = open(&store, q, &options).unwrap();
+            match &mut execution {
+                QueryExecution::Select(c) => drop(c.next_batch().unwrap().unwrap()),
+                QueryExecution::Graph(c) => drop(c.next_batch().unwrap().unwrap()),
+                _ => panic!("a cursor"),
+            }
+            if close {
+                execution.close();
+            } else {
+                drop(execution);
+            }
+            let s = progress.snapshot();
+            assert_eq!(s.outcome, Some(Outcome::Cancelled), "{q} {close}");
+            assert!(s.nodes.iter().any(|n| n.state == NodeState::Running));
+            agrees(&s);
+        }
+    }
+    // closed before its first row
+    let (progress, options) = watched();
+    open(&store, select, &options).unwrap().close();
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+
+    // a writer that sends some of the rows, and an ASK, have enough
+    let (progress, options) = watched();
+    let QueryExecution::Select(cursor) = open(&store, select, &options).unwrap() else {
+        panic!("a SELECT")
+    };
+    let options = CursorWriteOptions {
+        format: Format::Solutions(SolutionsFormat::Json),
+        send: Some(10),
+        prefixes: Vec::new(),
+        metadata: None,
+        ledger: None,
+    };
+    let mut out = Some(Vec::<u8>::new());
+    CursorWriter::select(*cursor, options)
+        .finish(&mut out)
+        .unwrap();
+    let s = progress.snapshot();
+    assert_eq!(s.outcome, Some(Outcome::Ok));
+    assert!(s.nodes.iter().all(|n| n.state != NodeState::Running));
+
+    let (progress, options) = watched();
+    let ask = open(&store, "ASK { ?p ex:age ?a }", &options).unwrap();
+    let s = progress.snapshot();
+    assert_eq!(s.outcome, Some(Outcome::Ok));
+    assert!(s.nodes.iter().all(|n| n.state != NodeState::Running));
+    // what its caller settles on is final
+    progress.conclude(Outcome::Budget);
+    drop(ask);
+    progress.abandon(true);
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Budget));
+}
+
+#[test]
+fn a_preview_concludes_that_it_has_enough() {
+    let store = people(3000);
+    let (progress, options) = watched();
+    let mut execution = open(&store, "SELECT * { ?p ex:age ?a }", &options).unwrap();
+    let QueryExecution::Select(cursor) = &mut execution else {
+        panic!("a SELECT")
+    };
+    cursor.next_batch().unwrap().unwrap();
+    execution.close();
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+    progress.conclude(Outcome::Ok);
+    let s = progress.snapshot();
+    assert_eq!(s.outcome, Some(Outcome::Ok));
+    assert!(s.nodes.iter().all(|n| n.state != NodeState::Running));
+}
+
+#[test]
+fn the_plan_and_its_operators_are_charged_to_the_query() {
+    let store = people(500);
+    let mut q = String::from("SELECT * { { ?p ex:name ?a }");
+    for n in 0..60 {
+        q.push_str(&format!(" UNION {{ ?p ex:age ?a FILTER(?a > {n}) }}"));
+    }
+    q.push_str(" }");
+    let held = |options: &QueryOptions| {
+        let execution = open(&store, &q, options).unwrap();
+        let QueryExecution::Select(cursor) = &execution else {
+            panic!("a SELECT")
+        };
+        cursor.memory_meter().live_bytes()
+    };
+    let (progress, options) = watched();
+    let with = held(&options);
+    let written = progress.snapshot().plan.unwrap().get().len() as u64;
+    let kept = progress.retained_bytes();
+    assert!(written > 10_000 && kept > written, "{written} {kept}");
+    let without = held(&QueryOptions {
+        progress: None,
+        ..options.clone()
+    });
+    assert!(with >= without + written, "{with} {without} {written}");
+
+    // a budget that has room for the query, and not for its plan
+    let (progress, mut options) = watched();
+    options.max_memory_bytes = Some(without + written / 2);
+    let refused = open(&store, &q, &options).err().expect("a refusal");
+    assert!(matches!(refused, Error::BudgetExceeded(_)), "{refused}");
+    let s = progress.snapshot();
+    assert_eq!(s.outcome, Some(Outcome::Budget));
+    assert!(s.plan.is_none() && s.nodes.is_empty());
+}
+
+#[test]
+fn operators_found_while_the_query_runs_are_admitted_too() {
+    let store = people(10);
+    let (progress, options) = watched();
+    let execution = open(&store, "SELECT * { ?p ex:age ?a }", &options).unwrap();
+    let info = PlanInfo {
+        operator: "x".repeat(1000),
+        ..Default::default()
+    };
+    let before = progress.retained_bytes();
+    let mut live = progress.live.lock();
+    let known = live.nodes.len();
+    for index in 0..100 {
+        assert!(live.add(Some(0), 1000 + index, &Bare(&info)).is_some());
+    }
+    assert!(live.admitted >= live.node_bytes);
+    let charged: u64 = live.node_charges.iter().map(RetainedCharge::bytes).sum();
+    assert_eq!(charged, live.admitted);
+    drop(live);
+    assert!(progress.retained_bytes() > before + 100_000);
+    // once nobody waits for the query, its progress does not grow
+    progress.abandon(false);
+    let mut live = progress.live.lock();
+    assert!(live.node_charges.is_empty() && live.plan_charge.is_none());
+    assert!(live.add(Some(0), 2000, &Bare(&info)).is_none());
+    assert_eq!(live.nodes.len(), known + 100);
+    drop(live);
+    drop(execution);
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
 }
 
 #[test]

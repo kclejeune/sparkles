@@ -398,6 +398,10 @@ pub fn run(
             let result = write_answer(&mut cursor, &fmt, table, store, &mut bounded);
             if bounded.truncated {
                 cursor.close();
+                if let Some(progress) = &qopts.progress {
+                    // the preview is all that was asked for
+                    progress.conclude(sparkles::sparql::progress::Outcome::Ok);
+                }
                 eprintln!(
                     "Preview truncated. Redirect stdout or specify --results for the full answer."
                 );

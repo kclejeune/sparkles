@@ -370,7 +370,7 @@ impl SelectWriter {
                 self.rows_done = true;
             }
             if self.remaining == 0 {
-                self.cursor.close();
+                self.cursor.enough();
             }
             self.cursor.check()?;
             let current = self
@@ -575,7 +575,7 @@ impl SelectWriter {
                 self.rows_done = true;
             }
             if self.remaining == 0 {
-                self.cursor.close();
+                self.cursor.enough();
             }
             self.cursor.check()?;
             self.write_footer(out)?;
@@ -2025,7 +2025,7 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                 self.rows_done = true;
             }
             if self.send.is_some_and(|max| self.sent >= max) {
-                self.cursor.close();
+                self.cursor.enough();
             }
             let current = self
                 .emitted_bytes
@@ -2137,7 +2137,7 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                 self.rows_done = true;
             }
             if self.send.is_some_and(|max| self.sent >= max) {
-                self.cursor.close();
+                self.cursor.enough();
             }
             if limit_bytes.is_some_and(|l| {
                 sink_progress(&self.state).saturating_add(sink_footer_min_bytes(&self.state)) > l

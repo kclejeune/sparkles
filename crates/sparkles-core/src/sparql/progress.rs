@@ -15,9 +15,14 @@
 //! An operator of a query without progress holds `None`, so each of its pulls tests one
 //! discriminant and reads no clock.
 //!
+//! What a watched query keeps for its readers, the plan as JSON and one node per operator,
+//! is admitted to the query's memory budget before it is allocated. A query whose budget
+//! has no room for its plan is refused like any other. What it would only add while it
+//! runs or when it ends is left out instead.
+//!
 //! [`QueryOptions::progress`]: super::QueryOptions::progress
 
-use super::ctx::Ctx;
+use super::ctx::{Ctx, RetainedCharge};
 use super::cursor::{CursorPlan, CursorStatus};
 use super::exec::{MAX_ID_DEPTH, PlanInfo};
 use crate::Error;
@@ -38,12 +43,19 @@ pub const MAX_HOTSPOTS: usize = 5;
 pub const HOT_SHARE: f64 = 0.5;
 /// How many times its estimate an operator's rows must reach to be marked.
 pub const MISESTIMATE_RATIO: f64 = 10.0;
+/// The bytes that operators found while the query runs are admitted by.
+const GROWTH: u64 = 16 << 10;
+/// How many times its size writing a plan takes: a text that grows by doubling while it is
+/// copied to its new place.
+const WRITING: u64 = 3;
 
 /// How a query ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
+    /// Its consumer got everything that it asked for.
     Ok,
+    /// It was cancelled, or its consumer went away before the end.
     Cancelled,
     Timeout,
     Budget,
@@ -51,7 +63,8 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    fn of(error: &Error) -> Self {
+    /// The outcome of a query that failed with `error`.
+    pub fn of(error: &Error) -> Self {
         match error {
             Error::Cancelled => Self::Cancelled,
             Error::Timeout => Self::Timeout,
@@ -180,15 +193,23 @@ pub struct Progress {
 #[derive(Debug, Default)]
 struct Live {
     plan: Option<Arc<RawValue>>,
+    plan_charge: Option<RetainedCharge>,
     /// The caller's view hides data, so the counters the plan leaves out stay out.
     redacted: bool,
     nodes: Vec<Node>,
+    /// The bytes of `nodes`, and what of them the query's budget admitted. A ledger without
+    /// a charge, as unit tests build it, has no bound of its own.
+    node_bytes: u64,
+    admitted: u64,
+    node_charges: Vec<RetainedCharge>,
     /// The operators being pulled, each below the one before it.
     active: Vec<u32>,
     last: Option<Reading>,
     rows_sent: u64,
     outcome: Option<Outcome>,
     ended: Option<Instant>,
+    /// The query was abandoned, and nothing more is kept for its readers.
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -233,25 +254,59 @@ impl Reading {
         Self {
             wall: Instant::now(),
             thread: std::thread::current().id(),
-            cpu: thread_cpu(),
+            cpu: processor::now(),
             memory: ctx.live_bytes(),
             spilled: ctx.spill.as_ref().map_or(0, |spill| spill.written_bytes()),
         }
     }
 }
 
-#[cfg(unix)]
-fn thread_cpu() -> Option<Duration> {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Some(Duration::new(
-        u64::try_from(now.tv_sec).ok()?,
-        u32::try_from(now.tv_nsec).ok()?,
+/// The processor time of the calling thread, on the platforms for which `rustix` has
+/// `ClockId::ThreadCPUTime`.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "horizon",
+        target_os = "illumos",
+        target_os = "netbsd",
+        target_os = "redox",
+        target_os = "solaris",
+        target_os = "vita"
     ))
+))]
+mod processor {
+    use std::time::Duration;
+
+    pub(super) const MEASURED: bool = true;
+
+    pub(super) fn now() -> Option<Duration> {
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(Duration::new(
+            u64::try_from(now.tv_sec).ok()?,
+            u32::try_from(now.tv_nsec).ok()?,
+        ))
+    }
 }
 
-#[cfg(not(unix))]
-fn thread_cpu() -> Option<Duration> {
-    None
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "horizon",
+        target_os = "illumos",
+        target_os = "netbsd",
+        target_os = "redox",
+        target_os = "solaris",
+        target_os = "vita"
+    ))
+)))]
+mod processor {
+    use std::time::Duration;
+
+    pub(super) const MEASURED: bool = false;
+
+    pub(super) fn now() -> Option<Duration> {
+        None
+    }
 }
 
 fn millis(duration: Duration) -> f64 {
@@ -273,16 +328,41 @@ impl Progress {
     }
 
     /// Register the planned tree. `plan` is described before anything ran, on a stack
-    /// that fits its depth. Returns the handle of its root.
-    pub(super) fn plan(self: &Arc<Self>, ctx: &Arc<Ctx>, plan: &CursorPlan) -> Option<Handle> {
-        let json = raw(plan)?;
+    /// that fits its depth. Returns the handle of its root, or the refusal of a budget
+    /// that has no room for the plan and its operators.
+    pub(super) fn plan(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        plan: &CursorPlan,
+    ) -> crate::Result<Option<Handle>> {
+        let Some(bytes) = written_bytes(plan) else {
+            return Ok(None);
+        };
+        if self.live.lock().closed {
+            return Ok(None);
+        }
+        let mut count = 0;
+        let node_bytes = tree_bytes(plan, 1, 1, &mut count);
+        let node_charge = ctx.charge(node_bytes)?.into_retained(node_bytes)?;
+        let writing = ctx.charge(bytes.saturating_mul(WRITING))?;
+        let Some(json) = raw(plan) else {
+            return Ok(None);
+        };
+        let plan_charge = writing.into_retained(bytes)?;
         let mut live = self.live.lock();
+        if live.closed {
+            return Ok(None);
+        }
         live.redacted = ctx.should_redact_plan();
-        live.nodes.clear();
+        live.nodes = Vec::with_capacity(count);
+        live.node_bytes = 0;
+        live.admitted = node_bytes;
+        live.node_charges = node_charge.into_iter().collect();
         live.add(None, 0, plan);
         live.plan = Some(json);
+        live.plan_charge = plan_charge;
         drop(live);
-        Some(Handle::new(self, ctx, 0))
+        Ok(Some(Handle::new(self, ctx, 0)))
     }
 
     pub(super) fn sent(&self, rows: u64) {
@@ -298,38 +378,58 @@ impl Progress {
         }
     }
 
-    /// The query ended with the executed `plan`, whose counts replace the live ones, on a
-    /// stack that fits the plan's depth.
-    pub(super) fn finish(&self, ctx: &Ctx, plan: &CursorPlan, status: CursorStatus) {
-        let json = raw(plan);
+    /// The consumer has everything that it asked for, although the operators have more, such
+    /// as the first row of an ASK. A cursor that is closed without this was abandoned.
+    pub(super) fn satisfied(&self) {
         let mut live = self.live.lock();
         if live.outcome.is_none() {
-            let cancelled = ctx.cancel.load(Ordering::Relaxed);
+            live.end(Outcome::Ok);
+        }
+    }
+
+    /// The query ended with the executed `plan`, whose counts replace the live ones, on a
+    /// stack that fits the plan's depth. The planned tree stays when the budget has no room
+    /// to write the executed one.
+    pub(super) fn finish(&self, ctx: &Ctx, plan: &CursorPlan, status: CursorStatus) {
+        let executed = written_bytes(plan).and_then(|bytes| {
+            let writing = ctx.try_charge_optional(bytes.saturating_mul(WRITING))?;
+            let json = raw(plan)?;
+            Some((json, writing.into_retained(bytes).ok()?))
+        });
+        let mut live = self.live.lock();
+        if live.outcome.is_none() {
             live.end(match status {
                 CursorStatus::Failed => Outcome::Error,
-                CursorStatus::Stopped if cancelled => Outcome::Cancelled,
+                // nothing said that its consumer had enough
+                CursorStatus::Stopped => Outcome::Cancelled,
                 _ => Outcome::Ok,
             });
         }
         if !live.nodes.is_empty() {
             live.settle(0, plan);
         }
-        let ok = live.outcome == Some(Outcome::Ok);
         for node in &mut live.nodes {
             node.memory = 0;
-            if ok {
-                node.state = match node.state {
-                    // an operator that did not reach its end had enough rows
-                    NodeState::Running => NodeState::Done,
-                    NodeState::Waiting => NodeState::Skipped,
-                    state => state,
-                };
-            }
+        }
+        if live.outcome == Some(Outcome::Ok) {
+            live.satisfy();
         }
         live.active.clear();
         live.last = None;
-        if json.is_some() {
-            live.plan = json;
+        if let Some((json, charge)) = executed.filter(|_| !live.closed) {
+            live.plan = Some(json);
+            live.plan_charge = charge;
+        }
+    }
+
+    /// Record the `outcome` that the query's caller settled on. It replaces the one that the
+    /// cursor saw, as the caller knows more: a response can fail after its last row, and a
+    /// preview has enough rows when its cursor is closed.
+    pub fn conclude(&self, outcome: Outcome) {
+        let mut live = self.live.lock();
+        live.end(outcome);
+        if outcome == Outcome::Ok {
+            live.satisfy();
         }
     }
 
@@ -346,6 +446,20 @@ impl Progress {
             };
             live.end(outcome);
         }
+        // what stays readable now is its keeper's to bound (see `retained_bytes`), so it
+        // does not grow any more
+        live.closed = true;
+        let plan_charge = live.plan_charge.take();
+        let node_charges = std::mem::take(&mut live.node_charges);
+        drop(live);
+        drop((plan_charge, node_charges));
+    }
+
+    /// The bytes that this progress holds, for a caller that keeps it after the query.
+    pub fn retained_bytes(&self) -> u64 {
+        let live = self.live.lock();
+        let plan = live.plan.as_ref().map_or(0, |plan| plan.get().len() as u64);
+        size_of::<Self>() as u64 + plan + live.node_bytes
     }
 
     /// Whether the query is planned, so that a snapshot has its tree.
@@ -463,6 +577,44 @@ fn raw(plan: &CursorPlan) -> Option<Arc<RawValue>> {
     serde_json::value::to_raw_value(plan).ok().map(Arc::from)
 }
 
+/// The size of the text that [`raw`] writes, which this does not keep.
+fn written_bytes(plan: &CursorPlan) -> Option<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0 += text.len() as u64;
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, plan).ok()?;
+    Some(count.0)
+}
+
+/// The bytes of a node: its place in a vector that grows by doubling, its place in its
+/// parent, and the two names with their counters.
+fn node_bytes(id: usize, operator: &str) -> u64 {
+    (2 * size_of::<Node>() + id + operator.len() + 64) as u64
+}
+
+/// The bytes of the nodes that [`Live::add`] makes of `plan`, whose id has `id` bytes, and
+/// how many they are.
+fn tree_bytes<P: Planned>(plan: &P, depth: usize, id: usize, count: &mut usize) -> u64 {
+    if *count == MAX_NODES || depth > MAX_ID_DEPTH {
+        return 0;
+    }
+    *count += 1;
+    let mut bytes = node_bytes(id, plan.info().operator.as_str());
+    for (index, child) in plan.below().iter().enumerate() {
+        let digits = index.checked_ilog10().unwrap_or(0) as usize + 1;
+        bytes += tree_bytes(child, depth + 1, id + 1 + digits, count);
+    }
+    bytes
+}
+
 /// A plan node of the cursor's tree or of an eager kernel's.
 trait Planned: Sized {
     fn info(&self) -> &PlanInfo;
@@ -488,6 +640,48 @@ impl Planned for PlanInfo {
 }
 
 impl Live {
+    /// Admit `bytes` more of nodes, unless the query's budget has no room for them.
+    fn admit(&mut self, bytes: u64) -> bool {
+        if self.closed {
+            return false;
+        }
+        let used = self.node_bytes + bytes;
+        if let Some(first) = self.node_charges.first()
+            && used > self.admitted
+        {
+            let Some(ctx) = first.owner() else {
+                return false;
+            };
+            let step = (used - self.admitted).max(GROWTH);
+            // optional, so that a refusal leaves no trace in the query that it watches
+            let Some(held) = ctx.try_charge_optional(step) else {
+                return false;
+            };
+            let Ok(Some(charge)) = held.into_retained(step) else {
+                return false;
+            };
+            self.node_charges.push(charge);
+            self.admitted += step;
+            if let Some(last) = &mut self.last {
+                // it is no operator's
+                last.memory += step;
+            }
+        }
+        self.node_bytes = used;
+        true
+    }
+
+    /// What did not reach its end had enough rows, and what did not start was not needed.
+    fn satisfy(&mut self) {
+        for node in &mut self.nodes {
+            node.state = match node.state {
+                NodeState::Running => NodeState::Done,
+                NodeState::Waiting => NodeState::Skipped,
+                state => state,
+            };
+        }
+    }
+
     /// Add `plan` below `parent` with everything under it, within the limits.
     fn add<P: Planned>(&mut self, parent: Option<u32>, index: usize, plan: &P) -> Option<u32> {
         let depth = parent.map_or(1, |p| self.nodes[p as usize].depth + 1);
@@ -496,10 +690,13 @@ impl Live {
         }
         let info = plan.info();
         let node = self.nodes.len() as u32;
-        let id = match parent {
+        let id: Arc<str> = match parent {
             None => "0".into(),
             Some(p) => format!("{}.{index}", self.nodes[p as usize].id).into(),
         };
+        if !self.admit(node_bytes(id.len(), info.operator.as_str())) {
+            return None;
+        }
         self.nodes.push(Node {
             id,
             operator: info.operator.as_str().into(),
@@ -707,7 +904,7 @@ impl Live {
                     .map(|at| millis(at.saturating_duration_since(started))),
                 self_ms: millis(own(i)),
                 total_ms: millis(totals[i]),
-                cpu_ms: (n.tracked && cfg!(unix) && !self.redacted).then(|| millis(n.cpu)),
+                cpu_ms: (n.tracked && processor::MEASURED && !self.redacted).then(|| millis(n.cpu)),
                 memory_bytes: shown(n.memory.max(0) as u64).filter(|_| n.tracked),
                 memory_peak_bytes: shown(n.memory_peak as u64).filter(|_| n.tracked),
                 spilled_bytes: shown(n.spilled).filter(|_| n.tracked),
