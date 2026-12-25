@@ -181,10 +181,24 @@ impl Size {
         Size::scalar(&Const::Null)
     }
 
-    pub fn literal(l: &Literal) -> Size {
+    /// The size of a literal whose JSON has the size `json`, or is its text.
+    pub fn literal(l: &Literal, json: Option<Size>) -> Size {
+        let text = Size::text(l.value());
         Size {
             term: quoted_literal(l),
-            ..Size::text(l.value())
+            json: json.map_or(text.json, |s| s.json),
+            ..text
+        }
+    }
+
+    /// The size of a JSON number, `true` or `false` of `bytes` bytes.
+    pub fn plain(bytes: usize) -> Size {
+        let text = Tally::plain(bytes);
+        Size {
+            text,
+            term: text,
+            json: text,
+            ..Size::null()
         }
     }
 

@@ -282,7 +282,7 @@ fn measure(v: &Value, form: Form, level: u32, seen: &mut Seen, meter: &mut Meter
     }
     let size = match v {
         Value::Null => Size::null(),
-        Value::Literal(l) => Size::literal(l),
+        Value::Literal(l) => literal_size(l),
         Value::Node(n) => {
             let mut labels = Size::list();
             for label in &*n.entity.labels {
@@ -314,6 +314,40 @@ fn measure(v: &Value, form: Form, level: u32, seen: &mut Seen, meter: &mut Meter
     };
     seen.put(address, size, meter)?;
     Ok(size)
+}
+
+/// The size of a literal. Its JSON can be longer than its lexical form, as the double
+/// nearest to a value of single precision is, so a number is measured as it is written.
+fn literal_size(l: &Literal) -> Size {
+    let json = match Scalar::of(l) {
+        Scalar::String(_) => return Size::literal(l, None),
+        Scalar::Number(t) => Size::plain(t.len()),
+        // `NaN` and the infinities are strings
+        Scalar::Float(x) if !x.is_finite() => Size::text("-Infinity"),
+        s => {
+            let mut out = Length(0);
+            match serde_json::to_writer(&mut out, &s) {
+                Ok(()) => Size::plain(out.0),
+                // counting does not fail, and no number is longer
+                Err(_) => Size::plain(352),
+            }
+        }
+    };
+    Size::literal(l, Some(json))
+}
+
+/// Counts the bytes of a text.
+struct Length(usize);
+
+impl io::Write for Length {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0 += b.len();
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn elements(
@@ -769,6 +803,44 @@ mod tests {
         assert!(too_large(admitted(&part, Form::Term)));
         let mixed = Value::List([part.clone(), Value::Null, part.clone(), part].into());
         assert!(too_large(admitted(&mixed, Form::Json)));
+    }
+
+    /// A number is counted as JSON writes it, which its lexical form can be shorter than.
+    #[test]
+    fn a_typed_literal_is_measured_as_it_is_written() {
+        let size = |v: &Value| measure(v, Form::Json, 0, &mut Seen::default(), &mut unlimited());
+        for (text, t) in [
+            ("0.1", xsd::FLOAT),
+            ("1e38", xsd::FLOAT),
+            ("-1.1e-38", xsd::FLOAT),
+            ("1", xsd::DOUBLE),
+            ("1e300", xsd::DOUBLE),
+            ("-2.2250738585072014e-308", xsd::DOUBLE),
+            ("+007", xsd::INTEGER),
+            ("-9223372036854775809", xsd::INTEGER),
+            (".5", xsd::DECIMAL),
+            ("1", xsd::BOOLEAN),
+            ("0", xsd::BOOLEAN),
+        ] {
+            let v = literal(Literal::new_typed_literal(text, t));
+            assert_eq!(size(&v).unwrap().json(), json(&v).len() as u64, "{text}");
+        }
+        for (text, t) in [
+            ("INF", xsd::DOUBLE),
+            ("-INF", xsd::FLOAT),
+            ("NaN", xsd::FLOAT),
+            ("maybe", xsd::BOOLEAN),
+            ("a\"b\\c\n\u{1}", xsd::STRING),
+        ] {
+            let v = literal(Literal::new_typed_literal(text, t));
+            assert!(size(&v).unwrap().json() >= json(&v).len() as u64, "{text}");
+        }
+        // the lexical form alone would pass
+        let tenth = literal(Literal::new_typed_literal("0.1", xsd::FLOAT));
+        let list = (0..28).fold(Value::List([tenth].into()), |v, _| {
+            Value::List([v.clone(), v].into())
+        });
+        assert!(too_large(admitted(&list, Form::Json)));
     }
 
     /// Nodes that show one subject share its properties.
