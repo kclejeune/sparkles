@@ -52,6 +52,7 @@ const ADMIN_BRANCH_ROUTES: &[&str] = &[
     "ontology",
     "reason",
     "validation",
+    "graphql",
     "prefixes",
     "describe",
     "text",

@@ -206,3 +206,144 @@ async fn protections_of_triples_apply() {
     let admin = data(&gql(&s.app, "hr", "tadmin", q).await);
     assert_eq!(admin["allDoc"]["nodes"].as_array().unwrap().len(), 2);
 }
+
+/// Accounts that write `gq`: over the whole dataset, over the graph of `ex:a1`, through
+/// the `graphql` endpoint alone, and on the branch `dev` alone.
+fn writers() -> String {
+    format!(
+        r#"
+[[users]]
+name = "wfull"
+password = "{wfull}"
+datasets = {{ gq = "write" }}
+
+[[users]]
+name = "wa"
+password = "{wa}"
+[[users.grants]]
+dataset = "gq"
+level = "read"
+[[users.grants]]
+dataset = "gq"
+level = "write"
+graphs = ["http://ex/a/*"]
+
+[[users]]
+name = "wgql"
+password = "{wgql}"
+[[users.grants]]
+dataset = "gq"
+level = "write"
+endpoints = ["graphql"]
+
+[[users]]
+name = "wdev"
+password = "{wdev}"
+[[users.grants]]
+dataset = "gq"
+level = "read"
+[[users.grants]]
+dataset = "gq"
+level = "write"
+branches = ["dev"]
+"#,
+        wfull = user_pw("wfull"),
+        wa = user_pw("wa"),
+        wgql = user_pw("wgql"),
+        wdev = user_pw("wdev"),
+    )
+}
+
+fn install_writable(ds: &sparkles_runtime::state::Dataset, graph: &str) {
+    let mut cfg = sparkles_graphql::Config::new(SDL);
+    cfg.data_graph = sparkles::guard::config::DataGraphSel::Named("union".into());
+    cfg.mutations = Some(sparkles_graphql::Mutations {
+        graph: Some(graph.into()),
+    });
+    ds.graphql
+        .put(cfg, Default::default(), &|_, _, _| true)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+}
+
+/// `gq` with mutations on `graph`.
+fn writable(kind: DbType, graph: &str) -> AuthServer {
+    let s = build_extra(format!("{}\n{}", users(), writers()));
+    let ds = match kind {
+        DbType::Persistent => s.state.create("gq", kind).unwrap(),
+        kind => s.state.attach("gq", kind, None).unwrap(),
+    };
+    load_rdf(&ds.store, DATA, oxrdfio::RdfFormat::TriG);
+    install_writable(&ds, graph);
+    s
+}
+
+#[tokio::test]
+async fn mutations_need_write_access_through_the_update_endpoint() {
+    let s = writable(DbType::Mem, "http://ex/a/1");
+    let ds = s.state.get("gq").unwrap();
+    let head = || ds.store.head_commit().seq;
+    let before = head();
+    let q = r#"mutation { updateT(id: "ex:a1", input: { p: "new" }) { p } }"#;
+    // read access runs queries only, and a grant of `graphql` does not let one write
+    for user in ["qfull", "qa", "qgql", "qquery", "wgql"] {
+        let r = gql(&s.app, "gq", user, q).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{user}: {}", r.text());
+    }
+    let r = gql(&s.app, "gq", "wgql", "{ allT { totalCount } }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(head(), before);
+    for (user, seq) in [("wfull", before + 1), ("wa", before + 2)] {
+        let q = q.replace("new", user);
+        let r = gql(&s.app, "gq", user, &q).await;
+        assert_eq!(r.status, StatusCode::OK, "{user}: {}", r.text());
+        assert_eq!(data(&r)["updateT"]["p"], *user);
+        assert_eq!(head(), seq);
+    }
+}
+
+#[tokio::test]
+async fn mutations_write_only_the_graphs_of_a_grant() {
+    let s = writable(DbType::Mem, "http://ex/b/1");
+    let ds = s.state.get("gq").unwrap();
+    let before = ds.store.head_commit().seq;
+    for q in [
+        r#"mutation { updateT(id: "ex:b1", input: { p: "new" }) { p } }"#,
+        r#"mutation { createT(input: { id: "ex:n", p: "new" }) { p } }"#,
+        r#"mutation { deleteT(id: "ex:b1") }"#,
+    ] {
+        let r = gql(&s.app, "gq", "wa", q).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{q}: {}", r.text());
+        assert!(r.json()["error"].is_string(), "{q}: {}", r.text());
+        assert_eq!(ds.store.head_commit().seq, before);
+    }
+    // the receipt of a restricted writer has no counts of the other graphs
+    let s = writable(DbType::Mem, "http://ex/a/1");
+    let q = r#"mutation { updateT(id: "ex:a1", input: { p: "new" }) { p } }"#;
+    let counts = |r: &R| {
+        r.json()["extensions"]["sparkles"]["receipt"]["commit"]
+            .get("quads")
+            .is_some()
+    };
+    assert!(!counts(&gql(&s.app, "gq", "wa", q).await));
+    let q = q.replace("new", "newer");
+    assert!(counts(&gql(&s.app, "gq", "wfull", &q).await));
+}
+
+#[tokio::test]
+async fn mutations_follow_branch_grants() {
+    let s = writable(DbType::Persistent, "http://ex/a/1");
+    let ds = s.state.get("gq").unwrap();
+    ds.store.create_branch("dev", &Default::default()).unwrap();
+    install_writable(
+        &s.state.branch_dataset(&ds, "dev").unwrap(),
+        "http://ex/a/1",
+    );
+    let before = ds.store.head_commit().seq;
+    let q = r#"mutation { updateT(id: "ex:a1", input: { p: "new" }) { p } }"#;
+    let r = gql(&s.app, "gq", "wdev", q).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = gql(&s.app, "gq@dev", "wdev", q).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(data(&r)["updateT"]["p"], "new");
+    assert_eq!(ds.store.head_commit().seq, before);
+}

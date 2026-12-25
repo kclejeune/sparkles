@@ -3,16 +3,17 @@
 //! `/$/graphql/{ds}[/versions|/draft]` manages the configuration in `graphql.json`.
 //! Every fetch group runs with the query options `/{ds}/sparql` would build for the
 //! caller, so graph views, protections of triples, budgets and the result cache apply.
+//! A mutation is a write with the checks and options of `/{ds}/update`.
 
 use super::{
     AdminBody, ApiError, ApiResult, Params, QueryBody, St, blocking, budgets, cancel_on_drop,
-    content_type, dataset, err, history, with_commit,
+    content_type, dataset, err, history, with_commit, write_error,
 };
 use axum::Extension;
 use axum::Json;
 use axum::Router;
 use axum::extract::Path;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use parking_lot::Mutex;
@@ -172,6 +173,7 @@ fn request(
 }
 
 /// `GET` or `POST /{ds}/graphql`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     st: St,
     Path(ds_name): Path<String>,
@@ -179,6 +181,7 @@ pub(super) async fn run(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    extensions: Extensions,
     QueryBody(body): QueryBody,
 ) -> ApiResult {
     let ct = media_type(&headers);
@@ -189,19 +192,35 @@ pub(super) async fn run(
             GqlError::new(Code::BadRequest, format!("no such dataset: /{ds_name}")),
         ));
     };
-    if compiled(&ds)?.is_none() {
+    let Some(schema) = compiled(&ds)? else {
         return Ok(gql_error(
             StatusCode::NOT_FOUND,
             ct,
             not_installed(&ds.name),
         ));
-    }
+    };
     let params = Params::from_query(&uri);
     let req = match request(&method, &params, &headers, &body) {
         Ok(r) => r,
         Err((status, e)) => return Ok(gql_error(status, ct, e)),
     };
     sparkles_runtime::obs::log_query_text(&req.query);
+    if method == Method::POST && schema.is_mutation(&req) {
+        return mutation(Mutation {
+            st: st.0,
+            ds,
+            ds_name,
+            p,
+            schema,
+            req,
+            params,
+            uri,
+            headers,
+            extensions,
+            ct,
+        })
+        .await;
+    }
     let mut qopts =
         super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Graphql);
     let asked = match budgets::Overrides::parse(&params) {
@@ -311,6 +330,263 @@ pub(super) async fn run(
         ..Default::default()
     };
     Ok(report.attach(resp))
+}
+
+/// A mutation, from the request that named it.
+struct Mutation {
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    /// the dataset as the path names it
+    ds_name: String,
+    p: Principal,
+    schema: Arc<Compiled>,
+    req: Request,
+    params: Params,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+    ct: &'static str,
+}
+
+/// Run a mutation. The route lets a caller with read access through, so what the update
+/// endpoint asks of a caller is checked here: write access through `update` on the
+/// branch, a primary dataset and the limits of the `update` class.
+async fn mutation(m: Mutation) -> ApiResult {
+    use sparkles_runtime::ratelimit::{Class, limit_as};
+    if let Some(denied) = sparkles_runtime::auth::dataset_denial(
+        &m.st,
+        &m.p,
+        &m.headers,
+        &m.ds_name,
+        Level::Write,
+        Endpoint::Update,
+    ) {
+        return Ok(denied);
+    }
+    if let Some(fenced) =
+        sparkles_runtime::replication::admin::check_write_fenced(&m.st, &m.ds_name)
+    {
+        return Ok(fenced);
+    }
+    let Some(rl) = m.st.rate_limit.clone() else {
+        return Ok(admitted_mutation(m).await);
+    };
+    // the client is told by the address and headers of the request
+    let mut req = axum::extract::Request::new(axum::body::Body::empty());
+    *req.uri_mut() = m.uri.clone();
+    *req.headers_mut() = m.headers.clone();
+    *req.extensions_mut() = m.extensions.clone();
+    let name = Some(m.ds_name.clone());
+    Ok(limit_as(&rl, Class::Update, name, req, |_| admitted_mutation(m)).await)
+}
+
+async fn admitted_mutation(m: Mutation) -> Response {
+    let ct = m.ct;
+    match run_mutation(m).await {
+        Ok(r) => r,
+        Err(e) => refusal(e, ct),
+    }
+}
+
+/// A refused write as a GraphQL error. The status is the one `/{ds}/update` answers with,
+/// for either media type, and the members of its body are in the error's `extensions`. A
+/// `403` keeps the plain body that every `403` of this route has.
+fn refusal(e: ApiError, ct: &'static str) -> Response {
+    let status = e.0;
+    if status == StatusCode::FORBIDDEN {
+        return e.into_response();
+    }
+    let mut body = match &e.1 {
+        J::Object(o) => o.clone(),
+        _ => Map::new(),
+    };
+    let message = api_message(&e);
+    // the status, the headers and the request's report are those of the plain error
+    let (mut parts, _) = e.into_response().into_parts();
+    parts.extensions.remove::<super::ErrorJson>();
+    parts
+        .extensions
+        .remove::<sparkles_runtime::http::validation_ctx::RejectionTurtle>();
+    let code = match status {
+        StatusCode::REQUEST_TIMEOUT => Code::Timeout,
+        StatusCode::CONFLICT => Code::Conflict,
+        StatusCode::PRECONDITION_FAILED => Code::PreconditionFailed,
+        StatusCode::UNPROCESSABLE_ENTITY => Code::ValidationRejected,
+        StatusCode::INSUFFICIENT_STORAGE => Code::BudgetExceeded,
+        _ if body.contains_key("budget") => Code::BudgetExceeded,
+        StatusCode::SERVICE_UNAVAILABLE => Code::Unavailable,
+        s if s.is_server_error() => Code::Internal,
+        _ => Code::BadUserInput,
+    };
+    for k in ["error", "_validationHeader", "_turtle"] {
+        body.remove(k);
+    }
+    if let Some(reason) = body.remove("code") {
+        body.insert("reason".into(), reason);
+    }
+    let error = body
+        .into_iter()
+        .fold(GqlError::new(code, message), |e, (k, v)| e.with(&k, v));
+    let bytes = json!({ "errors": [error.to_json()] }).to_string();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    let mut r = Response::from_parts(parts, axum::body::Body::from(bytes));
+    if let Some(report) = r.extensions_mut().get_mut::<RequestReport>() {
+        report.operation = Some(Op::Graphql);
+    }
+    r
+}
+
+async fn run_mutation(m: Mutation) -> ApiResult {
+    let Mutation {
+        st,
+        ds,
+        p,
+        schema,
+        req,
+        params,
+        headers,
+        ct,
+        ..
+    } = m;
+    if history::at_param(&params)?.is_some() {
+        return Err(bad("a mutation changes the head, so it takes no at"));
+    }
+    let asked = budgets::Overrides::parse(&params)?;
+    let mut qopts =
+        super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Graphql);
+    asked.apply(&mut qopts);
+    let timeout = super::update_timeout(&st, &params);
+    let mut write = super::validation::write_options_with_dry_run(
+        &st,
+        &params,
+        &headers,
+        timeout,
+        sparkles_runtime::http::dry_run::Mode::Optional,
+    )?;
+    // the graphs and triples the caller may change and read as a writer
+    let mut writer = sparkles::sparql::QueryOptions::default();
+    sparkles_runtime::auth::restrict(&mut writer, &p, &ds.name, Endpoint::Update);
+    write.graphs = writer.graphs;
+    write.author = super::author(&p);
+    if headers.contains_key(header::IF_MATCH) {
+        write.precondition = super::conditional::write_precondition(
+            &headers,
+            ds.store.dataset_id(),
+            &super::Target::Dataset,
+        );
+    }
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    qopts.cancel = Some(cancel.clone());
+    write.cancel = Some(cancel);
+    let restricted = write.graphs.is_some();
+    let dry = write
+        .dry_run
+        .as_ref()
+        .map(|d| {
+            super::dry_run::Request::for_write(
+                &st,
+                &headers,
+                &params,
+                d,
+                restricted,
+                Some(&p),
+                &ds,
+                &write,
+            )
+        })
+        .transpose()?;
+    let feed = sparkles_runtime::server_memory::feed::admit(&st, &ds, &p, &headers)?;
+    let opts = sparkles_graphql::Options {
+        limits: st.graphql_limits,
+        admin: p.can(&ds.name, Level::Admin),
+        explain: params.get("explain").is_some_and(super::truthy),
+        get: false,
+        at: None,
+        max_result_bytes: None,
+        query: qopts,
+    };
+    let result_limit = asked.result_limit(st.limits.max_result_bytes);
+    blocking(move || {
+        let _feed = feed;
+        let mut r = match sparkles_graphql::mutate(&schema, &ds.store, &req, &opts, write) {
+            Ok(r) => r,
+            Err(sparkles::Error::DryRun(preview)) if dry.is_some() => {
+                return Ok(dry.expect("a dry run").respond(&ds, &preview));
+            }
+            Err(e) => return Err(write_error(e, restricted)),
+        };
+        if let Some(receipt) = &r.receipt {
+            sparkles_runtime::otel::commit(receipt);
+            describe_receipt(&mut r.body, &ds, restricted);
+        }
+        let memory = sparkles_runtime::linked_data::MemoryCharge::new(
+            opts.query.grant.clone(),
+            opts.query.max_memory_bytes,
+        );
+        let limit = r.receipt.as_ref().and(result_limit);
+        let bytes = match super::buffered::json(&r.body, memory, limit) {
+            Ok(bytes) => bytes,
+            // the write is committed, so the answer still says so
+            Err(e) => {
+                let mut body = json!({"errors":[GqlError::from_engine(e).to_json()]});
+                if r.receipt.is_some() {
+                    body["data"] = J::Null;
+                    body["extensions"] = r.body["extensions"].take();
+                }
+                axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON value"))
+            }
+        };
+        let status = StatusCode::from_u16(r.outcome.status(ct == GRAPHQL_RESPONSE))
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let n = bytes.len() as u64;
+        let mut resp = (status, [(header::CONTENT_TYPE, ct)], bytes).into_response();
+        if let Some(receipt) = &r.receipt {
+            resp = super::validation::with_validation(
+                with_commit(resp, &ds, receipt.commit.seq),
+                receipt.validation.as_deref().filter(|_| !restricted),
+            );
+        }
+        let report = RequestReport {
+            operation: Some(Op::Graphql),
+            outcome: r.receipt.is_none().then_some(Outcome::ClientError),
+            rows: r
+                .receipt
+                .as_ref()
+                .map(|r| r.commit.inserted + r.commit.deleted),
+            response_bytes: Some(n),
+            graphql: Some(GraphqlReport {
+                operation: r.operation_name.clone(),
+                document: r.doc_hash.clone(),
+                groups: r.groups as u64,
+            }),
+            ..Default::default()
+        };
+        Ok(report.attach(resp))
+    })
+    .await
+    .map_err(|e| super::with_timeout(e, timeout))
+}
+
+/// Name the dataset and the branch in the receipt of a mutation's response. A caller
+/// restricted to some graphs is not shown what describes the others.
+fn describe_receipt(body: &mut J, ds: &Dataset, restricted: bool) {
+    let Some(receipt) = body
+        .pointer_mut("/extensions/sparkles/receipt")
+        .and_then(J::as_object_mut)
+    else {
+        return;
+    };
+    if restricted {
+        receipt.remove("validation");
+        if let Some(c) = receipt.get_mut("commit") {
+            super::redact_commit_json(c);
+        }
+    }
+    receipt.insert("dataset".into(), ds.name.clone().into());
+    receipt.insert("branch".into(), ds.store.branch_name().into());
 }
 
 fn api_message(e: &ApiError) -> String {

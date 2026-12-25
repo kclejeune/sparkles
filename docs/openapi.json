@@ -48270,6 +48270,9 @@
             "$ref": "#/components/parameters/ds"
           },
           {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           }
         ],
@@ -48327,6 +48330,9 @@
             "$ref": "#/components/parameters/ds"
           },
           {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
             "description": "An older version, while it is kept.",
             "in": "query",
             "name": "version",
@@ -48341,7 +48347,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -48386,6 +48392,9 @@
             "$ref": "#/components/parameters/ds"
           },
           {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
             "$ref": "#/components/parameters/ifMatch"
           },
           {
@@ -48423,7 +48432,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -48435,7 +48444,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -48499,6 +48508,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           },
           {
             "description": "Shapes when there is a shapes graph or a SHACL guard, else observed.",
@@ -48617,6 +48629,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "responses": {
@@ -81569,7 +81584,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.",
+        "description": "Runs a GraphQL document as `GET` does, from the body. When the configuration has `mutations`, a mutation runs as one write transaction. It needs `write` through the `update` endpoint and takes the write parameters of `/{ds}/update`, and `extensions.sparkles.receipt` has the commit receipt. A mutation that is refused answers with the status of an update and a GraphQL error. `dryRun=true` answers with the preview document of a dry run.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
         },
@@ -81597,6 +81612,18 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          },
+          {
+            "$ref": "#/components/parameters/commitMessage"
+          },
+          {
+            "$ref": "#/components/parameters/dryRun"
+          },
+          {
+            "$ref": "#/components/parameters/validate"
           }
         ],
         "requestBody": {
@@ -81835,6 +81862,108 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "409": {
+            "content": {
+              "application/graphql-response+json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A mutation that conflicts with the state of the dataset."
+          },
+          "412": {
+            "content": {
+              "application/graphql-response+json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "`If-Match` names another head than the one the mutation would change."
+          },
           "415": {
             "$ref": "#/components/responses/UnsupportedMediaType"
           },
@@ -81917,7 +82046,7 @@
             "cloudflareAccess": []
           }
         ],
-        "summary": "Run a GraphQL query (POST)",
+        "summary": "Run a GraphQL query or mutation",
         "tags": [
           "GraphQL"
         ],
@@ -88593,7 +88722,7 @@
       "name": "Graph algorithms"
     },
     {
-      "description": "Read-only GraphQL over a dataset, and its mapping schema.",
+      "description": "GraphQL over a dataset, and its mapping schema.",
       "externalDocs": {
         "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
       },

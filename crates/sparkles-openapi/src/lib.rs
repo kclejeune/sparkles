@@ -1100,7 +1100,7 @@ fn tags() -> J {
         ),
         (
             "GraphQL",
-            "Read-only GraphQL over a dataset, and its mapping schema.",
+            "GraphQL over a dataset, and its mapping schema.",
             "graphql",
         ),
         (

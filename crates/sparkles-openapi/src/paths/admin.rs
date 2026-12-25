@@ -941,12 +941,12 @@ fn graphql_response() -> J {
 pub(super) fn graphql(p: &mut Paths) {
     let config = || {
         json_media(any_obj().open_obj().desc(
-            "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+            "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
         ))
     };
     for (m, id, summary) in [
         (GET, "graphqlGet", "Run a GraphQL query"),
-        (POST, "graphqlPost", "Run a GraphQL query (POST)"),
+        (POST, "graphqlPost", "Run a GraphQL query or mutation"),
     ] {
         let mut o = op(m.clone(), "/{ds}/graphql", id, "GraphQL", summary)
             .doc("Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.")
@@ -971,7 +971,11 @@ pub(super) fn graphql(p: &mut Paths) {
                     }),
                     ("application/graphql", text()),
                 ]),
-            );
+            )
+            .doc("Runs a GraphQL document as `GET` does, from the body. When the configuration has `mutations`, a mutation runs as one write transaction. It needs `write` through the `update` endpoint and takes the write parameters of `/{ds}/update`, and `extensions.sparkles.receipt` has the commit receipt. A mutation that is refused answers with the status of an update and a GraphQL error. `dryRun=true` answers with the preview document of a dry run.")
+            .params(&["ifMatch", "commitMessage", "dryRun", "validate"])
+            .resp("409", "A mutation that conflicts with the state of the dataset.", Some(graphql_response()))
+            .resp("412", "`If-Match` names another head than the one the mutation would change.", Some(graphql_response()));
         }
         let o = o
             .resp_h("200", "The response, with or without execution errors.", Some(graphql_response()), commit_headers())
@@ -989,11 +993,13 @@ pub(super) fn graphql(p: &mut Paths) {
             .errors(&[404]);
 
         GET "/$/graphql/{ds}" => "getGraphqlConfig", "Get the GraphQL configuration"
+            .param("branch")
             .q_int("version", "An older version, while it is kept.")
             .resp_h("200", "The configuration with its version.", Some(config()), headers! { "ETag" => "`\"v<N>\"`" })
             .errors(&[404]);
 
         PUT "/$/graphql/{ds}" => "putGraphqlConfig", "Install a GraphQL schema"
+            .param("branch")
             .doc("Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed.")
             .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
             .body(true, "", media_content([
@@ -1005,14 +1011,17 @@ pub(super) fn graphql(p: &mut Paths) {
             .errors(&[400, 409, 412]);
 
         DELETE "/$/graphql/{ds}" => "deleteGraphqlConfig", "Remove the GraphQL configuration"
+            .param("branch")
             .param("ifMatch")
             .no_content("Removed with its versions.")
             .errors(&[404, 412]);
 
         GET "/$/graphql/{ds}/versions" => "listGraphqlVersions", "List the versions of the GraphQL configuration"
+            .param("branch")
             .ok_inline("The kept versions, newest first.", any_obj().open_obj());
 
         GET "/$/graphql/{ds}/draft" => "draftGraphqlSchema", "Draft a mapping schema"
+            .param("branch")
             .doc("Drafts a mapping schema for review, from SHACL shapes (`source=shapes`: the write-time guard's, or the graph `shapesGraph`) or from the data (`source=observed`, with the selection of `/$/schema/{ds}/shapes`). Nothing is installed.")
             .q_enum("source", &["shapes", "observed"], "Shapes when there is a shapes graph or a SHACL guard, else observed.")
             .q_str("shapesGraph", "A named graph of SHACL shapes.")

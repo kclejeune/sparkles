@@ -4898,8 +4898,8 @@ export interface paths {
         get: operations["graphqlGet"];
         put?: never;
         /**
-         * Run a GraphQL query (POST)
-         * @description Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.
+         * Run a GraphQL query or mutation
+         * @description Runs a GraphQL document as `GET` does, from the body. When the configuration has `mutations`, a mutation runs as one write transaction. It needs `write` through the `update` endpoint and takes the write parameters of `/{ds}/update`, and `extensions.sparkles.receipt` has the commit receipt. A mutation that is refused answers with the status of an update and a GraphQL error. `dryRun=true` answers with the preview document of a dry run.
          */
         post: operations["graphqlPost"];
         delete?: never;
@@ -20971,6 +20971,8 @@ export interface operations {
     getGraphqlConfig: {
         parameters: {
             query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description An older version, while it is kept. */
                 version?: number;
             };
@@ -21004,7 +21006,10 @@ export interface operations {
     };
     putGraphqlConfig: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -21061,7 +21066,10 @@ export interface operations {
     };
     deleteGraphqlConfig: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -21091,6 +21099,8 @@ export interface operations {
     draftGraphqlSchema: {
         parameters: {
             query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
                 /** @description Shapes when there is a shapes graph or a SHACL guard, else observed. */
                 source?: "shapes" | "observed";
                 /** @description A named graph of SHACL shapes. */
@@ -21138,7 +21148,10 @@ export interface operations {
     };
     listGraphqlVersions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -34947,8 +34960,17 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Add each fetch group's SPARQL, rows and time to `extensions.sparkles.plan`. */
                 explain?: boolean;
+                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
+                dryRun?: components["parameters"]["dryRun"];
+                /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
+                validate?: components["parameters"]["validate"];
             };
-            header?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+                /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
+                "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -35034,6 +35056,42 @@ export interface operations {
             };
             405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            /** @description A mutation that conflicts with the state of the dataset. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                };
+            };
+            /** @description `If-Match` names another head than the one the mutation would change. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/graphql-response+json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                    "application/json": {
+                        data?: Record<string, never> | null;
+                        errors?: Record<string, never>[];
+                        extensions?: Record<string, never>;
+                    };
+                };
+            };
             415: components["responses"]["UnsupportedMediaType"];
             /** @description A document that does not validate, or over a limit (`application/graphql-response+json`). */
             422: {

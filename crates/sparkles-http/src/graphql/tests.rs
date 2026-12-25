@@ -568,3 +568,261 @@ async fn wire_limit_keeps_nested_pages_and_partial_errors() {
         }
     }
 }
+
+// ------------------------------------------------------------------- mutations ------
+
+const GRAPHQL_JSON: &str = super::GRAPHQL_RESPONSE;
+
+/// [`SDL`] with mutations on the default graph.
+async fn install_writable(app: &Router) {
+    let r = put(
+        app,
+        "/$/graphql/org",
+        "application/json",
+        &json!({ "sdl": SDL, "mutations": {} }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+}
+
+async fn mutate(app: &Router, uri: &str, query: &str, headers: &[(&str, &str)]) -> Resp {
+    let mut req = Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, GRAPHQL_JSON);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let body = json!({ "query": query }).to_string();
+    send(app, req.body(Body::from(body)).unwrap()).await
+}
+
+fn head(s: &Server) -> u64 {
+    s.state.get("org").unwrap().store.head_commit().seq
+}
+
+const RENAME: &str = r#"mutation { updatePerson(id: "ex:p01", input: { name: "Zed" }) { name } }"#;
+
+#[tokio::test]
+async fn mutations_over_http() {
+    let s = server();
+    // off until the configuration has them
+    install(&s.app, SDL).await;
+    let r = mutate(&s.app, "/org/graphql", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.codes(), ["GRAPHQL_VALIDATION_FAILED"]);
+    let r = put(
+        &s.app,
+        "/$/graphql/org",
+        "application/json",
+        &json!({ "sdl": SDL, "mutations": {} }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let before = head(&s);
+    let r = mutate(
+        &s.app,
+        "/org/graphql",
+        r#"mutation {
+          createPerson(input: { id: "ex:new", name: "New", worksFor: "ex:o1" }) { id worksFor { name } }
+          updatePerson(id: "ex:p01", input: { knows: { add: ["ex:new"] } }) { knows { id } }
+          deletePerson(id: "ex:p02")
+        }"#,
+        &[("sparkles-commit-message", "three changes")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let j = r.json();
+    assert!(j.get("errors").is_none(), "{j:#}");
+    assert_eq!(j["data"]["createPerson"]["worksFor"]["name"], "Acme");
+    // p01 knew p02, which is gone
+    assert_eq!(
+        j["data"]["updatePerson"]["knows"],
+        json!([{ "id": "http://example.org/new" }])
+    );
+    assert_eq!(j["data"]["deletePerson"], "http://example.org/p02");
+    assert_eq!(head(&s), before + 1);
+    assert_eq!(r.header("sparkles-commit"), (before + 1).to_string());
+    let receipt = &j["extensions"]["sparkles"]["receipt"];
+    assert_eq!(receipt["dataset"], "org");
+    assert_eq!(receipt["branch"], "main");
+    assert_eq!(receipt["commit"]["message"], "three changes");
+    // GET never writes
+    let r = get(
+        &s.app,
+        "/org/graphql?query=mutation%7BdeletePerson(id:%22ex:p03%22)%7D",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{}", r.body);
+    // a missing node follows the rules of the media type
+    let q = r#"mutation { deletePerson(id: "ex:none") }"#;
+    let r = mutate(&s.app, "/org/graphql", q, &[]).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.codes(), ["NOT_FOUND"]);
+    let r = gql(&s.app, q).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.codes(), ["NOT_FOUND"]);
+    assert_eq!(head(&s), before + 1);
+}
+
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn a_rejected_mutation_rolls_back() {
+    let s = server();
+    install_writable(&s.app).await;
+    let r = put(
+        &s.app,
+        "/$/validation/org",
+        "application/json",
+        &json!({ "mode": "reject", "shapes": { "inline": SHAPES } }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let before = head(&s);
+    // the first field conforms, the second leaves a person without a name
+    let q = r#"mutation {
+      a: createPerson(input: { id: "ex:ok", name: "Ok" }) { id }
+      b: createPerson(input: { id: "ex:bad" }) { id }
+    }"#;
+    for accept in ["application/json", GRAPHQL_JSON] {
+        let r = gql_with(&s.app, q, "", accept).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        assert!(r.header("content-type").starts_with(accept));
+        assert!(!r.header("sparkles-validation").is_empty());
+        assert_eq!(r.codes(), ["VALIDATION_REJECTED"]);
+        let j = r.json();
+        assert!(j.get("data").is_none(), "{j:#}");
+        assert!(
+            j["errors"][0]["extensions"]["validation"]["results"].is_array(),
+            "{j:#}"
+        );
+        assert!(!r.body.contains("_turtle"));
+    }
+    assert_eq!(head(&s), before);
+    let r = gql(&s.app, r#"{ person(id: "ex:ok") { id } }"#).await;
+    assert_eq!(r.json()["data"]["person"], J::Null);
+    // the shapes hold for the whole request: a later field can repair an earlier one
+    let r = mutate(
+        &s.app,
+        "/org/graphql",
+        r#"mutation {
+          a: createPerson(input: { id: "ex:late" }) { name }
+          b: updatePerson(id: "ex:late", input: { name: "Late" }) { name }
+        }"#,
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["data"]["a"]["name"], "Late");
+    assert!(!r.header("sparkles-validation").is_empty());
+}
+
+#[tokio::test]
+async fn mutation_preconditions_and_dry_runs() {
+    let s = server();
+    install_writable(&s.app).await;
+    let tag = |s: &Server| {
+        let ds = s.state.get("org").unwrap();
+        format!(
+            "\"{}.{}\"",
+            ds.store.dataset_id(),
+            ds.store.head_commit().seq
+        )
+    };
+    let old = get(&s.app, "/org/data?default").await.header("etag");
+    assert!(!old.is_empty(), "no ETag; the head is {}", tag(&s));
+    // a dry run reports and commits nothing
+    let before = head(&s);
+    let r = mutate(&s.app, "/org/graphql?dryRun=true", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.header("sparkles-dry-run"), "true");
+    assert_eq!(head(&s), before);
+    let r = mutate(&s.app, "/org/graphql", RENAME, &[("if-match", &old)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["data"]["updatePerson"]["name"], "Zed");
+    // the head has moved, so the same tag is refused
+    let q = r#"mutation { deletePerson(id: "ex:p01") }"#;
+    let r = mutate(&s.app, "/org/graphql", q, &[("if-match", &old)]).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(r.codes(), ["PRECONDITION_FAILED"]);
+    assert_eq!(head(&s), before + 1);
+    // a mutation has no past to change
+    let r = mutate(&s.app, "/org/graphql?at=1", q, &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    // a result over the limit comes after the commit, so the receipt is kept
+    let long = "x".repeat(1_200_000);
+    let r = send(
+        &s.app,
+        Request::post("/org/graphql?max-result-mb=1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "query": "mutation($n: String!) { updatePerson(id: \"ex:p01\", input: { name: $n }) { name } }",
+                    "variables": { "n": long },
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.codes(), ["BUDGET_EXCEEDED"]);
+    let j = r.json();
+    assert_eq!(
+        j["extensions"]["sparkles"]["receipt"]["commit"]["seq"],
+        before + 2
+    );
+    assert_eq!(head(&s), before + 2);
+}
+
+#[tokio::test]
+async fn mutations_stay_on_their_branch() {
+    let s = server();
+    install_writable(&s.app).await;
+    let ds = s.state.get("org").unwrap();
+    ds.store.create_branch("dev", &Default::default()).unwrap();
+    // each branch has a configuration of its own
+    let r = put(
+        &s.app,
+        "/$/graphql/org?branch=dev",
+        "application/json",
+        &json!({ "sdl": SDL, "mutations": {} }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let main = head(&s);
+    let r = mutate(&s.app, "/org@dev/graphql", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["data"]["updatePerson"]["name"], "Zed", "{j:#}");
+    assert_eq!(j["extensions"]["sparkles"]["receipt"]["branch"], "dev");
+    assert_eq!(head(&s), main);
+    let name = r#"{ person(id: "ex:p01") { name } }"#;
+    let r = gql(&s.app, name).await;
+    assert_eq!(r.json()["data"]["person"]["name"], "P01");
+    let r = gql_with(&s.app, name, "?branch=dev", GRAPHQL_JSON).await;
+    assert_eq!(r.json()["data"]["person"]["name"], "Zed");
+}
+
+#[tokio::test]
+async fn a_read_only_server_refuses_mutations() {
+    let mut s = server();
+    install_writable(&s.app).await;
+    // a second server over the same installed schema
+    let Server { _dir, state, app } = s;
+    drop(app);
+    let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("the state is shared"));
+    state.read_only = true;
+    let state = Arc::new(state);
+    s = Server {
+        _dir,
+        app: router(state.clone()),
+        state,
+    };
+    let before = head(&s);
+    let r = mutate(&s.app, "/org/graphql", RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(r.json()["error"], "server is read-only");
+    assert_eq!(head(&s), before);
+    let r = gql(&s.app, "{ allPerson { totalCount } }").await;
+    assert_eq!(r.json()["data"]["allPerson"]["totalCount"], 40);
+}
