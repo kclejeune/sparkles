@@ -1245,3 +1245,126 @@ fn projection_only_registry_writes_format_4_upgrades_from_v1_and_works_with_hist
         "evidence-unavailable"
     );
 }
+
+fn mark(s: &Store, graph: &str) -> Result<()> {
+    crate::view_contract::graphs::update(s, |g| {
+        g.mark(graph);
+        Ok(())
+    })
+    .map(drop)
+}
+
+fn marks(s: &Store) -> Vec<String> {
+    let marks = s.undeclassified_view_graphs().unwrap();
+    marks.iter().map(|g| g.to_string()).collect()
+}
+
+/// The marks of view graphs fail closed when their recorded file is missing or is not
+/// the recorded one, and nothing replaces the record with an empty one.
+#[test]
+fn missing_view_marks_fail_closed() {
+    use crate::view_contract::graphs;
+    let old = br#"{"format":1,"profile":1,"graphs":{}}"#;
+    for replaced in [None, Some(&old[..])] {
+        let (dir, s) = setup();
+        enable(&s, &[M]);
+        mark(&s, "urn:v").unwrap();
+        assert_eq!(marks(&s), ["urn:v"]);
+        let cap = s.backup_capture("marked").unwrap();
+        assert_eq!(cap.undeclassified_view_graphs().unwrap(), ["urn:v"]);
+        drop(cap);
+        drop(s);
+        let root = dir.path().join("ds");
+        let saved = std::fs::read(root.join(graphs::FILE)).unwrap();
+        match replaced {
+            None => std::fs::remove_file(root.join(graphs::FILE)).unwrap(),
+            Some(b) => std::fs::write(root.join(graphs::FILE), b).unwrap(),
+        }
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(
+            managed_code(s.undeclassified_view_graphs()),
+            "managed-unavailable"
+        );
+        assert_eq!(managed_code(graphs::read(&s)), "managed-unavailable");
+        // neither a repair nor a later change adopts the file
+        assert_eq!(managed_code(graphs::repair(&s)), "managed-unavailable");
+        assert_eq!(managed_code(mark(&s, "urn:w")), "managed-unavailable");
+        assert_eq!(
+            std::fs::read(root.join(graphs::FILE)).ok().as_deref(),
+            replaced
+        );
+        drop(s);
+        // another owner's damage leaves the marks readable
+        std::fs::write(root.join(graphs::FILE), saved).unwrap();
+        std::fs::remove_file(root.join("evidence.json")).unwrap();
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert!(s.managed_graphs().is_err());
+        assert_eq!(marks(&s), ["urn:v"]);
+    }
+    // a dataset that never had a view graph has no marks to lose
+    let (dir, s) = setup();
+    enable(&s, &[M]);
+    drop(s);
+    let root = dir.path().join("ds");
+    std::fs::remove_file(root.join("evidence.json")).unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    assert!(s.managed_graphs().is_err());
+    assert!(marks(&s).is_empty());
+}
+
+/// A change of the view graphs that stops after its settings file is repaired on the
+/// live store and after a reopen, with and without configuration history.
+#[test]
+fn an_interrupted_view_graph_change_is_repaired() {
+    use crate::view_contract::graphs;
+    let insert = "INSERT DATA { GRAPH <urn:free> { <urn:x> <urn:p> 1 } }";
+    for (history, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("history {history}, reopen {reopen}");
+        let (dir, mut s) = setup();
+        let root = dir.path().join("ds");
+        mark(&s, "urn:v").unwrap();
+        if history {
+            drop(s);
+            let prep =
+                crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+            crate::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+            s = Store::open(&root, StoreOptions::default()).unwrap();
+        }
+        s.set_failpoint(
+            "managed-settings-written",
+            Some(Arc::new(|_| panic!("interrupted"))),
+        );
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mark(&s, "urn:w")));
+        assert!(r.is_err(), "{what}");
+        s.set_failpoint("managed-settings-written", None);
+        if reopen {
+            drop(s);
+            s = Store::open(&root, StoreOptions::default()).unwrap();
+        }
+        assert_eq!(managed_code(upd(&s, insert)), "managed-unavailable");
+        assert_eq!(
+            managed_code(s.undeclassified_view_graphs()),
+            "managed-unavailable",
+            "{what}"
+        );
+        graphs::repair(&s).unwrap();
+        // the verified history undoes the change, and the file alone completes it
+        let expected: &[&str] = if history {
+            &["urn:v"]
+        } else {
+            &["urn:v", "urn:w"]
+        };
+        assert_eq!(marks(&s), expected, "{what}");
+        upd(&s, insert).unwrap();
+        mark(&s, "urn:y").unwrap();
+        drop(s);
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(marks(&s).len(), expected.len() + 1, "{what}");
+        assert!(s.managed_graphs().is_ok(), "{what}");
+        drop(s);
+        if history {
+            crate::check::configuration_history(&root, true, &crate::task::Control::none())
+                .unwrap();
+        }
+    }
+}

@@ -546,17 +546,22 @@ fn prepare_history_gone_for_epoch(
 /// Refuse to replicate a dataset with a graph that a view wrote without `declassify`. A
 /// replica gets the triples and not the mark, so it would show them to readers that this
 /// server refuses (spec F13 §6.1).
-fn undeclassified(store: &sparkles::store::Store) -> Result<Option<Response>, ApiError> {
-    let marks = store.undeclassified_view_graphs()?;
-    let Some(graph) = marks.first() else {
-        return Ok(None);
-    };
-    let body = json!({
-        "error": format!("the view graph <{graph}> is not declassified, and a replica would not restrict it"),
-        "code": "declassify-required",
-        "graph": graph,
-    });
-    Ok(Some((StatusCode::CONFLICT, Json(body)).into_response()))
+fn undeclassified(store: &sparkles::store::Store) -> Result<(), ApiError> {
+    match store.undeclassified_view_graphs()?.first() {
+        Some(graph) => Err(declassify_required(graph)),
+        None => Ok(()),
+    }
+}
+
+fn declassify_required(graph: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        json!({
+            "error": format!("the view graph <{graph}> is not declassified, and a replica would not restrict it"),
+            "code": "declassify-required",
+            "graph": graph,
+        }),
+    )
 }
 
 fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
@@ -603,9 +608,7 @@ pub async fn commits(
         }
     }
 
-    if let Some(refusal) = undeclassified(&dataset.store)? {
-        return Ok(refusal);
-    }
+    undeclassified(&dataset.store)?;
 
     // 2. Reject ahead-of-primary cursors BEFORE recording any follower hold (P2-1).
     let head_now = dataset.store.head_commit().seq;
@@ -685,9 +688,7 @@ pub async fn commits(
 
     // A view that marked its graph before this follower was recorded did not see it, and
     // one that marks later does.
-    if let Some(refusal) = undeclassified(&dataset.store)? {
-        return Ok(refusal);
-    }
+    undeclassified(&dataset.store)?;
 
     let binary = headers
         .get(header::ACCEPT)
@@ -1058,9 +1059,7 @@ pub async fn create_capture(
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
     let dataset = open_dataset(&st, &ds)?;
-    if let Some(refusal) = undeclassified(&dataset.store)? {
-        return Ok(refusal);
-    }
+    undeclassified(&dataset.store)?;
     let cfg = st.replication.config.load_full();
     let id = uuid::Uuid::new_v4().to_string();
     let reservation = match st
@@ -1116,6 +1115,11 @@ pub async fn create_capture(
                     return Err(e.into());
                 }
             };
+            // A view can have marked and written its graph since the check above, so the
+            // registry inside the capture decides.
+            if let Some(graph) = cap.undeclassified_view_graphs()?.first() {
+                return Err(declassify_required(graph));
+            }
             #[cfg(any(test, feature = "failpoints"))]
             rep_mgr_hook.run_capture_build_hook(&id_clone);
             let now_ms = chrono::Utc::now().timestamp_millis();

@@ -5317,7 +5317,7 @@ reason.
 | GET | `/$/views/{ds}` | `read` | `{dataset, views: [...]}`, each view with its definition and state but without its plan. |
 | GET | `/$/views/{ds}/{name}` | `read` | The view with its state, its columns, its rows counted with multiplicity, `stateBytes`, the passes run and skipped, `passMs`, `recomputeMs`, `evaluation` and its plan. A caller who may not read the view's rows gets neither `rows` nor `stateBytes`, here or in the list. |
 | PUT | `/$/views/{ds}/{name}` | `admin` | Defines or replaces the view and starts its first evaluation as a `view-build` task. `201` for a new view, `200` otherwise, with the plan and `task`. Cancelling the task suspends the view until a rebuild. A definition larger than 1 MiB is `400 invalid-view`. |
-| DELETE | `/$/views/{ds}/{name}` | `admin` | Removes the view and its state (`204`). The triples of a graph view stay in an ordinary graph unless `?dropGraph=true` deletes them on every branch. |
+| DELETE | `/$/views/{ds}/{name}` | `admin` | Removes the view and its state (`204`). The triples of a graph view stay in an ordinary graph unless `?dropGraph=true` deletes them on every branch, which needs `admin` on every branch. |
 | POST | `/$/views/{ds}/{name}/rebuild` | `admin` | Evaluates the view again from scratch as a task and lifts a suspension (`202`), including the pause of a restored or cloned view. A `--read-only` server answers `403`. |
 
 A view's `state` is `building` while it is evaluated, `current` at the head commit,
@@ -5354,6 +5354,7 @@ if it selects branches other than `main`. Under a policy that restricts reads, c
 below `admin` see a marked graph as a graph that does not exist, at the head and at past
 commits. The mark outlives the view and the graph's triples. While a dataset has a marked
 graph, its [replication](#replication) feed and captures answer `409 declassify-required`.
+When the record of marks is missing or cannot be verified, those callers see no graph.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|

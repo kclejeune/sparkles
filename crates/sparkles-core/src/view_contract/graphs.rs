@@ -16,11 +16,16 @@
 //! an administrator's declassification removes it. The mark names the graph's IRI, so
 //! it covers the graph in every branch and in every past commit.
 //!
+//! `replaces`, absent in the first file, is the digest of the file that this one replaced.
+//! The registry records the digest of the current file, so a file that does not match it
+//! is the unfinished change of a crash only when it replaces the recorded one. Any other
+//! file, such as an older copy, could lack a mark, and the dataset then fails closed.
+//!
 //! A release that does not know the file would answer reads of a marked graph, so the
 //! dataset requires reader [`READER`] before the file is first written.
 
 use crate::error::{Error, Result};
-use crate::managed::{OwnerEntry, OwnerKind};
+use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -74,11 +79,18 @@ struct RawFile {
     _format: u32,
     profile: u32,
     graphs: BTreeMap<String, ViewGraph>,
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 impl ViewGraphs {
     /// Parse the file, refusing a format or profile this build does not know.
     pub fn parse(bytes: &[u8]) -> Result<ViewGraphs> {
+        Self::parse_file(bytes).map(|(graphs, _)| graphs)
+    }
+
+    /// The content of the file, and the digest of the file that it replaced.
+    fn parse_file(bytes: &[u8]) -> Result<(ViewGraphs, Option<String>)> {
         let corrupt = |e: serde_json::Error| Error::Corrupt(format!("{FILE}: {e}"));
         let v: serde_json::Value = serde_json::from_slice(bytes).map_err(corrupt)?;
         crate::formats::check_settings(FILE, &v)?;
@@ -89,15 +101,16 @@ impl ViewGraphs {
                 raw.profile
             )));
         }
-        Ok(ViewGraphs { graphs: raw.graphs })
+        Ok((ViewGraphs { graphs: raw.graphs }, raw.replaces))
     }
 
-    /// The bytes of the file.
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        crate::formats::settings_to_vec(
-            FILE,
-            &serde_json::json!({ "profile": PROFILE, "graphs": &self.graphs }),
-        )
+    /// The bytes of the file that replaces the one with the digest `replaces`.
+    fn to_bytes(&self, replaces: Option<&str>) -> Result<Vec<u8>> {
+        let mut file = serde_json::json!({ "profile": PROFILE, "graphs": &self.graphs });
+        if let Some(digest) = replaces {
+            file["replaces"] = digest.into();
+        }
+        crate::formats::settings_to_vec(FILE, &file)
     }
 
     /// The graph reserved for `view`.
@@ -126,8 +139,8 @@ impl ViewGraphs {
             .map(|(iri, _)| iri.as_str())
     }
 
-    /// Reserve `graph` for `view`, in place of any other graph of that view. Another
-    /// view's graph is refused.
+    /// Reserve `graph` for `view`, which keeps the graphs that it already has until
+    /// [`keep`](Self::keep) releases them. Another view's graph is refused.
     pub fn reserve(&mut self, view: &str, graph: &str) -> Result<()> {
         if let Some(other) = self.view_of(graph)
             && other != view
@@ -137,24 +150,36 @@ impl ViewGraphs {
                 format!("graph <{graph}> is the output of the view {other}"),
             ));
         }
-        self.release(view);
         self.graphs.entry(graph.to_string()).or_default().view = Some(view.to_string());
         Ok(())
     }
 
     /// Release the graph of `view`. A mark on the graph stays.
     pub fn release(&mut self, view: &str) {
-        self.release_where(|v| v == view);
+        self.keep(view, None);
     }
 
-    /// Release the graph of every view that `gone` names. Marks stay.
-    pub fn release_where(&mut self, gone: impl Fn(&str) -> bool) {
-        for g in self.graphs.values_mut() {
-            if g.view.as_deref().is_some_and(&gone) {
+    /// Release every graph of `view` but `graph`, which its definition names. Marks stay.
+    pub fn keep(&mut self, view: &str, graph: Option<&str>) {
+        self.release_where(|v, g| v == view && Some(g) != graph);
+    }
+
+    /// Release every graph whose view and IRI `gone` accepts. Marks stay.
+    pub fn release_where(&mut self, gone: impl Fn(&str, &str) -> bool) {
+        for (iri, g) in &mut self.graphs {
+            if g.view.as_deref().is_some_and(|v| gone(v, iri)) {
                 g.view = None;
             }
         }
         self.tidy();
+    }
+
+    /// Record `graph` again as `before` did, for a change that did not happen.
+    pub fn restore(&mut self, graph: &str, before: &ViewGraphs) {
+        match before.graphs.get(graph) {
+            Some(g) => self.graphs.insert(graph.to_string(), g.clone()),
+            None => self.graphs.remove(graph),
+        };
     }
 
     /// Mark `graph` as holding data nobody declassified.
@@ -218,10 +243,19 @@ pub(crate) fn marks(settings: &BTreeMap<OwnerKind, Arc<[u8]>>) -> Arc<[Box<str>]
 }
 
 /// The view graphs of the store's dataset, and the registry revision they were read at.
+/// Fails when the registry records them and their file is missing or does not match.
 pub fn read(store: &Store) -> Result<(ViewGraphs, u64)> {
     let Some(s) = store.managed_snapshot()? else {
         return Ok((ViewGraphs::default(), 0));
     };
+    if let Some(reason) = &s.unavailable
+        && let Some(recorded) = s.graphs.owners.get(&OwnerKind::Views)
+        && s.settings
+            .get(&OwnerKind::Views)
+            .is_none_or(|b| crate::managed::settings_digest(b) != recorded.settings_digest)
+    {
+        return Err(unverified(reason));
+    }
     let graphs = match s.settings.get(&OwnerKind::Views) {
         Some(b) => ViewGraphs::parse(b)?,
         None => ViewGraphs::default(),
@@ -231,12 +265,14 @@ pub fn read(store: &Store) -> Result<(ViewGraphs, u64)> {
 
 /// Change the view graphs of a dataset durably through its main store, and return them
 /// as changed. `change` runs again when the registry moved meanwhile. A change that
-/// leaves them as they are writes nothing. The caller holds no write transaction of the
-/// dataset, since the change waits for the running ones.
+/// leaves them as they are writes nothing. An interrupted earlier change is finished
+/// first. The caller holds no write transaction of the dataset, since the change waits
+/// for the running ones.
 pub fn update(
     store: &Store,
     mut change: impl FnMut(&mut ViewGraphs) -> Result<()>,
 ) -> Result<ViewGraphs> {
+    repair(store)?;
     let mut tries = 0;
     loop {
         let (before, revision) = read(store)?;
@@ -253,27 +289,51 @@ pub fn update(
 }
 
 /// Finish a change that a crash left between the settings file and the registry, which
-/// refuses every write of the dataset until then.
+/// refuses every write of the dataset until then. With configuration history the
+/// verified settings of the recorded generation are written again, which undoes the
+/// change. Without it the file on disk is completed when it replaces the recorded one. Any
+/// other file, or none, cannot be repaired.
 pub fn repair(store: &Store) -> Result<()> {
     let Some(s) = store.managed_snapshot()? else {
         return Ok(());
     };
-    if s.unavailable.is_none() {
-        return Ok(());
-    }
-    let Some(bytes) = s.settings.get(&OwnerKind::Views) else {
+    let (Some(reason), Some(recorded)) = (&s.unavailable, s.graphs.owners.get(&OwnerKind::Views))
+    else {
         return Ok(());
     };
-    let recorded = s.graphs.owners.get(&OwnerKind::Views);
-    if recorded.is_some_and(|e| e.settings_digest == crate::managed::settings_digest(bytes)) {
+    // from the verified history when the dataset keeps one, else from the disk
+    let Some(bytes) = s.settings.get(&OwnerKind::Views) else {
+        return Err(unverified(reason));
+    };
+    if recorded.settings_digest == crate::managed::settings_digest(bytes)
+        && store
+            .managed_settings_on_disk(OwnerKind::Views)?
+            .is_some_and(|disk| disk == **bytes)
+    {
         // another owner's file is the damaged one
         return Ok(());
     }
-    install(store, &ViewGraphs::parse(bytes)?, s.graphs.revision)
+    let (graphs, replaces) = ViewGraphs::parse_file(bytes)?;
+    if recorded.settings_digest != crate::managed::settings_digest(bytes)
+        && replaces.as_ref() != Some(&recorded.settings_digest)
+    {
+        return Err(unverified(reason));
+    }
+    install(store, &graphs, s.graphs.revision)
+}
+
+fn unverified(reason: &str) -> Error {
+    ManagedError::error(
+        ManagedErrorKind::Unavailable,
+        format!("{reason}; the record of view graphs in {FILE} cannot be verified"),
+    )
 }
 
 fn install(store: &Store, graphs: &ViewGraphs, revision: u64) -> Result<()> {
-    let bytes = graphs.to_bytes()?;
+    let recorded = store
+        .managed_snapshot()?
+        .and_then(|s| s.graphs.owners.get(&OwnerKind::Views).cloned());
+    let bytes = graphs.to_bytes(recorded.as_ref().map(|e| e.settings_digest.as_str()))?;
     let entry = OwnerEntry::for_settings(PROFILE, graphs.reserved(), &bytes);
     store.require_dataset_reader(READER)?;
     store
@@ -298,9 +358,25 @@ mod tests {
             (g.graph_of("a"), g.view_of("urn:a")),
             (Some("urn:a"), Some("a"))
         );
-        assert_eq!(ViewGraphs::parse(&g.to_bytes().unwrap()).unwrap(), g);
+        for replaces in [None, Some("sha256:00")] {
+            let bytes = g.to_bytes(replaces).unwrap();
+            assert_eq!(
+                ViewGraphs::parse_file(&bytes).unwrap(),
+                (g.clone(), replaces.map(str::to_string))
+            );
+        }
         // the view moves to another graph, and the first stays marked
+        let before = g.clone();
         g.reserve("a", "urn:b").unwrap();
+        assert_eq!(
+            g.reserved(),
+            ["urn:a", "urn:b"],
+            "both until the view moved"
+        );
+        g.restore("urn:b", &before);
+        assert_eq!(g, before);
+        g.reserve("a", "urn:b").unwrap();
+        g.keep("a", Some("urn:b"));
         assert_eq!(g.reserved(), ["urn:b"]);
         assert!(g.marked("urn:a") && !g.marked("urn:b"));
         g.release("a");

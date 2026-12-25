@@ -318,6 +318,10 @@ pub(super) async fn delete_view(
         return Err(read_only(&ds_name, &name, &p));
     }
     let ds = dataset(&st, &ds_name)?;
+    // the triples go on every branch, also on those the definition does not select
+    if q.drop_graph {
+        whole_dataset(&p, &ds.name)?;
+    }
     let ds2 = ds.clone();
     let n2 = name.clone();
     let admin = p.clone();

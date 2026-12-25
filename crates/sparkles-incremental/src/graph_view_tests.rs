@@ -503,3 +503,208 @@ fn a_branch_shares_the_reservation() {
     );
     rt.close(&s);
 }
+
+fn named(graph: &str) -> ViewDef {
+    let mut d = ViewDef::graph(PAIRS);
+    d.graph = Some(graph.into());
+    d
+}
+
+/// A cancellation that arrives while a round writes the graph, before or after it applied
+/// the changes, keeps the round from committing them.
+#[test]
+fn a_cancellation_during_the_write_publishes_nothing() {
+    for failpoint in ["view-graph-writing", "view-graph-applied"] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+        rt.put(&s, "other", named("urn:other")).unwrap();
+        let head = s.head_commit().seq;
+        let cancelled = Arc::new(AtomicU64::new(0));
+        let (seen, target) = (cancelled.clone(), rt.clone());
+        s.set_failpoint(
+            failpoint,
+            Some(Arc::new(move |_| {
+                if target.cancel_build("pairs", None).unwrap() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+        );
+        rt.round(&s);
+        s.set_failpoint(failpoint, None);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1, "{failpoint}");
+        assert!(suspended(&rt, &s, "pairs").starts_with("cancelled"));
+        assert!(triples(&s, OUT).is_empty(), "{failpoint}");
+        // the round's other view is written without it
+        assert_eq!(triples(&s, "urn:other").len(), 3, "{failpoint}");
+        assert_eq!(s.head_commit().seq, head + 1, "{failpoint}");
+        rt.rebuild("pairs").unwrap();
+        rt.round(&s);
+        assert_eq!(triples(&s, OUT).len(), 3, "{failpoint}");
+        rt.close(&s);
+    }
+}
+
+/// A replacement keeps the former graph reserved until the new definition is durable. A
+/// refused one changes nothing, and after a crash the definition on disk decides.
+#[test]
+fn a_replacement_keeps_the_former_graph_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    upd(&s, "INSERT DATA { GRAPH <urn:full> { <urn:a> <urn:p> 1 } }");
+    let rt = runtime(&s, dir.path());
+    rt.put(&s, "one", named("urn:g")).unwrap();
+    rt.round(&s);
+    let record = graphs::read(&s).unwrap().0;
+    let mut everywhere = named("urn:full");
+    everywhere.branches = vec!["*".into()];
+    for def in [named("urn:full"), everywhere] {
+        let e = rt.put(&s, "one", def).unwrap_err();
+        assert_eq!(e.code(), "view-graph", "{e}");
+        assert_eq!(graphs::read(&s).unwrap().0, record);
+    }
+    let head = s.head_commit().seq;
+
+    s.set_failpoint(
+        "view-definition-writing",
+        Some(Arc::new(|_| panic!("crash"))),
+    );
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.put(&s, "one", named("urn:h"))
+    }));
+    assert!(r.is_err());
+    s.set_failpoint("view-definition-writing", None);
+    assert_eq!(
+        graphs::read(&s).unwrap().0.reserved(),
+        ["urn:g", "urn:h"],
+        "both are reserved until the definition is written"
+    );
+    drop(rt);
+    drop(s);
+    let s = open(dir.path());
+    let rt = runtime(&s, dir.path());
+    rt.round(&s);
+    assert_eq!(graphs::read(&s).unwrap().0, record);
+    assert!(matches!(
+        rt.get(&s, "one").unwrap().state,
+        ViewState::Current
+    ));
+    assert_eq!(s.head_commit().seq, head);
+    assert_eq!(triples(&s, "urn:g").len(), 3);
+    rt.close(&s);
+}
+
+/// A deletion with its graph that waits for a replacement of the view drops the graph of
+/// the definition that it removes, not the one that was there when it was asked.
+#[test]
+fn a_deletion_drops_the_graph_of_the_definition_it_removes() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    rt.put(&s, "one", named("urn:g")).unwrap();
+    rt.round(&s);
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some((entered_tx, release_rx)));
+    s.set_failpoint(
+        "managed-reader-raised",
+        Some(Arc::new(move |_| {
+            let waiting = gate.lock().unwrap().take();
+            if let Some((entered, release)) = waiting {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        })),
+    );
+    std::thread::scope(|t| {
+        let put = t.spawn(|| rt.put(&s, "one", named("urn:h")).map(drop));
+        entered.recv().unwrap();
+        let delete = t.spawn(|| rt.remove(&s, "one", true, |_| Ok(())));
+        // the deletion has read the view by now, or reads it later: both must hold
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        release.send(()).unwrap();
+        put.join().unwrap().unwrap();
+        delete.join().unwrap().unwrap();
+    });
+    s.set_failpoint("managed-reader-raised", None);
+    assert!(rt.get(&s, "one").is_err());
+    assert_eq!(triples(&s, "urn:g").len(), 3, "the former graph is kept");
+    assert!(graphs::read(&s).unwrap().0.reserved().is_empty());
+    rt.close(&s);
+}
+
+/// Commits that run out of time suspend the view after a few attempts, while waiting for
+/// another writer does not count against it.
+#[test]
+fn only_timeouts_of_the_write_itself_suspend() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let limit = Duration::from_millis(500);
+    let rt = Runtime::open(
+        Some(dir.path().to_path_buf()),
+        s.dataset_id(),
+        RuntimeOptions {
+            pass_timeout: limit,
+            ..Default::default()
+        },
+    );
+    rt.set_host(Arc::new(OpenHost));
+    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 3);
+
+    upd(&s, "INSERT DATA { <urn:d> <urn:in> <urn:t2> }");
+    let (held_tx, held) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let store = &s;
+    std::thread::scope(|t| {
+        t.spawn(move || {
+            let txn = store
+                .try_write_with(CommitKind::Update, Default::default())
+                .unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(txn);
+        });
+        held.recv().unwrap();
+        for _ in 0..4 {
+            rt.round(&s);
+        }
+        release.send(()).unwrap();
+    });
+    assert_eq!(triples(&s, OUT).len(), 3);
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 4, "the view waited for the writer");
+
+    upd(&s, "INSERT DATA { <urn:e> <urn:in> <urn:t2> }");
+    s.set_failpoint(
+        "view-graph-applied",
+        Some(Arc::new(move |_| {
+            std::thread::sleep(limit + Duration::from_millis(50));
+        })),
+    );
+    for attempt in 1..=3 {
+        rt.round(&s);
+        let state = rt.get(&s, "pairs").unwrap().state;
+        assert_eq!(
+            matches!(state, ViewState::Suspended { .. }),
+            attempt == 3,
+            "{state:?} after {attempt}"
+        );
+    }
+    s.set_failpoint("view-graph-applied", None);
+    assert!(suspended(&rt, &s, "pairs").starts_with("pass-timeout"));
+    assert_eq!(triples(&s, OUT).len(), 4);
+    rt.rebuild("pairs").unwrap();
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 5);
+    rt.close(&s);
+}

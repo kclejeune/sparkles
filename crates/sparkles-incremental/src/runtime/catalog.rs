@@ -40,6 +40,8 @@ impl Runtime {
         def: ViewDef,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<ViewInfo> {
+        // Cleanup that is queued under `publish` runs after it is released.
+        let _operation = Operation::enter();
         // Only a change of a graph view waits for the store's writer, so the others keep
         // working while a capture holds it. A definition that became a graph view
         // meanwhile starts again.
@@ -63,7 +65,6 @@ impl Runtime {
         authorize: &impl Fn(&ViewDef) -> Result<()>,
         serial: bool,
     ) -> Result<Option<ViewInfo>> {
-        let _operation = Operation::enter();
         self.main_only()?;
         if !views::valid_name(name) {
             return Err(crate::error(
@@ -114,7 +115,7 @@ impl Runtime {
             Some(graph) => Some(self.reserve_output(store, name, &def, graph)?),
             None => None,
         };
-        let mut was_graph = false;
+        let mut old_output = None;
         let mut deferred = DeferredDrops::default();
         let mut need_gc = false;
         self.refresh_mode();
@@ -122,19 +123,19 @@ impl Runtime {
             let mut reg = self.reg.lock();
             let checked = reg.writable().and_then(|()| match reg.views.get(name) {
                 Some(old) => {
-                    was_graph = old.def.is_graph();
+                    old_output = old.def.output_graph(name);
                     authorize(&old.def)
                 }
                 None => Ok(()),
             });
             if let Err(e) = checked {
                 drop(reg);
-                if let Some(before) = &reserved {
-                    self.restore_output(store, name, before);
+                if let (Some(graph), Some(before)) = (&output, &reserved) {
+                    self.restore_output(store, name, graph, before);
                 }
                 return Err(e);
             }
-            if was_graph && !serial {
+            if old_output.is_some() && !serial {
                 return Ok(None);
             }
             let (target, lagging) = self.lagging_cells(&mut reg);
@@ -182,19 +183,19 @@ impl Runtime {
             self.gc();
         }
         if let Err(e) = res {
-            if let Some(before) = &reserved {
-                self.restore_output(store, name, before);
+            if let (Some(graph), Some(before)) = (&output, &reserved) {
+                self.restore_output(store, name, graph, before);
             }
             return Err(e);
         }
         self.notify_branches();
-        if was_graph && output.is_none() {
-            // the graph the view wrote becomes an ordinary one
-            self.settle_followers();
-            sparkles_core::view_contract::graphs::update(store, |g| {
-                g.release(name);
-                Ok(())
-            })?;
+        if serial {
+            // a graph the view wrote before becomes an ordinary one, now that the new
+            // definition is durable
+            if old_output.is_some() && old_output != output {
+                self.settle_followers();
+            }
+            self.keep_output(store, name, output.as_deref());
         }
         self.kick();
         self.get(store, name).map(Some)
@@ -214,17 +215,19 @@ impl Runtime {
         name: &str,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<()> {
-        self.delete_installed(name, false, authorize)
+        self.delete_installed(name, None, authorize).map(drop)
     }
 
-    /// [`delete_authorized`](Self::delete_authorized), also of a graph view when `graph`
-    /// is set, whose caller holds `publish` and releases the graph.
+    /// [`delete_authorized`](Self::delete_authorized), also of a graph view when
+    /// `revision` names its installation. That caller holds `publish` and releases the
+    /// graph. Returns `false`, having removed nothing, when another definition replaced
+    /// that installation.
     pub(super) fn delete_installed(
         &self,
         name: &str,
-        graph: bool,
+        revision: Option<&Arc<()>>,
         authorize: impl Fn(&ViewDef) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.main_only()?;
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
@@ -232,9 +235,12 @@ impl Runtime {
         {
             let mut reg = self.reg.lock();
             reg.writable()?;
-            let old = &reg.views.get(name).ok_or_else(|| not_found(name))?.def;
-            authorize(old)?;
-            if old.is_graph() && !graph {
+            let old = reg.views.get(name).ok_or_else(|| not_found(name))?;
+            authorize(&old.def)?;
+            if revision.is_some_and(|r| !Arc::ptr_eq(r, &old.revision)) {
+                return Ok(false);
+            }
+            if old.def.is_graph() && revision.is_none() {
                 return Err(crate::error(
                     "view-graph",
                     format!("the view {name:?} reserves a graph; remove it through its dataset"),
@@ -257,7 +263,7 @@ impl Runtime {
         }
         self.notify_branches();
         self.kick();
-        Ok(())
+        Ok(true)
     }
 
     /// Evaluate view `name` again from scratch on the next round, lifting a

@@ -29,6 +29,9 @@ use sparkles_core::view_contract::graphs::{self, ViewGraphs};
 /// How often a round compares a result again when a compaction renumbered the terms, or
 /// another owner changed the managed-graph registry, before its commit.
 const ATTEMPTS: usize = 4;
+/// How many commits of a view's output in a row may run out of time before the view is
+/// suspended. Waiting for another writer does not count.
+const TIMEOUTS: u32 = 3;
 /// Rows between two checks of a comparison's deadline.
 const CHECK_ROWS: usize = 1024;
 
@@ -47,6 +50,8 @@ pub(super) struct Output {
     /// counts the calls of [`forget`](Self::forget), so that a write in progress during
     /// one does not record what it wrote
     epoch: u64,
+    /// the commits in a row that ran out of time
+    timeouts: u32,
 }
 
 #[derive(Clone)]
@@ -67,6 +72,7 @@ impl Output {
         self.held = None;
         self.unsure = true;
         self.epoch += 1;
+        self.timeouts = 0;
     }
 }
 
@@ -178,18 +184,19 @@ struct Pending {
 }
 
 impl Runtime {
-    /// Whether view `name` is defined as a graph view.
+    /// Whether view `name` can have a reserved graph: it is defined as a graph view, or
+    /// its definition cannot be read.
     pub(super) fn is_graph_view(&self, name: &str) -> bool {
         self.reg
             .lock()
             .views
             .get(name)
-            .is_some_and(|e| e.def.is_graph())
+            .is_some_and(|e| e.def.is_graph() || e.failed.is_some())
     }
 
-    /// Reserve the output graph of `def` for view `name`, in place of the graph the view
-    /// had. Returns the view graphs as they were, for [`Self::restore_output`]. The
-    /// caller holds `publish`.
+    /// Reserve the output graph of `def` for view `name`, which keeps the graph it had
+    /// until [`Self::keep_output`]. Returns the view graphs as they were, for
+    /// [`Self::restore_output`]. The caller holds `publish`.
     pub(super) fn reserve_output(
         &self,
         store: &Store,
@@ -199,7 +206,10 @@ impl Runtime {
     ) -> Result<ViewGraphs> {
         let refuse = |why: String| Err(crate::error("view-graph", why));
         store.check_writable_role()?;
-        if let Some(owner) = store.managed_graphs()?.and_then(|g| g.owner_of(graph))
+        graphs::repair(store)?;
+        if let Some(owner) = store
+            .managed_snapshot()?
+            .and_then(|s| s.graphs.owner_of(graph))
             && owner != OwnerKind::Views
         {
             return refuse(format!("graph <{graph}> belongs to the {owner} profile"));
@@ -209,45 +219,72 @@ impl Runtime {
             self.unreplicated(store)?;
         }
         let (before, _) = graphs::read(store)?;
-        let fresh = before.view_of(graph) != Some(name);
-        graphs::update(store, |g| {
-            g.reserve(name, graph)?;
-            // a branch cannot change the dataset's record of marks, so main marks the
-            // graph before the first branch writes it
-            if mark {
-                g.mark(graph);
-            }
-            Ok(())
-        })?;
+        // A reservation that a crash left behind does not show that the view wrote the
+        // graph. The one of a definition that cannot be read is all that is known of it.
+        let wrote = self.reg.lock().views.get(name).is_some_and(|e| {
+            e.failed.is_some() || e.def.output_graph(name).as_deref() == Some(graph)
+        });
+        let fresh = before.view_of(graph) != Some(name) || !wrote;
+        graphs::update(store, |g| g.reserve(name, graph))?;
         if fresh {
             // No other writer reaches the graph any more. One that holds data already is
             // not taken over, since the view would delete what it does not produce.
             let taken = Self::holds_data(store, graph);
             if !matches!(taken, Ok(false)) {
-                self.restore_output(store, name, &before);
+                self.restore_output(store, name, graph, &before);
                 taken?;
                 return refuse(format!(
                     "graph <{graph}> already holds data; clear it, or name another graph"
                 ));
             }
         }
+        // a branch cannot change the dataset's record of marks, so main marks the graph
+        // before the first branch writes it
+        if mark {
+            let marked = graphs::update(store, |g| {
+                g.mark(graph);
+                Ok(())
+            });
+            if let Err(e) = marked {
+                self.restore_output(store, name, graph, &before);
+                return Err(e);
+            }
+        }
         Ok(before)
     }
 
-    /// Give view `name` back the reservation it had in `before`. Marks made since stay.
-    pub(super) fn restore_output(&self, store: &Store, name: &str, before: &ViewGraphs) {
-        let r = graphs::update(store, |g| match before.graph_of(name) {
-            Some(graph) => g.reserve(name, graph),
-            None => {
-                g.release(name);
-                Ok(())
-            }
+    /// Record `graph` again as `before` did, after a definition of view `name` that did
+    /// not take effect and so wrote nothing. The caller has held `publish` since.
+    pub(super) fn restore_output(
+        &self,
+        store: &Store,
+        name: &str,
+        graph: &str,
+        before: &ViewGraphs,
+    ) {
+        self.record_output(store, name, |g| g.restore(graph, before));
+    }
+
+    /// Release the graphs of view `name` other than `graph`, which its installed
+    /// definition writes. The caller holds `publish`.
+    pub(super) fn keep_output(&self, store: &Store, name: &str, graph: Option<&str>) {
+        self.record_output(store, name, |g| g.keep(name, graph));
+    }
+
+    /// Change the record of view graphs to follow the installed definitions. The next
+    /// round reconciles them when it cannot be changed now.
+    fn record_output(&self, store: &Store, name: &str, change: impl Fn(&mut ViewGraphs)) {
+        let r = graphs::update(store, |g| {
+            change(g);
+            Ok(())
         });
         if let Err(e) = r {
+            self.reconciled.store(false, Ordering::Release);
             tracing::warn!(
                 target: "sparkles::incr::runtime",
-                "view {name}: its output graph could not be released: {e}"
+                "view {name}: its former output graph is not released yet: {e}"
             );
+            self.kick();
         }
     }
 
@@ -283,8 +320,9 @@ impl Runtime {
         ))
     }
 
-    /// Release the output graphs of views that no longer exist, after finishing a change
-    /// that a crash interrupted. Runs once, on main, before the first round.
+    /// Release the graphs that no definition writes, after repairing a change that a crash
+    /// interrupted. A graph stays reserved while its view's definition cannot be read.
+    /// Runs on main before the first round, and again after a change that failed.
     pub(super) fn reconcile_outputs(&self, store: &Store) {
         if self.reconciled.load(Ordering::Acquire)
             || store.is_branch()
@@ -292,20 +330,30 @@ impl Runtime {
         {
             return;
         }
+        let _operation = Operation::enter();
         let _serial = self.publish.lock();
-        let known: FxHashSet<String> = {
+        // the graph each view writes, `None` when its definition is not known
+        let known: FxHashMap<String, Option<Option<String>>> = {
             let reg = self.reg.lock();
             // the names of definitions that cannot be read are unknown
             if reg.writable().is_err() {
                 return;
             }
-            reg.views.keys().cloned().collect()
+            reg.views
+                .iter()
+                .map(|(name, e)| {
+                    let output = e.failed.is_none().then(|| e.def.output_graph(name));
+                    (name.clone(), output)
+                })
+                .collect()
         };
-        let done = graphs::repair(store).and_then(|()| {
-            graphs::update(store, |g| {
-                g.release_where(|v| !known.contains(v));
-                Ok(())
-            })
+        let done = graphs::update(store, |g| {
+            g.release_where(|view, graph| match known.get(view) {
+                None => true,
+                Some(None) => false,
+                Some(Some(output)) => output.as_deref() != Some(graph),
+            });
+            Ok(())
         });
         match done {
             Ok(_) => self.reconciled.store(true, Ordering::Release),
@@ -368,11 +416,12 @@ impl Runtime {
 
     /// Stop the first evaluation of view `name`, or its rebuild: a view that is still
     /// building is suspended as `cancelled` until it is rebuilt. With `def`, only while
-    /// that is its definition. Returns whether it was suspended.
+    /// that is its definition. Returns whether it was suspended, after which no round
+    /// writes its graph. A round that is already committing the graph finishes first.
     pub fn cancel_build(&self, name: &str, def: Option<&ViewDef>) -> Result<bool> {
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
-        let cancelled = {
+        let cancelled = loop {
             let mut reg = self.reg.lock();
             let info = {
                 let e = reg.view(name)?;
@@ -380,6 +429,11 @@ impl Runtime {
             };
             let building =
                 info.state == ViewState::Building && def.is_none_or(|d| *d == info.definition);
+            if building && info.output_graph.is_some() && self.committing.load(Ordering::Acquire) {
+                drop(reg);
+                drop(self.publish.lock());
+                continue;
+            }
             if building {
                 let e = reg.views.get_mut(name).expect("found above");
                 e.suspend(
@@ -388,7 +442,7 @@ impl Runtime {
                     &mut deferred,
                 );
             }
-            building
+            break building;
         };
         Operation::after(move || drop(deferred));
         if cancelled {
@@ -410,6 +464,7 @@ impl Runtime {
         if !any || store.check_writable_role().is_err() {
             return false;
         }
+        let _operation = Operation::enter();
         let _serial = self.publish.lock();
         for _ in 0..ATTEMPTS {
             if self.is_closed() {
@@ -433,7 +488,11 @@ impl Runtime {
                 }
                 Ok(Written::Again) => {}
                 // another write held the store: the next round compares again
-                Err((_, Error::Timeout | Error::WriterBusy | Error::Cancelled)) => break,
+                Ok(Written::Busy) => break,
+                Err((view, e @ (Error::Timeout | Error::Cancelled))) => {
+                    self.note_timeout(&pending, view.as_deref(), &e);
+                    break;
+                }
                 Err((view, e)) => {
                     let why = output_reason(&e);
                     for p in pending
@@ -450,6 +509,57 @@ impl Runtime {
         }
         self.kick();
         false
+    }
+
+    /// Count a commit that ran out of time against the view `view`, or against every view
+    /// it would have written, and suspend those that did so [`TIMEOUTS`] times in a row.
+    fn note_timeout(&self, pending: &[Pending], view: Option<&str>, e: &Error) {
+        let mut over = Vec::new();
+        {
+            let mut reg = self.reg.lock();
+            for p in pending
+                .iter()
+                .filter(|p| p.change.is_some() && view.is_none_or(|v| v == p.name))
+            {
+                if let Some(e) = reg
+                    .views
+                    .get_mut(&p.name)
+                    .filter(|e| Arc::ptr_eq(&e.revision, &p.revision))
+                    .filter(|e| e.output.epoch == p.epoch)
+                {
+                    e.output.timeouts += 1;
+                    if e.output.timeouts >= TIMEOUTS {
+                        over.push(p);
+                    }
+                }
+            }
+        }
+        for p in over {
+            self.suspend_output(&p.name, &p.revision, output_reason(e));
+        }
+    }
+
+    /// Whether every view that `pending` changes is still installed and running as it was
+    /// when its change was computed.
+    fn still_pending(reg: &Registry, pending: &[Pending]) -> bool {
+        pending.iter().filter(|p| p.change.is_some()).all(|p| {
+            reg.views.get(&p.name).is_some_and(|e| {
+                Arc::ptr_eq(&e.revision, &p.revision)
+                    && e.suspended.is_none()
+                    && e.output.epoch == p.epoch
+            })
+        })
+    }
+
+    /// Decide to commit `pending`, unless a view was cancelled, suspended or replaced
+    /// meanwhile. Until the returned guard is dropped a cancellation waits for the commit.
+    fn begin_commit(&self, pending: &[Pending]) -> Option<Committing<'_>> {
+        let reg = self.reg.lock();
+        if !Self::still_pending(&reg, pending) {
+            return None;
+        }
+        self.committing.store(true, Ordering::Release);
+        Some(Committing(&self.committing))
     }
 
     /// The graph views whose circuits are ready, each with the changes of its graph.
@@ -633,12 +743,24 @@ impl Runtime {
         let capability = store
             .managed_writer(OwnerKind::Views, uuid::Uuid::new_v4())
             .map_err(whole)?;
-        let mut txn = store
-            .try_write_with(CommitKind::View, options)
-            .map_err(whole)?;
+        let patience = self.opts.read().pass_timeout / 2;
+        let asked = Instant::now();
+        let mut txn = match store.try_write_with(CommitKind::View, options) {
+            Ok(txn) => txn,
+            Err(Error::Timeout | Error::WriterBusy | Error::Cancelled) => {
+                return Ok(Written::Busy);
+            }
+            Err(e) => return Err(whole(e)),
+        };
+        // the time that is left would be too short through no fault of the views
+        if asked.elapsed() > patience {
+            return Ok(Written::Busy);
+        }
         txn.set_managed(capability).map_err(whole)?;
-        #[cfg(test)]
         store.failpoint("view-graph-writing");
+        if !Self::still_pending(&self.reg.lock(), pending) {
+            return Ok(Written::Again);
+        }
         let uid = txn.base().generation.uid;
         let renumbered = pending.iter().any(|p| {
             matches!(&p.change, Some(Change::Compared { snap, .. }) if snap.generation.uid != uid)
@@ -654,6 +776,11 @@ impl Runtime {
             txn.discard_terms().map_err(whole)?;
             return Ok(Written::Done(None));
         }
+        store.failpoint("view-graph-applied");
+        let Some(_committing) = self.begin_commit(pending) else {
+            txn.discard_terms().map_err(whole)?;
+            return Ok(Written::Again);
+        };
         match txn.commit() {
             Ok(r) => Ok(Written::Done(r.committed.then_some(r.commit.seq))),
             Err(_) if store.managed_generation() != registry => Ok(Written::Again),
@@ -679,6 +806,7 @@ impl Runtime {
                 continue;
             }
             e.output.unsure = false;
+            e.output.timeouts = 0;
             e.output.held = Some(Held {
                 cell: Arc::downgrade(&p.cell),
                 table: p.table.clone(),
@@ -705,34 +833,57 @@ impl Runtime {
     ) -> Result<()> {
         self.main_only()?;
         let _operation = Operation::enter();
-        let (graph, unreadable) = {
-            let reg = self.reg.lock();
-            let e = reg.view(name)?;
-            authorize(&e.def)?;
-            (e.def.output_graph(name), e.failed.is_some())
-        };
-        if drop_graph && graph.is_none() {
-            return Err(crate::error(
-                "invalid-view",
-                format!("the view {name:?} writes no graph to drop"),
-            ));
+        loop {
+            let table = {
+                let reg = self.reg.lock();
+                let e = reg.view(name)?;
+                authorize(&e.def)?;
+                !e.def.is_graph() && e.failed.is_none()
+            };
+            if table && !drop_graph {
+                match self.delete_installed(name, None, &authorize) {
+                    // it became a graph view meanwhile
+                    Err(_) if self.is_graph_view(name) => continue,
+                    r => return r.map(drop),
+                }
+            }
+            store.check_writable_role()?;
+            // Definitions of graph views change only under `publish`, so the graph read
+            // here is the one that the removed definition writes.
+            let _serial = self.publish.lock();
+            let (graph, revision) = {
+                let reg = self.reg.lock();
+                let e = reg.view(name)?;
+                authorize(&e.def)?;
+                (e.def.output_graph(name), e.revision.clone())
+            };
+            if drop_graph {
+                let Some(graph) = &graph else {
+                    return Err(crate::error(
+                        "invalid-view",
+                        format!("the view {name:?} writes no graph to drop"),
+                    ));
+                };
+                if graphs::read(store)?.0.view_of(graph) != Some(name) {
+                    return Err(crate::error(
+                        "view-graph",
+                        format!(
+                            "graph <{graph}> is not reserved for the view {name:?}, which has not written it; delete the view without its graph"
+                        ),
+                    ));
+                }
+            }
+            if !self.delete_installed(name, Some(&revision), &authorize)? {
+                continue;
+            }
+            self.settle_followers();
+            let dropped = match &graph {
+                Some(g) if drop_graph => self.clear_output(store, name, g),
+                _ => Ok(()),
+            };
+            self.keep_output(store, name, None);
+            return dropped;
         }
-        if graph.is_none() && !unreadable {
-            return self.delete_installed(name, false, authorize);
-        }
-        store.check_writable_role()?;
-        let _serial = self.publish.lock();
-        self.delete_installed(name, true, authorize)?;
-        self.settle_followers();
-        let dropped = match &graph {
-            Some(g) if drop_graph => self.clear_output(store, name, g),
-            _ => Ok(()),
-        };
-        graphs::update(store, |g| {
-            g.release(name);
-            Ok(())
-        })?;
-        dropped
     }
 
     /// Wait for the commits that branches are making of outputs, so that each later one
@@ -841,8 +992,19 @@ impl Runtime {
 enum Written {
     /// the graphs hold the results, through this commit when something changed
     Done(Option<u64>),
-    /// the store changed under the comparison
+    /// the store or the views changed under the comparison
     Again,
+    /// another writer held the store for too long
+    Busy,
+}
+
+/// Marks a round as committing its outputs until it is dropped.
+struct Committing<'a>(&'a AtomicBool);
+
+impl Drop for Committing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Why a view whose output could not be written is suspended, as `{code}: {message}`.

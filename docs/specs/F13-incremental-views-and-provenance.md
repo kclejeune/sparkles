@@ -2075,7 +2075,15 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   a graph is reserved for and whether it is marked as undeclassified. The dataset requires
   reader 21 before the file is first written, so an older release refuses to open the
   dataset. `crates/sparkles-core/src/view_contract/graphs.rs` defines the format, and
-  backups and clones carry the file.
+  backups and clones carry the file. A recorded file that is missing or does not match its
+  digest fails closed for restricted reads, replication and writes. A change that a crash
+  interrupted is repaired before the first round, from the verified settings when the
+  dataset has configuration history. Without it the file on disk is completed only when
+  its `replaces` member names the recorded digest, so an older copy is never adopted.
+- **Replacement.** A definition that names another graph reserves it beside the former
+  one, and the former one is released after the definition is stored. After a restart the
+  stored definitions decide which reservations remain. `?dropGraph=true` needs `admin` on
+  every branch, because it changes the graph on every branch.
 - **Enforcement.** A policy restricts reads of a dataset when a protection matches it or
   any grant for it names graphs. `crates/sparkles-runtime/src/auth/view_graphs.rs` then
   removes the marked graphs from the view of every principal below `admin`, at the head
@@ -2092,15 +2100,18 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   main, so a view that selects other branches marks its graph when it is defined.
 - **Tasks.** The `view-build` task ends once the graph is written, fails with the reason
   when the view is suspended or failed, and can be cancelled. A cancelled view stays
-  suspended until a rebuild. The task follows the view on main only, and the suspension
-  is not persisted, so a restart evaluates the view again.
+  suspended until a rebuild, and a round that has not started its commit drops the
+  view's output. Three commits in a row that exceed the pass timeout suspend the view,
+  while waiting for another writer does not count. The task follows the view on main only,
+  and the suspension is not persisted, so a restart evaluates the view again.
 
 Three points differ from the design. A CONSTRUCT view without a `mode` stays a table view,
 because format 1 definitions already have that meaning, so §2.1 now gives `table` as the
 default. A primary refuses to replicate a dataset with a marked graph, because replicas do
-not receive the marks, and an undeclassified view is refused while replicas follow the
-dataset. Roadmap item 66 owns the replication of the marks. A `CLEAR ALL` or `DROP ALL`
-fails with `409 view-graph` while a view graph holds triples.
+not receive the marks. Each capture is checked against the marks that it recorded, and an
+undeclassified view is refused while replicas follow the dataset. Roadmap item 66 owns the
+replication of the marks. A `CLEAR ALL` or `DROP ALL` fails with `409 view-graph` while a
+view graph holds triples.
 
 The tests cover A11 of §10, restarts and rebuilds, branches and merges, backups and
 clones, cancellation, the memory budget, and the policy transition over a populated graph,

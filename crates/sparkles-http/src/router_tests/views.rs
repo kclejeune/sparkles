@@ -227,6 +227,37 @@ async fn undeclassified_view_graphs_are_not_replicated() {
     assert_ne!(r.status, StatusCode::CONFLICT, "{}", r.text());
 }
 
+/// A graph that is marked after a capture was admitted and before it is complete is
+/// refused by what the capture itself recorded.
+#[tokio::test]
+async fn a_capture_checks_the_marks_it_holds() {
+    let s = server_with_type(DbType::Persistent);
+    let ds = s.state.get("ds").unwrap();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    ds.store.set_failpoint(
+        "backup-capture-unlocked",
+        Some(Arc::new(move |store| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                sparkles::incr::graphs::update(store, |g| {
+                    g.mark("urn:late");
+                    Ok(())
+                })
+                .unwrap();
+            }
+        })),
+    );
+    let r = send(&s.app, req("POST", "/$/replication/ds/captures", "")).await;
+    ds.store.set_failpoint("backup-capture-unlocked", None);
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());
+    assert_eq!(r.json()["graph"], "urn:late", "{}", r.text());
+    assert_eq!(
+        s.state.replication.prune_and_count_captures("ds"),
+        0,
+        "the refused capture gives its slot back"
+    );
+}
+
 /// Cancelling the task of a first evaluation suspends the view, which writes nothing
 /// until it is rebuilt.
 #[tokio::test]

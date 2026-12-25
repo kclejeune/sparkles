@@ -883,6 +883,71 @@ graphs = ["http://ex/a/*"]
     }
 }
 
+/// Dropping the graph changes every branch, so an administrator of the selected branch
+/// alone deletes the view and not its triples.
+#[tokio::test]
+async fn dropping_a_view_graph_needs_admin_on_every_branch() {
+    let s = build(Fixture {
+        extra: format!(
+            r#"
+[[users]]
+name = "mainadmin"
+password = "{}"
+[[users.grants]]
+dataset = "graphs"
+level = "admin"
+branches = ["main"]
+"#,
+            user_pw("mainadmin"),
+        ),
+        ..Default::default()
+    });
+    let ds = s.state.attach("graphs", DbType::Memory, None).unwrap();
+    ds.dataset
+        .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+        .unwrap();
+    let out = "urn:x-sparkles:view:scoped";
+    let as_main = async |method: &str, path: &str, body: &str| {
+        call(
+            &s.app,
+            method,
+            path,
+            &[
+                ("authorization", &b("mainadmin")),
+                ("content-type", "application/json"),
+            ],
+            body,
+        )
+        .await
+    };
+    let def = serde_json::json!({
+        "query": "CONSTRUCT { ?s <urn:copied> ?o } WHERE { ?s <urn:p> ?o }",
+        "mode": "graph",
+        "declassify": true,
+        "branches": ["main"],
+    });
+    let uri = "/$/views/graphs/scoped";
+    let r = as_main("PUT", uri, &def.to_string()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    ds.dataset
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let held = |store: &sparkles::store::Store| store.snapshot().lookup_iri(out).is_some();
+    let dev = s.state.branch_dataset(&ds, "dev").unwrap();
+    assert!(held(&dev.store));
+    let head = dev.store.head_commit().seq;
+
+    let r = as_main("DELETE", &format!("{uri}?dropGraph=true"), "").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(ds.dataset.views().get("scoped").is_some());
+    assert_eq!(dev.store.head_commit().seq, head);
+    let r = as_main("DELETE", uri, "").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(dev.store.head_commit().seq, head);
+}
+
 const PAY: &str = r#"
 @prefix ex: <http://ex/> .
 ex:ann ex:salary 10 . ex:bea ex:salary 20 . ex:ann ex:name "Ann" .

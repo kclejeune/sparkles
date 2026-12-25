@@ -2949,7 +2949,7 @@ export interface paths {
         put?: never;
         /**
          * Create a consistent replication capture
-         * @description Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.
+         * @description Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `409 declassify-required` while a view wrote a graph that nobody declassified, and `429` with `Retry-After` when active captures reach the per-dataset limit.
          */
         post: operations["createReplicationCapture"];
         delete?: never;
@@ -2990,7 +2990,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Long-poll replication commit stream
-         * @description Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.
+         * @description Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch, cursor ahead of head, or while a view wrote a graph that nobody declassified (`declassify-required`), and `410` when history is no longer retained.
          */
         get: operations["streamReplicationCommits"];
         put?: never;
@@ -4415,7 +4415,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a view
-         * @description Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set.
+         * @description Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set. Setting it needs `admin` on every branch of the dataset.
          */
         delete: operations["deleteView"];
         options?: never;
@@ -28344,6 +28344,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             429: components["responses"]["TooManyRequests"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
@@ -32773,6 +32774,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };

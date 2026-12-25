@@ -1260,6 +1260,22 @@ pub(crate) fn recorded_owners(bytes: &[u8]) -> std::result::Result<Vec<OwnerKind
         .collect()
 }
 
+/// The digest that the `managed.json` in `bytes` records for the settings of `owner`,
+/// `None` when it does not name the owner. Fails when this build cannot tell.
+pub(crate) fn recorded_settings_digest(
+    bytes: &[u8],
+    owner: OwnerKind,
+) -> std::result::Result<Option<String>, String> {
+    if !recorded_owners(bytes)?.contains(&owner) {
+        return Ok(None);
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("{FILE} is not JSON: {e}"))?;
+    serde_json::from_value::<OwnerEntry>(v["owners"][owner.as_str()].clone())
+        .map(|e| Some(e.settings_digest))
+        .map_err(|e| format!("{FILE}: owner {owner}: {e}"))
+}
+
 /// Refuse graph lists that are not absolute IRIs within the bounds.
 pub(crate) fn check_graphs(graphs: &[String]) -> Result<()> {
     if graphs.len() > MAX_GRAPHS {

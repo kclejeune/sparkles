@@ -123,7 +123,7 @@ pub(super) fn replication(p: &mut Paths) {
             .errors(&[503]);
 
         GET "/$/replication/{ds}/commits" => "streamReplicationCommits", "Long-poll replication commit stream"
-            .doc("Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.")
+            .doc("Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch, cursor ahead of head, or while a view wrote a graph that nobody declassified (`declassify-required`), and `410` when history is no longer retained.")
             .q_int("after", "Last commit sequence applied by the follower.")
             .q_int("wait", "Long-poll wait in seconds (0 to 60).")
             .q_int("maxBytes", "Soft response byte budget.")
@@ -143,9 +143,9 @@ pub(super) fn replication(p: &mut Paths) {
             .errors(&[400, 409, 410, 503]);
 
         POST "/$/replication/{ds}/captures" => "createReplicationCapture", "Create a consistent replication capture"
-            .doc("Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.")
+            .doc("Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `409 declassify-required` while a view wrote a graph that nobody declassified, and `429` with `Retry-After` when active captures reach the per-dataset limit.")
             .created("Capture manifest.", "CaptureManifest")
-            .errors(&[429, 503]);
+            .errors(&[409, 429, 503]);
 
         GET "/$/replication/{ds}/captures/{id}" => "getReplicationCapture", "Inspect an open replication capture"
             .ok("Capture manifest.", "CaptureManifest")
@@ -760,10 +760,10 @@ pub(super) fn queries(p: &mut Paths) {
             .errors(&[400, 403, 409]);
 
         DELETE "/$/views/{ds}/{name}" => "deleteView", "Delete a view"
-            .doc("Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set.")
+            .doc("Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set. Setting it needs `admin` on every branch of the dataset.")
             .query("dropGraph", boolean().default_val(false), "Also delete the triples of a `graph` view's output graph on every branch.")
             .no_content("Deleted.")
-            .errors(&[404]);
+            .errors(&[403, 404, 409]);
 
         POST "/$/views/{ds}/{name}/rebuild" => "rebuildView", "Rebuild a view"
             .doc("Evaluates the view again from scratch as a task, and lifts a suspension. Needs `admin` on the dataset.")

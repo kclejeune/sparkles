@@ -320,7 +320,12 @@ pub struct Runtime {
     /// Serializes the writes of output graphs with the changes of their reservations
     /// and marks. Taken before `reg`, and held while waiting for the store's writer.
     publish: Mutex<()>,
-    /// whether the reservations of removed views were released since the open
+    /// Whether a round is past the point where it can drop its outputs. Set under `reg`
+    /// while `publish` is held, so a cancellation comes either before the commit, which
+    /// then leaves the view out, or after it.
+    committing: AtomicBool,
+    /// whether the record of view graphs agrees with the definitions, as far as this
+    /// runtime could bring it up to date since the open
     reconciled: AtomicBool,
     reg: Mutex<Registry>,
     predicates: Mutex<super::footprint::Subscriptions>,
@@ -439,6 +444,7 @@ impl Runtime {
             host_seq: AtomicU64::new(0),
             next_mode_sample: AtomicU64::new(0),
             publish: Mutex::new(()),
+            committing: AtomicBool::new(false),
             reconciled: AtomicBool::new(false),
             reg: Mutex::new(reg),
             predicates: Mutex::default(),

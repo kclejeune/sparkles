@@ -95,11 +95,11 @@ Each maintenance round writes the net changes of every graph view in one commit 
 output, so its commits do not make it run again. After a restart or a rebuild the view
 compares its whole result with the graph and writes only the difference.
 
-- **Reserved graph:** other writes to the graph fail with `409 view-graph`, including `CLEAR ALL` while the graph holds triples. `graph` names another IRI, and a graph that already holds data is refused.
+- **Reserved graph:** other writes to the graph fail with `409 view-graph`, including `CLEAR ALL` while the graph holds triples. `graph` names another IRI, and a graph that already holds data is refused. A view that moves to another graph keeps the former one reserved until the new definition is stored.
 - **Minted nodes:** each distinct solution gives a template's blank node the same skolem IRI, `urn:x-sparkles:view:{name}:{hash}`, so commits never rename them.
-- **Tasks and memory:** the first evaluation runs as a `view-build` task, and cancelling it suspends the view until a rebuild. Comparing a result with its graph counts against `memoryBytes`, and a view over its budget is suspended and leaves its graph unchanged.
+- **Tasks and memory:** the first evaluation runs as a `view-build` task, and cancelling it suspends the view until a rebuild. A cancellation before the commit leaves the graph unchanged. Comparing a result with its graph counts against `memoryBytes`, and a view over its budget is suspended and leaves its graph unchanged. Three commits in a row that exceed the pass timeout also suspend it, and waiting for another writer does not count.
 - **Branches:** each selected branch writes the graph from its own data. Merges, reverts and cherry-picks leave view graphs out, and the target's view then writes the result of the merged data.
-- **Deletion:** `DELETE` keeps the triples in what becomes an ordinary graph. `?dropGraph=true` deletes them on every branch, and earlier commits still hold them.
+- **Deletion:** `DELETE` keeps the triples in what becomes an ordinary graph. `?dropGraph=true` deletes them on every branch, which needs `admin` on all of them, and earlier commits still hold them.
 
 #### Read restrictions and declassification
 
@@ -123,7 +123,9 @@ flowchart TD
 ```
 
 The marks live in `view-graphs.json`, which backups and clones carry. Replicas do not
-receive them, so a primary refuses to replicate a dataset that has a marked graph.
+receive them, so a primary refuses to replicate a dataset that has a marked graph. When the
+file is missing or does not match the digest in `managed.json`, callers below `admin` read
+no graph of a restricted dataset and writes are refused until the file is restored.
 
 ### Branches, history, and worker threads
 

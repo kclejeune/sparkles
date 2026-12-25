@@ -1449,6 +1449,54 @@ impl BackupCapture {
             })
     }
 
+    /// The graphs that the captured registry marks as undeclassified output of views (see
+    /// [`Store::undeclassified_view_graphs`]). Fails when the capture records view graphs
+    /// and does not hold their file.
+    pub fn undeclassified_view_graphs(&self) -> Result<Vec<String>> {
+        use crate::managed;
+        use crate::view_contract::graphs;
+        let read = |path: &str| -> Result<Option<Vec<u8>>> {
+            let Some(file) = self.files.iter().find(|f| f.path == path) else {
+                return Ok(None);
+            };
+            if file.len > managed::MAX_SETTINGS_BYTES as u64 {
+                return Err(Error::Corrupt(format!("the captured {path} is too large")));
+            }
+            let mut bytes = vec![0; file.len as usize];
+            let mut at = 0;
+            while at < bytes.len() {
+                match file.read_at(at as u64, &mut bytes[at..])? {
+                    0 => {
+                        return Err(Error::Corrupt(format!("the captured {path} is short")));
+                    }
+                    n => at += n,
+                }
+            }
+            Ok(Some(bytes))
+        };
+        let Some(registry) = read(managed::FILE)? else {
+            return Ok(Vec::new());
+        };
+        let owner = managed::OwnerKind::Views;
+        let Some(recorded) =
+            managed::recorded_settings_digest(&registry, owner).map_err(Error::Corrupt)?
+        else {
+            return Ok(Vec::new());
+        };
+        match read(graphs::FILE)? {
+            Some(b) if managed::settings_digest(&b) == recorded => {
+                Ok(graphs::ViewGraphs::parse(&b)?
+                    .undeclassified()
+                    .map(str::to_string)
+                    .collect())
+            }
+            _ => Err(Error::Corrupt(format!(
+                "the capture has no {} that matches its registry",
+                graphs::FILE
+            ))),
+        }
+    }
+
     /// Requirements outside the physical generation. Captures include a
     /// materialized checkpoint, never remote range receipts. The read-only
     /// recovery check also validates the reader of the recovered control records.

@@ -354,29 +354,32 @@ impl Store {
 
     /// The graphs that a view without `declassify` wrote and nobody declassified since,
     /// for this store's dataset (see [`crate::view_contract::graphs`]). It reads one
-    /// in-memory snapshot. A registry that cannot be enforced answers from the file on
-    /// disk, and an unreadable file is an error, so that a caller can refuse the read.
+    /// in-memory snapshot. When the registry cannot be enforced, the marks come from the
+    /// file on disk, which must be the one that `managed.json` records. A recorded file
+    /// that is missing or does not match is an error, so that a caller refuses the read.
     pub fn undeclassified_view_graphs(&self) -> Result<Arc<[Box<str>]>> {
-        use crate::view_contract::graphs;
         match self.managed_state().as_deref() {
             None => Ok(Arc::default()),
             Some(ManagedState::Installed(i)) => Ok(i.view_marks()),
-            Some(ManagedState::Unavailable { reason, .. }) => {
-                let Some(root) = self.managed_root() else {
-                    return Err(ManagedError::error(
-                        ManagedErrorKind::Unavailable,
-                        reason.clone(),
-                    ));
-                };
-                match std::fs::read(root.join(graphs::FILE)) {
-                    Ok(b) => Ok(graphs::ViewGraphs::parse(&b)?
-                        .undeclassified()
-                        .map(Box::from)
-                        .collect()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Arc::default()),
-                    Err(e) => Err(e.into()),
-                }
-            }
+            Some(ManagedState::Unavailable { reason, .. }) => match self.managed_root() {
+                Some(root) => recorded_view_marks(&root).map_err(|e| {
+                    ManagedError::error(ManagedErrorKind::Unavailable, format!("{reason}; {e}"))
+                }),
+                None => Err(ManagedError::error(
+                    ManagedErrorKind::Unavailable,
+                    reason.clone(),
+                )),
+            },
+        }
+    }
+
+    /// The settings file of `owner` as it is on disk, which can differ from the installed
+    /// or recorded settings after an interrupted change. `None` without a file or a
+    /// directory.
+    pub(crate) fn managed_settings_on_disk(&self, owner: OwnerKind) -> Result<Option<Vec<u8>>> {
+        match self.managed_root() {
+            Some(root) => read_optional(&root.join(owner.settings_file())),
+            None => Ok(None),
         }
     }
 
@@ -1242,6 +1245,51 @@ impl Drop for UncertainRegistry<'_> {
                 })));
         }
     }
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The marked view graphs of the dataset at `root`, whose registry is unavailable.
+fn recorded_view_marks(root: &Path) -> Result<Arc<[Box<str>]>> {
+    use crate::view_contract::graphs;
+    // the first record of a view graph raises the reader before it is written, so an
+    // older reader proves that no graph was ever marked
+    if crate::commit::read_dataset_versions(root)?
+        .is_some_and(|v| v.minimum_reader < graphs::READER)
+    {
+        return Ok(Arc::default());
+    }
+    let owner = OwnerKind::Views;
+    let bytes = read_optional(&root.join(owner.settings_file()))?;
+    // Without `managed.json` a first change stopped before its commit point, so no view
+    // has written under it.
+    if let Some(registry) = read_optional(&root.join(crate::managed::FILE))? {
+        let recorded =
+            crate::managed::recorded_settings_digest(&registry, owner).map_err(Error::Corrupt)?;
+        let Some(recorded) = recorded else {
+            return Ok(Arc::default());
+        };
+        if bytes.as_deref().map(crate::managed::settings_digest) != Some(recorded) {
+            return Err(Error::Corrupt(format!(
+                "{} is missing or does not match the digest {} records for it",
+                owner.settings_file(),
+                crate::managed::FILE
+            )));
+        }
+    }
+    let Some(bytes) = bytes else {
+        return Ok(Arc::default());
+    };
+    Ok(graphs::ViewGraphs::parse(&bytes)?
+        .undeclassified()
+        .map(Box::from)
+        .collect())
 }
 
 /// The owners recorded on disk, read without their digests, for repairing a registry
