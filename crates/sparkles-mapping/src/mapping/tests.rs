@@ -144,6 +144,250 @@ fn convert_prints_rml_core_that_reads_back_the_same() {
     assert!(rdf::to_turtle(&m, true).is_err());
 }
 
+/// What a mapping says, without the vocabulary and prefixes that `convert` changes.
+fn model_of(m: &Mapping) -> String {
+    format!("{:#?}\n{:#?}\n{:?}", m.maps, m.sources, m.base)
+}
+
+/// Print `m` as RML-Core and read it back.
+fn printed(m: &Mapping) -> Mapping {
+    let ttl = rdf::to_turtle(m, false).unwrap();
+    parse(&ttl, MappingKind::Rml, None).unwrap_or_else(|e| panic!("{e}\n{ttl}"))
+}
+
+fn source_mapping(source: &str) -> String {
+    format!(
+        r#"{RML}@prefix csvw: <http://www.w3.org/ns/csvw#> .
+        <http://ex.org/m> a rml:TriplesMap ; rml:logicalSource [ {source} ] ;
+          rml:subjectMap [ rml:template "http://ex.org/{{id}}" ] ;
+          rml:predicateObjectMap [ rml:predicate ex:p ; rml:objectMap [ rml:reference "v" ] ] ."#
+    )
+}
+
+#[test]
+fn convert_keeps_every_csv_dialect_property() {
+    let values = [
+        ("delimiter", vec!["\";\"", "\"\\t\""]),
+        ("quoteChar", vec!["\"'\"", "\"\"", "\"\\\"\""]),
+        ("doubleQuote", vec!["false", "true"]),
+        ("header", vec!["false", "true"]),
+        ("headerRowCount", vec!["0", "2"]),
+        ("skipRows", vec!["0", "3"]),
+        ("commentPrefix", vec!["\"#\"", "\"\""]),
+        ("trim", vec!["false", "true", "\"start\"", "\"end\""]),
+    ];
+    let check = |dialect: &str| {
+        let text = source_mapping(&format!(
+            "rml:source [ a csvw:Table ; csvw:url \"a.csv\" ; csvw:null \"-\", \"n/a\" ; csvw:dialect [ {dialect} ] ] ; rml:referenceFormulation rml:CSV"
+        ));
+        // `validate` has its own rules for a mapping without a header
+        let m = rdf::parse(&text, None).unwrap();
+        assert_ne!(
+            format!("{:?}", m.sources[0]),
+            format!(
+                "{:?}",
+                rdf::parse(&source_mapping("rml:source \"a.csv\""), None)
+                    .unwrap()
+                    .sources[0]
+            )
+        );
+        let ttl = rdf::to_turtle(&m, false).unwrap();
+        assert_eq!(
+            model_of(&rdf::parse(&ttl, None).unwrap()),
+            model_of(&m),
+            "{ttl}"
+        );
+    };
+    for (name, vs) in &values {
+        for v in vs {
+            check(&format!("csvw:{name} {v}"));
+        }
+    }
+    for i in 0..4 {
+        let all: Vec<String> = values
+            .iter()
+            .map(|(name, vs)| format!("csvw:{name} {}", vs[i % vs.len()]))
+            .collect();
+        check(&all.join(" ; "));
+    }
+    // the reproduction of the defect, run
+    let text = source_mapping(
+        "rml:source [ a csvw:Table ; csvw:url \"a.csv\" ; csvw:dialect [ csvw:quoteChar \"'\" ; csvw:commentPrefix \"#\" ] ] ; rml:referenceFormulation rml:CSV",
+    );
+    let ttl = rdf::to_turtle(&parse(&text, MappingKind::Rml, None).unwrap(), false).unwrap();
+    let fs = [("a.csv", "id,v\n# no row\n1,'a,b'\n")];
+    let out = run_text(MappingKind::Rml, &ttl, &fs).unwrap();
+    assert_eq!(out, run_text(MappingKind::Rml, &text, &fs).unwrap());
+    assert_eq!(
+        out,
+        BTreeSet::from(["<http://ex.org/1> <http://ex.org/p> \"a,b\" .".to_string()])
+    );
+}
+
+/// A dialect field that the reader has no property for is refused.
+#[test]
+fn convert_refuses_a_dialect_it_cannot_say() {
+    use crate::tabular::csvw::DialectDesc;
+    for d in [
+        DialectDesc {
+            skip_columns: Some(1),
+            ..Default::default()
+        },
+        DialectDesc {
+            skip_blank_rows: Some(true),
+            ..Default::default()
+        },
+        DialectDesc {
+            skip_initial_space: Some(true),
+            ..Default::default()
+        },
+    ] {
+        let mut m = parse(
+            &source_mapping("rml:source \"a.csv\""),
+            MappingKind::Rml,
+            None,
+        )
+        .unwrap();
+        let model::SourceKind::Csv { dialect, .. } = &mut m.sources[0].kind else {
+            panic!("a CSV source")
+        };
+        *dialect = d;
+        let e = rdf::to_turtle(&m, false).unwrap_err().to_string();
+        assert!(e.contains("csvw:skip"), "{e}");
+    }
+}
+
+#[test]
+fn convert_keeps_the_reference_formulation_of_every_file() {
+    for file in [
+        "events.log",
+        "e.csv",
+        "e.tsv",
+        "e.json",
+        "e.jsonl",
+        "e.ndjson.gz",
+        "e.parquet",
+    ] {
+        for f in ["CSV", "JSONPath", "JSONLines", "Parquet"] {
+            let m = parse(
+                &source_mapping(&format!(
+                    "rml:source \"{file}\" ; rml:referenceFormulation rml:{f}"
+                )),
+                MappingKind::Rml,
+                None,
+            )
+            .unwrap();
+            assert_eq!(model_of(&printed(&m)), model_of(&m), "{file} {f}");
+        }
+        for f in ["csv", "tsv", "jsonpath", "jsonl", "parquet"] {
+            let y = format!(
+                "mappings:\n  m:\n    sources:\n      - ['{file}~{f}', '$']\n    s: http://ex.org/$(id)\n    po:\n      - [http://ex.org/p, $(v)]\n"
+            );
+            let m = parse(&y, MappingKind::Yarrrml, None).unwrap();
+            let back = printed(&m);
+            let (a, b) = (&m.sources[0], &back.sources[0]);
+            match (&a.kind, &b.kind) {
+                // RML has one CSV formulation, so a format that the name does not say is
+                // written as its dialect
+                (
+                    model::SourceKind::Csv { tsv: true, .. },
+                    model::SourceKind::Csv {
+                        tsv: false,
+                        dialect,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(
+                        (dialect.delimiter, dialect.quote),
+                        (Some(b'\t'), Some(None)),
+                        "{file} {f}"
+                    );
+                }
+                _ => assert_eq!(a, b, "{file} {f}"),
+            }
+        }
+    }
+    // the reproduction of the defect, run
+    let y = "mappings:\n  m:\n    sources:\n      - ['events.log~jsonl', '$']\n    s: http://ex.org/$(id)\n    po:\n      - [http://ex.org/p, $(v)]\n";
+    let ttl = rdf::to_turtle(&parse(y, MappingKind::Yarrrml, None).unwrap(), false).unwrap();
+    let fs = [(
+        "events.log",
+        "{\"id\":1,\"v\":\"a\"}\n{\"id\":2,\"v\":\"b\"}\n",
+    )];
+    let out = run_text(MappingKind::Rml, &ttl, &fs).unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out, run_text(MappingKind::Yarrrml, y, &fs).unwrap());
+    let y = y.replace("jsonl", "tsv").replace("$(id)", "$(i d)");
+    let ttl = rdf::to_turtle(&parse(&y, MappingKind::Yarrrml, None).unwrap(), false).unwrap();
+    let fs = [("events.log", "i d\tv\n1\t\"a\n")];
+    let out = run_text(MappingKind::Rml, &ttl, &fs).unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out, run_text(MappingKind::Yarrrml, &y, &fs).unwrap());
+    // a JSON document under a JSON Lines name has no form
+    let mut m = parse(
+        &source_mapping("rml:source \"e.jsonl\""),
+        MappingKind::Rml,
+        None,
+    )
+    .unwrap();
+    m.sources[0].kind = model::SourceKind::Json {
+        file: "e.jsonl".into(),
+        lines: false,
+    };
+    assert!(rdf::to_turtle(&m, false).is_err());
+}
+
+#[test]
+fn convert_keeps_the_base_of_each_triples_map() {
+    let text = |base: &str| {
+        source_mapping("rml:source \"a.csv\"")
+            .replace(
+                "rml:subjectMap",
+                &format!("rml:baseIRI {base} ; rml:subjectMap"),
+            )
+            .replace("http://ex.org/{id}", "s/{id}")
+    };
+    let fs = [("a.csv", "id,v\n1,x\n")];
+    for (base, iri) in [
+        ("<http://old/>", "http://old/s/1"),
+        ("\"http://old/\"", "http://old/s/1"),
+        ("\"http://old/a/../\"", "http://old/a/../s/1"),
+    ] {
+        let m = parse(&text(base), MappingKind::Rml, None).unwrap();
+        assert!(m.maps[0].base.is_some());
+        let back = printed(&m);
+        assert_eq!(model_of(&back), model_of(&m), "{base}");
+        let ttl = rdf::to_turtle(&m, false).unwrap();
+        let out = run_text(MappingKind::Rml, &ttl, &fs).unwrap();
+        assert!(
+            out.iter().all(|t| t.starts_with(&format!("<{iri}>"))),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 1);
+    }
+    // under a document base of its own, too
+    let doc = format!("@base <http://new/> .\n{}", text("<http://old/>"));
+    let m = parse(&doc, MappingKind::Rml, None).unwrap();
+    assert_eq!(m.base.as_deref(), Some("http://new/"));
+    assert_eq!(model_of(&printed(&m)), model_of(&m));
+    // R2RML has no such property
+    let mut m = parse(
+        "@prefix rr: <http://www.w3.org/ns/r2rml#> . <http://ex.org/m> rr:logicalTable [ rr:tableName \"t\" ] ; rr:subjectMap [ rr:template \"http://ex.org/{id}\" ] .",
+        MappingKind::Rml,
+        None,
+    )
+    .unwrap();
+    assert!(rdf::to_turtle(&m, true).is_ok());
+    m.maps[0].base = Some("http://old/".into());
+    let e = rdf::to_turtle(&m, true).unwrap_err().to_string();
+    assert!(e.contains("baseIRI"), "{e}");
+    assert!(
+        rdf::to_turtle(&m, false)
+            .unwrap()
+            .contains("rml:baseIRI <http://old/>")
+    );
+}
+
 #[test]
 fn detects_kinds() {
     assert_eq!(detect(SHOP_RML_CORE), Some(MappingKind::Rml));

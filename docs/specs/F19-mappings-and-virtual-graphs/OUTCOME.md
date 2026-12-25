@@ -166,6 +166,11 @@ Decisions this spec left open, made during implementation:
 * An R2RML logical table reads the default connection, which is the only connection or
   the one named `default`. `convert` prints that connection as
   `urn:x-sparkles:connection:default`.
+* `convert` writes every property of a CSVW dialect that a mapping can hold, the JSON
+  Lines and Parquet reference formulations and each triples map's `rml:baseIRI`. RML has
+  one formulation for CSV and TSV, so a TSV source whose file name does not say so gets
+  its delimiter and quote as a dialect. R2RML has no base IRI, so `--to r2rml` refuses a
+  triples map that sets one.
 * A `d2rq:Database` names a connection by its `d2rq:jdbcDSN`, which a connection's
   `jdbcDsn` declares, and a mapping that carries `d2rq:username` or `d2rq:password` is
   refused, since a mapping never holds credentials.

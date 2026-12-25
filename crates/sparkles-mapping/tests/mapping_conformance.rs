@@ -182,6 +182,63 @@ fn rml_core_test_cases() {
     judge("RML-Core", results, RML_CORE_EXCLUDED);
 }
 
+/// Every mapping of both suites that parses prints as RML-Core that reads back as the same
+/// maps over the same sources.
+#[test]
+fn mappings_print_and_read_back() {
+    let base = "http://example.com/base/";
+    let (mut same, mut failures) = (0, Vec::new());
+    for name in ["rml-core", "r2rml"] {
+        let mut dirs = vec![suite(name)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| x != "ttl") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let Ok(m) = mapping::parse(&text, MappingKind::Rml, Some(base)) else {
+                    continue;
+                };
+                let ttl = mapping::rdf::to_turtle(&m, false).unwrap();
+                let back = match mapping::parse(&ttl, MappingKind::Rml, Some(base)) {
+                    Ok(back) => back,
+                    Err(e) => {
+                        failures.push(format!("{}: {e}\n{ttl}", path.display()));
+                        continue;
+                    }
+                };
+                // a logical table reads the default connection, which RML names
+                let model = |m: &mapping::Mapping| {
+                    format!("{:#?}\n{:#?}\n{:?}", m.maps, m.sources, m.base)
+                        .replace("connection: \"\"", "connection: \"default\"")
+                };
+                if model(&back) == model(&m) {
+                    same += 1;
+                } else {
+                    failures.push(format!(
+                        "{}\n{ttl}\n--- got\n{}\n--- expected\n{}",
+                        path.display(),
+                        model(&back),
+                        model(&m)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mappings differ:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+    assert!(same > 100, "{same} mappings");
+}
+
 #[cfg(feature = "mapping-sqlite")]
 mod r2rml {
     use super::*;

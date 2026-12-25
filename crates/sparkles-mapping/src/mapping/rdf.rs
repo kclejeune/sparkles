@@ -924,17 +924,16 @@ impl Reader {
         dialect: DialectDesc,
         null: Vec<String>,
     ) -> Result<SourceDecl> {
-        let lower = file.to_ascii_lowercase();
-        let lower = sparkles_core::codec::Codec::strip_extension(&lower).to_string();
+        let lower = plain_name(&file);
         let kind = match formulation {
             Some("CSV") => SourceKind::Csv {
-                tsv: lower.ends_with(".tsv") || lower.ends_with(".tab"),
+                tsv: tsv_name(&file),
                 file,
                 dialect,
                 null,
             },
             Some("JSONPath") => SourceKind::Json {
-                lines: lower.ends_with(".jsonl") || lower.ends_with(".ndjson"),
+                lines: json_lines_name(&file),
                 file,
             },
             Some("JSONLines") => SourceKind::Json { lines: true, file },
@@ -974,6 +973,24 @@ impl Reader {
         };
         Ok(SourceDecl { kind, iterator })
     }
+}
+
+/// `file` without a compression extension, in lower case.
+fn plain_name(file: &str) -> String {
+    let lower = file.to_ascii_lowercase();
+    sparkles_core::codec::Codec::strip_extension(&lower).to_string()
+}
+
+/// Whether `rml:CSV` reads a file of this name as TSV.
+fn tsv_name(file: &str) -> bool {
+    let name = plain_name(file);
+    name.ends_with(".tsv") || name.ends_with(".tab")
+}
+
+/// Whether `rml:JSONPath` reads a file of this name as JSON Lines.
+fn json_lines_name(file: &str) -> bool {
+    let name = plain_name(file);
+    name.ends_with(".jsonl") || name.ends_with(".ndjson")
 }
 
 fn sql_decl(connection: &str, query: SqlQuery) -> SourceDecl {
@@ -1024,6 +1041,86 @@ fn turtle_term(t: &Term) -> String {
     }
 }
 
+/// The properties of the `csvw:dialect` node that [`Reader::csvw_dialect`] reads back as
+/// `d`. The fields are named one by one, so a new one does not compile until it is printed
+/// or refused.
+fn dialect_properties(d: &DialectDesc) -> Result<Vec<String>> {
+    let DialectDesc {
+        delimiter,
+        quote,
+        double_quote,
+        header,
+        header_rows,
+        skip_rows,
+        skip_columns,
+        skip_blank_rows,
+        skip_initial_space,
+        comment,
+        trim,
+    } = d;
+    for (name, set) in [
+        ("skipColumns", skip_columns.is_some()),
+        ("skipBlankRows", skip_blank_rows.is_some()),
+        ("skipInitialSpace", skip_initial_space.is_some()),
+    ] {
+        if set {
+            return Err(Error::invalid(format!(
+                "csvw:{name} cannot be converted: a mapping's CSVW dialect does not read it"
+            )));
+        }
+    }
+    // an empty string is "none"
+    let byte = |b: &u8| turtle_string(&char::from(*b).to_string());
+    let byte_or_none = |b: &Option<u8>| b.as_ref().map_or_else(|| turtle_string(""), byte);
+    let trimmed = |(start, end): &(bool, bool)| {
+        turtle_string(match (start, end) {
+            (false, false) => "false",
+            (true, false) => "start",
+            (false, true) => "end",
+            (true, true) => "true",
+        })
+    };
+    Ok([
+        ("delimiter", delimiter.as_ref().map(byte)),
+        ("quoteChar", quote.as_ref().map(byte_or_none)),
+        ("doubleQuote", double_quote.map(|b| b.to_string())),
+        ("header", header.map(|b| b.to_string())),
+        ("headerRowCount", header_rows.map(|n| n.to_string())),
+        ("skipRows", skip_rows.map(|n| n.to_string())),
+        ("commentPrefix", comment.as_ref().map(byte_or_none)),
+        ("trim", trim.as_ref().map(trimmed)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some(format!("csvw:{name} {}", value?)))
+    .collect())
+}
+
+/// `dialect` for a file that is read back by its name, which says TSV when `named_tsv`:
+/// where the declaration says otherwise, its delimiter and quote are written out.
+fn printed_dialect(dialect: &DialectDesc, tsv: bool, named_tsv: bool) -> DialectDesc {
+    let mut d = dialect.clone();
+    if tsv != named_tsv {
+        let (delimiter, quote) = if tsv {
+            (b'\t', None)
+        } else {
+            (b',', Some(b'"'))
+        };
+        d.delimiter.get_or_insert(delimiter);
+        d.quote.get_or_insert(quote);
+    }
+    d
+}
+
+/// The object of `rml:baseIRI`: the IRI, or a string where Turtle would refuse or resolve
+/// the IRI.
+fn base_iri(base: &str) -> String {
+    if NamedNode::new(base).is_ok() && !base.contains("/.") {
+        format!("<{base}>")
+    } else {
+        turtle_string(base)
+    }
+}
+
 /// The node of a triples map in printed Turtle: its IRI, or a blank node label.
 fn map_node(id: &str) -> String {
     if id.starts_with('<') || id.starts_with("_:") {
@@ -1057,9 +1154,15 @@ impl Printer {
         indent: &str,
     ) -> Result<()> {
         let p = self.p;
+        let TermMap {
+            value,
+            term_type,
+            datatype,
+            language,
+        } = t;
         out.push_str("[\n");
         let inner = format!("{indent}    ");
-        match &t.value {
+        match value {
             Value::Constant(c) => {
                 out.push_str(&format!("{inner}{p}:constant {} ;\n", turtle_term(c)))
             }
@@ -1095,8 +1198,8 @@ impl Printer {
             Value::Fresh => {}
         }
         // a template that inserts its values unencoded or URI-encoded says so in its term type
-        let encoding = match &t.value {
-            Value::Template(tp) if t.term_type == TermType::Iri => tp.encoding(),
+        let encoding = match value {
+            Value::Template(tp) if *term_type == TermType::Iri => tp.encoding(),
             _ => Encoding::Iri,
         };
         if encoding != Encoding::Iri && self.r2rml {
@@ -1104,11 +1207,9 @@ impl Printer {
                 "R2RML has no rml:URI or rml:UnsafeIRI templates; convert to RML instead",
             ));
         }
-        if t.term_type != role_default
-            || matches!(t.value, Value::Fresh)
-            || encoding != Encoding::Iri
+        if *term_type != role_default || matches!(value, Value::Fresh) || encoding != Encoding::Iri
         {
-            let tt = match (t.term_type, encoding) {
+            let tt = match (*term_type, encoding) {
                 (TermType::Iri, Encoding::Unsafe) => "UnsafeIRI",
                 (TermType::Iri, Encoding::Uri) => "URI",
                 (TermType::Iri, Encoding::Iri) => "IRI",
@@ -1117,7 +1218,7 @@ impl Printer {
             };
             out.push_str(&format!("{inner}{p}:termType {p}:{tt} ;\n"));
         }
-        match &t.datatype {
+        match datatype {
             Some(Dt::Constant(d)) => {
                 out.push_str(&format!("{inner}{p}:datatype <{}> ;\n", d.as_str()))
             }
@@ -1128,12 +1229,12 @@ impl Printer {
                     ));
                 }
                 out.push_str(&format!("{inner}rml:datatypeMap "));
-                self.term_map(m, TermType::Iri, out, &inner)?;
+                self.term_map(m, TermType::Literal, out, &inner)?;
                 out.push_str(" ;\n");
             }
             None => {}
         }
-        match &t.language {
+        match language {
             Some(Lang::Constant(l)) => {
                 out.push_str(&format!("{inner}{p}:language {} ;\n", turtle_string(l)))
             }
@@ -1155,8 +1256,8 @@ impl Printer {
     }
 
     fn source(&self, d: &SourceDecl, out: &mut String) -> Result<()> {
-        let p = self.p;
-        match &d.kind {
+        let SourceDecl { kind, iterator } = d;
+        match kind {
             SourceKind::Sql { connection, query } => {
                 if self.r2rml {
                     out.push_str("    rr:logicalTable [ ");
@@ -1185,49 +1286,60 @@ impl Printer {
                     turtle_string(it)
                 ));
             }
-            kind => {
+            kind @ (SourceKind::Csv { .. }
+            | SourceKind::Json { .. }
+            | SourceKind::Parquet { .. }) => {
                 if self.r2rml {
                     return Err(Error::invalid(format!(
                         "R2RML reads databases only, and the mapping reads the {}; convert to RML instead",
                         kind.describe()
                     )));
                 }
-                let file = kind.file().unwrap_or_default();
-                out.push_str("    rml:logicalSource [\n");
-                match kind {
-                    SourceKind::Csv { dialect, null, .. }
-                        if *dialect != DialectDesc::default() || !null.is_empty() =>
-                    {
-                        out.push_str(&format!(
-                            "        rml:source [ a csvw:Table ; csvw:url {}",
-                            turtle_string(file)
-                        ));
-                        for n in null {
-                            out.push_str(&format!(" ; csvw:null {}", turtle_string(n)));
-                        }
-                        if let Some(d) = dialect.delimiter {
-                            out.push_str(&format!(
-                                " ; csvw:dialect [ csvw:delimiter {} ]",
-                                turtle_string(&char::from(d).to_string())
-                            ));
-                        }
-                        out.push_str(" ] ;\n");
-                    }
-                    _ => out.push_str(&format!(
-                        "        rml:source [ a rml:RelativePathSource ; rml:path {} ] ;\n",
+                let path_source = |file: &str| {
+                    format!(
+                        "a rml:RelativePathSource ; rml:path {}",
                         turtle_string(file)
-                    )),
-                }
-                match kind {
-                    SourceKind::Csv { .. } => {
-                        out.push_str(&format!("        {p}:referenceFormulation rml:CSV ;\n"))
+                    )
+                };
+                let (source, formulation) = match kind {
+                    SourceKind::Csv {
+                        file,
+                        tsv,
+                        dialect,
+                        null,
+                    } => {
+                        let dialect =
+                            dialect_properties(&printed_dialect(dialect, *tsv, tsv_name(file)))?;
+                        let source = if dialect.is_empty() && null.is_empty() {
+                            path_source(file)
+                        } else {
+                            let mut s = format!("a csvw:Table ; csvw:url {}", turtle_string(file));
+                            for n in null {
+                                s.push_str(&format!(" ; csvw:null {}", turtle_string(n)));
+                            }
+                            if !dialect.is_empty() {
+                                s.push_str(&format!(" ; csvw:dialect [ {} ]", dialect.join(" ; ")));
+                            }
+                            s
+                        };
+                        (source, "CSV")
                     }
-                    SourceKind::Json { .. } => out.push_str(&format!(
-                        "        {p}:referenceFormulation rml:JSONPath ;\n"
-                    )),
-                    _ => {}
-                }
-                if let Some(it) = &d.iterator {
+                    SourceKind::Json { file, lines: true } => (path_source(file), "JSONLines"),
+                    SourceKind::Json { file, lines: false } => {
+                        if json_lines_name(file) {
+                            return Err(Error::invalid(format!(
+                                "the JSON document {file:?} cannot be converted: RML reads a file of that name as JSON Lines"
+                            )));
+                        }
+                        (path_source(file), "JSONPath")
+                    }
+                    SourceKind::Parquet { file } => (path_source(file), "Parquet"),
+                    SourceKind::Sql { .. } => unreachable!("matched above"),
+                };
+                out.push_str(&format!(
+                    "    rml:logicalSource [\n        rml:source [ {source} ] ;\n        rml:referenceFormulation rml:{formulation} ;\n"
+                ));
+                if let Some(it) = iterator {
                     out.push_str(&format!("        rml:iterator {} ;\n", turtle_string(it)));
                 }
                 out.push_str("    ] ;\n");
@@ -1239,7 +1351,20 @@ impl Printer {
 
 /// The mapping written as RML-Core Turtle (or R2RML when `r2rml` and every source is
 /// SQL), for `sparkles map convert`.
+///
+/// The text reads back as the same maps over the same files, and a file source or a base
+/// that it cannot say is an error. The model's structs are taken apart field by field, so a new field does not
+/// compile until it is printed or refused.
 pub fn to_turtle(m: &Mapping, r2rml: bool) -> Result<String> {
+    let Mapping {
+        maps,
+        sources,
+        base,
+        // the text is in the vocabulary asked for, and warnings were given at the parse
+        vocabulary: _,
+        warnings: _,
+        prefixes,
+    } = m;
     let pr = Printer {
         p: if r2rml { "rr" } else { "rml" },
         r2rml,
@@ -1252,42 +1377,64 @@ pub fn to_turtle(m: &Mapping, r2rml: bool) -> Result<String> {
             "@prefix rml: <{RML}> .\n@prefix csvw: <{CSVW}> .\n"
         ));
     }
-    for (p, ns) in &m.prefixes {
+    for (p, ns) in prefixes {
         if p != "rr" && p != "rml" && p != "csvw" {
             out.push_str(&format!("@prefix {p}: <{ns}> .\n"));
         }
     }
-    if let Some(b) = &m.base {
+    if let Some(b) = base {
         out.push_str(&format!("@base <{b}> .\n"));
     }
     out.push('\n');
     let p = pr.p;
-    for tm in &m.maps {
-        out.push_str(&format!("{} a {p}:TriplesMap ;\n", map_node(&tm.id)));
-        pr.source(&m.sources[tm.source], &mut out)?;
+    for tm in maps {
+        let TriplesMap {
+            id,
+            source,
+            subject,
+            classes,
+            graphs,
+            predicate_objects,
+            base,
+        } = tm;
+        out.push_str(&format!("{} a {p}:TriplesMap ;\n", map_node(id)));
+        pr.source(&sources[*source], &mut out)?;
+        if let Some(b) = base {
+            if r2rml {
+                return Err(Error::invalid(format!(
+                    "R2RML has no rml:baseIRI, which the triples map {id} sets; convert to RML instead"
+                )));
+            }
+            out.push_str(&format!("    rml:baseIRI {} ;\n", base_iri(b)));
+        }
         out.push_str(&format!("    {p}:subjectMap "));
-        pr.term_map(&tm.subject, TermType::Iri, &mut out, "    ")?;
+        pr.term_map(subject, TermType::Iri, &mut out, "    ")?;
         // classes and graphs go inside the subject map
-        if !tm.classes.is_empty() || !tm.graphs.is_empty() {
+        if !classes.is_empty() || !graphs.is_empty() {
             out.truncate(out.len() - 1);
-            for c in &tm.classes {
+            for c in classes {
                 out.push_str(&format!("    {p}:class <{}> ;\n", c.as_str()));
             }
-            for g in &tm.graphs {
+            for g in graphs {
                 out.push_str(&format!("    {p}:graphMap "));
                 pr.term_map(g, TermType::Iri, &mut out, "    ")?;
                 out.push_str(" ;\n");
             }
             out.push_str("    ]");
         }
-        for po in &tm.predicate_objects {
+        for po in predicate_objects {
+            let PredicateObject {
+                predicates,
+                objects,
+                graphs,
+            } = po;
             out.push_str(&format!(" ;\n    {p}:predicateObjectMap [\n"));
-            for pm in &po.predicates {
+            for pm in predicates {
                 out.push_str(&format!("        {p}:predicateMap "));
                 pr.term_map(pm, TermType::Iri, &mut out, "        ")?;
                 out.push_str(" ;\n");
             }
-            for o in &po.objects {
+            for o in objects {
                 match o {
                     ObjectMap::Term(t) => {
                         let default = match &t.value {
@@ -1303,7 +1450,7 @@ pub fn to_turtle(m: &Mapping, r2rml: bool) -> Result<String> {
                     ObjectMap::Join { parent, conditions } => {
                         out.push_str(&format!(
                             "        {p}:objectMap [\n            {p}:parentTriplesMap {} ;\n",
-                            map_node(&m.maps[*parent].id)
+                            map_node(&maps[*parent].id)
                         ));
                         for (c, pa) in conditions {
                             out.push_str(&format!("            {p}:joinCondition [ "));
@@ -1341,7 +1488,7 @@ pub fn to_turtle(m: &Mapping, r2rml: bool) -> Result<String> {
                     }
                 }
             }
-            for g in &po.graphs {
+            for g in graphs {
                 out.push_str(&format!("        {p}:graphMap "));
                 pr.term_map(g, TermType::Iri, &mut out, "        ")?;
                 out.push_str(" ;\n");
