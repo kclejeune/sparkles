@@ -60,16 +60,15 @@ Set `--port 0` to let the operating system choose the TCP port. The server logs 
 bound address on stderr during startup when INFO logging is enabled. Use `/$/ready` to check when the
 datasets are open.
 
-The server and CLI use [mimalloc](https://github.com/microsoft/mimalloc) as their
-allocator. It comes from the `mimalloc` cargo feature of `sparkles-server`, which is on
-by default. The `sparkles` library leaves the choice of allocator to its embedder. The
-Python extension and the JVM library use mimalloc for their own allocations by default,
-and the Node.js addon uses the system allocator. Once
-no request has been active for one second, `sparkles serve`
-hands free heap memory back to the OS. The interval counts from the end of the last
-request, so requests that keep arriving, even with short gaps, never meet a release. A build with
-`--no-default-features --features reasoning,shacl` uses the system allocator and
-`malloc_trim` instead.
+The server and CLI use the [mimalloc](https://github.com/microsoft/mimalloc) allocator, through the
+default `mimalloc` Cargo feature of `sparkles-server`. A build with
+`--no-default-features --features reasoning,shacl` uses the system allocator and `malloc_trim`
+instead. `sparkles serve` returns free heap memory to the operating system once no request has
+been active for one second, so a server that is steadily busy keeps its heap.
+
+The `sparkles` library leaves the allocator to the application that embeds it. The Python
+extension and the JVM library use mimalloc for their own allocations by default, and the
+Node.js addon uses the system allocator.
 
 The binary includes EPSG-derived definitions of projected coordinate reference systems,
 so GeoSPARQL literals can name codes such as `EPSG:27700` without a `--geo-crs` file.
@@ -191,31 +190,32 @@ them. A dataset that fails to open leaves the others serving and the server `deg
 and not ready. `--ready-ignore-failed` keeps it ready and `--require-all-datasets` stops
 it instead ([API.md](API.md#startup)).
 
-By default the server opens registered datasets at startup and keeps opened
-datasets and branches resident. `--lazy-open` leaves eligible persistent datasets
-closed until the first authorized request. Startup still opens datasets that
-need configuration or background work. `--require-all-datasets` forces eager
-startup. An idle dataset counts as ready and readiness probes leave it closed.
+By default the server opens registered datasets at startup and keeps them and their branches
+open. Two independent options reduce what idle datasets hold in memory:
 
-`--idle-unload SECONDS` independently enables a periodic check that closes quiet
-branches and then their parent datasets. Active streams, cursors and history
-leases keep their stores open. Jobs, delivery retries and retention timers also
-keep their owners resident, even when the next deadline is far away.
+- `--lazy-open` leaves an eligible persistent dataset closed until its first authorized request.
+  A dataset that needs configuration or background work still opens at startup. An idle dataset
+  counts as ready, and readiness probes leave it closed. `--require-all-datasets` forces eager
+  startup.
+- `--idle-unload SECONDS` periodically closes quiet branches and then their parent datasets. A
+  store stays open while it has active streams, cursors, history leases, jobs, delivery retries
+  or retention timers, even when the next deadline is far away.
 
-Health checks follow one model. A liveness check, and a startup check that only waits
-for the process, use `/$/ping`, so that nothing restarts a server that is still opening
-large datasets or is degraded by one that failed to open. Readiness, which decides
-whether traffic reaches the server, uses `/$/ready`. A script or client that waited for
-`/$/ping` before it sent queries waits for `/$/ready` instead. A server with several
-datasets that should keep serving when one fails sets `--ready-ignore-failed`, and a
-router or monitor that cares about one dataset asks for `/$/ready/{ds}`, which answers
-`503` until that dataset is ready. `/$/ready` returns `503` once shutdown starts on
-SIGINT or SIGTERM. After `--shutdown-grace` seconds the server cancels outstanding requests.
-A write already committing finishes its commit. Check the [shutdown rules](API.md#shutdown)
-and commit history before retrying an interrupted write.
-`/$/metrics` serves Prometheus metrics.
-Every response carries an `X-Request-Id`, and each request is logged once under the
-`sparkles::access` target.
+Each health check has one purpose:
+
+| Check | Use it for |
+|---|---|
+| `/$/ping` | Liveness, and startup checks that only wait for the process. A server that is opening large datasets, or has one that failed to open, still answers. |
+| `/$/ready` | Deciding whether traffic reaches the server, and waiting before a script sends its first query. |
+| `/$/ready/{ds}` | Routers and monitors that depend on one dataset. It answers `503` until that dataset is ready. |
+
+`/$/ready` returns `503` once shutdown starts on SIGINT or SIGTERM. After `--shutdown-grace`
+seconds the server cancels outstanding requests. A write already committing finishes its
+commit, so check the [shutdown rules](API.md#shutdown) and the commit history before retrying
+an interrupted write.
+
+`/$/metrics` serves Prometheus metrics. Every response carries an `X-Request-Id`, and each
+request is logged once under the `sparkles::access` target.
 
 ### Previewing a write
 
@@ -443,18 +443,13 @@ happens to materialized inferences, and the limits.
 
 ### `serve` options
 
-A flag marked as a global flag below is a store or engine option. It can come before the
-command name, as in `sparkles --cache-mb 512 serve`, or after it, and every command that
-opens a database or runs a server reads it. The help of those commands lists the global
-flags under *Store and engine options*. `sparkles --help` and the help of commands that
-open no database, such as `ping`, `fmt` and `openapi`, leave them out, and those commands
-ignore them.
+Flags marked as global below are store or engine options. They can come before the command
+name, as in `sparkles --cache-mb 512 serve`, or after it, and every command that opens a
+database or runs a server reads them. Commands that open no database, such as `ping`, `fmt`
+and `openapi`, ignore them.
 
-`sparkles serve --help` groups the flags by topic. The fine-grained limits and tuning flags
-come last, under *Advanced: request and response limits*, *Advanced: memory, spill, and
-disk budgets* and *Advanced: concurrency and background work*. `sparkles serve -h` leaves
-those three groups out and lists the common flags only. The grouping changes no flag name,
-so every flag parses as before.
+`sparkles serve -h` lists the common flags. `sparkles serve --help` lists every flag by topic,
+with the fine-grained limits and tuning flags in the *Advanced* groups at the end.
 
 - [Listening and browser access](#listening-and-browser-access) · [Deadlines and execution](#deadlines-and-execution) · [Query memory and spill](#query-memory-and-spill) · [Response and request sizes](#response-and-request-sizes)
 - [Storage and background tasks](#storage-and-background-tasks) · [Formatting and graph algorithms](#formatting-and-graph-algorithms) · [Dataset configuration and spatial indexes](#dataset-configuration-and-spatial-indexes) · [Logging and metrics](#logging-and-metrics)
@@ -732,198 +727,186 @@ for the write path.
 ([MCP over HTTP](#over-http)), response compression (`--http-compression`) and the
 schema limits.
 
-A request that exceeds a resource budget before response publication can return `507` and a JSON body naming the budget. The
-outbound total is named `outbound-bytes`. A query can lower its own budgets with the
-`memory-mb`, `spill-mb`, `max-rows`, `max-rows-produced` and `max-result-mb` parameters,
-but never raise them ([API.md](API.md#budgets)). A disconnect can cancel work, but a lost
-response does not prove that a write failed. Check the commit history before retrying. `sparkles query --memory-mb N` applies the
-memory budget on the command line, where there is no limit by default.
+A request that exceeds a resource budget before its response starts can return `507` with a
+JSON body that names the budget, such as `outbound-bytes` for the outbound total. A query can
+lower its own budgets with the `memory-mb`, `spill-mb`, `max-rows`, `max-rows-produced` and
+`max-result-mb` parameters, but cannot raise them ([API.md](API.md#budgets)). On the command
+line there is no memory limit by default, and `sparkles query --memory-mb N` sets one.
 
-Short requests run on the thread that received them rather than on a separate pool, so
-they do not wait for other threads to wake up. These are queries whose previous run with
-the same text took under 10 ms, and updates of up to 64 KiB that only use `INSERT DATA`
-and `DELETE DATA`, on a dataset without write-time validation, when no other write holds
-the dataset. The first run of a query text that the server does not remember runs there
-too when no other request is in flight and none has ended in the last 10 ms, because
-every query has a timeout, the server's 60 s default or its own `timeout`. That saves
-about 1.8 ms on the first request to an idle server. Under steady load a first run uses
-the pool, whose threads are then awake and which was faster there. A query whose text contains `SERVICE` is the exception and starts on the pool.
-Such a request runs to its end even if its client disconnects, though its timeout still
-applies, so a client that abandons a slow query the server has not seen before leaves it
-running until its timeout. Once a run of a text is slow or fails, its later runs use the
-pool, where they stop on a disconnect, until a run of it is quick again. Everything else
-runs on the pool and stops on a disconnect.
+A disconnect can cancel work, but a lost response does not prove that a write failed. Check
+the commit history before retrying.
 
-Every query runs through the one cursor executor, so what the server remembers of a text
-decides only whether its next run starts on the receiving worker or on the pool. The
-server remembers whether the last run of each text was quick, slow or failed, and that
-record does not age. It remembers up to 4,096 texts and forgets all of them at once when
-a new text arrives after that.
+The server runs short requests on the thread that received them, because handing them to the
+query pool would take longer than the work itself. A request on the receiving thread runs to
+its end or its timeout even if the client disconnects. A request on the pool stops when the
+client disconnects.
+
+These requests run on the receiving thread:
+
+- A query whose previous run with the same text took under 10 ms.
+- The first run of a query text on an idle server, when no other request is in flight and none
+  has ended in the last 10 ms. This saves about 1.8 ms.
+- An update of up to 64 KiB that uses only `INSERT DATA` and `DELETE DATA`, on a dataset without
+  write-time validation, when no other write holds the dataset.
+
+Everything else runs on the pool, including any query whose text contains `SERVICE`. A query
+text whose last run was slow or failed stays on the pool until one of its runs is quick again.
+The server remembers up to 4,096 query texts and clears the whole record when another arrives.
 
 ### Threads on hybrid processors
 
-A request runs its sequential parts on the thread that serves it and its parallel parts
-on the query pool, which by default has a thread per logical CPU. On a processor with
-performance and efficiency cores, a serving thread that waits for the pool often finds
-only an efficiency core free when the pool's work ends, and finishes the request there.
-On Linux, the kernel lists the two kinds of core of an Intel hybrid processor in
-`/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`. When both lists exist
-and the server may run on cores of both kinds, `sparkles serve` automatically runs
-request work on the performance cores, and the query pool leaves one CPU free for every
-four efficiency cores, or part of four. The pool's threads run on every CPU. On a 14-core
-Intel Core i5-13500 (six performance cores of two logical CPUs each and eight
-efficiency cores), the pool has 18 threads, and the third instance of BSBM BI `q3` at 10M
-takes 23 to 24 ms in every server process against 37 to 44 ms without hybrid placement.
+A request runs its sequential parts on the thread that serves it and its parallel parts on
+the query pool, which by default has one thread per logical CPU. On a processor with
+performance and efficiency cores, that arrangement can leave a request finishing on a slow
+core.
 
-The performance cores hold only so many requests at once. Request work runs there while
-at most one request per physical performance core is in flight, counting the request
-itself and every response still being sent, and runs on every CPU when more are. A
-thread moves when it starts a request's work, and only when the load asks for the other
-placement. On that hybrid processor, four readers and a writer get 1,019 reads a
-second against 977 without hybrid placement, and sixteen readers get as many reads and
-writes as with every CPU. The [hybrid placement
-run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md) records the
-measurements. The server logs the split and the request limit at startup.
+On Linux with an Intel hybrid processor, `sparkles serve` places the work itself. It does so
+when the kernel lists both kinds of core, in `/sys/devices/cpu_core/cpus` and
+`/sys/devices/cpu_atom/cpus`, and the server may run on both:
 
-On processors with one kind of core, on hybrid processors whose kernel does not provide
-those two lists, on systems other than Linux, and when the server's CPU affinity holds
-cores of only one kind, every thread runs free across all available CPUs with a pool
-thread per logical CPU. `RAYON_NUM_THREADS` sets the pool's size in either case.
+- Request work runs on the performance cores while at most one request per physical
+  performance core is in flight. The count includes responses still being sent. Above that,
+  request work runs on every CPU.
+- The pool's threads run on every CPU, and the pool leaves one CPU free for every four
+  efficiency cores, or part of four.
+
+The server logs the split and the request limit at startup. `RAYON_NUM_THREADS` sets the pool
+size on any system. In every other case, including other operating systems and a CPU affinity
+that covers one kind of core, all threads run on all available CPUs.
+
+On an Intel Core i5-13500, with six performance and eight efficiency cores, the pool has 18
+threads. The third instance of BSBM BI `q3` at 10M takes 23 to 24 ms with this placement and
+37 to 44 ms without it. With four readers and a writer the server answers 1,019 reads a second
+against 977, and with sixteen readers the rates match. The [hybrid placement run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md)
+records the mixed-load measurements.
 
 ### Memory and caches
 
-The server keeps storage caches for all its datasets together. The block cache holds decoded
-index blocks (`--cache-mb`), the result cache holds results of query subtrees
-(`--result-cache-mb`), the SERVICE cache holds remote results (`--service-cache-mb`), and
-the history cache holds materialized past states (`--history-cache-mb`). Their memory
-therefore does not grow with the number of datasets. A dataset that is queried keeps its
-blocks, and one that is idle loses them to the others. `/$/server/memory` shows how much of
-each cache every dataset holds, and `POST /$/cache/clear/{ds}` empties the result and
-SERVICE entries of one dataset only.
+The server shares its caches across all datasets, so their memory does not grow with the
+number of datasets. A dataset in use keeps its entries, and an idle one loses them to the
+others.
 
-A cached query subtree, an algorithm projection and the RDFS schema of a graph source can
-answer a later commit when nothing they read has changed. Reuse covers subtrees whose scans
-all have a constant predicate and whose expressions call no extension function,
-projections of listed predicates, node classes and weights, and the four schema
-predicates in the schema graph. The engine walks the delta between the two commits over
-the graphs the cached value can read, together with graphs first used since when the value
-names particular graphs, and reuses the value when no changed quad can match its scans. A
-value that reads the named graphs does not walk the default graph, and one that reads the
-default graph does not walk the named graphs. The walk stops after 4,096 changed quads in
-those graphs or after 262,144 steps, whichever comes first, and the value is then computed
-again. Masked, historical and uncommitted views, linked branch generations and states
-across a compaction never reuse a value of another commit. A term first used after a value
-was cached counts as a match for every constant of a cached subtree or projection, so the
-first write that introduces a new predicate or graph next to the value's data recomputes
-it once. To prove the next reuse, each cache entry that is noted for reuse keeps the
-graph-first insert and delete key sets of the commit it was last proven for. They share
-their nodes with later deltas, so the extra memory is the nodes that later writes copied,
-which the cache's byte budget does not count. At most 256 result entries per dataset and
-64 projections per process are noted for reuse, so at most that many entries keep these
-sets. A result entry stops being noted when a newer entry of the same subtree replaces it,
-when the 256-entry limit retires it, or when a new generation retires older anchors; a
-projection entry stops being noted when a newer entry of the same projection and generation
-replaces it or when the 64-entry limit retires it. When an entry stops being noted, it
-releases its sets immediately while remaining in the cache for exact-key lookups at the
-commit it was computed at. When the cache evicts or clears an entry, the entry is removed
-and its sets are released as well. While the cache is off no sets are kept.
+| Cache | Holds | Flag |
+|---|---|---|
+| Block cache | Decoded index blocks | `--cache-mb` |
+| Result cache | Results of query subtrees | `--result-cache-mb` |
+| SERVICE cache | Results from remote endpoints | `--service-cache-mb` |
+| History cache | Materialized past states | `--history-cache-mb` |
+| Derived-table cache | Tables from demand reasoning | `--derived-table-cache-mb` |
 
-Demand reasoning has a separate process-wide cache of derived tables, set by
-`--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile
-small`, and zero disables retention. This limit bounds the calibrated retained-table estimate across deduplicated
-shared tables and chunks, spare vector capacity, cache-key strings, hash-table capacity,
-and allocator metadata, and is not RSS. Queries may keep tables alive after eviction,
-which reduces the cache's eviction allowance until those queries finish. Operators with
-the metrics permission see its configured capacity, estimated
-bytes, table count, hits and misses in `/$/stats` and `/$/server/memory`. Other dataset
-readers do not receive those process-wide counters. The host-derived query pool leaves
-out this configured cache beside the storage caches.
+`/$/server/memory` shows how much of each cache every dataset holds.
+`POST /$/cache/clear/{ds}` empties the result and SERVICE entries of one dataset.
 
-`--memory-profile small` is for hosts with little memory. It shrinks the caches to 256 MiB
-of blocks, 64 MiB of results, 16 MiB of SERVICE results and 128 MiB of history, lowers the
-budget of one query to 1 GiB, and caps the automatic pool at 2 GiB. The default profile keeps the
-block cache at 1 GiB. The 10.5M-triple benchmark touched about 378 MiB of blocks and ran
-at the same speed with 256 MiB as with 1 GiB, but data at the scale of DBpedia touches
-more, and a smaller cache costs speed when the working set no longer fits. Use `small`
-when memory matters more than the last bit of speed, and read the resolved values in the
-log line that `serve` writes at start.
+#### Choosing a memory profile
 
-Both profiles size automatic caches together within a quarter of the startup
-allowance. Sparkles takes the smaller of physical RAM and the remaining memory
-of each visible Linux cgroup ancestor. It resolves mount roots through
-`/proc/self/mountinfo` and checks both `memory.max` and `memory.high` on v2.
-On v1 it checks the memory controller and its hierarchical limit. At each
-finite limit Sparkles subtracts usage less reclaimable inactive file pages.
-It uses `inactive_file` on v2 and prefers `total_inactive_file` on v1.
-For an inherited v1 `hierarchical_memory_limit`, only the visible group's
-`memory.usage_in_bytes` contributes to the working set.
-Missing usage leaves the limit intact. A missing inactive count gives no credit.
-Unlimited groups impose no bound. Without either capacity source the server
-assumes 512 MiB. Explicit cache sizes take priority
-and can exceed the automatic allowance. The remaining caches shrink in proportion
-to their profile sizes, rounded down to whole MiB. A cache can shrink to zero.
+Use `--memory-profile small` on a host with little memory. Flags on the command line override
+the values of either profile, and `serve` logs the resolved values at startup.
 
-The server adds the configured vector and spatial generation budgets to the
-cache allowances to size the shared retained pool. All datasets draw from that
-pool. An index that overlaps its predecessor during a rebuild needs room for
-both. The configured index budgets can exceed available physical memory, so
-small deployments should set `--vector-memory-mb` and `--geo-mb` accordingly.
-A cache can skip an insertion under pressure. A spatial index that cannot fit
-falls back to scans. The individual cache and index ceilings still apply.
+| Default | `default` profile | `small` profile |
+|---|---:|---:|
+| Block cache | 1024 MiB | 256 MiB |
+| Result cache | 256 MiB | 64 MiB |
+| SERVICE cache | 64 MiB | 16 MiB |
+| History cache | 512 MiB | 128 MiB |
+| Derived-table cache | 256 MiB | 64 MiB |
+| Memory of one query | host-scaled, at most 8192 MiB | 1024 MiB |
+| Automatic query pool | half the memory left after caches | the same, at most 2048 MiB |
 
-`--prewarm` lets a restarted server start with the blocks and pages that the last run
-used. A server started with it writes `prewarm.json` into each persistent dataset's
-database directory at shutdown and every `--prewarm-interval` seconds. The list names the
-decoded blocks of the block cache and the pages of the generation's other files that were
-in the page cache. The next start with `--prewarm` becomes ready as fast as without it,
-then reads the list on one background thread at a lower CPU priority, and logs `prewarm
-of /NAME finished` with what it read and how long it took. It stops when the block
-cache is full or the server shuts down, and it ignores a list that a compaction made
-stale. In local measurements at 10.5M triples with the list from a warm pass, a cold
-`star-lookup` took 3.3 ms instead of 11.4 ms after a 15 ms background read, and time to
-ready stayed at 52 ms. Because prewarm reads data that upcoming queries may never touch,
-it is off by default.
+The block cache matters most when the working set is larger than it. The 10.5M-triple
+benchmark touched about 378 MiB of blocks and ran at the same speed with 256 MiB as with
+1 GiB, while data at the scale of DBpedia touches more.
 
-Two steps that `serve` takes by default shorten the first request after a start without
-reading any data. Before the server reports ready, it runs one query that reads nothing
-through its query path on a scratch in-memory dataset, so that the first real query finds
-the parser, the planner, the executor and the result writer ready. That query is not
-logged, counted or visible to clients. A background thread also maps the executable's code
-into memory, so that the first requests do not fault it in page by page. The code stays
-mapped, which adds about 100 MB of shared file pages to the resident set. An idle server
-with one empty dataset measured 122 MB resident with the mapping and 50 MB without it. The
-kernel can drop those pages under memory pressure and fault them in again later.
-Neither step runs outside `serve`, so the embedded library is unaffected.
+#### How cache sizes adapt to the host
 
-The query memory pool bounds what all running queries may hold together, so that sixteen
-queries that each stay within `--query-memory-mb` cannot add up to more than the host has.
-A request that finds the pool full waits up to `--query-admission-wait` seconds and then
-receives `503` with `Retry-After`. The pool costs a few atomic operations per request and
-nothing per row while a query stays inside its grant. The automatic pool takes half the memory left after the configured
-caches. The initial grant is at most 16 MiB and cannot exceed the pool or the
-request limit. When explicit caches exhaust the available memory, the automatic
-pool has zero capacity and refuses positive charges.
-Set `--total-query-memory-mb 0` to turn the pool off.
-A SERVICE call from a query to its own server counts as a request of its own,
-so it can wait while its caller holds memory and then answer `503`. The mechanism is
-described in [API.md](API.md#query-memory-pool).
+Both profiles keep the automatic caches together within a quarter of the memory available at
+startup. When the profile sizes do not fit, the caches shrink in proportion, rounded down to
+whole MiB, and a cache can shrink to zero. Explicit cache sizes take priority and can exceed
+this allowance.
 
-Spill, on by default, lets a streamed query that outgrows its memory budget finish by
-writing to disk. A sort without LIMIT writes sorted runs and merges them, and a grouping
-or a DISTINCT keeps what fits and handles the rest in later passes over files
-partitioned by a hash. A hash join partitions both inputs by a hash of the key and joins
-a partition at a time, and a merge join writes a long run of equal keys to a file.
-The same spill rules apply to cursors opened in automatic and streaming modes.
-The files go to `--spill-dir`, have no name while they are written,
-and disappear when the query ends or the process dies. `--spill encrypted` encrypts them
-under keys held only in memory, and `--spill off` keeps query data off the disk. Without
-`--spill`, a spill directory that cannot be used, such as one on tmpfs or on a read-only
-disk, is passed over with a warning and the server runs without spill.
-Explicit `--spill on` or `--spill encrypted` instead stops startup if the directory
-is unusable or on tmpfs or ramfs. With `--spill off` the server leaves it unopened. A sort that spills to a local SSD at
-10.5M triples took 0.72 to 0.85 times the eager time on one thread and 1.9 to 2.2 times
-on eight, holding about 50 MB where an in-memory sort holds 580 MB. The details are in
-[API.md](API.md#disk-spill).
+The available memory is the smaller of physical RAM and the room left in each Linux cgroup
+that contains the server. Sparkles checks `memory.max` and `memory.high` on cgroup v2 and the
+memory controller's limits on v1. It subtracts current usage from each finite limit and gives
+credit for reclaimable inactive file pages. Without a RAM or cgroup figure, the server assumes
+512 MiB.
+
+The vector and spatial index budgets are added to the cache allowances to size one retained
+pool for all datasets. These budgets can exceed physical memory, so set `--vector-memory-mb`
+and `--geo-mb` on a small host. An index that is being rebuilt needs room for the old and new
+copies. Under pressure a cache can skip an insertion, and a spatial index that does not fit
+falls back to scans.
+
+#### Reuse of cached results after a write
+
+A cached query subtree, algorithm projection or RDFS schema can answer a later commit when no
+quad it reads has changed. To check, the server walks the changes between the two commits in
+the graphs that the cached value reads. It stops after 4,096 changed quads or 262,144 steps and
+computes the value again.
+
+A cached query subtree qualifies when all its scans have a constant predicate and its
+expressions call no extension function. Values are never reused across a compaction, from a
+linked branch generation, or for restricted, historical and uncommitted views. The first write that introduces a new predicate
+or graph beside the value's data causes one recomputation.
+
+Entries tracked for reuse keep some extra memory that the cache budgets do not count. It
+consists of the index nodes that later writes copied, for at most 256 result entries per
+dataset and 64 projections per process.
+
+The derived-table cache limits an estimate of retained table memory, not resident memory. A
+running query can keep a table alive after eviction, which reduces the allowance until the
+query ends. Operators with the metrics permission see its size, hits and misses in `/$/stats`
+and `/$/server/memory`. Other dataset readers do not receive these counters.
+
+#### Warming up after a restart
+
+`--prewarm` lets a restarted server read back the blocks and pages that the last run used. The
+server records them in `prewarm.json` in each persistent dataset's directory, at shutdown and
+every `--prewarm-interval` seconds. After the next start is ready, a background thread at lower
+CPU priority reads the list and logs `prewarm of /NAME finished`. It stops when the block cache
+is full, and it ignores a list that a compaction made stale.
+
+At 10.5M triples, a cold `star-lookup` took 3.3 ms after a 15 ms background read and 11.4 ms
+without one, and the time to ready stayed at 52 ms. Prewarming is off by default because it
+can read data that no query needs.
+
+With or without `--prewarm`, `serve` shortens the first request in two ways. It runs one query on
+an empty in-memory dataset before reporting ready, which clients never see in logs or metrics.
+It also maps the executable's code into memory in the background, which adds about 100 MB of
+shared file pages to the resident set. An idle server with one empty dataset measured 122 MB
+with the mapping and 50 MB without it. The kernel can drop those pages under memory pressure.
+The embedded library takes neither step.
+
+#### Query memory pool
+
+The pool limits what all running queries may hold together, so that several queries within
+`--query-memory-mb` cannot exhaust the host between them. A request that finds the pool full
+waits up to `--query-admission-wait` seconds and then receives `503` with `Retry-After`.
+
+The automatic pool takes half the memory left after the configured caches. Each query starts
+with a grant of at most 16 MiB, which cannot exceed the pool or the request's limit. If
+explicit cache sizes use up the available memory, the pool has zero capacity and refuses
+every query that needs memory. `--total-query-memory-mb 0` turns the pool off.
+
+A SERVICE call from a query to its own server counts as a separate request. It can wait while
+its caller holds memory and then answer `503`. [API.md](API.md#query-memory-pool) describes the
+mechanism.
+
+#### Disk spill
+
+Spill lets a streamed query that outgrows its memory budget finish by writing to disk. It is on
+by default and covers sorts without LIMIT, groupings, DISTINCT, hash joins and merge joins with
+long runs of equal keys. The files go to `--spill-dir` without a name and disappear when the
+query ends or the process dies.
+
+| Setting | Behaviour |
+|---|---|
+| No `--spill` flag | Spill is on. If the directory is unusable, for example on tmpfs or a read-only disk, the server warns and runs without spill. |
+| `--spill on` | Startup stops if the directory is unusable or on tmpfs or ramfs. |
+| `--spill encrypted` | As `on`, with files encrypted under keys held only in memory. |
+| `--spill off` | Query data stays off the disk, and the directory is not opened. |
+
+A sort at 10.5M triples that spilled to a local SSD held about 50 MB, against 580 MB in
+memory. It took 0.72 to 0.85 times the in-memory time on one thread and 1.9 to 2.2 times on
+eight. [API.md](API.md#disk-spill) has the details.
 
 ## Publishing linked data
 
@@ -1053,18 +1036,20 @@ option required staging. `--replay-stdin` stages a one-shot stream within
 the same limit and permits [the SDK's write retries](#credentials-retries-and-deadlines).
 An interrupted write may already have committed. Check the log before repeating it.
 
-Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
-`.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
-parses in parallel where it can and streams large compressed documents. A document is
-read into memory whole when its decompressed size is below 128 MiB for Turtle and TriG,
-or below 8 MiB for other syntaxes. Larger documents are parsed from a reader with a
-128 KiB input buffer. `--auto-buffer-bytes BYTES` changes that cutoff, and zero skips
-the size check. The cutoff applies to each source separately, so lower it when several
-loads share a memory budget. Plain Turtle is still parsed from a memory-mapped file, and
-compressed N-Triples and N-Quads are still parsed in bounded parallel blocks. Use
-`--parse-mode streaming` to always parse with a sequential reader, or `--parse-mode
-buffered` to allow a whole decompressed document in RAM. Streaming the parse does not
-reduce the memory that index-building batches or transactional changes need.
+`load` reads gzip, zstd, brotli, LZ4, `.xz` and `.bz2` files. The parse mode decides how much of
+a document is held in memory:
+
+| `--parse-mode` | Behaviour |
+|---|---|
+| `auto` (default) | Parse in parallel where possible. A document is read into memory whole when it is below 128 MiB decompressed for Turtle and TriG, or below 8 MiB for other syntaxes. Larger ones are streamed. |
+| `streaming` | Always parse with a sequential reader. |
+| `buffered` | Allow a whole decompressed document in memory. |
+
+`--auto-buffer-bytes BYTES` changes the cutoff for `auto`, and zero skips the size check. The
+cutoff applies to each source, so lower it when several loads share a memory budget. In
+`auto`, plain Turtle is parsed from a memory-mapped file, and compressed N-Triples and N-Quads
+are parsed in bounded parallel blocks. Streaming the parse does not reduce the memory that
+index building or a transactional change needs.
 
 ```sh
 sparkles load --loc db --parse-mode streaming clusters.rdf.xz
@@ -1083,19 +1068,22 @@ parser is chosen and its limits.
 
 ### Query asserted or derived facts
 
-`sparkles query --loc` runs a query as the server runs one on the dataset. RDFS on read
-follows the database's `rdfs.json`, the materialized inferences of `sparkles infer` are
-part of the default graph while `reasoning.json` records them, and DESCRIBE follows
-`describe.json`. `--rdfs` or `--rdfs-graph` sets RDFS on read for the one query instead.
-`sparkles queries run` follows the same settings. `--reasoning demand` derives the facts
-the query needs from the rules of `--profile`, the last materialization's profile by
-default, or of a Jena rule file given with `--rules`, whose backward rules answer this
-way, and leaves the inferred graph out. `--max-derived` caps the facts it derives, and
-`--explain` shows a `Derive` node for each pattern
-([Query-time reasoning](API.md#query-time-reasoning)). With `--reasoning demand`,
-`DESCRIBE` derives facts as it follows the dataset's description mode, and OWL 2 QL
-rewrites the `WHERE` clause selecting described resources first. `--reasoning false` reads the
-asserted data alone.
+`sparkles query --loc` and `sparkles queries run` use the dataset's own settings, as the server
+does. RDFS on read follows `rdfs.json`, DESCRIBE follows `describe.json`, and the facts that
+`sparkles infer` materialized are part of the default graph while `reasoning.json` records them.
+These options change the inference for one query:
+
+| Option | Effect |
+|---|---|
+| `--rdfs FILE`, `--rdfs-graph` | Set RDFS on read for this query. |
+| `--reasoning demand` | Derive only the facts this query needs, and leave the materialized graph out. |
+| `--profile`, `--rules FILE` | Choose the rules for demand reasoning. The default is the last materialization's profile. A Jena rule file can contain backward rules. |
+| `--max-derived N` | Cap the facts that demand reasoning derives. |
+| `--reasoning false` | Read asserted data only. |
+
+`--explain` shows a `Derive` node for each pattern that demand reasoning answers. `DESCRIBE`
+also derives facts in this mode, and OWL 2 QL first rewrites the `WHERE` clause that selects the
+resources. See [query-time reasoning](API.md#query-time-reasoning).
 
 ```sh
 sparkles query   --loc db --rdfs schema.ttl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # RDFS on read (--rdfs-graph IRI|default)
@@ -1215,35 +1203,36 @@ commands and servers record digests too. See [API: Commits](API.md#commits).
 
 ### Export and clone a database
 
-`sparkles dump` writes N-Quads by default. `--format`, or the extension of `--out`, picks
-another syntax: TriG, N-Triples, Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF
-Protobuf (`rpb`) or RDF/JSON (`rj`). A compression extension after it, as in
-`dump.ttl.gz`, compresses the output. The dump streams from one snapshot, and Turtle, TriG
-and RDF/XML declare the dataset's prefixes. A triple syntax requires one graph or
-`--merge`. Use `--graph default` for the default graph or `--graph IRI` for a named
-graph. Repeating `--graph` selects several graphs. With `--merge` their triples go
-into the default graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
-dump comes from the server's Graph Store endpoint in the syntax asked for. When the
-endpoint cannot give that subset in that syntax, the command reads selected graphs
-from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
-For separate graph requests, the pinned commit must remain readable until the dump
-finishes. Concurrent writes can expire it when history retention is short, and the
-server then returns `410 Gone`. The `--out` file is written to a temporary file in its
-directory and replaces an existing file only after compression finishes and the file
-is synchronized and closed. The command checks cancellation again before replacement.
-`--max-bytes` bounds the encoded output, including any compression footer. Standard
-output can contain a partial dump on failure. The diagnostic reports confirmed bytes.
+`sparkles dump` writes N-Quads by default, from one snapshot. `--at` dumps a past state.
 
-Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
-`--license-policy warn|enforce`. Warn is the default and writes a warning to standard
-error for data whose catalog licence blocks redistribution. Enforce refuses the
-export. These commands find `resources.json` in the server data directory for
-databases under `DATA/databases/NAME`. For an attached database, give
-`--license-catalog DATA` and, if its name differs from the directory name,
-`--license-dataset NAME`. Offline `sparkles backup policy run` reads the catalog
-from its `--data` directory and applies the policy to each backup it creates.
-A remote dump uses the server's policy and can request
-enforcement from a Sparkles version that supports the licence policy header.
+The syntax comes from `--format` or the extension of `--out`. The choices are TriG, N-Triples,
+Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). A
+further extension such as `.gz` compresses the output. Turtle, TriG and RDF/XML declare the
+dataset's prefixes.
+
+`--graph default` or `--graph IRI` selects a graph, and repeating it selects several. A syntax
+without graph names needs one graph or `--merge`, which writes all selected triples to the
+default graph.
+
+With `--server URL --dataset NAME`, the dump comes from the server's Graph Store endpoint. When
+the endpoint cannot return that selection in that syntax, the command reads N-Triples or
+N-Quads and converts them locally. Separate graph requests are pinned to one commit. If history
+retention is short, concurrent writes can expire that commit and the server returns `410 Gone`.
+
+An `--out` file replaces an existing one only after the new file is complete and synchronized.
+Standard output can contain a partial dump after a failure, and the diagnostic reports the
+bytes confirmed. `--max-bytes` limits the encoded output, including any compression footer.
+
+A dump, backup, `sparkles git export` or `sparkles git write-tree` can check the licences in the
+resource catalog. `--license-policy warn`, the default, prints a warning for data whose licence
+blocks redistribution. `--license-policy enforce` refuses the export.
+
+For databases under `DATA/databases/NAME`, the commands find `resources.json` in the server data
+directory. For an attached database, give `--license-catalog DATA`, and `--license-dataset NAME`
+if its name differs from the directory name. Offline `sparkles backup policy run` applies the
+policy to each backup it creates, using the catalog in its `--data` directory. A remote dump
+uses the server's policy, and can request enforcement from a Sparkles version that supports the
+licence policy header.
 
 ```sh
 sparkles dump    --loc db > dump.nq
@@ -1368,28 +1357,28 @@ sparkles index dict install zh-dict --from dict.txt --license LICENSE
 sparkles index dict list --json
 ```
 
-`sparkles index --help` lists the available index families. For text and spatial
-indexes, `build --loc DB` enables a missing index with default settings and saves
-the configuration. Configuration flags enable or reconfigure the index and build
-it before the command returns. Without configuration flags, `rebuild --loc DB`
-forces a rebuild using the saved configuration, or enables the index with defaults
-if it is missing. With configuration flags, `rebuild` follows the same configuration
-path as `build`. The build and rebuild summaries go to stderr. The `status` operation
-opens the database and prints JSON to stdout. Opening can create a missing database
-and recover pending index state, including promoting pending text settings to
-`text.json`. Spatial status waits for the spatial index before reporting. The
-`disable` operation removes the saved settings and the derived index files.
+The operations below apply to text and spatial indexes. `sparkles index --help` lists the other
+index families.
 
-When a persistent dataset opens and its configured text index is missing or damaged,
-Sparkles rebuilds the index in the background. RDF queries and writes keep working,
-and text queries return `503` until the rebuilt index is ready. The index reports the
-state `rebuilding` or `failed` meanwhile. A disabled index still answers `400`.
-`sparkles index text build --loc DB` without configuration flags completes a pending
-rebuild or retries a failed one. Closing the dataset, disabling text search or changing
-its configuration cancels the background rebuild and waits for its cleanup. If the
-rebuild has already started publishing the new index files, that step finishes before
-the cancellation returns. The native rebuild stops synchronously when cancelled. See
-[Full-text search](API.md#full-text-search).
+| Operation | Effect |
+|---|---|
+| `build` | Enable a missing index with default settings and save the configuration. Configuration flags enable or reconfigure the index and build it before the command returns. |
+| `rebuild` | Rebuild with the saved configuration, or enable the index with defaults if it is missing. With configuration flags it works as `build` does. |
+| `status` | Print JSON on standard output. Spatial status waits for the index first. |
+| `disable` | Remove the saved settings and the index files. |
+
+`status` opens the database, so it can create a missing one and recover pending index state,
+including promoting pending text settings to `text.json`. Build and rebuild summaries go to
+standard error.
+
+When a persistent dataset opens with a missing or damaged text index, Sparkles rebuilds the index
+in the background. RDF queries and writes keep working. Text queries return `503` until the
+index is ready, and its state is `rebuilding` or `failed`. A disabled index answers `400`.
+`sparkles index text build --loc DB` completes a pending rebuild or retries a failed one.
+
+Closing the dataset, disabling text search or changing its configuration cancels the rebuild
+and waits for its cleanup. A rebuild that is already publishing its files finishes that step
+first. See [full-text search](API.md#full-text-search).
 
 `sparkles index geo build` reports the existing spatial index after opening the database
 when it is already enabled and no configuration flags are given. Give it the same
@@ -1398,24 +1387,28 @@ the server rebuilds it when it opens the database. The `index geo` operations
 exit 2 in builds without `geo`. The `index text` operations likewise exit 2
 in builds without `text`.
 
-The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
-`sparkles index dict` installs. It requires the `text-cjk-dict` build feature.
-`fetch` downloads a pinned source, checks its SHA-256, compiles it and installs it with
-its license. `ja-dict` uses IPADIC 2.7.0 with the entry
-for `令和` that Lucene adds, `ko-dict` uses mecab-ko-dic 2.0.3, the version that Lucene's
-Nori is built from, and `zh-dict` uses Lucene 9.11.1 SmartCN. Local installation
-accepts a MeCab directory for Japanese and Korean. For Chinese, `--from` accepts
-a Lucene jar, a directory containing `coredict` and `bigramdict` in `.mem` or
-`.txt` format, or a legacy word-frequency file.
-`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8
-Kuromoji user dictionary. For Nori, the command takes `ko-dict` and a UTF-8
-word list. Base installs write `NAME.sdict`, the supplied license and
-`NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
-`$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
-default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. Other commands
-that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
-server keeps each compiled dictionary it uses in memory. A store whose installed
-dictionary has changed rebuilds its text index with the new one when it opens.
+The `ja-dict`, `zh-dict` and `ko-dict` analyzers need dictionaries that `sparkles index dict`
+installs, in a build with the `text-cjk-dict` feature. `fetch` downloads a pinned source, checks
+its SHA-256, compiles it and installs it with its license.
+
+| Dictionary | Source for `fetch` | Accepted by `install --from` |
+|---|---|---|
+| `ja-dict` | IPADIC 2.7.0, with the entry for `令和` that Lucene adds | A MeCab directory |
+| `ko-dict` | mecab-ko-dic 2.0.3, which Lucene's Nori is built from | A MeCab directory |
+| `zh-dict` | Lucene 9.11.1 SmartCN | A Lucene jar, a directory with `coredict` and `bigramdict` in `.mem` or `.txt` format, or a legacy word-frequency file |
+
+`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8 Kuromoji user
+dictionary. For Nori, the command takes `ko-dict` and a UTF-8 word list.
+
+An install writes `NAME.sdict`, the license and `NAME.json` to `--dir`, to `--data DATA` as
+`DATA/text-dicts`, or to `$SPARKLES_TEXT_DICTS`. Commands look for dictionaries in these places:
+
+- `serve` reads `--text-dicts`, which defaults to `DATA/text-dicts`.
+- `index text` reads `--text-dicts` or `$SPARKLES_TEXT_DICTS`.
+- Other commands that open a dataset with such an index read `$SPARKLES_TEXT_DICTS`.
+
+The server keeps each dictionary it uses in memory. When an installed dictionary has changed, a
+store rebuilds its text index the next time it opens.
 
 #### Migrating index configurations to the admin API
 
@@ -1453,18 +1446,18 @@ sparkles index vector embed --loc db
 sparkles index vector reembed --loc db --name docs
 ```
 
-`sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
-for the build. Without `--dim`, the index takes the dimension of the first valid vector
-found in the first 4,096 rows of its predicate; a create on a server also takes it from a
-loaded local embedding model named in `--embed-config` (even before any vectors exist), as
-`PUT /$/vector/{ds}/{name}` does. When no valid vector is found and no loaded server model
-supplies the dimension, pass `--dim`; a local create without `--dim` opens only an
-existing database. A later store open maps the built index from its file. The `rebuild`
-operation rebuilds a named index from RDF, and `drop` removes the named configuration
-and its index files. The `list` operation prints a table, and `status` prints JSON.
-With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
-accept `--server URL --dataset NAME` in place of `--loc`. The `embed` operation runs
-only on a local database. See [Vector indexes](API.md#vector-indexes).
+`sparkles index vector create` saves a named index in `vector.json`, builds it and waits for the
+build. `rebuild` rebuilds a named index from RDF, `drop` removes its configuration and files,
+`list` prints a table and `status` prints JSON.
+
+Without `--dim`, `create` takes the dimension from the first valid vector in the first 4,096
+rows of the predicate. On a server it can also take it from a loaded local embedding model named
+in `--embed-config`, even before any vectors exist. Pass `--dim` when neither is available. A
+local `create` without `--dim` opens only an existing database.
+
+With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed` accept
+`--server URL --dataset NAME` in place of `--loc`. `embed` runs only on a local database. See
+[vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
 admin of the dataset can create, edit, rebuild and drop indexes there. Anyone who can
@@ -1701,17 +1694,20 @@ warning. `iri` and `langtag` show the rules for one value at a time, with the
 components, the RFC 3986 normal form or the canonical case, and `--format json`.
 `/$/validate/iri` returns the same warnings.
 
-`qparse` uses the engine's own parser. Its default output is the query formatted by
-`sparkles fmt`. `--print algebra` prints the SPARQL algebra in SSE, the form of Jena's
-`qparse --print=op`. The operators are spargebra's, which are close to Jena's but not
-the same, and made-up names of aggregates and blank nodes print as `?.0` and `_:b0`.
-`--print plan` prints the physical plan of `query --explain`. It is planned against an
-empty database unless `--loc` or `--data` gives one with real statistics. A syntax
-error exits with status 1. Like Fuseki, `qparse` and `uparse` accept Jena ARQ's syntax
-extensions by default ([API.md](API.md#arq-syntax-extensions)). `--syntax sparql` (or
-Jena's `SPARQL_11` and `SPARQL_12`) rejects them, and `--syntax arq` is the default. In
-SSE, ARQ's forms print as Jena prints them, such as `(assign …)`, `(unfold …)`,
-`(semijoin …)`, `(antijoin …)` and `(fold …)`.
+`qparse` uses the engine's own parser, and a syntax error exits with status 1. `--print` chooses
+the output:
+
+- The default is the query as `sparkles fmt` formats it.
+- `--print algebra` prints the SPARQL algebra in SSE, the form of Jena's `qparse --print=op`. The
+  operators are close to Jena's but not the same, and generated names of aggregates and blank
+  nodes print as `?.0` and `_:b0`.
+- `--print plan` prints the physical plan of `query --explain`. It is planned against an empty
+  database unless `--loc` or `--data` supplies one with real statistics.
+
+Like Fuseki, `qparse` and `uparse` accept [Jena ARQ's syntax extensions](API.md#arq-syntax-extensions)
+by default. `--syntax sparql`, or Jena's `SPARQL_11` and `SPARQL_12`, rejects them. In SSE, ARQ's
+forms print as Jena prints them, such as `(assign …)`, `(unfold …)`, `(semijoin …)`,
+`(antijoin …)` and `(fold …)`.
 
 `compare` reads both files into memory and compares them as RDF datasets up to
 blank-node isomorphism. The diff lists quads only in the first file with `<` and quads
@@ -1719,16 +1715,19 @@ only in the second with `>`. Blank nodes are labeled by RDFC-1.0 canonicalizatio
 group of connected blank nodes at a time, so a change shows only the group it touches.
 `--merge` ignores graph names, and `-q` prints nothing.
 
-`rsparql` and `rupdate` take any SPARQL 1.1 Protocol endpoint as a full URL, such as a
-Fuseki, QLever or Wikidata endpoint. `query --server` is different, because it names a
-Sparkles server and a dataset and sends the token of `sparkles auth login`. `rsparql`
-sends a query by GET, or as a POST form when it is long or `--post` is given. With
-`--results text`, the default, it prints result sets as a table and graphs as Turtle.
-The other formats are `json`, `xml`, `csv`, `tsv`, and for graphs `ttl`, `nt`, `nq`,
-`trig`, `jsonld` and `rdfxml`. `--header 'Name: value'` and `--user NAME[:PASSWORD]` add
-credentials, which are refused over plain http to a host other than localhost unless
-`--insecure-http` is given. `--default-graph-uri`, `--named-graph-uri` and, for
-`rupdate`, `--using-graph-uri` and `--using-named-graph-uri` set the protocol's dataset.
+`rsparql` and `rupdate` take any SPARQL 1.1 Protocol endpoint as a full URL, such as a Fuseki,
+QLever or Wikidata endpoint. For a Sparkles server, `query --server` names the server and dataset
+and sends the token of `sparkles auth login`.
+
+`rsparql` sends a query by GET, or as a POST form when it is long or `--post` is given.
+`--results text`, the default, prints result sets as a table and graphs as Turtle. The other
+formats are `json`, `xml`, `csv` and `tsv`, and for graphs `ttl`, `nt`, `nq`, `trig`, `jsonld` and
+`rdfxml`.
+
+`--header 'Name: value'` and `--user NAME[:PASSWORD]` add credentials. They are refused over plain
+HTTP to a host other than localhost unless `--insecure-http` is given. `--default-graph-uri` and
+`--named-graph-uri` set the protocol's dataset, and `rupdate` has `--using-graph-uri` and
+`--using-named-graph-uri`.
 
 `rdfpatch` reads RDF Patch files, or standard input for `-`, and writes their rows back
 in the text form, or in the binary form with `--binary-out`. As Jena's `rdfpatch` does, it
@@ -2472,15 +2471,21 @@ the MCP server has a `lint` tool.
 
 ## Automatic compaction
 
-A server compacts each dataset in the background when its delta of updates grows large,
-and writes go on while it does. The default relative trigger starts at 10,000
-quads plus 5% of the base and caps that sum at a million quads. Deletions and
-recent writes lower the threshold toward 10,000. The memory and log triggers
-fire independently at 512 MiB of delta memory and 1 GiB of log data. A delta of at least 10,000 quads is also compacted
-after 5 minutes without a commit, and any change is compacted within a day. The build
-runs on a quarter of the cores at a lower priority, and at most one automatic compaction
-runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
-compaction waits and the status at `/$/compaction/{ds}`.
+Updates collect in a delta beside the main index. A server merges that delta into new index files
+in the background, and writes continue while it does. A compaction becomes due when one of these
+triggers fires:
+
+| Trigger | Default |
+|---|---|
+| Delta size relative to the base | 10,000 quads plus 5% of the base, up to a million quads. Deletions and recent writes lower the threshold toward 10,000. |
+| Delta memory | 512 MiB |
+| Log data | 1 GiB |
+| Quiet period | 5 minutes without a commit, for a delta of at least 10,000 quads |
+| Age | Any change is compacted within a day. |
+
+The build uses a quarter of the cores at a lower priority, and one automatic compaction runs on
+the server at a time. [API.md](API.md#automatic-compaction) describes when a due compaction waits
+and the status at `/$/compaction/{ds}`.
 
 `sparkles serve` exposes `--no-auto-compact` and `--auto-compact-max-running`
 for server-wide compaction control. Per-dataset thresholds are configured through
