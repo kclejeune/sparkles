@@ -380,6 +380,69 @@ test.describe('at 390 px', () => {
     await expect(panel.getByTestId('facet-count')).toContainText(/of 41 match/);
     await expectNoSidewaysScroll(page, 'Explore with the facets');
   });
+
+  test('The facets are a full-screen tab beside the graph and the map, over one selection bar', async ({
+    page,
+  }) => {
+    await page.goto(`/ui/explore?ds=world&iri=${AMIRA}`);
+    await expect(page.getByRole('button', { name: 'Graph', exact: true })).toBeVisible();
+    await expect(page.getByRole('tablist', { name: 'Views of the entities' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Facets', exact: true }).tap();
+    const tabs = page.getByRole('tablist', { name: 'Views of the entities' });
+    const tab = (name: string) => tabs.getByRole('tab', { name });
+    await expect(tab('Facets')).toHaveAttribute('aria-selected', 'true');
+    await expect(tab('Facets')).toBeFocused();
+    for (const name of ['Graph', 'Map', 'Facets'])
+      expect((await tab(name).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    // the tab takes the screen below the page's heads: the graph and the details are away
+    const panel = page.getByTestId('facet-panel');
+    await expect(panel.getByTestId('facet')).toHaveCount(3);
+    const screen = page.viewportSize()!;
+    const main = (await page.getByRole('main').boundingBox())!;
+    const bottom = async () => {
+      const b = (await panel.boundingBox())!;
+      return b.y + b.height;
+    };
+    expect((await panel.boundingBox())!.width).toBe(screen.width);
+    expect(Math.abs((await bottom()) - (main.y + main.height))).toBeLessThanOrEqual(1);
+    await expect(page.locator('#view-canvas')).toBeHidden();
+    await expect(page.getByRole('complementary', { name: 'Resource details' })).toBeHidden();
+
+    // a brush selects, and the bar sits at the bottom of every tab
+    await facet(panel, 'worksFor')
+      .getByRole('button', { name: /Meridian Logistics/ })
+      .tap();
+    await expect(panel.getByTestId('facet-count')).toContainText('24 of 41 match');
+    const bar = page.getByRole('region', { name: 'Selection' });
+    await expect(bar).toContainText('selected by the facets');
+    const atBottom = async () => {
+      const b = (await bar.boundingBox())!;
+      expect(Math.abs(b.y + b.height - (main.y + main.height))).toBeLessThanOrEqual(1);
+      expect(await bottom().catch(() => 0)).toBeLessThanOrEqual(b.y + 1);
+    };
+    await atBottom();
+    const said = await bar.locator('.what').innerText();
+    await tab('Graph').tap();
+    await expect(page.locator('#view-canvas')).toBeVisible();
+    await expect(panel).toBeHidden();
+    await expect(bar.locator('.what')).toHaveText(said);
+    const g = (await bar.boundingBox())!;
+    expect(Math.abs(g.y + g.height - (main.y + main.height))).toBeLessThanOrEqual(1);
+    await expectNoSidewaysScroll(page, 'the graph tab beside the facets');
+    await tab('Map').tap();
+    await expect(page.locator('.graphmap')).toBeVisible();
+    await expect(tab('Map')).toHaveAttribute('aria-selected', 'true');
+    // the brush is kept, and an arrow key moves between the tabs
+    await tab('Map').press('ArrowRight');
+    await expect(tab('Facets')).toBeFocused();
+    await expect(panel.getByTestId('facet-count')).toContainText('24 of 41 match');
+    await expectNoSidewaysScroll(page, 'the facets tab');
+    // closing the facets clears their brush and gives the toolbar back
+    await panel.getByRole('button', { name: 'Close the facets' }).tap();
+    await expect(tabs).toHaveCount(0);
+    await expect(bar).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Facets', exact: true })).toBeFocused();
+  });
 });
 
 test('the facets count with the shared reasoning mode', async ({ page }) => {

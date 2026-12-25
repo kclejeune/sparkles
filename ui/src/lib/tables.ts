@@ -8,7 +8,7 @@ import { observeElements } from './observe-elements';
 // bottom. The column names come from the table's header row and are copied into each body
 // cell's `data-label`, so the callers' markup stays an ordinary table.
 
-const PHONE = '(max-width: 760px)';
+export const PHONE = '(max-width: 760px)';
 const SEEN = new WeakSet<HTMLTableElement>();
 
 /** Copy each header cell's text onto the body cells of its column. */

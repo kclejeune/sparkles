@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
-  import { onDestroy, onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { routes } from '$lib/routes';
   import { assistantSettings } from '$lib/ask-api';
@@ -67,6 +67,7 @@
   import { selectionQuery, setQuery, VALUES_CAP, type Brush } from '$lib/facets';
   import type { FacetSetSpec } from '$lib/api';
   import { selection } from '$lib/selection.svelte';
+  import { PHONE } from '$lib/tables';
   import { useAskContext, useAskTarget } from '$lib/ask-thread.svelte';
   import Icon from '$components/Icon.svelte';
   import SchemaDiffDialog from '$components/SchemaDiffDialog.svelte';
@@ -183,6 +184,17 @@
   );
   /** The facet panel beside the canvas (`&facets=1`, Shift+F, U11 section 2.3). */
   let facetsOpen = $state(page.url.searchParams.get('facets') === '1');
+  /** A phone's width, where the open facets are a full-screen tab (U11 section 2.6). */
+  let phone = $state(window.matchMedia(PHONE).matches);
+  $effect(() => {
+    const m = window.matchMedia(PHONE);
+    const on = () => (phone = m.matches);
+    on();
+    m.addEventListener('change', on);
+    return () => m.removeEventListener('change', on);
+  });
+  /** On a phone, whether the Facets tab is the one shown rather than the graph or the map. */
+  let facetsTab = $state(true);
   /** The graph toolbar's View menu: literals and rdf:type edges. */
   let viewOpen = $state(false);
   /** The set the facets count: `class:` and a class IRI, or `drawn`; empty for the default. */
@@ -1991,6 +2003,7 @@
   }
 
   function setCanvasMode(m: 'graph' | 'map') {
+    facetsTab = false;
     if (canvasMode === m) return;
     canvasMode = m;
     syncUrl(focusId && nodes[focusId] ? nodes[focusId].iri : null);
@@ -2013,6 +2026,7 @@
     if (!terms.length) return;
     resetGraph();
     canvasMode = 'graph';
+    facetsTab = false;
     const made = terms.map((t) => ensureNode(t));
     focusId = made[0].id;
     selectedId = made[0].id;
@@ -2248,8 +2262,21 @@
     lenses.set('colour', { lens: 'graphrag', ...(levels.length ? { level: levels.at(-1) } : {}) });
   }
 
+  /** On a phone the facets, the graph and the map are tabs, while the facets are open. */
+  const facetSheet = $derived(phone && facetsOpen && nodeCount > 0 && !pathsOpen);
+
   function toggleFacets() {
     facetsOpen = !facetsOpen;
+    facetsTab = true;
+    // the button that was pressed gives way to the tabs, and the tabs to the button
+    if (phone)
+      void tick().then(() =>
+        document
+          .querySelector<HTMLElement>(
+            facetsOpen ? '#view-tab-facets' : 'button[aria-label="Facets"]',
+          )
+          ?.focus(),
+      );
     if (facetsOpen && filtersOpen) filtersOpen = false;
     if (!facetsOpen && selection.source === 'the facets') selection.clear();
     syncUrl(selected?.term.type === 'uri' ? selected.iri : null);
@@ -2715,8 +2742,7 @@
     });
   });
 
-  // the first vector index of the dataset, for the link to its embedding map; a caller
-  // whose access covers part of the dataset gets 403 here and sees no link
+  // the first vector index the caller can project, for the link to its embedding map
   let mapIndex = $state<string | null>(null);
   $effect(() => {
     const name = ds;
@@ -2724,7 +2750,7 @@
     if (!name) return;
     let live = true;
     api
-      .vectorStatus(name)
+      .vectorProjections(name)
       .then((s) => {
         if (live && name === ds) mapIndex = s.indexes[0]?.name ?? null;
       })
@@ -2809,7 +2835,11 @@
 >
 
 <h1 class="sr-only">Explore</h1>
-<div class="page">
+<div
+  class="page"
+  class:sheet={facetSheet && tab === 'graph' && !diffView}
+  class:facets-tab={facetSheet && facetsTab && tab === 'graph' && !diffView}
+>
   <header class="bar">
     <div class="tabs" role="tablist">
       <button class="tab" role="tab" aria-selected={tab === 'graph'} onclick={() => setTab('graph')}
@@ -2910,6 +2940,25 @@
       {/key}
     </div>
   {:else if tab === 'graph'}
+    {#if facetSheet}
+      <div class="tabs view-tabs" role="tablist" aria-label="Views of the entities">
+        {#each [['graph', 'Graph'], ['map', 'Map'], ['facets', 'Facets']] as const as [v, name] (v)}
+          {@const on = v === 'facets' ? facetsTab : !facetsTab && canvasMode === v}
+          <button
+            class="tab"
+            role="tab"
+            id="view-tab-{v}"
+            aria-selected={on}
+            aria-controls={v === 'facets' ? 'view-facets' : 'view-canvas'}
+            tabindex={on ? 0 : -1}
+            onclick={() => {
+              if (v === 'facets') facetsTab = true;
+              else setCanvasMode(v);
+            }}>{name}</button
+          >
+        {/each}
+      </div>
+    {/if}
     <div
       class="split"
       class:overview={nodeCount === 0 && !graphTimeOpen && !community && !pathsOpen}
@@ -2917,7 +2966,12 @@
       class:mapmode={canvasMode === 'map' && nodeCount > 0 && !pathsOpen}
       class:faceted={(facetsOpen || filtersOpen) && nodeCount > 0 && !pathsOpen}
     >
-      <div class="canvas">
+      <div
+        class="canvas"
+        id="view-canvas"
+        role={facetSheet ? 'tabpanel' : undefined}
+        aria-labelledby={facetSheet ? `view-tab-${canvasMode}` : undefined}
+      >
         {#if nodeCount > 0 || graphTimeOpen || pathsOpen}
           <div
             class="toolbar gtools"
@@ -2935,7 +2989,7 @@
                 ><Icon name="route" size={13} /><span class="lbl">Paths</span></button
               >
               {#if nodeCount}
-                <div class="segmented" role="group" aria-label="Show the graph as">
+                <div class="segmented view-as" role="group" aria-label="Show the graph as">
                   <button
                     aria-pressed={canvasMode === 'graph'}
                     onclick={() => setCanvasMode('graph')}>Graph</button
@@ -2976,7 +3030,7 @@
                   </LensMenu>
                 {/if}
                 <button
-                  class="btn sm"
+                  class="btn sm facets-toggle"
                   aria-pressed={facetsOpen}
                   aria-label="Facets"
                   title="Histograms of the properties of the entities, which brush the graph ({keymap[
@@ -3095,7 +3149,9 @@
               {/if}
             </div>
           </div>
-          <SelectionBar onopengraph={openSelectionAsGraph} onuse={useSelection} />
+          {#if !facetSheet}
+            <SelectionBar onopengraph={openSelectionAsGraph} onuse={useSelection} />
+          {/if}
           {#if resourceTarget && vItems.length && (!overviewBranch || validBranchName(overviewBranch))}
             {#key resourceTarget}
               <ValidationOverlay
@@ -3361,7 +3417,12 @@
         </aside>
       {/if}
       {#if facetsOpen && nodeCount > 0 && !pathsOpen && ds}
-        <aside class="side side-facets" aria-label="Facets">
+        <aside
+          class="side side-facets"
+          id="view-facets"
+          role={facetSheet ? 'tabpanel' : undefined}
+          aria-label="Facets"
+        >
           <FacetPanel
             ds={resourceTarget ?? ds}
             within={facetWithin}
@@ -3844,6 +3905,11 @@
         </aside>
       {/if}
     </div>
+    {#if facetSheet}
+      <div class="selection-foot">
+        <SelectionBar onopengraph={openSelectionAsGraph} onuse={useSelection} />
+      </div>
+    {/if}
   {:else}
     <!-- schema -->
     <div class="split">
@@ -5032,6 +5098,79 @@
       border-top: 1px solid var(--border-strong);
       border-radius: 12px 12px 0 0;
       box-shadow: var(--shadow-overlay);
+    }
+    /* the open facets are a full-screen tab beside the graph and the map, and the three
+       share the selection bar at the bottom of the screen */
+    .page.sheet {
+      height: auto;
+      min-height: 100%;
+      flex: none;
+    }
+    .sheet .view-tabs {
+      position: sticky;
+      top: 0;
+      z-index: 12;
+      flex: none;
+      padding: 0 var(--gutter);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .view-tabs .tab {
+      flex: 1;
+      justify-content: center;
+      min-height: 44px;
+    }
+    .selection-foot {
+      position: sticky;
+      bottom: 0;
+      z-index: 12;
+      flex: none;
+      background: var(--surface);
+    }
+    .selection-foot :global(.selbar) {
+      border-top: 1px solid var(--border);
+      border-bottom: 0;
+    }
+    .sheet .view-as,
+    .sheet .facets-toggle {
+      display: none;
+    }
+    .page.sheet:not(.facets-tab) .side-facets {
+      display: none;
+    }
+    .page.facets-tab {
+      height: 100%;
+      min-height: 0;
+      flex: 1;
+    }
+    .page.facets-tab .split.faceted {
+      display: block;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    /* the canvas keeps its size behind the tab, so its camera and layout stay */
+    .page.facets-tab .canvas {
+      position: absolute;
+      inset: 0;
+      visibility: hidden;
+    }
+    .page.facets-tab .side:not(.side-facets) {
+      display: none;
+    }
+    .page.facets-tab .side-facets {
+      height: 100%;
+      min-height: 0;
+      max-height: none;
+      border-top: 0;
+      overflow: hidden;
+    }
+    .page.facets-tab .side-facets :global(.facets) {
+      height: 100%;
+    }
+    .page.facets-tab .side-facets :global(.fbody) {
+      flex: 1;
+      overflow: auto;
     }
   }
 </style>
