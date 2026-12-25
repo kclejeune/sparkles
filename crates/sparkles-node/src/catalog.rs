@@ -226,7 +226,7 @@ impl NativeCatalog {
         let read_only = self.read_only;
         let opts = state.options.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
+            let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
                     deadline,
@@ -416,7 +416,7 @@ impl NativeCatalog {
             let shared = shared.into_values().collect::<Vec<_>>();
             let mut permits = Vec::new();
             for item in &shared {
-                permits.push(permit_until(item.writers.clone(), &v, &flag, deadline).await?);
+                permits.push(writer_permit(item, &v, &flag, deadline).await?);
             }
             let result = off_runtime(move || {
                 let ctl = sparkles::task::Control {

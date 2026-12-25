@@ -737,7 +737,7 @@ impl NativeDataset {
         let (progress, guard, progress_slot) =
             crate::progress::bridge_with_slot(on_progress.as_ref())?;
         env.spawn_future(async move {
-            let permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
+            let permit = writer_permit(&shared, &v, &flag, deadline).await?;
             let (sender, receiver) = mpsc::channel(8);
             let (answer, reply) = oneshot::channel();
             // closed when the worker stops, which `NativeUpload::stopped` waits for
@@ -835,7 +835,7 @@ impl NativeDataset {
         };
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
+            let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
             blocking(move || {
                 let opts = write_options_until(&v, flag, deadline)?;
                 opts.check()?;
@@ -865,7 +865,7 @@ impl NativeDataset {
         let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
+            let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
             blocking(move || {
                 let opts = write_options_until(&v, flag, deadline)?;
                 opts.check()?;

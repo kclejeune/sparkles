@@ -428,6 +428,74 @@ test('invalid native batches poison transactions without partial publication', a
   assert.equal(await ds.count(), 0n);
 });
 test(
+  'a DESCRIBE callback in a transaction can wait for a writer of another worker',
+  { timeout: 60000 },
+  async (t) => {
+    const path = await mkdtemp(join(tmpdir(), 'sparkles-node-callback-'));
+    let worker;
+    try {
+      const ds = t.resource(await Dataset.open(path));
+      const buffer = new SharedArrayBuffer(4);
+      const done = new Int32Array(buffer);
+      worker = new Worker(new URL('./callback-writer.mjs', import.meta.url), {
+        workerData: { path, done: buffer },
+      });
+      const failed = new Promise((_, reject) => worker.once('error', reject));
+      failed.catch(() => {});
+      const next = (key) =>
+        Promise.race([
+          failed,
+          new Promise((resolve) => {
+            const listen = (message) => {
+              if (!(key in message)) return;
+              worker.off('message', listen);
+              resolve(message[key]);
+            };
+            worker.on('message', listen);
+          }),
+        ]);
+      await next('ready');
+      // the write arrives before the callback starts, or while it runs
+      for (const queued of [true, false]) {
+        Atomics.store(done, 0, 0);
+        const outcome = next('outcome');
+        let waited;
+        await ds.transaction(async (tx) => {
+          await tx.update('INSERT DATA { <urn:a> <urn:p> 1 }');
+          if (queued) {
+            const waiting = next('queued');
+            worker.postMessage('write');
+            await waiting;
+          }
+          const described = await tx.describe('DESCRIBE <urn:a>', {
+            describe: () => {
+              if (!queued) worker.postMessage('write');
+              waited = Atomics.wait(done, 0, 0, 10000);
+              return 'CONSTRUCT WHERE { ?resource ?p ?o }';
+            },
+          });
+          assert.equal((await described.toArray()).length, 1);
+        });
+        // `not-equal` means that the write ended before the wait began
+        assert.notEqual(waited, 'timed-out', `queued: ${queued}`);
+        assert.equal(await outcome, 'busy', `queued: ${queued}`);
+        // the refused write succeeds once the transaction has ended
+        const retried = next('outcome');
+        worker.postMessage('write');
+        assert.equal(await retried, 'written');
+      }
+      assert.equal(await ds.count(), 2n);
+      const exited = new Promise((resolve) => worker.once('exit', resolve));
+      worker.postMessage('close');
+      assert.equal(await exited, 0);
+    } finally {
+      await worker?.terminate();
+      await t.cleanup();
+      await rm(path, { recursive: true, force: true });
+    }
+  },
+);
+test(
   'abrupt worker teardown releases transaction and stalled upload owners',
   { timeout: 15000 },
   async (t) => {

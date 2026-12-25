@@ -8614,6 +8614,14 @@ impl Store {
         }
     }
 
+    /// Whether the holder of the writer lock waits for application code. A binding that
+    /// queues its writers in front of the lock refuses them with [`Error::WriterBusy`]
+    /// then, as the store does for those that wait for the lock itself.
+    #[doc(hidden)]
+    pub fn writer_waits_for_callback(&self) -> bool {
+        self.check_writer_callbacks().is_err()
+    }
+
     fn check_writer_callbacks(&self) -> Result<()> {
         match self.writer_callbacks.load(Ordering::SeqCst) {
             0 => Ok(()),

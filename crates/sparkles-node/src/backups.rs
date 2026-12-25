@@ -137,7 +137,7 @@ impl NativeDataset {
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = if write {
-                Some(permit_until(shared.writers.clone(), &v, &flag, deadline).await?)
+                Some(writer_permit(&shared, &v, &flag, deadline).await?)
             } else {
                 None
             };

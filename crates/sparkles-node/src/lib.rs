@@ -611,22 +611,31 @@ async fn query_permit(
     flag: &AtomicBool,
     deadline: Option<Instant>,
 ) -> napi::Result<ReaderPermit> {
-    let p = permit_until(READERS.clone(), v, flag, deadline).await?;
+    let p = permit_until(READERS.clone(), v, flag, deadline, || false).await?;
     Ok(ReaderPermit(Some(p)))
 }
-async fn permit(
-    s: Arc<Semaphore>,
+/// The permit of a write to `shared`, which a transaction keeps until it ends. While a
+/// query of that transaction waits for a DESCRIBE callback, a write that waits for the
+/// permit is refused, also when it was queued before the callback started. The callback may
+/// be waiting for the write, and the store sees only the writes that have the permit.
+async fn writer_permit(
+    shared: &Shared,
     v: &Value,
     flag: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> napi::Result<OwnedSemaphorePermit> {
-    permit_until(s, v, flag, operation_deadline(v).map_err(err)?).await
+    let refused = || shared.ds.store().writer_waits_for_callback();
+    permit_until(shared.writers.clone(), v, flag, deadline, refused).await
 }
 
+/// Wait for a permit of `s` until the wait is cancelled, reaches its deadline or is
+/// `refused`.
 async fn permit_until(
     s: Arc<Semaphore>,
     v: &Value,
     flag: &AtomicBool,
     deadline: Option<Instant>,
+    refused: impl Fn() -> bool,
 ) -> napi::Result<OwnedSemaphorePermit> {
     let acquire = s.clone().acquire_owned();
     tokio::pin!(acquire);
@@ -654,6 +663,9 @@ async fn permit_until(
                 return Err(err(EngineError::Timeout));
             }
             return p.map_err(|e| invalid(e.to_string()));
+        }
+        if refused() {
+            return Err(err(EngineError::WriterBusy));
         }
     }
 }
@@ -862,7 +874,7 @@ impl NativeDataset {
         let write = write_options(&v, flag.clone()).map_err(err)?;
         let caller = std::thread::current().id();
         env.spawn_future(async move {
-            let permit = permit_until(shared.writers.clone(), &v, &flag, write.deadline).await?;
+            let permit = writer_permit(&shared, &v, &flag, write.deadline).await?;
             let worker =
                 blocking(move || TxnWorker::begin_for_caller(&shared.ds, None, write, caller))
                     .await?
@@ -906,7 +918,7 @@ impl NativeDataset {
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
         let deadline = operation_deadline(&v).map_err(err)?;
-        let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
+        let _permit = writer_permit(&shared, &v, &flag, deadline).await?;
         blocking(move || {
             let opts = query_options(&v, flag, deadline)?;
             let result = shared.ds.update_with(&text, &opts);
@@ -2495,7 +2507,7 @@ impl NativeDataset {
         let handles = self.handles.clone();
         let flag = cancel.flag.clone();
         env.spawn_future(async move {
-            let _permit = permit(shared.writers.clone(), &Value::Null, &flag).await?;
+            let _permit = writer_permit(&shared, &Value::Null, &flag, None).await?;
             blocking(move || {
                 let epoch = handles.epoch();
                 let r = write_options(&Value::Null, flag).and_then(|opts| {
@@ -2904,12 +2916,12 @@ mod deadline_tests {
         let flag = AtomicBool::new(false);
         let v = json!({"timeout": 5});
         let deadline = operation_deadline(&v).unwrap();
-        let failure = permit_until(s.clone(), &v, &flag, deadline)
+        let failure = permit_until(s.clone(), &v, &flag, deadline, || false)
             .await
             .unwrap_err();
         assert!(failure.reason.contains("QueryTimeoutError"));
         s.add_permits(1);
-        assert!(permit_until(s.clone(), &v, &flag, deadline).await.is_err());
+        assert!(permit_until(s.clone(), &v, &flag, deadline, || false).await.is_err());
         assert_eq!(s.available_permits(), 1);
         assert!(matches!(
             query_options(&v, Arc::default(), deadline),
