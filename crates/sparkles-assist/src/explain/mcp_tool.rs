@@ -246,8 +246,12 @@ pub fn sparql_explain(
         );
         let st = &server.state;
         let settings = crate::assistant::settings(st, &ds);
-        let describe =
-            b.describe.unwrap_or(settings.enabled && settings.explain) && st.models().is_some();
+        // the dataset decides whether its queries reach a provider (§3.5), and the request
+        // can only turn the role off
+        let describe = settings.enabled
+            && settings.explain
+            && b.describe.unwrap_or(true)
+            && st.models().is_some();
         let w = if describe {
             explain_with_model(server, call, &ds, &b.query, &built, stop.as_ref(), started)
         } else {

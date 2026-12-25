@@ -262,6 +262,61 @@ async fn a45_model_text_is_checked_against_the_plan() {
     assert_eq!(ev[3].1["modelCalls"], 1);
 }
 
+/// `describe: true` does not call a provider for a dataset that has not enabled the
+/// assistant and its `explain` role (C18 §3.5), and `false` turns an enabled one off.
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_does_not_override_the_dataset_policy() {
+    let answer = json!({ "asks": [ { "text": "Finds names.", "nodes": ["0"] } ], "notes": [] });
+    let mock = MockModel::start(move |_, _| (200, mock::openai(&answer.to_string())));
+    let (_, app) = app(Some(&mock.url()), 10);
+    let mut called = 0;
+    for (settings, describe, calls) in [
+        (None, Some(true), false),
+        (
+            Some(json!({ "enabled": false, "explain": true })),
+            Some(true),
+            false,
+        ),
+        (
+            Some(json!({ "enabled": true, "explain": false })),
+            Some(true),
+            false,
+        ),
+        (
+            Some(json!({ "enabled": true, "explain": true })),
+            Some(false),
+            false,
+        ),
+        (
+            Some(json!({ "enabled": true, "explain": true })),
+            Some(true),
+            true,
+        ),
+        (
+            Some(json!({ "enabled": true, "explain": true })),
+            None,
+            true,
+        ),
+    ] {
+        if let Some(s) = &settings {
+            let r = Request::put("/$/settings/org/assistant")
+                .header("content-type", "application/json")
+                .body(Body::from(s.to_string()))
+                .unwrap();
+            let (s, t) = send(&app, r).await;
+            assert_eq!(s, StatusCode::OK, "{t}");
+        }
+        let mut body = json!({ "query": "SELECT ?n WHERE { ?p <http://example.org/name> ?n }" });
+        if let Some(d) = describe {
+            body["describe"] = d.into();
+        }
+        let (s, v) = explain_json(&app, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        called += usize::from(calls);
+        assert_eq!(mock.requests().len(), called, "{settings:?} {describe:?}");
+    }
+}
+
 /// A46: a query stopped by its timeout keeps its plan in the error body, and **Explain
 /// why** puts the budget first, then the node that spent the time, with partial counts.
 #[tokio::test(flavor = "multi_thread")]

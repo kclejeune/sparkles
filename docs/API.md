@@ -16959,7 +16959,7 @@ against the plan. The explanation never reads result rows.
 | `query` | Required. Any query form. An update is refused with `not-a-query`. |
 | `profile` | `estimate`, the default, plans without running. `run` runs the query read-only as the caller under the caller's budgets, counts the rows without returning them, and explains the executed plan. `given` explains the plan in `plan`. |
 | `plan`, `commit`, `error` | With `profile: "given"`, the plan the client received for this query, its commit, and the error body of the run when a budget stopped it. The plan may be a `PlanNode` or a `CursorPlan` tree of at most 10,000 nodes and 2 MiB. Its text is treated as data. |
-| `describe` | Whether to call the `explain` role. The default is `true` when the dataset enables `explain`. |
+| `describe` | `false` leaves out the call of the `explain` role. The role is called only when the dataset's assistant is enabled with `explain`, and `true` does not override that. |
 | `timeoutSeconds` | The deadline of a run, 30 by default and at most the server's maximum. |
 | `at`, `branch`, `reasoning` | As for `/{ds}/sparql`. |
 
