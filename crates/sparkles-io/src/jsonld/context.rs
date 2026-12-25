@@ -584,6 +584,8 @@ impl Processor<'_> {
             ));
         }
         self.step(imported.len() as u64)?;
+        imported.values().try_for_each(|v| self.charge_deep(v))?;
+        definition.values().try_for_each(|v| self.charge_deep(v))?;
         let mut merged = imported.clone();
         for (k, v) in definition {
             merged.insert(k.clone(), v.clone());

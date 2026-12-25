@@ -13,6 +13,29 @@ pub(super) fn canonical_json(value: &Value) -> String {
     out
 }
 
+/// At least the length of the canonical text of a value.
+pub(super) fn canonical_size(value: &Value) -> u64 {
+    match value {
+        // the longest numbers have 21 digits, or 17 after five zeros
+        Value::Null | Value::Bool(_) | Value::Number(_) => 32,
+        Value::String(s) => string_size(s),
+        Value::Array(a) => 2 + a.iter().map(|v| canonical_size(v) + 1).sum::<u64>(),
+        Value::Object(m) => {
+            let entry = |(k, v): (&String, &Value)| string_size(k) + canonical_size(v) + 2;
+            2 + m.iter().map(entry).sum::<u64>()
+        }
+    }
+}
+
+fn string_size(s: &str) -> u64 {
+    let escaped = s.bytes().map(|b| match b {
+        b'"' | b'\\' => 2,
+        b if b < b' ' => 6,
+        _ => 1,
+    });
+    2 + escaped.sum::<u64>()
+}
+
 fn write_value(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
@@ -137,6 +160,7 @@ mod tests {
             (json!(9007199254740993_i64), "9007199254740993"),
         ] {
             assert_eq!(canonical_json(&number), text);
+            assert!(canonical_size(&number) >= text.len() as u64);
         }
     }
 
@@ -144,6 +168,7 @@ mod tests {
     fn keys_sort_by_utf16_code_units() {
         // U+1F600 is above U+FB33 as a code point and below it in UTF-16
         let value = json!({"\u{fb33}": 1, "\u{1f600}": 2, "a": [null, true, "\u{7}\n\"é"]});
+        assert!(canonical_size(&value) >= canonical_json(&value).len() as u64);
         assert_eq!(
             canonical_json(&value),
             "{\"a\":[null,true,\"\\u0007\\n\\\"é\"],\"\u{1f600}\":2,\"\u{fb33}\":1}"

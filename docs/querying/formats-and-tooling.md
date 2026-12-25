@@ -51,15 +51,18 @@ the origins that its `RemotePolicy` permits. The fetch function itself must chec
 and resolved addresses, for which the policy provides `permits` and `is_public_address`.
 
 Each operation is bounded by nesting depth (512), distinct remote contexts (32), processing
-steps (2^30) and estimated output size (4 GiB), and an application can lower these limits
-or supply a cancellation check. JSON text read by Sparkles is also limited to 128 levels of
-nesting. Building a form holds the whole document in memory, while plain JSON-LD output
-streams. This trades memory for a shape that depends on every node of the answer.
+steps (2^30) and estimated working memory (4 GiB). The contexts count in total, however they
+refer to one another, and the working memory includes intermediate documents. An application
+can lower these limits, supply a cancellation check, or charge the memory to a budget of its
+own. JSON text read by Sparkles is also limited to 128 levels of nesting. Building a form
+holds the whole document in memory, while plain JSON-LD output streams. This trades memory for a shape that depends on every node of the answer.
 
 ### Unsupported JSON-LD features
 
 RDF 1.2 triple terms have no JSON-LD 1.1 representation, so a form that meets one is
-refused. The JSON-LD 1.0 processing mode and the extraction of JSON-LD from HTML scripts are
+refused. A term of type `@json` holds one literal, so further JSON literals of the property
+are written in full under its IRI, and compaction fails when the term is that IRI. The
+JSON-LD 1.0 processing mode and the extraction of JSON-LD from HTML scripts are
 unsupported. The language bindings and the MCP tools do not expose the forms. Item 1782 in
 the [roadmap](../ROADMAP-DETAILS.md) tracks these gaps.
 

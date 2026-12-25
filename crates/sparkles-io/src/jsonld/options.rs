@@ -1,7 +1,7 @@
 //! The options, limits and working state of an operation.
 
 use super::context::{ScopedEntry, ScopedKey};
-use super::error::{JsonLdError, Result};
+use super::error::{ErrorCode, JsonLdError, Result};
 use super::loader::{ContextLoader, OfflineLoader, RemoteDocument};
 use super::value::shallow_size;
 use rustc_hash::FxHashMap;
@@ -41,9 +41,11 @@ pub enum Embed {
 /// What an operation may use before it fails with [`JsonLdError::Limit`].
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Nested values, contexts and embedded nodes.
+    /// Nested values, contexts and embedded nodes. The processor moves to another stack
+    /// segment as it descends, but copying, writing and dropping a [`Value`] recurse on
+    /// the caller's stack, so a much higher limit needs a larger stack.
     pub max_depth: usize,
-    /// Contexts loaded one inside another.
+    /// Different remote contexts loaded in total, and how deep contexts load one another.
     pub max_remote_contexts: usize,
     /// Values, term definitions and frame comparisons handled in total.
     pub max_steps: u64,
@@ -65,6 +67,14 @@ impl Default for Limits {
 
 /// Answers whether the operation should stop.
 pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Takes a number of bytes that the operation is about to use from the caller's budget, and
+/// answers whether they were left. The operation asks again for less after a refusal, and
+/// fails when that is refused too. It gives nothing back.
+pub type MemoryCheck = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// The bytes asked of a [`MemoryCheck`] at once, when that many are left.
+const MEMORY_BATCH: u64 = 64 << 10;
 
 /// The options of the JSON-LD API and of framing. The default is JSON-LD 1.1 processing
 /// that loads no remote context.
@@ -99,6 +109,8 @@ pub struct Options {
     pub loader: Arc<dyn ContextLoader>,
     pub limits: Limits,
     pub cancel: Option<CancelCheck>,
+    /// A budget that the operation shares with other work, besides [`Limits::max_bytes`].
+    pub memory: Option<MemoryCheck>,
 }
 
 impl Default for Options {
@@ -120,6 +132,7 @@ impl Default for Options {
             loader: Arc::new(OfflineLoader),
             limits: Limits::default(),
             cancel: None,
+            memory: None,
         }
     }
 }
@@ -138,6 +151,8 @@ pub(super) struct Processor<'a> {
     pub(super) opts: &'a Options,
     steps: Cell<u64>,
     bytes: Cell<u64>,
+    /// What the caller's budget has granted of `bytes`.
+    granted: Cell<u64>,
     depth: Cell<usize>,
     documents: RefCell<FxHashMap<String, Rc<RemoteDocument>>>,
     pub(super) scoped: RefCell<FxHashMap<ScopedKey, ScopedEntry>>,
@@ -149,6 +164,7 @@ impl<'a> Processor<'a> {
             opts,
             steps: Cell::new(0),
             bytes: Cell::new(0),
+            granted: Cell::new(0),
             depth: Cell::new(0),
             documents: RefCell::default(),
             scoped: RefCell::default(),
@@ -189,6 +205,24 @@ impl<'a> Processor<'a> {
                 limit: self.opts.limits.max_bytes,
             });
         }
+        let granted = self.granted.get();
+        if let Some(take) = &self.opts.memory
+            && now > granted
+        {
+            let need = now - granted;
+            let batch = need.max(MEMORY_BATCH);
+            let taken = if take(batch) {
+                batch
+            } else if batch > need && take(need) {
+                need
+            } else {
+                return Err(JsonLdError::Limit {
+                    what: "working memory",
+                    limit: granted,
+                });
+            };
+            self.granted.set(granted.saturating_add(taken));
+        }
         Ok(())
     }
 
@@ -196,8 +230,18 @@ impl<'a> Processor<'a> {
     pub(super) fn charge_deep(&self, value: &Value) -> Result<()> {
         self.charge(value)?;
         match value {
-            Value::Array(a) => a.iter().try_for_each(|v| self.charge_deep(v)),
-            Value::Object(m) => m.values().try_for_each(|v| self.charge_deep(v)),
+            Value::Array(a) => self.nested(|| a.iter().try_for_each(|v| self.charge_deep(v))),
+            Value::Object(m) => self.nested(|| m.values().try_for_each(|v| self.charge_deep(v))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail when a value nests deeper than the limit. Every value from outside passes here
+    /// first, since comparing, copying or printing one recurses without a check.
+    pub(super) fn check_depth(&self, value: &Value) -> Result<()> {
+        match value {
+            Value::Array(a) => self.nested(|| a.iter().try_for_each(|v| self.check_depth(v))),
+            Value::Object(m) => self.nested(|| m.values().try_for_each(|v| self.check_depth(v))),
             _ => Ok(()),
         }
     }
@@ -213,17 +257,27 @@ impl<'a> Processor<'a> {
         }
         self.step(1)?;
         self.depth.set(depth + 1);
-        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, f);
+        let result = on_stack(f);
         self.depth.set(depth);
         result
     }
 
-    /// The document at `iri`, from the loader the first time.
+    /// The document at `iri`, from the loader the first time. A new document counts
+    /// against the limit of remote contexts, whether a context names or imports it.
     pub(super) fn load(&self, iri: &str) -> Result<Rc<RemoteDocument>> {
         if let Some(d) = self.documents.borrow().get(iri) {
             return Ok(d.clone());
         }
         self.step(1)?;
+        if self.documents.borrow().len() >= self.opts.limits.max_remote_contexts {
+            return Err(JsonLdError::new(
+                ErrorCode::ContextOverflow,
+                format!(
+                    "more than {} remote contexts are loaded",
+                    self.opts.limits.max_remote_contexts
+                ),
+            ));
+        }
         let document = self
             .opts
             .loader
@@ -232,10 +286,16 @@ impl<'a> Processor<'a> {
                 iri: iri.to_string(),
                 source,
             })?;
+        self.check_depth(&document.document)?;
         let document = Rc::new(document);
         self.documents
             .borrow_mut()
             .insert(iri.to_string(), document.clone());
         Ok(document)
     }
+}
+
+/// Run `f` on a new stack segment when little of this one is left.
+pub(super) fn on_stack<T>(f: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, f)
 }

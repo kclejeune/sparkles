@@ -1,11 +1,11 @@
 //! Conversion between expanded JSON-LD and RDF (JSON-LD 1.1 API §8).
 
-use super::canonical::{canonical_json, xsd_double};
+use super::canonical::{canonical_json, canonical_size, xsd_double};
 use super::context::Direction;
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, Issuer, NodeMap, Nodes, node_entry, values_entry};
 use super::options::{Processor, RdfDirection};
-use super::value::{Map, hash_value, is_blank, is_keyword, items, shallow_size, single};
+use super::value::{MAP_NODE, Map, hash_value, is_blank, is_keyword, items, parsed_size, single};
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
 };
@@ -51,26 +51,53 @@ fn known(iri: &str) -> NamedNode {
     NamedNode::new_unchecked(iri)
 }
 
+fn known_node(iri: &str) -> NamedOrBlankNode {
+    known(iri).into()
+}
+
+fn node_len(node: &NamedOrBlankNode) -> usize {
+    match node {
+        NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+        NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+    }
+}
+
+fn graph_len(graph: &GraphName) -> usize {
+    match graph {
+        GraphName::NamedNode(n) => n.as_str().len(),
+        GraphName::BlankNode(b) => b.as_str().len(),
+        GraphName::DefaultGraph => 0,
+    }
+}
+
 /// The triples of one graph on their way to `sink`.
 struct Writer<'a> {
+    p: &'a Processor<'a>,
     graph: GraphName,
+    /// Keep the triples whose predicate is a blank node.
+    generalized: bool,
     issuer: &'a mut Issuer,
     sink: &'a mut dyn FnMut(GeneralizedQuad),
 }
 
 impl Writer<'_> {
+    /// Send a triple on. The object was charged where it was made.
     fn emit(
         &mut self,
-        subject: impl Into<NamedOrBlankNode>,
-        predicate: impl Into<NamedOrBlankNode>,
+        subject: &NamedOrBlankNode,
+        predicate: &NamedOrBlankNode,
         object: impl Into<Term>,
-    ) {
+    ) -> Result<()> {
+        let names = node_len(subject) + node_len(predicate) + graph_len(&self.graph);
+        self.p
+            .charge_bytes((size_of::<GeneralizedQuad>() + names) as u64)?;
         (self.sink)(GeneralizedQuad {
-            subject: subject.into(),
-            predicate: predicate.into(),
+            subject: subject.clone(),
+            predicate: predicate.clone(),
             object: object.into(),
             graph_name: self.graph.clone(),
         });
+        Ok(())
     }
 
     fn fresh(&mut self) -> BlankNode {
@@ -80,10 +107,12 @@ impl Writer<'_> {
 }
 
 impl Processor<'_> {
-    /// The deserialization algorithm: every well-formed triple of a node map.
+    /// The deserialization algorithm: every well-formed triple of a node map. A property
+    /// that is a blank node is left out with all of its values unless `generalized`.
     pub(super) fn write_rdf(
         &self,
         map: NodeMap,
+        generalized: bool,
         sink: &mut dyn FnMut(GeneralizedQuad),
     ) -> Result<()> {
         let NodeMap {
@@ -99,7 +128,9 @@ impl Processor<'_> {
                 }
             };
             let mut out = Writer {
+                p: self,
                 graph,
+                generalized,
                 issuer: &mut issuer,
                 sink: &mut *sink,
             };
@@ -122,8 +153,9 @@ impl Processor<'_> {
             if property == "@type" {
                 for ty in items(values) {
                     self.step(1)?;
+                    self.charge(ty)?;
                     if let Some(ty) = ty.as_str().and_then(resource) {
-                        out.emit(subject.clone(), known(RDF_TYPE), ty);
+                        out.emit(subject, &known_node(RDF_TYPE), ty)?;
                     }
                 }
                 continue;
@@ -131,12 +163,16 @@ impl Processor<'_> {
             if is_keyword(property) {
                 continue;
             }
+            // before the objects, whose lists would be left without the triple
+            if is_blank(property) && !out.generalized {
+                continue;
+            }
             let Some(predicate) = resource(property) else {
                 continue;
             };
             for value in items(values) {
                 if let Some(object) = self.object(value, out)? {
-                    out.emit(subject.clone(), predicate.clone(), object);
+                    out.emit(subject, &predicate, object)?;
                 }
             }
         }
@@ -151,16 +187,16 @@ impl Processor<'_> {
             return Ok(None);
         };
         if let Some(value) = item.get("@value") {
-            return Ok(self.literal(item, value, out));
+            return self.literal(item, value, out);
         }
         if let Some(list) = item.get("@list") {
             return self.nested(|| self.list(items(list), out)).map(Some);
         }
-        Ok(item
-            .get("@id")
-            .and_then(Value::as_str)
-            .and_then(resource)
-            .map(Into::into))
+        let Some(id) = item.get("@id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        self.charge_bytes(id.len() as u64)?;
+        Ok(resource(id).map(Into::into))
     }
 
     fn list(&self, list: &[Value], out: &mut Writer<'_>) -> Result<Term> {
@@ -168,34 +204,43 @@ impl Processor<'_> {
             return Ok(known(RDF_NIL).into());
         }
         let head = out.fresh();
-        let mut node = head.clone();
+        let mut node = NamedOrBlankNode::from(head.clone());
         for (i, item) in list.iter().enumerate() {
             if let Some(object) = self.object(item, out)? {
-                out.emit(node.clone(), known(RDF_FIRST), object);
+                out.emit(&node, &known_node(RDF_FIRST), object)?;
             }
             if i + 1 == list.len() {
-                out.emit(node.clone(), known(RDF_REST), known(RDF_NIL));
+                out.emit(&node, &known_node(RDF_REST), known(RDF_NIL))?;
             } else {
                 let next = out.fresh();
-                out.emit(node, known(RDF_REST), next.clone());
-                node = next;
+                out.emit(&node, &known_node(RDF_REST), next.clone())?;
+                node = next.into();
             }
         }
         Ok(head.into())
     }
 
-    fn literal(&self, item: &Map, value: &Value, out: &mut Writer<'_>) -> Option<Term> {
+    fn literal(&self, item: &Map, value: &Value, out: &mut Writer<'_>) -> Result<Option<Term>> {
         let ty = match item.get("@type") {
             None | Some(Value::Null) => None,
-            Some(t) => Some(t.as_str()?),
+            Some(Value::String(t)) => Some(t.as_str()),
+            Some(_) => return Ok(None),
         };
         if ty == Some("@json") {
+            self.charge_bytes(canonical_size(value))?;
             let text = canonical_json(value);
-            return Some(Literal::new_typed_literal(text, known(RDF_JSON)).into());
+            return Ok(Some(
+                Literal::new_typed_literal(text, known(RDF_JSON)).into(),
+            ));
         }
-        let datatype = match ty {
-            Some(t) => Some(NamedNode::new(t).ok()?),
+        let language = item.get("@language").and_then(Value::as_str);
+        self.charge(value)?;
+        let tags = ty.map_or(0, str::len) + language.map_or(0, str::len);
+        self.charge_bytes(tags as u64)?;
+        let datatype = match ty.map(NamedNode::new) {
             None => None,
+            Some(Ok(t)) => Some(t),
+            Some(Err(_)) => return Ok(None),
         };
         let (lexical, native) = match value {
             Value::Bool(b) => (b.to_string(), Some(XSD_BOOLEAN)),
@@ -204,45 +249,47 @@ impl Processor<'_> {
                 (lexical, Some(native))
             }
             Value::String(s) => (s.clone(), None),
-            _ => return None,
+            _ => return Ok(None),
         };
-        let language = item.get("@language").and_then(Value::as_str);
-        if let Some(language) = language {
-            // also when a direction makes another literal of it
-            Literal::new_language_tagged_literal("", language).ok()?;
+        // also when a direction makes another literal of it
+        if language.is_some_and(|l| Literal::new_language_tagged_literal("", l).is_err()) {
+            return Ok(None);
         }
         let direction = item.get("@direction").and_then(Value::as_str);
         if let (Some(direction), Some(form)) = (direction, self.opts.rdf_direction) {
             let language = language.map(str::to_lowercase);
-            return Some(match form {
+            return match form {
                 RdfDirection::I18nDatatype => {
                     let language = language.unwrap_or_default();
-                    let datatype = NamedNode::new(format!("{I18N}{language}_{direction}")).ok()?;
-                    Literal::new_typed_literal(lexical, datatype).into()
+                    let datatype = NamedNode::new(format!("{I18N}{language}_{direction}"));
+                    Ok(datatype
+                        .ok()
+                        .map(|d| Literal::new_typed_literal(lexical, d).into()))
                 }
                 RdfDirection::CompoundLiteral => {
                     let node = out.fresh();
+                    let subject = NamedOrBlankNode::from(node.clone());
                     let string = Literal::new_simple_literal;
-                    out.emit(node.clone(), known(RDF_VALUE), string(lexical));
+                    out.emit(&subject, &known_node(RDF_VALUE), string(lexical))?;
                     if let Some(language) = language {
-                        out.emit(node.clone(), known(RDF_LANGUAGE), string(language));
+                        out.emit(&subject, &known_node(RDF_LANGUAGE), string(language))?;
                     }
-                    out.emit(
-                        node.clone(),
-                        known(RDF_DIRECTION),
-                        string(direction.to_string()),
-                    );
-                    node.into()
+                    let direction = string(direction.to_string());
+                    out.emit(&subject, &known_node(RDF_DIRECTION), direction)?;
+                    Ok(Some(node.into()))
                 }
-            });
+            };
         }
         let literal = match (datatype, native, language) {
             (Some(datatype), ..) => Literal::new_typed_literal(lexical, datatype),
             (None, Some(native), _) => Literal::new_typed_literal(lexical, known(native)),
-            (None, None, Some(l)) => Literal::new_language_tagged_literal(lexical, l).ok()?,
+            (None, None, Some(l)) => match Literal::new_language_tagged_literal(lexical, l) {
+                Ok(literal) => literal,
+                Err(_) => return Ok(None),
+            },
             (None, None, None) => Literal::new_simple_literal(lexical),
         };
-        Some(literal.into())
+        Ok(Some(literal.into()))
     }
 }
 
@@ -303,6 +350,17 @@ impl<'p, 'o> Reader<'p, 'o> {
     }
 
     pub(super) fn push(&mut self, quad: &Quad) -> Result<()> {
+        // the names, before they are copied below. A literal is charged on its own
+        let object_len = match &quad.object {
+            Term::NamedNode(n) => n.as_str().len(),
+            Term::BlankNode(b) => b.as_str().len(),
+            _ => 0,
+        };
+        let names = node_len(&quad.subject)
+            + quad.predicate.as_str().len()
+            + graph_len(&quad.graph_name)
+            + object_len;
+        self.p.charge_bytes(names as u64)?;
         let graph = match &quad.graph_name {
             GraphName::DefaultGraph => Cow::Borrowed(DEFAULT_GRAPH),
             GraphName::NamedNode(n) => Cow::Borrowed(n.as_str()),
@@ -352,8 +410,11 @@ impl<'p, 'o> Reader<'p, 'o> {
                 return Ok(());
             }
         }
-        self.p
-            .charge_bytes(shallow_size(&value) + (subject.len() + property.len()) as u64)?;
+        self.p.charge(&value)?;
+        if values.is_empty() {
+            // a new property, and often a new node
+            self.p.charge_bytes(MAP_NODE as u64)?;
+        }
         values.push(value);
         let position = values.len() - 1;
 
@@ -366,6 +427,8 @@ impl<'p, 'o> Reader<'p, 'o> {
         let Some(object) = object.filter(|o| is_blank(o) || (o == RDF_NIL && !is_type)) else {
             return Ok(());
         };
+        self.p
+            .charge_bytes((size_of::<Usage>() + 2 * names) as u64)?;
         let usage = || Usage {
             graph: graph.to_string(),
             node: subject.to_string(),
@@ -505,9 +568,26 @@ impl<'p, 'o> Reader<'p, 'o> {
             waiting[*o] += 1;
         }
         let mut ready: Vec<usize> = (0..lists.len()).filter(|i| waiting[*i] == 0).collect();
+        // how many list objects each list holds one in another, with itself
+        let mut heights = vec![1usize; lists.len()];
+        let max_depth = self.p.opts.limits.max_depth;
         while let Some(i) = ready.pop() {
+            // a list object is a map and an array, below the array and the map of the node
+            // and the array of the property, and in a named graph below that graph's too
+            let around = if lists[i].head.graph == DEFAULT_GRAPH {
+                3
+            } else {
+                5
+            };
+            if heights[i].saturating_mul(2) + around > max_depth {
+                return Err(JsonLdError::Limit {
+                    what: "nesting depth",
+                    limit: max_depth as u64,
+                });
+            }
             self.convert_list(&lists[i])?;
             if let Some(o) = outer[i] {
+                heights[o] = heights[o].max(heights[i] + 1);
                 waiting[o] -= 1;
                 if waiting[o] == 0 {
                     ready.push(o);
@@ -584,6 +664,8 @@ impl Processor<'_> {
         let lexical = literal.value();
         let datatype = literal.datatype();
         let datatype = datatype.as_str();
+        let tags = datatype.len() + literal.language().map_or(0, str::len);
+        self.charge_bytes((lexical.len() + tags) as u64)?;
         if let Some(language) = literal.language() {
             let mut object = single("@value", lexical.into());
             object.insert("@language".into(), language.into());
@@ -600,13 +682,14 @@ impl Processor<'_> {
             return Ok(Value::Object(single("@value", lexical.into())));
         }
         if datatype == RDF_JSON {
+            self.charge_bytes(parsed_size(lexical))?;
             let value: Value = serde_json::from_str(lexical).map_err(|e| {
                 JsonLdError::new(
                     ErrorCode::InvalidJsonLiteral,
                     format!("an rdf:JSON literal is not JSON: {e}"),
                 )
             })?;
-            self.charge_deep(&value)?;
+            self.check_depth(&value)?;
             let mut object = single("@value", value);
             object.insert("@type".into(), "@json".into());
             return Ok(Value::Object(object));

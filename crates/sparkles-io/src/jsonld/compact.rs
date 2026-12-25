@@ -4,7 +4,8 @@ use super::context::{Container, Context, Direction, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    Map, add_value, entries, into_items, is_empty_map, is_graph_object, items, map_entry, single,
+    Map, add_value, entries, has, into_items, is_empty_map, is_graph_object, items, map_entry,
+    single,
 };
 use serde_json::Value;
 use std::rc::Rc;
@@ -33,6 +34,7 @@ impl Processor<'_> {
             .as_object()
             .and_then(|m| m.get("@context"))
             .unwrap_or(context);
+        self.check_depth(local)?;
         let base = self.opts.base.clone();
         let mut active = self.process_context(
             &Rc::new(Context::new(base)),
@@ -59,6 +61,7 @@ impl Processor<'_> {
             }
         };
         // a context that says nothing is left out
+        self.charge_deep(local)?;
         let says = |c: &Value| !c.is_null() && !is_empty_map(c);
         let local = match local {
             Value::Array(all) => {
@@ -67,7 +70,6 @@ impl Processor<'_> {
             c => c.clone(),
         };
         if items(&local).iter().any(says) {
-            self.charge_deep(&local)?;
             result.insert("@context".into(), local);
         }
         Ok(Value::Object(result))
@@ -96,7 +98,10 @@ impl Processor<'_> {
                     Value::Array(result)
                 }
                 Value::Object(m) => return self.compact_map(context, property, m),
-                scalar => scalar.clone(),
+                scalar => {
+                    self.charge(scalar)?;
+                    return Ok(scalar.clone());
+                }
             };
             self.charge(&result)?;
             Ok(result)
@@ -137,7 +142,6 @@ impl Processor<'_> {
         }
         active = self.scoped(&active, property_def, Scope::PROPERTY)?;
         if let Some(value) = self.compact_value(&active, property, element)? {
-            self.charge_deep(&value)?;
             return Ok(value);
         }
         if let Some(list) = element.get("@list")
@@ -167,6 +171,7 @@ impl Processor<'_> {
             self.step(1)?;
             match key.as_str() {
                 "@id" => {
+                    self.charge_deep(value)?;
                     let id = match value.as_str() {
                         Some(id) => self.compact_iri(&active, id, None, false, false)?.into(),
                         None => value.clone(),
@@ -174,6 +179,7 @@ impl Processor<'_> {
                     result.insert(self.alias(&active, "@id")?, id);
                 }
                 "@type" => {
+                    self.charge_deep(value)?;
                     let compact = |v: &Value| match v.as_str() {
                         Some(ty) => self
                             .compact_iri(&type_scoped, ty, None, true, false)
@@ -280,7 +286,9 @@ impl Processor<'_> {
                     || matches!(iri, "@graph" | "@list"),
             };
             let map = item.as_object();
-            if let Some((map, list)) = map.and_then(|m| Some((m, m.get("@list")?))) {
+            if is_json(item) && context.type_mapping(Some(&key)) == Some("@json") {
+                self.compact_json(&target, item, nested)?;
+            } else if let Some((map, list)) = map.and_then(|m| Some((m, m.get("@list")?))) {
                 self.compact_list(&target, map, items(list), nested)?;
             } else if let Some((map, graph)) = map
                 .filter(|_| is_graph_object(item))
@@ -299,9 +307,32 @@ impl Processor<'_> {
                 self.compact_into_map(&target, map, item, nested)?;
             } else {
                 let compacted = self.compact(context, Some(&key), item)?;
-                put(nested, &key, compacted, target.as_array, is_json(item));
+                add_value(nested, &key, compacted, target.as_array);
             }
         }
+        Ok(())
+    }
+
+    /// A JSON literal whose term has the type `@json`. All that such a term holds reads as
+    /// one literal, so it takes the literal as it is, whatever its container, and only one.
+    /// A second literal, and one with an index, is written out in full.
+    fn compact_json(&self, target: &Target<'_>, item: &Value, result: &mut Map) -> Result<()> {
+        let Target { context, key, .. } = *target;
+        if let Some(value) = item.get("@value")
+            && !has(item, "@index")
+            && !result.contains_key(key)
+        {
+            self.charge_deep(value)?;
+            result.insert(key.to_string(), value.clone());
+            return Ok(());
+        }
+        if context.type_mapping(Some(target.iri)) == Some("@json") {
+            return Err(JsonLdError::Unsupported(format!(
+                "'{key}' has the type @json, and holds an index or more than one literal"
+            )));
+        }
+        let compacted = self.compact(context, Some(target.iri), item)?;
+        add_value(result, target.iri, compacted, target.as_array);
         Ok(())
     }
 
@@ -333,6 +364,7 @@ impl Processor<'_> {
         let list = self.compact_items(context, Some(key), list)?;
         let mut object = single(self.alias(context, "@list")?, Value::Array(list));
         if let Some(index) = item.get("@index") {
+            self.charge(index)?;
             object.insert(self.alias(context, "@index")?, index.clone());
         }
         add_value(result, key, Value::Object(object), target.as_array);
@@ -392,6 +424,7 @@ impl Processor<'_> {
             object.insert(self.alias(context, "@id")?, id.into());
         }
         if let Some(index) = item.get("@index") {
+            self.charge(index)?;
             object.insert(self.alias(context, "@index")?, index.clone());
         }
         add_value(result, key, Value::Object(object), as_array);
@@ -424,13 +457,14 @@ impl Processor<'_> {
             let Some(value) = value else {
                 // a language map holds only strings, in the direction of its term
                 let compacted = self.compact(context, Some(target.iri), item)?;
-                put(result, target.iri, compacted, as_array, is_json(item));
+                add_value(result, target.iri, compacted, as_array);
                 return Ok(());
             };
             let map_key = match map.get("@language").and_then(Value::as_str) {
                 Some(language) => language.to_string(),
                 None => self.alias(context, "@none")?,
             };
+            self.charge(value)?;
             add_value(map_entry(result, key), &map_key, value.clone(), as_array);
             return Ok(());
         }
@@ -474,30 +508,13 @@ impl Processor<'_> {
             None => self.alias(context, "@none")?,
         };
         let map = map_entry(result, key);
-        put(map, &map_key, compacted, as_array, is_json(item));
+        add_value(map, &map_key, compacted, as_array);
         Ok(())
     }
 }
 
 fn is_json(value: &Value) -> bool {
     value.get("@type").is_some_and(|t| t == "@json")
-}
-
-/// Add a compacted value. The array of a JSON literal is one value.
-fn put(map: &mut Map, key: &str, value: Value, as_array: bool, json: bool) {
-    match value {
-        Value::Array(literal) if json => match map.get_mut(key) {
-            None => {
-                map.insert(key.to_string(), Value::Array(literal));
-            }
-            Some(before) => {
-                let mut all = into_items(before.take());
-                all.push(Value::Array(literal));
-                *before = Value::Array(all);
-            }
-        },
-        value => add_value(map, key, value, as_array),
-    }
 }
 
 /// Take the first value of an entry when it is a string, and leave the others.

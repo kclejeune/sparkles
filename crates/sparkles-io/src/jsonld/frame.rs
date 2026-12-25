@@ -3,7 +3,7 @@
 use super::context::{Context, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, NodeMap, Nodes};
-use super::options::{Embed, Options, Processor};
+use super::options::{Embed, Options, Processor, on_stack};
 use super::value::{Map, has, has_scheme, is_blank, is_empty_map, is_keyword, items, single};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
@@ -58,6 +58,7 @@ impl Processor<'_> {
         let Value::Object(map) = frame else {
             return Err(invalid("a frame is a map"));
         };
+        self.check_depth(frame)?;
         let empty = Value::Object(Map::new());
         let local = map.get("@context").unwrap_or(&empty);
         let base_url = self.opts.base.as_deref();
@@ -94,25 +95,27 @@ impl Processor<'_> {
 
         let mut uses = FxHashMap::default();
         if self.opts.prune_blank_node_identifiers {
-            framed.iter().for_each(|v| count_blanks(v, &mut uses));
+            framed
+                .iter()
+                .try_for_each(|v| self.count_blanks(v, &mut uses))?;
         }
-        let framed: Vec<Value> = framed
-            .into_iter()
-            .flat_map(|v| {
-                let mut out = Vec::new();
-                clean(v, &uses, &mut out);
-                out
-            })
-            .collect();
-        let compacted = self.compact_document(&framed, local, !self.opts.omit_graph)?;
+        let mut cleaned = Vec::with_capacity(framed.len());
+        for value in framed {
+            self.clean(value, &uses, &mut cleaned)?;
+        }
+        let compacted = self.compact_document(&cleaned, local, !self.opts.omit_graph)?;
         let Value::Object(compacted) = compacted else {
             return Ok(compacted);
         };
-        let compacted = compacted.into_iter().map(|(k, v)| {
-            let v = if k == "@context" { v } else { null_values(v) };
-            (k, v)
+        let entries = compacted.into_iter().map(|(k, v)| {
+            let v = if k == "@context" {
+                v
+            } else {
+                self.null_values(v)?
+            };
+            Ok((k, v))
         });
-        Ok(Value::Object(compacted.collect()))
+        Ok(Value::Object(entries.collect::<Result<_>>()?))
     }
 }
 
@@ -170,6 +173,7 @@ impl<'g> Framer<'g, '_> {
         if !at.embedded && before {
             return Ok(());
         }
+        p.charge_bytes(id.len() as u64)?;
         let mut output = single("@id", id.into());
         let reference = at.embedded
             && (flags.embed == Embed::Never
@@ -364,7 +368,7 @@ impl<'g> Framer<'g, '_> {
         self.p.step(1)?;
         let mut wildcard = true;
         let mut some = false;
-        // `@id` and `@type` decide first
+        // both `@id` and `@type` have to match, whatever the flag
         for key in ["@id", "@type"] {
             let Some(pattern) = frame.get(key).map(items) else {
                 continue;
@@ -380,11 +384,13 @@ impl<'g> Framer<'g, '_> {
                         .iter()
                         .any(|p| has(p, "@default") || values.contains(p))
             };
-            if !require_all || !matched {
-                return Ok(matched);
+            if !matched {
+                return Ok(false);
             }
             some = true;
         }
+        // then one match is there, and only a property that must be missing can undo it
+        let decided = some && !require_all;
         for (key, patterns) in frame {
             if is_keyword(key) {
                 continue;
@@ -399,6 +405,8 @@ impl<'g> Framer<'g, '_> {
                 if !values.is_empty() {
                     return Ok(false);
                 }
+                true
+            } else if decided {
                 true
             } else {
                 let mut matched = false;
@@ -576,101 +584,116 @@ fn insert_values(output: &mut Map, property: &str, values: Vec<Value>) {
     }
 }
 
-/// Count the uses of each blank node identifier, as a name, a reference or a type.
-fn count_blanks(value: &Value, uses: &mut FxHashMap<String, usize>) {
-    match value {
-        Value::Array(a) => a.iter().for_each(|v| count_blanks(v, uses)),
-        Value::Object(m) if !m.contains_key("@value") => {
-            for (key, value) in m {
-                if key == "@id" || key == "@type" {
-                    for id in items(value).iter().filter_map(Value::as_str) {
-                        if is_blank(id) {
-                            *uses.entry(id.to_string()).or_default() += 1;
+impl Processor<'_> {
+    /// Count the uses of each blank node identifier, as a name, a reference or a type.
+    fn count_blanks(&self, value: &Value, uses: &mut FxHashMap<String, usize>) -> Result<()> {
+        match value {
+            Value::Array(a) => a.iter().try_for_each(|v| self.count_blanks(v, uses)),
+            Value::Object(m) if !m.contains_key("@value") => self.nested(|| {
+                for (key, value) in m {
+                    if key == "@id" || key == "@type" {
+                        for id in items(value).iter().filter_map(Value::as_str) {
+                            if is_blank(id) {
+                                *uses.entry(id.to_string()).or_default() += 1;
+                            }
                         }
                     }
+                    self.count_blanks(value, uses)?;
                 }
-                count_blanks(value, uses);
+                Ok(())
+            }),
+            Value::Object(m) => {
+                if let Some(ty) = m
+                    .get("@type")
+                    .and_then(Value::as_str)
+                    .filter(|t| is_blank(t))
+                {
+                    *uses.entry(ty.to_string()).or_default() += 1;
+                }
+                Ok(())
             }
+            _ => Ok(()),
         }
-        Value::Object(m) => {
-            if let Some(ty) = m
-                .get("@type")
-                .and_then(Value::as_str)
-                .filter(|t| is_blank(t))
-            {
-                *uses.entry(ty.to_string()).or_default() += 1;
-            }
-        }
-        _ => {}
     }
-}
 
-/// Append a framed value to `out` with every `@preserve` replaced by what it holds, and
-/// without the blank node identifiers that are used once.
-fn clean(value: Value, uses: &FxHashMap<String, usize>, out: &mut Vec<Value>) {
-    match value {
-        Value::Object(mut m) => {
-            if let Some(preserved) = m.remove("@preserve") {
-                match preserved {
-                    Value::Array(a) => out.extend(a),
-                    v => out.push(v),
-                }
-                return;
+    /// Append a framed value to `out` with every `@preserve` replaced by what it holds, and
+    /// without the blank node identifiers that are used once.
+    fn clean(
+        &self,
+        value: Value,
+        uses: &FxHashMap<String, usize>,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        let Value::Object(mut m) = value else {
+            out.push(value);
+            return Ok(());
+        };
+        if let Some(preserved) = m.remove("@preserve") {
+            match preserved {
+                Value::Array(a) => out.extend(a),
+                v => out.push(v),
             }
-            if m.contains_key("@value") {
-                out.push(Value::Object(m));
-                return;
-            }
-            let once = m
-                .get("@id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| uses.get(id) == Some(&1));
-            if once {
-                m.remove("@id");
-            }
-            let cleaned = m
+            return Ok(());
+        }
+        if m.contains_key("@value") {
+            out.push(Value::Object(m));
+            return Ok(());
+        }
+        let once = m
+            .get("@id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| uses.get(id) == Some(&1));
+        if once {
+            m.remove("@id");
+        }
+        out.push(self.clean_entries(m, uses)?);
+        Ok(())
+    }
+
+    fn clean_entries(&self, map: Map, uses: &FxHashMap<String, usize>) -> Result<Value> {
+        self.nested(|| {
+            let entries = map
                 .into_iter()
-                .map(|(k, v)| (k, clean_entry(v, uses)))
-                .collect();
-            out.push(Value::Object(cleaned));
-        }
-        v => out.push(v),
+                .map(|(k, v)| Ok((k, self.clean_entry(v, uses)?)));
+            Ok(Value::Object(entries.collect::<Result<_>>()?))
+        })
     }
-}
 
-fn clean_entry(value: Value, uses: &FxHashMap<String, usize>) -> Value {
-    match value {
-        Value::Array(a) => {
-            let mut out = Vec::with_capacity(a.len());
-            for v in a {
-                clean(v, uses, &mut out);
+    fn clean_entry(&self, value: Value, uses: &FxHashMap<String, usize>) -> Result<Value> {
+        match value {
+            Value::Array(a) => {
+                let mut out = Vec::with_capacity(a.len());
+                for v in a {
+                    self.clean(v, uses, &mut out)?;
+                }
+                Ok(Value::Array(out))
             }
-            Value::Array(out)
+            // the map of reverse properties
+            Value::Object(m) => self.clean_entries(m, uses),
+            v => Ok(v),
         }
-        // the map of reverse properties
-        Value::Object(m) => {
-            let entries = m.into_iter().map(|(k, v)| (k, clean_entry(v, uses)));
-            Value::Object(entries.collect())
-        }
-        v => v,
     }
-}
 
-/// Turn `@null` into null, and an array of nothing else into an empty one.
-fn null_values(value: Value) -> Value {
-    match value {
-        Value::String(s) if s == "@null" => Value::Null,
-        Value::Array(a) => {
-            let had_null = a.iter().any(|v| v == "@null");
-            let mut out: Vec<Value> = a.into_iter().map(null_values).collect();
-            if had_null && out.iter().all(Value::is_null) {
-                out.clear();
-            }
-            Value::Array(out)
+    /// Turn `@null` into null, and an array of nothing else into an empty one.
+    fn null_values(&self, value: Value) -> Result<Value> {
+        match value {
+            Value::String(s) if s == "@null" => Ok(Value::Null),
+            Value::Array(a) => on_stack(|| {
+                let had_null = a.iter().any(|v| v == "@null");
+                let mut out = a
+                    .into_iter()
+                    .map(|v| self.null_values(v))
+                    .collect::<Result<Vec<_>>>()?;
+                if had_null && out.iter().all(Value::is_null) {
+                    out.clear();
+                }
+                Ok(Value::Array(out))
+            }),
+            Value::Object(m) => self.nested(|| {
+                let entries = m.into_iter().map(|(k, v)| Ok((k, self.null_values(v)?)));
+                Ok(Value::Object(entries.collect::<Result<_>>()?))
+            }),
+            v => Ok(v),
         }
-        Value::Object(m) => {
-            Value::Object(m.into_iter().map(|(k, v)| (k, null_values(v))).collect())
-        }
-        v => v,
     }
 }

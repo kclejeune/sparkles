@@ -1,5 +1,6 @@
 //! Keywords, and helpers over the JSON values that the algorithms share.
 
+use super::options::on_stack;
 use serde_json::{Map as JsonMap, Value};
 use std::hash::{Hash, Hasher};
 
@@ -172,14 +173,49 @@ pub(super) fn map_entry<'a>(map: &'a mut Map, key: &str) -> &'a mut Map {
     }
 }
 
+/// The entries that a node of a map has room for, and the memory of that node. Even a map
+/// of one entry takes a whole node.
+const MAP_NODE_ENTRIES: usize = 11;
+pub(super) const MAP_NODE: usize =
+    MAP_NODE_ENTRIES * (size_of::<String>() + size_of::<Value>()) + 16;
+
 /// An estimate of the memory of a value without the values in it.
 pub(super) fn shallow_size(value: &Value) -> u64 {
     let own = match value {
         Value::String(s) => s.len(),
-        Value::Object(m) => m.keys().map(|k| k.len() + 32).sum(),
+        Value::Object(m) => {
+            // the nodes of a larger map are half full at the least
+            let nodes = match m.len() {
+                0 => 0,
+                1..=MAP_NODE_ENTRIES => 1,
+                n => n.div_ceil(MAP_NODE_ENTRIES / 2),
+            };
+            m.keys().map(String::len).sum::<usize>() + nodes * MAP_NODE
+        }
         _ => 0,
     };
     (own + size_of::<Value>()) as u64
+}
+
+/// An estimate of the memory of a value and of all that it contains.
+pub fn estimated_size(value: &Value) -> u64 {
+    let inner: u64 = on_stack(|| match value {
+        Value::Array(a) => a.iter().map(estimated_size).sum(),
+        Value::Object(m) => m.values().map(estimated_size).sum(),
+        _ => 0,
+    });
+    shallow_size(value).saturating_add(inner)
+}
+
+/// An estimate of the memory that parsing a JSON text takes, from the text alone.
+pub(super) fn parsed_size(text: &str) -> u64 {
+    let structure = text.bytes().map(|b| match b {
+        // an array that grows can hold twice what it contains
+        b'[' | b',' => 2 * size_of::<Value>() as u64,
+        b'{' => (MAP_NODE + size_of::<Value>()) as u64,
+        _ => 0,
+    });
+    (text.len() + size_of::<Value>()) as u64 + structure.sum::<u64>()
 }
 
 /// Hash a value so that equal values hash equally, whatever the order of map entries.

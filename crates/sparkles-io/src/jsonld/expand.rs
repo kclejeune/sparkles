@@ -48,6 +48,7 @@ impl Processor<'_> {
             frame,
             from_map: false,
         };
+        self.check_depth(document)?;
         let expanded = match self.expand(context, None, document, env)? {
             None => return Ok(Vec::new()),
             Some(Value::Object(mut m)) if m.len() == 1 && m.contains_key("@graph") => {
@@ -211,6 +212,7 @@ impl Processor<'_> {
             if !expanded.contains(':') {
                 continue;
             }
+            self.charge_bytes(expanded.len() as u64)?;
             let Some(expanded_value) = self.expand_property(context, key, value, env)? else {
                 continue;
             };
@@ -264,16 +266,28 @@ impl Processor<'_> {
         if at.property == Some("@reverse") {
             return Err(keyword_in_reverse(keyword));
         }
-        if result.contains_key(keyword) && !matches!(keyword, "@included" | "@type" | "@reverse") {
+        if result.contains_key(keyword) && !matches!(keyword, "@included" | "@type") {
             return Err(error(
                 ErrorCode::CollidingKeywords,
                 format!("two entries expand to {keyword}"),
             ));
         }
+        // these copy what the entry holds, and the others expand it value by value
+        if !matches!(
+            keyword,
+            "@default" | "@graph" | "@included" | "@list" | "@reverse" | "@set"
+        ) {
+            self.charge_deep(value)?;
+        }
         let expanded = match keyword {
-            "@id" => self.expand_id(context, value, env.frame)?,
+            "@id" => {
+                let id = self.expand_id(context, value, env.frame)?;
+                self.charge_deep(&id)?;
+                id
+            }
             "@type" => {
                 let types = self.expand_types(at.type_scoped, value, env.frame)?;
+                self.charge_deep(&types)?;
                 match result.remove("@type") {
                     Some(before) => {
                         let mut all = into_items(before);
@@ -316,7 +330,6 @@ impl Processor<'_> {
                         format!("@value is {value}, which is neither a scalar nor null"),
                     ));
                 }
-                self.charge_deep(value)?;
                 match value {
                     v if env.frame && !at.json && !v.is_null() => Value::Array(items(v).to_vec()),
                     v => v.clone(),
@@ -535,8 +548,10 @@ impl Processor<'_> {
                         format!("the language map of '{key}' holds {item}, not a string"),
                     ));
                 }
+                self.charge(item)?;
                 let mut value = single("@value", item.clone());
                 if tagged {
+                    self.charge_bytes(language.len() as u64)?;
                     value.insert("@language".into(), language.as_str().into());
                 }
                 if let Some(d) = direction {
@@ -585,7 +600,9 @@ impl Processor<'_> {
                 .expand(&map_context, Some(key), index_value, env)?
                 .map(into_items)
                 .unwrap_or_default();
+            let named_size = index.len() + expanded_index.as_ref().map_or(0, String::len);
             for item in expanded {
+                self.charge_bytes(named_size as u64)?;
                 let item = if container.any(Container::GRAPH) && !is_graph_object(&item) {
                     graph_object(item)
                 } else {
@@ -641,24 +658,26 @@ impl Processor<'_> {
         value: &Value,
     ) -> Result<Value> {
         let mapping = context.type_mapping(property);
+        self.charge(value)?;
         let result = match (mapping, value) {
-            (Some("@id"), Value::String(s)) => {
-                let id = context.expand_iri(s, false, true);
-                single("@id", id.map_or(Value::Null, Value::String))
-            }
-            (Some("@vocab"), Value::String(s)) => {
-                let id = context.expand_iri(s, true, true);
-                single("@id", id.map_or(Value::Null, Value::String))
+            (Some(ty @ ("@id" | "@vocab")), Value::String(s)) => {
+                let id = context
+                    .expand_iri(s, ty == "@vocab", true)
+                    .map_or(Value::Null, Value::String);
+                self.charge(&id)?;
+                single("@id", id)
             }
             _ => {
                 let mut result = single("@value", value.clone());
                 match mapping {
                     Some(ty) if !matches!(ty, "@id" | "@vocab" | "@none") => {
+                        self.charge_bytes(ty.len() as u64)?;
                         result.insert("@type".into(), ty.into());
                     }
                     _ if value.is_string() => {
                         let (language, direction) = context.string_defaults(property);
                         if let Some(l) = language {
+                            self.charge_bytes(l.len() as u64)?;
                             result.insert("@language".into(), l.into());
                         }
                         if let Some(d) = direction {

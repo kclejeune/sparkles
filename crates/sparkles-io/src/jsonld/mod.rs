@@ -56,8 +56,9 @@ pub use error::{ErrorCode, JsonLdError};
 pub use loader::{
     ContextLoader, LoadError, MapLoader, OfflineLoader, PolicyLoader, RemoteDocument, RemotePolicy,
 };
-pub use options::{CancelCheck, Embed, Limits, Options, RdfDirection};
+pub use options::{CancelCheck, Embed, Limits, MemoryCheck, Options, RdfDirection};
 pub use rdf::GeneralizedQuad;
+pub use value::estimated_size;
 
 use context::{Context, Scope};
 use error::Result;
@@ -121,7 +122,7 @@ pub fn to_rdf(input: &Value, options: &Options) -> Result<Vec<Quad>> {
     let p = Processor::new(options);
     let mut quads = Vec::new();
     let map = NodeMap::new(&p, p.expand_input(input)?)?;
-    p.write_rdf(map, &mut |q| {
+    p.write_rdf(map, false, &mut |q| {
         if let NamedOrBlankNode::NamedNode(predicate) = q.predicate {
             quads.push(Quad::new(q.subject, predicate, q.object, q.graph_name));
         }
@@ -134,7 +135,7 @@ pub fn to_generalized_rdf(input: &Value, options: &Options) -> Result<Vec<Genera
     let p = Processor::new(options);
     let mut quads = Vec::new();
     let map = NodeMap::new(&p, p.expand_input(input)?)?;
-    p.write_rdf(map, &mut |q| quads.push(q))?;
+    p.write_rdf(map, true, &mut |q| quads.push(q))?;
     Ok(quads)
 }
 
@@ -207,6 +208,7 @@ impl Processor<'_> {
                 .as_object()
                 .and_then(|m| m.get("@context"))
                 .unwrap_or(initial);
+            self.check_depth(initial)?;
             context = self.process_context(&context, initial, base, Scope::LOCAL)?;
         }
         self.expand_document(&context, input, base, false)

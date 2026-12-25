@@ -170,6 +170,7 @@ impl NodeMap {
         let reference = |id: &str| Value::Object(single("@id", id.into()));
         match (place.subject, place.property) {
             (Subject::Reverse(s), Some(property)) => {
+                p.charge_bytes(s.len() as u64)?;
                 self.add(p, graph, &id, property, reference(s))?;
             }
             (Subject::Id(s), Some(property)) => match list {
@@ -222,6 +223,7 @@ impl NodeMap {
         properties.sort_by(|a, b| a.0.cmp(&b.0));
         for (property, value) in properties {
             let property = self.issuer.relabel(property);
+            p.charge_bytes(property.len() as u64)?;
             self.values(graph, &id, &property);
             let place = Place {
                 graph,
@@ -284,6 +286,7 @@ impl NodeMap {
         let mut merged = NodeMap::default();
         for nodes in self.graphs.values() {
             for (id, node) in nodes {
+                p.charge_bytes(id.len() as u64 * 2)?;
                 merged.node(MERGED, id);
                 for (property, values) in node {
                     p.charge_deep(values)?;

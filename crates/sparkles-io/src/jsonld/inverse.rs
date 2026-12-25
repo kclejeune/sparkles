@@ -460,6 +460,7 @@ impl Processor<'_> {
             return match id.as_str().filter(|_| only && index_kept) {
                 Some(id) => {
                     let id = self.compact_iri(context, id, None, vocab, false)?;
+                    self.charge_bytes(id.len() as u64)?;
                     Ok(Some(Value::String(id)))
                 }
                 None => Ok(None),
@@ -490,6 +491,10 @@ impl Processor<'_> {
                     && mapping.is_none()
             }
         };
-        Ok(bare.then(|| inner.clone()))
+        if !bare {
+            return Ok(None);
+        }
+        self.charge_deep(inner)?;
+        Ok(Some(inner.clone()))
     }
 }

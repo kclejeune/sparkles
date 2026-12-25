@@ -213,6 +213,31 @@ mod security {
     }
 
     #[test]
+    fn the_limit_counts_different_remote_contexts() {
+        let mut loader = MapLoader::new();
+        let iris: Vec<String> = (0..4).map(|i| format!("http://c.test/{i}")).collect();
+        for iri in &iris {
+            loader.insert(iri.as_str(), json!({"@context": {}}));
+        }
+        let mut options = Options {
+            loader: Arc::new(loader),
+            ..options()
+        };
+        options.limits.max_remote_contexts = 3;
+        // side by side, where no context loads another, and one of them twice
+        expand(
+            &json!({"@context": [iris[0], iris[1], iris[2], iris[0]]}),
+            &options,
+        )
+        .unwrap();
+        let import = json!({"@context": [iris[0], iris[1], iris[2], {"@import": iris[3]}]});
+        for input in [json!({"@context": iris}), import] {
+            let error = expand(&input, &options).unwrap_err();
+            assert_eq!(error.code(), Some(ErrorCode::ContextOverflow), "{input}");
+        }
+    }
+
+    #[test]
     fn origins_match_whole() {
         let mut policy = RemotePolicy::default();
         assert!(!policy.permits("https://example.org/c"));
@@ -302,6 +327,116 @@ mod security {
         }
     }
 
+    fn is_limit<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        matches!(result, Err(JsonLdError::Limit { .. }))
+    }
+
+    #[test]
+    fn one_long_literal_counts_before_it_is_copied() {
+        let text = "x".repeat(100_000);
+        let mut options = options();
+        options.limits.max_bytes = 50_000;
+        let property = json!({"http://p.test/": text});
+        assert!(is_limit(expand(&property, &options)));
+        for value in [
+            json!({"@value": text}),
+            json!({"@value": "a", "@type": format!("http://t.test/{text}")}),
+            json!({"@value": {"a": [text]}, "@type": "@json"}),
+            json!({"@id": format!("http://i.test/{text}")}),
+        ] {
+            let input = json!([{"@id": "http://a.test/", "http://p.test/": [value]}]);
+            assert!(is_limit(expand(&input, &options)));
+            assert!(is_limit(to_rdf(&input, &options)));
+        }
+        let json = NamedNode::new(format!("{RDF}JSON")).unwrap();
+        for literal in [
+            Literal::from(text.as_str()),
+            Literal::new_typed_literal(format!("[\"{text}\"]"), json.clone()),
+            // short, and far larger once it is parsed
+            Literal::new_typed_literal(format!("[{}{{}}]", "{},".repeat(1000)), json),
+        ] {
+            let quads = [quad("http://a.test/", "http://p.test/", literal)];
+            assert!(is_limit(from_rdf(&quads, &options)));
+        }
+    }
+
+    #[test]
+    fn a_memory_check_is_asked_for_no_more_than_is_left() {
+        let input = json!([{"http://p.test/": [{"@value": "a"}]}]);
+        let run = |budget: u64| {
+            let left = std::sync::Mutex::new(budget);
+            let options = Options {
+                memory: Some(Arc::new(move |n| {
+                    let mut left = left.lock().unwrap();
+                    let enough = n <= *left;
+                    if enough {
+                        *left -= n;
+                    }
+                    enough
+                })),
+                ..options()
+            };
+            expand(&input, &options)
+        };
+        assert!(run(1 << 20).is_ok());
+        // less than a whole batch, and still enough
+        assert!(run(20_000).is_ok());
+        assert!(is_limit(run(100)));
+    }
+
+    #[test]
+    fn json_literals_and_other_values_keep_to_the_depth() {
+        let deep = |n: usize| (0..n).fold(json!(1), |v, _| json!([v]));
+        let mut options = options();
+        options.limits.max_depth = 50;
+        let literal = |n| json!([{"http://p.test/": [{"@value": deep(n), "@type": "@json"}]}]);
+        expand(&literal(20), &options).unwrap();
+        assert!(is_limit(expand(&literal(60), &options)));
+        // an entry that is invalid, and that the error would print
+        assert!(is_limit(expand(&json!({"@id": deep(60)}), &options)));
+        assert!(is_limit(compact(&json!([]), &deep(60), &options)));
+        assert!(is_limit(frame(
+            &json!([]),
+            &json!({"p": deep(60)}),
+            &options
+        )));
+        let json = NamedNode::new(format!("{RDF}JSON")).unwrap();
+        let text = deep(60).to_string();
+        let quads = [quad(
+            "http://a.test/",
+            "http://p.test/",
+            Literal::new_typed_literal(text, json),
+        )];
+        assert!(is_limit(from_rdf(&quads, &options)));
+    }
+
+    #[test]
+    fn nested_collections_keep_to_the_depth() {
+        // a list whose only item is a list, and so on
+        let quads = |levels: usize| {
+            let mut quads = vec![quad("http://a.test/", "http://p.test/", blank("l0"))];
+            for i in 0..levels {
+                let node = format!("_:l{i}");
+                let item: Term = if i + 1 == levels {
+                    Literal::from("end").into()
+                } else {
+                    blank(&format!("l{}", i + 1)).into()
+                };
+                quads.push(quad(&node, &format!("{RDF}first"), item));
+                quads.push(quad(
+                    &node,
+                    &format!("{RDF}rest"),
+                    iri(&format!("{RDF}nil")),
+                ));
+            }
+            quads
+        };
+        let value = from_rdf(&quads(200), &options()).unwrap();
+        assert!(value.to_string().contains("end"));
+        assert!(is_limit(from_rdf(&quads(300), &options())));
+        assert!(is_limit(from_rdf(&quads(20_000), &options())));
+    }
+
     #[test]
     fn a_set_flag_cancels() {
         let flag = Arc::new(AtomicBool::new(true));
@@ -375,6 +510,19 @@ mod expansion {
                 "http://v.test/data": [{"@value": {"@id": [null, 1.5]}, "@type": "@json"}],
                 "@included": [{"@id": "http://c.test/", "http://v.test/p": [{"@value": 2}]}]
             }])
+        );
+    }
+
+    #[test]
+    fn two_entries_for_reverse_collide() {
+        expand_fails(
+            json!({
+                "@context": {"rev": "@reverse", "@vocab": "http://v.test/"},
+                "@id": "http://a.test/",
+                "@reverse": {"p": {"@id": "http://b.test/"}},
+                "rev": {"q": {"@id": "http://c.test/"}}
+            }),
+            ErrorCode::CollidingKeywords,
         );
     }
 
@@ -539,6 +687,43 @@ mod compaction {
                 "{literal}"
             );
         }
+    }
+
+    #[test]
+    fn json_literals_of_one_property_stay_apart() {
+        for container in [json!(null), json!("@set"), json!("@index")] {
+            let mut term = json!({"@id": "http://e.test/", "@type": "@json"});
+            if !container.is_null() {
+                term["@container"] = container;
+            }
+            let context = json!({"e": term});
+            for literals in [
+                [json!([1, 2]), json!([3])],
+                [json!([]), json!([[]])],
+                [json!(1), json!("s")],
+                [json!(null), json!({"a": [1]})],
+            ] {
+                let values = literals.map(|v| json!({"@value": v, "@type": "@json"}));
+                let input = json!([{"http://e.test/": values}]);
+                let result = compact(&input, &context, &options()).unwrap();
+                let mut again = expanded(result.clone());
+                let sorted = |v: &mut Value| {
+                    v.as_array_mut().unwrap().sort_by_key(ToString::to_string);
+                    v.clone()
+                };
+                assert_eq!(
+                    sorted(&mut again[0]["http://e.test/"]),
+                    sorted(&mut json!(values)),
+                    "{result}"
+                );
+            }
+        }
+        // the term is the IRI itself, so there is no other key for the second literal
+        let context = json!({"http://e.test/": {"@type": "@json"}});
+        let value = json!({"@value": [1], "@type": "@json"});
+        let input = json!([{"http://e.test/": [value, {"@value": 2, "@type": "@json"}]}]);
+        let error = compact(&input, &context, &options()).unwrap_err();
+        assert!(matches!(error, JsonLdError::Unsupported(_)), "{error}");
     }
 
     #[test]
@@ -731,6 +916,21 @@ mod to_quads {
         let input = json!([{"@id": "http://a.test/", "_:p": [{"@value": 1}]}]);
         assert!(to_rdf(&input, &options()).unwrap().is_empty());
         assert_eq!(to_generalized_rdf(&input, &options()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_dropped_blank_predicate_leaves_nothing_behind() {
+        let options = Options {
+            rdf_direction: Some(RdfDirection::CompoundLiteral),
+            ..options()
+        };
+        let input = json!([{"@id": "http://a.test/", "_:p": [
+            {"@list": [{"@value": 1}, {"@value": 2}]},
+            {"@value": "a", "@direction": "rtl"}
+        ]}]);
+        assert!(to_rdf(&input, &options).unwrap().is_empty());
+        // two list nodes of two triples each, two of the literal, and the two statements
+        assert_eq!(to_generalized_rdf(&input, &options).unwrap().len(), 8);
     }
 }
 
@@ -1029,6 +1229,32 @@ mod framing {
                 "within": {"@id": "http://b.test/"}
             })
         );
+    }
+
+    #[test]
+    fn a_node_matches_both_the_id_and_the_type_of_a_frame() {
+        let input = json!([
+            {"@id": "http://a.test/", "@type": ["http://v.test/A"], "http://v.test/p": [{"@value": 1}]},
+            {"@id": "http://b.test/", "@type": ["http://v.test/B"]}
+        ]);
+        let ids = |frame_: Value| {
+            let result = framed(input.clone(), frame_);
+            result.get("@id").cloned().unwrap_or_default()
+        };
+        let a = json!("http://a.test/");
+        assert_eq!(ids(json!({"@id": a, "@type": "http://v.test/A"})), a);
+        assert_eq!(
+            ids(json!({"@id": a, "@type": "http://v.test/B"})),
+            json!(null)
+        );
+        assert_eq!(
+            ids(json!({"@id": "http://c.test/", "@type": "http://v.test/A"})),
+            json!(null)
+        );
+        // one more property need not match, unless the frame wants it missing
+        let typed = |p: Value| json!({"@type": "http://v.test/A", "http://v.test/p": p});
+        assert_eq!(ids(typed(json!({"@value": 2}))), a);
+        assert_eq!(ids(typed(json!([]))), json!(null));
     }
 
     #[test]
