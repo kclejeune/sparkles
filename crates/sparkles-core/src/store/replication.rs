@@ -992,6 +992,46 @@ impl Store {
         self.role.read().clone()
     }
 
+    /// Apply `change` to a copy of the replication state, write it durably to
+    /// `replication.json` and only then make it the in-memory state, so that a later write
+    /// cannot persist a change whose caller was told it failed.
+    ///
+    /// When the file was replaced but its directory sync failed, either version may be found
+    /// after a crash, so the writer is poisoned until the store is reopened.
+    fn replace_replication_state(
+        &self,
+        w: &mut WriterState,
+        rep: &mut ReplicationRuntime,
+        change: impl FnOnce(&mut ReplicationFile),
+    ) -> Result<()> {
+        let mut next = rep.file.clone();
+        change(&mut next);
+        if let Some(root) = &self.root {
+            replace_replication_file(root, &next)?;
+            sync_dir(root).inspect_err(|_| w.poisoned = true)?;
+        }
+        rep.file = next;
+        Ok(())
+    }
+
+    /// The last write of a promotion or lineage adoption, which clears its intent. The
+    /// identity files have already changed, so any failure poisons the writer and the
+    /// history epoch, and the next open completes the change from the intent on disk.
+    fn finish_identity_change(
+        &self,
+        w: &mut WriterState,
+        change: impl FnOnce(&mut ReplicationFile),
+    ) -> Result<()> {
+        let mut rep = self.replication.lock();
+        let res = self.replace_replication_state(w, &mut rep, change);
+        rep.history_epoch = rep.history_epoch.wrapping_add(1);
+        if res.is_err() {
+            w.poisoned = true;
+            rep.history_poisoned = true;
+        }
+        res
+    }
+
     /// Set the dataset's replication role durably in `replication.json`.
     pub fn set_role(&self, role: Role) -> Result<()> {
         self.set_role_with_transition(role, None)
@@ -1002,17 +1042,14 @@ impl Store {
     /// [`Error::WriterBusy`] while the write transaction waits for application code.
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
-        let _w = self.wait_writer_mutex()?;
+        let mut w = self.wait_writer_mutex()?;
         let _fence = self.lock_branch_publish_fence()?;
-        let mut rep = self.replication.lock();
-        rep.file.set_role(&role);
-        if let Some(t) = transition {
-            rep.file.last_transition = Some(t.to_string());
-        }
-        if let Some(root) = &self.root {
-            write_replication_file(root, &rep.file)?;
-            sync_dir(root)?;
-        }
+        self.replace_replication_state(&mut w, &mut self.replication.lock(), |file| {
+            file.set_role(&role);
+            if let Some(t) = transition {
+                file.last_transition = Some(t.to_string());
+            }
+        })?;
         *self.role.write() = role;
         Ok(())
     }
@@ -3123,17 +3160,14 @@ impl Store {
 
         if let Some(root) = &self.root {
             // 1. Write crash-recovery promotion marker BEFORE mutating any identity file.
-            {
-                let mut rep = self.replication.lock();
-                rep.file.promoting = Some(PendingPromotion {
+            self.replace_replication_state(&mut w, &mut self.replication.lock(), |file| {
+                file.promoting = Some(PendingPromotion {
                     new_id,
                     old_id,
                     fork_seq,
                     promoted_ms,
                 });
-                write_replication_file(root, &rep.file)?;
-                sync_dir(root)?;
-            }
+            })?;
 
             // 2. Sync catalog, changelog, and WAL so on-disk files are complete.
             self.catalog.lock().sync().inspect_err(|_| {
@@ -3181,30 +3215,15 @@ impl Store {
                     w.poisoned = true;
                 })?;
             }
-
-            // 5. Persist final `role = primary` + `last_transition = promote` and clear
-            //    `promoting` BEFORE exposing the writable `Primary` role in memory (P1-4).
-            {
-                let mut rep = self.replication.lock();
-                rep.file.set_role(&Role::Primary);
-                rep.file.last_transition = Some("promote".into());
-                rep.file.promoting = None;
-                rep.history_epoch = rep.history_epoch.wrapping_add(1);
-                let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
-                if let Err(e) = res {
-                    w.poisoned = true;
-                    rep.history_poisoned = true;
-                    rep.history_epoch = rep.history_epoch.wrapping_add(1);
-                    return Err(e);
-                }
-            }
-        } else {
-            let mut rep = self.replication.lock();
-            rep.file.set_role(&Role::Primary);
-            rep.file.last_transition = Some("promote".into());
-            rep.file.promoting = None;
-            rep.history_epoch = rep.history_epoch.wrapping_add(1);
         }
+
+        // 5. Persist final `role = primary` + `last_transition = promote` and clear
+        //    `promoting` BEFORE exposing the writable `Primary` role in memory (P1-4).
+        self.finish_identity_change(&mut w, |file| {
+            file.set_role(&Role::Primary);
+            file.last_transition = Some("promote".into());
+            file.promoting = None;
+        })?;
 
         // 6. All fallible disk writes succeeded; expose new identity, lineage, snapshot
         //    identity, quota registration (refreshing truncated annotation/change-log
@@ -3265,17 +3284,14 @@ impl Store {
 
         if let Some(root) = &self.root {
             // 1. Persist crash-recovery adoption intent BEFORE mutating any identity file.
-            {
-                let mut rep = self.replication.lock();
-                rep.file.adopting_lineage = Some(PendingLineageAdoption {
+            self.replace_replication_state(&mut w, &mut self.replication.lock(), |file| {
+                file.adopting_lineage = Some(PendingLineageAdoption {
                     new_id,
                     old_id,
                     head_seq,
                     lineage: new_lineage.to_vec(),
                 });
-                write_replication_file(root, &rep.file)?;
-                sync_dir(root)?;
-            }
+            })?;
 
             // 2. Sync metadata files and reidentify atomically (`dataset.json` last).
             self.catalog.lock().sync().inspect_err(|_| {
@@ -3320,20 +3336,10 @@ impl Store {
                     w.poisoned = true;
                 })?;
             }
-
-            // 3. Clear `adopting_lineage` intent durably BEFORE exposing new identity.
-            {
-                let mut rep = self.replication.lock();
-                rep.file.adopting_lineage = None;
-                let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
-                if let Err(e) = res {
-                    w.poisoned = true;
-                    rep.history_poisoned = true;
-                    rep.history_epoch = rep.history_epoch.wrapping_add(1);
-                    return Err(e);
-                }
-            }
         }
+
+        // 3. Clear `adopting_lineage` intent durably BEFORE exposing new identity.
+        self.finish_identity_change(&mut w, |file| file.adopting_lineage = None)?;
 
         self.dataset_id.store(Arc::new(new_id));
         *self.lineage.write() = new_lineage.to_vec();
@@ -3530,6 +3536,165 @@ mod tests {
         ];
         tx.insert(ids).unwrap();
         tx.commit().unwrap();
+    }
+
+    /// A replica on disk whose next `replication.json` writes fail while the returned
+    /// directory, which takes the name of the temporary file, exists.
+    fn replica_with_failing_writes(dir: &Path) -> (Store, std::path::PathBuf) {
+        let store = Store::open(dir, Default::default()).unwrap();
+        insert_test_quad(&store, &make_quad("s", "p", "v"), None);
+        store
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let blocker = dir.join("replication.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        (store, blocker)
+    }
+
+    fn poll_follower(store: &Store) {
+        store
+            .record_follower("f", 1, 1, None, None, 60_000)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_set_role_is_not_persisted_by_a_later_write() {
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        let before = store.replication_file();
+        assert!(
+            store
+                .set_role_with_transition(Role::Demoted, Some("demote"))
+                .is_err()
+        );
+        assert_eq!(store.replication_file(), before);
+        assert_eq!(read_replication_file(tmp.path()).unwrap().unwrap(), before);
+        assert!(store.role().is_replica());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        poll_follower(&store);
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert!(store.role().is_replica());
+        assert_eq!(store.replication_file().last_transition, None);
+
+        store
+            .set_role_with_transition(Role::Demoted, Some("demote"))
+            .unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.role(), Role::Demoted);
+    }
+
+    #[test]
+    fn failed_promote_is_not_completed_by_the_next_open() {
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        let id = store.dataset_id();
+        assert!(store.promote().is_err());
+        assert!(store.replication_file().promoting.is_none());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        store
+            .set_role_with_transition(Role::Demoted, Some("demote"))
+            .unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.role(), Role::Demoted);
+        assert_eq!(store.dataset_id(), id);
+
+        store
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let (new_id, _) = store.promote().unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.role(), Role::Primary);
+        assert_eq!(store.dataset_id(), new_id);
+    }
+
+    #[test]
+    fn failed_adopt_lineage_does_not_rename_a_later_promotion() {
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        let other = uuid::Uuid::new_v4();
+        let lineage = [LineageEntry {
+            id: store.dataset_id(),
+            end: store.head_commit().seq,
+            promoted_ms: 1,
+        }];
+        assert!(store.adopt_lineage(other, &lineage).is_err());
+        assert!(store.replication_file().adopting_lineage.is_none());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        let (promoted, _) = store.promote().unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.dataset_id(), promoted);
+        drop(store);
+
+        // the retry of an adoption goes through
+        let tmp = TempDir::new().unwrap();
+        let (store, blocker) = replica_with_failing_writes(tmp.path());
+        let lineage = [LineageEntry {
+            id: store.dataset_id(),
+            ..lineage[0]
+        }];
+        assert!(store.adopt_lineage(other, &lineage).is_err());
+        std::fs::remove_dir(&blocker).unwrap();
+        store.adopt_lineage(other, &lineage).unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        assert_eq!(store.dataset_id(), other);
+        assert!(store.replication_file().adopting_lineage.is_none());
+    }
+
+    /// The new file may or may not survive a crash when only its directory sync failed, so
+    /// all three transitions keep the old state in memory and refuse writes until reopened.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_poisons_the_writer() {
+        use crate::fsutil::FAIL_DIR_SYNC;
+
+        type Transition = fn(&Store) -> Result<()>;
+        let transitions: [(&str, Transition); 3] = [
+            ("set_role", |s| {
+                s.set_role_with_transition(Role::Demoted, Some("demote"))
+            }),
+            ("promote", |s| s.promote().map(drop)),
+            ("adopt_lineage", |s| {
+                let entry = LineageEntry {
+                    id: s.dataset_id(),
+                    end: s.head_commit().seq,
+                    promoted_ms: 1,
+                };
+                s.adopt_lineage(uuid::Uuid::new_v4(), &[entry])
+            }),
+        ];
+        for (name, transition) in transitions {
+            let tmp = TempDir::new().unwrap();
+            let (store, blocker) = replica_with_failing_writes(tmp.path());
+            std::fs::remove_dir(&blocker).unwrap();
+            let before = store.replication_file();
+            FAIL_DIR_SYNC.with(|p| p.replace(Some(tmp.path().to_owned())));
+            let res = transition(&store);
+            FAIL_DIR_SYNC.with(|p| p.replace(None));
+            assert!(res.is_err(), "{name}");
+            assert_eq!(store.replication_file(), before, "{name}");
+            assert!(
+                matches!(store.promote(), Err(Error::Poisoned)),
+                "{name} left the writer usable"
+            );
+            // the reported failure is what a later write records
+            poll_follower(&store);
+            drop(store);
+            let store = Store::open(tmp.path(), Default::default()).unwrap();
+            assert!(store.role().is_replica(), "{name}");
+        }
     }
 
     #[test]

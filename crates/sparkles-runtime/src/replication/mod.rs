@@ -1353,7 +1353,8 @@ impl ReplicationManager {
                     fh.run_blocking_hook("before-role-conversion");
                 }
                 // Preserve administrative history. Record even the failing
-                // store because its in-memory file may already be staged.
+                // store because its file may have been replaced before the
+                // directory sync failed.
                 undo.push((name, d.clone(), role));
                 d.store
                     .set_role_with_transition(desired, None)

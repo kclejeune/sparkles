@@ -1005,6 +1005,13 @@
 - **`sparkles check`.** A block offset or first key length near the 64-bit limit is
   reported as damage instead of stopping the check with a panic.
 
+### Failed writes, API descriptions and RDF names
+
+- A role change, promotion or lineage adoption whose `replication.json` write fails
+  leaves the replication state unchanged. A later write or restart no longer completes
+  it. When the file was replaced but its directory could not be synced, the dataset
+  refuses writes until it is reopened.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an
