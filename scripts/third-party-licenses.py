@@ -30,7 +30,8 @@ BINDING_TARGETS = [
     "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
 ]
 NODE_TARGETS = [*BINDING_TARGETS, "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
-# The server ships on the same targets as Node, with the formatter Wasm in the UI.
+# The server list matches Node's and includes Intel macOS, which has no released archive
+# but can be built from source. The UI adds the formatter Wasm.
 ROOTS = [("sparkles-server", NODE_TARGETS), ("sparkles-fmt-wasm", ["wasm32-unknown-unknown"])]
 # file names (case-insensitive) that carry a license or a notice
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|patents?)([-._].*)?$", re.I)
