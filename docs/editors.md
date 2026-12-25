@@ -36,15 +36,15 @@ no-op). It exits cleanly after shutdown and exit, or with status 1 on an abrupt 
   Range formatting formats the whole document.
 - **Formatter diagnostics:** published on open and change, and cleared on fix or close.
   Syntax errors block formatting without an LSP error, while warnings allow formatting.
-  Diagnostic codes cover configuration, moved comments, undeclared prefixes, unimplemented
-  options, unsafe output and unstable output.
+  Codes are config, comment-moved, undeclared-prefix, option-not-implemented, unsafe-format
+  and unstable-format.
 - **Linter diagnostics:** reports rules such as unused prefixes and cartesian products,
   respecting `[lint]` severities in `.sparklesfmt.toml`. It also checks embedded SPARQL
   inside SHACL query predicates. An undefined prefix supersedes an undeclared-prefix
   formatter warning.
-- **Quick fixes:** offers code actions and fix-all support for unused prefixes,
+- **Quick fixes:** offers code actions and `source.fixAll.sparkles` for unused prefixes,
   language-tag casing and redundant string datatypes. Known undefined prefixes offer
-  individual declaration inserts excluded from fix-all.
+  individual declaration inserts excluded from `source.fixAll.sparkles`.
 - **Detection and encoding:** detects language from the editor's language ID, file
   extension or content, and re-reads `.sparklesfmt.toml` per request. Unsaved buffers
   without a path use defaults. Positions use UTF-16 by default or UTF-8 when negotiated;

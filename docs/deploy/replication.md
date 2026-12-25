@@ -18,27 +18,40 @@ flowchart LR
 
 ## Prerequisites
 
-- A primary dataset with verified backup or capture access.
-- Either a user grant allowing whole-dataset `read` access on the `replication` endpoint
-  (see [replication grants](access-control.md#replication-grants)), or mutual TLS peer
-  certificates listed in `--peer-roster-file` or `[[peers]]`.
+- A primary dataset with a `replication` grant (see
+  [replication grants](access-control.md#replication-grants)) or mutual TLS peer
+  certificates listed in `--peer-roster-file` or `[[peers]]`. The replica fetches the
+  initial capture itself from the primary.
 - Network reachability from the replica to the primary over HTTPS (or loopback HTTP for
   local tests).
 
 ## Replica lifecycle
 
-A replica bootstraps from a verified capture or backup containing the dataset generation,
-history and identity, then long-polls the primary for new commits.
+A replica bootstraps by fetching a verified capture from the primary containing the
+dataset generation, history and identity, then long-polls the primary for new commits.
 
 ```sh
-sparkles serve --data /var/lib/sparkles-replica --host 0.0.0.0 --port 3031 \
-  --auth-config /etc/sparkles/auth.toml \
+sparkles serve --port 3031 --data /srv/replica \
+  --replica-of https://primary.example.org:3030 \
+  --replicate books \
+  --replication-token-file /run/secrets/replication-token
+```
+
+To manage multiple settings in one file, pass `--replication-config` pointing to a TOML
+configuration file. A primary authenticating static mutual TLS peers configures TLS,
+client CA verification and the peer roster instead:
+
+```sh
+sparkles serve --port 3030 --data /srv/primary \
+  --tls-cert /etc/sparkles/fullchain.pem \
+  --tls-key /etc/sparkles/key.pem \
+  --tls-client-ca /etc/sparkles/ca.pem \
   --peer-roster-file /etc/sparkles/peers.toml
 ```
 
 Graph-restricted grants cannot replicate because replicas copy whole generations and
-commits. See [replication commands](../USAGE.md#replication) for bootstrap and follow
-CLI syntax.
+commits. See [replication commands](../USAGE.md#replication) for retention flags and
+online management.
 
 ## Read consistency
 
@@ -60,8 +73,9 @@ Readiness routes expose replica state to load balancers and operators.
   reached its primary or exceeds its lag limit.
 - **Any ready replica:** `/$/health/replica` returns success when at least one replica is
   ready.
-- **Status inspection:** check [replication status](../API.md#replication) for current lag
-  and last contact timestamp.
+- **Status inspection:** open **Admin > Replication** in the web UI or check
+  [replication status](../API.md#replication) for role, lag, last contact and known
+  replicas.
 
 ### Manual failover
 
@@ -70,10 +84,12 @@ from the primary.
 
 1. Stop writes on the primary dataset.
 2. Compare the head commit numbers on the primary and the replica.
-3. Promote the replica using the [replication promote command](../USAGE.md#replication).
+3. Promote the replica from **Admin > Replication** or with the
+   [replication promote command](../USAGE.md#replication).
 
-Promotion mints a new dataset UUID and records the previous UUID in `forkedFrom`. Re-point
-clients after verifying key application queries against the promoted dataset.
+Promotion mints a new dataset UUID and records the previous UUID in `forkedFrom`. Pointing
+another replica at a different primary still uses the CLI or API. Re-point clients after
+verifying key application queries against the promoted dataset.
 
 ## Limits
 

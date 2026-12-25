@@ -103,7 +103,7 @@ to an entity or subtree to verified addresses.
 ### Memory and resource limits
 
 Run a dry run with `serve` to print the [limits](../USAGE.md#deployment-limits) a configuration
-produces. On a running server, the memory endpoint reports the startup estimate and current
+produces. On a running server, `/$/server/memory` reports the startup estimate and current
 headroom, while Prometheus tracks query pool usage.
 [Memory profiles](../USAGE.md#memory-and-caches) set the defaults for each cache and budget. They do not
 cap the total resident memory of the process. See [sizing and scale](../deploy/sizing.md) for
@@ -116,10 +116,10 @@ published benchmark profiles.
 | `507` on a query | The body names the exhausted [budget](../API.md#budgets), such as rows, response bytes, memory or spill. |
 | `507` on a write | Check free disk space and the [storage quota](../API.md#storage-quotas) with `sparkles quota`. |
 
-A query that outgrows its memory budget can write temporary files. Spill mode supports
-in-memory encryption or disabling disk spill completely to keep query data off disk.
-Location and size limits are set through the [memory and caches](../USAGE.md#memory-and-caches)
-server flags.
+A query that outgrows its memory budget can write temporary files. Spill mode encrypts
+temporary spill files on disk with keys kept only in memory, or disables disk spill
+completely to keep query data off disk. Location and size limits are set through the
+[memory and caches](../USAGE.md#memory-and-caches) server flags.
 
 Spill files, staged uploads, local backups, restores and storage writes in one process share
 disk reservations per filesystem. A new reservation must leave room for the writes already
@@ -131,11 +131,12 @@ single write. A bulk load reserves space for its compressed batches and blank-no
 writing them, including on temporary storage for in-memory datasets. When space is tight, the
 check subtracts output already on disk from the estimated peak.
 
-Embedded datasets and catalogs can share a retained capacity pool through dataset options.
-The retained allowance covers cache entries and index generations separately from query work,
-while an explicit `pool_bytes` selects a separate work pool for the catalog. In Rust,
-`ServiceCache::get` returns a shared handle that dereferences to rows; a full cache hit keeps
-its reservation through eviction until the last reader releases it.
+Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity` through
+`DatasetOptions::pool`. The retained allowance covers cache entries and index generations
+separately from query work, while an explicit `MemoryOptions::pool_bytes` selects a
+separate work pool for the catalog. In Rust, `ServiceCache::get` returns a shared handle
+that dereferences to rows; a full cache hit keeps its reservation through eviction until
+the last reader releases it.
 
 ### Observability
 
@@ -225,7 +226,7 @@ Server-wide offline restores require an absent or empty data directory. Run the 
 subcommand before starting the new server.
 
 ```sh
-sparkles backup restore-server --repo "$repo" server-backup --to /var/lib/sparkles
+sparkles backup restore-server --repo "$repo" server-backup --data /var/lib/sparkles
 ```
 
 Backup policies, repository registrations, notifications, watches, connections,

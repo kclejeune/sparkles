@@ -10,10 +10,10 @@ opening production traffic.
 
 ```mermaid
 flowchart LR
-    env["Flags and env vars"] --> merge["Startup merge"]
+    env["Flags and env vars (restart)"] --> merge["Startup merge"]
     file["--settings (Locked defaults and overrides)"] --> merge
-    ds["Per-dataset settings"] --> merge
-    merge --> srv["Running server (SIGHUP / watch reload)"]
+    ds["Per-dataset settings (API)"] --> merge
+    merge --> srv["Running server (reloadable files)"]
 ```
 
 ## Startup and reloads
@@ -32,11 +32,13 @@ current headroom.
 
 ### Reloading configuration
 
-On Unix hosts, Sparkles polls reloadable files (authentication, TLS certificates and
+On Unix hosts, Sparkles polls reloadable configuration files (such as authentication and
 settings) every two seconds by default and reloads them on `SIGHUP`. Pass
-`--watch-config=false` when orchestration handles restarts explicitly.
+`--watch-config=false` when orchestration handles restarts explicitly. Flags and
+environment variables require a process restart; dataset settings update through the API.
 
-- **TLS certificates:** reload in place without dropping the listener.
+- **TLS certificates:** checked once a minute on their own timer and reloaded on `SIGHUP`
+  without dropping the listener.
 - **Authentication files:** invalid changes keep the previous policy active and log an
   error; in-flight checks affected by a policy swap can receive `503 authority-changed`.
 - **Kubernetes ConfigMaps:** keep `restartOnConfigChange: false` for live reload, or turn

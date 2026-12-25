@@ -71,7 +71,7 @@ const summaries = new Map([
   ["Shared Sparkles Core", "One Sparkles binary supplies the same formatter, linter and query engine to terminals, editors, CI and servers."],
   ["sparkles lsp stdio", "Editors connect either to the stdio language server for diagnostics and completions or to the formatter command on save."],
   ["Exclusive sparkles.lock", "Each packaging target runs one writer process holding sparkles.lock, with optional read replicas following asynchronously."],
-  ["Locked defaults and overrides", "Flags, environment variables, locked settings and dataset settings merge at startup and reload on change."],
+  ["Locked defaults and overrides", "Flags and environment variables require a restart, locked settings reload from disk, and dataset settings change via the API."],
   ["Policy and outbound guards", "Requests pass authentication, unioned grants, triple protections and outbound checks before reaching data."],
   ["Commit-pinned manifest", "Backups pair a commit-pinned manifest with deduplicated blobs and verify recovery into a separate directory."],
   ["Async commit stream", "A replica bootstraps from a verified capture, long-polls main commits and requires manual promotion."],

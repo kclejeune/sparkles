@@ -5,8 +5,9 @@ description: Check on-disk format compatibility, migrate databases safely, recov
 # Upgrading
 
 On-disk index and metadata formats carry explicit versions, and a new build rejects any
-version it does not understand. Keep the matching binary, a verified backup and original
-source data whenever upgrading a database.
+version it does not understand. Sparkles carries no released compatibility guarantee yet, so
+keep the matching binary, a verified backup and original source data whenever upgrading a
+database.
 
 ```mermaid
 flowchart LR
@@ -34,25 +35,25 @@ Stop every process that holds the database lock before running migration command
 
 1. Test compatibility without modifying files.
 
-```sh
-sparkles migrate --loc /var/lib/sparkles/databases/books --check
-```
+   ```sh
+   sparkles migrate --loc /var/lib/sparkles/databases/books --check
+   ```
 
 2. If the new build reports an unsupported format without an in-place migration path, dump
    the dataset using the old compatible build and reload it into a fresh directory.
 3. Run the migration while preserving the previous directory copy.
 
-```sh
-sparkles migrate --loc /var/lib/sparkles/databases/books --keep-old
-```
+   ```sh
+   sparkles migrate --loc /var/lib/sparkles/databases/books --keep-old
+   ```
 
-4. Start the new build with writes paused until readiness, integrity checks and key
-   application queries pass.
+4. Start the new build with `--read-only` (or block writers at the proxy) until readiness,
+   integrity checks and key application queries pass.
 
-```sh
-sparkles check --loc /var/lib/sparkles/databases/books
-curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
-```
+   ```sh
+   sparkles check --loc /var/lib/sparkles/databases/books
+   curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
+   ```
 
 See [upgrading databases](../USAGE.md#upgrading-databases) for migration flags and
 recovery steps after an interrupted migration.

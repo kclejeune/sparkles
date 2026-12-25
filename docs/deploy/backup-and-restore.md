@@ -54,38 +54,38 @@ running server.
 
 1. Load one triple and verify that the query prints `yes`.
 
-```sh
-printf '%s\n' '<https://example.org/book> <https://example.org/title> "First edition" .' > books.nt
-sparkles load --create --loc books books.nt
-query='ASK { <https://example.org/book> <https://example.org/title> "First edition" }'
-sparkles query --loc books "$query"
-```
+   ```sh
+   printf '%s\n' '<https://example.org/book> <https://example.org/title> "First edition" .' > books.nt
+   sparkles load --create --loc books books.nt
+   query='ASK { <https://example.org/book> <https://example.org/title> "First edition" }'
+   sparkles query --loc books "$query"
+   ```
 
 2. Capture a backup, save its commit reference and verify that it restores cleanly.
 
-```sh
-repo="file://$(pwd -P)/backups"
-sparkles backup create --loc books --repo "$repo" --name first --json > first.json
-ref=$(jq -er '.commit.ref' first.json)
-sparkles backup verify --repo "$repo" first --level restore
-```
+   ```sh
+   repo="file://$(pwd -P)/backups"
+   sparkles backup create --loc books --repo "$repo" --name first --json > first.json
+   ref=$(jq -er '.commit.ref' first.json)
+   sparkles backup verify --repo "$repo" first --level restore
+   ```
 
 3. Delete the triple from the source database so the query prints `no`.
 
-```sh
-sparkles update --loc books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
-sparkles query --loc books "$query"
-```
+   ```sh
+   sparkles update --loc books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
+   sparkles query --loc books "$query"
+   ```
 
 4. Restore into a fresh directory, check integrity and history, and confirm the query
    prints `yes` at the recorded commit.
 
-```sh
-sparkles backup restore --repo "$repo" first --to restored --identity new --check full
-sparkles check --loc restored
-sparkles log --loc restored
-sparkles query --loc restored --at "$ref" "$query"
-```
+   ```sh
+   sparkles backup restore --repo "$repo" first --to restored --identity new --check full
+   sparkles check --loc restored
+   sparkles log --loc restored
+   sparkles query --loc restored --at "$ref" "$query"
+   ```
 
 During real recovery, run application queries and historical reads before switching
 traffic. Leave the damaged dataset intact when a check fails, and inspect the

@@ -100,9 +100,11 @@ allowing untrusted queries.
 - **Host allowlist:** open servers reject unrecognized `Host` headers with `421` unless
   listed with `--public-host`.
 - **CORS:** open servers reject cross-origin writes with `403` unless explicitly allowed.
-- **Outbound `SERVICE` and `LOAD`:** private IP addresses are blocked by default; use
-  `--outbound-allow` for approved hosts or `--no-service` to disable outbound requests.
-  See [outbound requests](../USAGE.md#outbound-requests-service-and-load).
+- **Outbound requests:** private IP addresses are blocked by default.
+  `--outbound-allow` acts as an exclusive allowlist, and listed hostnames that resolve to
+  private addresses also need that address or network allowed. `--no-service` refuses
+  `SERVICE` only (not HTTP `LOAD`). See
+  [outbound requests](../USAGE.md#outbound-requests-service-and-load).
 - **Rate and concurrency limits:** protect shared endpoints with `--rate-limit` or a
   rate-limit configuration file, trusting forwarded IP headers only from listed proxy
   CIDRs.

@@ -114,8 +114,11 @@ See [Ask and memory screenshots](../visualization/ui-tour.md#ask-graphrag-and-ag
   incremental views and manage jobs, reasoning imports, guards and gate overrides.
 - **Backups and access:** [verify and restore repositories](../deploy/backup-and-restore.md)
   and issue dataset-scoped tokens.
+- **Replication:** shows role, lag, last contact and known replicas; server admins can
+  pause, resume, reseed, promote or demote ([replication](../deploy/replication.md)).
+- **Storage:** shows disk use, quota, compaction progress, generations and bytes per
+  branch.
 - **Settings and watches:** [configure models](../USAGE.md#changing-models-and-keys-at-runtime),
   [notifications](../deploy/monitoring.md) and ontology subtree watches.
 
-[Replication](../deploy/replication.md) is configured per server and has no web UI page.
 See [admin screenshots](../visualization/ui-tour.md#datasets-watches-and-administration).

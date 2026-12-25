@@ -56,19 +56,22 @@ ran inside a 14 GiB cap with no swap, an 8 GiB query budget and a 300 s timeout.
   16 clients.
 
 Full timings, host specifications and methodology live in the
-[DBpedia results](../benchmarks/dbpedia/RESULTS.md).
+[DBpedia results](../benchmarks/dbpedia/RESULTS.md) and the
+[memory and disk results](../benchmarks/memory/RESULTS.md) (QLever and Fluree index sizes
+and RSS).
 
 ### Cache and index sizing
 
 On the 10.5M-triple synthetic workload, the working set touched about 378 MiB of index
 blocks. Running with a 256 MiB block cache reached 237 q/s (1,056 ms sum of 28 query
 means), matching 1,024 MiB (234 q/s, 1,058 ms), while disabling the cache dropped
-throughput to 127 q/s (3,548 ms).
+throughput to 127 q/s (3,548 ms). See
+[memory and disk results](../benchmarks/memory/RESULTS.md) for full sweeps and host
+records.
 
 On the 50M-triple DBpedia slice, a single-pass load completed in 24.55 s with 3,229 MiB
 peak RSS and a 1.41 GiB on-disk index. See
-[memory and disk results](../benchmarks/memory/RESULTS.md) for full sweeps and host
-records.
+[DBpedia results](../benchmarks/dbpedia/RESULTS.md) for load comparisons.
 
 ## Disk spill and reservations
 
