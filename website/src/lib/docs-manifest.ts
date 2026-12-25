@@ -313,6 +313,7 @@ const BENCHMARKS: TopSection = {
         workload("loading", "Loading and index builds"),
         workload("writes", "Writes and updates"),
         workload("memory", "Memory and disk"),
+        workload("engine", "Engine overheads"),
       ],
     },
     {
@@ -321,6 +322,7 @@ const BENCHMARKS: TopSection = {
       pages: [
         workload("bindings", "Language bindings"),
         workload("natural-language", "Natural language"),
+        workload("web-ui-scale", "Web UI at scale"),
       ],
     },
   ],

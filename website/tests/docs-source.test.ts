@@ -397,7 +397,11 @@ describe("link rewriting", () => {
     );
     assert.equal(
       docsSite.resolveLink("benchmarks/engine/RESULTS.md#results", path.join(DOCS_DIR, "BENCHMARKING.md")),
-      "https://github.com/kclejeune/sparkles/blob/main/docs/benchmarks/engine/RESULTS.md#results",
+      "/benchmarks/engine/#results",
+    );
+    assert.equal(
+      docsSite.resolveLink("benchmarks/el-classification/RESULTS.md#results", path.join(DOCS_DIR, "BENCHMARKING.md")),
+      "https://github.com/kclejeune/sparkles/blob/main/docs/benchmarks/el-classification/RESULTS.md#results",
     );
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);

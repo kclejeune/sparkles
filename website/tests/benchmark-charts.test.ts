@@ -63,7 +63,7 @@ describe("benchmark-charts extraction", () => {
     ).map((p) => p.id);
 
     assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...chartPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 19);
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 21);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -164,13 +164,14 @@ describe("benchmark-charts extraction", () => {
     assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2241.88);
 
     const spatial = getBenchmarkCharts("benchmarks/spatial")!;
-    const knn = spatial.charts!.find((c) => c.id === "geo-knn")!;
-    assert.equal(knn.bars.find((b) => b.highlight)!.value, 7.2);
-    assert.equal(knn.bars.find((b) => !b.highlight)!.value, 492.5);
+    const allSpatial = spatial.tabs!.flatMap((t) => t.charts);
+    const knn = allSpatial.find((c) => c.id === "geo-knn")!;
+    assert.equal(knn.bars.find((b) => b.label === "With spatial index")!.value, 7.2);
+    assert.equal(knn.bars.find((b) => b.label === "Rewrites off")!.value, 304.2);
+    assert.equal(knn.bars.find((b) => b.label === "Without index")!.value, 492.5);
 
-    for (const retired of ["web-ui-scale", "engine"]) {
-      assert.equal(getBenchmarkCharts("benchmarks/" + retired), undefined);
-    }
+    assert.ok(getBenchmarkCharts("benchmarks/engine"));
+    assert.ok(getBenchmarkCharts("benchmarks/web-ui-scale"));
   });
 
   test("extracts verified OWL 2 EL, OWL 2 DL and OWL 2 RL/QL benchmark charts across the three profile routes", () => {
@@ -466,7 +467,7 @@ describe("benchmark-charts extraction", () => {
   });
 
   test("spatial, graph, memory and natural-language headlines and highlights match named plotted cases", () => {
-    const spatial = getBenchmarkCharts("benchmarks/spatial")!.charts!;
+    const spatial = getBenchmarkCharts("benchmarks/spatial")!.tabs!.flatMap((t) => t.charts);
     assert.equal(spatial.find((c) => c.id === "geo-knn")!.badge, "68.0× speedup");
     assert.equal(spatial.find((c) => c.id === "geo-within")!.badge, "36.3× speedup");
     assert.equal(spatial.find((c) => c.id === "geo-star")!.badge, "34.6× speedup");
@@ -536,6 +537,175 @@ describe("benchmark-charts extraction", () => {
     const oxZero = mixedReads10m.bars.find((b) => b.label === "Oxigraph")!;
     assert.equal(oxZero.value, 0);
     assert.notEqual(oxZero.missing, true, "measured zero reads/s must remain a zero mark, not missing");
+  });
+
+  test("extracts Dec 24-25 Natural Language Ask 8-pack, GraphRAG multi-model, and DBpedia history charts verbatim", () => {
+    const nl = getBenchmarkCharts("benchmarks/natural-language")!;
+    assert.deepEqual(
+      nl.tabs!.map((t) => t.label),
+      [
+        "Ask 8-Pack (Dec 24)",
+        "Ask Cost & Per-Pack",
+        "GraphRAG Multi-Model (Dec 25)",
+        "DBpedia History (Nov 2026)",
+      ],
+    );
+    const allNl = nl.tabs!.flatMap((t) => t.charts);
+
+    // Tab 1 (default): Dec 24 8-pack strict accuracy
+    const strict8 = nl.tabs![0]!.charts.find((c) => c.id === "nl-packs-8-strict")!;
+    assert.equal(strict8.headline, "213/245 (86.9%)");
+    assert.equal(strict8.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 86.9);
+    assert.equal(strict8.bars.find((b) => b.label === "Claude Sonnet 5.6")!.value, 81.6);
+    assert.equal(strict8.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 81.6);
+    assert.equal(strict8.bars.find((b) => b.label === "GPT-6.1 Terra")!.value, 81.2);
+    assert.equal(strict8.bars.find((b) => b.label === "GPT-6 Luna")!.value, 63.7);
+    const helium8 = strict8.bars.find((b) => b.label === "Gemini 4 Helium")!;
+    assert.equal(helium8.display, "151/186 (81.2%)");
+    assert.match(helium8.note!, /7 packs.*4k\/16k mix/);
+    const neon8 = strict8.bars.find((b) => b.label === "Gemini 4 Neon")!;
+    assert.equal(neon8.missing, true);
+    assert.match(neon8.note!, /6 packs only/);
+
+    const strict6 = allNl.find((c) => c.id === "nl-packs-6-strict")!;
+    assert.equal(strict6.bars.find((b) => b.label === "Claude Opus 5.6")!.display, "141/159 (88.7%)");
+    assert.equal(strict6.bars.find((b) => b.label === "Gemini 4 Neon")!.display, "136/159 (85.5%)");
+    assert.equal(strict6.bars.find((b) => b.label === "Gemini 4 Helium")!.display, "133/159 (83.6%)");
+
+    const e2e8 = allNl.find((c) => c.id === "nl-packs-8-e2e")!;
+    assert.equal(e2e8.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 83.3);
+    assert.equal(e2e8.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 79.3);
+
+    const capAudit = allNl.find((c) => c.id === "nl-packs-gemini-cap")!;
+    assert.equal(capAudit.bars.find((b) => b.label === "Gemini 4 Neon (16,384 cap)")!.display, "26/36 (72.2%)");
+    assert.equal(capAudit.bars.find((b) => b.label === "Gemini 4 Neon (4,096 cap)")!.display, "21/36 (58.3%)");
+
+    // Tab 2: Cost per correct & per-pack breakdowns
+    const costPerCorrect = allNl.find((c) => c.id === "nl-packs-cost-per-correct")!;
+    assert.equal(costPerCorrect.bars.find((b) => b.label === "GPT-6 Luna")!.value, 0.0018);
+    assert.equal(costPerCorrect.bars.find((b) => b.label === "GPT-6.1 Terra")!.value, 0.0069);
+    assert.equal(costPerCorrect.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 0.0108);
+    assert.equal(costPerCorrect.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 0.0329);
+    assert.equal(costPerCorrect.bars.find((b) => b.label === "Gemini 4 Neon")!.value, 0.0959);
+
+    const opusByPack = allNl.find((c) => c.id === "nl-packs-opus56-by-pack")!;
+    assert.equal(opusByPack.bars.length, 8);
+    assert.equal(opusByPack.bars.find((b) => b.label === "ecommerce")!.display, "24/24 (100.0%)");
+    assert.equal(opusByPack.bars.find((b) => b.label === "agent-memory")!.display, "24/27 (88.9%)");
+
+    // Tab 3: Dec 25 GraphRAG Multi-Model sweep
+    const grBm25 = allNl.find((c) => c.id === "nl-graphrag-vs-bm25")!;
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "Claude Opus 5.6")!.value - 95.25) < 0.01);
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.2 Sol")!.value - 89.5) < 0.01);
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.1 Terra")!.value - 87.75) < 0.01);
+
+    const grLat = allNl.find((c) => c.id === "nl-graphrag-latency")!;
+    assert.equal(grLat.bars.find((b) => b.label === "GPT-6.1 Terra")!.value, 13.7);
+    assert.equal(grLat.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 17.5);
+    assert.equal(grLat.bars.find((b) => b.label === "Gemini 4 Helium")!.value, 23.4);
+    assert.equal(grLat.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 25.0);
+
+    const grSpend = allNl.find((c) => c.id === "nl-graphrag-spend")!;
+    assert.equal(grSpend.bars.find((b) => b.label === "GPT-6.2 Sol")!.note, "all phases complete");
+    assert.match(grSpend.bars.find((b) => b.label === "Claude Opus 5.6")!.note!, /partial/);
+    assert.match(grSpend.bars.find((b) => b.label === "GPT-6.1 Terra")!.note!, /partial/);
+
+    const grGrounding = allNl.find((c) => c.id === "nl-graphrag-grounding")!;
+    assert.equal(grGrounding.bars.find((b) => b.label === "Cited facts verified")!.display, "4,995/4,995 (100%)");
+    assert.equal(grGrounding.bars.find((b) => b.label === "Global scope routing recall")!.value, 96.7);
+
+    // Tab 4: Nov 2026 DBpedia history preserved (includes Claude Haiku 5.5)
+    const unseen = allNl.find((c) => c.id === "nl-unseen-acc")!;
+    assert.equal(unseen.bars.find((b) => b.label === "Haiku 5.5")!.value, 63);
+    assert.ok(CHART_DATA_SOURCES.includes("benchmarks/natural-language/RESULTS.md"));
+  });
+
+  test("extracts new Engine Overheads and Web UI at Scale benchmark decks verbatim", () => {
+    const engine = getBenchmarkCharts("benchmarks/engine")!;
+    assert.equal(engine.tabs!.length, 4);
+    const allEngine = engine.tabs!.flatMap((t) => t.charts);
+    assert.equal(allEngine.length, 14);
+
+    const ablations = allEngine.find((c) => c.id === "eng-ablations")!;
+    assert.equal(ablations.bars.length, 14);
+    assert.equal(ablations.bars.find((b) => b.label === "decorrelate_exists")!.value, 196);
+
+    const w3c = allEngine.find((c) => c.id === "eng-w3c-streaming")!;
+    assert.equal(w3c.headline, "1,274 passed");
+    assert.equal(w3c.bars.find((b) => /SPARQL 1\.0 and 1\.1/.test(b.label))!.value, 508);
+
+    const bgp = allEngine.find((c) => c.id === "eng-large-bgp")!;
+    assert.equal(bgp.bars.length, 12);
+
+    const webUi = getBenchmarkCharts("benchmarks/web-ui-scale")!;
+    assert.equal(webUi.tabs!.length, 2);
+    const allWebUi = webUi.tabs!.flatMap((t) => t.charts);
+    assert.equal(allWebUi.length, 9);
+
+    const firstRow = allWebUi.find((c) => c.id === "ui-open-first-row")!;
+    assert.equal(firstRow.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 415);
+    assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (after3)")!.value, 902);
+    assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (baseline)")!.value, 9892);
+
+    const scrollDom = allWebUi.find((c) => c.id === "ui-scroll-dom")!;
+    assert.equal(scrollDom.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 2557);
+    assert.equal(scrollDom.bars.find((b) => b.label === "300k taxonomy (baseline)")!.value, 411869);
+
+    const headCold = allWebUi.find((c) => c.id === "ui-summary-head-cold")!;
+    assert.ok(Math.abs(headCold.bars.find((b) => b.label === "1M ?view=head")!.value - 25.119) < 0.01);
+    assert.ok(Math.abs(headCold.bars.find((b) => b.label === "1M full summary")!.value - 5631.362) < 0.1);
+
+    assert.ok(
+      CHART_DATA_SOURCES.includes("benchmarks/web-ui-scale/runs/2026-11-04-stanley-4ab93ecb-a199a8ae/tables.md"),
+    );
+    assert.ok(
+      CHART_DATA_SOURCES.includes("benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt"),
+    );
+  });
+
+  test("covers full table rows across expanded workload decks (spatial, graph, full-text, sp2bench, bsbm, watdiv, owl-dl, owl-rl-ql, bindings)", () => {
+    const spatial = getBenchmarkCharts("benchmarks/spatial")!;
+    assert.equal(spatial.tabs![0]!.charts.length, 9);
+    const geoComp = spatial.tabs![1]!.charts.find((c) => c.id === "geo-compliance-total")!;
+    assert.equal(geoComp.bars.find((b) => b.label === "Sparkles")!.display, "187/206 (90.8%)");
+    assert.equal(geoComp.bars.find((b) => b.label === "GeoSPARQL Fuseki 3.17")!.display, "177/206 (85.9%)");
+
+    const graph = getBenchmarkCharts("benchmarks/graph")!;
+    const pathCharts = graph.tabs![0]!.charts;
+    assert.equal(pathCharts.find((c) => c.id === "graph-paths-10m-all")!.bars.length, 11);
+    assert.equal(pathCharts.find((c) => c.id === "graph-paths-1m-all")!.bars.length, 11);
+    assert.equal(pathCharts.find((c) => c.id === "graph-weighted-pairs")!.bars.length, 6);
+    assert.equal(graph.tabs![1]!.charts.find((c) => c.id === "graph-algo-4t")!.bars.length, 8);
+
+    const ft = getBenchmarkCharts("benchmarks/full-text")!;
+    assert.equal(ft.tabs![0]!.charts.length, 7);
+    assert.equal(ft.tabs![1]!.charts.length, 7);
+    assert.ok(ft.tabs![0]!.charts.some((c) => c.id === "ft-10m-common-top10"));
+
+    const sp2b = getBenchmarkCharts("benchmarks/sp2bench")!;
+    assert.equal(sp2b.tabs![0]!.charts.length, 8);
+    assert.equal(sp2b.tabs![1]!.charts.length, 9);
+    assert.equal(sp2b.tabs![2]!.charts.length, 4);
+
+    const bsbm = getBenchmarkCharts("benchmarks/bsbm")!;
+    assert.equal(bsbm.tabs![0]!.charts.length, 8);
+    assert.equal(bsbm.tabs![1]!.charts.length, 10);
+    assert.equal(bsbm.tabs![2]!.charts.length, 6);
+
+    const watdiv = getBenchmarkCharts("benchmarks/watdiv")!;
+    assert.equal(watdiv.tabs![0]!.charts.length, 5);
+    assert.ok(watdiv.tabs![0]!.charts.some((c) => c.id === "watdiv-linear"));
+
+    const owlDl = getBenchmarkCharts("benchmarks/owl-dl")!;
+    assert.equal(owlDl.tabs![1]!.charts.length, 15);
+
+    const owlRlQl = getBenchmarkCharts("benchmarks/owl-rl-ql")!;
+    assert.equal(owlRlQl.tabs!.find((t) => t.label === "LUBM(100) Queries (14)")!.charts.length, 14);
+
+    const bindings = getBenchmarkCharts("benchmarks/bindings")!;
+    assert.equal(bindings.tabs![0]!.charts.length, 14);
+    assert.equal(bindings.tabs![1]!.charts.length, 14);
+    assert.equal(bindings.tabs![2]!.charts.length, 14);
   });
 
   test("returns undefined for non-benchmark pages", () => {
@@ -749,7 +919,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
 
   test("benchmarks/synthetic section embeds both 10.5M and 1.05M dot-plot charts and exports them in chartMarkdown()", () => {
     const synthetic = getBenchmarkCharts("benchmarks/synthetic")!;
-    assert.equal(synthetic.tabs!.length, 2);
+    assert.equal(synthetic.tabs!.length, 4);
     const tab10m = synthetic.tabs![0]!;
     const tab1m = synthetic.tabs![1]!;
     assert.equal(tab10m.label, "10.5M triples");

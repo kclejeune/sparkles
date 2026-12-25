@@ -144,7 +144,6 @@ const REPOSITORY_REFERENCES = new Set([
   "docs/ROADMAP-DETAILS.md",
   "docs/benchmarks/el-classification/README.md",
   "docs/benchmarks/el-classification/RESULTS.md",
-  "docs/benchmarks/engine/RESULTS.md",
   "docs/benchmarks/reasoning/README.md",
   "docs/benchmarks/reasoning/RESULTS.md",
   "docs/benchmarks/synthetic/RECORDS.md",
