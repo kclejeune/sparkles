@@ -139,6 +139,68 @@ async fn a_slow_request_head_is_cut_off() {
     assert_eq!(r.text().await.unwrap(), "slow");
 }
 
+/// Before its first request a connection has both deadlines. The shorter one closes it and
+/// is the reason that is counted.
+#[tokio::test]
+async fn the_shorter_deadline_closes_a_new_connection() {
+    let (short, long) = (Duration::from_millis(300), Duration::from_secs(60));
+    for (header_timeout, idle_timeout, why) in [
+        (Some(short), Some(long), Closed::Header),
+        (Some(long), Some(short), Closed::Idle),
+        (Some(short), Some(short), Closed::Header),
+        (Some(short), None, Closed::Header),
+        (None, Some(short), Closed::Idle),
+    ] {
+        let case = format!("header {header_timeout:?}, idle {idle_timeout:?}");
+        let limits = Limits {
+            header_timeout,
+            idle_timeout,
+            ..limits()
+        };
+        // the deadline that `connection` schedules is the one that the check enforces
+        let activity = Activity::new();
+        let at = |d: Duration| activity.check(&limits, activity.opened + d);
+        let due = Check::Wait(activity.opened + short);
+        assert_eq!(first_deadline(&limits), (Some(short), why), "{case}");
+        assert_eq!(at(Duration::ZERO), due, "{case}");
+        assert_eq!(at(short), Check::Expired(why), "{case}");
+
+        let s = start(limits).await;
+        for sent in [&b""[..], b"GET / HTTP/1.1\r\nHost: a\r\nX-"] {
+            let mut c = s.connect().await;
+            c.write_all(sent).await.unwrap();
+            let t0 = Clock::now();
+            until_closed(&mut c).await;
+            assert!(t0.elapsed() >= Duration::from_millis(200), "{case}");
+        }
+        s.wait_open(0).await;
+        for reason in [Closed::Header, Closed::Idle, Closed::Ping] {
+            let n = if reason == why { 2 } else { 0 };
+            assert_eq!(s.stats.closed(reason), n, "{case}: {reason:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_deadlines_a_silent_connection_stays_open() {
+    let s = start(Limits {
+        header_timeout: None,
+        idle_timeout: None,
+        ..limits()
+    })
+    .await;
+    let mut c = s.connect().await;
+    let wait = Duration::from_millis(500);
+    let read = tokio::time::timeout(wait, c.read_u8()).await;
+    assert!(read.is_err(), "{read:?}");
+    ask(&mut c).await;
+    let read = tokio::time::timeout(wait, c.read_u8()).await;
+    assert!(read.is_err(), "{read:?}");
+    ask(&mut c).await;
+    assert_eq!(s.stats.closed(Closed::Header), 0);
+    assert_eq!(s.stats.closed(Closed::Idle), 0);
+}
+
 /// The head of a later request on the connection has Hyper's deadline.
 #[tokio::test]
 async fn hyper_times_the_next_head() {

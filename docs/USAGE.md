@@ -382,6 +382,10 @@ nginx and AWS load balancers keep idle connections to a server. If the server cl
 first, the proxy could send a request to a closing connection and answer `502`. A server
 that clients reach directly can use a shorter time, such as `--http-header-timeout 30`.
 
+Both timeouts also run from the moment a connection opens until its first complete request.
+The shorter of the two closes the connection, and the metrics name it as the reason. When
+the two are equal, the reason is the header timeout. A timeout of `0` leaves only the other.
+
 The `sparkles_http_connections*` [metrics](API.md#connection-metrics) report open, accepted
 and refused connections, and those that a timeout closed. The `--metrics-addr` listener has
 the same limits with counts of its own, so it still answers when the main listener is full.

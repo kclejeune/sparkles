@@ -229,9 +229,9 @@ impl Refused {
 /// Which limit closed an open connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closed {
-    /// no complete request head in time
+    /// no complete request head within the header timeout
     Header,
-    /// no request in flight for too long
+    /// no request in flight for the idle timeout
     Idle,
     /// an HTTP/2 ping without an answer
     Ping,
@@ -516,6 +516,16 @@ enum Check {
     Off,
 }
 
+/// The limit of a connection that has not sent a complete request, which is both unfinished
+/// and idle: the shorter of the two timeouts, or the header timeout when they are equal.
+fn first_deadline(limits: &Limits) -> (Option<Duration>, Closed) {
+    match (limits.header_timeout, limits.idle_timeout) {
+        (Some(header), Some(idle)) if idle < header => (Some(idle), Closed::Idle),
+        (Some(header), _) => (Some(header), Closed::Header),
+        (None, idle) => (idle, Closed::Idle),
+    }
+}
+
 impl Activity {
     fn new() -> Activity {
         Activity {
@@ -555,7 +565,8 @@ impl Activity {
             let quiet = Duration::from_millis(self.quiet_since.load(Ordering::Acquire));
             (self.opened + quiet, idle, Closed::Idle)
         } else {
-            (self.opened, limits.header_timeout.or(idle), Closed::Header)
+            let (limit, why) = first_deadline(limits);
+            (self.opened, limit, why)
         };
         match limit {
             None => Check::Off,
@@ -770,17 +781,16 @@ async fn connection<Io>(
         stats,
     } = &*shared;
     let mut conn = std::pin::pin!(http.serve_connection_with_upgrades(TokioIo::new(io), service));
-    let first = [limits.header_timeout, limits.idle_timeout]
-        .into_iter()
-        .flatten()
-        .min();
+    let (first, _) = first_deadline(limits);
     let mut timed = first.is_some();
     let mut timer = std::pin::pin!(tokio::time::sleep(first.unwrap_or_default()));
     let (mut stopped, mut closing) = (false, false);
     loop {
         tokio::select! {
             r = conn.as_mut() => {
-                if let Err(e) = r
+                // a connection that was asked to close is counted already
+                if !closing
+                    && let Err(e) = r
                     && e.downcast_ref::<hyper::Error>()
                         .is_some_and(hyper::Error::is_timeout)
                 {
@@ -800,7 +810,8 @@ async fn connection<Io>(
                 Check::Expired(_) if closing => break,
                 Check::Expired(why) => {
                     stats.count_closed(why);
-                    if why == Closed::Header {
+                    // no request was answered on it, so there is nothing to finish
+                    if !activity.seen.load(Ordering::Acquire) {
                         break;
                     }
                     closing = true;
