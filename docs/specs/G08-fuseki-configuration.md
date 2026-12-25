@@ -522,7 +522,7 @@ direct naming per dataset.** The item's third part, JVM metrics, belongs to
   endpoint names and services without a write endpoint. The converter of this spec reads
   all of those (`parts.rs` for text indexes, GeoSPARQL, registries, assembled datasets and
   reasoners; `service.rs` for wrappers and endpoints), and `serve --fuseki-config` applies
-  them at start through `fuseki_config::for_serve` and `fuseki_config::start`. So the same
+  them at start through `fuseki_config::prepare_serve` and `fuseki_config::start`. So the same
   `config.ttl` works at start and fails at runtime.
   [COMPARISON](../COMPARISON.md) says assembler bodies are read "for the part that maps to
   a Sparkles dataset".

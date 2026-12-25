@@ -469,7 +469,6 @@ pub struct BuiltinStops {
 impl BuiltinStops {
     /// A stop flag that [`stop_all`](Self::stop_all) sets, already set once a shutdown
     /// started.
-    #[cfg_attr(not(feature = "ontology"), allow(dead_code))]
     pub fn register(&self) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut flags = self.flags.lock();
@@ -500,7 +499,6 @@ pub struct AppState {
     pub builtin_stops: BuiltinStops,
     /// the disclosure guard of reports graphs (spec C22 §6), which only authenticated
     /// principals carry
-    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub graphrag_guard: Arc<crate::graphrag::guard::Guard>,
     /// the vector index projections the server keeps (spec U11 §3.3)
     pub projections: crate::projection::Projections,
@@ -1022,25 +1020,6 @@ impl AppState {
         AppStateBuilder::new(data_dir, store_opts, default_timeout)
     }
 
-    /// Start building a standalone [`AppState`] without a data directory.
-    pub fn standalone_builder(
-        store_opts: StoreOptions,
-        default_timeout: std::time::Duration,
-    ) -> AppStateBuilder {
-        AppStateBuilder::standalone(store_opts, default_timeout)
-    }
-
-    /// Install [`McpHooks`] on this [`AppState`] instance only. Non-`None` handlers in
-    /// `hooks` populate or update this instance's hook table without affecting any other
-    /// [`AppState`] in the process, and an earlier partial or empty installation never
-    /// prevents a later call from supplying the remaining handlers.
-    ///
-    /// Prefer injecting hooks at construction time via [`AppStateBuilder::with_mcp_hooks`].
-    pub fn install_mcp_hooks(&self, hooks: McpHooks) {
-        let mut slot = self.mcp_hooks.write();
-        *slot = slot.merge(hooks);
-    }
-
     /// Populate any unset (`None`) slots of this [`AppState`]'s [`McpHooks`] from
     /// `defaults` without overwriting handlers that are already configured. Fast-paths
     /// under a shared read lock when every slot supplied by `defaults` is already set.
@@ -1346,8 +1325,6 @@ impl Limits {
     }
 }
 
-/// The disclosure guard of a catalog's datasets, which finds a dataset's directory
-/// through the catalog.
 impl AppState {
     /// Moves whenever the access policy is reloaded or another change can alter the
     /// rights of more than one credential (spec C22 §6.3). Issuing a credential and
@@ -1379,7 +1356,6 @@ impl AppState {
         true
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         data_dir: &Path,
         store_opts: StoreOptions,
@@ -1526,7 +1502,6 @@ impl AppState {
     /// State without a data directory or registry, for embedded use (`sparkles mcp`):
     /// datasets are only [`attach`](Self::attach)ed, and nothing is ever written besides
     /// the datasets themselves.
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub fn standalone(store_opts: StoreOptions, default_timeout: std::time::Duration) -> AppState {
         let catalog = sparkles::Catalog::memory(store_opts.clone().into());
         AppState {
@@ -2861,12 +2836,6 @@ pub const FINISHED_TASKS_KEPT: usize = 200;
 /// Tasks that may wait for a slot at once; further starts are refused (`503`).
 pub const MAX_QUEUED_TASKS: usize = 1000;
 
-/// Upper bound for background tasks running at once by default (`serve --max-tasks`).
-pub const DEFAULT_MAX_TASKS: usize = 4;
-
-/// Upper bound for clones running at once by default (`serve --max-clones`), within `--max-tasks`.
-pub const DEFAULT_MAX_CLONES: usize = 2;
-
 /// CPU-aware default for `--max-tasks`.
 pub fn default_max_tasks_for(cores: usize) -> usize {
     cores.div_ceil(2).clamp(2, 8)
@@ -3048,7 +3017,6 @@ impl TaskHandle {
     }
 
     /// Set by `DELETE /$/tasks/{id}` (for a cancellable task).
-    #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
@@ -3060,14 +3028,12 @@ impl TaskHandle {
     }
 
     /// The task's typed result (`detail`), visible while it runs and after.
-    #[cfg_attr(not(any(test, feature = "backup")), allow(dead_code))]
     pub fn set_detail(&self, detail: serde_json::Value) {
         self.update(|t| t.detail = Some(detail));
     }
 
     /// `queued` (waiting for a slot) or `running` (see [`task_state`]); the final
     /// state is set when the work returns.
-    #[cfg_attr(not(any(test, feature = "backup")), allow(dead_code))]
     pub fn set_state(&self, state: &str) {
         self.update(|t| t.state = state.to_string());
     }

@@ -9,9 +9,6 @@
 //!   (`admin`). They take `If-Match`, and writes to one kind of one dataset are
 //!   serialized.
 //!
-//! The older routes `PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}` and
-//! `PUT /$/ingest/{ds}/settings` go through [`write`] too.
-//!
 //! The server-wide kinds of §11.3 have the same four methods at
 //! `/$/server/settings/{kind}` (server `admin`), through [`super::server::write`], and
 //! the runtime secrets of §11.2 are at `/$/server/secrets` ([`super::secrets`]).

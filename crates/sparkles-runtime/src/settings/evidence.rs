@@ -375,32 +375,6 @@ impl DriftFence {
     }
 }
 
-/// Check that a complete canonical `target` satisfies every lock of `declared` for `dataset`.
-pub fn check_put_locks(declared: &Declared, dataset: &str, target: &Value) -> ApiResult<()> {
-    let locked = declared.locked(&EVIDENCE, dataset);
-    if locked.is_empty() {
-        return Ok(());
-    }
-    let cur = resolve(
-        &EVIDENCE,
-        declared,
-        dataset,
-        Value::Object(Map::new()),
-        Providers::Unchecked,
-    );
-    let base = normalize_value(&cur.base).unwrap_or(cur.base);
-    let mut refused = Vec::new();
-    for l in &locked {
-        if at(target, l) != at(&base, l) {
-            refused.push(path_string(l));
-        }
-    }
-    if !refused.is_empty() {
-        return Err(locked_error_of(NAME, &refused, &format!("/{dataset}")));
-    }
-    Ok(())
-}
-
 /// Refuse `POST /$/evidence/{ds}/detach` when `enabled` is locked to `true` and `graph`
 /// is required by a locked role or locked policy field of the declared settings.
 /// Detaching a graph that is no longer required by the locked settings stays allowed so
@@ -498,43 +472,6 @@ pub fn check_detach_locks(st: &AppState, ds: &Dataset, graph: &str) -> ApiResult
         return Err(locked_error_of(NAME, &refused, &format!("/{}", ds.name)));
     }
     Ok(())
-}
-
-/// Record complete settings and their sparse runtime layer together.
-/// Must be called while holding the evidence settings and declaration guards.
-pub fn configure_complete(
-    st: &AppState,
-    ds: &Dataset,
-    settings: &Settings,
-    control: &Control,
-) -> ApiResult<SettingsStatus> {
-    let main = main_of(ds);
-    let ds = main.as_deref().unwrap_or(ds);
-    let canonical = settings.canonical(control)?;
-    let declared = st.settings.declared();
-    check_put_locks(&declared, &ds.name, canonical.value())?;
-    let layer = if has_declared(&declared, &ds.name) {
-        let cur = resolve(
-            &EVIDENCE,
-            &declared,
-            &ds.name,
-            Value::Object(Map::new()),
-            Providers::Unchecked,
-        );
-        let base = normalize_value(&cur.base).unwrap_or(cur.base);
-        Some(sparse_patch(
-            diff(&base, canonical.value()).unwrap_or_default(),
-        ))
-    } else {
-        None
-    };
-    Ok(sparkles::evidence::configure_layered(
-        &ds.dataset,
-        settings,
-        layer,
-        None,
-        control,
-    )?)
 }
 
 fn sparse_patch(mut layer: Value) -> Map<String, Value> {

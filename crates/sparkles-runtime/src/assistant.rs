@@ -413,7 +413,6 @@ struct Counts {
     escalations: BTreeMap<(String, String), u64>,
     /// (bucket, outcome) → answers
     outcomes: BTreeMap<(String, String), u64>,
-    /// (provider, model) → (input tokens, output tokens, estimated cost)
     /// (provider, model) → (tokens, estimated cost, budget tokens, each step's rounded
     /// on its own)
     tokens: BTreeMap<(String, String), (crate::models::admission::Usage, f64, u64)>,

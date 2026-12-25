@@ -1340,28 +1340,9 @@ pub fn log_invalid(st: &AppState) {
     }
 }
 
-/// Read the model configuration and the settings file again on SIGHUP, in that order,
-/// since the settings are checked against the providers. Either one that does not load
-/// is logged and the previous one kept; requests in flight keep the configuration they
-/// started with.
-#[cfg(unix)]
-pub fn spawn_reload_on_sighup(st: Arc<AppState>, models: crate::models::ModelArgs) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut hup) = signal(SignalKind::hangup()) else {
-        return;
-    };
-    tokio::spawn(async move {
-        while hup.recv().await.is_some() {
-            let st = st.clone();
-            let models = models.clone();
-            let _ = tokio::task::spawn_blocking(move || reload(&st, &models)).await;
-        }
-    });
-}
-
-/// What SIGHUP does (see [`spawn_reload_on_sighup`]): the model configuration, the
-/// runtime layer of `models`, then the settings file, whose `server.locked` applies to
-/// the models and whose dataset entries are checked against them ([`server::reload`]).
+/// What SIGHUP does: reload the model configuration, the runtime layer of `models`, then
+/// the settings file, whose `server.locked` applies to the models and whose dataset
+/// entries are checked against them ([`server::reload`]).
 pub fn reload(st: &AppState, models: &crate::models::ModelArgs) {
     server::reload(st, models);
     log_invalid(st);

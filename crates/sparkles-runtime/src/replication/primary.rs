@@ -1372,7 +1372,6 @@ fn replication_manifest_tracks_packed_capture() {
             #[cfg(unix)]
             "runs",
         ];
-        assert_eq!(profiles.contains(&"runs"), cfg!(unix));
         for profile in profiles {
             assert!(
                 std::process::Command::new(std::env::current_exe().unwrap())

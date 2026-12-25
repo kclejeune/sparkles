@@ -553,7 +553,6 @@ impl sparkles::evidence::AuthorityFence for CallerFence {
         {
             return Ok(Box::new((hold, declared)));
         }
-        let _ = (&self.st, &self.p);
         Ok(Box::new(declared))
     }
 }

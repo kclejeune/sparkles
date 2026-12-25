@@ -241,12 +241,6 @@ pub struct ServeAdditions {
     pub reason: Vec<(String, convert::Reasoning, Option<PathBuf>)>,
 }
 
-/// `serve --fuseki-config PATH`: convert, refuse what is unsupported, and write the
-/// settings files under `<data>/fuseki`.
-pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAdditions> {
-    prepare_serve(path, data_dir, own_auth)?.install()
-}
-
 /// Conversion has no output side effects until the deployment is accepted.
 pub struct Prepared {
     pub additions: ServeAdditions,

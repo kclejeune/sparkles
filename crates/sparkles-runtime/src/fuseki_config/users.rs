@@ -143,8 +143,6 @@ pub fn parse_shiro(text: &str) -> UserFile {
                     } else if obj == "securityManager" && prop == "realms" {
                         f.main_unsupported
                             .push(format!("securityManager.realms = {v}"));
-                    } else if objects.iter().any(|(n, c)| n == obj && is_foreign_realm(c)) {
-                        // the properties of a realm already reported
                     }
                 } else {
                     if is_foreign_realm(&v) {

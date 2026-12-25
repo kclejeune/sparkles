@@ -2,9 +2,6 @@
 //! Fuseki's `graph=default|union|<iri>` parameter with or without the materialized
 //! inferences, the result limit, and the thread pool validations run in.
 
-// (used by the SHACL and ShEx endpoints and commands)
-#![cfg_attr(not(any(feature = "shacl", feature = "shex")), allow(dead_code))]
-
 use anyhow::{Context, Result};
 use sparkles::sparql::ctx::{DEFAULT_GRAPH_IRI, UNION_GRAPH_IRI};
 use sparkles::store::Snapshot;

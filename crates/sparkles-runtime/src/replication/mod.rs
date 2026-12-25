@@ -89,10 +89,6 @@ impl FollowerState {
         matches!(self, FollowerState::Diverged(_))
     }
 
-    pub fn is_healthy_state(&self) -> bool {
-        matches!(self, FollowerState::Following | FollowerState::CatchingUp)
-    }
-
     pub fn detail(&self) -> Option<&str> {
         match self {
             FollowerState::Stalled(m) | FollowerState::Diverged(m) => Some(m.as_str()),
@@ -623,11 +619,6 @@ pub struct DatasetMetrics {
 }
 
 impl ReplicationMetrics {
-    pub fn dataset(&self, ds: &str) -> Arc<DatasetMetricsSnapshot> {
-        let _ = ds;
-        Arc::new(DatasetMetricsSnapshot)
-    }
-
     /// Resolve (or insert) the per-label atomic metrics handle at recording time so
     /// counters are bucketed into the active label (named slot or `$other`) without
     /// acquiring `per_dataset` locks across epoch fences.
@@ -727,8 +718,6 @@ impl ReplicationMetrics {
         f();
     }
 }
-
-pub struct DatasetMetricsSnapshot;
 
 /// Readiness view for one dataset, consumed by `/$/ready` and `/$/ready/{ds}`.
 #[derive(Clone, Debug, Serialize)]

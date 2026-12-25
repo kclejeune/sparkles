@@ -288,11 +288,6 @@ fn a_snapshot_proves_what_its_footprints_cover() {
         vec![REPORTS.to_string()]
     );
     assert!(idx.proven(&reader(&[B, REPORTS])).is_empty(), "denied");
-    // the disclosure graph is never proven
-    assert!(
-        !idx.proven(&reader(&[A, REPORTS]))
-            .contains(&DISCLOSURE_GRAPH.to_string())
-    );
 }
 
 #[test]

@@ -1585,34 +1585,6 @@ pub fn client_warnings(
     }
     w
 }
-/// Re-read the configuration on SIGHUP; a bad file keeps the running configuration.
-#[cfg(unix)]
-pub fn spawn_reload_on_sighup(rl: Arc<RateLimiter>, sources: Sources) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut hup) = signal(SignalKind::hangup()) else {
-        return;
-    };
-    tokio::spawn(async move {
-        while hup.recv().await.is_some() {
-            let s = sources.clone();
-            let loaded = tokio::task::spawn_blocking(move || s.load()).await;
-            match loaded {
-                Ok(Ok(cfg)) => match rl.reload(&cfg.unwrap_or_default()) {
-                    Ok(()) => tracing::info!(target: "sparkles::ratelimit", "rate limits reloaded"),
-                    Err(e) => {
-                        tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e}")
-                    }
-                },
-                Ok(Err(e)) => {
-                    tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e:#}")
-                }
-                Err(e) => {
-                    tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e}")
-                }
-            }
-        }
-    });
-}
 
 /// Sweep idle client state every `every` (on the current tokio runtime).
 pub fn spawn_sweeper(rl: Arc<RateLimiter>, every: Duration) {
