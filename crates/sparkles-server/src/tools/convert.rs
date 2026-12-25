@@ -784,8 +784,7 @@ pub fn run(a: ConvertArgs) -> Result<()> {
                     .filter_map(|i| i.path.as_deref())
                     .chain(r.csv.mapping.as_deref())
                     .chain(r.csv.template.as_deref())
-                    .chain(a.jsonld.context.as_deref())
-                    .chain(a.jsonld.frame.as_deref());
+                    .chain(a.jsonld.files());
                 let o = OutFile::create(f, inputs)?;
                 let file = o.file()?;
                 staged = Some(o);
@@ -1008,7 +1007,14 @@ fn convert_to_file(
     }
     let parent = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let staged = OutFile::create(target, input.path.as_deref())?;
+    let read = input
+        .path
+        .as_deref()
+        .into_iter()
+        .chain(a.mapping.as_deref())
+        .chain(a.template.as_deref())
+        .chain(a.jsonld.files());
+    let staged = OutFile::create(target, read)?;
     let w = codec.writer(
         std::io::BufWriter::with_capacity(1 << 16, staged.file()?),
         None,
@@ -1151,6 +1157,9 @@ fn convert_one(
     }
     let reader = input.reader(r.compression)?;
     let mut parser = input.parser(r.lenient)?.for_reader(reader);
+    if let Some(plan) = &r.jsonld {
+        parser = plan.with_contexts(parser);
+    }
     let mut checker = r.check.then(|| TermChecker::new(WARNINGS_SHOWN));
     let mut n = 0u64;
     let mut errors = Vec::new();

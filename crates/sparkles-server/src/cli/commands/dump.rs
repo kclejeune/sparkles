@@ -191,7 +191,7 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
     let staged = match &a.out {
         Some(p) => Some(crate::tools::out_file::OutFile::create(
             p,
-            a.loc.as_deref(),
+            a.loc.as_deref().into_iter().chain(a.jsonld.files()),
         )?),
         None => None,
     };

@@ -1848,7 +1848,8 @@ file and can be repeated, and a document that names any other remote context is 
 
 `convert` transforms a single JSON-LD input as a document, without converting it to RDF.
 Several inputs, another input syntax, `--merge`, `--check` and `--lenient` go through RDF,
-where a JSON-LD document loses data that has no RDF meaning. `--count`, `--sink` and
+where a JSON-LD document loses data that has no RDF meaning. The registered contexts apply
+there too. `--count`, `--sink` and
 `--validate` cannot be combined with `--jsonld-mode`.
 
 The forms are built in memory, up to an estimated 4 GiB, while plain JSON-LD output

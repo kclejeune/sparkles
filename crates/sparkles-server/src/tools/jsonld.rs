@@ -3,10 +3,11 @@
 
 use anyhow::{Context, Result, bail};
 use oxrdf::Quad;
-use oxrdfio::{RdfFormat, RdfParser};
+use oxrdfio::{LoadedDocument, RdfFormat, RdfParser, ReaderQuadParser};
 use serde_json::Value;
 use sparkles::jsonld::{self, Form, JsonLdError, MapLoader, Options};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,6 +71,22 @@ impl JsonLdArgs {
     }
 }
 
+impl JsonLdArgs {
+    /// The files that the options read, which an output may not replace.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.context
+            .iter()
+            .chain(&self.frame)
+            .map(PathBuf::as_path)
+            // an entry without a file is refused where the options are read
+            .chain(
+                self.jsonld_context
+                    .iter()
+                    .filter_map(|entry| Some(Path::new(entry.rsplit_once('=')?.1))),
+            )
+    }
+}
+
 /// The documents of `--jsonld-context IRI=FILE` options.
 pub fn local_documents(entries: &[String]) -> Result<MapLoader> {
     let mut loader = MapLoader::new();
@@ -97,6 +114,22 @@ pub struct JsonLd {
 }
 
 impl JsonLd {
+    /// Let a parser of RDF read the registered contexts, which matters for JSON-LD only.
+    pub fn with_contexts<R: Read>(&self, parser: ReaderQuadParser<R>) -> ReaderQuadParser<R> {
+        let loader = AssertUnwindSafe(self.options.loader.clone());
+        parser.with_document_loader(move |iri| {
+            let loader = &loader;
+            let loaded = loader.load(iri)?;
+            Ok(LoadedDocument {
+                url: loaded.document_url,
+                content: serde_json::to_vec(&*loaded.document)?,
+                format: RdfFormat::JsonLd {
+                    profile: Default::default(),
+                },
+            })
+        })
+    }
+
     /// Write a JSON-LD document in the form.
     pub fn document(&self, input: &Value, base: Option<&str>) -> Result<Value, JsonLdError> {
         let own;
@@ -279,9 +312,22 @@ mod tests {
         let file = dir.path().join("c.jsonld");
         std::fs::write(&file, r#"{"@context": {"name": "http://e/name"}}"#).unwrap();
         let entry = format!("http://e/c?v=1={}", file.display());
-        let plan = plan(&["--jsonld-mode", "expand", "--jsonld-context", &entry])
-            .unwrap()
-            .unwrap();
+        let args = ["--jsonld-mode", "expand", "--jsonld-context", &entry];
+        let cli = Cli::try_parse_from(["x"].iter().chain(&args)).unwrap();
+        assert_eq!(cli.jsonld.files().collect::<Vec<_>>(), [file.as_path()]);
+        let plan = plan(&args).unwrap().unwrap();
+        // the same for a parser of RDF
+        let parse = |context: &str| {
+            let text = format!(r#"{{"@context": "{context}", "@id": "http://e/a", "name": "A"}}"#);
+            let format = RdfFormat::JsonLd {
+                profile: Default::default(),
+            };
+            plan.with_contexts(RdfParser::from_format(format).for_reader(text.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|quads| quads.len())
+        };
+        assert_eq!(parse("http://e/c?v=1").unwrap(), 1);
+        assert!(parse("http://e/other").is_err());
         assert_eq!(
             plan.document(&json!({"@context": "http://e/c?v=1", "name": "A"}), None)
                 .unwrap(),

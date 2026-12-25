@@ -172,6 +172,40 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
         }])
     );
 
+    // also where the document goes through RDF
+    for more in [&["--merge"][..], &["--check"], &["--lenient"], &["lib.ttl"]] {
+        let args = [&expand[..], &registered[..], more].concat();
+        let text = json(&args).to_string();
+        assert!(
+            text.contains(r#""http://example.org/title":[{"@value":"Emma"}]"#),
+            "{text}"
+        );
+    }
+
+    // no file that the forms read is replaced
+    let context = std::fs::read(dir.join("context.jsonld")).unwrap();
+    std::fs::create_dir(dir.join("in")).unwrap();
+    std::fs::copy(dir.join("doc.jsonld"), dir.join("in/context.jsonld")).unwrap();
+    for output in [
+        &["doc.jsonld", "-o", "context.jsonld"][..],
+        &["in/context.jsonld", "--out-dir", ".", "--overwrite"],
+    ] {
+        let args = [
+            &["convert", "--jsonld-mode", "expand"][..],
+            &registered[..],
+            output,
+        ]
+        .concat();
+        let o = run(dir, &args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(
+            err(&o).contains("context.jsonld is the input"),
+            "{}",
+            err(&o)
+        );
+        assert_eq!(std::fs::read(dir.join("context.jsonld")).unwrap(), context);
+    }
+
     // another output syntax does not fit
     let o = run(
         dir,
@@ -194,6 +228,12 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     let o = run(dir, &["load", "--loc", "db", "lib.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(json(&with(&["dump", "--loc", "db"], &frame)), framed);
+    let o = run(
+        dir,
+        &with(&["dump", "--loc", "db", "--out", "frame.jsonld"], &frame),
+    );
+    assert!(!o.status.success());
+    assert!(err(&o).contains("frame.jsonld is the input"), "{}", err(&o));
     let construct = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
     assert_eq!(
         json(&with(&["query", "--loc", "db", construct], &frame)),
