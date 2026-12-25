@@ -6,12 +6,12 @@ use sparkles::replication::{Role, boottime_ms};
 use sparkles::store::StoreOptions;
 use sparkles_runtime::obs::Phase;
 use sparkles_runtime::replication::cli::{offline_promote, offline_status};
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "auth", feature = "tls"))]
 use sparkles_runtime::replication::config::StaticPeer;
 use sparkles_runtime::replication::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig};
 use sparkles_runtime::replication::{FollowerState, ReplicationManager, SPARKLES_REPLICATION};
 use sparkles_runtime::state::{AppState, DbType};
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "auth", feature = "tls"))]
 use sparkles_runtime::transport;
 use std::path::Path;
 use std::sync::Arc;
