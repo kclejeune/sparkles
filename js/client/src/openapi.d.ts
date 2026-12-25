@@ -7097,6 +7097,11 @@ export interface components {
              * @enum {string}
              */
             inferences: "copy" | "drop";
+            /**
+             * @description Copy the job records under new ids, with unfinished work paused, or start with an empty ledger (default). `copy` needs every graph of the head of the main branch.
+             * @enum {string}
+             */
+            jobs?: "copy" | "drop";
             name: string;
             remote?: {
                 at?: string;
@@ -20114,6 +20119,8 @@ export interface operations {
                 name?: string;
                 /** @description Copy the inferred graph (default) or drop it. */
                 inferences?: "copy" | "drop";
+                /** @description Copy the job records with their unfinished work paused, or start with an empty ledger (default). */
+                jobs?: "copy" | "drop";
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
             };

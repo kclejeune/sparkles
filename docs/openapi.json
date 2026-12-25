@@ -7092,6 +7092,14 @@
             ],
             "type": "string"
           },
+          "jobs": {
+            "description": "Copy the job records under new ids, with unfinished work paused, or start with an empty ledger (default). `copy` needs every graph of the head of the main branch.",
+            "enum": [
+              "copy",
+              "drop"
+            ],
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -45990,6 +45998,18 @@
             "description": "Copy the inferred graph (default) or drop it.",
             "in": "query",
             "name": "inferences",
+            "schema": {
+              "enum": [
+                "copy",
+                "drop"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Copy the job records with their unfinished work paused, or start with an empty ledger (default).",
+            "in": "query",
+            "name": "jobs",
             "schema": {
               "enum": [
                 "copy",

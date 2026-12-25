@@ -350,6 +350,90 @@ async fn the_recovery_route_resumes_only_paused_restored_work() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// A clone copies the job records only when asked, and its recovery route releases them
+/// (spec C26 §7.3).
+#[tokio::test]
+async fn a_clone_copies_job_records_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(state.clone());
+    let (s, j, _) = call(&app, "PUT", "/$/jobs/d/settings", None, Some(settings())).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let body = json!({"definition": "collect", "idempotencyKey": "k1", "payload": {}});
+    let (s, j, _) = call(&app, "POST", "/$/jobs/d", None, Some(body.clone())).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    let run = j["run"].as_str().unwrap().to_string();
+
+    let head = format!("commit:{}", state.get("d").unwrap().store.head_commit().seq);
+    for refused in [
+        json!({"name": "x", "jobs": "maybe"}),
+        json!({"name": "x", "jobs": "copy", "at": head}),
+        json!({"name": "x", "jobs": "copy", "graphs": ["default"]}),
+        json!({"name": "x", "jobs": "copy", "remote": {"url": "http://localhost/d"}}),
+    ] {
+        let (s, j, _) = call(&app, "POST", "/$/datasets/d/clone", None, Some(refused)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+    }
+
+    let detail = |name: &'static str, body: J| {
+        let app = app.clone();
+        async move {
+            let (s, j, _) = call(&app, "POST", "/$/datasets/d/clone", None, Some(body)).await;
+            assert_eq!(s, StatusCode::ACCEPTED, "{name}: {j}");
+            let task = format!("/$/tasks/{}", j["id"].as_str().unwrap());
+            for _ in 0..3000 {
+                let (_, j, _) = call(&app, "GET", &task, None, None).await;
+                match j["state"].as_str() {
+                    Some("done") => return j["detail"].clone(),
+                    Some("failed" | "cancelled") => panic!("{name}: {j}"),
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+            panic!("the clone {name} did not finish")
+        }
+    };
+    let plain = detail("plain", json!({"name": "plain"})).await;
+    assert!(plain.get("jobs").is_none(), "{plain}");
+    for (name, body) in [
+        ("disk", json!({"name": "disk", "jobs": "copy"})),
+        (
+            "memory",
+            json!({"name": "memory", "type": "mem", "jobs": "copy"}),
+        ),
+    ] {
+        let copied = detail(name, body).await;
+        assert_eq!(
+            copied["jobs"],
+            json!({"runs": 1, "paused": 1, "deliveries": 0, "schedules": 0, "skipped": 0})
+        );
+    }
+
+    // the repeated key finds the copied run, which waits for the recovery route
+    let (s, j, _) = call(&app, "POST", "/$/jobs/disk", None, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(
+        (&j["replayed"], &j["state"]),
+        (&json!(true), &json!("paused"))
+    );
+    let copied = j["run"].as_str().unwrap().to_string();
+    assert_ne!(copied, run);
+    let recover = "/$/jobs/disk/recover";
+    let (s, j, _) = call(
+        &app,
+        "POST",
+        recover,
+        None,
+        Some(json!({"resume": [copied]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["resumed"], json!([copied]));
+    assert_eq!(j["recovery"]["ended"], true);
+}
+
 #[tokio::test]
 async fn manages_recurring_jobs_and_redacts_outbox_over_http() {
     let dir = tempfile::tempdir().unwrap();

@@ -60,6 +60,10 @@ pub enum DatasetCmd {
         at: Option<String>,
         #[arg(long, default_value = "copy", value_parser = ["copy", "drop"])]
         inferences: String,
+        /// `copy` the job records under new ids, with unfinished work paused, or `drop`
+        /// them
+        #[arg(long, default_value = "drop", value_parser = ["copy", "drop"])]
+        jobs: String,
     },
 }
 impl DatasetCmd {
@@ -165,6 +169,7 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
                 name,
                 at,
                 inferences,
+                jobs,
                 ..
             } => {
                 let request = CloneRequest {
@@ -172,6 +177,7 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
                         at: at.as_deref().map(str::parse).transpose()?,
                         inferences: sparkles::cloning::Inferences::parse(inferences)
                             .context("inferences")?,
+                        jobs: sparkles::cloning::JobRecords::parse(jobs).context("jobs")?,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -278,6 +284,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             name,
             at,
             inferences,
+            jobs,
             ..
         } => {
             valid(source)?;
@@ -285,7 +292,7 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
             (
                 Method::POST,
                 format!("/$/datasets/{source}/clone"),
-                Some(json!({"name": name, "at": at, "inferences": inferences})),
+                Some(json!({"name": name, "at": at, "inferences": inferences, "jobs": jobs})),
                 Some(source.as_str()),
             )
         }

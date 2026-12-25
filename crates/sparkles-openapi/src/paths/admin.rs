@@ -268,6 +268,7 @@ pub(super) fn datasets(p: &mut Paths) {
             .see("clone")
             .q_str("name", "The new dataset's name.")
             .q_enum("inferences", &["copy", "drop"], "Copy the inferred graph (default) or drop it.")
+            .q_enum("jobs", &["copy", "drop"], "Copy the job records with their unfinished work paused, or start with an empty ledger (default).")
             .param("at")
             .body(false, "The clone's parameters.", media_content([
                 ("application/json", sref("CloneRequest")),

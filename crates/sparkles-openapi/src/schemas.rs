@@ -262,6 +262,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "remote": obj_schema! { *"url": string(), "branch": string(), "at": string(), "credential": string() },
         *"name": string(),
         "inferences": string_enum(&["copy", "drop"]).default_val("copy"),
+        "jobs": string_enum(&["copy", "drop"]).desc("Copy the job records under new ids, with unfinished work paused, or start with an empty ledger (default). `copy` needs every graph of the head of the main branch."),
         "at": string() => "A point-in-time selector.",
     }};
     put_obj! { put, "Task" => {

@@ -198,7 +198,7 @@ A remote load prints no progress. Its server lists the load as a
 | `log` | List commit metadata. | `--loc PATH`, `--branch`, `--limit 20`, `--at`, `--format text\|json`. | Read-only; safe beside live server. |
 | `diff` | Quads added/removed between revisions (`N`, `commit:N`, `time:...`, `snapshot:NAME`, `head`). | `--loc PATH`, `FROM [TO]`, `--branch`, `--format diff\|json\|count\|patch\|patch-binary`. | Local lock. |
 | `history` | Query change log across a commit range. | `--loc PATH`, `--from`, `--to`, `--op add\|remove`, `--limit 100`. | Local lock. |
-| `clone` | Copy database with a fresh identity. | `--loc`, `--to DIR`, `--branch`, `--mode auto\|link\|rebuild`, `--inferences copy\|drop`. | Local lock on source. |
+| `clone` | Copy database with a fresh identity. | `--loc`, `--to DIR`, `--branch`, `--mode auto\|link\|rebuild`, `--inferences copy\|drop`, `--jobs copy\|drop` (`drop`). | Local lock on source. |
 | `git` | `export`, `import`, `write-tree`, `verify` Git trees. | `--loc PATH` (or `--dir PATH` for `verify`). | Local lock; read-only on `verify`. |
 | `backup` | N-Quads dumps (`--loc --out`) or repo backups (`create`, `list`, `show`, `restore`, `verify`, `delete`). | `--backup-config FILE` (`SPARKLES_BACKUP_CONFIG`), `--compress zstd`. | Local lock and repo lock. |
 | `repo` | Administer backup repos (`add`, `key`, `list`, `show`, `test`, `verify`, `remove`, `gc`, `locks`). | `--backup-config FILE` (`SPARKLES_BACKUP_CONFIG`). | Repo lock on mutating ops. |

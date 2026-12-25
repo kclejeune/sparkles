@@ -17,7 +17,7 @@ pub struct CloneArgs {
     )]
     pub loc: Option<PathBuf>,
     /// Read a complete Sparkles archive instead of opening a local store.
-    #[arg(long, conflicts_with_all = ["at", "graphs", "inferences", "mode"])]
+    #[arg(long, conflicts_with_all = ["at", "graphs", "inferences", "mode", "jobs"])]
     pub from_archive: Option<PathBuf>,
     /// Destination directory (must not exist, or be empty)
     #[arg(long)]
@@ -37,6 +37,10 @@ pub struct CloneArgs {
     /// always rebuilds
     #[arg(long, default_value = "auto")]
     pub mode: String,
+    /// `copy` the job records under new ids, with unfinished work paused, or `drop` them;
+    /// `copy` needs every graph of the head
+    #[arg(long, default_value = "drop")]
+    pub jobs: String,
 }
 
 pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
@@ -48,6 +52,7 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         at,
         graphs,
         mode,
+        jobs,
     } = args;
     if let Some(path) = from_archive {
         if branch::explicit_branch().is_some() {
@@ -70,6 +75,8 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         .with_context(|| format!("--inferences must be copy or drop, not '{inferences}'"))?;
     let mode = sparkles::store::CloneMode::parse(&mode)
         .with_context(|| format!("--mode must be auto, link or rebuild, not '{mode}'"))?;
+    let jobs = clone::JobRecords::parse(&jobs)
+        .with_context(|| format!("--jobs must be copy or drop, not '{jobs}'"))?;
     if let Some(g) = graphs.iter().find(|g| !clone::valid_graph_name(g)) {
         bail!("--graph '{g}' is not default, an absolute IRI or an IRI pattern");
     }
@@ -78,6 +85,7 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         graphs: (!graphs.is_empty()).then_some(graphs),
         mode,
         at,
+        jobs,
         ..Default::default()
     };
     if !loc.join("CURRENT").exists() {
@@ -100,6 +108,12 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         r.method.name(),
         t.elapsed().as_secs_f64()
     );
+    if let Some(jobs) = r.jobs {
+        eprintln!(
+            "copied {} job runs ({} paused), {} deliveries and {} recurring jobs; {} analysis runs were left out",
+            jobs.runs, jobs.paused, jobs.deliveries, jobs.schedules, jobs.skipped
+        );
+    }
     Ok(())
 }
 

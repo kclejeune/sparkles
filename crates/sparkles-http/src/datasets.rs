@@ -544,6 +544,7 @@ pub(super) async fn clone_dataset(
     }
     if content_type(&headers) == sparkles::cloning::ARCHIVE_MEDIA_TYPE {
         let params = Params::from_query(&uri);
+        refuse_archived_jobs(params.get("jobs"))?;
         return transfer(
             st,
             source,
@@ -559,6 +560,7 @@ pub(super) async fn clone_dataset(
         && let Ok(v) = serde_json::from_slice::<J>(&body)
         && let Some(remote) = v.get("remote")
     {
+        refuse_archived_jobs(v["jobs"].as_str())?;
         let remote = serde_json::from_value(remote.clone())
             .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid remote: {e}")))?;
         return transfer(
@@ -579,6 +581,17 @@ pub(super) async fn clone_dataset(
     result
 }
 
+/// Refuse an archive transfer that asks for job records, which no archive carries.
+fn refuse_archived_jobs(jobs: Option<&str>) -> ApiResult<()> {
+    match jobs {
+        None | Some("drop") => Ok(()),
+        Some(_) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "an archive carries no job records, so jobs must be drop",
+        )),
+    }
+}
+
 async fn clone_dataset_inner(
     st: Arc<AppState>,
     source: String,
@@ -593,7 +606,7 @@ async fn clone_dataset_inner(
     }
     let src = dataset(&st, &source)?;
     let mut params = Params::from_query(&uri);
-    let (name, inferences, kind, mode, graphs) =
+    let (name, inferences, jobs, kind, mode, graphs) =
         if content_type(&headers) == "application/json" && !body.is_empty() {
             let v: J = serde_json::from_slice(&body)
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -624,6 +637,7 @@ async fn clone_dataset_inner(
             (
                 get("name"),
                 get("inferences"),
+                get("jobs"),
                 get("type"),
                 get("mode"),
                 graphs,
@@ -634,6 +648,7 @@ async fn clone_dataset_inner(
             (
                 get("name"),
                 get("inferences"),
+                get("jobs"),
                 get("type"),
                 get("mode"),
                 params.all("graph"),
@@ -676,6 +691,21 @@ async fn clone_dataset_inner(
             )
         })?,
     };
+    let jobs = match jobs.as_deref() {
+        None => sparkles_runtime::clone::JobRecords::Drop,
+        Some(j) => sparkles_runtime::clone::JobRecords::parse(j).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("jobs must be copy or drop, not '{j}'"),
+            )
+        })?,
+    };
+    // The records carry the payloads and principals of every submitter, which only an
+    // administrator of the source inspects.
+    if jobs == sparkles_runtime::clone::JobRecords::Copy && !p.can(&source, Level::Admin) {
+        let msg = format!("copying the job records needs admin access to /{source}");
+        return Ok(sparkles_runtime::auth::forbidden(&p, &msg));
+    }
     let mode = match mode.as_deref() {
         None => sparkles::store::CloneMode::Auto,
         Some(m) => sparkles::store::CloneMode::parse(m).ok_or_else(|| {
@@ -713,8 +743,9 @@ async fn clone_dataset_inner(
         graphs: (!graphs.is_empty()).then_some(graphs),
         mode,
         at,
-        jobs: Default::default(),
+        jobs,
     };
+    spec.check_jobs(&src.store)?;
     task_start_check(&st, None, &source)?;
     let id = st.next_task_id();
     let reservation = st
@@ -748,7 +779,7 @@ async fn clone_dataset_inner(
         audit.completed(created.dataset_id(), &src.name, &rep);
         drop(created);
         h.set_cancellable(false);
-        h.set_detail(json!({
+        let mut detail = json!({
             "method": rep.method.name(),
             "rebuildReason": rep.rebuild_reason,
             "type": if in_memory { "mem" } else { "persistent" },
@@ -756,7 +787,11 @@ async fn clone_dataset_inner(
             "graphs": rep.graphs,
             "bytes": rep.bytes,
             "millis": rep.millis,
-        }));
+        });
+        if let Some(jobs) = rep.jobs {
+            detail["jobs"] = json!(jobs);
+        }
+        h.set_detail(detail);
         Ok(format!(
             "cloned /{} at commit {} ({} quads) into /{target}",
             src.name, rep.forked_from.seq, rep.quads
