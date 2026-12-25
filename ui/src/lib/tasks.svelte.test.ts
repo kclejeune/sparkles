@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as api from './api';
-import { followTasks, taskFeed } from './tasks.svelte';
+import { followLoad, followTasks, taskFeed } from './tasks.svelte';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -70,4 +70,50 @@ it('does not take the tasks of a failed or stopped feed as newly finished', asyn
   }
   // the list ages once nobody polls it
   expect(taskFeed.loaded).toBe(false);
+});
+
+it('follows the load of one request once the server lists it', async () => {
+  vi.useFakeTimers();
+  const load = (requestId: string, state: api.Task['state'], progress: number) =>
+    ({
+      id: requestId,
+      dataset: 'ds',
+      kind: 'load',
+      state,
+      progress,
+      detail: { requestId },
+    }) as api.Task;
+  const list = vi
+    .spyOn(api, 'listTasks')
+    .mockResolvedValueOnce([load('other', 'running', 0.9)])
+    .mockResolvedValueOnce([task('ds', 'running'), load('mine', 'running', 0.2)])
+    .mockResolvedValueOnce([load('mine', 'running', 0.6)])
+    .mockResolvedValue([load('mine', 'done', 1)]);
+  const seen: (number | undefined)[] = [];
+  const stop = followLoad('mine', (t) => seen.push(t.progress));
+  try {
+    await vi.advanceTimersByTimeAsync(900);
+    expect(list).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(seen).toEqual([]);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(seen).toEqual([0.2, 0.6]);
+  } finally {
+    stop();
+  }
+  const calls = list.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(list).toHaveBeenCalledTimes(calls);
+  vi.useRealTimers();
+});
+
+it('makes no request for a load that ends before it could be listed', async () => {
+  vi.useFakeTimers();
+  const list = vi.spyOn(api, 'listTasks').mockResolvedValue([]);
+  const stop = followLoad('mine', () => {});
+  await vi.advanceTimersByTimeAsync(500);
+  stop();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(list).not.toHaveBeenCalled();
+  vi.useRealTimers();
 });

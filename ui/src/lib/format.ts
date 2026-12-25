@@ -52,6 +52,12 @@ export function fmtDuration(seconds: number): string {
   return `${sec}s`;
 }
 
+/** A predicted remaining time, such as `~14s remaining`, or `''` when there is none. */
+export function fmtRemaining(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '';
+  return `~${fmtDuration(Math.max(1, Math.ceil(ms / 1000)))} remaining`;
+}
+
 export function fmtTime(iso: string | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);

@@ -4,6 +4,7 @@ import {
   fmtCompact,
   fmtCount,
   fmtDuration,
+  fmtRemaining,
   fmtInt,
   fmtMs,
   fmtRelative,
@@ -37,6 +38,15 @@ describe('number formatting', () => {
     expect(fmtMs(12.34)).toBe('12.3 ms');
     expect(fmtMs(1234)).toBe('1234 ms');
     expect(fmtMs(12_345)).toBe('12.3 s');
+  });
+
+  it('fmtRemaining rounds up and is empty without an estimate', () => {
+    expect(fmtRemaining(14_000)).toBe('~14s remaining');
+    expect(fmtRemaining(13_001)).toBe('~14s remaining');
+    expect(fmtRemaining(125_000)).toBe('~2m 5s remaining');
+    expect(fmtRemaining(3_780_000)).toBe('~1h 3m remaining');
+    expect(fmtRemaining(0)).toBe('~1s remaining');
+    for (const none of [undefined, null, NaN, Infinity, -1]) expect(fmtRemaining(none)).toBe('');
   });
 
   it('fmtDuration and fmtRelative', () => {

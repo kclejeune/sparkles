@@ -3,9 +3,10 @@
 // which needs a `base` IRI and may take a `key` column, or with a CSVW metadata part named
 // `mapping` or a CONSTRUCT template part named `template` (API.md, "CSV and TSV uploads").
 
-import type { BranchList, Receipt, UploadProgress } from './api';
+import type { BranchList, Receipt, Task, UploadProgress } from './api';
 import { MAIN, splitTarget, validBranchName } from './branches';
 import type { Whoami } from './auth';
+import { fmtRemaining } from './format';
 import { hasReceiptFields } from './reviewed-revision';
 
 export type UploadRevision = Readonly<{
@@ -207,12 +208,33 @@ export function snapshotUpload(
 
 export type UploadStage =
   | { kind: 'indeterminate' | 'waiting' }
-  | { kind: 'sending'; percent: number };
+  | { kind: 'sending'; percent: number }
+  | { kind: 'loading'; percent: number; detail: string };
 
 export function uploadStage({ loaded, total }: UploadProgress): UploadStage {
   if (total <= 0) return { kind: 'indeterminate' };
   if (loaded >= total) return { kind: 'waiting' };
   return { kind: 'sending', percent: Math.floor((100 * loaded) / total) };
+}
+
+/** The stage of an upload whose load the server lists as the running task `t`. */
+export function loadStage(
+  t: Pick<Task, 'progress' | 'message' | 'phase' | 'estimatedRemainingMs'>,
+): UploadStage {
+  return {
+    kind: 'loading',
+    percent: Math.floor(100 * Math.min(1, Math.max(0, t.progress ?? 0))),
+    detail: [t.message ?? t.phase, fmtRemaining(t.estimatedRemainingMs)]
+      .filter(Boolean)
+      .join(' · '),
+  };
+}
+
+/** An id for the `X-Request-Id` header. `randomUUID` is missing on a plain http origin. */
+export function newRequestId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
 }
 
 /** File extensions the upload's file picker offers. */

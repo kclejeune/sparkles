@@ -8,7 +8,10 @@ import { receiptSummary } from './commits';
 import { hasReceiptFields } from './reviewed-revision';
 import { fmtCount } from './format';
 import { loadRaw, saveRaw } from './storage';
+import { followLoad } from './tasks.svelte';
 import {
+  loadStage,
+  newRequestId,
   partialUpload,
   queueFiles,
   selectedForUpload,
@@ -227,18 +230,25 @@ class UploadDrafts {
     draft.retryAcknowledged = false;
     draft.controller = controller;
     draft.dragging = false;
+    const requestId = newRequestId();
+    const unfollow = followLoad(requestId, (task) => {
+      if (current() && !controller.signal.aborted) draft.stage = loadStage(task);
+    });
     try {
       const res = await api.upload(batch.target, batch.files, {
         revision: batch.destination,
         graph: batch.graph,
         tables: batch.tables,
+        requestId,
         onProgress: (progress) => {
-          if (current() && !controller.signal.aborted && draft.stage?.kind !== 'waiting') {
+          const sending = draft.stage?.kind === 'indeterminate' || draft.stage?.kind === 'sending';
+          if (current() && !controller.signal.aborted && sending) {
             draft.stage = uploadStage(progress);
           }
         },
         onUploadComplete: () => {
-          if (current() && !controller.signal.aborted) draft.stage = { kind: 'waiting' };
+          if (current() && !controller.signal.aborted && draft.stage?.kind !== 'loading')
+            draft.stage = { kind: 'waiting' };
         },
         signal: controller.signal,
       });
@@ -312,6 +322,7 @@ class UploadDrafts {
         : api.errorMessage(e);
       draft.outcome = rejected ? { kind: 'rejected', message } : unknown(message);
     } finally {
+      unfollow();
       if (current()) {
         draft.stage = null;
         draft.controller = null;

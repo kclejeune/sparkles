@@ -369,6 +369,10 @@ export type Task = {
   finishedAt?: string;
   message?: string;
   progress?: number;
+  /** The step a running load is in, such as `parsing` or `indexing`. */
+  phase?: string;
+  /** The predicted time to the end of a running load, absent while there is none. */
+  estimatedRemainingMs?: number;
   /** `DELETE /$/tasks/{id}` may stop it; absent on servers that predate cancellation. */
   cancellable?: boolean;
   /** The typed result of a finished task (a backup summary, verify or GC report, policy run). */
@@ -2016,7 +2020,10 @@ async function reviewedWrite(
   ds: string,
   revision: UploadRevision,
   url: string,
-  init: { method: 'POST' | 'PUT'; body: FormData | File; signal?: AbortSignal },
+  {
+    requestId,
+    ...init
+  }: { method: 'POST' | 'PUT'; body: FormData | File; signal?: AbortSignal; requestId?: string },
 ): Promise<UploadResult> {
   if (!revision.supported) throw new Error('Conditional uploads are unavailable.');
   const csrf = await csrfFor(init.method);
@@ -2027,6 +2034,7 @@ async function reviewedWrite(
     'If-Match': `W/"${revision.branchId}:${revision.head}:ttl"`,
   });
   if (csrf) headers.set(CSRF_HEADER, csrf);
+  if (requestId) headers.set('X-Request-Id', requestId);
   const res = await fetch(url, { ...init, headers, redirect: 'error' });
   // The caller handles a 401 only while it still owns this request.
   if (!res.ok) throw await toError(res);
@@ -2068,6 +2076,8 @@ export async function upload(
     onProgress?: (p: UploadProgress) => void;
     /** The browser has finished sending the body. The server may still be processing it. */
     onUploadComplete?: () => void;
+    /** Names the request, so that `followLoad` finds the task of its load. */
+    requestId?: string;
     signal?: AbortSignal;
     /** check and count without writing (`?dryRun=true`) */
     dryRun?: boolean;
@@ -2085,12 +2095,18 @@ export async function upload(
   const url = branchPath(`/${enc(ds)}/upload?receipt=true${params ? `&${params}` : ''}`);
   const revision = opts.revision;
   if (revision && revision !== 'unreviewed')
-    return reviewedWrite(ds, revision, url, { method: 'POST', body: form, signal: opts.signal });
+    return reviewedWrite(ds, revision, url, {
+      method: 'POST',
+      body: form,
+      signal: opts.signal,
+      requestId: opts.requestId,
+    });
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
     xhr.setRequestHeader('Accept', 'application/json');
     if (csrf) xhr.setRequestHeader(CSRF_HEADER, csrf);
+    if (opts.requestId) xhr.setRequestHeader('X-Request-Id', opts.requestId);
     xhr.upload.onprogress = (e) =>
       opts.onProgress?.({
         loaded: e.loaded,

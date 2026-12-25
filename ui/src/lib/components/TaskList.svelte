@@ -6,7 +6,7 @@
   import { auth } from '$lib/auth.svelte';
   import { cancelTask } from '$lib/backups';
   import { cloneDetail, cloneMethodText } from '$lib/clone';
-  import { fmtRelative } from '$lib/format';
+  import { fmtRelative, fmtRemaining } from '$lib/format';
   import { followTasks, taskActive, taskFeed } from '$lib/tasks.svelte';
 
   let {
@@ -164,7 +164,10 @@
             <span class="faint"
               >{t.progress != null ? `${Math.round(t.progress * 100)}%` : 'running'}</span
             >
-            {#if t.message}<span class="detail">{t.message}</span>{/if}
+            {#if t.estimatedRemainingMs != null}
+              <span class="faint">{fmtRemaining(t.estimatedRemainingMs)}</span>
+            {/if}
+            {#if t.message ?? t.phase}<span class="detail">{t.message ?? t.phase}</span>{/if}
           {:else if t.state === 'queued'}
             <span class="badge">queued</span>
             {#if t.message}<span class="detail">{t.message}</span>{/if}

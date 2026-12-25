@@ -10,6 +10,10 @@ const BUSY_MS = 1000;
 /** With no task running: the first delay, doubling up to the second. */
 const IDLE_MS = 5000;
 const MAX_IDLE_MS = 60_000;
+/** The server lists a load once it has run this long, so a shorter one costs no request. */
+const LOAD_LISTED_MS = 1000;
+/** Between two looks for a load that is not listed yet. */
+const LOAD_SEARCH_MS = 2000;
 
 export const taskActive = (t: api.Task) => t.state === 'running' || t.state === 'queued';
 
@@ -98,4 +102,33 @@ export function followTasks(
     }
     first = false;
   });
+}
+
+/**
+ * Calls `fn` with the running task of the load that the request `requestId` waits for,
+ * whenever the server reports its progress, until the returned function is called.
+ */
+export function followLoad(requestId: string, fn: (t: api.Task) => void): () => void {
+  let search: ReturnType<typeof setInterval> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const start = setTimeout(() => {
+    // The feed can call back at once, so the search starts first.
+    search = setInterval(() => void taskFeed.refresh(), LOAD_SEARCH_MS);
+    unsubscribe = taskFeed.subscribe((list) => {
+      const task = list.find(
+        (t) =>
+          t.kind === 'load' &&
+          taskActive(t) &&
+          (t.detail as { requestId?: unknown } | undefined)?.requestId === requestId,
+      );
+      if (!task) return;
+      clearInterval(search);
+      fn(task);
+    });
+  }, LOAD_LISTED_MS);
+  return () => {
+    clearTimeout(start);
+    clearInterval(search);
+    unsubscribe?.();
+  };
 }

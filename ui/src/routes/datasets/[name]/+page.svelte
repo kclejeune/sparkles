@@ -438,8 +438,15 @@
         return `Sending ${stage.percent}%`;
       case 'waiting':
         return 'Waiting for the server to finish…';
+      case 'loading':
+        // The progress bar carries the numbers, which would be announced every second here.
+        return 'The server is loading the data…';
     }
   }
+
+  /** `42% · indexing · 1.2M quads · ~14s remaining` */
+  const loadText = (stage: Extract<UploadStage, { kind: 'loading' }>) =>
+    [`${stage.percent}%`, stage.detail].filter(Boolean).join(' · ');
 
   // result cache
   let clearingCache = $state(false);
@@ -753,12 +760,13 @@ ex:PersonShape a sh:NodeShape ;
 {#snippet transferControls(announce: boolean)}
   {#if activeTransfer}
     {@const { stage, stop } = activeTransfer}
-    {#if stage.kind === 'sending'}
+    {#if stage.kind === 'sending' || stage.kind === 'loading'}
       <div
         class="progress"
         role="progressbar"
-        aria-label="Upload progress"
+        aria-label={stage.kind === 'loading' ? 'Load progress' : 'Upload progress'}
         aria-valuenow={stage.percent}
+        aria-valuetext={stage.kind === 'loading' ? loadText(stage) : undefined}
       >
         <span style:width="{stage.percent}%"></span>
       </div>
@@ -768,9 +776,12 @@ ex:PersonShape a sh:NodeShape ;
       <span role={announce ? 'status' : undefined} aria-hidden={!announce}
         >{uploadStatus(stage)}</span
       >
+      {#if stage.kind === 'loading'}
+        <span class="mono" aria-hidden="true">{loadText(stage)}</span>
+      {/if}
       <span class="spacer"></span>
       <button class="btn sm" onclick={stop}>
-        {stage.kind === 'waiting'
+        {stage.kind === 'waiting' || stage.kind === 'loading'
           ? 'Stop waiting'
           : stage.kind === 'sending'
             ? 'Stop sending'

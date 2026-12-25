@@ -3,6 +3,7 @@
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { cancelTask, followTask, isActive } from '$lib/backups';
+  import { fmtRemaining } from '$lib/format';
 
   let {
     task,
@@ -19,6 +20,12 @@
   let cancelling = $state(false);
   const t = $derived(current ?? task);
   const pct = $derived(t.progress != null ? Math.round(t.progress * 100) : null);
+  /** `42% · ~14s remaining` */
+  const timing = $derived(
+    [pct != null ? `${pct}%` : '', fmtRemaining(t.estimatedRemainingMs)]
+      .filter(Boolean)
+      .join(' · '),
+  );
 
   // The initial response can already be terminal. A parent can also write
   // the finished task back into this prop after polling completes.
@@ -87,11 +94,13 @@
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={pct ?? undefined}
+      aria-valuetext={timing || undefined}
     >
       <span style:width="{pct ?? 0}%"></span>
     </div>
+    {#if timing}<p class="msg" aria-hidden="true">{timing}</p>{/if}
   {/if}
-  {#if t.message}<p class="msg">{t.message}</p>{/if}
+  {#if t.message ?? t.phase}<p class="msg">{t.message ?? t.phase}</p>{/if}
   {#if error}<p class="msg bad">Could not follow the task. {error}</p>
     <button class="btn sm" onclick={() => retry++}>Retry status</button>{/if}
 </div>

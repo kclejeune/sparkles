@@ -15,6 +15,8 @@ import {
   uploadBasePreferenceKey,
   uploadSessionKey,
   uploadStage,
+  loadStage,
+  newRequestId,
   UPLOAD_ACCEPT,
 } from './upload';
 
@@ -241,6 +243,27 @@ describe('upload batches', () => {
     expect(uploadStage({ loaded: 20, total: 100 })).toEqual({ kind: 'sending', percent: 20 });
     expect(uploadStage({ loaded: 199, total: 200 })).toEqual({ kind: 'sending', percent: 99 });
     expect(uploadStage({ loaded: 100, total: 100 })).toEqual({ kind: 'waiting' });
+  });
+
+  it('describes a running load and leaves out an estimate that the server did not send', () => {
+    const task = { progress: 0.429, phase: 'indexing', message: 'indexing · 1.2M quads' };
+    expect(loadStage({ ...task, estimatedRemainingMs: 14_000 })).toEqual({
+      kind: 'loading',
+      percent: 42,
+      detail: 'indexing · 1.2M quads · ~14s remaining',
+    });
+    expect(loadStage(task)).toMatchObject({ detail: 'indexing · 1.2M quads' });
+    expect(loadStage({ phase: 'parsing' })).toEqual({
+      kind: 'loading',
+      percent: 0,
+      detail: 'parsing',
+    });
+  });
+
+  it('names each request with a header-safe id', () => {
+    const id = newRequestId();
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+    expect(newRequestId()).not.toBe(id);
   });
 });
 
