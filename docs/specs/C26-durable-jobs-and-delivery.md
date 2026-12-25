@@ -592,7 +592,8 @@ is written, as the evidence profile pins its references. A crash between the hol
 frame leaves an orphan that the hold reconciliation releases after its grace period, and
 the hold is released when the run reaches a terminal state. A release that a stop or a
 crash prevented is repeated from the ledger, by a later operation of the process or by
-the recovery of the next open.
+the recovery of the next open. Retention keeps the record of an ended run until its hold
+is released.
 
 A checkpoint writes the whole control state to `control.bin` under the writer lock, so no
 frame is written while it runs. It writes a temporary file, synchronizes it, renames it

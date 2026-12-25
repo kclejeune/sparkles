@@ -16522,7 +16522,8 @@ The settings response reports the minimum retention period as `terminalRetention
 Collection runs in bounded batches on admission and once a minute on the server.
 A terminal run becomes eligible 30 days after it ends. For older records without an
 end time, the period starts when collection first observes them. Recovery, unresolved
-deliveries and retained retries keep their source runs. Collection removes the run,
+deliveries and retained retries keep their source runs, and a run stays until its source
+hold is released. Collection removes the run,
 its attempts, publication, resolved deliveries and operation keys together. Once the
 key is released, the same submission can create a new run.
 

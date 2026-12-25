@@ -1675,6 +1675,11 @@ mod crashes {
             // later operations do not wait for the publication either
             assert!(ds.jobs().claim(&[], &w).unwrap().is_none());
             assert_eq!(held(&ds).len(), 1);
+            // retention keeps the record that the deferred release is repeated from
+            let later = ledger::now_ms() + RETENTION_MS + 1;
+            assert_eq!(ds.jobs().collect_at(later, None).unwrap().removed, 0);
+            assert!(ds.jobs().get(c.run, &admin()).unwrap().is_some());
+            assert_eq!(held(&ds).len(), 1);
             drop(guard);
             if reopen {
                 drop(ds);
@@ -1682,6 +1687,9 @@ mod crashes {
             }
             ds.jobs().recover().unwrap();
             assert!(held(&ds).is_empty(), "reopened: {reopen}");
+            // and collects it once the hold is gone
+            assert_eq!(ds.jobs().collect_at(later, None).unwrap().removed, 1);
+            assert!(ds.jobs().get(c.run, &admin()).unwrap().is_none());
         }
     }
 

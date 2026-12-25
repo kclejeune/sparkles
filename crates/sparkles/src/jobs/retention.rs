@@ -4,7 +4,11 @@
 use super::Jobs;
 use super::ledger::{Changes, Ledger, now_ms};
 use super::ops::Begun;
+use crate::guard::WriteOptions;
+use crate::managed::OwnerKind;
 use crate::{Error, Result};
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -44,6 +48,20 @@ impl Jobs {
             }
         }
         self.ensure_epoch()?;
+        // The release of an ended run's source hold is repeated from the run's record, so
+        // the record stays while the hold does. No ended run gets a new hold, so holds
+        // read before the writer can only keep a record for longer.
+        let held: Option<HashSet<Uuid>> = match self
+            .ds
+            .store()
+            .hold_ids_with(OwnerKind::Jobs, &WriteOptions::default())
+        {
+            Ok(ids) => Some(ids.into_iter().collect()),
+            Err(e) => {
+                tracing::warn!(target: "sparkles::jobs", "no ended run is collected while the source holds cannot be read: {e}");
+                None
+            }
+        };
         let Begun { mut t, base, .. } = self.begin(Uuid::new_v4(), None, None)?;
         let mut ledger = Ledger::new(&base);
         let recovery = ledger.recovery()?;
@@ -93,6 +111,11 @@ impl Jobs {
                     continue;
                 };
                 if ended > report.horizon_ms {
+                    continue;
+                }
+                if held.as_ref().is_none_or(|held| held.contains(&id)) {
+                    // the next operation tries the release again
+                    self.runtime().ended_holds.store(true, Ordering::Release);
                     continue;
                 }
                 if let Some(keys) = ledger.terminal_keys(&run)? {
