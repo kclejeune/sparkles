@@ -8684,7 +8684,7 @@ impl Store {
     }
 
     /// Copy the dataset prefixes after `admit` accepts a bound on the bytes of the copy.
-    fn prefixes_admitted(
+    pub(crate) fn prefixes_admitted(
         &self,
         admit: impl FnOnce(u64) -> Result<()>,
     ) -> Result<BTreeMap<String, String>> {

@@ -511,6 +511,26 @@ impl IndexMeta {
         &self,
         admit: impl FnOnce(u64) -> Result<()>,
     ) -> Result<Vec<u8>> {
+        let length = self.encoded_len()?;
+        admit(length)?;
+        let mut bytes = Vec::with_capacity(length as usize);
+        self.write_json(&mut bytes)?;
+        debug_assert_eq!(bytes.len() as u64, length);
+        Ok(bytes)
+    }
+
+    /// Write and sync `meta.json`, then its directory, without holding the encoding in
+    /// memory.
+    pub(crate) fn sync_streamed(&self, dir: &Path) -> Result<()> {
+        self.encoded_len()?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("meta.json"))?);
+        self.write_json(&mut out)?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        crate::store::sync_dir(dir)
+    }
+
+    /// The length of the encoding, which must not exceed the limit of `meta.json`.
+    fn encoded_len(&self) -> Result<u64> {
         struct Length(u64);
         impl std::io::Write for Length {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -526,11 +546,7 @@ impl IndexMeta {
         if length.0 > crate::format6::LIMIT {
             return Err(Error::invalid("meta.json exceeds 64 MiB"));
         }
-        admit(length.0)?;
-        let mut bytes = Vec::with_capacity(length.0 as usize);
-        self.write_json(&mut bytes)?;
-        debug_assert_eq!(bytes.len() as u64, length.0);
-        Ok(bytes)
+        Ok(length.0)
     }
 
     fn write_json(&self, out: impl std::io::Write) -> Result<()> {
@@ -1492,7 +1508,7 @@ impl Builder {
 
     /// Run the merge / sort phases and write the generation. Returns index metadata.
     pub fn finish(self) -> Result<IndexMeta> {
-        self.finish_as(None, false)
+        self.finish_as(None, false, None)
     }
 
     /// Opt in to a full partitioned generation. The caller supplies its
@@ -1511,17 +1527,31 @@ impl Builder {
         generation: u32,
         prefer_virtual: bool,
     ) -> Result<IndexMeta> {
-        if dataset.is_nil() {
-            return Err(Error::invalid("nil dataset UUID"));
-        }
-        self.finish_as(Some((dataset, generation)), prefer_virtual)
+        self.finish_as(Some((dataset, generation)), prefer_virtual, None)
+    }
+
+    /// Finish a build without sources of its own, which takes the prefixes of `store`.
+    /// They are copied once the working sets of the build are gone, and a copy that does
+    /// not fit in the build's memory is refused before it is made. `origin` selects a
+    /// partitioned generation.
+    pub(crate) fn finish_with_prefixes_of(
+        self,
+        store: &crate::store::Store,
+        origin: Option<(uuid::Uuid, u32)>,
+        prefer_virtual: bool,
+    ) -> Result<IndexMeta> {
+        self.finish_as(origin, prefer_virtual, Some(store))
     }
 
     fn finish_as(
         mut self,
         origin: Option<(uuid::Uuid, u32)>,
         prefer_virtual: bool,
+        prefixes_of: Option<&crate::store::Store>,
     ) -> Result<IndexMeta> {
+        if origin.is_some_and(|(dataset, _)| dataset.is_nil()) {
+            return Err(Error::invalid("nil dataset UUID"));
+        }
         // Keep the builder and its grant on the caller for deferred wake
         // callbacks. Never occupy a compute worker while sending batches
         // or joining permutation writers that need that same pool.
@@ -1806,18 +1836,32 @@ impl Builder {
             rows,
             terms,
             self.next_bnode.load(Ordering::Relaxed),
-            std::mem::take(&mut *self.prefixes.lock()),
+            BTreeMap::new(),
             features,
             patterns,
             reifiers,
         );
         stats.write_files(&self.dir)?;
+        // Only the directory outlives the phases.
+        drop((stats, stats_credit, resident, batches));
+        let mut held = memory::pool(self.memory.bytes)
+            .reserve(self.full.as_ref().map_or(0, Full::directory_bytes))
+            .map_err(memory::refused)?;
         if let Some(full) = self.full.take() {
             full.finish(&mut meta, &|| self.interrupted())?;
         }
+        let sourced = std::mem::take(&mut *self.prefixes.lock());
+        meta.prefixes = match prefixes_of {
+            Some(store) => {
+                debug_assert!(sourced.is_empty(), "the build has prefixes of its own");
+                store.prefixes_admitted(|bytes| held.try_grow(bytes).map_err(memory::refused))?
+            }
+            None => sourced,
+        };
         std::fs::remove_dir_all(self.tmp.path())?;
         self.tmp.disable_cleanup(true);
-        IndexMeta::sync_generation(&self.dir, meta.encoded()?, || Ok(()))?;
+        meta.sync_streamed(&self.dir)?;
+        drop(held);
         {
             let mut phases = self.phases.lock();
             phases.0.end("statistics", &self.tmp_bytes);
@@ -3095,6 +3139,9 @@ mod tests {
         assert_eq!(asked, bytes.len() as u64);
         assert_eq!(bytes, serde_json::to_vec_pretty(&meta).unwrap());
         assert_eq!(bytes, meta.encoded().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        meta.sync_streamed(dir.path()).unwrap();
+        assert_eq!(bytes, std::fs::read(dir.path().join("meta.json")).unwrap());
         let refused = meta.encoded_admitted(|_| Err(Error::invalid("refused")));
         assert!(refused.is_err());
     }

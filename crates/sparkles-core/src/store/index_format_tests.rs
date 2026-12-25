@@ -545,8 +545,23 @@ fn a_named_lsm_dataset_flushes_runs_within_a_memory_limit() {
     }
 }
 
+/// Reopen a dataset without a limit on its prefixes.
+fn any_prefixes(root: &Path, budget: Option<u64>) -> Store {
+    let options = StoreOptions {
+        bulk_threshold: u64::MAX,
+        max_prefixes: 0,
+        build: BuildOptions {
+            memory_budget: budget,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Store::open(root, options).unwrap()
+}
+
 /// The prefix map has no size of its own in the build plan, and `max_prefixes: 0` lifts
-/// its limit. Its copy and the encoded metadata are charged before they are allocated.
+/// its limit. A partial compaction charges its copy and the encoded metadata before they
+/// are allocated. The full build charges the copy and streams the encoding, so it fits.
 #[test]
 fn a_large_prefix_map_cannot_exceed_the_grant_of_a_partial_compaction() {
     if !default_writer() {
@@ -555,19 +570,7 @@ fn a_large_prefix_map_cannot_exceed_the_grant_of_a_partial_compaction() {
     const PREFIXES: usize = 200_000;
     let dir = tempfile::tempdir().unwrap();
     drop(partitioned(dir.path(), 3000, BuildOptions::default()));
-    let s = Store::open(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: u64::MAX,
-            max_prefixes: 0,
-            build: BuildOptions {
-                memory_budget: Some(MIN_PLAN_BYTES),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let s = any_prefixes(dir.path(), Some(MIN_PLAN_BYTES));
     insert(&s, "urn:before");
     assert_eq!(s.compact_with(&always()).unwrap().mode, "partial");
 
@@ -608,4 +611,57 @@ fn a_large_prefix_map_cannot_exceed_the_grant_of_a_partial_compaction() {
     drop(snap);
     drop(s);
     sound(dir.path(), &expected);
+}
+
+/// A prefix map whose copy alone exceeds the grant is refused by the full build as well,
+/// before the copy is made. The dataset stays as it was and compacts under a larger limit.
+#[test]
+fn a_prefix_map_above_the_grant_is_refused_by_the_full_build() {
+    if !default_writer() {
+        return;
+    }
+    const PREFIXES: usize = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    drop(partitioned(dir.path(), 3000, BuildOptions::default()));
+    let s = any_prefixes(dir.path(), None);
+    let pool = crate::sparql::pool::QueryPool::new(2 * MIN_PLAN_BYTES);
+    s.bind_bulk_pool(&pool);
+    s.add_prefixes(
+        (0..PREFIXES)
+            .map(|i| (format!("p{i:07}"), "urn:x".to_string()))
+            .collect(),
+    )
+    .unwrap();
+    let mut copy = 0;
+    let refused = s.prefixes_admitted(|bytes| {
+        copy = bytes;
+        Err(Error::invalid("refused"))
+    });
+    assert!(refused.is_err());
+    assert!(copy > MIN_PLAN_BYTES, "{copy}");
+
+    insert(&s, "urn:after");
+    let expected = dump(&s);
+    let generation = s.snapshot().generation.dir.clone();
+    match s.compact_with(&always()) {
+        Err(Error::BudgetExceeded(budget)) => {
+            assert_eq!(budget.kind, crate::error::BudgetKind::Memory);
+            assert_eq!(budget.limit, MIN_PLAN_BYTES);
+            assert!(budget.requested >= copy, "{budget:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pool.granted(), 0, "the refused compaction kept its grant");
+    assert_eq!(s.snapshot().generation.dir, generation);
+    assert!(!s.snapshot().delta.is_empty());
+    assert_eq!(dump(&s), expected);
+    drop(s);
+
+    let s = any_prefixes(dir.path(), Some(4 * MIN_PLAN_BYTES));
+    assert_eq!(dump(&s), expected);
+    s.compact_with(&always()).unwrap();
+    let snap = s.snapshot();
+    assert!(snap.delta.is_empty());
+    assert_eq!(snap.generation.meta.prefixes.len(), PREFIXES);
+    assert_eq!(dump(&s), expected);
 }

@@ -2534,20 +2534,15 @@ impl Store {
             builder = builder.with_progress(p.clone());
         }
         write_snapshot(&builder, snap, None, |_| Ok(true), &[])?;
-        builder.add_prefixes(self.prefixes());
-        let meta = if o.format6 {
-            let number =
-                commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-            let meta = builder.finish_partitioned(
-                self.dataset_id(),
-                number,
-                snap.generation.meta.prefer_virtual_gspo(),
-            )?;
+        let origin = o.format6.then(|| {
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            (self.dataset_id(), commit::generation_number(name))
+        });
+        let prefer_virtual = o.format6 && snap.generation.meta.prefer_virtual_gspo();
+        let meta = builder.finish_with_prefixes_of(self, origin, prefer_virtual)?;
+        if o.format6 {
             self.require_generation_reader(meta.required_reader(false))?;
-            meta
-        } else {
-            builder.finish()?
-        };
+        }
         drop(private_grant);
         interrupt()?;
         Ok(meta)

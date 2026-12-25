@@ -58,7 +58,9 @@ A build-memory limit, which a server applies through its memory pool, also bound
 partial compaction of a `partitioned` dataset. The compaction charges the vocabulary it
 adds, its buffers as they grow, the statistics, the predicate patterns and the reifier index against
 the limit. When that working set does not fit, it removes what it wrote and runs a full
-build, which spills to disk, and the compaction report gives the reason. A caller that
+build, which spills to disk, and the compaction report gives the reason. Both builds also
+charge their copy of the dataset's prefixes. A full build cannot spill that copy, so the
+compaction fails with a memory error when the copy alone exceeds the limit. A caller that
 passes `CompactOptions::max_memory_bytes` always gets a full build. Below 128 MiB that
 build writes `flat`, also for a dataset that is `partitioned`, because a partitioned build
 needs at least 128 MiB. A warning is logged when a dataset changes format this way.

@@ -56,6 +56,17 @@ impl Full {
         Ok(())
     }
 
+    /// What the directory holds until the build ends, with the names and slots that its
+    /// validation collects.
+    pub(crate) fn directory_bytes(&self) -> u64 {
+        const MEMBER_BYTES: u64 = 4 << 10;
+        let ranges: usize = Perm::ALL
+            .iter()
+            .map(|p| self.permutations.get(*p).len())
+            .sum();
+        self.fence_bytes as u64 + (self.partitions.len() + ranges) as u64 * MEMBER_BYTES
+    }
+
     fn files<'a>(&'a self, interrupt: &'a dyn Fn() -> Result<()>) -> Build<'a> {
         Build {
             dir: &self.dir,
