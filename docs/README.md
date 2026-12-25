@@ -36,6 +36,9 @@ modern database engineering. Four core design principles guide the engine and to
 
 ## Learning
 
+Readers new to RDF can start with [Learn the Semantic Web](learn/README.md), a three-page
+track on graphs, SPARQL and reasoning built around one runnable example.
+
 Choose a short exercise below to try one part of Sparkles. For a longer
 walkthrough, the [museum tutorial](examples/museum/README.md) connects queries,
 reasoning and validation to the changes they help check.
