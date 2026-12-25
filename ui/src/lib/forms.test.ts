@@ -751,6 +751,35 @@ describe('fields with complex paths', () => {
     );
   });
 
+  it('replaces each value in its own place when a new one equals another stored value', () => {
+    const two = names({ values: [at('A'), at('B')] });
+    const from = [lit('A'), lit('B')];
+    const change = (now: (Term | null)[], origins: (Term | undefined)[] = from) =>
+      changes(two, now, origins).map(({ remove, add }) => ({ remove, add }));
+    expect(change([lit('B'), lit('C')])).toEqual([
+      { remove: [lit('A'), lit('B')], add: [lit('B'), lit('C')] },
+    ]);
+    // two values that swap places are a change, though the values stay the same
+    expect(change([lit('B'), lit('A')])).toEqual([
+      { remove: [lit('A'), lit('B')], add: [lit('B'), lit('A')] },
+    ]);
+    // `B` moves to the place of `A` when its own entry goes
+    expect(change([lit('B')], [lit('A')])).toEqual([
+      { remove: [lit('A'), lit('B')], add: [lit('B')] },
+    ]);
+    // `B` is kept where it stands, so the entry that repeats it only removes `A`
+    expect(change([lit('B'), lit('B')])).toEqual([{ remove: [lit('A')], add: [] }]);
+    // a value that was deleted and typed again stays in its place
+    expect(change([lit('A'), lit('B')], [lit('A'), undefined])).toEqual([]);
+    // the change names the loaded values, and a field that can grow has no places
+    expect(
+      changeSet(model(two), { [two.id]: [lit('B'), lit('C')] }, {}, { [two.id]: from }).expect,
+    ).toEqual({ [two.id]: from });
+    expect(changes({ ...two, addable: undefined }, [lit('B'), lit('C')], from)).toEqual([
+      { field: two.id, remove: [lit('A')], add: [lit('C')] },
+    ]);
+  });
+
   it('refuses more new values than removed ones only where the field cannot grow', () => {
     const now = [lit('A'), lit('B'), lit('C'), lit('D')];
     const why = 'takes a new value only in place of an existing one';

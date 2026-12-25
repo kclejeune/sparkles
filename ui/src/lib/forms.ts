@@ -672,28 +672,46 @@ export function diffValues(loaded: Term[], current: Term[]): { remove: Term[]; a
 }
 
 /**
- * Order a change so that each added value stands at the position of the removed value it
- * replaces. `origins` has the stored value that each of the `current` values started
- * from. The other values follow in their order.
+ * The values to remove and to add in a field whose new values each take the place of a
+ * removed one, which stands at the same position. `origins` has the stored value that each
+ * of the `current` values started from. A stored value counts as replaced when its own
+ * entry changed, even where another entry now holds the same term, so that turning `A`
+ * and `B` into `B` and `C` writes `B` where `A` was and `C` where `B` was.
  */
 export function pairReplacements(
-  d: { remove: Term[]; add: Term[] },
+  loaded: Term[],
   current: (Term | null)[],
   origins: (Term | undefined)[],
 ): { remove: Term[]; add: Term[] } {
-  const remove = [...d.remove];
-  const add = [...d.add];
-  const paired: { remove: Term[]; add: Term[] } = { remove: [], add: [] };
+  const has = (terms: Term[], t: Term) => terms.some((x) => sameTerm(x, t));
+  const kept: Term[] = [];
+  const replaced: { from: Term; to: Term }[] = [];
+  const fresh: Term[] = [];
   current.forEach((t, i) => {
     const from = origins[i];
-    if (!t || !from) return;
-    const r = remove.findIndex((x) => sameTerm(x, from));
-    const a = add.findIndex((x) => sameTerm(x, t));
-    if (r < 0 || a < 0) return;
-    paired.remove.push(...remove.splice(r, 1));
-    paired.add.push(...add.splice(a, 1));
+    if (!t) return;
+    if (!from) fresh.push(t);
+    else if (sameTerm(from, t)) kept.push(t);
+    else replaced.push({ from, to: t });
   });
-  return { remove: [...paired.remove, ...remove], add: [...paired.add, ...add] };
+  // a stored value that was deleted and entered again stays where it is
+  for (const t of fresh)
+    if (has(loaded, t) && !replaced.some((r) => sameTerm(r.from, t))) kept.push(t);
+  const remove: Term[] = [];
+  const add: Term[] = [];
+  const wanted: Term[] = [];
+  for (const { from, to } of replaced) {
+    if (has(kept, to) || has(add, to)) continue;
+    if (has(kept, from) || has(remove, from)) {
+      wanted.push(to);
+      continue;
+    }
+    remove.push(from);
+    add.push(to);
+  }
+  for (const t of [...wanted, ...fresh]) if (!has(kept, t) && !has(add, t)) add.push(t);
+  for (const t of distinct(loaded)) if (!has(kept, t) && !has(remove, t)) remove.push(t);
+  return { remove, add };
 }
 
 /**
@@ -750,12 +768,12 @@ function fieldChanges(
       continue;
     }
     const loaded = f.values.map((v) => v.term);
-    const d = diffValues(loaded, now);
+    const d =
+      f.addable === false
+        ? pairReplacements(loaded, current[key] ?? [], origins[key] ?? [])
+        : diffValues(loaded, now);
     if (!d.remove.length && !d.add.length) continue;
-    changes.push({
-      field: f.id,
-      ...(f.addable === false ? pairReplacements(d, current[key] ?? [], origins[key] ?? []) : d),
-    });
+    changes.push({ field: f.id, ...d });
     if (loadedToo) expect[f.id] = distinct(loaded);
   }
   return { changes, expect };

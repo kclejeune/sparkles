@@ -347,6 +347,44 @@ test('a field through a sequence path edits the triple each value names', async 
   await expect(lone.getByRole('button', { name: '+ Add Contact emails' })).toBeVisible();
 });
 
+test('a value typed over another one of a sequence path keeps both places apart', async ({
+  page,
+  request,
+}) => {
+  await update(
+    request,
+    `INSERT DATA {
+      ex:pivot a ex:Person ; rdfs:label "Pivot Person"@en ; ex:worksFor ex:andes ;
+        ex:knows ex:wingA , ex:wingB .
+      ex:wingA a ex:Person ; rdfs:label "Wing A"@en ; ex:email "a@wing.example" .
+      ex:wingB a ex:Person ; rdfs:label "Wing B"@en ; ex:email "b@wing.example" .
+    }`,
+  );
+  const form = await openEdit(page, 'pivot');
+  const inputs = form.locator('.ff', { hasText: 'Contact emails' }).locator('input');
+  await expect(inputs).toHaveCount(2);
+  const first = await inputs.first().inputValue();
+  const second = await inputs.last().inputValue();
+  await inputs.last().fill('c@wing.example');
+  await inputs.first().fill(second);
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByText(/^Saved commit/)).toBeVisible();
+  const r = await request.get(`/${DS}/sparql`, {
+    params: {
+      query: `SELECT ?s ?e { ?s <${W}email> ?e FILTER(STRSTARTS(STR(?s), "${W}wing")) }`,
+    },
+    headers: { Accept: 'application/sparql-results+json' },
+  });
+  const rows = (await r.json()).results.bindings.map(
+    (b: { s: { value: string }; e: { value: string } }) =>
+      `${b.s.value.slice(W.length)} ${b.e.value}`,
+  );
+  const wing = (v: string) => `wing${v[0].toUpperCase()}`;
+  expect(rows.sort()).toEqual(
+    [`${wing(first)} ${second}`, `${wing(second)} c@wing.example`].sort(),
+  );
+});
+
 test('the fields wait while a save is in flight', async ({ page }) => {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));
