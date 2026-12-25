@@ -264,6 +264,10 @@ Dataset overview pages summarize top classes and storage controls, Watches track
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
+![Load a demo dataset dialog listing the four demo presets and dataset options.](../images/ui-demo-presets-dialog.png)
+
+![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo.](../images/ui-demo-presets-loaded.png)
+
 ![Watches page with a subtree watch on Professor expanded to list the commits that modified watched terms.](../images/watches.png)
 
 ![Server Models configuration form showing a reorderable allowlist of three models and typed per-model token, temperature, timeout, structured-output, and pricing cards.](../images/models-settings.png)
