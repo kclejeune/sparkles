@@ -2144,6 +2144,23 @@ interval, and pending wire decodes plus the HTTP streaming prefix reserve exact 
 headroom for skewed SP²Bench `q4` streaming under independent query and result limits
 (item 91). Matched Intel RSS, allocator and full 10M `q4` measurements remain open.
 
+### Memory held by concurrent readers
+
+The memory study's cache sweep peaks at 614 MiB under 16 readers with the block cache off,
+from 150 MiB before them, so most of the peak above the cache is memory that queries
+allocate and free. mimalloc 3 purges freed pages after one second, and the server's own
+release waits for a second without requests, which a busy server never has. `serve` now
+sets the purge delay to 250 ms unless `MIMALLOC_PURGE_DELAY` is set. A shorter delay returns
+pages sooner and faults more of them back in.
+
+The default size of the block cache is unchanged. Its working set at 10.5M is 378 MiB, and
+the sweep's 256 MiB cache still peaked at 985 MiB. Blocks that hold one predicate now share
+its decoded column, as
+[X07](X07-cold-sparse-reads.md#plan-time-lookup-and-constant-columns) describes, and the
+varint buffer that each reading thread keeps no longer grows past the largest frame it has
+read. The effect on the 1,339 MiB peak is not measured. Items 40 and 88 hold the runs on
+Forge.
+
 ### Host-headroom memory scaling and spill frame settlement
 
 Wave F6 (`1735`) added cgroup v1 and v2 working-set headroom awareness to server memory

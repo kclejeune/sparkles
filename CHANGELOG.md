@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Cold counts and reader memory
+
+- Planning a pattern with a variable predicate no longer looks `rdf:type` up in the
+  vocabulary. `SELECT (COUNT(*) AS ?n) { ?s ?p ?o }` therefore reads no index or vocabulary
+  data on a cold server, and the count of each predicate's triples reads only the
+  predicates' names.
+- Index blocks that hold one predicate share a single decoded predicate column in the block
+  cache, and readers no longer ask the drive for that column. Scattered probes of a large
+  predicate issue fewer cold reads, and the cache holds one column where it held one for
+  each block.
+- `sparkles serve` returns freed pages to the system after about 250 ms while requests run,
+  instead of mimalloc's one second. `MIMALLOC_PURGE_DELAY` still overrides the delay. The
+  shorter delay trades page faults for memory.
+- The effects on time and resident memory are not measured yet.
+
 ### DESCRIBE callbacks and parallel LATERAL
 
 - Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,

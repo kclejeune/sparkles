@@ -1260,6 +1260,31 @@ roadmap item 573. The windows of 1, 4 and 16 MiB are within the noise of each ot
 on every query except `label-regex`, where the 1 MiB window is 28% slower than the
 default, so the default of 4 MiB stays.
 
+### Plan-time lookup and constant columns
+
+The recorded I/O profile of cold `count-all` at 1.05M shows no index read. Its count comes
+from the generation's metadata in about 0.01 ms, and 8.4 ms of the 8.8 ms that the server
+spent after a 1 s pause went to one vocabulary lookup. The planner resolved `rdf:type` for
+every basic graph pattern to register star items, although only a pattern with a constant
+predicate makes one. It now resolves the term only for a group that has such a pattern. The
+grouped counts of the statistics look it up only for a scan of the shape that counts
+classes. This keeps the rule against reads before readiness, since nothing moves to open.
+
+`outlink-classes-2` probes `rdf:type` at scattered subjects rather than scanning a posting
+list, so a longer sequential read-ahead would read blocks it does not use. Each probed
+segment instead asked for three frames, those of the predicate, subject and object, that
+lie apart in the file. In `pso` and `pos` nearly every block holds one predicate. The keys
+are sorted, so a block's first and last keys prove a column constant when they agree on it
+and on every column before it. The block cache now makes such a column from the key and
+never asks the kernel for its frame. All blocks and segments with the same value and length
+share one entry in a namespace. Blocks below half the full size, and logical index views,
+keep their own columns. `check` and compaction still read and verify every frame. A damaged
+predicate frame in such a block therefore no longer fails a query, but `check` reports it.
+
+Neither change has been timed. Readers of one predicate now meet on the reference count and
+the cache shard of one column, which may cost warm throughput with many clients. Item 1771
+holds the measurements on Forge, and item 40 the memory.
+
 ### Not done
 
 The first query after an idle start, dense exports at 1.01B and the warm cost of the
