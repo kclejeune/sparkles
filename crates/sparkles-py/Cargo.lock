@@ -3108,6 +3108,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

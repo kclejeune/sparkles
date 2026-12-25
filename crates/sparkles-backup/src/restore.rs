@@ -1033,10 +1033,19 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
         if t.is_dir() {
             sync_tree(&e.path())?;
         } else if t.is_file() {
-            sparkles_core::fsutil::sync_file(&e.path())?;
+            sync_file(&e.path())?;
         }
     }
     sync_dir(dir)
+}
+
+/// Flush a file that other handles wrote. Windows flushes only through a writable handle.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -1110,7 +1119,10 @@ fn reserve_restore_space(
 /// Windows refuses to rename a directory that holds an open file, including the lock file,
 /// so there the lock is released just before the first rename. That refusal then protects
 /// `target`: a process that opened the database meanwhile holds its lock file open, the
-/// rename fails with `dataset-busy`, and both directories stay as they were.
+/// rename fails with `dataset-busy`, and both directories stay as they were. A migration
+/// also releases the database's lock before it renames, so the swap holds the migration
+/// lock, `.migrate.lock-<name>` next to `target`, from before the first pending check until
+/// it returns. That file stays in place, as it does after a migration.
 pub fn swap_dir(target: &Path, restored: &Path, keep_replaced: bool) -> Result<()> {
     swap_dir_with(target, restored, keep_replaced, cfg!(windows))
 }
@@ -1131,6 +1143,9 @@ fn swap_dir_with(
             format!("{} is not a directory", restored.display()),
         ));
     }
+    let _migration = release_before_rename
+        .then(|| sparkles_core::migrate::exclude(target))
+        .transpose()?;
     check_not_migrating(target)?;
     if !target.exists() {
         std::fs::rename(restored, target)?;

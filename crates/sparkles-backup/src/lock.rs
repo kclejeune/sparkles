@@ -497,8 +497,8 @@ async fn refresh_lock(
                 Ok(result) => Ok(Some(result.into())),
                 #[cfg(feature = "fs")]
                 Err(error @ object_store::Error::NotImplemented { .. }) => {
-                    // LocalFileSystem has no conditional PUT. Touch the open
-                    // inode so a concurrent unlink cannot recreate the key.
+                    // LocalFileSystem has no conditional PUT. Touch the validated
+                    // file so a concurrent unlink cannot recreate the key.
                     let get = store
                         .get_opts(
                             &key,
@@ -512,18 +512,9 @@ async fn refresh_lock(
                     let object_store::GetResultPayload::File(handle, path) = get.payload else {
                         return Err(error);
                     };
-                    // The store's handle is read-only, and Windows sets times only
-                    // through a writable one.
-                    #[cfg(windows)]
-                    let handle = {
-                        drop(handle);
-                        open_lease(&path)?
-                    };
-                    #[cfg(not(windows))]
-                    drop(path);
-                    let handle = Arc::new(handle);
-                    touch_lease(&handle).await?;
-                    file = Some(handle);
+                    let lease = Arc::new(FileLease::new(handle, path)?);
+                    touch_lease(&lease).await?;
+                    file = Some(lease);
                     Ok(None)
                 }
                 Err(error) => Err(error),
@@ -562,36 +553,75 @@ async fn refresh_lock(
     *renewed.lock().unwrap() = None;
 }
 
-/// Open an existing lease for [`touch_lease`]. The file is never created, so a lease that
-/// was removed is reported as lost. Only its holder writes this name.
-#[cfg(all(feature = "fs", any(windows, test)))]
-fn open_lease(path: &std::path::Path) -> object_store::Result<std::fs::File> {
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                object_store::Error::NotFound {
-                    path: path.display().to_string(),
-                    source: Box::new(source),
-                }
-            } else {
-                object_store::Error::Generic {
-                    store: "filesystem",
-                    source: Box::new(source),
-                }
-            }
-        })
+/// The file of a held lease in a filesystem repository.
+#[cfg(feature = "fs")]
+struct FileLease {
+    /// the read-only handle whose ETag was checked. It stays open, so that no other file
+    /// can take its identity while the lease is held
+    file: same_file::Handle,
+    path: std::path::PathBuf,
 }
 
 #[cfg(feature = "fs")]
-async fn touch_lease(file: &Arc<std::fs::File>) -> object_store::Result<()> {
-    let file = file.clone();
-    let result = tokio::task::spawn_blocking(move || file.set_modified(SystemTime::now())).await?;
-    result.map_err(|source| object_store::Error::Generic {
+impl FileLease {
+    fn new(file: std::fs::File, path: std::path::PathBuf) -> object_store::Result<Self> {
+        let file = same_file::Handle::from_file(file).map_err(lease_error)?;
+        Ok(Self { file, path })
+    }
+
+    fn touch(&self) -> object_store::Result<()> {
+        if cfg!(windows) {
+            self.touch_by_name(|| {})
+        } else {
+            self.file
+                .as_file()
+                .set_modified(SystemTime::now())
+                .map_err(lease_error)
+        }
+    }
+
+    /// Renew through a writable handle that is closed again before this returns. Windows
+    /// sets times only through such a handle, and a directory listing, which acquirers
+    /// judge the lease by, may show the new time only once the handle is closed. The name
+    /// is opened without creating it, and a file other than the validated one is left
+    /// alone, so a lease that was removed or replaced is reported as lost.
+    fn touch_by_name(&self, before_open: impl FnOnce()) -> object_store::Result<()> {
+        before_open();
+        let lost = |source: std::io::Error| object_store::Error::NotFound {
+            path: self.path.display().to_string(),
+            source: Box::new(source),
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => lost(e),
+                _ => lease_error(e),
+            })?;
+        let current = same_file::Handle::from_file(file).map_err(lease_error)?;
+        if current != self.file {
+            return Err(lost(std::io::Error::other("the lease file was replaced")));
+        }
+        current
+            .as_file()
+            .set_modified(SystemTime::now())
+            .map_err(lease_error)
+    }
+}
+
+#[cfg(feature = "fs")]
+fn lease_error(source: std::io::Error) -> object_store::Error {
+    object_store::Error::Generic {
         store: "filesystem",
         source: Box::new(source),
-    })
+    }
+}
+
+#[cfg(feature = "fs")]
+async fn touch_lease(lease: &Arc<FileLease>) -> object_store::Result<()> {
+    let lease = lease.clone();
+    tokio::task::spawn_blocking(move || lease.touch()).await?
 }
 
 /// `409 repository-locked` naming the lock `id` and its holder.

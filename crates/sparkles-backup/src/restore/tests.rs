@@ -39,10 +39,12 @@ fn nquads(root: &Path) -> String {
 }
 
 /// The entries of a directory, sorted.
+/// The names in `dir`, without the migration lock that a swap on Windows leaves there.
 fn entries(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with(".migrate.lock-"))
         .collect();
     v.sort();
     v
@@ -975,6 +977,49 @@ fn swap_dir_releases_the_lock_before_renaming_only_when_asked() {
         );
         assert_eq!(entries(dir.path()), ["db"]);
     }
+}
+
+/// A migration releases the database's lock before it renames, so a pending check cannot
+/// exclude one that starts once the swap has released that lock too.
+#[test]
+fn swap_dir_excludes_a_migration_between_the_unlock_and_the_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("db");
+    fixture::make_db(&target);
+    let restored = db_with(dir.path(), "db.restore-1", "new");
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (slot, root) = (outcome.clone(), target.clone());
+    BEFORE_FIRST_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            // the database's own lock is free, so only the migration lock can refuse
+            drop(lock_database(&root).unwrap());
+            *slot.borrow_mut() = Some(sparkles_core::migrate::migrate(&root, false).map(drop));
+        }));
+    });
+    swap_dir_with(&target, &restored, false, true).unwrap();
+    assert!(matches!(
+        outcome.take(),
+        Some(Err(sparkles_core::Error::Locked { .. }))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(target.join("marker")).unwrap(),
+        "new"
+    );
+    assert_eq!(entries(dir.path()), ["db"]);
+    // the swap released the migration lock
+    drop(sparkles_core::migrate::exclude(&target).unwrap());
+
+    // and a migration that is already running refuses the swap
+    let restored = db_with(dir.path(), "db.restore-2", "newer");
+    let migration = sparkles_core::migrate::exclude(&target).unwrap();
+    let e = swap_dir_with(&target, &restored, false, true).unwrap_err();
+    assert_eq!(e.code(), Code::DatasetBusy);
+    drop(migration);
+    assert_eq!(
+        std::fs::read_to_string(target.join("marker")).unwrap(),
+        "new"
+    );
+    assert_eq!(entries(dir.path()), ["db", "db.restore-2"]);
 }
 
 /// A process that opens the database after the swap released the lock keeps it.

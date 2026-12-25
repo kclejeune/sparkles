@@ -602,6 +602,17 @@ fn require_named(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Hold off every migration of the database `root` until the returned lock is dropped, for
+/// an offline swap that has to release the database's own lock before it renames the
+/// directory. Take it before [`pending`] and before the database's lock, as [`migrate`]
+/// does. A running migration makes this fail with [`Error::Locked`].
+#[doc(hidden)]
+pub fn exclude(root: &Path) -> Result<crate::store::ProcessLock> {
+    let root = absolute(root)?;
+    require_named(&root)?;
+    lock_migration(&root)
+}
+
 /// The lock that serializes migrations of one database: a file next to the database,
 /// `.migrate.lock-<name>`, which survives both renames of a swap. It is left in place
 /// after the run, since removing a lock file races with the processes waiting for it.

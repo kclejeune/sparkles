@@ -31,6 +31,8 @@ aws-lc-rs.workspace = true
 zeroize.workspace = true
 memmap2.workspace = true
 getrandom.workspace = true
+# the identity of an open lease file, compared when its name is opened again
+same-file = "1.0.6"
 base64.workspace = true
 argon2 = { workspace = true, optional = true, features = ["zeroize"] }
 

@@ -254,23 +254,90 @@ async fn stale_lease_stays_lost_even_if_the_key_still_exists() {
     guard.release().await.unwrap();
 }
 
+/// The renewal that Windows uses, which opens the lease by name each time.
 #[cfg(feature = "fs")]
-#[tokio::test]
-async fn a_reopened_lease_can_be_touched_and_a_removed_one_is_lost() {
+#[test]
+fn a_renewal_by_name_touches_only_the_validated_file() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("lease");
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let create = |path: &std::path::Path| {
+        std::fs::write(path, b"lease").unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    let modified = |path: &std::path::Path| path.metadata().unwrap().modified().unwrap();
+    create(&path);
+    let lease = FileLease::new(std::fs::File::open(&path).unwrap(), path.clone()).unwrap();
+    lease.touch_by_name(|| {}).unwrap();
+    assert!(modified(&path) > old);
+    assert_eq!(std::fs::read(&path).unwrap(), b"lease");
+
+    // another file takes the name between the validation and the opening
+    let other = temp.path().join("other");
+    create(&other);
+    let replaced = lease.touch_by_name(|| std::fs::rename(&other, &path).unwrap());
     assert!(matches!(
-        open_lease(&path),
+        replaced,
         Err(object_store::Error::NotFound { .. })
     ));
+    assert_eq!(modified(&path), old);
+
+    let removed = lease.touch_by_name(|| std::fs::remove_file(&path).unwrap());
+    assert!(matches!(removed, Err(object_store::Error::NotFound { .. })));
     assert!(!path.exists());
-    std::fs::write(&path, b"lease").unwrap();
-    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    let lease = Arc::new(open_lease(&path).unwrap());
-    lease.set_modified(old).unwrap();
-    touch_lease(&lease).await.unwrap();
-    assert!(path.metadata().unwrap().modified().unwrap() > old);
-    assert_eq!(std::fs::read(&path).unwrap(), b"lease");
+}
+
+/// Acquirers judge a lease by the times in a directory listing, so a renewal has to show
+/// there while its holder still has the lease.
+#[cfg(feature = "fs")]
+#[tokio::test]
+async fn a_held_lease_is_renewed_in_the_listing_of_another_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::RepoConfig {
+        name: "local".into(),
+        kind: RepoType::Fs,
+        path: Some(temp.path().display().to_string()),
+        conditional_writes: true,
+        ..Default::default()
+    };
+    let env = crate::OpenEnv::default();
+    let repo = Repository::open(&config, &env).await.unwrap();
+    let other = Repository::open(&config, &env).await.unwrap();
+    let guard = acquire_with_refresh(
+        &repo,
+        LockKind::Shared,
+        LockOperation::Restore,
+        &Ctl::default(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    wait_for_renewal(&guard, guard.acquired_at).await;
+    let key = lock_key(guard.id().unwrap());
+    let started = SystemTime::now();
+    let old = started - 2 * STALE;
+    std::fs::File::options()
+        .write(true)
+        .open(temp.path().join(key.as_ref()))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    wait_for_renewal(&guard, LeaseClock::now()).await;
+    let listed: Vec<ObjectMeta> = other
+        .store
+        .list(Some(&Key::from(LOCKS)))
+        .try_collect()
+        .await
+        .unwrap();
+    let lease = listed.iter().find(|m| m.location == key).unwrap();
+    assert!(
+        SystemTime::from(lease.last_modified) + Duration::from_secs(60) > started,
+        "the listing shows {}",
+        lease.last_modified
+    );
+    guard.check_live().await.unwrap();
+    guard.release().await.unwrap();
 }
 
 #[cfg(feature = "fs")]
@@ -306,9 +373,20 @@ async fn filesystem_renewal_touches_only_the_original_inode() {
     assert!(file.metadata().unwrap().modified().unwrap() > initial);
     guard.check_live().await.unwrap();
     std::fs::remove_file(&path).unwrap();
-    let unlinked = file.metadata().unwrap().modified().unwrap();
-    wait_for_renewal(&guard, LeaseClock::now()).await;
-    assert!(file.metadata().unwrap().modified().unwrap() > unlinked);
+    if cfg!(windows) {
+        // the renewal opens the name, so it finds the lease lost instead
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while guard.renewed.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the removed lease was not reported as lost");
+    } else {
+        let unlinked = file.metadata().unwrap().modified().unwrap();
+        wait_for_renewal(&guard, LeaseClock::now()).await;
+        assert!(file.metadata().unwrap().modified().unwrap() > unlinked);
+    }
     assert!(!path.exists());
     assert_eq!(
         guard.check_live().await.unwrap_err().code(),

@@ -31,7 +31,7 @@ pub(crate) fn entry_metadata(entry: &std::fs::DirEntry) -> io::Result<std::fs::M
 
 /// Flush a regular file after copying it. Windows requires write access
 /// for FlushFileBuffers even when all writes went through another handle.
-pub fn sync_file(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
     open_for_sync(path)?.sync_all()
 }
 
