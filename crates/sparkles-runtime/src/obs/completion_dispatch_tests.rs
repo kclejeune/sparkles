@@ -95,14 +95,14 @@ fn completed_on_foreign_thread(body_first: bool, filter_spans: bool) {
                 ..Default::default()
             };
             if body_first {
-                completion.abort_body();
+                completion.abort_body(false);
                 completion.producer_done(report);
             } else {
                 completion.producer_done(report);
-                completion.abort_body();
+                completion.abort_body(false);
             }
             // Logical abort and eventual body destruction may both finalize it.
-            completion.abort_body();
+            completion.abort_body(false);
         });
     })
     .join()
@@ -190,11 +190,15 @@ fn a_dropped_body_logs_the_end_that_was_latched_first() {
         let abort = StreamAbort::default();
         let body = deferred.wrap(axum::body::Body::from("unread"), Some(abort.clone()));
         let report = deferred.clone();
-        abort.bind_observation(move || report.abort_body());
+        abort.bind_end_observation(move |dropped| report.abort_body(dropped));
         let outcome = if limit_first {
             assert!(abort.latch_failure());
             Outcome::Timeout
         } else {
+            if callback_first {
+                // the observer has latched the drop and has yet to report it
+                assert!(abort.latch_drop());
+            }
             Outcome::Cancelled
         };
         if callback_first {
@@ -217,5 +221,6 @@ fn a_dropped_body_logs_the_end_that_was_latched_first() {
     };
     assert_eq!(logged(true, true), (200, "timeout".into()));
     assert_eq!(logged(true, false), (200, "timeout".into()));
+    assert_eq!(logged(false, true), (499, "cancelled".into()));
     assert_eq!(logged(false, false), (499, "cancelled".into()));
 }

@@ -649,7 +649,7 @@ pub async fn observe(State(st): State<Arc<AppState>>, mut req: Request, next: Ne
         let abort = resp.extensions().get::<crate::http::StreamAbort>().cloned();
         *resp.body_mut() = deferred.wrap(body, abort.clone());
         if let Some(abort) = abort {
-            abort.bind_observation(move || deferred.abort_body());
+            abort.bind_end_observation(move |dropped| deferred.abort_body(dropped));
         }
     } else {
         pending.complete(resp.status().as_u16(), &report);

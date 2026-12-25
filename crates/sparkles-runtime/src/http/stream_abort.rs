@@ -68,6 +68,21 @@ impl Abort {
         self.bind(false, Box::new(callback));
     }
 
+    /// Bind an observation that is told whether the client's drop was the first end of
+    /// the body. The callback can run between the latch and the body's own report, so it
+    /// reads the latch when it runs instead of assuming a failure.
+    pub fn bind_end_observation(&self, callback: impl FnOnce(bool) + Send + 'static) {
+        // The signal holds the callback, so the callback must not hold the signal.
+        let signal = Arc::downgrade(&self.0);
+        self.bind_observation(move || {
+            callback(
+                signal
+                    .upgrade()
+                    .is_some_and(|s| s.lock().end == Some(End::Dropped)),
+            );
+        });
+    }
+
     #[cfg(any(test, feature = "failpoints"))]
     pub fn try_lock_free(&self) -> bool {
         self.0.try_lock().is_some()

@@ -484,7 +484,7 @@ impl Stream for Receiver {
         }
         let mut state = this.shared.state.lock();
         state.waker = Some(cx.waker().clone());
-        let action = self.shared.expire_locked(&mut state, Instant::now());
+        let action = this.shared.expire_locked(&mut state, Instant::now());
         let result = if state.aborted {
             Poll::Ready(Some(Err(Shared::failure_io(&state))))
         } else {

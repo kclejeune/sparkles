@@ -49,8 +49,14 @@ impl DeferredReport {
         self.complete();
     }
 
-    pub fn abort_body(&self) {
-        self.body_done(BodyEnd::Failed);
+    /// Report a body that its abort signal ended. `dropped` says that the client's drop
+    /// was latched before any failure.
+    pub fn abort_body(&self, dropped: bool) {
+        self.body_done(if dropped {
+            BodyEnd::Dropped
+        } else {
+            BodyEnd::Failed
+        });
     }
 
     fn body_done(&self, end: BodyEnd) {
