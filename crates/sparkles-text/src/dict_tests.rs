@@ -790,6 +790,87 @@ fn the_format_is_versioned_and_checked() {
     assert!(e.contains(":1:"), "{e}");
 }
 
+/// Replaces the checksum of `bytes` with that of its body, as a crafted file would.
+fn reseal(bytes: &mut [u8]) {
+    let (body, digest) = bytes.split_at_mut(bytes.len() - 32);
+    digest.copy_from_slice(&sha2::Sha256::digest(body));
+}
+
+fn refusal(bytes: &[u8]) -> String {
+    Dictionary::from_bytes(bytes)
+        .err()
+        .expect("the file is refused")
+        .to_string()
+}
+
+/// The parsed source of the small word list of [`write_frequency`].
+fn frequency_parts() -> Parts {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("dict.txt");
+    write_frequency(&f);
+    parse_frequency(&f).unwrap()
+}
+
+#[test]
+fn a_matrix_larger_than_the_file_is_refused_before_it_is_allocated() {
+    let mut parts = frequency_parts();
+    parts.matrix = (u16::MAX, u16::MAX, Vec::new());
+    let e = refusal(&encode(&parts, Layout::Frequency).unwrap());
+    assert!(e.contains("a count runs past the end"), "{e}");
+}
+
+#[test]
+fn categories_are_limited_to_the_bits_of_a_mask() {
+    let with_categories = |n: usize, range: Option<(u32, u8)>| {
+        let mut parts = frequency_parts();
+        let default = parts.categories.pop().unwrap();
+        for i in 1..n {
+            parts.categories.push(Category {
+                name: format!("C{i}"),
+                ..default.clone()
+            });
+        }
+        parts.categories.push(default);
+        parts.unknown = vec![parts.unknown[0]; n];
+        parts
+            .ranges
+            .extend(range.map(|(mask, d)| (0x4E00, 0x9FFF, mask, d)));
+        encode(&parts, Layout::Frequency).unwrap()
+    };
+    // DEFAULT is last, so its bit is the highest one
+    let d = Dictionary::from_bytes(&with_categories(32, Some((1 << 31, 31)))).unwrap();
+    assert_eq!(d.category('a'), (1 << 31, 31));
+    let e = refusal(&with_categories(33, None));
+    assert!(e.contains("33 character categories"), "{e}");
+    // a mask bit without a category
+    let e = refusal(&with_categories(2, Some((0b110, 1))));
+    assert!(e.contains("names no category"), "{e}");
+}
+
+#[test]
+fn a_word_index_past_the_word_table_is_refused() {
+    let bytes = encode(&frequency_parts(), Layout::Frequency).unwrap();
+    // the word table follows the header, no strings and six entries of 19 bytes
+    let at = 13 + 4 + 4 + 6 * 19;
+    assert_eq!(bytes[at..at + 4], 5u32.to_le_bytes());
+    let mut short = bytes.clone();
+    short[at..at + 4].copy_from_slice(&4u32.to_le_bytes());
+    short.drain(at + 4 + 4 * 8..at + 4 + 5 * 8);
+    reseal(&mut short);
+    let e = refusal(&short);
+    assert!(e.contains("past the end of its table"), "{e}");
+}
+
+#[test]
+fn a_korean_entry_without_a_part_of_speech_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_kodic(tmp.path());
+    let mut parts = parse_mecab(tmp.path(), Layout::KoDic).unwrap();
+    parts.entries[0].pos = NONE;
+    let e = refusal(&encode(&parts, Layout::KoDic).unwrap());
+    assert!(e.contains("refers past the end"), "{e}");
+}
+
 #[test]
 fn a_korean_compound_keeps_only_the_parts_that_its_word_covers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -810,6 +891,103 @@ fn a_korean_compound_keeps_only_the_parts_that_its_word_covers() {
     let mut both = first.to_vec();
     both.push(("서울".to_string(), 7, 13, 2));
     assert_eq!(words("썸남 서울"), both);
+}
+
+#[test]
+fn the_word_index_check_accepts_what_the_builder_writes() {
+    let build = |keys: &std::collections::BTreeSet<Vec<u8>>| {
+        let mut b = tantivy_fst::MapBuilder::memory();
+        for (i, k) in keys.iter().enumerate() {
+            b.insert(k, i as u64).unwrap();
+        }
+        b.into_inner().unwrap()
+    };
+    // keys that give nodes of every kind: up to 256 transitions, final nodes with
+    // transitions, shared suffixes and distances of several bytes
+    let mut keys = std::collections::BTreeSet::new();
+    fst_check::open(&build(&keys), 0).unwrap();
+    for i in 0..40_000u32 {
+        let h = i.wrapping_mul(0x9E37_79B1).to_be_bytes();
+        keys.insert(h[..1 + i as usize % 4].to_vec());
+        keys.insert(format!("word{}", i % 5000).into_bytes());
+    }
+    let bytes = build(&keys);
+    fst_check::open(&bytes, keys.len()).unwrap();
+    assert!(fst_check::open(&bytes, keys.len() - 1).is_err());
+    assert!(fst_check::open(&bytes, 0).is_err());
+}
+
+#[test]
+fn the_word_index_check_reads_fst_version_1() {
+    // Written by version 0.2.0 of the `fst` crate, whose nodes with more than 32
+    // transitions have no index by input byte: the keys A to h and Az, in order, each
+    // with its position.
+    const V1: &str = "010000000000000000000000000000000001007a11412827262524232221201f\
+                      1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070605040302000000\
+                      0000000000000000000000000000000000000000000000000000000000000000\
+                      0000000000016867666564636261605f5e5d5c5b5a595857565554535251504f\
+                      4e4d4c4b4a494847464544434241112829000000000000008f00000000000000";
+    let mut bytes: Vec<u8> = (0..V1.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&V1[i..i + 2], 16).unwrap())
+        .collect();
+    let mut keys: Vec<Vec<u8>> = (b'A'..=b'h').map(|b| vec![b]).collect();
+    keys.insert(1, b"Az".to_vec());
+    let fst = fst_check::open(&bytes, keys.len()).unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(fst.get(k).map(|o| o.value()), Some(i as u64), "{k:?}");
+    }
+    assert!(fst_check::open(&bytes, keys.len() - 1).is_err());
+    // version 2 has the index, which these bytes have no room for
+    bytes[0] = 2;
+    assert!(fst_check::open(&bytes, keys.len()).is_err());
+}
+
+#[test]
+fn a_file_with_any_byte_changed_never_panics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("dict.txt");
+    write_frequency(&file);
+    let (ja, ko) = (tmp.path().join("ja"), tmp.path().join("ko"));
+    std::fs::create_dir(&ja).unwrap();
+    std::fs::create_dir(&ko).unwrap();
+    write_ipadic(&ja);
+    write_kodic(&ko);
+    let mut panics = Vec::new();
+    for (source, layout, text) in [
+        (&file, Layout::Frequency, "研究生命起源と"),
+        (&ja, Layout::Ipadic, "東京都庁に住んでいるコンピューター a"),
+        (&ko, Layout::KoDic, "서울은 썸남 입니다 a"),
+    ] {
+        let bytes = compile(source, layout).unwrap();
+        let body = bytes.len() - 32;
+        // a cut anywhere is refused
+        for n in 0..body {
+            let mut cut = bytes[..n].to_vec();
+            cut.extend_from_slice(&[0; 32]);
+            reseal(&mut cut);
+            assert!(
+                Dictionary::from_bytes(&cut).is_err(),
+                "{layout:?} cut at {n}"
+            );
+        }
+        for at in 0..body {
+            for value in [0x00, 0x01, 0x7F, 0x80, 0xFF, bytes[at] ^ 0x40] {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                reseal(&mut changed);
+                let read = std::panic::catch_unwind(|| {
+                    if let Ok(d) = Dictionary::from_bytes(&changed) {
+                        tokens(&d, text);
+                    }
+                });
+                if read.is_err() {
+                    panics.push((layout, at, value));
+                }
+            }
+        }
+    }
+    assert!(panics.is_empty(), "{panics:?}");
 }
 
 #[test]

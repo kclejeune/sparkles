@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tantivy::tokenizer::{Token, Tokenizer};
 use tantivy_fst::raw::Fst;
 
+mod fst_check;
 #[rustfmt::skip]
 mod java_tables;
 mod morph;
@@ -182,6 +183,10 @@ struct Category {
     /// make unknown words of 1 to `length` characters
     length: u8,
 }
+
+/// The most character categories a dictionary holds: a range names its categories in a
+/// 32-bit mask.
+const MAX_CATEGORIES: usize = 32;
 
 /// The source of a dictionary, parsed: what the compiled file holds.
 #[derive(Default)]
@@ -519,8 +524,10 @@ fn parse_char_def(text: &str) -> Result<(Vec<Category>, Vec<(u32, u32, u32, u8)>
             let [name, invoke, group, length] = f[..] else {
                 return Err(bad(format!("{at}: expected NAME invoke group length")));
             };
-            if cats.len() == 32 {
-                return Err(bad("char.def has more than 32 categories"));
+            if cats.len() == MAX_CATEGORIES {
+                return Err(bad(format!(
+                    "char.def has more than {MAX_CATEGORIES} categories"
+                )));
             }
             cats.push(Category {
                 name: name.to_string(),
@@ -739,10 +746,18 @@ impl<'a> Reader<'a> {
     /// A count of items of at least `size` bytes each, checked against what is left.
     fn count(&mut self, size: usize) -> Result<usize> {
         let n = self.u32()? as usize;
-        if n.saturating_mul(size) > self.b.len() - self.at {
+        self.fits(n, size)?;
+        Ok(n)
+    }
+    /// Refuses `n` items of at least `size` bytes each when fewer bytes are left, so that
+    /// a table is allocated only for items the file can hold.
+    fn fits(&self, n: usize, size: usize) -> Result<()> {
+        if n.checked_mul(size)
+            .is_none_or(|bytes| bytes > self.b.len() - self.at)
+        {
             return Err(bad("a count runs past the end of the file"));
         }
-        Ok(n)
+        Ok(())
     }
 }
 
@@ -910,14 +925,23 @@ impl Dictionary {
             word_ranges.push((r.u32()?, r.u32()?));
         }
         let fst_len = r.u64()? as usize;
-        let fst = Fst::new(r.take(fst_len)?.to_vec()).map_err(bad)?;
+        let fst = fst_check::open(r.take(fst_len)?, word_ranges.len())?;
         let size_r = r.u16()? as usize;
         let size_l = r.u16()? as usize;
-        let mut costs = Vec::with_capacity(size_r * size_l);
-        for _ in 0..size_r * size_l {
+        let cells = size_r
+            .checked_mul(size_l)
+            .ok_or_else(|| bad("the connection matrix is too large"))?;
+        r.fits(cells, 2)?;
+        let mut costs = Vec::with_capacity(cells);
+        for _ in 0..cells {
             costs.push(r.i16()?);
         }
         let n = r.count(7)?;
+        if n > MAX_CATEGORIES {
+            return Err(bad(format!(
+                "{n} character categories, more than {MAX_CATEGORIES}"
+            )));
+        }
         let mut categories = Vec::with_capacity(n);
         for _ in 0..n {
             let name = r.string()?;
@@ -938,7 +962,8 @@ impl Dictionary {
         let mut astral = Vec::new();
         for _ in 0..n {
             let (lo, hi, mask, d) = (r.u32()?, r.u32()?, r.u32()?, r.u8()?);
-            if d as usize >= categories.len() || lo > hi {
+            if d as usize >= categories.len() || u64::from(mask) >> categories.len() != 0 || lo > hi
+            {
                 return Err(bad("a character range names no category"));
             }
             for c in lo..=hi.min(0xFFFF) {
@@ -960,6 +985,8 @@ impl Dictionary {
             e.kind <= KIND_PREANALYSIS
                 && (e.right as usize) < size_r
                 && (e.left as usize) < size_l
+                // the Korean segmenter reads the part of speech of every entry
+                && (layout != Layout::KoDic || e.pos != NONE)
                 && [e.pos, e.base, e.parts]
                     .iter()
                     .all(|&s| s == NONE || (s as usize) < strings.len())
