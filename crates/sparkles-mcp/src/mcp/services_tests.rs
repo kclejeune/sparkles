@@ -64,7 +64,7 @@ async fn query_grants_are_checked_before_history_is_resolved() {
         unknown["atCommit"] = json!(50000);
         // the state does not exist, which only a caller with the grant learns
         let e = run(&s, &reader, tool, unknown.clone()).await.unwrap_err();
-        assert_eq!(e.code, "unknown-commit", "{tool}: {}", e.message);
+        assert_eq!(&*e.code, "unknown-commit", "{tool}: {}", e.message);
         let mut named = args.clone();
         named["at"] = json!("snapshot:absent");
         for args in [unknown, named, args] {
