@@ -342,6 +342,45 @@ async fn cancelling_an_old_view_build_keeps_the_rebuild() {
     assert_eq!(held(&s, OUT), 2);
 }
 
+/// A task that starts after its evaluation reports how that one ended, and not the
+/// rebuild that was cancelled since.
+#[tokio::test]
+async fn a_queued_view_build_reports_its_own_result() {
+    for definition in [
+        serde_json::json!({ "query": COPY, "mode": "graph" }),
+        serde_json::json!({ "query": TEAM }),
+    ] {
+        let s = server();
+        let (release, _) = take_the_slot(&s);
+        let ds = s.state.get("ds").unwrap();
+        let views = ds.dataset.inner_state().views.clone();
+        let r = send(&s.app, req("PUT", "/$/views/ds/v", &definition.to_string())).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        let first = r.json()["task"].as_str().unwrap().to_string();
+        let waiting = views.clone();
+        tokio::task::spawn_blocking(move || waiting.wait_built("v", Duration::from_secs(30)))
+            .await
+            .unwrap()
+            .unwrap();
+        let pause = views
+            .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let r = send(&s.app, req("POST", "/$/views/ds/v/rebuild", "")).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let second = r.json()["task"].as_str().unwrap().to_string();
+        let r = send(&s.app, req("DELETE", &format!("/$/tasks/{second}"), "")).await;
+        assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
+        drop(pause);
+        let r = send(&s.app, req("GET", "/$/views/ds/v", "")).await;
+        assert_eq!(r.json()["state"], "suspended", "{}", r.text());
+        drop(release);
+        let task = wait_task(&s.state, &first).await;
+        assert_eq!(task.state, "done", "{definition}: {:?}", task.message);
+        let message = task.message.unwrap();
+        assert!(message.starts_with("view v built at commit"), "{message}");
+    }
+}
+
 /// A task that the full queue does not admit ends as cancelled and stops the evaluation.
 #[tokio::test]
 async fn a_view_build_that_is_not_admitted_is_suspended() {

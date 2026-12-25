@@ -4,15 +4,41 @@ use super::*;
 
 /// One evaluation of a view from scratch, which a definition or a rebuild asks for. A
 /// later one of the same view is another build, also with the same definition, so
-/// [`Runtime::cancel_build`] never stops it in place of this one.
+/// [`Runtime::cancel_build`] never stops it in place of this one. It keeps how the
+/// evaluation ended, whatever happens to the view afterwards.
 #[derive(Clone, Debug, Default)]
-pub struct ViewBuild(Arc<()>);
+pub struct ViewBuild(Arc<std::sync::OnceLock<ViewInfo>>);
 
 impl ViewBuild {
     pub(super) fn is(&self, other: &ViewBuild) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// The view as it was when the evaluation ended, `None` while it goes on. It changes
+    /// under the registry's lock only.
+    pub(super) fn ended(&self) -> Option<&ViewInfo> {
+        self.0.get()
+    }
+
+    /// Record that the evaluation ended with `info`, unless it ended before.
+    pub(super) fn end(&self, mut info: ViewInfo) {
+        info.plan = None;
+        let _ = self.0.set(info);
+    }
+
+    /// Record that the evaluation, whose view is `info`, ends for `reason` without a
+    /// result.
+    fn abandon(&self, mut info: ViewInfo, reason: &str) {
+        info.state = ViewState::Suspended {
+            reason: reason.to_string(),
+        };
+        self.end(info);
+    }
 }
+
+/// Why an evaluation ended that a new definition or a rebuild replaced.
+const SUPERSEDED: &str =
+    "superseded: the view was defined again or rebuilt before its evaluation finished";
 
 impl ViewEntry {
     pub(super) fn resume(&mut self) {
@@ -167,6 +193,7 @@ impl Runtime {
             }
             let (target, lagging) = self.lagging_cells(&mut reg);
             // a new definition is the operator's: it runs, and no longer waits for a check
+            let former = self.unfinished(&reg, name);
             let entry = ViewEntry::new(name, def, None);
             let build = entry.build.clone();
             let old = reg.views.insert(name.to_string(), entry);
@@ -184,6 +211,9 @@ impl Runtime {
                     reg.views.insert(name.to_string(), old);
                 }
             } else {
+                if let Some((former, info)) = former {
+                    former.abandon(info, SUPERSEDED);
+                }
                 if let Some(cell) = old.and_then(|entry| entry.cell)
                     && !reg.views[name]
                         .cell
@@ -276,6 +306,12 @@ impl Runtime {
             if let Some(root) = &self.root {
                 views::remove(root, name)?;
             }
+            if let Some((build, info)) = self.unfinished(&reg, name) {
+                build.abandon(
+                    info,
+                    "removed: the view was deleted before its evaluation finished",
+                );
+            }
             let old = reg.views.remove(name).expect("checked above");
             self.auth.clear();
             if let Some(c) = old.cell {
@@ -336,6 +372,10 @@ impl Runtime {
             }
             e.paused = false;
         }
+        if let Some((former, info)) = self.unfinished(&reg, name) {
+            former.abandon(info, SUPERSEDED);
+        }
+        let e = reg.views.get_mut(name).expect("found above");
         e.resume();
         let (revision, build) = (e.revision.clone(), e.build.clone());
         drop(reg);
@@ -346,6 +386,29 @@ impl Runtime {
         self.propagate(None, Some((name, &revision)));
         self.kick();
         Ok(build)
+    }
+
+    /// The current evaluation of view `name` and its view, if it goes on. One that has
+    /// ended is recorded, so call this before a change that hides how it ended.
+    fn unfinished(&self, reg: &Registry, name: &str) -> Option<(ViewBuild, ViewInfo)> {
+        let e = reg.views.get(name)?;
+        if e.build.ended().is_some() {
+            return None;
+        }
+        let info = self.info(name, e, 0, reg);
+        if info.state != ViewState::Building {
+            e.build.end(info);
+            return None;
+        }
+        Some((e.build.clone(), info))
+    }
+
+    /// Record how the evaluations ended that a round finished, before a later round or
+    /// change gives their views another state.
+    pub(super) fn settle_builds(&self, reg: &Registry) {
+        for name in reg.views.keys() {
+            drop(self.unfinished(reg, name));
+        }
     }
 
     pub(super) fn info(&self, name: &str, e: &ViewEntry, head: u64, reg: &Registry) -> ViewInfo {
@@ -585,6 +648,31 @@ impl Runtime {
         timeout: Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ViewInfo> {
+        self.wait_state(name, None, timeout, check)
+    }
+
+    /// Wait until the evaluation `build` of view `name` has ended, as
+    /// [`wait_built_checked`](Self::wait_built_checked) does, and return the view as it
+    /// was then, without its plan. What happened to the view since does not matter. An
+    /// evaluation that a new definition, a rebuild or a deletion ended early is returned
+    /// as suspended, with that reason.
+    pub fn wait_build(
+        &self,
+        name: &str,
+        build: &ViewBuild,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ViewInfo> {
+        self.wait_state(name, Some(build), timeout, check)
+    }
+
+    fn wait_state(
+        &self,
+        name: &str,
+        build: Option<&ViewBuild>,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ViewInfo> {
         let _operation = Operation::enter();
         let until = Instant::now() + timeout;
         let mut last_info: Option<ViewInfo> = None;
@@ -605,6 +693,10 @@ impl Runtime {
                 if self.is_closed() {
                     return Err(crate::error("views-unavailable", "the dataset is closing"));
                 }
+                // A build that is no longer the view's has ended under this lock.
+                if let Some(end) = build.and_then(ViewBuild::ended) {
+                    return Ok(end.clone());
+                }
                 let e = reg.view(name)?;
                 let snapshot = e
                     .cell
@@ -613,6 +705,9 @@ impl Runtime {
                 if snapshot.is_some() || e.cell.is_none() {
                     let head = snapshot.as_ref().map_or(0, |i| i.applied);
                     let info = self.info_from_snapshot(name, e, head, &reg, snapshot);
+                    if build.is_some() && info.state != ViewState::Building {
+                        e.build.end(info.clone());
+                    }
                     #[cfg(test)]
                     if let Some(hook) = self.wait_info_hook.lock().clone() {
                         hook();

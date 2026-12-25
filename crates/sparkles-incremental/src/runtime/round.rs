@@ -234,6 +234,7 @@ impl Runtime {
         if !mode_rotated && self.publish_outputs(store) {
             worked = true;
         }
+        self.settle_builds(&self.reg.lock());
         if !mode_rotated && self.state_root().is_some() {
             let due = self.last_checkpoint.lock().elapsed()
                 >= Duration::from_secs(self.opts.read().checkpoint_seconds);

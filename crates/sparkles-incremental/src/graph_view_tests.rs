@@ -387,6 +387,48 @@ fn a_cancelled_build_waits_for_a_rebuild() {
     rt.close(&s);
 }
 
+/// Each evaluation keeps how it ended, whatever the view does afterwards.
+#[test]
+fn a_build_keeps_its_own_end() {
+    use std::time::Duration;
+    for def in [ViewDef::graph(PAIRS), ViewDef::table(PAIRS)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        let put = || {
+            rt.put_build(&s, "pairs", def.clone(), |_| Ok(()))
+                .unwrap()
+                .1
+        };
+        let rebuild = || rt.rebuild_build("pairs", |_| Ok(())).unwrap();
+        let end = |build| {
+            rt.wait_build("pairs", build, Duration::from_secs(5), &|| Ok(()))
+                .unwrap()
+                .state
+        };
+        let reason = |build| match end(build) {
+            ViewState::Suspended { reason } => reason,
+            other => panic!("{other:?}"),
+        };
+        let replaced = put();
+        let built = put();
+        rt.round(&s);
+        let cancelled = rebuild();
+        assert!(rt.cancel_build("pairs", Some(&cancelled)).unwrap());
+        let rebuilt = rebuild();
+        rt.round(&s);
+        let removed = rebuild();
+        rt.remove(&s, "pairs", false, |_| Ok(())).unwrap();
+        assert!(reason(&replaced).starts_with("superseded"));
+        assert_eq!(end(&built), ViewState::Current);
+        assert!(reason(&cancelled).starts_with("cancelled"));
+        assert_eq!(end(&rebuilt), ViewState::Current);
+        assert!(reason(&removed).starts_with("removed"));
+        rt.close(&s);
+    }
+}
+
 /// A view over its budget is suspended and leaves its graph alone.
 #[test]
 fn a_view_over_its_budget_writes_nothing() {

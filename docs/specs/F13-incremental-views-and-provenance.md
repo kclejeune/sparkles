@@ -2102,8 +2102,10 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   main, so a view that selects other branches marks its graph when it is defined.
 - **Tasks.** The `view-build` task ends once the graph is written, fails with the reason
   when the view is suspended or failed, and can be cancelled, also while it is queued. A
-  task stands for one evaluation, so cancelling an old one leaves a later rebuild running,
-  and a task that the server does not admit cancels its evaluation. A cancelled view stays
+  task stands for one evaluation and reports how that one ended, also when the task starts
+  after a later rebuild. Cancelling an old task leaves a later rebuild running. A task
+  whose evaluation was replaced or deleted before it finished fails with that reason, and
+  a task that the server does not admit cancels its evaluation. A cancelled view stays
   suspended until a rebuild, and a round that has not started its commit drops the view's
   output. Three commits in a row that exceed the pass timeout suspend the view, while
   waiting for another writer does not count. The task follows the view on main only, and

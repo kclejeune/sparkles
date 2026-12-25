@@ -426,9 +426,9 @@ impl Runtime {
             let mut reg = self.reg.lock();
             let (info, asked) = {
                 let e = reg.view(name)?;
-                // a graph that was written ended its build, also while the view is
-                // evaluated again under another mode
-                let asked = build.is_none_or(|b| b.is(&e.build) && e.output.at().is_none());
+                // a build that ended goes on no more, also while the view is evaluated
+                // again under another mode
+                let asked = build.is_none_or(|b| b.is(&e.build) && b.ended().is_none());
                 (self.info(name, e, 0, &reg), asked)
             };
             let building = info.state == ViewState::Building && asked;
@@ -828,6 +828,7 @@ impl Runtime {
                 e.output.commit = seq;
             }
         }
+        self.settle_builds(&reg);
         drop(reg);
         // the leases return their credit after the registry is unlocked
         drop(pending);

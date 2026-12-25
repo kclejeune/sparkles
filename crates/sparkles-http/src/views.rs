@@ -281,7 +281,9 @@ fn build_task(
         },
         move |t| {
             let runtime = &followed.dataset.inner_state().views;
-            let built = runtime.wait_built_checked(&name, Duration::from_secs(24 * 3600), &|| {
+            // the result of this evaluation, also when the task starts after a later one
+            let limit = Duration::from_secs(24 * 3600);
+            let built = runtime.wait_build(&name, &build, limit, &|| {
                 if t.is_cancelled() {
                     return Err(sparkles::Error::Cancelled);
                 }
