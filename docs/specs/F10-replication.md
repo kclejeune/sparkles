@@ -3350,7 +3350,10 @@ datasetId || lineage || streamPos || parentRecordHash || clusterIncarnation ||
 fencingEpoch || tag || payloadDigest)`. Integers are little-endian and UUIDs are their 16
 raw bytes. `payloadDigest` is the SHA-256 of the event's canonical payload, whose byte
 strings and lists carry `u64` lengths, whose maps are sorted by key, and whose booleans and
-option markers are one byte that is 0 or 1. The payload covers no generation number, local
+option markers are one byte that is 0 or 1. A payload is at most 32 MiB, because its
+hexadecimal form is one term of the wire and a patch reader accepts terms of up to 64 MiB. A
+list has at most 1,048,576 entries. The writer and the reader both enforce the limits. The
+payload covers no generation number, local
 identifier, transfer mode or JSON serialization order.
 
 | Tag | Event | Payload |
@@ -3394,8 +3397,11 @@ bytes and spellings, and it validates a whole page before it applies any part of
 A record's position is the applied position plus one, its commit sequence is its parent's
 plus one, and its parent hash, lineage and term match the applied cut. Only `term-start`
 changes the lineage or the term. It takes the position after the fork, and on a stream with
-a term it must advance the epoch within the same incarnation. A manual promotion uses a
-decision digest over the stream, the previous dataset, the fork and the new lineage.
+a term it must advance the epoch within the same incarnation. Its identity map must equal
+the previous map with the fork added, so it cannot rewrite an earlier identity. A manual
+promotion uses a decision digest over the stream, the previous dataset, the fork and the new
+lineage, and every reader verifies it. The authority that selects a fenced term proves that
+term's decision.
 
 A cut encodes the record header with its own hash in the parent's place, followed by the
 last term position, the anchor kind, each member's head, the control sequence, the settings

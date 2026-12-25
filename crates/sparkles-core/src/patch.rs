@@ -32,6 +32,7 @@ mod read;
 mod tests_read;
 mod thrift;
 
+pub(crate) use read::MAX_TERM_BYTES;
 pub use read::{PatchError, PatchErrorKind, PatchReader, PatchRow, PrevMismatch, binary_for_path};
 
 use crate::store::DiffOp;

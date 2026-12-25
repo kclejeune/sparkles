@@ -34,11 +34,22 @@ use uuid::Uuid;
 pub const RECORD_FORMAT_V2: u32 = 2;
 
 /// The largest canonical payload that a reader accepts. A data commit's quads are not part
-/// of its payload, so only settings content, policies and control frames approach it.
-pub const MAX_PAYLOAD: usize = 63 << 20;
+/// of its payload, so only settings content, policies and control frames approach it. The
+/// wire carries the payload in hexadecimal as one literal, so it is half of the longest
+/// term that the patch readers accept.
+pub const MAX_PAYLOAD: usize = crate::patch::MAX_TERM_BYTES / 2;
 
-/// The most entries of one list in a payload.
+/// The most entries of one list in a payload or a cut, for its writer and its reader.
 const MAX_ITEMS: u64 = 1 << 20;
+
+fn check_items(len: usize) -> Result<()> {
+    if len as u64 > MAX_ITEMS {
+        return Err(Error::Invalid(format!(
+            "replication record format 2: a list of {len} entries exceeds the limit of {MAX_ITEMS}"
+        )));
+    }
+    Ok(())
+}
 
 const RECORD_DOMAIN: &[u8] = b"sparkles-replication-record-v2\0";
 const IDENTITY_DOMAIN: &[u8] = b"sparkles-public-identity-map-v2\0";
@@ -288,6 +299,10 @@ impl IdentityMap {
     }
 
     fn check(&self) -> Result<()> {
+        check_items(self.members.len())?;
+        for m in &self.members {
+            check_items(m.former.len())?;
+        }
         if self.members.first().is_none_or(|m| m.ordinal != 0) {
             return Err(corrupt("an identity map starts with main"));
         }
@@ -777,13 +792,17 @@ impl EventV2 {
                 if c.branch_id.is_nil() {
                     return Err(corrupt("a data commit names no branch"));
                 }
+                check_items(c.bnode_map.as_ref().map_or(0, BTreeMap::len))?;
             }
             Self::SettingsUpdate(s) => {
+                check_items(s.files.len())?;
+                check_items(s.prefixes.len())?;
                 if s.files.keys().any(|p| !safe_path(p)) {
                     return Err(corrupt("a settings path leaves the dataset directory"));
                 }
             }
             Self::BranchLifecycle(b) => {
+                check_items(b.policy.as_ref().map_or(0, BTreeMap::len))?;
                 if b.name.is_empty() || b.branch_id.is_nil() {
                     return Err(corrupt("a branch event names no branch"));
                 }
@@ -1032,6 +1051,21 @@ impl EnvelopeV2 {
         {
             return Err(corrupt("a term start does not follow the fork it names"));
         }
+        // No authority selected an unfenced term, so its decision follows from the record.
+        // The decision of a fenced term is proven by the authority that selected it.
+        if let EventV2::TermStart(t) = &self.event
+            && self.header.fencing_epoch == 0
+            && t.decision
+                != TermStart::local_decision(
+                    self.header.stream_id,
+                    t.previous_dataset_id,
+                    t.fork_pos,
+                    t.fork_hash,
+                    self.header.lineage,
+                )
+        {
+            return Err(corrupt("a manual term start has another decision"));
+        }
         match (&self.event, &self.body) {
             (EventV2::DataCommit(c), Body::Changes(changes)) => check_changes(c, changes),
             (EventV2::DataCommit(c), Body::Copy) if c.commit.bulk => Ok(()),
@@ -1174,6 +1208,7 @@ impl StreamCut {
 
     pub fn check(&self) -> Result<()> {
         check_term(self.cluster_incarnation, self.fencing_epoch)?;
+        check_items(self.heads.len())?;
         if self.stream_id.is_nil() || !self.heads.contains_key(&self.dataset_id) {
             return Err(corrupt("a cut names no stream or has no main head"));
         }
@@ -1243,20 +1278,23 @@ impl StreamCut {
         next.anchor = AnchorKind::Chain;
         if let EventV2::TermStart(t) = &env.event {
             let head = self.heads[&self.dataset_id];
-            let main = &t.identities.members[0];
+            if self.heads.len() != 1 || t.identities.members.len() != 1 {
+                return Err(Error::Unsupported(
+                    "a term start of an ordered family with branches".into(),
+                ));
+            }
+            // The whole new map follows from the map before it, so no earlier identity or
+            // fork can be rewritten under a valid predecessor digest.
             if t.previous_dataset_id != self.dataset_id
-                || t.identities.predecessor != self.lineage
-                || main.former.last().is_none_or(|f| f.end != head)
+                || t.identities
+                    != self
+                        .identities()?
+                        .promoted(h.dataset_id, head, self.stream_pos)?
             {
                 return Err(Error::Diverged(format!(
                     "the term start at streamPos {} replaces another history",
                     h.stream_pos
                 )));
-            }
-            if self.heads.len() != 1 || t.identities.members.len() != 1 {
-                return Err(Error::Unsupported(
-                    "a term start of an ordered family with branches".into(),
-                ));
             }
             // An unfenced stream may start a fenced term, and a fenced one only a later
             // term of the same incarnation.
@@ -1299,21 +1337,7 @@ impl StreamCut {
             )));
         }
         match &env.event {
-            EventV2::DataCommit(c) => {
-                let head = next.heads.get_mut(&c.branch_id).ok_or_else(|| {
-                    Error::Diverged(format!(
-                        "streamPos {} commits to the unknown branch {}",
-                        h.stream_pos, c.branch_id
-                    ))
-                })?;
-                if *head != c.commit.seq - 1 {
-                    return Err(Error::Diverged(format!(
-                        "streamPos {} is commit {} of a branch at commit {head}",
-                        h.stream_pos, c.commit.seq
-                    )));
-                }
-                *head = c.commit.seq;
-            }
+            EventV2::DataCommit(c) => next.move_head(h.stream_pos, c.branch_id, c.commit.seq)?,
             EventV2::SettingsUpdate(s) => {
                 if self.settings_tag.as_deref().unwrap_or("") != s.previous_tag {
                     return Err(Error::Diverged(format!(
@@ -1332,6 +1356,37 @@ impl StreamCut {
         }
         next.check()?;
         Ok(next)
+    }
+
+    /// The identities at this cut. Without a term start they are main's alone, which the
+    /// lineage must confirm.
+    fn identities(&self) -> Result<IdentityMap> {
+        if let Some(t) = &self.term {
+            return Ok(t.identities.clone());
+        }
+        let first = IdentityMap::genesis(self.dataset_id);
+        if first.digest()? != self.lineage {
+            return Err(Error::Unsupported(
+                "a term start after a cut that does not hold its own identities".into(),
+            ));
+        }
+        Ok(first)
+    }
+
+    /// Move the head of `branch_id` to `seq`, the commit at position `at`.
+    fn move_head(&mut self, at: u64, branch_id: Uuid, seq: u64) -> Result<()> {
+        let head = self.heads.get_mut(&branch_id).ok_or_else(|| {
+            Error::Diverged(format!(
+                "streamPos {at} commits to the unknown branch {branch_id}"
+            ))
+        })?;
+        if head.checked_add(1) != Some(seq) {
+            return Err(Error::Diverged(format!(
+                "streamPos {at} is commit {seq} of a branch at commit {head}"
+            )));
+        }
+        *head = seq;
+        Ok(())
     }
 
     /// Check a whole page and return the cut after it.

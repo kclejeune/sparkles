@@ -542,3 +542,129 @@ fn a_configuration_reference_names_its_kind() {
         Err(Error::Unsupported(_))
     ));
 }
+
+/// A valid predecessor digest and a correct last fork do not let a term start rewrite an
+/// earlier identity, its fork, or the head at the fork.
+#[test]
+fn a_term_start_keeps_the_whole_ancestry() {
+    let (_, first) = golden();
+    let good = term_start(&first, id(0xd3));
+    first.follow(&good).unwrap();
+    let edits: [fn(&mut Vec<FormerIdentity>); 5] = [
+        |f| f[0].id = id(0xee),
+        |f| f[0].end = 0,
+        |f| f[0].end_stream_pos = 1,
+        |f| {
+            f.remove(0);
+        },
+        |f| f[1].end += 1,
+    ];
+    for edit in edits {
+        let EventV2::TermStart(mut t) = good.event.clone() else {
+            unreachable!()
+        };
+        edit(&mut t.identities.members[0].former);
+        let mut header = good.header;
+        header.lineage = t.identities.digest().unwrap();
+        t.decision = TermStart::local_decision(
+            header.stream_id,
+            t.previous_dataset_id,
+            t.fork_pos,
+            t.fork_hash,
+            header.lineage,
+        );
+        assert_eq!(t.identities.predecessor, first.lineage);
+        // the record is valid by itself, and only the cut shows what it rewrites
+        let bad = EnvelopeV2::new(header, EventV2::TermStart(t), Body::None).unwrap();
+        assert!(matches!(first.follow(&bad), Err(Error::Diverged(_))));
+    }
+
+    // a cut whose lineage it cannot explain starts no term
+    let mut unknown = first.clone();
+    (unknown.term, unknown.marker_pos) = (None, 0);
+    unknown.check().unwrap();
+    assert!(matches!(unknown.follow(&good), Err(Error::Unsupported(_))));
+}
+
+/// The decision of a manual promotion follows from its record. A fenced term's decision
+/// belongs to the authority that made it.
+#[test]
+fn a_manual_decision_is_verified() {
+    let (_, cut) = golden();
+    let good = term_start(&cut, id(0xd3));
+    let EventV2::TermStart(mut t) = good.event.clone() else {
+        unreachable!()
+    };
+    t.decision[0] ^= 1;
+    let event = EventV2::TermStart(t);
+    assert!(EnvelopeV2::new(good.header, event.clone(), Body::None).is_err());
+    let mut bad = good.clone();
+    bad.event = event.clone();
+    bad.record_hash = bad
+        .header
+        .record_hash(5, &payload_digest(&event.payload().unwrap()));
+    assert!(matches!(bad.verify(), Err(Error::Corrupt(_))));
+    assert!(cut.follow(&bad).is_err());
+
+    let mut fenced = good.header;
+    fenced.cluster_incarnation = id(0xaa);
+    fenced.fencing_epoch = 1;
+    EnvelopeV2::new(fenced, event, Body::None).unwrap();
+}
+
+/// The largest payload that can be written can be read in both wire forms, and one more
+/// byte cannot be written.
+#[test]
+fn the_largest_payload_round_trips() {
+    let header = StreamCut::genesis(id(STREAM), id(MAIN))
+        .unwrap()
+        .next_header()
+        .unwrap();
+    let event = |len: usize| {
+        let mut s = settings();
+        s.files = BTreeMap::from([("queries.json".into(), Some(vec![0x5a; len]))]);
+        EventV2::SettingsUpdate(s)
+    };
+    let most = MAX_PAYLOAD - event(0).payload().unwrap().len();
+    let env = EnvelopeV2::new(header, event(most), Body::None).unwrap();
+    for binary in [false, true] {
+        let bytes = wire(std::slice::from_ref(&env), binary);
+        let read = read_envelopes_v2(&bytes[..], binary).unwrap();
+        assert!(read == [env.clone()], "binary {binary}");
+    }
+    let long = EnvelopeV2::new(header, event(most + 1), Body::None);
+    assert!(matches!(long.err(), Some(Error::Invalid(_))));
+}
+
+/// A list of the most entries round-trips, and a longer one is refused by its writer too.
+#[test]
+fn list_limits_hold_for_the_writer_and_the_reader() {
+    let event = |n: u64| {
+        let mut c = data(1);
+        c.bnode_map = Some((0..n).map(|i| (i, i)).collect());
+        EventV2::DataCommit(c)
+    };
+    let most = event(MAX_ITEMS);
+    let bytes = most.payload().unwrap();
+    assert!(EventV2::from_payload(1, &bytes).unwrap() == most);
+    assert!(matches!(
+        event(MAX_ITEMS + 1).payload(),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut map = IdentityMap::genesis(id(MAIN));
+    map.members[0].former = (0..=MAX_ITEMS)
+        .map(|i| FormerIdentity {
+            id: id(0x1_0000 + u128::from(i)),
+            end: i,
+            end_stream_pos: i + 1,
+        })
+        .collect();
+    assert!(map.digest().is_err());
+    map.members[0].former.pop();
+    map.digest().unwrap();
+    let mut cut = StreamCut::genesis(id(STREAM), id(MAIN)).unwrap();
+    cut.heads
+        .extend((0..MAX_ITEMS).map(|i| (id(0x1_0000 + u128::from(i)), 0)));
+    assert!(cut.encode().is_err());
+}
