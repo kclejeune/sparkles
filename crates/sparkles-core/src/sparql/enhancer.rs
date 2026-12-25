@@ -19,7 +19,7 @@
 //! that could reach an endpoint before means something else now.
 
 use super::ctx::{Charge, Ctx, TermKind};
-use super::exec::{join_tables, left_join};
+use super::exec::{WaveMember, join_tables, left_join};
 use super::lateral::LateralSpec;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars};
 use super::query_memory::QueryMemoryLease;
@@ -27,7 +27,6 @@ use super::svccache::{self, Rows};
 use super::table::{Table, VarId};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::outbound::RequestBudget;
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
@@ -35,6 +34,7 @@ use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The IRI of the dataset the query runs on.
 pub const SELF_IRI: &str = "urn:x-arq:self";
@@ -1163,8 +1163,8 @@ pub(super) fn check_allowed(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Fetch the solutions of one response, as terms by variable name, drawing on `share`
-/// in place of the request's outbound budget, with what each solution adds admitted on
+/// Fetch the solutions of one response, as terms by variable name, as one request of a
+/// wave when `wave` names one, with what each solution adds admitted on
 /// `charge` before it is copied: the variable names with the first one, the row with its
 /// terms, and the growth of the rows' vector. The query's cancellation and deadline are
 /// polled before each copy.
@@ -1172,13 +1172,13 @@ fn fetch_rows_within(
     ctx: &Ctx,
     url: &NamedNode,
     query: &str,
-    share: Option<&Arc<RequestBudget>>,
+    wave: Option<WaveMember<'_>>,
     charge: Option<&Charge<'_>>,
 ) -> Result<Rows> {
     let mut vars: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<Term>>> = Vec::new();
     let admit = |n: u64| charge.map_or(Ok(()), |c| c.add(n));
-    super::exec::fetch_within(ctx, url, query, share, &mut |sol| {
+    super::exec::fetch_within(ctx, url, query, wave, &mut |sol| {
         ctx.check()?;
         if vars.is_empty() && sol.variables().len() != 0 {
             let names = sol.variables().len() * size_of::<String>()
@@ -1212,7 +1212,7 @@ type Fetched<'c> = Result<(Rows, Charge<'c>)>;
 
 /// The answers to `queries`, sent to `url` at once, in the order of `queries`. Each
 /// request reserves an equal share of the time the request's outbound budget has left
-/// before any is sent ([`RequestBudget::share`]), so the requests in flight together,
+/// before any is sent ([`share`](crate::outbound::RequestBudget::share)), so the requests in flight together,
 /// and any other request of the query that draws on the budget meanwhile, cannot take
 /// more than the budget, which counts every request's own time. A request whose share
 /// cannot be reserved is not sent and fails. The budget's bytes are counted as
@@ -1227,12 +1227,22 @@ type Fetched<'c> = Result<(Rows, Charge<'c>)>;
 /// no later wave goes out, as one request out of the budget's time fails the query.
 /// A wave of one request draws on the budget directly, as every other outbound request
 /// of the query does.
-fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Vec<Fetched<'c>>> {
-    let one = |q: &str, share: Option<&Arc<RequestBudget>>| -> Fetched<'c> {
+///
+/// The first failure that ends the query ([`ends_query`]) interrupts the other requests
+/// of the wave, so a stalled response does not hold back an error that is already known.
+/// The answers then stop at the first input the failure left without one, where that
+/// failure stands.
+fn fetch_all<'c>(
+    ctx: &'c Ctx,
+    url: &NamedNode,
+    queries: &[String],
+    silent: bool,
+) -> Result<Vec<Fetched<'c>>> {
+    let one = |q: &str, wave: Option<WaveMember<'_>>| -> Fetched<'c> {
         // the last poll before the request is built and sent
         ctx.check()?;
         let charge = ctx.charge(0)?;
-        let rows = fetch_rows_within(ctx, url, q, share, Some(&charge))?;
+        let rows = fetch_rows_within(ctx, url, q, wave, Some(&charge))?;
         Ok((rows, charge))
     };
     if queries.len() <= 1 {
@@ -1249,19 +1259,28 @@ fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Ve
         shares.push(ctx.outbound_budget.share(each).ok_or(Error::Timeout)?);
     }
     let span = tracing::Span::current();
-    let answers: Vec<(Fetched<'c>, bool)> = std::thread::scope(|scope| {
+    let stop = Arc::new(AtomicBool::new(false));
+    // each answer, whether it failed with its share's time spent, and whether it is the
+    // failure that stopped the wave
+    let mut answers: Vec<(Fetched<'c>, bool, bool)> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .iter()
             .zip(shares)
             .map(|(q, share)| {
                 let span = span.clone();
-                let one = &one;
-                scope.spawn(move || -> (Fetched<'c>, bool) {
+                let (one, stop) = (&one, &stop);
+                scope.spawn(move || -> (Fetched<'c>, bool, bool) {
                     let _entered = span.enter();
-                    let answer = one(q, Some(&share));
+                    let wave = WaveMember {
+                        share: &share,
+                        stop,
+                    };
+                    let answer = one(q, Some(wave));
                     // a failure once the share's time is spent is the budget's
                     let out = answer.is_err() && share.remaining_time().is_zero();
-                    (answer, out)
+                    let ends = out || answer.as_ref().is_err_and(|e| ends_query(e, silent));
+                    let first = ends && !stop.swap(true, Ordering::Relaxed);
+                    (answer, out, first)
                 })
             })
             .collect();
@@ -1270,14 +1289,33 @@ fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Ve
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
     });
-    let mut out = Vec::with_capacity(answers.len());
-    for (answer, spent_share) in answers {
-        if spent_share {
-            return Err(answer.err().unwrap_or(Error::Timeout));
-        }
-        out.push(answer);
+    let Some(at) = answers.iter().position(|(_, _, first)| *first) else {
+        return Ok(answers.into_iter().map(|(answer, _, _)| answer).collect());
+    };
+    let spent_share = answers[at].1;
+    let cause = std::mem::replace(&mut answers[at].0, Err(Error::Cancelled))
+        .err()
+        .unwrap_or(Error::Cancelled);
+    if spent_share {
+        return Err(cause);
     }
+    let mut out: Vec<Fetched<'c>> = answers
+        .into_iter()
+        .map(|(answer, _, _)| answer)
+        .take_while(|answer| !answer.as_ref().is_err_and(|e| ends_query(e, silent)))
+        .collect();
+    out.push(Err(cause));
     Ok(out)
+}
+
+/// Whether a failed request fails the query: always without SILENT, and with it when the
+/// failure is a refusal, a spent budget or the query's own end.
+fn ends_query(e: &Error, silent: bool) -> bool {
+    !silent
+        || matches!(
+            e,
+            Error::NotPermitted(_) | Error::BudgetExceeded(_) | Error::Timeout | Error::Cancelled
+        )
 }
 
 /// The rows of one input, as a table of `vars`, leaving out the variables in `skip`
@@ -1683,7 +1721,7 @@ impl RemoteRun {
             ctx.check()?;
             let queries: Vec<String> = wave.iter().map(|c| request(c, inputs)).collect();
             stats.requests += queries.len();
-            let answers = fetch_all(ctx, &rl.endpoint, &queries)?;
+            let answers = fetch_all(ctx, &rl.endpoint, &queries, rl.silent)?;
             for (chunk, answer) in wave.iter().copied().zip(answers) {
                 // the charges that admitted the answers, held until `admit` has them
                 let mut charges = Vec::new();
@@ -1872,8 +1910,9 @@ impl RemoteRun {
 }
 
 /// A failed request: a refusal and a spent budget always fail the query, and so does a
-/// failure once the request's outbound time is spent; with SILENT, any other failure
-/// gives each of the chunk's inputs one empty solution.
+/// failure once the request's outbound time is spent. A request that the query's deadline
+/// or cancellation cut short fails the query with that error. With SILENT, any other
+/// failure gives each of the chunk's inputs one empty solution.
 fn failed(
     ctx: &Ctx,
     e: Error,
@@ -1882,20 +1921,17 @@ fn failed(
     inputs: &mut [Input],
     unit: impl Fn() -> Arc<Rows>,
 ) -> Result<()> {
-    match e {
-        e @ (Error::NotPermitted(_)
-        | Error::BudgetExceeded(_)
-        | Error::Timeout
-        | Error::Cancelled) => Err(e),
-        e if ctx.outbound_budget.remaining_time().is_zero() => Err(e),
-        _ if rl.silent => {
-            for i in chunk {
-                inputs[*i].rows = Some(unit());
-            }
-            Ok(())
-        }
-        e => Err(e),
+    if ends_query(&e, true) {
+        return Err(e);
     }
+    ctx.check()?;
+    if !rl.silent || ctx.outbound_budget.remaining_time().is_zero() {
+        return Err(e);
+    }
+    for i in chunk {
+        inputs[*i].rows = Some(unit());
+    }
+    Ok(())
 }
 
 /// Whether the bulk response contains the end marker row.

@@ -11,7 +11,7 @@
 use oxrdf::Term;
 use sparkles_core::Error;
 use sparkles_core::io::{RdfFormat, Source};
-use sparkles_core::outbound::OutboundPolicy;
+use sparkles_core::outbound::{OutboundPolicy, RequestBudget};
 use sparkles_core::sparql::results::{SolutionsFormat, write_solutions};
 use sparkles_core::sparql::{QueryOptions, query};
 use sparkles_core::store::{Store, StoreOptions};
@@ -1389,6 +1389,280 @@ fn parallel_requests_stop_when_cancelled() {
     assert!((1..=4).contains(&sent), "{sent} requests were sent");
     let took = started.elapsed();
     assert!(took < delay / 2, "{took:?}");
+}
+
+/// Where a [`Stalling`] endpoint stops in its responses.
+#[derive(Clone, Copy, Debug)]
+enum Stall {
+    /// before the status line
+    Headers,
+    /// in the middle of the first solution
+    Body,
+}
+
+/// An endpoint whose responses stall until their client closes the connection. The first
+/// `held` requests are reported once all of them have arrived, and the one that arrived at
+/// place `fails`, if any, is then answered with an error.
+struct Stalling {
+    port: u16,
+    /// one message once all `held` requests have arrived
+    arrived: std::sync::mpsc::Receiver<()>,
+    /// whether each stalled connection was closed by its client
+    closed: std::sync::mpsc::Receiver<bool>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Stalling {
+    fn start(stall: Stall, held: usize, fails: Option<usize>) -> Stalling {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let (all, arrived) = std::sync::mpsc::channel();
+        let (gone, closed) = std::sync::mpsc::channel();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let place = seen.fetch_add(1, Ordering::SeqCst);
+                let (ready, all, gone) = (ready.clone(), all.clone(), gone.clone());
+                std::thread::spawn(move || {
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(20)));
+                    let mut buf = [0u8; 8192];
+                    if !matches!(c.read(&mut buf), Ok(n) if n > 0) {
+                        return;
+                    }
+                    if let Stall::Body = stall
+                        && fails != Some(place)
+                    {
+                        let _ = c.write_all(
+                            b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/sparql-results+json\r\n\r\n{\"results\":{\"bindings\":[{\"p\":{\"type\":",
+                        );
+                    }
+                    if ready.fetch_add(1, Ordering::SeqCst) + 1 == held {
+                        let _ = all.send(());
+                    }
+                    if fails == Some(place) {
+                        while ready.load(Ordering::SeqCst) < held {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        let _ = c.write_all(
+                            b"HTTP/1.1 500 X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                        );
+                    }
+                    // the rest of the request, then the end of the connection
+                    let ended = loop {
+                        match c.read(&mut buf) {
+                            Ok(0) => break true,
+                            Ok(_) => {}
+                            Err(e) => break e.kind() == std::io::ErrorKind::ConnectionReset,
+                        }
+                    };
+                    if fails != Some(place) {
+                        let _ = gone.send(ended);
+                    }
+                });
+            }
+        });
+        Stalling {
+            port,
+            arrived,
+            closed,
+            requests,
+        }
+    }
+
+    /// A loop with `prefix` over the departments of the dataset.
+    fn query(&self, silent: &str, prefix: &str) -> String {
+        format!(
+            "SELECT ?d ?p {{ ?d a <urn:Department> SERVICE {silent} <{prefix}http://127.0.0.1:{}/sparql> {{ ?d <urn:hasEmployee> ?p }} }}",
+            self.port
+        )
+    }
+
+    /// Check that the clients of `n` stalled responses have closed their connections, and
+    /// that no other request was sent.
+    fn assert_closed(&self, n: usize, requests: usize, case: &str) {
+        for _ in 0..n {
+            assert_eq!(
+                self.closed.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "{case}: a stalled connection stayed open"
+            );
+        }
+        assert_eq!(self.requests.load(Ordering::SeqCst), requests, "{case}");
+    }
+}
+
+/// The number of rows of a run, eager or by a cursor.
+fn count_rows(
+    data: &Store,
+    q: &str,
+    o: &QueryOptions,
+    cursor: bool,
+) -> sparkles_core::Result<usize> {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    if !cursor {
+        return run(data, q, o).map(|rows| rows.len());
+    }
+    let options = CursorOptions {
+        batch_rows: 1,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    let mut cursor = select_cursor(data.snapshot(), q, o, &options)?;
+    let mut rows = 0;
+    while let Some(batch) = cursor.next_batch()? {
+        rows += batch.len();
+    }
+    Ok(rows)
+}
+
+/// Options whose outbound policy bounds a stall by `timeout`, with the budget they draw on.
+fn stall_opts(timeout: Duration) -> (QueryOptions, Arc<RequestBudget>) {
+    let mut o = opts();
+    o.no_cache = true;
+    o.outbound.timeout = timeout;
+    o.outbound.request_timeout = Duration::from_secs(120);
+    o.outbound.service_parallel_max = 4;
+    let budget = RequestBudget::new(&o.outbound);
+    o.outbound_budget = Some(budget.clone());
+    (o, budget)
+}
+
+/// The prefixes of a loop, and the requests it has in flight at once.
+const STALLED_LOOPS: [(&str, usize); 4] = [
+    ("loop:", 1),
+    ("loop:bulk+2:", 1),
+    ("loop:parallel+3:", 3),
+    ("loop:parallel+2:bulk+2:", 2),
+];
+
+/// Cancellation ends every stalled request of a loop, at any batching and parallelism and
+/// in both modes, with SILENT too. It gives the unspent time back, closes the connections
+/// and sends no further request.
+#[test]
+fn a_stalled_loop_ends_when_cancelled() {
+    let data = store(&departments(6));
+    for (prefix, inflight) in STALLED_LOOPS {
+        for stall in [Stall::Headers, Stall::Body] {
+            for silent in ["", "SILENT"] {
+                for cursor in [false, true] {
+                    let case = format!("{prefix} {stall:?} {silent} cursor={cursor}");
+                    let ep = Stalling::start(stall, inflight, None);
+                    let (mut o, budget) = stall_opts(Duration::from_secs(30));
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    o.cancel = Some(cancel.clone());
+                    let q = ep.query(silent, prefix);
+                    let (done, result) = std::sync::mpsc::channel();
+                    let job = {
+                        let (data, o) = (data.clone(), o.clone());
+                        std::thread::spawn(move || {
+                            done.send(count_rows(&data, &q, &o, cursor)).unwrap();
+                        })
+                    };
+                    ep.arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        budget.remaining_time() < o.outbound.request_timeout,
+                        "{case}"
+                    );
+                    cancel.store(true, Ordering::Release);
+                    let r = result.recv_timeout(Duration::from_secs(5));
+                    assert!(matches!(r, Ok(Err(Error::Cancelled))), "{case}: {r:?}");
+                    job.join().unwrap();
+                    ep.assert_closed(inflight, inflight, &case);
+                    assert_eq!(
+                        budget.remaining_time() + budget.time(),
+                        o.outbound.request_timeout,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The query's deadline ends a stalled loop with the timeout. SILENT does not turn the
+/// requests that the deadline cut short into empty solutions.
+#[test]
+fn a_stalled_loop_ends_at_the_deadline() {
+    let data = store(&departments(6));
+    for (prefix, inflight) in STALLED_LOOPS {
+        for stall in [Stall::Headers, Stall::Body] {
+            for cursor in [false, true] {
+                let case = format!("{prefix} {stall:?} cursor={cursor}");
+                let ep = Stalling::start(stall, inflight, None);
+                let (mut o, budget) = stall_opts(Duration::from_secs(30));
+                o.timeout = Some(Duration::from_millis(500));
+                let r = count_rows(&data, &ep.query("SILENT", prefix), &o, cursor);
+                assert!(matches!(r, Err(Error::Timeout)), "{case}: {r:?}");
+                ep.assert_closed(inflight, inflight, &case);
+                assert_eq!(
+                    budget.remaining_time() + budget.time(),
+                    o.outbound.request_timeout,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// The outbound timeout bounds each stalled request on its own. Without SILENT the first
+/// one fails the query, and with it every input keeps one empty solution.
+#[test]
+fn the_outbound_timeout_bounds_a_stalled_loop() {
+    let data = store(&departments(2));
+    for (prefix, inflight, requests) in [("loop:", 1, 2), ("loop:parallel+2:", 2, 2)] {
+        for stall in [Stall::Headers, Stall::Body] {
+            for cursor in [false, true] {
+                let case = format!("{prefix} {stall:?} cursor={cursor}");
+                let ep = Stalling::start(stall, inflight, None);
+                let (o, budget) = stall_opts(Duration::from_millis(400));
+                let r = count_rows(&data, &ep.query("", prefix), &o, cursor);
+                assert!(matches!(r, Err(Error::Service(_))), "{case}: {r:?}");
+                ep.assert_closed(inflight, inflight, &case);
+                let ep = Stalling::start(stall, inflight, None);
+                let r = count_rows(&data, &ep.query("SILENT", prefix), &o, cursor);
+                assert!(matches!(r, Ok(2)), "{case}: {r:?}");
+                ep.assert_closed(requests, requests, &case);
+                assert_eq!(
+                    budget.remaining_time() + budget.time(),
+                    o.outbound.request_timeout,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A request of a parallel wave that fails the query interrupts the stalled ones beside
+/// it, whichever of them it is, and the query ends with that request's error.
+#[test]
+fn a_failed_request_interrupts_the_stalled_ones_of_its_wave() {
+    let data = store(&departments(6));
+    for stall in [Stall::Headers, Stall::Body] {
+        for fails in 0..3 {
+            for cursor in [false, true] {
+                let case = format!("{stall:?} fails={fails} cursor={cursor}");
+                let ep = Stalling::start(stall, 3, Some(fails));
+                let (o, budget) = stall_opts(Duration::from_secs(30));
+                let started = Instant::now();
+                let r = count_rows(&data, &ep.query("", "loop:parallel+3:"), &o, cursor);
+                assert!(
+                    matches!(&r, Err(Error::Service(m)) if m.contains("500")),
+                    "{case}: {r:?}"
+                );
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(10), "{case}: {took:?}");
+                ep.assert_closed(2, 3, &case);
+                assert_eq!(
+                    budget.remaining_time() + budget.time(),
+                    o.outbound.request_timeout,
+                    "{case}"
+                );
+            }
+        }
+    }
 }
 
 /// `se:cacheRm` called through `fn:apply` or `afn:eval` removes nothing, with the right

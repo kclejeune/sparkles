@@ -684,6 +684,144 @@ fn imports_fetched_over_http() {
     assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A stalled import document, whether its response never starts or stops in the middle of
+/// its body, ends with each control of the request and of its write. The graph of a first
+/// fetch stays absent and that of a refresh keeps its copy, the connection is closed, and
+/// the next fetch succeeds.
+#[test]
+fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
+    use sparkles_core::Error;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        Request,
+        Write,
+        WriteDeadline,
+    }
+    let body = format!("<{EX}Cat> <{RDFS}subClassOf> <{EX}Animal> .\n");
+    for headers in [false, true] {
+        for refresh in [false, true] {
+            for stop in [Stop::Request, Stop::Write, Stop::WriteDeadline] {
+                let case = format!("headers={headers} refresh={refresh} {stop:?}");
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (arrived, stalled) = channel();
+                let (closed, peer_closed) = channel();
+                let text = body.clone();
+                // the first connection stalls until its peer closes it, and the second
+                // gets the document
+                let server = std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let (mut c, _) = listener.accept().unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    assert!(c.read(&mut buf).unwrap() > 0);
+                    if !headers {
+                        write!(
+                            c,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/n-triples\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}<urn:cut",
+                            text.len() + 4096
+                        )
+                        .unwrap();
+                    }
+                    arrived.send(()).unwrap();
+                    let gone = match c.read(&mut buf) {
+                        Ok(n) => n == 0,
+                        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+                    };
+                    closed.send(gone).unwrap();
+                    let (mut c, _) = listener.accept().unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    assert!(c.read(&mut buf).unwrap() > 0);
+                    write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/n-triples\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .unwrap();
+                });
+                let s = Store::in_memory(StoreOptions::default());
+                ttl(
+                    &s,
+                    None,
+                    "<urn:o> owl:imports <http://ex.org/onto> . ex:tom a ex:Cat .",
+                );
+                if refresh {
+                    ttl(&s, Some(ONTO), "ex:Cat rdfs:subClassOf ex:Old .");
+                }
+                let before = quads(&s);
+                let inputs = Inputs {
+                    imports: ImportMode::Fetch,
+                    location_mapping: LocationMapping {
+                        prefixes: [(EX.into(), format!("http://127.0.0.1:{port}/"))].into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let names: Vec<String> = refresh.then(|| ONTO.to_string()).into_iter().collect();
+                let plain = QueryOptions {
+                    outbound: sparkles_core::outbound::OutboundPolicy {
+                        allow_private: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut o = plain.clone();
+                match stop {
+                    Stop::Request => o.cancel = Some(flag.clone()),
+                    Stop::Write => o.write.cancel = Some(flag.clone()),
+                    Stop::WriteDeadline => {
+                        o.write.deadline = Some(Instant::now() + Duration::from_millis(700));
+                    }
+                }
+                let (done, result) = channel();
+                std::thread::scope(|scope| {
+                    let (s, inputs, names, o) = (&s, &inputs, &names, &o);
+                    scope.spawn(move || {
+                        done.send(fetch_imports(s, inputs, names, o)).unwrap();
+                    });
+                    stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if !headers {
+                        // let the client read into the body
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    flag.store(true, Ordering::Release);
+                    let e = result
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| panic!("{case}: the stalled fetch did not end"))
+                        .unwrap_err();
+                    let e = e.downcast_ref::<Error>();
+                    assert!(
+                        match stop {
+                            Stop::WriteDeadline => matches!(e, Some(Error::Timeout)),
+                            _ => matches!(e, Some(Error::Cancelled)),
+                        },
+                        "{case}: {e:?}"
+                    );
+                });
+                assert!(
+                    peer_closed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    "{case}: the connection stayed open"
+                );
+                assert_eq!(quads(&s), before, "{case}");
+                let fetched = fetch_imports(&s, &inputs, &names, &plain).unwrap();
+                assert_eq!(fetched.fetched, [ONTO.to_string()], "{case}");
+                assert!(
+                    fetched.warnings.is_empty(),
+                    "{case}: {:?}",
+                    fetched.warnings
+                );
+                assert_ne!(quads(&s), before, "{case}");
+                server.join().unwrap();
+            }
+        }
+    }
+}
+
 /// F16 review finding F2: with several input graphs the rules see the facts graph by
 /// graph, in the order the run resolves the graphs, as when the input was copied into
 /// memory. Two graphs give `ex:l` different first members and different rests: the first

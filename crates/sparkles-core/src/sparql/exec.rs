@@ -17540,14 +17540,23 @@ pub(super) fn fetch(
     fetch_within(ctx, url, query, None, on_solution)
 }
 
-/// [`fetch`] drawing on `share` in place of the request's outbound budget: the share of
-/// its time that one of several requests in flight at once reserves
-/// ([`RequestBudget::share`](crate::outbound::RequestBudget::share)).
+/// What one of several requests in flight at once has of its own.
+#[derive(Clone, Copy)]
+pub(super) struct WaveMember<'a> {
+    /// the share of the outbound budget's time it reserved, on which it draws in place of
+    /// the budget ([`RequestBudget::share`](crate::outbound::RequestBudget::share))
+    pub(super) share: &'a std::sync::Arc<crate::outbound::RequestBudget>,
+    /// set once another request of the wave has failed the query, which interrupts this
+    /// one, a stalled one included, with [`Error::Cancelled`]
+    pub(super) stop: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// [`fetch`] as one request of a wave, when `wave` names one.
 pub(super) fn fetch_within(
     ctx: &Ctx,
     url: &oxrdf::NamedNode,
     query: &str,
-    share: Option<&std::sync::Arc<crate::outbound::RequestBudget>>,
+    wave: Option<WaveMember<'_>>,
     on_solution: &mut dyn FnMut(ServiceSolution<'_>) -> Result<()>,
 ) -> Result<()> {
     if let Some(target) = ctx
@@ -17557,7 +17566,7 @@ pub(super) fn fetch_within(
     {
         return fetch_local(ctx, target, query, on_solution);
     }
-    let mut answer = RemoteAnswer::open_within(ctx, url, query, None, share)?;
+    let mut answer = RemoteAnswer::open_within(ctx, url, query, None, wave)?;
     let _entered = answer.span.clone().entered();
     while let Some(solution) = answer.next_solution() {
         on_solution(ServiceSolution::Remote(&solution?))?;
@@ -17593,13 +17602,13 @@ impl RemoteAnswer {
     }
 
     /// [`RemoteAnswer::open`] for a cursor's context and names, or for an eager caller
-    /// without them, drawing on `share` in place of the request's outbound budget.
+    /// without them, and as one request of a wave when `wave` names one.
     pub(super) fn open_within(
         ctx: &Ctx,
         url: &oxrdf::NamedNode,
         query: &str,
         cursor: Option<(&std::sync::Arc<Ctx>, &[String])>,
-        share: Option<&std::sync::Arc<crate::outbound::RequestBudget>>,
+        wave: Option<WaveMember<'_>>,
     ) -> Result<Self> {
         // the host of the endpoint (no user info, no port)
         let host = oxiri::Iri::parse(url.as_str())
@@ -17630,9 +17639,10 @@ impl RemoteAnswer {
         ctx.check()?;
         let cancel = ctx.cancel.clone();
         let other = ctx.cancellation.clone();
+        let stop = wave.map(|w| w.stop.clone());
         let resp = crate::outbound::service::open(
             &ctx.outbound,
-            share.unwrap_or(&ctx.outbound_budget),
+            wave.map_or(&ctx.outbound_budget, |w| w.share),
             url.as_str(),
             query,
             timeout,
@@ -17640,6 +17650,9 @@ impl RemoteAnswer {
             move || {
                 cancel.load(std::sync::atomic::Ordering::Relaxed)
                     || other.as_ref().is_some_and(|flags| flags.check().is_err())
+                    || stop
+                        .as_ref()
+                        .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
             },
         )?;
         span.record("http.response.status_code", i64::from(resp.status.as_u16()));

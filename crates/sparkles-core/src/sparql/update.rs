@@ -553,28 +553,38 @@ impl Request<'_> {
         Ok(())
     }
 
+    /// [`check`](Self::check), then the controls of the write alone.
+    fn check_load(&self) -> Result<()> {
+        self.check()?;
+        self.opts.write.check()
+    }
+
     /// Initial imports and transactional refreshes both use the request's
-    /// cancellation controls during the GET and while parsing its body.
+    /// cancellation controls, and those of its write, during the GET and while parsing
+    /// its body.
     fn load_response(
         &self,
         url: &str,
         deadline: Option<Instant>,
     ) -> Result<crate::outbound::Response, crate::outbound::SendFailure> {
         let policy = &self.opts.outbound;
-        let flag = self.opts.cancel.clone();
-        let cancellation = self.opts.cancellation.clone();
-        let abort: Option<crate::outbound::AbortCheck> = if flag.is_some() || cancellation.is_some()
-        {
-            Some(Arc::new(move || {
-                (flag
-                    .as_ref()
-                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                    || cancellation.as_ref().is_some_and(|c| c.check().is_err()))
-                .then_some(true)
-            }))
-        } else {
-            None
-        };
+        let write = &self.opts.write;
+        let deadline = super::earlier_deadline(deadline, write.deadline);
+        let flags = [self.opts.cancel.clone(), write.cancel.clone()];
+        let sources = [self.opts.cancellation.clone(), write.cancellation.clone()];
+        let abort: Option<crate::outbound::AbortCheck> =
+            if flags.iter().any(Option::is_some) || sources.iter().any(Option::is_some) {
+                Some(Arc::new(move || {
+                    (flags
+                        .iter()
+                        .flatten()
+                        .any(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                        || sources.iter().flatten().any(|c| c.check().is_err()))
+                    .then_some(true)
+                }))
+            } else {
+                None
+            };
         policy.get_controlled(
             &self.budget,
             url,
@@ -3496,8 +3506,11 @@ fn load_into(
         ));
     }
     let policy = &opts.outbound;
+    // a transfer the request's controls ended fails with their error, not with the words
+    // of the interrupted read
+    let stopped = |e: Error| req.check_load().err().unwrap_or(e);
     let resp = req.load_response(url, req.deadline).map_err(|f| {
-        if let Err(e) = req.check() {
+        if let Err(e) = req.check_load() {
             return e;
         }
         let f = f.into_failure();
@@ -3511,8 +3524,8 @@ fn load_into(
     let format = resolve_http_format(url, &resp.content_type)?;
     let url_path = std::path::Path::new(url);
     let mut body = resp.body;
-    let (codec, head) =
-        crate::io::sniff_codec(&mut body, Some(url_path), url).map_err(|e| read_error(url, e))?;
+    let (codec, head) = crate::io::sniff_codec(&mut body, Some(url_path), url)
+        .map_err(|e| stopped(read_error(url, e)))?;
     // compressed data counts in the request's budget once decompressed, and is held to
     // the response ceiling then too
     let (body, count) = if codec == crate::codec::Codec::None {
@@ -3539,7 +3552,10 @@ fn load_into(
         stats,
         req,
     )
-    .map_err(|e| read_error(url, e))
+    .map_err(|e| {
+        let e = read_error(url, e);
+        if into.sink_failed { e } else { stopped(e) }
+    })
 }
 
 /// Where the quads of a `LOAD` go.
