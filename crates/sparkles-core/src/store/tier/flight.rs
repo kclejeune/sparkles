@@ -106,7 +106,8 @@ pub(crate) fn needs_own_pool(snap: &crate::store::Snapshot) -> bool {
 /// deadline apply to every wait. The calling worker blocks meanwhile instead of taking
 /// further jobs, which could nest without a limit, and the query needs none of its pool's
 /// threads to finish. The cost is two thread starts and a serial query. Without a thread to
-/// be had, the query runs where it is.
+/// be had, the query runs where it is. `run` asks for the stack that it needs, since that of
+/// the caller does not carry over.
 pub(crate) fn whole_query<T: Send>(own_pool: bool, run: impl FnOnce() -> T + Send) -> T {
     if !own_pool {
         return run();

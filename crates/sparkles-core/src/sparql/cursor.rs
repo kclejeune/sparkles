@@ -2482,15 +2482,19 @@ pub(super) fn deliver(
     let progress = options.progress.as_ref().filter(|p| p.claim());
     let own_pool = mode == ExecutionMode::Eager && tier::needs_own_pool(&snapshot);
     let run = || {
-        tier::whole_query(own_pool, || {
-            deliver_watched(
-                snapshot, parsed, levels, query, options, cursor, mode, started, parse_ms, progress,
-            )
-        })
+        deliver_watched(
+            snapshot, parsed, levels, query, options, cursor, mode, started, parse_ms, progress,
+        )
+    };
+    let result = if own_pool {
+        // The caller's stack for planning the query does not reach the other thread.
+        tier::whole_query(true, || depth::with_stack(levels, run))
+    } else {
+        run()
     };
     match progress {
-        None => run(),
-        Some(progress) => run().inspect_err(|failed| progress.fail(&failed.error)),
+        None => result,
+        Some(progress) => result.inspect_err(|failed| progress.fail(&failed.error)),
     }
 }
 

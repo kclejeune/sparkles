@@ -1084,6 +1084,37 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
 }
 
 #[test]
+fn a_deep_whole_result_on_a_rayon_worker_has_the_stack_it_needs() {
+    use sparkles_core::sparql::{ExecutionMode, query_execution};
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, tier, _backend) = local(tmp.path(), 1 << 20);
+    assert_eq!(store.tier_current().unwrap(), 6);
+    drop(store);
+    let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
+    let mut pattern = "?s <urn:p> <urn:o>".to_string();
+    for _ in 0..400 {
+        pattern = format!("{{ {pattern} }} UNION {{ VALUES ?s {{ 2 }} }}");
+    }
+    let source = format!("SELECT ?s {{ {pattern} }}");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(1 << 20)
+        .build()
+        .unwrap();
+    let rows = pool.install(|| {
+        let result = query_execution(
+            store.snapshot(),
+            &source,
+            &Default::default(),
+            &Default::default(),
+            ExecutionMode::Eager,
+        );
+        result.unwrap().stats().emitted_rows
+    });
+    assert_eq!(rows, 401);
+}
+
+#[test]
 fn queries_of_one_pool_keep_their_own_cancellation() {
     use sparkles_core::sparql::QueryOptions;
     let tmp = tempfile::tempdir().unwrap();
