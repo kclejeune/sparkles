@@ -264,6 +264,46 @@ validation:
   into the same `Join`, `LeftJoin`, `Minus` and `Extend` operators as its enclosing
   group, and a `SELECT *` projection is fixed before then.
 
+Five smaller changes complete the list:
+
+- **Hexadecimal digits in escapes.** `read_hex_char` requires a hexadecimal digit in every
+  position of `\uXXXX` and `\UXXXXXXXX`. Upstream passes the text to `from_str_radix`, which
+  also accepts a leading `+`. The error for an IRI that ends with a backslash now shows the
+  backslash.
+
+- **One parse of the shared arguments.** `REGEX`, `SUBSTR`, `REPLACE` and `GROUP_CONCAT`
+  read their optional last argument after the shared ones. Upstream has one alternative per
+  number of arguments, so a call without the optional argument parses the others twice, and
+  nested calls double the work at each level.
+
+- **Custom aggregates in SPARQL text** (`src/algebra.rs`). `Display` writes a custom
+  aggregate that has no ARQ keyword as `AGG <iri>(…)`, which parses back without a
+  registration. The IRIs in `BUILT_IN_AGGREGATE_IRIS` keep the form `<iri>(…)`.
+
+- **SSE of ASK** (`src/query.rs`). `fmt_sse_without_ask_projection` leaves out the
+  projection that the parser adds to an `ASK` query.
+
+- **Links in `README.md`.** The two license links point to the Oxigraph repository, since
+  the relative paths do not exist here.
+
+## Review of the patches
+
+The copy was compared with the `spargebra-0.4.8.crate` archive from crates.io on 2026-12-25.
+The archive's SHA-256 digest is
+`43d5fd4ba16eea5586aa54227ca2c0a394794a0f82e39c6c98a57cc6877f0230`.
+
+- The differences are in `README.md`, `src/algebra.rs`, `src/lib.rs`, `src/parser.rs` and
+  `src/query.rs`, and `src/nesting.rs` is new. `Cargo.toml` is unchanged, so the patches add
+  no dependency, feature or build script. The archive's `Cargo.lock`, `Cargo.toml.orig` and
+  `.cargo_vcs_info.json` are left out.
+- Each difference has an entry in this file. The review added the entries for the five
+  smaller changes above.
+- The patches contain no `unsafe` code and no file, network, process or environment access.
+- The nesting scan reads the text once without recursion, and it runs before the parser. The
+  recursive helpers that the patches add walk expressions whose depth that scan has bounded.
+- The RustSec database has no advisory for `spargebra`. The later release 0.4.9 changes only
+  its dependency versions, so the copy misses no upstream fix.
+
 Drop this copy once a spargebra release supplies the remaining fixes and extensions,
 with the nesting check retained in Sparkles callers if upstream does not provide it.
 

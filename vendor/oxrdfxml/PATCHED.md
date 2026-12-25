@@ -64,3 +64,26 @@ spelling in Turtle or N-Triples.
 Like the published crate, the copy has no `LICENSE` files. The license is the
 `Cargo.toml` field. The copy will be dropped once an oxrdfxml release canonicalizes
 `rdf:parseType="Literal"` content and bounds entity expansion.
+
+## Review of the patches
+
+The copy was compared with the `oxrdfxml-0.2.5.crate` archive from crates.io on 2026-12-25.
+The archive's SHA-256 digest is
+`b69a81d41e2ee7d0d296980e6e44d3d2282f558cd82a8b3b4988c2eb06a6e07d`.
+
+- The differences are in `src/lib.rs`, which declares the new modules and exports the limits
+  and `RdfXmlFragments`, and in `src/parser.rs`. `src/canonical.rs` and `src/entities.rs` are
+  new. `Cargo.toml` is unchanged, so the patches add no dependency, feature or build script.
+  The archive's `Cargo.lock`, `Cargo.toml.orig` and `.cargo_vcs_info.json` are left out.
+- Each difference has an entry in this file.
+- The patches contain no `unsafe` code and no file, network, process or environment access.
+- Text, attribute values and names are charged to the entity budget before they are
+  expanded, and the canonical form is dropped when it passes its size limit.
+- The RustSec database has no advisory for `oxrdfxml`. It has two for `quick-xml` 0.37, which
+  this release requires. RUSTSEC-2026-0194 is a duplicate check that takes quadratic time in
+  the attributes of a start tag, and RUSTSEC-2026-0195 is unbounded memory for its namespace
+  declarations. The parser uses both affected paths, and no patch here limits them.
+- The later release 0.2.6 moves to `quick-xml` 0.42, which has both fixes. It limits how
+  deeply entities nest but not how much they expand, and it does not canonicalize XML
+  literals, so the patches are still needed on top of it. Item 1807 of the
+  [roadmap](../../docs/ROADMAP-DETAILS.md) covers the port.
