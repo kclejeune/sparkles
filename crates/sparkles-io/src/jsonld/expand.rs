@@ -4,7 +4,7 @@ use super::context::{Container, Context, Direction, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    MAP_ENTRY, Map, add_value, entries, entry_items, has, has_scheme, into_items, is_empty_map,
+    MAP_ENTRY, Map, add_value, entry_items, has, has_scheme, into_items, is_empty_map,
     is_graph_object, is_keyword, is_scalar, items, map_entry, single,
 };
 use serde_json::Value;
@@ -133,11 +133,14 @@ impl Processor<'_> {
         }
         let type_scoped = active.clone();
         let mut input_type = None;
-        for (key, value) in entries(element) {
+        for (key, value) in self.entries(element)? {
             if self.expand_key(&type_scoped, key)?.as_deref() != Some("@type") {
                 continue;
             }
-            let mut types: Vec<&str> = items(value).iter().filter_map(Value::as_str).collect();
+            let named = items(value);
+            self.charge_bytes((named.len() * size_of::<&str>()) as u64)?;
+            let mut types: Vec<&str> = Vec::with_capacity(named.len());
+            types.extend(named.iter().filter_map(Value::as_str));
             if input_type.is_none()
                 && let Some(ty) = types.last()
             {
@@ -224,7 +227,7 @@ impl Processor<'_> {
         // an entry of the element makes at most one here
         self.charge_map(element.len(), 0)?;
         let mut nests = Vec::new();
-        for (key, value) in entries(element) {
+        for (key, value) in self.entries(element)? {
             if key == "@context" {
                 continue;
             }
@@ -571,7 +574,7 @@ impl Processor<'_> {
     fn expand_language_map(&self, context: &Context, key: &str, map: &Map) -> Result<Value> {
         let (_, direction) = context.string_defaults(Some(key));
         let mut values = Vec::new();
-        for (language, strings) in entries(map) {
+        for (language, strings) in self.entries(map)? {
             let tagged = language != "@none"
                 && self.expand_vocab(context, language)?.as_deref() != Some("@none");
             for item in items(strings) {
@@ -613,7 +616,7 @@ impl Processor<'_> {
             .and_then(|d| d.index.as_deref())
             .unwrap_or("@index");
         let mut values = Vec::new();
-        for (index, index_value) in entries(map) {
+        for (index, index_value) in self.entries(map)? {
             let mut map_context = context.clone();
             if container.any(Container::ID.and(Container::TYPE)) {
                 if let Some(previous) = &context.previous {

@@ -437,12 +437,52 @@ mod security {
             let mut options = options();
             options.limits.max_depth = depth;
             let value = from_rdf(&quads, &options).unwrap();
-            assert_eq!(value::containers(&value), depth, "{value}");
+            let nested = Processor::new(&options).containers(&value).unwrap();
+            assert_eq!(nested, depth, "{value}");
             for depth in [8, depth - 1] {
                 options.limits.max_depth = depth;
                 assert!(is_limit(from_rdf(&quads, &options)), "{depth}");
             }
         }
+    }
+
+    #[test]
+    fn a_json_literal_in_rdf_counts_steps_and_can_be_cancelled() {
+        let json = NamedNode::new(format!("{RDF}JSON")).unwrap();
+        let text = format!("[{}[]]", "[],".repeat(5000));
+        let literal = Literal::new_typed_literal(text, json);
+        let quads = [quad("http://a.test/", "http://p.test/", literal)];
+        assert!(from_rdf(&quads, &options()).is_ok());
+        let mut few = options();
+        few.limits.max_steps = 1000;
+        assert!(is_limit(from_rdf(&quads, &few)));
+        // the caller gives up while the literal is being looked at
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = Options {
+            cancel: Some(Arc::new(move || {
+                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
+            })),
+            ..options()
+        };
+        let error = from_rdf(&quads, &cancelled).unwrap_err();
+        assert!(matches!(error, JsonLdError::Cancelled), "{error}");
+    }
+
+    #[test]
+    fn lists_and_the_base_count_before_they_are_made() {
+        let mut options = options();
+        options.limits.max_bytes = 10_000;
+        let map: value::Map = (0..1000).map(|i| (i.to_string(), json!(1))).collect();
+        assert!(is_limit(Processor::new(&options).entries(&map)));
+        // nothing but the base takes memory here
+        assert!(expand(&json!([]), &options).is_ok());
+        options.base = Some(format!("http://b.test/{}", "x".repeat(6000)));
+        assert!(is_limit(expand(&json!([]), &options)));
+        assert!(is_limit(from_rdf_compacted(&options)));
+    }
+
+    fn from_rdf_compacted(options: &Options) -> Result<Value> {
+        transform_rdf(Vec::<Quad>::new(), &Form::Compacted(json!({})), options)
     }
 
     #[test]

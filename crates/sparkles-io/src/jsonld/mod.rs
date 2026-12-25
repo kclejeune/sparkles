@@ -60,14 +60,13 @@ pub use options::{CancelCheck, Embed, Limits, MemoryCheck, Options, RdfDirection
 pub use rdf::GeneralizedQuad;
 pub use value::estimated_size;
 
-use context::{Context, Scope};
+use context::Scope;
 use error::Result;
 use flatten::NodeMap;
 use options::Processor;
 use oxrdf::{NamedOrBlankNode, Quad};
 use serde_json::Value;
 use std::borrow::Borrow;
-use std::rc::Rc;
 
 /// The document form that an operation writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,7 +201,7 @@ pub fn prefix_context<P: AsRef<str>, N: AsRef<str>>(
 impl Processor<'_> {
     fn expand_input(&self, input: &Value) -> Result<Vec<Value>> {
         let base = self.opts.base.as_deref();
-        let mut context = Rc::new(Context::new(self.opts.base.clone()));
+        let mut context = self.initial_context()?;
         if let Some(initial) = &self.opts.expand_context {
             let initial = initial
                 .as_object()

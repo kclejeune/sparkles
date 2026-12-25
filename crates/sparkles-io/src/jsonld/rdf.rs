@@ -5,7 +5,7 @@ use super::context::{Direction, NAME_ENTRY};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, Issuer, NodeMap, Nodes, node_entry, values_entry};
 use super::options::{Processor, RdfDirection};
-use super::value::{Map, containers, hash_value, is_blank, is_keyword, items, parsed_size, single};
+use super::value::{Map, hash_value, is_blank, is_keyword, items, parsed_size, single};
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
 };
@@ -409,7 +409,7 @@ impl<'p, 'o> Reader<'p, 'o> {
             None => value,
         };
         // before the value is compared or printed, which recurses into a JSON literal
-        self.fits(&graph, containers(&value))?;
+        self.fits(&graph, p.containers(&value)?)?;
 
         if graph != DEFAULT_GRAPH && !self.graphs.contains_key(graph.as_ref()) {
             node_entry(p, &mut self.graphs, DEFAULT_GRAPH, &graph)?;
@@ -467,7 +467,11 @@ impl<'p, 'o> Reader<'p, 'o> {
             let mut described = FxHashSet::default();
             for nodes in self.graphs.values() {
                 for (id, node) in nodes {
-                    if is_blank(id) && node.len() > 1 && !described.insert(id.as_str()) {
+                    if !is_blank(id) || node.len() <= 1 {
+                        continue;
+                    }
+                    p.charge_bytes((NAME_ENTRY + id.len()) as u64)?;
+                    if !described.insert(id.as_str()) {
                         self.referenced.insert(id.clone(), None);
                     }
                 }
@@ -562,6 +566,9 @@ impl<'p, 'o> Reader<'p, 'o> {
 
     /// Steps 6.2 to 6.4: replace collections by list objects.
     fn convert_lists(&mut self) -> Result<()> {
+        // the lists, and below for each a place, an outer list and a count
+        let list = size_of::<List>() + 2 * size_of::<String>() + 4 * size_of::<usize>();
+        self.p.charge_bytes((self.nil_usages.len() * list) as u64)?;
         let mut lists = Vec::with_capacity(self.nil_usages.len());
         let mut list_of: FxHashMap<(String, String), usize> = FxHashMap::default();
         for usage in std::mem::take(&mut self.nil_usages) {
@@ -630,7 +637,7 @@ impl<'p, 'o> Reader<'p, 'o> {
             return Ok(None);
         };
         self.p.charge_bytes(previous.size() + NAME_ENTRY as u64)?;
-        Ok(Some((previous.clone(), containers(item))))
+        Ok(Some((previous.clone(), self.p.containers(item)?)))
     }
 
     /// The only use of the node of `usage` and the item of that node, when it is a

@@ -211,6 +211,17 @@ impl<'a> Processor<'a> {
         map.values().try_for_each(|v| self.charge_deep(v))
     }
 
+    /// The entries of a map in code point order, whether or not the build of serde_json
+    /// keeps the insertion order. The list is counted before it is made.
+    pub(super) fn entries<'m>(&self, map: &'m Map) -> Result<Vec<(&'m String, &'m Value)>> {
+        self.charge_bytes((map.len() * size_of::<(&String, &Value)>()) as u64)?;
+        let mut all: Vec<_> = map.iter().collect();
+        if !all.is_sorted_by(|a, b| a.0 <= b.0) {
+            all.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        }
+        Ok(all)
+    }
+
     pub(super) fn charge_bytes(&self, n: u64) -> Result<()> {
         self.step(1)?;
         let now = self.bytes.get().saturating_add(n);
@@ -260,6 +271,26 @@ impl<'a> Processor<'a> {
             Value::Object(m) => self.nested(|| m.values().try_for_each(|v| self.check_depth(v))),
             _ => Ok(()),
         }
+    }
+
+    /// How many arrays and maps a value nests, with itself. It fails as
+    /// [`Processor::check_depth`] does, and counts a step for each value.
+    pub(super) fn containers(&self, value: &Value) -> Result<usize> {
+        match value {
+            Value::Array(a) => self.nested(|| self.around(a.len(), a.iter())),
+            Value::Object(m) => self.nested(|| self.around(m.len(), m.values())),
+            _ => Ok(0),
+        }
+    }
+
+    /// One more than what the deepest of `count` values nests.
+    fn around<'v>(&self, count: usize, values: impl Iterator<Item = &'v Value>) -> Result<usize> {
+        self.step(count as u64)?;
+        let mut deepest = 0;
+        for value in values {
+            deepest = deepest.max(self.containers(value)?);
+        }
+        Ok(deepest + 1)
     }
 
     /// Run a step one level deeper, on a new stack segment when little stack is left.

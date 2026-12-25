@@ -4,8 +4,8 @@ use super::context::{Container, Context, Direction, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::options::Processor;
 use super::value::{
-    MAP_ENTRY, Map, add_value, entries, has, into_items, is_empty_map, is_graph_object, items,
-    map_entry, single,
+    MAP_ENTRY, Map, add_value, has, into_items, is_empty_map, is_graph_object, items, map_entry,
+    single,
 };
 use serde_json::Value;
 use std::rc::Rc;
@@ -35,10 +35,8 @@ impl Processor<'_> {
             .and_then(|m| m.get("@context"))
             .unwrap_or(context);
         self.check_depth(local)?;
-        self.charge_bytes(self.opts.base.as_ref().map_or(0, String::len) as u64 * 2)?;
-        let base = self.opts.base.clone();
         let mut active = self.process_context(
-            &Rc::new(Context::new(base)),
+            &self.initial_context()?,
             local,
             self.opts.base.as_deref(),
             Scope::LOCAL,
@@ -154,8 +152,10 @@ impl Processor<'_> {
         }
 
         let type_scoped = active.clone();
-        let mut types = Vec::new();
-        for ty in element.get("@type").map_or(&[][..], items) {
+        let named = element.get("@type").map_or(&[][..], items);
+        self.charge_bytes((named.len() * size_of::<String>()) as u64)?;
+        let mut types = Vec::with_capacity(named.len());
+        for ty in named {
             if let Some(ty) = ty.as_str() {
                 types.push(self.compact_iri(&type_scoped, ty, None, true, false)?);
             }
@@ -167,7 +167,7 @@ impl Processor<'_> {
 
         self.charge_map(element.len(), 0)?;
         let mut result = Map::new();
-        for (key, value) in entries(element) {
+        for (key, value) in self.entries(element)? {
             self.step(1)?;
             match key.as_str() {
                 "@id" => {

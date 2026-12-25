@@ -5,8 +5,7 @@ use super::inverse::Inverse;
 use super::iri::resolve;
 use super::options::Processor;
 use super::value::{
-    Map, entries, has_keyword_form, has_scheme, is_blank, is_iri_or_blank, is_keyword, items,
-    single,
+    Map, has_keyword_form, has_scheme, is_blank, is_iri_or_blank, is_keyword, items, single,
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -167,7 +166,7 @@ pub(super) struct ScopedEntry {
 }
 
 impl Context {
-    pub(super) fn new(base: Option<String>) -> Self {
+    fn new(base: Option<String>) -> Self {
         Context {
             original_base: base.clone(),
             base,
@@ -378,6 +377,13 @@ impl Processor<'_> {
     fn resolve(&self, base: Option<&str>, reference: &str) -> Result<String> {
         self.charge_bytes(resolved_size(base, reference) as u64)?;
         Ok(resolve(base, reference))
+    }
+
+    /// The context that an operation starts with, which holds nothing but the base IRI.
+    pub(super) fn initial_context(&self) -> Result<Rc<Context>> {
+        let base = self.opts.base.as_ref().map_or(0, String::len);
+        self.charge_bytes((size_of::<Context>() + 2 * base) as u64)?;
+        Ok(Rc::new(Context::new(self.opts.base.clone())))
     }
 
     /// A copy of a context to change, which shares the terms until one changes.
@@ -640,7 +646,7 @@ impl Processor<'_> {
             protected,
             scope,
         };
-        for (term, _) in entries(definition) {
+        for (term, _) in self.entries(definition)? {
             if !matches!(
                 term.as_str(),
                 "@base"

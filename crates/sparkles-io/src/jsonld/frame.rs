@@ -1,6 +1,6 @@
 //! The framing algorithm (JSON-LD 1.1 Framing §4).
 
-use super::context::{Context, NAME_ENTRY, Scope};
+use super::context::{NAME_ENTRY, Scope};
 use super::error::{ErrorCode, JsonLdError, Result};
 use super::flatten::{DEFAULT_GRAPH, NodeMap, Nodes};
 use super::options::{Embed, Options, Processor, on_stack};
@@ -64,7 +64,7 @@ impl Processor<'_> {
         let empty = Value::Object(Map::new());
         let local = map.get("@context").unwrap_or(&empty);
         let base_url = self.opts.base.as_deref();
-        let initial = Rc::new(Context::new(self.opts.base.clone()));
+        let initial = self.initial_context()?;
         let expanded_frame = self.expand_document(&initial, frame, base_url, true)?;
         let context = self.process_context(&initial, local, base_url, Scope::LOCAL)?;
         let mut one_graph = false;
@@ -110,6 +110,7 @@ impl Processor<'_> {
         let Value::Object(compacted) = compacted else {
             return Ok(compacted);
         };
+        self.charge_map(compacted.len(), 0)?;
         let entries = compacted.into_iter().map(|(k, v)| {
             let v = if k == "@context" {
                 v
@@ -664,6 +665,7 @@ impl Processor<'_> {
     }
 
     fn clean_entries(&self, map: Map, uses: &FxHashMap<String, usize>) -> Result<Value> {
+        self.charge_map(map.len(), 0)?;
         self.nested(|| {
             let entries = map
                 .into_iter()
@@ -693,6 +695,7 @@ impl Processor<'_> {
         match value {
             Value::String(s) if s == "@null" => Ok(Value::Null),
             Value::Array(a) => on_stack(|| {
+                self.charge_array(a.len())?;
                 let had_null = a.iter().any(|v| v == "@null");
                 let mut out = a
                     .into_iter()
@@ -704,6 +707,7 @@ impl Processor<'_> {
                 Ok(Value::Array(out))
             }),
             Value::Object(m) => self.nested(|| {
+                self.charge_map(m.len(), 0)?;
                 let entries = m.into_iter().map(|(k, v)| Ok((k, self.null_values(v)?)));
                 Ok(Value::Object(entries.collect::<Result<_>>()?))
             }),

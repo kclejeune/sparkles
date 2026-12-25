@@ -13,7 +13,8 @@ pub(super) fn canonical_json(value: &Value) -> String {
     out
 }
 
-/// At least the length of the canonical text of a value.
+/// At least the length of the canonical text of a value, with the lists of map entries that
+/// writing it sorts.
 pub(super) fn canonical_size(value: &Value) -> u64 {
     match value {
         // the longest numbers have 21 digits, or 17 after five zeros
@@ -21,7 +22,9 @@ pub(super) fn canonical_size(value: &Value) -> u64 {
         Value::String(s) => string_size(s),
         Value::Array(a) => 2 + a.iter().map(|v| canonical_size(v) + 1).sum::<u64>(),
         Value::Object(m) => {
-            let entry = |(k, v): (&String, &Value)| string_size(k) + canonical_size(v) + 2;
+            let entry = |(k, v): (&String, &Value)| {
+                string_size(k) + canonical_size(v) + 2 + size_of::<(&String, &Value)>() as u64
+            };
             2 + m.iter().map(entry).sum::<u64>()
         }
     }

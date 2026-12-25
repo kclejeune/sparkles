@@ -1,6 +1,7 @@
 //! Keywords, and helpers over the JSON values that the algorithms share.
 
 use super::options::on_stack;
+use rustc_hash::FxHasher;
 use serde_json::{Map as JsonMap, Value};
 use std::hash::{Hash, Hasher};
 
@@ -69,16 +70,6 @@ pub(super) fn has_scheme(s: &str) -> bool {
 /// Whether `s` is an IRI or a blank node identifier.
 pub(super) fn is_iri_or_blank(s: &str) -> bool {
     is_blank(s) || has_scheme(s)
-}
-
-/// The entries of a map in code point order, whether or not the build of serde_json keeps
-/// the insertion order.
-pub(super) fn entries(map: &Map) -> Vec<(&String, &Value)> {
-    let mut all: Vec<_> = map.iter().collect();
-    if !all.is_sorted_by(|a, b| a.0 <= b.0) {
-        all.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    }
-    all
 }
 
 /// The items of an array, or the value itself as the only item.
@@ -197,15 +188,6 @@ pub(super) fn names_size(map: &Map) -> usize {
     map.keys().map(String::len).sum()
 }
 
-/// How many arrays and maps a value nests, with itself.
-pub(super) fn containers(value: &Value) -> usize {
-    match value {
-        Value::Array(a) => 1 + on_stack(|| a.iter().map(containers).max().unwrap_or(0)),
-        Value::Object(m) => 1 + on_stack(|| m.values().map(containers).max().unwrap_or(0)),
-        _ => 0,
-    }
-}
-
 /// An estimate of the memory of a value without the values in it.
 pub(super) fn shallow_size(value: &Value) -> u64 {
     let own = match value {
@@ -263,10 +245,15 @@ pub(super) fn hash_value(value: &Value, state: &mut impl Hasher) {
         Value::Object(m) => {
             state.write_u8(5);
             state.write_usize(m.len());
-            for (k, v) in entries(m) {
-                k.hash(state);
-                hash_value(v, state);
+            // a sum does not depend on the order, and needs no sorted copy of the entries
+            let mut all = 0u64;
+            for (k, v) in m {
+                let mut entry = FxHasher::default();
+                k.hash(&mut entry);
+                hash_value(v, &mut entry);
+                all = all.wrapping_add(entry.finish());
             }
+            state.write_u64(all);
         }
     }
 }

@@ -224,6 +224,7 @@ impl NodeMap {
             };
             self.collect(p, nodes, place, None)?;
         }
+        p.charge_bytes((element.len() * size_of::<(String, Value)>()) as u64)?;
         let mut properties: Vec<(String, Value)> = element.into_iter().collect();
         properties.sort_by(|a, b| a.0.cmp(&b.0));
         for (property, value) in properties {
