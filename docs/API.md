@@ -5477,8 +5477,9 @@ a node that is updated, deleted or linked to must be a member of the field's typ
 caller can see. A hidden node answers `NOT_FOUND` as a missing one does.
 
 The arguments of every selected field are checked before the write starts. A missing or
-null value where the schema needs one, an integer as an `ID` and a list for a single-valued
-field are `BAD_USER_INPUT`, and nothing is committed.
+null value where the schema needs one, an integer as an `ID`, a list for a single-valued
+field and a selection's filter with an invalid value are `BAD_USER_INPUT`, and nothing is
+committed.
 
 **One write.** The root fields of a request run in order in one write transaction, and
 each sees the changes of the ones before it. The request makes one commit or none, and an
@@ -5510,7 +5511,8 @@ checked.
 **Budgets.** The reads that decide the changes and those of the selections share one
 deadline and one count of rows produced. The deadline is that of an update, and without
 `--update-timeout` or `timeout` it is the query timeout from the start of the request. The
-values of the inputs and the list of changes count against `--query-memory-mb`.
+variables, each use of a variable in an argument, the values of the inputs and the list of
+changes count against `--query-memory-mb`.
 
 The response has the commit receipt in `extensions.sparkles.receipt`, with `dataset` and
 `branch`. An error while the selections are read, such as a budget or the deadline, comes

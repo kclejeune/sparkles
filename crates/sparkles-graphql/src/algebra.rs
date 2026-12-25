@@ -7,7 +7,7 @@ use crate::mapping::{FieldMap, Mapping, Target};
 use crate::plan::{Group, GroupKind, OrderKey};
 use crate::scalars::{RDF_TYPE, RDFS_SUBCLASS_OF, Scalar, input_term};
 use oxrdf::{Literal, NamedNode, Term, Variable};
-use serde_json::Value as J;
+use serde_json::{Map, Value as J};
 use spargebra::Query;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression as E, Function, GraphPattern as P,
@@ -847,4 +847,12 @@ pub fn count_query(m: &Mapping, ty: &str, flt: Option<&J>) -> Result<Query, GqlE
         }),
         variables: vec![c],
     }))
+}
+
+/// Refuse a filter that does not compile, before any group runs. A group without parents
+/// never compiles its filter, and a mutation has committed by the time its groups run.
+pub fn check_filter(m: &Mapping, ty: &str, flt: &J) -> Result<(), GqlError> {
+    let mut fresh = Fresh::default();
+    let mut c = Compiled::default();
+    compile_filter(m, ty, flt, &var("n"), &mut fresh, true, &mut c)
 }

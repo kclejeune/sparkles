@@ -5,6 +5,7 @@
 //! refuses a document over a limit before anything runs.
 
 use crate::Compiled;
+use crate::algebra;
 use crate::cursor::{self, Cursor};
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, RootKind, Target};
@@ -12,7 +13,7 @@ use crate::scalars::{RDF_TYPE, parse_id};
 use apollo_compiler::ast::{Type, Value};
 use apollo_compiler::collections::{HashSet as AHashSet, IndexMap};
 use apollo_compiler::executable::{Field, Operation, Selection, SelectionSet};
-use apollo_compiler::response::JsonMap;
+use apollo_compiler::response::{JsonMap, JsonValue};
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::{ExecutableDocument, Name};
 use oxrdf::{NamedNode, Term};
@@ -229,6 +230,8 @@ pub struct Planner<'a> {
     plan: Plan,
     /// child groups already planned for a selection, by its key and parent group
     children: HashMap<(usize, Key), usize>,
+    /// asked before argument values are copied into the plan
+    pub(crate) charge: Charge<'a>,
     /// the largest contribution to the estimate, and its path
     biggest: (u64, String),
 }
@@ -251,54 +254,136 @@ pub fn location(f: &Field, doc: &ExecutableDocument) -> Option<(usize, usize)> {
         .map(|lc| (lc.line, lc.column))
 }
 
-/// A JSON value of an argument: variables replaced by their coerced values, enum values
-/// as strings. `None` for a variable without a value.
-fn value_json(v: &Value, vars: &JsonMap) -> Option<J> {
-    Some(match v {
-        Value::Null => J::Null,
-        Value::Enum(e) => J::String(e.to_string()),
-        Value::Variable(n) => {
-            return vars
-                .get(n.as_str())
-                .and_then(|v| serde_json::to_value(v).ok());
+/// Admits the bytes of a copy before it is made.
+pub type Charge<'a> = &'a dyn Fn(u64) -> sparkles_core::Result<()>;
+
+fn uncharged(_: u64) -> sparkles_core::Result<()> {
+    Ok(())
+}
+
+/// The charge of a JSON value's slot in a list or an object, with room to grow.
+const SLOT: u64 = 4 * size_of::<J>() as u64;
+
+/// The charge of a copy of `v`.
+pub(crate) fn json_size(v: &J) -> u64 {
+    SLOT + match v {
+        J::String(s) => s.len() as u64,
+        J::Array(a) => a.iter().map(json_size).sum(),
+        J::Object(o) => object_size(o),
+        _ => 0,
+    }
+}
+
+pub(crate) fn object_size(o: &Map<String, J>) -> u64 {
+    o.iter().map(|(k, v)| k.len() as u64 + json_size(v)).sum()
+}
+
+/// A copy of a variable's value, charged as it grows.
+fn variable_json(v: &JsonValue, charge: Charge<'_>) -> sparkles_core::Result<J> {
+    charge(SLOT)?;
+    Ok(match v {
+        JsonValue::Null => J::Null,
+        JsonValue::Bool(b) => J::Bool(*b),
+        JsonValue::Number(n) => J::Number(n.clone()),
+        JsonValue::String(s) => {
+            charge(s.as_str().len() as u64)?;
+            J::String(s.as_str().to_string())
         }
-        Value::String(s) => J::String(s.clone()),
-        Value::Float(f) => serde_json::Number::from_f64(f.try_to_f64().ok()?)
-            .map(J::Number)
-            .unwrap_or(J::Null),
-        Value::Int(i) => match i.as_str().parse::<i64>() {
-            Ok(n) => J::from(n),
-            Err(_) => J::String(i.as_str().to_string()),
-        },
-        Value::Boolean(b) => J::Bool(*b),
-        Value::List(l) => J::Array(
-            l.iter()
-                .map(|x| value_json(x, vars).unwrap_or(J::Null))
-                .collect(),
-        ),
-        Value::Object(o) => J::Object(
-            o.iter()
-                .filter_map(|(k, x)| Some((k.to_string(), value_json(x, vars)?)))
-                .collect(),
-        ),
+        JsonValue::Array(a) => {
+            let mut out = Vec::new();
+            for v in a {
+                out.push(variable_json(v, charge)?);
+            }
+            J::Array(out)
+        }
+        JsonValue::Object(o) => {
+            let mut out = Map::new();
+            for (k, v) in o.iter() {
+                charge(k.as_str().len() as u64)?;
+                out.insert(k.as_str().to_string(), variable_json(v, charge)?);
+            }
+            J::Object(out)
+        }
     })
 }
 
+/// A JSON value of an argument: variables replaced by their coerced values, enum values
+/// as strings. `None` for a variable without a value. Each use of a variable is a copy
+/// with a charge of its own.
+fn value_json(v: &Value, vars: &JsonMap, charge: Charge<'_>) -> sparkles_core::Result<Option<J>> {
+    if let Value::Variable(n) = v {
+        return vars
+            .get(n.as_str())
+            .map(|v| variable_json(v, charge))
+            .transpose();
+    }
+    charge(SLOT)?;
+    Ok(Some(match v {
+        Value::Null | Value::Variable(_) => J::Null,
+        Value::Enum(e) => {
+            charge(e.as_str().len() as u64)?;
+            J::String(e.to_string())
+        }
+        Value::String(s) => {
+            charge(s.len() as u64)?;
+            J::String(s.clone())
+        }
+        Value::Float(f) => match f.try_to_f64() {
+            Ok(n) => serde_json::Number::from_f64(n)
+                .map(J::Number)
+                .unwrap_or(J::Null),
+            Err(_) => return Ok(None),
+        },
+        Value::Int(i) => match i.as_str().parse::<i64>() {
+            Ok(n) => J::from(n),
+            Err(_) => {
+                charge(i.as_str().len() as u64)?;
+                J::String(i.as_str().to_string())
+            }
+        },
+        Value::Boolean(b) => J::Bool(*b),
+        Value::List(l) => {
+            let mut out = Vec::new();
+            for x in l {
+                out.push(value_json(x, vars, charge)?.unwrap_or(J::Null));
+            }
+            J::Array(out)
+        }
+        Value::Object(o) => {
+            let mut out = Map::new();
+            for (k, x) in o {
+                if let Some(x) = value_json(x, vars, charge)? {
+                    charge(k.as_str().len() as u64)?;
+                    out.insert(k.to_string(), x);
+                }
+            }
+            J::Object(out)
+        }
+    }))
+}
+
 /// A field's argument values: the given ones, and the defaults of the others.
-pub fn arguments(f: &Field, vars: &JsonMap) -> Map<String, J> {
+pub fn arguments(
+    f: &Field,
+    vars: &JsonMap,
+    charge: Charge<'_>,
+) -> sparkles_core::Result<Map<String, J>> {
     let mut out = Map::new();
     for def in &f.definition.arguments {
-        let given = f
-            .arguments
-            .iter()
-            .find(|a| a.name == def.name)
-            .and_then(|a| value_json(&a.value, vars));
-        let v = given.or_else(|| def.default_value.as_ref().and_then(|d| value_json(d, vars)));
+        let mut v = None;
+        if let Some(a) = f.arguments.iter().find(|a| a.name == def.name) {
+            v = value_json(&a.value, vars, charge)?;
+        }
+        if v.is_none()
+            && let Some(d) = &def.default_value
+        {
+            v = value_json(d, vars, charge)?;
+        }
         if let Some(v) = v {
             out.insert(def.name.to_string(), v);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Check the arguments of every field an operation may resolve, as the executor coerces
@@ -480,6 +565,7 @@ impl<'a> Planner<'a> {
                 estimate: 0,
             },
             children: HashMap::new(),
+            charge: &uncharged,
             biggest: (0, String::new()),
         }
     }
@@ -687,11 +773,25 @@ impl<'a> Planner<'a> {
         Ok(keys)
     }
 
-    fn filter(&self, args: &Map<String, J>) -> Option<J> {
-        match args.get("filter") {
-            None | Some(J::Null) => None,
-            Some(v) => Some(v.clone()),
-        }
+    fn arguments(&self, f: &Field) -> Result<Map<String, J>, GqlError> {
+        arguments(f, self.vars, self.charge).map_err(GqlError::from_engine)
+    }
+
+    /// Take the filter on `ty` out of a field's arguments. Its query copies its values
+    /// into terms, which are charged here as well.
+    fn filter(
+        &self,
+        ty: &str,
+        args: &mut Map<String, J>,
+        f: &Field,
+    ) -> Result<Option<J>, GqlError> {
+        let v = match args.remove("filter") {
+            None | Some(J::Null) => return Ok(None),
+            Some(v) => v,
+        };
+        (self.charge)(2 * json_size(&v)).map_err(GqlError::from_engine)?;
+        algebra::check_filter(&self.c.mapping, ty, &v).map_err(|e| e.at(location(f, self.doc)))?;
+        Ok(Some(v))
     }
 
     fn lang(&self, field: &FieldMap, args: &Map<String, J>) -> Vec<String> {
@@ -803,7 +903,7 @@ impl<'a> Planner<'a> {
                 let Some(field) = self.c.mapping.ty(ty).and_then(|t| t.field(name)).cloned() else {
                     continue;
                 };
-                let args = arguments(f0, self.vars);
+                let mut args = self.arguments(f0)?;
                 let plan = match &field.target {
                     Target::Object(target) => {
                         let first = if field.list {
@@ -820,10 +920,12 @@ impl<'a> Planner<'a> {
                         let child = match self.children.get(&(g, k)) {
                             Some(&c) => c,
                             None => {
-                                let filter = self
-                                    .filter(&args)
-                                    .filter(|_| self.c.mapping.ty(target).is_some())
-                                    .map(|f| (target.clone(), f));
+                                let filter = if self.c.mapping.ty(target).is_some() {
+                                    self.filter(target, &mut args, f0)?
+                                        .map(|f| (target.clone(), f))
+                                } else {
+                                    None
+                                };
                                 let order = if field.list && self.c.mapping.ty(target).is_some() {
                                     self.order(target, &args, f0)?
                                 } else {
@@ -1010,7 +1112,7 @@ impl<'a> Planner<'a> {
             };
             let path = rkey.to_string();
             self.depth(1, &path)?;
-            let args = arguments(f0, self.vars);
+            let mut args = self.arguments(f0)?;
             let k = key(f0);
             let id = |s: &Planner| -> Result<Term, GqlError> {
                 let v = args.get("id").and_then(J::as_str).unwrap_or_default();
@@ -1046,7 +1148,7 @@ impl<'a> Planner<'a> {
                         None,
                         GroupKind::Collection {
                             ty: ty.clone(),
-                            filter: self.filter(&args),
+                            filter: self.filter(ty, &mut args, f0)?,
                             order: self.order(ty, &args, f0)?,
                             window,
                             connection: false,
@@ -1062,7 +1164,7 @@ impl<'a> Planner<'a> {
                     let hash = cursor::field_hash(name, &args, self.c.version);
                     let window = self.window(f0, &args, &hash)?;
                     let order = self.order(ty, &args, f0)?;
-                    let filter = self.filter(&args);
+                    let filter = self.filter(ty, &mut args, f0)?;
                     let conn = format!("{ty}Connection");
                     let parts = self.grouped(&conn, &fs);
                     let wants_count = parts.values().flatten().any(|f| f.name == "totalCount")

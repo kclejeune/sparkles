@@ -575,10 +575,11 @@ query.
 
 A mutation (§12.1) has one deadline and one row counter for the reads that decide its
 changes and the groups that answer its selections. The deadline is that of its write, and
-a write without one takes the query timeout from the start of the request. The input
-values and the list of changes are charged to the request's memory grant and limit beside
-its queries. A budget that runs out while the selections are read leaves the commit in
-place, and the response keeps the receipt.
+a write without one takes the query timeout from the start of the request. An earlier
+absolute deadline in the query options replaces either. The variables, the expanded
+arguments, the input values and the list of changes are charged to the request's memory
+grant and limit beside its queries. A budget that runs out while the selections are read
+leaves the commit in place, and the response keeps the receipt.
 
 ### 6.4 Explanation
 
@@ -830,8 +831,8 @@ statuses. The design answers the problems of §12.2 as follows.
   rests on data waits until that state is durable, as other refusals of a group commit do.
 - **Refusals come before the write.** The executor coerces arguments only when it answers,
   which is after the commit. The adapter therefore checks the arguments of every selected
-  field first. The publication also checks that the branch still has the name for which
-  the caller was authorized.
+  field first and compiles its filters. The publication also checks that the branch still
+  has the name for which the caller was authorized.
 
 Mutations are not compiled to SPARQL Update text or algebra. An update cannot refuse a
 missing node or a hidden link, and the checks would need a second request.

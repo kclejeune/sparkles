@@ -89,7 +89,7 @@ impl Memory {
     fn hold(&self) -> Held<'_> {
         Held {
             memory: self,
-            bytes: 0,
+            bytes: Cell::new(0),
         }
     }
 }
@@ -97,12 +97,12 @@ impl Memory {
 /// A part of a request's memory, given back on drop.
 struct Held<'a> {
     memory: &'a Memory,
-    bytes: u64,
+    bytes: Cell<u64>,
 }
 
 impl Held<'_> {
     /// Charge `bytes` before they are allocated.
-    fn add(&mut self, bytes: u64) -> sparkles_core::Result<()> {
+    fn add(&self, bytes: u64) -> sparkles_core::Result<()> {
         let m = self.memory;
         let requested = m.held.get().saturating_add(bytes);
         if let Some(limit) = m.limit
@@ -118,16 +118,17 @@ impl Held<'_> {
             g.charge(bytes)?;
         }
         m.held.set(requested);
-        self.bytes += bytes;
+        self.bytes.set(self.bytes.get() + bytes);
         Ok(())
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.memory.held.set(self.memory.held.get() - self.bytes);
+        let bytes = self.bytes.get();
+        self.memory.held.set(self.memory.held.get() - bytes);
         if let Some(g) = &self.memory.grant {
-            g.release(self.bytes);
+            g.release(bytes);
         }
     }
 }
@@ -340,7 +341,7 @@ fn changes(
     input: &Map<String, J>,
     create: bool,
     w: &WriteOptions,
-    held: &mut Held<'_>,
+    held: &Held<'_>,
 ) -> Result<Vec<Change>, Failure> {
     let mut out: Vec<Change> = Vec::new();
     let fields: HashMap<&str, &FieldMap> = m
@@ -360,7 +361,7 @@ fn changes(
         if v.is_null() && create {
             continue;
         }
-        let mut terms = |v: &J| -> Result<Values, Failure> {
+        let terms = |v: &J| -> Result<Values, Failure> {
             let mut out = Values::default();
             // GraphQL takes a single value where a list is expected
             for (i, v) in v
@@ -370,6 +371,9 @@ fn changes(
                 .enumerate()
             {
                 poll(i, w)?;
+                // the term exists before it is known to be a new one
+                let room = held.memory.hold();
+                room.add(plan::json_size(v).saturating_add(2 * size_of::<Term>() as u64))?;
                 let t = term(m, f, v).map_err(|e| bad(format!("{ty}.{name}: {e}")))?;
                 if !out.contains(&t) {
                     held.add(size(&t))?;
@@ -387,12 +391,7 @@ fn changes(
             }
             Op::Set(Values::default())
         } else if f.list && !create {
-            let mut part = |k: &str| {
-                v.get(k)
-                    .filter(|p| !p.is_null())
-                    .map(&mut terms)
-                    .transpose()
-            };
+            let part = |k: &str| v.get(k).filter(|p| !p.is_null()).map(&terms).transpose();
             match (part("set")?, part("add")?, part("remove")?) {
                 (Some(set), None, None) => Op::Set(set),
                 (Some(_), ..) => {
@@ -434,18 +433,45 @@ fn changes(
     Ok(out)
 }
 
-/// The steps of a mutation and the plan of their selections. Nothing has run yet.
-fn prepare(
+/// The steps of a mutation and the plan of their selections, with their charges.
+struct Prepared<'a> {
+    steps: Vec<Step>,
+    steps_held: Held<'a>,
+    plan: Plan,
+    plan_held: Held<'a>,
+}
+
+/// Prepare a mutation. Nothing has run yet.
+fn prepare<'a>(
     c: &Compiled,
     doc: &Valid<ExecutableDocument>,
     op: &Operation,
     vars: &Valid<JsonMap>,
     limits: plan::Limits,
     w: &WriteOptions,
-    held: &mut Held<'_>,
-) -> Result<(Vec<Step>, Plan), Failure> {
+    memory: &'a Memory,
+) -> Result<Prepared<'a>, Failure> {
     let m = &c.mapping;
+    let steps_held = memory.hold();
+    let plan_held = memory.hold();
+    // copies are charged one by one, so the charges also mark the time to poll
+    let asked = Cell::new(0);
+    let admit = |held: &Held<'_>, bytes: u64| -> sparkles_core::Result<()> {
+        let i = asked.get();
+        asked.set(i + 1);
+        poll(i, w)?;
+        held.add(bytes)
+    };
+    // the planner reports GraphQL errors, so the engine's own error is kept beside them
+    let stopped: Cell<Option<Error>> = Cell::new(None);
+    let plan_charge = |bytes: u64| {
+        admit(&plan_held, bytes).map_err(|e| {
+            stopped.set(Some(e));
+            Error::Cancelled
+        })
+    };
     let mut planner = Planner::new(c, doc, vars, limits);
+    planner.charge = &plan_charge;
     let mut steps: Vec<Step> = Vec::new();
     for (rkey, fields) in planner.root_fields("Mutation", op) {
         let rkey: &Name = rkey;
@@ -475,17 +501,24 @@ fn prepare(
             )
             .into());
         }
-        let args = plan::arguments(f, vars);
+        let args_held = memory.hold();
+        let args = plan::arguments(f, vars, &|bytes| admit(&args_held, bytes))?;
         let input = || {
             args.get("input")
                 .and_then(J::as_object)
                 .ok_or_else(|| fail(bad("input is missing")))
         };
         // an `ID` may also be an integer, which names no node
-        let id = |v: Option<&J>| match v {
-            None | Some(J::Null) => Ok(None),
-            Some(J::String(s)) => parse_id(s, &m.prefixes).map(Some).map_err(|e| fail(bad(e))),
-            Some(v) => Err(fail(bad(format!("{v} is not an id, which is a string")))),
+        let id = |v: Option<&J>| -> Result<Option<Term>, Failure> {
+            match v {
+                None | Some(J::Null) => Ok(None),
+                Some(J::String(s)) => {
+                    // the step, the plan and the answer to a delete each have a copy
+                    steps_held.add(4 * (s.len() as u64 + 2 * size_of::<Term>() as u64))?;
+                    Ok(Some(parse_id(s, &m.prefixes).map_err(|e| fail(bad(e)))?))
+                }
+                Some(v) => Err(fail(bad(format!("{v} is not an id, which is a string"))).into()),
+            }
         };
         let (ty, id, action) = if let Some(t) = object("create") {
             let input = input()?;
@@ -501,13 +534,14 @@ fn prepare(
                     NamedNode::new_unchecked(format!("urn:uuid:{}", uuid::Uuid::new_v4())).into()
                 }
             };
-            let changes = changes(m, &t.name, input, true, w, held).map_err(|e| blame(e, fail))?;
+            let changes =
+                changes(m, &t.name, input, true, w, &steps_held).map_err(|e| blame(e, fail))?;
             let action = Action::Create(changes);
             (t, id, action)
         } else if let Some(t) = object("update") {
             let id = id(args.get("id"))?.ok_or_else(|| fail(bad("id is missing")))?;
             let changes =
-                changes(m, &t.name, input()?, false, w, held).map_err(|e| blame(e, fail))?;
+                changes(m, &t.name, input()?, false, w, &steps_held).map_err(|e| blame(e, fail))?;
             let action = Action::Update(changes);
             (t, id, action)
         } else if let Some(t) = object("delete") {
@@ -518,7 +552,12 @@ fn prepare(
         };
         match action {
             Action::Delete => planner.deleted(f, id_of(&id).unwrap_or_default()),
-            _ => planner.lookup(rkey, &fields, &ty.name, id.clone())?,
+            _ => planner
+                .lookup(rkey, &fields, &ty.name, id.clone())
+                .map_err(|e| match stopped.take() {
+                    Some(stop) => Failure::Engine(stop),
+                    None => e.into(),
+                })?,
         }
         steps.push(Step {
             path: rkey.to_string(),
@@ -528,7 +567,13 @@ fn prepare(
             action,
         });
     }
-    Ok((steps, planner.finish()))
+    let plan = planner.finish();
+    Ok(Prepared {
+        steps,
+        steps_held,
+        plan,
+        plan_held,
+    })
 }
 
 /// The quads a step removes and adds, with their charge.
@@ -622,7 +667,7 @@ impl<'a> Writer<'a> {
         let m = &self.c.mapping;
         let types = m.possible_types(ty);
         // the query has a copy of each id
-        let mut held = self.memory.hold();
+        let held = self.memory.hold();
         for (i, t) in ids.iter().enumerate() {
             poll(i, self.w)?;
             held.add(size(t))?;
@@ -687,16 +732,32 @@ impl<'a> Writer<'a> {
         f: &FieldMap,
         value: &Term,
     ) -> Result<(), Failure> {
-        edits.held.add(size(&step.id).saturating_add(size(value)))?;
+        let ends = size(&step.id).saturating_add(size(value));
+        edits.held.add(self.quad_size(ends, f.predicate.as_str()))?;
         edits.insert.push(self.quad(step, f, value)?);
         Ok(())
     }
 
-    fn quad(&self, step: &Step, f: &FieldMap, value: &Term) -> Result<Quad, GqlError> {
-        let graph = match &self.graph {
+    fn graph_name(&self) -> GraphName {
+        match &self.graph {
             WriteGraph::Default => GraphName::DefaultGraph,
             WriteGraph::Named(n) => GraphName::NamedNode(n.clone()),
+        }
+    }
+
+    /// The charge of a quad of the write graph whose subject and object take `ends`.
+    fn quad_size(&self, ends: u64, predicate: &str) -> u64 {
+        let graph = match &self.graph {
+            WriteGraph::Default => 0,
+            WriteGraph::Named(n) => n.as_str().len(),
         };
+        // twice its slot, since the list grows by doubling
+        let rest = predicate.len() + graph + 2 * size_of::<Quad>();
+        ends.saturating_add(rest as u64)
+    }
+
+    fn quad(&self, step: &Step, f: &FieldMap, value: &Term) -> Result<Quad, GqlError> {
+        let graph = self.graph_name();
         Ok(if f.inverse {
             Quad::new(node(value)?, f.predicate.clone(), step.id.clone(), graph)
         } else {
@@ -724,7 +785,7 @@ impl<'a> Writer<'a> {
         let add = ch.added();
         let replaces_text = f.target == Target::Scalar(Scalar::String)
             && matches!(&ch.op, Op::Set(v) if !v.is_empty());
-        let mut held = self.memory.hold();
+        let held = self.memory.hold();
         held.add(add.len() as u64)?;
         // the added values that are there already
         let mut present = vec![false; add.len()];
@@ -850,23 +911,18 @@ impl<'a> Writer<'a> {
                         .into());
                 }
                 self.check_links(&snap, step, changes)?;
-                let class = self.c.mapping.ty(&step.ty).map(|t| t.class.clone());
-                let graph = match &self.graph {
-                    WriteGraph::Default => GraphName::DefaultGraph,
-                    WriteGraph::Named(n) => GraphName::NamedNode(n.clone()),
-                };
-                edits.insert.extend(
-                    class
-                        .map(|class| {
-                            Ok::<_, GqlError>(Quad::new(
-                                node(&step.id)?,
-                                NamedNode::new_unchecked(crate::scalars::RDF_TYPE),
-                                class,
-                                graph,
-                            ))
-                        })
-                        .transpose()?,
-                );
+                if let Some(t) = self.c.mapping.ty(&step.ty) {
+                    let ends = size(&step.id).saturating_add(t.class.as_str().len() as u64);
+                    edits
+                        .held
+                        .add(self.quad_size(ends, crate::scalars::RDF_TYPE))?;
+                    edits.insert.push(Quad::new(
+                        node(&step.id)?,
+                        NamedNode::new_unchecked(crate::scalars::RDF_TYPE),
+                        t.class.clone(),
+                        self.graph_name(),
+                    ));
+                }
                 for ch in changes {
                     for (i, t) in ch.added().iter().enumerate() {
                         poll(i, self.w)?;
@@ -1053,8 +1109,8 @@ fn write(
 /// selection comes after the commit, so its response still has the receipt.
 ///
 /// The reads that decide the changes and those of the selections share one count of rows
-/// and one deadline: that of `write_opts`, or without it the timeout of `opts.query`,
-/// which then also limits the write.
+/// and one deadline, which also limits the write: that of `write_opts`, or without it the
+/// timeout of `opts.query`, and in either case no later than the deadline of `opts.query`.
 pub fn mutate(
     c: &Compiled,
     store: &Store,
@@ -1071,10 +1127,14 @@ pub fn mutate(
     let started = Instant::now();
     write_opts.deadline = write_opts
         .deadline
-        .or_else(|| opts.query.timeout.and_then(|t| started.checked_add(t)));
+        .or_else(|| opts.query.timeout.and_then(|t| started.checked_add(t)))
+        .into_iter()
+        .chain(opts.query.deadline)
+        .min();
     let work = Arc::new(AtomicU64::new(0));
     let memory = Memory::new(&opts.query);
-    let mut held = memory.hold();
+    // the variables are converted from a copy, and the converted ones are kept
+    let vars_held = memory.hold();
     let limits = opts.limits.with(&c.config.limits);
     let graph = c.config.write_graph()?;
     let checked = (|| -> Result<_, Failure> {
@@ -1099,17 +1159,28 @@ pub fn mutate(
         if opts.at.is_some() {
             return Err(bad("a mutation changes the head, so it takes no at").into());
         }
+        let size = plan::object_size(&req.variables);
+        vars_held.add(size)?;
+        let copy = memory.hold();
+        copy.add(size)?;
         let vars = crate::variables(c, &doc, op, req, opts)?;
+        drop(copy);
         let parsed = started.elapsed();
         plan::check_arguments(c, &doc, op, &vars)?;
-        let (steps, plan) = prepare(c, &doc, op, &vars, limits, &write_opts, &mut held)?;
-        Ok((doc.clone(), graph, vars, steps, plan, parsed))
+        let prepared = prepare(c, &doc, op, &vars, limits, &write_opts, &memory)?;
+        Ok((doc.clone(), graph, vars, prepared, parsed))
     })();
-    let (doc, graph, vars, steps, plan, parsed) = match checked {
+    let (doc, graph, vars, prepared, parsed) = match checked {
         Ok(p) => p,
         Err(Failure::Request(e)) => return refuse(resp, e),
         Err(Failure::Engine(e)) => return Err(e),
     };
+    let Prepared {
+        steps,
+        steps_held,
+        plan,
+        plan_held: _plan_held,
+    } = prepared;
     let planned = started.elapsed();
     let reads = txn_options(&opts.query, &write_opts, &work);
     let (receipt, snap) = match write(c, store, graph, &steps, &reads, &write_opts, &memory) {
@@ -1118,7 +1189,7 @@ pub fn mutate(
         Err(Failure::Engine(e)) => return Err(e),
     };
     drop(steps);
-    drop(held);
+    drop(steps_held);
     resp.commit = Some(receipt.commit.seq);
     let ext = json!({ "receipt": serde_json::to_value(&receipt).unwrap_or(J::Null) });
     resp.receipt = Some(receipt);

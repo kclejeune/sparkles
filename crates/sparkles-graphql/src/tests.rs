@@ -1093,6 +1093,88 @@ fn a_mutation_stays_within_its_memory() {
 }
 
 #[test]
+fn every_use_of_a_variable_counts_against_the_memory() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::{BudgetKind, Error};
+    let (c, s) = (writable(SDL), store());
+    let head = s.snapshot().commit;
+    let grant = Arc::new(QueryPool::new(1 << 30).empty_grant());
+    let mut opts = Options::default();
+    opts.query.max_memory_bytes = Some(4 << 20);
+    opts.query.grant = Some(grant.clone());
+    let run = |body: &str| {
+        let req = Request {
+            query: format!("mutation($v: String!) {{ {body} }}"),
+            variables: json!({ "v": "x".repeat(1 << 18) })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ..Default::default()
+        };
+        mutate(&c, &s, &req, &opts, Default::default())
+    };
+    // 256 KiB, named 64 times for one distinct value
+    let update = |n: usize| {
+        let values = vec!["$v"; n].join(", ");
+        format!(r#"updatePerson(id: "ex:p1", input: {{ email: {{ add: [{values}] }} }}) {{ id }}"#)
+    };
+    // and in the filters of the selections
+    let fields: String = (0..30)
+        .map(|i| format!("k{i}: knows(filter: {{ name: {{ eq: $v }} }}) {{ id }} "))
+        .collect();
+    let filters = format!(r#"updatePerson(id: "ex:p1", input: {{ name: "Zoe" }}) {{ {fields} }}"#);
+    for body in [update(64), filters] {
+        match run(&body) {
+            Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory),
+            r => panic!("{:?}", r.map(|r| codes(&r.body))),
+        }
+        assert_eq!(s.snapshot().commit, head);
+        assert_eq!(grant.used(), 0);
+    }
+    // two uses fit
+    let r = run(&update(2)).unwrap();
+    assert!(r.receipt.is_some_and(|r| r.committed));
+    assert_eq!(grant.used(), 0);
+}
+
+#[test]
+fn invalid_filters_are_refused_before_the_write() {
+    let (c, s) = (writable(SDL), store());
+    for filter in [
+        "{ id: { eq: 5 } }",
+        r#"{ id: { in: ["ex:p2", "no iri"] } }"#,
+        "{ not: { id: { eq: 5 } } }",
+        "{ or: [{ name: { eq: \"Bob\" } }, { knows: { id: { eq: 5 } } }] }",
+        r#"{ worksFor: { population: { gt: "many" } } }"#,
+    ] {
+        for q in [
+            format!(
+                r#"updatePerson(id: "ex:p1", input: {{ name: "Zoe" }}) {{ knows(filter: {filter}) {{ id }} }}"#
+            ),
+            // a node without links never runs the filter's group
+            format!(
+                r#"createPerson(input: {{ id: "ex:n" }}) {{ knows {{ knows(filter: {filter}) {{ id }} }} }}"#
+            ),
+        ] {
+            assert_eq!(
+                refused(&c, &s, &format!("mutation {{ {q} }}")),
+                ["BAD_USER_INPUT"],
+                "{q}"
+            );
+        }
+    }
+    let b = change(
+        &c,
+        &s,
+        r#"mutation { updatePerson(id: "ex:p1", input: { name: "Zoe" }) { knows(filter: { id: { eq: "ex:p2" } }) { id } } }"#,
+    );
+    assert_eq!(
+        data(&b)["updatePerson"]["knows"],
+        json!([{ "id": "http://example.org/p2" }])
+    );
+}
+
+#[test]
 fn a_mutation_stops_when_it_is_cancelled() {
     use sparkles_core::Error;
     use sparkles_core::guard::{Precondition, WriteOptions};
@@ -1178,6 +1260,21 @@ fn a_mutation_has_one_deadline_and_one_row_count() {
         mutate(&c, &s, &req(&q), &opts, Default::default()),
         Err(sparkles_core::Error::Timeout)
     ));
+    assert_eq!(s.snapshot().commit, head);
+
+    // an absolute deadline holds as well, also beside a later one of the write
+    opts.query.timeout = None;
+    opts.query.deadline = Some(Instant::now());
+    for deadline in [None, Some(Instant::now() + Duration::from_secs(600))] {
+        let w = sparkles_core::guard::WriteOptions {
+            deadline,
+            ..Default::default()
+        };
+        assert!(matches!(
+            mutate(&c, &s, &req(&q), &opts, w),
+            Err(sparkles_core::Error::Timeout)
+        ));
+    }
     assert_eq!(s.snapshot().commit, head);
 
     // the fewest rows with which a request succeeds
