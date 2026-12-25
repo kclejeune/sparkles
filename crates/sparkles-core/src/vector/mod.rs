@@ -333,12 +333,13 @@ mod exact_x86 {
         })
     }
 
-    /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction). It pairs blocks and
-    /// tails as [`super::lanes`] does, so operands of different lengths stay in bounds.
+    /// Bit-identical 8-lane IEEE-754 dot product (no FMA contraction) over the length of
+    /// the shorter operand.
     #[target_feature(enable = "avx2")]
     pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-        let (ca, ra) = a.as_chunks::<8>();
-        let (cb, rb) = b.as_chunks::<8>();
+        let n = a.len().min(b.len());
+        let (ca, ra) = a[..n].as_chunks::<8>();
+        let (cb, rb) = b[..n].as_chunks::<8>();
         let mut acc = _mm256_setzero_ps();
         for (x, y) in ca.iter().zip(cb) {
             acc = _mm256_add_ps(acc, _mm256_mul_ps(must_cast(*x), must_cast(*y)));
@@ -350,12 +351,13 @@ mod exact_x86 {
         ((out[0] + out[4]) + (out[1] + out[5])) + ((out[2] + out[6]) + (out[3] + out[7]))
     }
 
-    /// Bit-identical 8-lane IEEE-754 squared Euclidean distance (no FMA contraction),
-    /// paired as in [`dot`].
+    /// Bit-identical 8-lane IEEE-754 squared Euclidean distance (no FMA contraction) over
+    /// the length of the shorter operand.
     #[target_feature(enable = "avx2")]
     pub fn l2sq(a: &[f32], b: &[f32]) -> f32 {
-        let (ca, ra) = a.as_chunks::<8>();
-        let (cb, rb) = b.as_chunks::<8>();
+        let n = a.len().min(b.len());
+        let (ca, ra) = a[..n].as_chunks::<8>();
+        let (cb, rb) = b[..n].as_chunks::<8>();
         let mut acc = _mm256_setzero_ps();
         for (x, y) in ca.iter().zip(cb) {
             let d = _mm256_sub_ps(must_cast(*x), must_cast(*y));
@@ -887,16 +889,24 @@ mod tests {
     }
 
     /// The AVX2 scoring kernels are safe functions, so an operand shorter than the other
-    /// must bound the loads.
+    /// must bound the loads, and every element below its length must meet its own partner.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn exact_kernels_stop_at_the_shorter_operand() {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        let long: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin()).collect();
-        for n in [0, 8, 16] {
+        for (n, m) in [
+            (0, 24),
+            (8, 24),
+            (16, 24),
+            (9, 24),
+            (9, 17),
+            (7, 9),
+            (15, 23),
+        ] {
             let short: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
+            let long: Vec<f32> = (0..m).map(|i| (i as f32 * 0.37).sin()).collect();
             // SAFETY: runtime detection confirmed that the CPU supports `avx2`.
             let got = unsafe {
                 [
@@ -907,7 +917,11 @@ mod tests {
                 ]
             };
             let (d, l) = (dot(&long[..n], &short), l2sq(&long[..n], &short));
-            assert_eq!(got.map(f32::to_bits), [d, d, l, l].map(f32::to_bits), "{n}");
+            assert_eq!(
+                got.map(f32::to_bits),
+                [d, d, l, l].map(f32::to_bits),
+                "{n} and {m}"
+            );
         }
     }
 
