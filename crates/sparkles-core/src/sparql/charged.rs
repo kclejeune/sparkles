@@ -650,8 +650,9 @@ impl Rows {
     /// Give the table room for `more` rows in a new allocation, with the old one live
     /// until every row has moved. The rows are read in the arena's order. Hashbrown's own
     /// growth reads them in the table's order, which misses the cache on each row of a
-    /// large set. `check` runs before each [`REBUILD_CHUNK`] rows. Its error, which is
-    /// returned as it is, and a failed allocation leave the table as it was.
+    /// large set. `check` runs before each [`REBUILD_CHUNK`] rows and once after the
+    /// last. Its error, which is returned as it is, and a failed allocation leave the table
+    /// as it was.
     fn regrow(&mut self, more: usize, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
         // The room hashbrown asks for when it grows a table without removed entries, and
         // the one [`table_growth`] bounds.
@@ -673,6 +674,8 @@ impl Rows {
                 });
             }
         }
+        // The caller may go on for a chunk of its own before it checks.
+        check()?;
         debug_assert_eq!(table.len(), len, "the arena holds one row for each entry");
         self.table = table;
         Ok(())
@@ -1247,9 +1250,9 @@ mod tests {
         }
     }
 
-    /// A rebuild checks before each chunk of rows. An interruption at any of the checks
-    /// returns its own error, even one that looks like a refused admission, and leaves
-    /// the table, the arena, the rows and the charge as they were.
+    /// A rebuild checks before each chunk of rows and after the last. An interruption
+    /// at any of the checks returns its own error, even one that looks like a refused
+    /// admission, and leaves the table, the arena, the rows and the charge as they were.
     #[test]
     fn an_interrupted_rebuild_leaves_the_set_as_it_was() {
         let ctx = context(1 << 24);
@@ -1262,12 +1265,12 @@ mod tests {
         }
         let sizes = (set.capacity(), set.arena_capacity(), set.bytes());
         let more = sizes.0;
-        let refusal = || match context(1 << 10).retained_charge(1 << 20) {
+        let refusal = || match context(64 << 10).retained_charge(1 << 20) {
             Err(error @ Error::BudgetExceeded(_)) => error,
             _ => panic!("a charge above the limit is refused"),
         };
-        // 3,500 rows make four chunks
-        for stop in 1..=4 {
+        // 3,500 rows make four chunks, and the fifth check follows the last
+        for stop in 1..=5 {
             for budget in [false, true] {
                 let mut checks = 0;
                 let error = set
@@ -1302,7 +1305,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(checks, 4);
+        assert_eq!(checks, 5);
         for i in 0..3500 {
             assert_eq!(set.slot(&row(i), Rows::hash(&row(i))), Some(i as u32));
         }
