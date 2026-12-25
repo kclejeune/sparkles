@@ -28,7 +28,19 @@ enum Status {
     /// an open class is in no axiom, so the tableau has no answer for it
     NoSeed,
     Outside,
-    WorkBound,
+    /// the settlement's steps ran out
+    StepBound,
+    /// the entries that the call may read ran out
+    ScanBound,
+    /// no other bound ran out, and a graph reached the bound on its nodes, a new nominal the
+    /// deepest level, or a refused completion its narrowest blocking condition
+    NodeBound,
+    DepthBound,
+    Refused,
+    /// a test ended without a verdict for another reason, such as its own share of the steps
+    Undecided,
+    /// the rows of the uncounted run or of the answer passed a bound of their own
+    RowBound,
     Memory,
     CallerStop,
 }
@@ -144,6 +156,8 @@ fn settle_lower(
                 EntityRef::NamedIndividual(i) => {
                     individuals.insert(i);
                 }
+                // It takes the rooted rules as a named one does, and it has no row.
+                EntityRef::AnonymousIndividual => rooted = true,
                 _ => {}
             }
             Ok::<(), Error>(())
@@ -188,10 +202,26 @@ fn settle_lower(
     out.scan_work = s.work.get();
     out.peak = session.peak.get();
     match answer {
+        Ok(Status::Undecided) => Ok(why_undecided(out, left)),
         Ok(status) => Ok(status),
         Err(Error::Memory { .. }) => Ok(Status::Memory),
         Err(Error::Cancelled | Error::Timeout) => Ok(Status::CallerStop),
         Err(e) => Err(e),
+    }
+}
+
+/// The bound that a settlement without a verdict reached, with `left` steps to go. A graph
+/// that reached a bound of its own need not be the last one, since a test can have a second
+/// attempt, so those reasons come after the ones that end the whole call.
+fn why_undecided(out: &Settlement, left: usize) -> Status {
+    let [nodes, depth, refused] = out.measured.ends;
+    match () {
+        () if left == 0 => Status::StepBound,
+        () if out.scan_work >= ROW_WORK => Status::ScanBound,
+        () if refused > 0 => Status::Refused,
+        () if depth > 0 => Status::DepthBound,
+        () if nodes > 0 => Status::NodeBound,
+        () => Status::Undecided,
     }
 }
 
@@ -211,7 +241,7 @@ fn settle_open(
     let start = Instant::now();
     let tax = &out.lower.taxonomy;
     let Some(lower) = closure(tax, false, s)? else {
-        return Ok(Status::Memory);
+        return Ok(Status::RowBound);
     };
     // One class for each open node. The row of `owl:Thing` is asked for as well, since a
     // left out axiom that reaches any class can also reach every element.
@@ -253,7 +283,7 @@ fn settle_open(
     pool.sync_peak(session);
     let proved = match settled? {
         Settled::Outside => return Ok(Status::Outside),
-        Settled::Declined => return Ok(Status::WorkBound),
+        Settled::Declined => return Ok(Status::Undecided),
         Settled::Inconsistent => return Ok(Status::Inconsistent),
         Settled::Proved(proved) => proved,
     };
@@ -263,7 +293,7 @@ fn settle_open(
     let rebuilt = publish::rebuild(tax, &proved, session, held, s)?;
     out.rebuild = start.elapsed();
     let Some(rebuilt) = rebuilt else {
-        return Ok(Status::Memory);
+        return Ok(Status::RowBound);
     };
     out.taxonomy = Some(rebuilt);
     Ok(if whole { Status::Whole } else { Status::Open })
@@ -445,6 +475,44 @@ fn a_rooted_answer_without_open_classes_is_settled_as_a_whole() {
 }
 
 #[test]
+fn an_anonymous_individual_roots_the_module() {
+    let body = |i: &str| {
+        format!(
+            "ClassAssertion(:A {i}) SubClassOf(:A ObjectUnionOf(:P :Q)) SubClassOf(:P :Z)
+             SubClassOf(:Q :Z) SubClassOf(:X ObjectSomeValuesFrom(:r :A))
+             SubClassOf(ObjectSomeValuesFrom(:r :Z) :W)"
+        )
+    };
+    let named = settle_body(&body(":a"), &quiet(), tableau::WORK);
+    let found = settle_body(&body("_:a"), &quiet(), tableau::WORK);
+    for found in [named, found] {
+        assert_eq!(found.status, Status::Whole);
+        assert!(found.measured.tests > 0);
+        let tax = found.taxonomy.unwrap();
+        assert!(below(&tax, "X", "W"));
+        assert!(!below(&tax, "W", "X"));
+    }
+}
+
+#[test]
+fn a_decline_names_the_bound_that_ran_out() {
+    let mut out = settle_body(BY_A_MAXIMUM, &quiet(), 64);
+    assert_eq!(out.status, Status::StepBound);
+    out.scan_work = 0;
+    out.measured.ends = [0; 3];
+    assert_eq!(why_undecided(&out, 0), Status::StepBound);
+    assert_eq!(why_undecided(&out, 1), Status::Undecided);
+    out.measured.ends = [1, 0, 0];
+    assert_eq!(why_undecided(&out, 1), Status::NodeBound);
+    out.measured.ends = [1, 1, 0];
+    assert_eq!(why_undecided(&out, 1), Status::DepthBound);
+    out.measured.ends = [1, 1, 1];
+    assert_eq!(why_undecided(&out, 1), Status::Refused);
+    out.scan_work = ROW_WORK;
+    assert_eq!(why_undecided(&out, 1), Status::ScanBound);
+}
+
+#[test]
 fn a_module_outside_the_tableau_is_declined() {
     // A maximum over a property with a chain is outside OWL 2 DL.
     let body = format!("{BY_A_MAXIMUM} SubObjectPropertyOf(ObjectPropertyChain(:s :t) :r)");
@@ -467,7 +535,7 @@ fn a_bound_that_ends_after_a_row_gives_no_answer() {
     let first = settle_body(BY_A_MAXIMUM, &quiet(), tableau::WORK);
     let bound = first.tableau_work + (whole.tableau_work - first.tableau_work) / 2;
     let short = settle_body(&body, &quiet(), bound);
-    assert_eq!(short.status, Status::WorkBound);
+    assert_eq!(short.status, Status::StepBound);
     assert!(short.taxonomy.is_none(), "a part of the rows is no answer");
     assert!(short.tableau_work <= bound);
 }
@@ -694,6 +762,7 @@ fn run_arm(
             "accepted": m.accepted,
             "rejected": m.rejected,
             "blocks": m.blocks,
+            "ends": m.ends,
         });
     }
     let limits = match arm {

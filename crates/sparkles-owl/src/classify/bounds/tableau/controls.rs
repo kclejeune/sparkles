@@ -246,6 +246,9 @@ pub(in super::super) struct Measured {
     pub(in super::super) accepted: usize,
     pub(in super::super) rejected: usize,
     pub(in super::super) blocks: [usize; 3],
+    /// searches that ended at the bound on nodes, at the deepest level of new nominals, and
+    /// at a refused completion
+    pub(in super::super) ends: [usize; 3],
 }
 
 /// Settles a question as a release does, with the check of each completion on and no
@@ -318,6 +321,11 @@ pub(in super::super) fn settle_measured(
         t.pairwise_blocks.get(),
         t.core_blocks.get(),
         t.subset_blocks.get(),
+    ];
+    out.ends = [
+        t.full_graphs.get(),
+        t.deepest_nominals.get(),
+        t.refused.get(),
     ];
     found
 }
