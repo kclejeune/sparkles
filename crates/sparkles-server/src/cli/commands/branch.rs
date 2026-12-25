@@ -1033,7 +1033,8 @@ pub fn run_merge(a: MergeArgs, opts: StoreOptions) -> Result<i32> {
 enum Out {
     Done(J),
     Conflicts(J),
-    /// a merge its gate refused: the `gate-failed` answer of the API
+    /// a merge its gate refused, as the `gate-failed` answer of the API, or the preview
+    /// of a commit that the server would refuse
     Refused(J),
 }
 
@@ -1308,12 +1309,32 @@ fn remote_conflict_outcome(
     let mut j = r.check(Ok(resp), Some(ds))?.json_value()?;
     // a POST's dry run nests the merge's report in the preview of its commit
     if dry_run && j["merge"].is_object() {
+        if let Some(refused) = refused_preview(&j) {
+            return Ok(Out::Refused(refused));
+        }
         j = j["merge"].take();
     }
     if dry_run && j["conflictCount"].as_u64().unwrap_or(0) > 0 {
         return Ok(Out::Conflicts(j));
     }
     Ok(Out::Done(j))
+}
+
+/// The preview of a commit when the write would be refused, which the server answers with
+/// status 200 and an `outcome`. The whole preview is kept, since its `validation`,
+/// `storage` or `precondition` says why. The server gives a rejection by the write guard
+/// no code, so its outcome, `rejected`, stands for it, which is also the engine's code.
+#[cfg(feature = "auth")]
+fn refused_preview(j: &J) -> Option<J> {
+    let outcome = j["outcome"].as_str()?;
+    if matches!(outcome, "commit" | "no-change") {
+        return None;
+    }
+    let mut j = j.clone();
+    if j["code"].is_null() {
+        j["code"] = outcome.into();
+    }
+    Some(j)
 }
 
 /// The options of a request body as the query of its GET preview. An option without a
@@ -1323,8 +1344,10 @@ fn preview_query(body: &J) -> Result<String> {
     let mut q = form_urlencoded::Serializer::new(String::new());
     for (k, v) in body.as_object().into_iter().flatten() {
         match (k.as_str(), v) {
-            // it names the commit and changes nothing that a preview shows
-            ("message", _) => {}
+            // it changes nothing that a preview shows, but the merge refuses a bad one
+            ("message", J::String(m)) => {
+                sparkles::annotations::validate_user_message(m)?;
+            }
             ("exempt", J::Array(iris)) => {
                 for iri in iris.iter().filter_map(J::as_str) {
                     q.append_pair(k, iri);
@@ -1412,10 +1435,19 @@ fn short(t: &J) -> String {
     s.to_string()
 }
 
+/// The code and message of a refusal's JSON.
+fn refusal_text(j: &J) -> String {
+    let error = j["error"].as_str().unwrap_or("the write would be refused");
+    match j["code"].as_str() {
+        Some(code) => format!("{code}: {error}"),
+        None => error.to_string(),
+    }
+}
+
 fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     let j = out.json();
     if let Out::Refused(j) = out {
-        eprintln!("Error: {}", j["error"].as_str().unwrap_or_default());
+        eprintln!("Error: {}", refusal_text(j));
     }
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);
@@ -1641,8 +1673,15 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
     };
     let code = out.code();
     let j = out.json();
+    if let Out::Refused(j) = &out {
+        eprintln!("Error: {}", refusal_text(j));
+    }
     if a.format == "json" {
         println!("{}", serde_json::to_string_pretty(j)?);
+        return Ok(code);
+    }
+    if matches!(out, Out::Refused(_)) {
+        println!("nothing changed");
         return Ok(code);
     }
     let what = match &pick {
@@ -1675,8 +1714,7 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
             };
             print_conflicts(j, &branch, &theirs)
         }
-        // a protected branch refuses both before any gate runs
-        Out::Refused(j) => println!("{}", j["error"].as_str().unwrap_or_default()),
+        Out::Refused(_) => {}
     }
     Ok(code)
 }
@@ -1847,6 +1885,35 @@ mod merge_tests {
         for key in ["resolutions", "expect", "gateOverride", "base"] {
             let e = preview_query(&json!({ key: {} })).unwrap_err();
             assert!(e.to_string().contains(key), "{e}");
+        }
+        let e = preview_query(&json!({ "message": "a\u{7}b" })).unwrap_err();
+        assert!(e.to_string().contains("U+0007"), "{e}");
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn a_preview_of_a_refused_commit_is_a_refusal() {
+        for outcome in ["commit", "no-change"] {
+            assert!(refused_preview(&json!({ "outcome": outcome, "merge": {} })).is_none());
+        }
+        for (outcome, sent, code) in [
+            ("rejected", J::Null, "rejected"),
+            ("storage-refused", "storage-full".into(), "storage-full"),
+            ("storage-refused", J::Null, "storage-refused"),
+            (
+                "precondition-failed",
+                "precondition-failed".into(),
+                "precondition-failed",
+            ),
+        ] {
+            let mut doc = json!({ "outcome": outcome, "error": "why", "merge": {} });
+            if !sent.is_null() {
+                doc["code"] = sent;
+            }
+            let j = refused_preview(&doc).unwrap();
+            assert_eq!(j["code"], code);
+            assert_eq!(refusal_text(&j), format!("{code}: why"));
+            assert_eq!(Out::Refused(j).code(), 1);
         }
     }
 }

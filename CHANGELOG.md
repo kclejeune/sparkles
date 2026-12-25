@@ -39,6 +39,7 @@
   `--expect-target`, which the server refused.
 - Fixed remote dry runs of `merge`, `revert` and `cherry-pick`, which ignored options such
   as `--ff-only`, `--resolve`, `--exempt`, `--include-inferences` and the expected heads.
+  They also refuse a commit message that the server would refuse.
 - A remote merge of a missing branch now says so instead of reporting a missing dataset.
 
 ### Batched membership tests

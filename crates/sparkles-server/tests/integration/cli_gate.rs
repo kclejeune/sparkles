@@ -453,6 +453,93 @@ mod server {
         assert_eq!(heads(before), heads(list()), "a dry run wrote");
     }
 
+    /// The server answers a dry run that its write guard refuses with status 200, and the
+    /// command still fails as the merge itself does.
+    #[cfg(feature = "shacl")]
+    #[test]
+    fn a_remote_dry_run_reports_a_refused_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let (dev, picked) = {
+            let ds = sparkles::Dataset::open(dir.join("db")).unwrap();
+            ds.update("INSERT DATA { <urn:a> <urn:p> <urn:o> }")
+                .unwrap();
+            ds.create_branch("dev", &Default::default()).unwrap();
+            ds.branch("dev")
+                .unwrap()
+                .update("INSERT DATA { <urn:s> <urn:blocked> <urn:v> }")
+                .unwrap();
+            // main moves on, so the merge is a commit of its own
+            ds.update("INSERT DATA { <urn:b> <urn:p> <urn:o> }")
+                .unwrap();
+            let head = ds.branch("dev").unwrap().head_commit().seq;
+            (head.to_string(), ds.store().head_commit().seq.to_string())
+        };
+        std::fs::write(
+            dir.join("shape.ttl"),
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+             <urn:shape> a sh:NodeShape ; sh:targetSubjectsOf <urn:blocked> ;
+               sh:property [ sh:path <urn:required> ; sh:minCount 1 ] .",
+        )
+        .unwrap();
+        let args = [
+            "validation",
+            "--loc",
+            "db",
+            "--shapes",
+            "shape.ttl",
+            "--mode",
+            "reject",
+        ];
+        common::expect_ok(sparkles(dir).args(args), &args);
+        let (_server, port) = common::ServerProcess::start(
+            common::serve()
+                .arg("--loc")
+                .arg(format!("ds={}", dir.join("db").display()))
+                .arg("--data")
+                .arg(dir.join("data")),
+            &dir.join("server.log"),
+        );
+        common::wait_ready(port);
+        let base = format!("http://127.0.0.1:{port}");
+        let call = |args: &[&str]| {
+            let mut c = sparkles(dir);
+            c.args(args).args(["--server", &base, "--dataset", "ds"]);
+            c.output().unwrap()
+        };
+        let refused = |o: &Output| {
+            exits(o, 1);
+            assert!(err(o).contains("blocking result"), "{}", err(o));
+            assert!(!out(o).contains("would"), "{}", out(o));
+        };
+        // the matching head makes the dry run a POST, which judges the commit
+        let merge = ["merge", "dev", "--expect-source", &dev];
+        let dry = [&merge[..], &["--dry-run"]].concat();
+        let o = call(&dry);
+        refused(&o);
+        assert!(err(&o).starts_with("Error: rejected: "), "{}", err(&o));
+        let o = call(&[&dry[..], &["--format", "json"]].concat());
+        exits(&o, 1);
+        let j = json(&o);
+        assert_eq!(j["outcome"], "rejected", "{j}");
+        assert_eq!(j["code"], "rejected", "{j}");
+        assert_eq!(j["validation"]["status"], "rejected", "{j}");
+        assert_eq!(j["merge"]["source"]["branch"], "dev", "{j}");
+        // a cherry-pick reads the same answer
+        let pick = ["cherry-pick", "dev", &dev, "--expect-target", &picked];
+        refused(&call(&[&pick[..], &["--dry-run"]].concat()));
+        refused(&call(&merge));
+
+        // a message that the merge refuses is refused by its preview too
+        let options: [&[&str]; 2] = [&[], &["--expect-source", &dev]];
+        for options in options {
+            let bad = ["merge", "dev", "--dry-run", "--message", "a\u{7}b"];
+            let o = call(&[&bad[..], options].concat());
+            exits(&o, 1);
+            assert!(err(&o).contains("U+0007"), "{}", err(&o));
+        }
+    }
+
     #[test]
     fn a_server_gate_checks_the_caller_and_records_who_overrode() {
         let d = tempfile::tempdir().unwrap();
