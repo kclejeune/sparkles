@@ -38,6 +38,18 @@ pub struct Freshness {
     pub reason: Option<String>,
 }
 
+impl ReasoningRecord {
+    /// Whether the run ended at or before commit `at` of `store`, or `None` when the
+    /// record holds no position among that store's commits.
+    #[doc(hidden)]
+    pub fn ended_by(&self, store: &Store, at: u64) -> Option<bool> {
+        let commit = self.commit?;
+        let placed = self.position_source.as_deref() == Some("commit")
+            && self.dataset_id.as_deref() == Some(store.dataset_id().to_string().as_str());
+        placed.then_some(commit <= at)
+    }
+}
+
 /// The freshness of the inferences `record` describes at commit `at` of `store`.
 pub fn freshness(record: &ReasoningRecord, store: &Store, at: u64) -> Freshness {
     checked_freshness(record, store, at, &|| Ok(())).expect("unconditional freshness check")
