@@ -323,7 +323,9 @@ pub(super) async fn cancel_task(
         };
         return Ok(sparkles_runtime::auth::forbidden(&p, &msg));
     }
-    match st.cancel_task(&id) {
+    // cancelling the task of a view can wait for the commit that writes its graph
+    let (state, task) = (st.clone(), id.clone());
+    match blocking(move || Ok(state.cancel_task(&task))).await? {
         Some(Ok(t)) => Ok((StatusCode::ACCEPTED, Json(task_for(&p, &t))).into_response()),
         Some(Err(t)) => {
             let why = if t.active() {

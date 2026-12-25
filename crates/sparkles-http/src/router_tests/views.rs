@@ -295,6 +295,46 @@ async fn a_cancelled_view_build_is_suspended() {
     assert_eq!(held(&s, OUT), 2);
 }
 
+/// Cancelling the task while every task slot is taken stops the evaluation too, which
+/// runs without the task.
+#[tokio::test]
+async fn a_view_build_cancelled_in_the_queue_is_suspended() {
+    let s = server();
+    s.state.task_queue.set_max(1);
+    let (release, held_back) = std::sync::mpsc::channel::<()>();
+    let blocker = s.state.start_task("test-blocker", "", move |_| {
+        let _ = held_back.recv_timeout(Duration::from_secs(30));
+        Ok("released".into())
+    });
+    let ds = s.state.get("ds").unwrap();
+    let views = ds.dataset.inner_state().views.clone();
+    let pause = views
+        .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = r.json()["task"].as_str().unwrap().to_string();
+    let head = ds.store.head_commit().seq;
+    assert_eq!(s.state.task_queue.counts(), (1, 1));
+    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), "")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(r.json()["state"], "cancelled", "{}", r.text());
+    // the view is suspended when the task has ended, before any round could run
+    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    assert_eq!(r.json()["state"], "suspended", "{}", r.text());
+    drop(pause);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(held(&s, OUT), 0);
+    assert_eq!(ds.store.head_commit().seq, head);
+    drop(release);
+    wait_task(&s.state, &blocker.id).await;
+    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    assert_eq!(held(&s, OUT), 2);
+}
+
 /// The next event's type, data and optional checkpoint.
 async fn next(
     body: &mut axum::body::BodyDataStream,

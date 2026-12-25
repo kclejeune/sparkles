@@ -2079,7 +2079,9 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   digest fails closed for restricted reads, replication and writes. A change that a crash
   interrupted is repaired before the first round, from the verified settings when the
   dataset has configuration history. Without it the file on disk is completed only when
-  its `replaces` member names the recorded digest, so an older copy is never adopted.
+  its `replaces` member names the recorded digest, so an older copy is never adopted. A
+  file with marks that `managed.json` does not record also fails closed. The first record
+  of a dataset holds no marks, so an interrupted first change stays recoverable.
 - **Replacement.** A definition that names another graph reserves it beside the former
   one, and the former one is released after the definition is stored. After a restart the
   stored definitions decide which reservations remain. `?dropGraph=true` needs `admin` on
@@ -2099,9 +2101,9 @@ Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs
   and cherry-picks leave view graphs out on both sides. The record of marks belongs to
   main, so a view that selects other branches marks its graph when it is defined.
 - **Tasks.** The `view-build` task ends once the graph is written, fails with the reason
-  when the view is suspended or failed, and can be cancelled. A cancelled view stays
-  suspended until a rebuild, and a round that has not started its commit drops the
-  view's output. Three commits in a row that exceed the pass timeout suspend the view,
+  when the view is suspended or failed, and can be cancelled, also while it is queued. A
+  cancelled view stays suspended until a rebuild, and a round that has not started its
+  commit drops the view's output. Three commits in a row that exceed the pass timeout suspend the view,
   while waiting for another writer does not count. The task follows the view on main only,
   and the suspension is not persisted, so a restart evaluates the view again.
 

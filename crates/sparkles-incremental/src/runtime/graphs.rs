@@ -482,8 +482,13 @@ impl Runtime {
                 return false;
             }
             match self.commit_outputs(store, &mut pending) {
-                Ok(Written::Done(seq)) => {
+                Ok(Written::Done(seq, committing)) => {
+                    if seq.is_some() {
+                        store.failpoint("view-graph-committed");
+                    }
                     self.record_outputs(pending, seq);
+                    // a cancellation that waited now finds the views built
+                    drop(committing);
                     return seq.is_some();
                 }
                 Ok(Written::Again) => {}
@@ -552,7 +557,8 @@ impl Runtime {
     }
 
     /// Decide to commit `pending`, unless a view was cancelled, suspended or replaced
-    /// meanwhile. Until the returned guard is dropped a cancellation waits for the commit.
+    /// meanwhile. Until the returned guard is dropped a cancellation waits for the round,
+    /// so the guard is held until the views show the commit.
     fn begin_commit(&self, pending: &[Pending]) -> Option<Committing<'_>> {
         let reg = self.reg.lock();
         if !Self::still_pending(&reg, pending) {
@@ -724,13 +730,13 @@ impl Runtime {
 
     /// Apply every pending change in one transaction. An error names the view it is
     /// about, or none when it is about the commit.
-    fn commit_outputs(
-        &self,
+    fn commit_outputs<'a>(
+        &'a self,
         store: &Store,
         pending: &mut [Pending],
-    ) -> std::result::Result<Written, (Option<String>, Error)> {
+    ) -> std::result::Result<Written<'a>, (Option<String>, Error)> {
         if pending.iter().all(|p| p.change.is_none()) {
-            return Ok(Written::Done(None));
+            return Ok(Written::Done(None, None));
         }
         let whole = |e| (None, e);
         let options = WriteOptions {
@@ -774,15 +780,18 @@ impl Runtime {
         }
         if !txn.is_dirty() {
             txn.discard_terms().map_err(whole)?;
-            return Ok(Written::Done(None));
+            return Ok(Written::Done(None, None));
         }
         store.failpoint("view-graph-applied");
-        let Some(_committing) = self.begin_commit(pending) else {
+        let Some(committing) = self.begin_commit(pending) else {
             txn.discard_terms().map_err(whole)?;
             return Ok(Written::Again);
         };
         match txn.commit() {
-            Ok(r) => Ok(Written::Done(r.committed.then_some(r.commit.seq))),
+            Ok(r) => Ok(Written::Done(
+                r.committed.then_some(r.commit.seq),
+                Some(committing),
+            )),
             Err(_) if store.managed_generation() != registry => Ok(Written::Again),
             Err(e) => Err(whole(e)),
         }
@@ -989,9 +998,10 @@ impl Runtime {
 }
 
 /// How an attempt to write the outputs ended.
-enum Written {
-    /// the graphs hold the results, through this commit when something changed
-    Done(Option<u64>),
+enum Written<'a> {
+    /// the graphs hold the results, through this commit when something changed, and
+    /// cancellations wait until the guard is dropped
+    Done(Option<u64>, Option<Committing<'a>>),
     /// the store or the views changed under the comparison
     Again,
     /// another writer held the store for too long

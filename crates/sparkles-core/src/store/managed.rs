@@ -13,11 +13,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// The registry recorded at `root`, `None` without `managed.json`. A registry that
-/// cannot be read or verified is unavailable, which refuses writes and keeps reads.
+/// cannot be read or verified is unavailable, which refuses writes and keeps reads. So is
+/// one that does not record the marks of view graphs that the directory holds.
 pub(super) fn load_dir(root: &Path) -> Option<ManagedState> {
     let bytes = match std::fs::read(root.join(crate::managed::FILE)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return check_view_marks_recorded(root, None).err().map(|e| {
+                tracing::error!(target: "sparkles::store", "{}: writes are refused: {e}", root.display());
+                ManagedState::Unavailable {
+                    reason: e.to_string(),
+                    repairable: false,
+                }
+            });
+        }
         Err(e) => {
             return Some(ManagedState::Unavailable {
                 reason: format!("{}: {e}", crate::managed::FILE),
@@ -46,23 +55,20 @@ pub(super) fn load_dir(root: &Path) -> Option<ManagedState> {
             repairable: false,
         });
     }
-    let mut state = crate::managed::decode(&bytes, |owner| {
-        let path = root.join(owner.settings_file());
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > crate::managed::MAX_SETTINGS_BYTES as u64 => {
-                return Err(Error::invalid(format!(
-                    "larger than {} bytes",
-                    crate::managed::MAX_SETTINGS_BYTES
-                )));
-            }
-            _ => {}
+    let mut state = crate::managed::decode(&bytes, |owner| read_settings(root, owner));
+    if !matches!(
+        state,
+        ManagedState::Unavailable {
+            repairable: false,
+            ..
         }
-        match std::fs::read(&path) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    });
+    ) && let Err(e) = check_view_marks_recorded(root, Some(&bytes))
+    {
+        state = ManagedState::Unavailable {
+            reason: e.to_string(),
+            repairable: false,
+        };
+    }
     // A settings mismatch can still be repaired against a verified old root. A
     // missing/corrupt anchored lineage cannot be reset through that repair path.
     let history_check = crate::managed::recorded_history(&bytes).and_then(|history| {
@@ -373,14 +379,13 @@ impl Store {
         }
     }
 
-    /// The settings file of `owner` as it is on disk, which can differ from the installed
-    /// or recorded settings after an interrupted change. `None` without a file or a
-    /// directory.
-    pub(crate) fn managed_settings_on_disk(&self, owner: OwnerKind) -> Result<Option<Vec<u8>>> {
-        match self.managed_root() {
-            Some(root) => read_optional(&root.join(owner.settings_file())),
-            None => Ok(None),
-        }
+    /// Whether the settings file of `owner` on disk holds `bytes`. It can differ from the
+    /// recorded settings after an interrupted change. A file that is missing, too large or
+    /// unreadable does not hold them.
+    pub(crate) fn managed_settings_on_disk_are(&self, owner: OwnerKind, bytes: &[u8]) -> bool {
+        self.managed_root().is_some_and(
+            |root| matches!(read_settings(&root, owner), Ok(Some(disk)) if disk == bytes),
+        )
     }
 
     /// The vocabulary keys of the graphs whose content belongs to one branch: the run
@@ -756,6 +761,8 @@ impl Store {
         let repaired;
         let installed = match (installed, current.as_deref(), &self.root) {
             (None, Some(ManagedState::Unavailable { .. }), Some(root)) => {
+                let registry = read_optional(&root.join(crate::managed::FILE))?;
+                check_view_marks_recorded(root, registry.as_deref())?;
                 repaired = recorded_entries(root)?;
                 repaired.as_ref()
             }
@@ -1142,13 +1149,16 @@ impl Store {
                     Ok(owners) => owners,
                     Err(why) => return refuse(&why),
                 };
+                // the copy would carry the graphs and not their marks
+                if let Err(error) = check_view_marks_recorded(&root, Some(&bytes)) {
+                    return refuse(&error.to_string());
+                }
                 let mut out = vec![(crate::managed::FILE, bytes)];
                 for owner in owners {
-                    let name = owner.settings_file();
-                    match std::fs::read(root.join(name)) {
-                        Ok(b) => out.push((name, b)),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+                    match read_settings(&root, owner) {
+                        Ok(Some(b)) => out.push((owner.settings_file(), b)),
+                        Ok(None) => {}
+                        Err(e) => return refuse(&e.to_string()),
                     }
                 }
                 Ok(out)
@@ -1255,36 +1265,83 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The settings file of `owner` in the dataset directory `root`, `None` without one. A
+/// file above the size limit is an error, and no more than the limit is read of it.
+fn read_settings(root: &Path, owner: OwnerKind) -> Result<Option<Vec<u8>>> {
+    let limit = crate::managed::MAX_SETTINGS_BYTES;
+    match crate::formats::read_bounded(&root.join(owner.settings_file()), limit as u64) {
+        Ok(Some(b)) => Ok(Some(b)),
+        Ok(None) => Err(Error::invalid(format!("larger than {limit} bytes"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fails when the directory `root` holds marks of view graphs that `registry`, the bytes
+/// of its `managed.json`, does not record, as after the registry was lost or replaced by
+/// an older one. The first record of view graphs never holds a mark, so the file that an
+/// interrupted first enablement leaves passes.
+fn check_view_marks_recorded(root: &Path, registry: Option<&[u8]>) -> Result<()> {
+    let owner = OwnerKind::Views;
+    let unrecorded = |why: String| {
+        ManagedError::error(
+            ManagedErrorKind::Unavailable,
+            format!(
+                "{} is not recorded in {} and {why}; restore the {} that records it",
+                owner.settings_file(),
+                crate::managed::FILE,
+                crate::managed::FILE
+            ),
+        )
+    };
+    if let Some(registry) = registry
+        && crate::managed::recorded_settings_digest(registry, owner)
+            .map_err(Error::Corrupt)?
+            .is_some()
+    {
+        return Ok(());
+    }
+    let file = read_settings(root, owner).map_err(|e| unrecorded(format!("is unreadable: {e}")))?;
+    let Some(bytes) = file else {
+        return Ok(());
+    };
+    let graphs = crate::view_contract::graphs::ViewGraphs::parse(&bytes)
+        .map_err(|e| unrecorded(format!("is unreadable: {e}")))?;
+    if graphs.undeclassified().next().is_some() {
+        return Err(unrecorded("marks graphs as undeclassified".into()));
+    }
+    Ok(())
+}
+
 /// The marked view graphs of the dataset at `root`, whose registry is unavailable.
 fn recorded_view_marks(root: &Path) -> Result<Arc<[Box<str>]>> {
     use crate::view_contract::graphs;
+    let owner = OwnerKind::Views;
+    let bytes = read_settings(root, owner)?;
     // the first record of a view graph raises the reader before it is written, so an
-    // older reader proves that no graph was ever marked
-    if crate::commit::read_dataset_versions(root)?
-        .is_some_and(|v| v.minimum_reader < graphs::READER)
+    // older reader without the file proves that no graph was ever marked
+    if bytes.is_none()
+        && crate::commit::read_dataset_versions(root)?
+            .is_some_and(|v| v.minimum_reader < graphs::READER)
     {
         return Ok(Arc::default());
     }
-    let owner = OwnerKind::Views;
-    let bytes = read_optional(&root.join(owner.settings_file()))?;
-    // Without `managed.json` a first change stopped before its commit point, so no view
-    // has written under it.
-    if let Some(registry) = read_optional(&root.join(crate::managed::FILE))? {
-        let recorded =
-            crate::managed::recorded_settings_digest(&registry, owner).map_err(Error::Corrupt)?;
-        let Some(recorded) = recorded else {
-            return Ok(Arc::default());
-        };
-        if bytes.as_deref().map(crate::managed::settings_digest) != Some(recorded) {
-            return Err(Error::Corrupt(format!(
-                "{} is missing or does not match the digest {} records for it",
-                owner.settings_file(),
-                crate::managed::FILE
-            )));
-        }
-    }
-    let Some(bytes) = bytes else {
+    let registry = read_optional(&root.join(crate::managed::FILE))?;
+    let recorded = match &registry {
+        Some(b) => crate::managed::recorded_settings_digest(b, owner).map_err(Error::Corrupt)?,
+        None => None,
+    };
+    let Some(recorded) = recorded else {
+        // a first change stopped before its commit point, so no view has written under it
+        check_view_marks_recorded(root, registry.as_deref())?;
         return Ok(Arc::default());
+    };
+    let Some(bytes) = bytes.filter(|b| crate::managed::settings_digest(b) == recorded) else {
+        return Err(Error::Corrupt(format!(
+            "{} is missing or does not match the digest {} records for it",
+            owner.settings_file(),
+            crate::managed::FILE
+        )));
     };
     Ok(graphs::ViewGraphs::parse(&bytes)?
         .undeclassified()
@@ -1317,7 +1374,7 @@ fn recorded_entries(root: &Path) -> Result<Option<Installed>> {
         .map_err(|e| Error::Corrupt(format!("{}: {e}", crate::managed::FILE)))?;
     let mut settings = BTreeMap::new();
     for owner in raw.owners.keys() {
-        if let Ok(b) = std::fs::read(root.join(owner.settings_file())) {
+        if let Ok(Some(b)) = read_settings(root, *owner) {
             settings.insert(*owner, Arc::from(b));
         }
     }

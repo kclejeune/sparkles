@@ -248,7 +248,7 @@ pub(super) async fn put_view(
 }
 
 /// Follow the evaluation of view `name`, as `def` defines it, in a task. Cancelling the
-/// task suspends the view until a rebuild.
+/// task suspends the view until a rebuild, also while the task waits for a slot.
 fn build_task(
     st: &Arc<sparkles_runtime::state::AppState>,
     ds: &Arc<sparkles_runtime::state::Dataset>,
@@ -257,12 +257,20 @@ fn build_task(
 ) -> sparkles_runtime::state::Task {
     let followed = ds.clone();
     let name = name.to_string();
-    st.start_task_opts(
-        st.next_task_id(),
+    let (queued, queued_name, queued_def) = (ds.clone(), name.clone(), def.clone());
+    st.start_follower_task(
         "view-build",
         &ds.name,
-        None,
-        true,
+        move || {
+            let runtime = &queued.dataset.inner_state().views;
+            // the evaluation runs without the task; a view deleted since has none
+            if let Err(e) = runtime.cancel_build(&queued_name, Some(&queued_def)) {
+                tracing::debug!(
+                    target: "sparkles::incr::runtime",
+                    "view {queued_name}: nothing to cancel: {e}"
+                );
+            }
+        },
         move |t| {
             let runtime = &followed.dataset.inner_state().views;
             let built = runtime.wait_built_checked(&name, Duration::from_secs(24 * 3600), &|| {

@@ -19,7 +19,10 @@
 //! `replaces`, absent in the first file, is the digest of the file that this one replaced.
 //! The registry records the digest of the current file, so a file that does not match it
 //! is the unfinished change of a crash only when it replaces the recorded one. Any other
-//! file, such as an older copy, could lack a mark, and the dataset then fails closed.
+//! file, such as an older copy, could lack a mark, and the dataset then fails closed. It
+//! also fails closed when the registry does not record the file and the file holds marks.
+//! The first file that is written holds none, so that a crash before the registry records
+//! it does not look like a lost registry.
 //!
 //! A release that does not know the file would answer reads of a marked graph, so the
 //! dataset requires reader [`READER`] before the file is first written.
@@ -306,9 +309,7 @@ pub fn repair(store: &Store) -> Result<()> {
         return Err(unverified(reason));
     };
     if recorded.settings_digest == crate::managed::settings_digest(bytes)
-        && store
-            .managed_settings_on_disk(OwnerKind::Views)?
-            .is_some_and(|disk| disk == **bytes)
+        && store.managed_settings_on_disk_are(OwnerKind::Views, bytes)
     {
         // another owner's file is the damaged one
         return Ok(());
@@ -329,16 +330,27 @@ fn unverified(reason: &str) -> Error {
     )
 }
 
-fn install(store: &Store, graphs: &ViewGraphs, revision: u64) -> Result<()> {
-    let recorded = store
+fn install(store: &Store, graphs: &ViewGraphs, mut revision: u64) -> Result<()> {
+    let mut recorded = store
         .managed_snapshot()?
-        .and_then(|s| s.graphs.owners.get(&OwnerKind::Views).cloned());
-    let bytes = graphs.to_bytes(recorded.as_ref().map(|e| e.settings_digest.as_str()))?;
-    let entry = OwnerEntry::for_settings(PROFILE, graphs.reserved(), &bytes);
+        .and_then(|s| s.graphs.owners.get(&OwnerKind::Views).cloned())
+        .map(|e| e.settings_digest);
     store.require_dataset_reader(READER)?;
-    store
-        .enable_managed_at(OwnerKind::Views, entry, &bytes, revision)
-        .map(drop)
+    let mut record = |graphs: &ViewGraphs, replaces: Option<&str>| -> Result<String> {
+        let bytes = graphs.to_bytes(replaces)?;
+        let entry = OwnerEntry::for_settings(PROFILE, graphs.reserved(), &bytes);
+        let digest = entry.settings_digest.clone();
+        revision = store
+            .enable_managed_at(OwnerKind::Views, entry, &bytes, revision)?
+            .revision;
+        Ok(digest)
+    };
+    // The first record has no marks. A file with marks that the registry does not know is
+    // then never an interrupted first change, and the dataset fails closed on it.
+    if recorded.is_none() && graphs.undeclassified().next().is_some() {
+        recorded = Some(record(&ViewGraphs::default(), None)?);
+    }
+    record(graphs, recorded.as_deref()).map(drop)
 }
 
 #[cfg(test)]

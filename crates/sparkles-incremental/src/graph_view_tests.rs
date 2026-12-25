@@ -547,6 +547,42 @@ fn a_cancellation_during_the_write_publishes_nothing() {
     }
 }
 
+/// A cancellation that arrives after the commit, before the view shows it, waits for the
+/// round and leaves the built view running.
+#[test]
+fn a_cancellation_after_the_commit_keeps_the_view() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let (slot, target) = (seen.clone(), rt.clone());
+    s.set_failpoint(
+        "view-graph-committed",
+        Some(Arc::new(move |_| {
+            let (done, answer) = mpsc::channel();
+            let target = target.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(target.cancel_build("pairs", None).unwrap());
+            });
+            let early = answer.recv_timeout(Duration::from_millis(200)).ok();
+            *slot.lock().unwrap() = Some((early, answer));
+        })),
+    );
+    rt.round(&s);
+    s.set_failpoint("view-graph-committed", None);
+    let (early, answer) = seen.lock().unwrap().take().expect("the round committed");
+    assert_eq!(early, None, "the cancellation waits for the round");
+    assert!(!answer.recv_timeout(Duration::from_secs(30)).unwrap());
+    let info = rt.get(&s, "pairs").unwrap();
+    assert!(matches!(info.state, ViewState::Current), "{:?}", info.state);
+    assert_eq!(triples(&s, OUT).len(), 3);
+    rt.close(&s);
+}
+
 /// A replacement keeps the former graph reserved until the new definition is durable. A
 /// refused one changes nothing, and after a crash the definition on disk decides.
 #[test]

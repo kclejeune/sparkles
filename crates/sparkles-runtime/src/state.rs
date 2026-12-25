@@ -2625,7 +2625,40 @@ impl AppState {
             branch_epoch: None,
             starter: None,
         };
-        self.start_listed_task(task, work)
+        self.start_listed_task(task, None, work)
+    }
+
+    /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset` that
+    /// follows work which runs without it. `cancelled` runs instead of `work` when the
+    /// task is cancelled before it starts, and before the task ends. It can block.
+    pub fn start_follower_task(
+        self: &Arc<Self>,
+        kind: &str,
+        dataset: &str,
+        cancelled: impl FnOnce() + Send + 'static,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
+        let task = Task {
+            id: self.next_task_id(),
+            kind: kind.to_string(),
+            dataset: dataset.to_string(),
+            target: None,
+            state: task_state::RUNNING.into(),
+            started_at: now(),
+            finished_at: None,
+            message: None,
+            progress: Some(0.0),
+            phase: None,
+            estimated_remaining_ms: None,
+            cancellable: true,
+            detail: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            branches: Vec::new(),
+            dataset_id: None,
+            branch_epoch: None,
+            starter: None,
+        };
+        self.start_listed_task(task, Some(Box::new(cancelled)), work)
     }
 
     /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset`,
@@ -2680,12 +2713,13 @@ impl AppState {
             branch_epoch: scope.branch_epoch,
             starter: scope.starter,
         };
-        self.start_listed_task(task, work)
+        self.start_listed_task(task, None, work)
     }
 
     fn start_listed_task(
         self: &Arc<Self>,
         mut task: Task,
+        cancelled: Option<Box<dyn FnOnce() + Send>>,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
         let (id, kind, dataset, cancellable) = (
@@ -2711,6 +2745,10 @@ impl AppState {
             return task;
         };
         let cancel = task.cancel.clone();
+        let unstarted = Unstarted {
+            cancel: cancel.clone(),
+            cancelled,
+        };
         // backup tasks wait for their own slots (`--backup-max-tasks`)
         let state = self.clone();
         let span = crate::otel::task_span(kind, &id, dataset);
@@ -2740,11 +2778,13 @@ impl AppState {
                         });
                     }
                     let r = if start {
+                        unstarted.started();
                         span.in_scope(|| work(&handle))
                     } else {
                         // A queued task cancelled as its worker starts never calls
                         // work, but its captures may still own the server or a name.
                         drop(work);
+                        drop(unstarted);
                         Err(sparkles::Error::Cancelled.into())
                     };
                     // Terminal status must outlive the worker's server ownership.
@@ -2920,7 +2960,8 @@ impl AppState {
 
     /// Ask task `id` to stop: `Ok` with the task when it accepted (the work stops at
     /// its next check), `Err` with it when it is finished or not cancellable, `None`
-    /// when there is no such task.
+    /// when there is no such task. A queued task that follows other work
+    /// ([`start_follower_task`](Self::start_follower_task)) stops it here, which can block.
     pub fn cancel_task(&self, id: &str) -> Option<Result<Task, Task>> {
         let mut tasks = self.tasks.lock();
         let t = tasks.iter_mut().find(|t| t.id == id)?;
@@ -3179,6 +3220,30 @@ pub struct TaskQueue {
     /// tasks of a kind that may run at once, for the kinds that have a limit
     kind_max: Mutex<BTreeMap<String, usize>>,
     inner: Mutex<QueueState>,
+}
+
+/// What a task that has not started does when it is dropped after a cancel request,
+/// whether it was still queued or its worker was about to start it.
+struct Unstarted {
+    cancel: Arc<AtomicBool>,
+    cancelled: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Unstarted {
+    /// The task starts, and its work sees a cancel request itself.
+    fn started(mut self) {
+        self.cancelled = None;
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(f) = self.cancelled.take()
+            && self.cancel.load(Ordering::Relaxed)
+        {
+            f();
+        }
+    }
 }
 
 /// A queued task: its id, its kind and what starts it.

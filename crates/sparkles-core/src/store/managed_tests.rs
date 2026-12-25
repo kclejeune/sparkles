@@ -1312,6 +1312,117 @@ fn missing_view_marks_fail_closed() {
     assert!(marks(&s).is_empty());
 }
 
+/// Marks that no registry records fail closed: after `managed.json` is lost, and after
+/// it is replaced by one from before the first view graph.
+#[test]
+fn marks_without_their_registry_fail_closed() {
+    use crate::view_contract::graphs;
+    let insert = "INSERT DATA { GRAPH <urn:free> { <urn:x> <urn:p> 1 } }";
+    for older in [false, true] {
+        let (dir, s) = setup();
+        let root = dir.path().join("ds");
+        let registry = root.join("managed.json");
+        enable(&s, &[M]);
+        let before = std::fs::read(&registry).unwrap();
+        mark(&s, "urn:v").unwrap();
+        drop(s);
+        let recorded = std::fs::read(&registry).unwrap();
+        if older {
+            std::fs::write(&registry, before).unwrap();
+        } else {
+            std::fs::remove_file(&registry).unwrap();
+        }
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(
+            managed_code(s.undeclassified_view_graphs()),
+            "managed-unavailable"
+        );
+        assert_eq!(managed_code(graphs::read(&s)), "managed-unavailable");
+        assert_eq!(managed_code(mark(&s, "urn:w")), "managed-unavailable");
+        assert_eq!(managed_code(upd(&s, insert)), "managed-unavailable");
+        assert_eq!(
+            managed_code(s.managed_files().map(|f| f.len())),
+            "managed-unavailable",
+            "a copy would lose the marks"
+        );
+        drop(s);
+        // the registry that records the marks makes them readable again
+        std::fs::write(&registry, recorded).unwrap();
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(marks(&s), ["urn:v"]);
+        upd(&s, insert).unwrap();
+    }
+}
+
+/// A first record of view graphs that stops before `managed.json` holds no marks, so the
+/// dataset stays usable, also when the first change is a mark.
+#[test]
+fn an_interrupted_first_view_graph_is_not_an_orphan() {
+    let insert = "INSERT DATA { GRAPH <urn:free> { <urn:x> <urn:p> 1 } }";
+    for (other, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("other owner {other}, reopen {reopen}");
+        let (dir, mut s) = setup();
+        let root = dir.path().join("ds");
+        if other {
+            enable(&s, &[M]);
+        }
+        s.set_failpoint(
+            "managed-settings-written",
+            Some(Arc::new(|_| panic!("interrupted"))),
+        );
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mark(&s, "urn:v")));
+        assert!(r.is_err(), "{what}");
+        s.set_failpoint("managed-settings-written", None);
+        assert!(root.join("view-graphs.json").exists(), "{what}");
+        if reopen {
+            drop(s);
+            s = Store::open(&root, StoreOptions::default()).unwrap();
+            upd(&s, insert).unwrap();
+        }
+        assert!(marks(&s).is_empty(), "{what}");
+        mark(&s, "urn:v").unwrap();
+        upd(&s, insert).unwrap();
+        drop(s);
+        let s = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(marks(&s), ["urn:v"], "{what}");
+    }
+}
+
+/// A settings file above the size limit makes the marks unavailable, on a running store
+/// whose change was interrupted and after a reopen.
+#[test]
+fn oversized_view_marks_are_unavailable() {
+    use crate::view_contract::graphs;
+    let (dir, s) = setup();
+    let root = dir.path().join("ds");
+    mark(&s, "urn:v").unwrap();
+    s.set_failpoint(
+        "managed-settings-written",
+        Some(Arc::new(|_| panic!("interrupted"))),
+    );
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mark(&s, "urn:w")));
+    assert!(r.is_err());
+    s.set_failpoint("managed-settings-written", None);
+    // sparse, so that only a reader without a limit would take its length in memory
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(graphs::FILE))
+        .unwrap();
+    file.set_len(1 << 40).unwrap();
+    drop(file);
+    let refused = |s: &Store| {
+        assert_eq!(
+            managed_code(s.undeclassified_view_graphs()),
+            "managed-unavailable"
+        );
+        assert_eq!(managed_code(graphs::repair(s)), "managed-unavailable");
+        assert_eq!(managed_code(mark(s, "urn:y")), "managed-unavailable");
+    };
+    refused(&s);
+    drop(s);
+    refused(&Store::open(&root, StoreOptions::default()).unwrap());
+}
+
 /// A change of the view graphs that stops after its settings file is repaired on the
 /// live store and after a reopen, with and without configuration history.
 #[test]
