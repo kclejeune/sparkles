@@ -103,6 +103,24 @@ def test_clone_can_exclude_the_inferences(tmp_path: Path) -> None:
         assert len(copy) == 2
 
 
+def test_clone_reports_the_job_records_it_copies(tmp_path: Path) -> None:
+    with Dataset(tmp_path / "db") as ds:
+        ds.update("INSERT DATA { <urn:s> <urn:p> 1 }")
+        assert "jobs" not in ds.clone_to(tmp_path / "plain")
+        copied = ds.clone_to(tmp_path / "copied", jobs="copy")
+        assert copied["jobs"] == {
+            "runs": 0,
+            "paused": 0,
+            "deliveries": 0,
+            "schedules": 0,
+            "skipped": 0,
+        }
+        with pytest.raises(sparkles.InvalidInputError):
+            ds.clone_to(tmp_path / "bad", jobs="maybe")
+        with pytest.raises(sparkles.InvalidInputError):
+            ds.clone_to(tmp_path / "bad", jobs="copy", graphs=["default"])
+
+
 # ----------------------------------------------------------- text and vectors ----
 
 

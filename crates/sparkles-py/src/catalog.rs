@@ -248,7 +248,7 @@ impl PyCatalog {
         self.cache.lock().unwrap().remove(name);
         self.wrap(py, new_name, ds)
     }
-    #[pyo3(signature=(source,name,*,kind=None,at=None,inferences="copy",cancel=None,progress=None,timeout=None))]
+    #[pyo3(signature=(source,name,*,kind=None,at=None,inferences="copy",jobs="drop",cancel=None,progress=None,timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn clone_dataset(
         &self,
@@ -258,6 +258,7 @@ impl PyCatalog {
         kind: Option<&str>,
         at: Option<&Bound<'_, PyAny>>,
         inferences: &str,
+        jobs: &str,
         cancel: Option<&Bound<'_, PyAny>>,
         progress: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
@@ -278,6 +279,8 @@ impl PyCatalog {
         req.spec.at = at.map(crate::dataset::at_from_py).transpose()?;
         req.spec.inferences = sparkles::cloning::Inferences::parse(inferences)
             .ok_or_else(|| invalid(py, "inferences must be 'copy' or 'drop'"))?;
+        req.spec.jobs = sparkles::cloning::JobRecords::parse(jobs)
+            .ok_or_else(|| invalid(py, "jobs must be 'copy' or 'drop'"))?;
         let target = name.clone();
         let ds = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             cat.clone_dataset(&source, &name, &req, &ctl)

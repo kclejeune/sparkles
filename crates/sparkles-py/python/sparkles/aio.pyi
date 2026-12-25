@@ -946,7 +946,7 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> str: ...
-    async def clone_to_memory(self, *, at: int | str | None = None, graphs: Iterable[str] | None = None, inferences: str = "copy", cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> Dataset: ...
+    async def clone_to_memory(self, *, at: int | str | None = None, graphs: Iterable[str] | None = None, inferences: str = "copy", jobs: str = "drop", cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> Dataset: ...
     async def clone_to(
         self,
         directory: _Path,
@@ -954,6 +954,7 @@ class Dataset:
         at: int | str | None = None,
         graphs: Iterable[str] | None = None,
         inferences: str = "copy",
+        jobs: str = "drop",
         cancel: CancelToken | None = None,
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,

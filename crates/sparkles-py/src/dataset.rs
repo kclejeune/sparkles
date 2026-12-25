@@ -1758,7 +1758,7 @@ impl PyDataset {
     }
 
     /// Copy a consistent state to an unregistered persistent directory.
-    #[pyo3(signature=(directory,*,at=None,graphs=None,inferences="copy",cancel=None,progress=None,timeout=None))]
+    #[pyo3(signature=(directory,*,at=None,graphs=None,inferences="copy",jobs="drop",cancel=None,progress=None,timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn clone_to<'py>(
         &self,
@@ -1767,6 +1767,7 @@ impl PyDataset {
         at: Option<&Bound<'py, PyAny>>,
         graphs: Option<Vec<String>>,
         inferences: &str,
+        jobs: &str,
         cancel: Option<&Bound<'py, PyAny>>,
         progress: Option<&Bound<'py, PyAny>>,
         timeout: Option<f64>,
@@ -1777,17 +1778,20 @@ impl PyDataset {
             graphs,
             inferences: sparkles::cloning::Inferences::parse(inferences)
                 .ok_or_else(|| invalid(py, "inferences must be copy or drop"))?,
+            jobs: sparkles::cloning::JobRecords::parse(jobs)
+                .ok_or_else(|| invalid(py, "jobs must be copy or drop"))?,
             ..Default::default()
         };
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             ds.clone_to_with(&directory, &spec, &ctl)
         })?;
-        admin::to_py(
-            py,
-            &serde_json::json!({"datasetId":r.dataset_id,"commit":r.forked_from.seq,"sourceQuads":r.source_quads,"quads":r.quads,"graphs":r.graphs,"millis":r.millis,"method":r.method.name()}),
-        )
+        let mut report = serde_json::json!({"datasetId":r.dataset_id,"commit":r.forked_from.seq,"sourceQuads":r.source_quads,"quads":r.quads,"graphs":r.graphs,"millis":r.millis,"method":r.method.name()});
+        if let Some(jobs) = r.jobs {
+            report["jobs"] = serde_json::json!(jobs);
+        }
+        admin::to_py(py, &report)
     }
-    #[pyo3(signature=(*,at=None,graphs=None,inferences="copy",cancel=None,progress=None,timeout=None))]
+    #[pyo3(signature=(*,at=None,graphs=None,inferences="copy",jobs="drop",cancel=None,progress=None,timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn clone_to_memory(
         &self,
@@ -1795,6 +1799,7 @@ impl PyDataset {
         at: Option<&Bound<'_, PyAny>>,
         graphs: Option<Vec<String>>,
         inferences: &str,
+        jobs: &str,
         cancel: Option<&Bound<'_, PyAny>>,
         progress: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
@@ -1805,6 +1810,8 @@ impl PyDataset {
             graphs,
             inferences: sparkles::cloning::Inferences::parse(inferences)
                 .ok_or_else(|| invalid(py, "inferences must be copy or drop"))?,
+            jobs: sparkles::cloning::JobRecords::parse(jobs)
+                .ok_or_else(|| invalid(py, "jobs must be copy or drop"))?,
             ..Default::default()
         };
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
