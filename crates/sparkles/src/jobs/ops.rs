@@ -12,6 +12,7 @@ use super::ledger::{
 use super::{Caller, Jobs, managed};
 use crate::access::{Preparation, Reservation, preparation::Buffer};
 use crate::branch::CommitRef;
+use crate::guard::WriteOptions;
 use crate::id::Id;
 use crate::managed::{ManagedErrorKind, OwnerKind};
 use crate::store::{ControlOwner, HoldPublication, Snapshot, WriteTxn};
@@ -872,6 +873,21 @@ impl Drop for HeldForPublication {
     }
 }
 
+/// Wait for a lock in short steps, so that the cancellation flag and deadline of `stop`
+/// end the wait. A free lock is taken without reading them, so a stopped request still
+/// reaches the receipt of a publication that committed before.
+fn wait_under<G>(
+    stop: &WriteOptions,
+    mut take: impl FnMut(std::time::Duration) -> Option<G>,
+) -> Result<G> {
+    loop {
+        if let Some(guard) = take(std::time::Duration::from_millis(10)) {
+            return Ok(guard);
+        }
+        stop.check()?;
+    }
+}
+
 impl Jobs {
     pub(super) fn begin<'s>(
         &'s self,
@@ -962,6 +978,13 @@ impl Jobs {
     /// once per open of the dataset, before any claim, renewal or publication of this
     /// process is admitted (spec C26 §4.2 and §7).
     pub fn recover(&self) -> Result<Recovered> {
+        self.recover_under(&WriteOptions::default())
+    }
+
+    /// [`recover`](Self::recover) under the cancellation flag and deadline of `stop`,
+    /// which every wait and every frame of the recovery reads. The frames committed
+    /// before a stop stay, and the next recovery continues after them.
+    fn recover_under(&self, stop: &WriteOptions) -> Result<Recovered> {
         let rt = self.runtime();
         if rt.installed() {
             return Ok(Recovered {
@@ -970,8 +993,8 @@ impl Jobs {
                 interrupted: Vec::new(),
             });
         }
-        let _installing = rt.installing.lock();
-        let _effects = rt.effect_gate.read();
+        let _installing = wait_under(stop, |time| rt.installing.try_lock_for(time))?;
+        let _effects = wait_under(stop, |time| rt.effect_gate.try_read_for(time))?;
         if rt.installed() {
             return Ok(Recovered {
                 epoch: rt.epoch(),
@@ -984,7 +1007,7 @@ impl Jobs {
         super::schedule::validate_records(&published)?;
         // Restored work is paused before the epoch is installed, so no admission check
         // passes before then (spec C26 §7.3).
-        self.pause_restored()?;
+        self.pause_restored(stop)?;
         let now = now_ms();
         let mut interrupted = Vec::new();
         let mut ended = Vec::new();
@@ -992,8 +1015,14 @@ impl Jobs {
         // epoch into the last one. A crash between them leaves the epoch of an earlier
         // process, which this process's recovery replaces.
         loop {
-            let Begun { mut t, base, .. } =
-                self.begin(Uuid::new_v4(), None, Some("jobs: boot epoch".into()))?;
+            let Begun { mut t, base, .. } = self.begin_cancellable(
+                Uuid::new_v4(),
+                None,
+                Some("jobs: boot epoch".into()),
+                None,
+                stop.cancel.clone(),
+                stop.deadline,
+            )?;
             let mut l = Ledger::new(&base);
             if l.epoch()? == Some(rt.epoch()) {
                 rt.mark_installed();
@@ -1074,15 +1103,15 @@ impl Jobs {
     /// move the record to `awaiting-decision` once none is left. A crash between the
     /// frames leaves the origin or the `pausing` record, so the next recovery continues
     /// where this one stopped.
-    fn pause_restored(&self) -> Result<()> {
+    fn pause_restored(&self, stop: &WriteOptions) -> Result<()> {
         loop {
             let Begun { mut t, base, .. } = self.begin_inner(
                 Uuid::new_v4(),
                 None,
                 Some("jobs: recovery".into()),
                 None,
-                None,
-                None,
+                stop.cancel.clone(),
+                stop.deadline,
             )?;
             let mut l = Ledger::new(&base);
             let now = now_ms();
@@ -1447,9 +1476,18 @@ impl Jobs {
             )));
         }
         let (settings, _) = self.enabled_settings()?;
-        let def = settings.definitions.get(&s.definition).ok_or_else(|| {
-            Error::NotFound(format!("definition {:?} is not registered", s.definition))
-        })?;
+        let Some(def) = settings.definitions.get(&s.definition) else {
+            // A caller that names the revision it read is told that it changed. A retry
+            // names a run, whose definition is missing.
+            return Err(if fence.revision.is_some() && s.retry_of.is_none() {
+                Error::Conflict(format!(
+                    "definition {:?} was removed since the submission was prepared",
+                    s.definition
+                ))
+            } else {
+                Error::NotFound(format!("definition {:?} is not registered", s.definition))
+            });
+        };
         // The writer admits the run only under the definition read here, so this check
         // holds through the commit.
         if fence
@@ -2484,8 +2522,15 @@ impl Jobs {
         preparation: Option<&Preparation>,
     ) -> Result<Published> {
         let ds = self.main()?;
-        self.ensure_epoch()?;
-        let _effects = self.runtime().effect_gate.read();
+        // The first operation after a reopen recovers the ledger, which waits for the
+        // writer before the publication itself does.
+        let stop = WriteOptions {
+            cancel: p.stop.clone(),
+            deadline: p.deadline,
+            ..Default::default()
+        };
+        self.recover_under(&stop)?;
+        let _effects = wait_under(&stop, |time| self.runtime().effect_gate.try_read_for(time))?;
         let digest = match preparation {
             Some(prep) => p.classification_digest(prep)?,
             None => p.digest(),

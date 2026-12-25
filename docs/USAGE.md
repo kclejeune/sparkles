@@ -3359,9 +3359,10 @@ jobs settings makes earlier results stale.
 `run` pins the current commit and evaluates the plan that `--predicate`, `--automatic`,
 `--valid-for-ms` and `--destination` describe, or the JSON plan in `--plan`. A local
 command evaluates the run before it returns. On a server the background reconciler
-evaluates it, and `--wait SECONDS` waits up to one day for the end of the run. The report names the
-durable run and, for a server, its route `/$/jobs/{ds}/{run}`, which stays valid after a
-restart. The command exits with code 1 when the run failed or the wait ended first.
+evaluates it, and `--wait SECONDS` waits up to one day for the end of the run. With
+`--wait 0` the command reports the receipt of the submission and does not ask for the
+run again. The report names the durable run and, for a server, its route
+`/$/jobs/{ds}/{run}`, which stays valid after a restart. The command exits with code 1 when the run failed or the wait ended first.
 
 `results` prints the installed result with its freshness, and `status` prints the
 definition with its newest run or the run in `--run`. `reconcile` evaluates the newest

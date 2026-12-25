@@ -16542,7 +16542,9 @@ change the request's digest. A definition that changes between the check of the 
 and the commit is `409`, and nothing is stored. A submission may also carry
 `expectedRevision`, the definition's revision, and for an analysis
 `expectedPredecessor`, the run that must still be its newest requested run. A new run
-that does not meet them is `409`, and neither is part of the request's digest.
+that does not meet them is `409`, and neither is part of the request's digest. A
+definition that is not registered is `404`, or `409` when the submission carries
+`expectedRevision`.
 
 `POST /$/jobs/{ds}/claim` leases the first submitted eligible run of the caller's
 permitted definitions, optionally restricted by `definitions`, and answers its payload,

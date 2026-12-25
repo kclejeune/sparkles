@@ -1645,6 +1645,80 @@ mod crashes {
     }
 
     #[test]
+    fn a_configuration_refused_under_the_writer_changes_no_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        let reader = {
+            let path = dir.path().join("dataset.json");
+            move || -> u64 {
+                let file: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                file["minimumReader"].as_u64().unwrap()
+            }
+        };
+        // `f` changes the registry after a configuration read it and before that
+        // configuration has the writer, and the reader it leaves is returned
+        let raced = |new: &Settings, f: Box<dyn Fn(&Dataset) + Send + Sync>| {
+            let left = Arc::new(parking_lot::Mutex::new(0));
+            {
+                let (ds, left, reader) = (ds.clone(), left.clone(), reader.clone());
+                once_at(&ds.clone(), "jobs-before-configure", move || {
+                    f(&ds);
+                    *left.lock() = reader();
+                });
+            }
+            assert_eq!(code(ds.jobs().configure(new)), "conflict");
+            ds.store().set_failpoint("jobs-before-configure", None);
+            let left = *left.lock();
+            assert_ne!(left, 0, "the race ran");
+            left
+        };
+
+        // the first configuration loses to another owner's
+        let evidence = crate::evidence::Settings {
+            enabled: true,
+            source_records: vec!["urn:sources".into()],
+            proposals: vec!["urn:claims".into()],
+            ..Default::default()
+        };
+        let left = raced(
+            &settings(),
+            Box::new(move |ds| {
+                crate::evidence::configure(ds, &evidence, &crate::task::Control::none()).unwrap();
+            }),
+        );
+        assert!(left < u64::from(READER), "{left}");
+        assert_eq!(reader(), left);
+        assert!(!ds.store().control_enabled());
+        for file in ["control.bin", "control.log", "jobs.json"] {
+            assert!(!dir.path().join(file).exists(), "{file}");
+        }
+
+        // a later one that needs a newer reader loses to another jobs configuration
+        configured(&ds);
+        let mut delivery = settings();
+        delivery.profile = sparkles_core::jobs::DELIVERY_PROFILE;
+        let left = raced(
+            &delivery,
+            Box::new(|ds| {
+                let mut rival = settings();
+                rival.max_queued += 1;
+                ds.jobs().configure(&rival).unwrap();
+            }),
+        );
+        assert_eq!(left, u64::from(READER));
+        assert_eq!(reader(), left);
+
+        // admitted, both take effect before the settings do
+        ds.jobs().configure(&delivery).unwrap();
+        assert_eq!(reader(), u64::from(delivery.required_reader()));
+        drop(ds);
+        let ds = Dataset::open(dir.path()).unwrap();
+        assert_eq!(ds.jobs().settings().unwrap().settings, delivery);
+        submit(&ds, "k1");
+    }
+
+    #[test]
     fn disabling_jobs_keeps_a_run_that_slipped_in() {
         let dir = tempfile::tempdir().unwrap();
         let ds = Dataset::open(dir.path()).unwrap();

@@ -280,12 +280,18 @@ impl Store {
         if self.branching.ident.is_some() {
             return Err(Error::invalid("a branch has no control keyspace"));
         }
-        // the reader that knows the keyspace is durable before its first byte
-        self.require_dataset_reader(crate::jobs::READER)?;
         let mut w = self.lock_writer(&Default::default())?;
+        self.enable_control_locked(&mut w)
+    }
+
+    /// [`enable_control`](Self::enable_control) of the main store under its writer, whose
+    /// group is drained.
+    pub(super) fn enable_control_locked(&self, w: &mut WriterState) -> Result<()> {
         if w.poisoned {
             return Err(Error::Poisoned);
         }
+        // the reader that knows the keyspace is durable before its first byte
+        self.require_dataset_reader(crate::jobs::READER)?;
         if let Some(root) = self.root.clone() {
             let bin = root.join(control::CHECKPOINT_FILE);
             if !bin.exists() {
@@ -321,8 +327,7 @@ impl Store {
         if self.control.load().is_none() {
             self.control.store(Some(Arc::new(ControlState::default())));
         }
-        self.upgrade_wal_header(&mut w)?;
-        Ok(())
+        self.upgrade_wal_header(w)
     }
 
     /// Upgrade the current log's header to version 3 through the writer's own handle

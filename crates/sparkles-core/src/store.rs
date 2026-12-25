@@ -100,7 +100,7 @@ mod managed;
 pub(crate) mod managed_history;
 pub(crate) mod pmap;
 pub use holds::{Acquired, HoldPublication, PublishedWriter};
-pub use managed::ManagedSnapshot;
+pub use managed::{ManagedRequirements, ManagedSnapshot};
 #[cfg(test)]
 mod control_tests;
 mod load_plan;

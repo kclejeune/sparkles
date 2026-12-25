@@ -425,6 +425,17 @@ mod analysis {
             let e = submit("late", revision, predecessor).unwrap_err();
             assert!(matches!(e, sparkles::Error::Conflict(_)), "{e}");
         }
+        // a removed definition is a mismatch to a caller that names its revision
+        let read = jobs.settings().unwrap().settings;
+        let mut removed = read.clone();
+        removed.definitions.clear();
+        jobs.configure(&removed).unwrap();
+        let e = submit("late", &revision, None).unwrap_err();
+        assert!(matches!(e, sparkles::Error::Conflict(_)), "{e}");
+        let unfenced = Submission::new("inventory", serde_json::to_value(plan()).unwrap(), "late");
+        let e = jobs.submit(&unfenced, &owner()).unwrap_err();
+        assert!(matches!(e, sparkles::Error::NotFound(_)), "{e}");
+        jobs.configure(&read).unwrap();
         // the refusals released their input holds and a known key still replays
         assert!(ds.store().source_holds().unwrap().is_empty());
         assert_eq!(

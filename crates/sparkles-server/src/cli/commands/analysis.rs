@@ -255,6 +255,8 @@ impl Target {
 
     /// Submit `plan` under the definition that this command read, and only as the
     /// successor of `after` when it is given. Either change since then is a conflict.
+    /// The answer is the run as the receipt of the submission describes it, without the
+    /// `analysis` member.
     fn submit(
         &self,
         name: &str,
@@ -262,9 +264,9 @@ impl Target {
         plan: &Plan,
         key: &str,
         after: Option<Uuid>,
-    ) -> Result<Uuid> {
+    ) -> Result<J> {
         let revision = def.revision();
-        match self {
+        let receipt = match self {
             Target::Local(jobs) => {
                 let submission = Submission::new(name, serde_json::to_value(plan)?, key);
                 let fence = SubmissionFence {
@@ -272,7 +274,7 @@ impl Target {
                     predecessor: after,
                 };
                 let caller = owner(&def.submitters[0])?;
-                Ok(jobs.submit_when(&submission, &caller, true, &fence)?.run)
+                serde_json::to_value(jobs.submit_when(&submission, &caller, true, &fence)?)?
             }
             #[cfg(feature = "auth")]
             Target::Remote { remote, dataset } => {
@@ -285,11 +287,15 @@ impl Target {
                 if let Some(after) = after {
                     body["expectedPredecessor"] = json!(after);
                 }
-                let submitted =
-                    Self::send(remote, dataset, reqwest::Method::POST, "", Some(&body))?;
-                run_id(&submitted["run"])
+                Self::send(remote, dataset, reqwest::Method::POST, "", Some(&body))?
             }
-        }
+        };
+        Ok(json!({
+            "id": run_id(&receipt["run"])?,
+            "kind": KIND_ANALYSIS,
+            "definition": name,
+            "state": receipt["state"],
+        }))
     }
 
     /// A page of the visible runs of the definition, newest first.
@@ -430,15 +436,17 @@ impl Target {
     }
 
     /// Bring a run as far as this command takes it: evaluate it here on a local database,
-    /// or wait up to `wait` seconds for the server. The run as it is then, and why a local
-    /// attempt failed.
+    /// or wait up to `wait` for the server. The run as it is then, and why it did not
+    /// succeed. `seen` is the run as the command last read it, which is the answer of a
+    /// wait of zero, since that leaves no time to ask the server.
     fn finish(
         &self,
         name: &str,
         def: &Definition,
-        run: Uuid,
+        seen: J,
         wait: Option<Duration>,
     ) -> Result<(J, Option<String>)> {
+        let run = run_id(&seen["id"])?;
         let principal = &def.submitters[0];
         let why = |view: &J| (view["state"] != "succeeded").then(|| ended(view));
         match self {
@@ -473,10 +481,16 @@ impl Target {
             }
             #[cfg(feature = "auth")]
             Target::Remote { .. } => {
-                let Some(wait) = wait.filter(|w| !w.is_zero()) else {
-                    let view = self.get(run, principal)?;
-                    let why = terminal(&view).then(|| why(&view)).flatten();
-                    return Ok((view, why));
+                let wait = match wait {
+                    Some(wait) if !wait.is_zero() => wait,
+                    none => {
+                        let view = match none {
+                            Some(_) => seen,
+                            None => self.get(run, principal)?,
+                        };
+                        let why = terminal(&view).then(|| why(&view)).flatten();
+                        return Ok((view, why));
+                    }
                 };
                 let start = Instant::now();
                 let left = || wait.saturating_sub(start.elapsed());
@@ -682,9 +696,9 @@ fn reconcile(target: &Target, name: &str, wait: Option<Duration>) -> Result<Repo
         bail!("{name} has no run to reconcile; start one with `analysis run`");
     };
     let view = target.get(id, principal)?;
-    let (action, id) = match next(name, &view, &status["revisions"][name])? {
+    let (action, seen) = match next(name, &view, &status["revisions"][name])? {
         Next::Current => return Ok((run_report(target, name, "current", view)?, None)),
-        Next::Pending => ("pending", id),
+        Next::Pending => ("pending", view),
         Next::Recompute => {
             let plan = serde_json::from_value(view["analysis"]["manifest"]["plan"].clone())
                 .context("this release cannot read the run's plan")?;
@@ -694,7 +708,7 @@ fn reconcile(target: &Target, name: &str, wait: Option<Duration>) -> Result<Repo
             ("recompute", run)
         }
     };
-    let (view, why) = target.finish(name, def, id, wait)?;
+    let (view, why) = target.finish(name, def, seen, wait)?;
     Ok((run_report(target, name, action, view)?, why))
 }
 
@@ -818,13 +832,16 @@ fn text(out: &J) -> String {
             lines.push("no runs".into());
         } else {
             let a = &run["analysis"];
-            lines.push(format!(
-                "{name}: run {} {}, {} at commit {}",
-                word(&run["id"]),
-                word(&run["state"]),
-                word(&a["freshness"]),
-                a["checkedCommit"]
-            ));
+            let mut line = format!("{name}: run {} {}", word(&run["id"]), word(&run["state"]));
+            // the receipt of a submission has no assessment yet
+            if a.is_object() {
+                line += &format!(
+                    ", {} at commit {}",
+                    word(&a["freshness"]),
+                    a["checkedCommit"]
+                );
+            }
+            lines.push(line);
             if let Some(reason) = run["reason"].as_str().filter(|r| !r.is_empty()) {
                 lines.push(format!("reason: {reason}"));
             }
@@ -1081,15 +1098,13 @@ mod tests {
         let (replayed, why) = execute(&t, &keyed).unwrap();
         assert_eq!(why, None);
         assert_eq!(replayed["run"]["id"], first["run"]["id"]);
-        let state = |id| t.get(id, LOCAL_PRINCIPAL).unwrap()["state"].clone();
-        assert_eq!(state(pending), "queued");
+        let id = run_id(&pending["id"]).unwrap();
+        let state = || t.get(id, LOCAL_PRINCIPAL).unwrap()["state"].clone();
+        assert_eq!(state(), "queued");
         // evaluating the requested run leases that run
         let (view, why) = t.finish("facts", &def, pending, None).unwrap();
-        assert_eq!(
-            (view["id"].as_str(), why),
-            (Some(&*pending.to_string()), None)
-        );
-        assert_eq!(state(pending), "succeeded");
+        assert_eq!((view["id"].as_str(), why), (Some(&*id.to_string()), None));
+        assert_eq!(state(), "succeeded");
     }
 
     #[test]
@@ -1193,11 +1208,35 @@ mod tests {
             dataset: "ds".into(),
         };
         let def = Definition::analysis(LOCAL_PRINCIPAL.into(), vec!["urn:g".into()]);
+        let receipt = |state: &str| json!({"id": Uuid::nil(), "state": state});
         let start = Instant::now();
         let e = t
-            .finish("facts", &def, Uuid::nil(), Some(Duration::from_millis(200)))
+            .finish(
+                "facts",
+                &def,
+                receipt("queued"),
+                Some(Duration::from_millis(200)),
+            )
             .unwrap_err();
         assert!(e.to_string().contains("--wait"), "{e}");
+        // a wait of zero answers with the receipt and asks nothing
+        let now = |state| {
+            t.finish("facts", &def, receipt(state), Some(Duration::ZERO))
+                .unwrap()
+        };
+        assert_eq!(now("queued"), (receipt("queued"), None));
+        let (_, why) = now("failed");
+        assert!(why.unwrap().contains("failed"));
+        silent.set_nonblocking(true).unwrap();
+        while silent.accept().is_ok() {}
+        now("queued");
+        assert!(silent.accept().is_err(), "a wait of zero asked the server");
+        let out = run_report(&t, "facts", "run", receipt("queued")).unwrap();
+        let id = Uuid::nil();
+        assert_eq!(
+            text(&out),
+            format!("facts: run {id} queued\njob: /$/jobs/ds/{id}\n")
+        );
         assert!(start.elapsed() < Duration::from_secs(20));
     }
 

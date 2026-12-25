@@ -664,6 +664,58 @@ mod tests {
     }
 
     #[test]
+    fn a_publication_stops_while_a_reopened_dataset_recovers() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let args = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            configured(&ds);
+            submitted(&ds, "k");
+            let c = call(&ds, "jobs.claim", json!({})).unwrap();
+            let args = json!({"run": c["run"], "token": c["token"], "operation": OP,
+                              "insert": ["<urn:s> <urn:p> <urn:o> <urn:g> ."]});
+            call(&ds, "jobs.publish", args.clone()).unwrap();
+            args
+        };
+        let ds = Dataset::open(dir.path()).unwrap();
+        let writer = ds
+            .store()
+            .try_write_with(
+                sparkles::commit::CommitKind::Transaction,
+                sparkles::guard::WriteOptions::default(),
+            )
+            .unwrap();
+        let timed = || Control {
+            deadline: Some(Instant::now() + Duration::from_millis(50)),
+            ..Control::none()
+        };
+        std::thread::scope(|s| {
+            let publish = |ctl: Control| {
+                let (ds, args) = (&ds, &args);
+                s.spawn(move || run(ds, "jobs.publish", args, &ctl))
+            };
+            // the recovery waits for the writer before the publication does
+            let result = publish(timed()).join().unwrap();
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            let cancelled = Control::none();
+            let flag = cancelled.cancel.flag();
+            let waiting = publish(cancelled);
+            std::thread::sleep(Duration::from_millis(50));
+            // this one waits for the recovery of the other
+            let result = publish(timed()).join().unwrap();
+            assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            flag.store(true, Ordering::Release);
+            let result = waiting.join().unwrap();
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        });
+        drop(writer);
+        let receipt = call(&ds, "jobs.publish", args).unwrap();
+        assert_eq!(receipt["replayed"], true);
+        assert_eq!(ds.len(), 1);
+    }
+
+    #[test]
     fn a_failure_is_typed_and_ends_the_lease() {
         let ds = Dataset::memory();
         configured(&ds);

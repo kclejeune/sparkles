@@ -1444,6 +1444,22 @@ mod tests {
         }
         let accepted = post("next", &revision, private).await.ok().unwrap();
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+
+        // a removed definition conflicts only with a request that names its revision
+        let mut removed = jobs.settings().unwrap().settings;
+        removed.definitions.clear();
+        jobs.configure(&removed).unwrap();
+        let refused = post("removed", &revision, private).await;
+        assert!(matches!(refused, Err(e) if e.0 == StatusCode::CONFLICT));
+        let body = json!({"definition": "count", "payload": plan, "idempotencyKey": "removed"});
+        let refused = submit(
+            State(st.clone()),
+            Path("d".into()),
+            Extension(Principal::local()),
+            AdminBody(serde_json::to_vec(&body).unwrap().into()),
+        )
+        .await;
+        assert!(matches!(refused, Err(e) if e.0 == StatusCode::NOT_FOUND));
     }
 
     #[tokio::test]

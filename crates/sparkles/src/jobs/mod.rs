@@ -62,6 +62,7 @@ pub use sparkles_core::jobs::{
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
+use crate::store::ManagedRequirements;
 use crate::{Dataset, Error, Result};
 use oxrdf::NamedNode;
 use std::collections::HashMap;
@@ -427,7 +428,9 @@ impl Jobs {
 
     /// [`configure`](Self::configure), only while `fence` holds. The fence is checked
     /// under the writer that every submission takes, so no run can be admitted between
-    /// the check and the new settings.
+    /// the check and the new settings. The reader rises and the control keyspace is
+    /// enabled under the same writer after that check, so a refused configuration
+    /// changes nothing.
     pub fn configure_when(
         &self,
         settings: &Settings,
@@ -445,8 +448,8 @@ impl Jobs {
                 "the jobs settings are at revision {revision}, not the expected one; read them again"
             )));
         }
-        // Refuse before the first configuration changes the dataset's format. The
-        // decision is made again under the writer.
+        // Refuse early. The decision is made again under the writer, before anything of
+        // the dataset changes.
         let admit = || match &fence.idle_analysis {
             Some(name) => self.require_idle_analysis(name),
             None => Ok(()),
@@ -478,17 +481,22 @@ impl Jobs {
             }
             store.failpoint("jobs-before-disable");
         }
-        if settings.enabled {
-            // The reader rises and the control keyspace is enabled before the settings
-            // file and the registry are written in `enable_managed_at` (spec C26 §7).
-            store.enable_control()?;
-        }
-        if settings.required_reader() > READER {
-            store.require_dataset_reader(settings.required_reader())?;
-        }
+        // Met under the writer before the settings file and the registry are written
+        // (spec C26 §7).
+        let requires = ManagedRequirements {
+            control: settings.enabled,
+            reader: Some(settings.required_reader()).filter(|reader| *reader > READER),
+        };
         let entry = OwnerEntry::for_settings(settings.profile, Vec::new(), &canonical);
-        let graphs =
-            store.enable_managed_when(OwnerKind::Jobs, entry, &canonical, revision, admit)?;
+        store.failpoint("jobs-before-configure");
+        let graphs = store.enable_managed_when(
+            OwnerKind::Jobs,
+            entry,
+            &canonical,
+            revision,
+            requires,
+            admit,
+        )?;
         status_from(Some(&graphs), Some(&canonical), store.control_enabled())
     }
 

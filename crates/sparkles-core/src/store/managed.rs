@@ -95,6 +95,16 @@ pub struct ManagedSnapshot {
     pub unavailable: Option<String>,
 }
 
+/// What the settings of [`Store::enable_managed_when`] need from the dataset before
+/// they are written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ManagedRequirements {
+    /// Enable the control keyspace, which raises the dataset reader to 9 first.
+    pub control: bool,
+    /// Raise the dataset reader to at least this one.
+    pub reader: Option<u32>,
+}
+
 /// Retains the one actual admission state through guards, bulk builds and queues.
 pub(super) struct AdmittedManaged {
     pub(super) configuration: crate::history::ConfigurationBinding,
@@ -245,6 +255,7 @@ impl Store {
             settings,
             None,
             &crate::guard::WriteOptions::default(),
+            ManagedRequirements::default(),
             || Ok(()),
         )
     }
@@ -267,6 +278,7 @@ impl Store {
             settings,
             Some(expected),
             &crate::guard::WriteOptions::default(),
+            ManagedRequirements::default(),
             || Ok(()),
         )
     }
@@ -274,14 +286,17 @@ impl Store {
     /// [`enable_managed_at`](Self::enable_managed_at) only while `admit` allows it. The
     /// check runs under the writer lock of main after every pending commit of main is
     /// durable, and the lock is kept until the registry is installed, so no commit of
-    /// main can change what `admit` read. A refusal writes nothing. `admit` must not
-    /// take a writer of the dataset.
+    /// main can change what `admit` read. `requires` is met once the change is admitted and
+    /// before the first settings file is written, so a refusal by the revision or by
+    /// `admit` leaves the dataset's format and its control keyspace as they were.
+    /// `admit` must not take a writer of the dataset.
     pub fn enable_managed_when(
         &self,
         owner: OwnerKind,
         entry: OwnerEntry,
         settings: &[u8],
         expected: u64,
+        requires: ManagedRequirements,
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<ManagedGraphs> {
         self.enable_managed_checked(
@@ -290,6 +305,7 @@ impl Store {
             settings,
             Some(expected),
             &crate::guard::WriteOptions::default(),
+            requires,
             admit,
         )
     }
@@ -306,7 +322,15 @@ impl Store {
         expected: u64,
         options: &crate::guard::WriteOptions,
     ) -> Result<ManagedGraphs> {
-        self.enable_managed_checked(owner, entry, settings, Some(expected), options, || Ok(()))
+        self.enable_managed_checked(
+            owner,
+            entry,
+            settings,
+            Some(expected),
+            options,
+            ManagedRequirements::default(),
+            || Ok(()),
+        )
     }
 
     /// Monotonic counter incremented on every managed-graph registry publication or
@@ -342,6 +366,7 @@ impl Store {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enable_managed_checked(
         &self,
         owner: OwnerKind,
@@ -349,6 +374,7 @@ impl Store {
         settings: &[u8],
         expected: Option<u64>,
         options: &crate::guard::WriteOptions,
+        requires: ManagedRequirements,
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<ManagedGraphs> {
         options.check()?;
@@ -388,7 +414,7 @@ impl Store {
                 owner.settings_file()
             )));
         }
-        self.change_managed(options, |current| {
+        self.change_managed(options, requires, |current| {
             let revision = current.map_or(0, |i| i.graphs.revision);
             if let Some(expected) = expected
                 && expected != revision
@@ -581,7 +607,8 @@ impl Store {
         graph: &str,
         expected: Option<u64>,
     ) -> Result<ManagedGraphs> {
-        self.change_managed(&crate::guard::WriteOptions::default(), |current| {
+        let options = crate::guard::WriteOptions::default();
+        self.change_managed(&options, ManagedRequirements::default(), |current| {
             let Some(current) = current else {
                 return Err(not_enabled(owner));
             };
@@ -646,6 +673,7 @@ impl Store {
     fn change_managed(
         &self,
         options: &crate::guard::WriteOptions,
+        requires: ManagedRequirements,
         change: impl FnOnce(Option<&Installed>) -> Result<(Installed, Option<OwnerKind>)>,
     ) -> Result<ManagedGraphs> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
@@ -657,7 +685,7 @@ impl Store {
         options.check()?;
         let _managed_change =
             super::branching::controlled_lock(&self.family.managed_change, options)?;
-        let w = self.lock_writer(options)?;
+        let mut w = self.lock_writer(options)?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -780,6 +808,14 @@ impl Store {
             next.history_memory = Some(memory);
         }
         options.check()?;
+        // The change is admitted, so what its settings need becomes durable before them.
+        // A crash in between leaves requirements that the next change finds met.
+        if requires.control {
+            self.enable_control_locked(&mut w)?;
+        }
+        if let Some(reader) = requires.reader {
+            self.require_dataset_reader(reader)?;
+        }
         // From the first registry file written until the new registry is installed,
         // the files may no longer match the installed registry. An error or unwind
         // in between leaves the family refusing every write, so that no ordinary
