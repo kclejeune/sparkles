@@ -395,6 +395,18 @@ async fn a_superseded_transfer_reports_what_it_moved() {
 }
 
 #[tokio::test]
+async fn ranges_above_the_cache_size_are_reported_and_not_retried() {
+    let f = server_with(1, 1, |_, _| {});
+    tick(&f.st, Instant::now());
+    assert!(transfers(&f.st).is_empty());
+    let j = status(&f.app, "/$/tiering/p").await;
+    assert_eq!(j["state"], "idle", "{j}");
+    assert_eq!(j["pendingRanges"], 0);
+    assert!(j["oversizedRanges"].as_u64().unwrap() > 0, "{j}");
+    assert!(j["oversizedBytes"].as_u64().unwrap() > 1, "{j}");
+}
+
+#[tokio::test]
 async fn datasets_with_nothing_to_move_say_why() {
     let f = server(|_, _| {});
     f.st.create("m", DbType::Mem).unwrap();

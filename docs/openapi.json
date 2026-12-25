@@ -37557,6 +37557,13 @@
             ],
             "type": "object"
           },
+          "oversizedBytes": {
+            "type": "integer"
+          },
+          "oversizedRanges": {
+            "description": "Local ranges larger than the segment cache, which stay local.",
+            "type": "integer"
+          },
           "pendingBytes": {
             "type": "integer"
           },
@@ -37595,6 +37602,8 @@
           "tieredBytes",
           "pendingRanges",
           "pendingBytes",
+          "oversizedRanges",
+          "oversizedBytes",
           "failures"
         ],
         "type": "object"

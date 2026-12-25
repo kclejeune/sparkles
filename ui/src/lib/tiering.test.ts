@@ -11,6 +11,8 @@ const base: TieringStatus = {
   tieredBytes: 5 * 1024 * 1024,
   pendingRanges: 0,
   pendingBytes: 0,
+  oversizedRanges: 0,
+  oversizedBytes: 0,
   failures: 0,
 };
 const last = {
@@ -30,6 +32,9 @@ describe('the segment tier', () => {
       label: 'local',
       detail: 'the dataset lives in memory',
     });
+    expect(tieringSummary({ ...base, oversizedRanges: 1, oversizedBytes: 4096 }).detail).toBe(
+      'every range that can move is in the bucket; too large for the segment cache: 1 range (4.0 KiB)',
+    );
     const pending = { ...base, pendingRanges: 2, pendingBytes: 4096 };
     expect(tieringSummary({ ...pending, state: 'pending' })).toEqual({
       label: 'due',
@@ -52,5 +57,8 @@ describe('the segment tier', () => {
     expect(
       lastTransfer({ ...base, last: { ...last, outcome: 'failed', error: 'internal error' } }),
     ).toBe('last transfer failed after 1 range (2.0 KiB): internal error');
+    expect(lastTransfer({ ...base, last: { ...last, outcome: 'superseded' } })).toBe(
+      'last transfer moved 1 range (2.0 KiB) before the index or the dataset’s role changed',
+    );
   });
 });

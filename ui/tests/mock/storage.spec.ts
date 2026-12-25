@@ -100,6 +100,8 @@ const TIERING = {
   tieredBytes: 6 * 1024 * 1024,
   pendingRanges: 2,
   pendingBytes: 1024 * 1024,
+  oversizedRanges: 0,
+  oversizedBytes: 0,
   failures: 0,
   last: {
     startedAt: '2026-10-01T10:00:00.000Z',
@@ -202,6 +204,8 @@ test('a server without a segment tier, or without its route, says so', async ({ 
     tieredBytes: 0,
     pendingRanges: 0,
     pendingBytes: 0,
+    oversizedRanges: 0,
+    oversizedBytes: 0,
     failures: 0,
   });
   await open(page);

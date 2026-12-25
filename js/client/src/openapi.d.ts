@@ -16414,6 +16414,9 @@ export interface components {
                 seconds: number;
                 startedAt: string;
             };
+            oversizedBytes: number;
+            /** @description Local ranges larger than the segment cache, which stay local. */
+            oversizedRanges: number;
             pendingBytes: number;
             /** @description Local ranges that can move. */
             pendingRanges: number;

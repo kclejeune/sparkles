@@ -268,6 +268,9 @@ export type TieringStatus = {
   /** Local ranges that can move. */
   pendingRanges: number;
   pendingBytes: number;
+  /** Local ranges larger than the segment cache, which stay local. */
+  oversizedRanges: number;
+  oversizedBytes: number;
   failures: number;
   last?: {
     startedAt: string;

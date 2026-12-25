@@ -119,6 +119,8 @@ const tieringStatus = (ds) => ({
   tieredBytes: 0,
   pendingRanges: 0,
   pendingBytes: 0,
+  oversizedRanges: 0,
+  oversizedBytes: 0,
   failures: 0,
 });
 

@@ -43,8 +43,15 @@ export function tieringSummary(t: TieringStatus): { label: string; detail: strin
         label: 'waiting',
         detail: DEFERRED[t.deferred ?? ''] ?? t.deferredDetail ?? t.deferred ?? '',
       };
-    default:
-      return { label: 'on', detail: 'every range that can move is in the bucket' };
+    default: {
+      const large = `${fmtCount(t.oversizedRanges, 'range')} (${fmtBytes(t.oversizedBytes)})`;
+      return {
+        label: 'on',
+        detail:
+          'every range that can move is in the bucket' +
+          (t.oversizedRanges > 0 ? `; too large for the segment cache: ${large}` : ''),
+      };
+    }
   }
 }
 
@@ -55,6 +62,6 @@ export function lastTransfer(t: TieringStatus): string | null {
   const moved = `${fmtCount(l.ranges, 'range')} (${fmtBytes(l.bytes)})`;
   if (l.outcome === 'done') return `last transfer moved ${moved} in ${l.seconds.toFixed(2)} s`;
   if (l.outcome === 'superseded')
-    return `last transfer moved ${moved} before a newer index replaced it`;
+    return `last transfer moved ${moved} before the index or the dataset’s role changed`;
   return `last transfer ${l.outcome} after ${moved}${l.error ? `: ${l.error}` : ''}`;
 }

@@ -363,6 +363,8 @@ pub fn status_json(st: &AppState, ds: &Dataset, admin: bool) -> sparkles::Result
             "tieredBytes": 0,
             "pendingRanges": 0,
             "pendingBytes": 0,
+            "oversizedRanges": 0,
+            "oversizedBytes": 0,
             "failures": 0,
         }));
     };
@@ -399,6 +401,8 @@ pub fn status_json(st: &AppState, ds: &Dataset, admin: bool) -> sparkles::Result
             "tieredBytes": status.tiered_bytes,
             "pendingRanges": status.pending_ranges,
             "pendingBytes": status.pending_bytes,
+            "oversizedRanges": status.oversized_ranges,
+            "oversizedBytes": status.oversized_bytes,
             "failures": s.map_or(0, |s| s.failures),
         });
         if let Some(blocker) = status.blocker {

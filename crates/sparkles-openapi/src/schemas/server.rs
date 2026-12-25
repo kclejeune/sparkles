@@ -306,6 +306,8 @@ fn tiering(put: &mut dyn FnMut(&str, J)) {
         *"tieredBytes": int(),
         *"pendingRanges": int() => "Local ranges that can move.",
         *"pendingBytes": int(),
+        *"oversizedRanges": int() => "Local ranges larger than the segment cache, which stay local.",
+        *"oversizedBytes": int(),
         *"failures": int() => "Consecutive failed tries.",
         "last": obj_schema! {
             *"startedAt": string(),
