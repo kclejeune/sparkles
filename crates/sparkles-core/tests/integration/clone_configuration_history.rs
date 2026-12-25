@@ -694,19 +694,17 @@ fn imported_destination_branch_cutoff_origin_and_cold_reads() {
 
     let dst = Store::open(&dst_root, StoreOptions::default()).unwrap();
     insert(&dst, "dst-own-write");
-    let own_seq = dst.head_commit().seq;
 
     // 1. Valid branch forked at imported commit (`ImportedUnbound`) opens, checks,
     //    compacts, and supports a child branch / cold read.
-    let b_imp = dst
-        .create_branch(
-            "from-imported",
-            &sparkles_core::branch::BranchOptions {
-                at: At::Commit(imported_seq),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    dst.create_branch(
+        "from-imported",
+        &sparkles_core::branch::BranchOptions {
+            at: At::Commit(imported_seq),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let b_imp_store = dst.branch("from-imported").unwrap();
     b_imp_store.compact().unwrap();
     dst.create_branch(
@@ -757,7 +755,6 @@ fn imported_destination_branch_cutoff_origin_and_cold_reads() {
     drop(b_imp_reopened);
     drop(b_head_store);
     drop(dst);
-    let _ = (b_imp, own_seq);
 
     // 2. Post-cutoff tamper: rewrite `from-head`'s compacted post-cutoff `commit.json`
     //    to `ImportedUnbound { source: src_cfg }`. Both `validate_copy` and `open_branch`

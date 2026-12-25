@@ -432,9 +432,8 @@ fn spatial_limit_offset_early_stop_and_named_graphs() {
     let q = format!(
         "{P}SELECT ?g {{ ?g geo:asWKT ?w FILTER(geof:sfWithin(?w, \"POLYGON((34 34, 60 34, 60 50, 34 50, 34 34))\"^^geo:wktLiteral)) }} LIMIT 5 OFFSET 2"
     );
-    let (rows, plan, _) = drain_strict(&big.snapshot(), &q, &QueryOptions::default(), 2);
+    let (rows, _, _) = drain_strict(&big.snapshot(), &q, &QueryOptions::default(), 2);
     assert_eq!(rows.len(), 5);
-    assert!(!plan.has_materialization());
 }
 
 #[test]

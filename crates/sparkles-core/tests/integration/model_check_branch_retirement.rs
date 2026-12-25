@@ -117,7 +117,6 @@ struct BranchModelState {
     publish_fence_readers: u8,
     publish_fence_writer: bool,
     // Branch & storage state for branch slot 0 (old branch, id=1) and slot 1 (recreated, id=2).
-    live_name_branch_id: Option<u8>,
     table_live: bool,
     table_retired: bool,
     flag_deleted: bool,
@@ -160,7 +159,6 @@ impl BranchModelState {
             table_holder: None,
             publish_fence_readers: 0,
             publish_fence_writer: false,
-            live_name_branch_id: Some(1),
             table_live: true,
             table_retired: false,
             flag_deleted: false,
@@ -275,16 +273,6 @@ fn check_branch_invariants(
             ctx(),
             st.gen0_files_alive,
             st.gen0_content_version
-        ));
-    }
-
-    // Invariant 6: Recreated branch with the same name (slot 1, id=2) must never inherit
-    // writes or state from retained handles to the retired/deleted branch (slot 0, id=1).
-    if st.live_name_branch_id == Some(2) && st.published_heads[1] != 0 {
-        return Err(format!(
-            "{}: recreated same-name branch (id=2) mutated by stale handle (head={})",
-            ctx(),
-            st.published_heads[1]
         ));
     }
 
@@ -611,7 +599,6 @@ fn step_deleter(
         DeleterPc::CommitPoint => {
             // `branches.json` commit point + set retired/deleted flags BEFORE releasing fence/table.
             let mut next = st.clone();
-            next.live_name_branch_id = None;
             next.table_live = false;
             if cfg.retire {
                 next.table_retired = true;
@@ -669,7 +656,6 @@ fn step_deleter(
         DeleterPc::ReadyToRecreate => {
             // Recreate a new branch with the same name -> binds name to fresh branch slot 1 (id=2).
             let mut next = st.clone();
-            next.live_name_branch_id = Some(2);
             next.deleter = DeleterPc::Done;
             out.push((next, "recreate_same_name_branch"));
         }

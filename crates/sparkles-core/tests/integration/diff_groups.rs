@@ -78,8 +78,7 @@ fn reference(
 ) -> BTreeMap<(Option<String>, String, ObjectGroup), (u64, u64)> {
     let classes_of = |seq: u64, op: DiffOp| -> HashMap<Term, String> {
         let mut resources: HashSet<Term> = HashSet::new();
-        for (o, q) in changes.iter().filter(|(o, _)| *o == op) {
-            let _ = o;
+        for (_, q) in changes.iter().filter(|(o, _)| *o == op) {
             resources.insert(q.subject.clone().into());
             if q.predicate.as_str() != TYPE && !matches!(q.object, Term::Literal(_)) {
                 resources.insert(q.object.clone());

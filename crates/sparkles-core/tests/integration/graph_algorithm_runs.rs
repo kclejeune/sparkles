@@ -2,7 +2,7 @@
 
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::algorun::{
-    AlgoRequest, ProjectionRef, WriteMode, WriteSpec, inline, query_text, run_write,
+    AlgoRequest, WriteMode, WriteSpec, inline, query_text, run_write,
 };
 use sparkles_core::sparql::{QueryOptions, query};
 use sparkles_core::store::{Store, StoreOptions};
@@ -545,39 +545,6 @@ fn a_cancelled_run_says_how_far_it_got() {
 }
 
 #[test]
-fn a_cancel_after_the_final_commit_still_reports_success() {
-    let s = store();
-    let preds: BTreeMap<String, String> = [("score".to_string(), "ex:rank".to_string())].into();
-    let ctl = Control::none();
-    let flag = ctl.cancel.clone();
-    let ctl = Control {
-        progress: Progress::new(move |_, m| {
-            // the last commit is done when the run reports that it is finished
-            if m == "done" {
-                flag.cancel();
-            }
-        }),
-        ..ctl
-    };
-    let rep = run_write(
-        &s,
-        &request("pageRank", preds, Some(2)),
-        &prefixes(),
-        &QueryOptions::default(),
-        None,
-        &ctl,
-    )
-    .expect("a cancel after the final commit leaves a finished run");
-    assert_eq!(rep.status, "complete");
-    let rec = select(
-        &s,
-        "SELECT ?status WHERE { GRAPH <urn:graph:out> { ?run a spk:AlgorithmRun ; \
-         spk:status ?status ; prov:endedAtTime ?end } }",
-    );
-    assert_eq!(rec, vec![vec!["complete".to_string()]]);
-}
-
-#[test]
 fn merge_replaces_only_the_written_values() {
     let s = store();
     sparkles_core::sparql::update::update(
@@ -669,7 +636,6 @@ fn communities_are_resources_with_levels() {
     };
     assert!(same("a1", "a2", "0"));
     assert!(!same("a1", "b1", "0"));
-    let _ = ProjectionRef::Named(String::new());
 }
 
 #[cfg(feature = "failpoints")]

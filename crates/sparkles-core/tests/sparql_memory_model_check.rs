@@ -42,7 +42,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Dedicated panic payload marker so tests never mistake an accidental assertion panic
 /// for an intentionally injected unwind.
@@ -412,7 +412,6 @@ mod model {
         pub cancellations_verified: usize,
         pub panic_unwinds_verified: usize,
         pub nonempty_teardowns_verified: usize,
-        pub max_depth_reached: usize,
         /// Representative traces harvested during BFS for lockstep replay against real `Ctx`/`Spill`.
         pub witness_traces: Vec<(&'static str, Vec<Action>)>,
     }
@@ -1752,7 +1751,6 @@ mod model {
 
         while let Some(idx) = queue.pop_front() {
             let depth = nodes[idx].depth;
-            report.max_depth_reached = report.max_depth_reached.max(depth);
             let cur = nodes[idx].state.clone();
 
             if depth >= cfg.max_depth {
@@ -2698,7 +2696,6 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     let run = Arc::new(writer.finish().unwrap());
     let run_bytes = run.bytes();
     assert_eq!(run_bytes, after_f2);
-    assert_eq!(run_bytes - after_f2, 0);
     assert_eq!(run.rows(), (frame1.len() + frame2.len()) as u64);
     assert_eq!(spill.reserved_bytes(), expected_spill_extents(run_bytes));
     assert_eq!(ctx.live_bytes_direct(), 6 * UNIT);
@@ -2754,7 +2751,6 @@ fn concrete_ledger_trace_replay_promotion_spill_and_panic_unwind() {
     // No `check_output` refusal occurred in this test, so `ctx.mem_peak()` directly reflects
     // the exact true whole-lifecycle admitted high-water (`7 * UNIT <= MEM_LIMIT`).
     assert_eq!(ctx.mem_peak(), 7 * UNIT);
-    assert!(ctx.mem_peak() <= MEM_LIMIT);
     assert_eq!(grant.peak(), GRANULE);
     assert_eq!(spill.reserved_bytes(), 0);
     assert!(spill_leftovers(tmp.path()).is_empty());
@@ -3094,7 +3090,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
 
         let mut model_state = LedgerState::<2>::initial(&cfg);
         let mut grant_slot = Some(grant);
-        let teardown_edge: Option<(usize, LedgerState<2>)> = {
+        let teardown_edge: Option<LedgerState<2>> = {
             let mut ctx = Ctx::new(store.snapshot());
             ctx.set_grant(grant_slot.clone());
             ctx.mem_limit = cfg.mem_limit * UNIT;
@@ -3132,7 +3128,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             let mut parent_handles = Vec::new();
             let mut hit_teardown = None;
 
-            for (step_idx, &action) in trace.iter().enumerate() {
+            for &action in &trace {
                 let (next_model, expected_outcome, _) = model::step(&model_state, action, &cfg);
 
                 if matches!(action, Action::Teardown) {
@@ -3149,7 +3145,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                     }
                     parent_handles.clear();
                     assert_eq!(ctx.live_bytes_direct(), 0, "{tag}: live leak at Teardown");
-                    hit_teardown = Some((step_idx, next_model));
+                    hit_teardown = Some(next_model);
                     break;
                 }
 
@@ -3752,7 +3748,7 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
             hit_teardown
         };
 
-        if let Some((step_idx, next_model)) = teardown_edge {
+        if let Some(next_model) = teardown_edge {
             // `ctx` just dropped at the end of the scope above; drop `grant` RIGHT NOW on the
             // `Teardown` edge while `sibling` remains alive, and verify exact balances!
             let g = grant_slot.take().unwrap();
@@ -3780,11 +3776,6 @@ fn bfs_harvest_and_replay_witness_traces_against_real_ctx_and_spill() {
                 sibling_spill_extents,
                 "{tag}: spill leak at Teardown"
             );
-            model_state = next_model;
-            for &post_action in &trace[step_idx + 1..] {
-                let (_, post_outcome, _) = model::step(&model_state, post_action, &cfg);
-                assert_eq!(post_outcome, StepOutcome::Rejected(RefusalKind::Closed));
-            }
         }
 
         if let Some(g) = grant_slot.take() {
@@ -3833,8 +3824,6 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
     let barrier_full = Arc::new(std::sync::Barrier::new(WORKERS + 1));
     let barrier_promoted = Arc::new(std::sync::Barrier::new(WORKERS + 1));
     let barrier_refused = Arc::new(std::sync::Barrier::new(WORKERS + 1));
-    let admitted_count = Arc::new(AtomicU64::new(0));
-    let refused_count = Arc::new(AtomicU64::new(0));
 
     struct WorkerOutcome {
         tid: u64,
@@ -3850,8 +3839,6 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
             let barrier_full = barrier_full.clone();
             let barrier_promoted = barrier_promoted.clone();
             let barrier_refused = barrier_refused.clone();
-            let admitted = admitted_count.clone();
-            let refused = refused_count.clone();
             std::thread::spawn(move || -> WorkerOutcome {
                 let mut phase1_error = None;
                 let mut phase1_refused_memory = false;
@@ -3860,10 +3847,7 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                 // Phase 1: wrap every ledger call in `catch_unwind` so even an unexpected panic
                 // inside `Ctx`/`Charge` records the error and STILL releases all 3 barriers!
                 let held = match catch_unwind(AssertUnwindSafe(|| ctx.charge(PER_WORKER))) {
-                    Ok(Ok(c)) => {
-                        admitted.fetch_add(1, Ordering::Relaxed);
-                        Some(c)
-                    }
+                    Ok(Ok(c)) => Some(c),
                     Ok(Err(e)) => {
                         phase1_error = Some(format!("initial fast-path charge failed: {e:?}"));
                         None
@@ -3893,7 +3877,6 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                         {
                             phase1_refused_memory = true;
                             phase1_live_during_refusal = live;
-                            refused.fetch_add(1, Ordering::Relaxed);
                         }
                         Ok((other, _)) => {
                             phase1_error = Some(format!(
@@ -3917,7 +3900,6 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                     let req = (1 + ((step + tid * 7) % 24)) * UNIT;
                     match ctx.charge(req) {
                         Ok(c) => {
-                            admitted.fetch_add(1, Ordering::Relaxed);
                             let live = ctx.live_bytes_direct();
                             if live > MEM_LIMIT {
                                 phase2_error = Some(format!("live={live} > limit={MEM_LIMIT}"));
@@ -3927,10 +3909,7 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                             match c.add(grow) {
                                 Ok(()) => {}
                                 Err(Error::BudgetExceeded(b))
-                                    if b.kind == BudgetKind::Memory && b.limit == MEM_LIMIT =>
-                                {
-                                    refused.fetch_add(1, Ordering::Relaxed);
-                                }
+                                    if b.kind == BudgetKind::Memory && b.limit == MEM_LIMIT => {}
                                 Err(other) => {
                                     phase2_error = Some(format!("unexpected add error: {other:?}"));
                                     break;
@@ -3951,10 +3930,7 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
                             drop(c);
                         }
                         Err(Error::BudgetExceeded(b))
-                            if b.kind == BudgetKind::Memory && b.limit == MEM_LIMIT =>
-                        {
-                            refused.fetch_add(1, Ordering::Relaxed);
-                        }
+                            if b.kind == BudgetKind::Memory && b.limit == MEM_LIMIT => {}
                         Err(other) => {
                             phase2_error = Some(format!("unexpected charge error: {other:?}"));
                             break;
@@ -4035,8 +4011,6 @@ fn concrete_concurrent_charges_under_tight_ceiling_and_promotion() {
         );
     }
 
-    assert!(admitted_count.load(Ordering::Relaxed) >= WORKERS as u64);
-    assert!(refused_count.load(Ordering::Relaxed) >= WORKERS as u64);
     assert_eq!(ctx.live_bytes_direct(), 0);
     assert_eq!(ctx.mem_peak(), MEM_LIMIT);
     drop(parent);

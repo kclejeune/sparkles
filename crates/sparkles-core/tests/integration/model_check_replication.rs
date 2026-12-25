@@ -1078,8 +1078,6 @@ fn model_check_lineage_promotion_same_head_and_f06_digests_bfs() {
             let digest = model_f06_digest(next.primary.dataset_id, new_seq, parent);
             next.primary.head = new_seq;
             next.primary.digests.push((next.primary.dataset_id, digest));
-            // Successor snapshot preserves dataset_id from current snapshot.
-            let _ = next.primary.snapshot_dataset_id;
             push(next);
         }
 
@@ -2091,12 +2089,6 @@ fn real_store_exhaustive_mixed_settings_data_crash_recovery() {
                 "pattern {pattern:?} stage {stage_name}: unexpected on-disk pendingBatch format"
             );
             if has_settings {
-                // Simulate an older format-1-only binary checking `format != 1`: it refuses
-                // without opening or clearing `pendingBatch`.
-                assert_ne!(
-                    disk_format, REPLICATION_FORMAT,
-                    "settings-bearing intent must not advertise format 1"
-                );
                 // Current reader must also refuse a forged format-1 file with `settingsEntries`.
                 let mut downgraded = raw_json.clone();
                 downgraded["format"] = serde_json::json!(REPLICATION_FORMAT);

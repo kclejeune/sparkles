@@ -1425,6 +1425,3 @@ fn arq_property_functions() {
         Mode::eager(),
     );
 }
-
-#[allow(dead_code)]
-fn unused(_: Quad) {}

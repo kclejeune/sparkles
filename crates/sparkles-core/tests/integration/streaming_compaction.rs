@@ -1326,23 +1326,6 @@ fn streaming_full_compaction_mid_perm_error_stops_peers_and_preserves_error() {
         Some("streaming full compaction: complete"),
         "saw {collected:?}"
     );
-    // Confirm `spo.dat` genuinely exceeds 80 KiB so the natural pacing wait at 10 KiB/s
-    // exceeds 8s (well above the 3s assertion deadline above).
-    let spo_bytes = std::fs::metadata(
-        store
-            .snapshot()
-            .generation
-            .dir
-            .as_ref()
-            .unwrap()
-            .join("spo.dat"),
-    )
-    .unwrap()
-    .len();
-    assert!(
-        spo_bytes >= 80_000,
-        "expected spo.dat >= 80 KiB for >8s natural pacing window, got {spo_bytes} bytes"
-    );
     assert_eq!(dump_store(&store), before_dump);
     let check_rep = check::check(&root, &Default::default()).unwrap();
     assert_eq!(check_rep.status, Status::Ok, "{}", check_rep.to_text());

@@ -313,7 +313,6 @@ fn selective_join_pushes_values_and_matches_non_bound_10_vs_10000() {
     assert!(json.contains("\"boundServiceChunks\":1"), "{json}");
     assert!(json.contains("\"boundServiceRequests\":1"), "{json}");
     assert!(json.contains("\"boundServiceRemoteRows\":10"), "{json}");
-    mock.reset();
 }
 
 /// Duplicate left-side keys are deduplicated inside a single `VALUES` request and exact
@@ -390,7 +389,6 @@ fn duplicate_left_keys_deduplicated_and_single_chunk_cap_enforced() {
         "{fallback_plan}"
     );
     assert_eq!(sorted_bag(&local_store, &q, &capped_opts), baseline);
-    mock.reset();
 }
 
 /// Invalid lenient IRIs (SPARQL injection payloads) and SPARQL 1.2 directional literals
@@ -448,7 +446,6 @@ fn invalid_iri_injection_and_directional_literals_fall_back_cleanly() {
     );
     assert!(plan_inj.contains("unsupported key term"), "{plan_inj}");
     assert_eq!(sorted_bag(&local_inj, &q_inj, &opts), baseline_inj);
-    mock.reset();
 
     // 2. SPARQL 1.2 directional language-tagged literal (`@ar--rtl`).
     let dir_lit =
@@ -1063,7 +1060,6 @@ fn rows_produced_accounts_staged_remote_rows() {
     exact.max_rows_produced = Some(160);
     let ok = sorted_bag(&local_store, &q, &exact);
     assert_eq!(ok.len(), 50);
-    mock.reset();
 }
 
 /// An oversized or escape-heavy single first tuple exceeding 64 KiB falls back cleanly
@@ -1113,7 +1109,6 @@ fn oversized_first_tuple_falls_back_cleanly() {
         "{plan}"
     );
     assert_eq!(sorted_bag(&local_store, &q, &opts), baseline);
-    mock.reset();
 }
 
 /// `check_allowed` runs before decoding join keys so disabled `SERVICE SILENT` is not
@@ -1180,7 +1175,6 @@ fn check_allowed_precedes_key_decode_and_silent_project_is_admitted() {
          }}",
         mock.url()
     );
-    mock.set_fail_always(true);
     let mut tight = service_opts();
     tight.allow_service = false;
     // 400 rows * 8 missing UNDEF columns * 8 bytes = 25,600 bytes > 16 KiB cap.

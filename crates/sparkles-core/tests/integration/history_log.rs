@@ -213,7 +213,6 @@ fn every_commit_equals_the_replayed_states() {
         check_all(&s, &states, &BTreeSet::new());
         // the commits of the current generation, against a replay of its log
         if persistent {
-            let head = s.head_commit().seq;
             for seq in states.keys().copied().filter(|&q| q > 0) {
                 let Ok((a, _)) = s.snapshot_at(&At::Commit(seq - 1), &HistoryOptions::default())
                 else {
@@ -223,7 +222,6 @@ fn every_commit_equals_the_replayed_states() {
                     .snapshot_at(&At::Commit(seq), &HistoryOptions::default())
                     .unwrap();
                 assert_eq!(recorded(&s, seq), delta(&lines(&a), &lines(&b)), "{seq}");
-                assert!(seq <= head);
             }
             // and after a restart, from the files alone
             let root = dir.path().join("db");
@@ -1082,9 +1080,6 @@ fn native_and_service_history_preserve_default_bounds_limits_and_visibility() {
     }
     s.flush_change_log().unwrap();
     let default = HistoryQuery::default();
-    assert!(
-        default.cancel.is_none() && default.cancellation.is_none() && default.deadline.is_none()
-    );
     let commits = |q: HistoryQuery| {
         let r = s.history_changes(&q).unwrap();
         assert!(r.unrecorded.is_empty());

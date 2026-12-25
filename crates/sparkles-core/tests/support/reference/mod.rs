@@ -413,10 +413,6 @@ impl Reference {
         self
     }
 
-    pub fn quads(&self) -> &[Quad] {
-        &self.quads
-    }
-
     /// Parse and evaluate `text`.
     pub fn run(&self, text: &str, base: Option<&str>) -> Result<Answer, Error> {
         self.run_noting_choices(text, base)
@@ -441,12 +437,6 @@ impl Reference {
         self.evaluate_noting_choices(&query)
     }
 
-    /// Evaluate a parsed query.
-    pub fn evaluate(&self, query: &Query) -> Result<Answer, Error> {
-        self.evaluate_noting_choices(query)
-            .map(|(answer, _)| answer)
-    }
-
     /// Evaluate a parsed query, with the [`Notes`] on its answer. [`Notes::chose`] is set
     /// where the answer depends on a choice that the specification leaves open.
     pub fn evaluate_noting_choices(&self, query: &Query) -> Result<(Answer, Notes), Error> {
@@ -463,17 +453,6 @@ impl Reference {
     pub fn run_selected(&self, text: &str, base: Option<&str>) -> Result<Option<Selected>, Error> {
         let query = parse(text, base)?;
         Ok(self.evaluate_all(&query)?.2)
-    }
-
-    /// Parse and evaluate an ASK, with the [`Notes`] on its answer, whose `chose` is set
-    /// where an open value or choice decides it. Another query form gives `None`.
-    pub fn run_ask(&self, text: &str, base: Option<&str>) -> Result<Option<(bool, Notes)>, Error> {
-        let query = parse(text, base)?;
-        let (answer, notes, _) = self.evaluate_all(&query)?;
-        Ok(match answer {
-            Answer::Ask(b) => Some((b, notes)),
-            _ => None,
-        })
     }
 
     fn evaluate_all(&self, query: &Query) -> Result<(Answer, Notes, Option<Selected>), Error> {

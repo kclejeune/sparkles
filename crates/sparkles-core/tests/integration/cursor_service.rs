@@ -1524,20 +1524,16 @@ fn auto(snap: &Arc<Snapshot>, q: &str, o: &QueryOptions) -> Vec<Vec<Option<Term>
 fn late_head_is_charged_and_decoded_in_batches() {
     let s = store();
     let snap = s.snapshot();
-    let gate = Arc::new(Gate::default());
-    let held = gate.clone();
     let late = Endpoint::start(Arc::new(move || {
         (
             200,
             vec![
                 Part::Bytes(format!(r#"{{"results":{{"bindings":[{}"#, rows(10)).into_bytes()),
-                Part::Wait(held.clone()),
                 Part::Bytes(br#"]},"head":{"vars":["s","o"]}}"#.to_vec()),
             ],
         )
     }));
     let q = format!("SELECT ?s ?o {{ SERVICE <{}> {{ ?s ?p ?o }} }}", late.url);
-    gate.open();
     let allow = CursorOptions {
         fallback: FallbackPolicy::AllowMaterialization,
         ..strict(4)

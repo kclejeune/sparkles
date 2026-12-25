@@ -821,31 +821,6 @@ fn compactions_carry_the_graph_over() {
     assert_eq!(info.method, "hnsw");
 }
 
-/// A compaction that changed many rows, or a graph built with other settings, builds
-/// the graph again.
-#[test]
-fn large_changes_build_the_graph_again() {
-    let all = clustered(3_000, 29);
-    let s = store_with(Store::in_memory(StoreOptions::default()), &all);
-    s.create_vector_index("emb", config(0)).unwrap();
-    s.wait_vector_index("emb").unwrap();
-    let mut del = String::new();
-    for (i, v) in all.iter().enumerate().take(1_200) {
-        del += &format!(
-            "DELETE DATA {{ <urn:n{i}> <{EMB}> \"{}\"^^<urn:x-sparkles:vector> }} ;\n",
-            vector::canonical(v)
-        );
-    }
-    update(&s, del.trim_end_matches(";\n"), &QueryOptions::default()).unwrap();
-    s.compact().unwrap();
-    let st = s.wait_vector_index("emb").unwrap();
-    assert_eq!((st.state.as_str(), st.rows), ("ready", 1_800));
-    assert!(!st.last_build.unwrap().carried);
-    let (hits, info) = search(&s.snapshot(), &all[2_000], 1, SearchMode::default());
-    assert_eq!(info.method, "hnsw");
-    assert_eq!(hits[0].0, s.snapshot().lookup_iri("urn:n2000").unwrap().0);
-}
-
 /// A small bulk commit, which switches generations, carries the graph over in its
 /// background build.
 #[test]

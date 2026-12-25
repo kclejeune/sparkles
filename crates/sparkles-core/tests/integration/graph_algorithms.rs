@@ -1003,9 +1003,6 @@ fn projection_cache_successive_transaction_views_are_fresh() {
 
 #[test]
 fn projection_cache_masked_readthrough_pending_view_stays_uncached() {
-    use sparkles_core::access::{
-        Caller, GraphAccess, Graphs, Limits, Protection, Rule, TripleRules,
-    };
     let s = projection_cache_store();
     let policy = GraphAccess::with_triples(
         Graphs::All,
@@ -2424,8 +2421,7 @@ fn r7_cached_incoming_requires_each_call_budget() {
     // and its partial sum need 163,848. The 40,968-byte incoming reservation
     // raises this actual native boundary beyond 240,000, while query-owned
     // SERVICE setup and the later result conversion fit without it. Cold incoming
-    // construction scratch ends before the rank arrays. The success limit also
-    // covers all newly admitted SERVICE capacities rather than reusing old 296.
+    // construction scratch ends before the rank arrays.
     let cold = query(s.snapshot(), &q, &opts);
     let adequate = query(
         s.snapshot(),
@@ -2436,24 +2432,8 @@ fn r7_cached_incoming_requires_each_call_budget() {
     assert_eq!(adequate.len(), 4096);
     let leaf = find(adequate.plan(), "AlgoCall").unwrap();
     assert_eq!(leaf.counters.as_ref().unwrap()["cachedProjections"], 1);
-    println!(
-        "R7_ADEQUATE_1048576 peak_bytes={}",
-        leaf.counters.as_ref().unwrap()["peakBytes"]
-    );
     // The successful caller has initialized incoming rows for the next low-budget call.
     let initialized = query(s.snapshot(), &q, &opts);
-    // Observe both negatives before asserting so the incoming-only counterfactual
-    // records both incorrect successes rather than stopping at the first assertion.
-    println!(
-        "R7_COLD_240000 success={} budget_exceeded={}",
-        cold.is_ok(),
-        matches!(&cold, Err(sparkles_core::Error::BudgetExceeded(_)))
-    );
-    println!(
-        "R7_INITIALIZED_240000 success={} budget_exceeded={}",
-        initialized.is_ok(),
-        matches!(&initialized, Err(sparkles_core::Error::BudgetExceeded(_)))
-    );
     let unlimited = query(
         s.snapshot(),
         &q.replace("algo:maxMemory 240000 ; ", ""),

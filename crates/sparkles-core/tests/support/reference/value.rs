@@ -3,7 +3,7 @@
 //! values and nothing of the engine.
 
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, Term};
 use oxsdatatypes::{Boolean, DateTime, Decimal, Double, Float};
 use std::cmp::Ordering;
 use std::str::FromStr;
@@ -810,8 +810,4 @@ fn utc_date_time(l: &Literal) -> Option<DateTime> {
 /// The same term, as in `sameTerm`.
 pub fn same_term(a: &Term, b: &Term) -> bool {
     a == b
-}
-
-pub fn named(s: &str) -> NamedNode {
-    NamedNode::new_unchecked(s)
 }
