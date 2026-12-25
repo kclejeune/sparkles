@@ -125,7 +125,7 @@ combining newly scoped operational work with items promoted from later tiers.
   verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), compiled agent memory
   briefs (1332), locality modules
-  for grounding (1731), zero-copy projection export (1334) and watch
+  for grounding (1731) and watch
   extensions (806, 807, 808, 821). Decide the on-disk format of
   embedding-map projections (142).
 - **Security, authentication and tiered operations:** finish the

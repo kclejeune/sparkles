@@ -111,7 +111,7 @@ See [commits](../API.md#commits), [branches and merges](../API.md#branches-and-m
 | `/$/text/{ds}`, `/$/text/{ds}/rebuild`, `/{ds}/text` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | BM25 full-text indexes, rebuilds and search. |
 | `/$/vector/{ds}`, `/$/vector/{ds}/{name}`, `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/vector/{ds}/{name}/recall`, `/$/vector/{ds}/{name}/projection` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | HNSW indexes, quantization, recall and 2D projections (`read`). |
 | `/$/geo/{ds}`, `/$/geo/{ds}/rebuild`, `/{ds}/geo`, `/$/geo/convert` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / `any caller` | Spatial indexes, bounds queries and geometry conversion. |
-| `/$/algo/{ds}/projections`, `/$/algo/{ds}/projections/{name}`, `/$/algo/{ds}/run` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / by operation | Named projections and graph algorithms. |
+| `/$/algo/{ds}/projections`, `/$/algo/{ds}/projections/{name}`, `/$/algo/{ds}/run`, `/$/algo/{ds}/export` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / by operation | Named projections, graph algorithms and Arrow export of projections (`read`). |
 
 SPARQL bindings are documented in [full-text](../API.md#full-text-search),
 [vector](../API.md#vector-similarity), [paths](../API.md#path-search),

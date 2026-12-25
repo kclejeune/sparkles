@@ -6,7 +6,8 @@
 > are available. Algorithm lenses are available through [U10](U10-canvas-lenses.md).
 > A typed JVM handle exposes projection administration, query text, query execution,
 > statistics and write-back. The reference harness validates all six Graphalytics
-> algorithms, and the query editor completes algorithm names and parameters. C23 writer
+> algorithms, and the query editor completes algorithm names and parameters. Projections
+> export as Arrow tables over HTTP, from the CLI and in Rust and Python. C23 writer
 > integration remains, and openCypher procedures wait for [F01](F01-cypher.md).
 >
 > **User docs:** [Graph algorithms API](../API.md#graph-algorithms),
@@ -611,6 +612,9 @@ capabilities and remaining work are described by the spec status and Outcome.
     Zaversnik (2003), Watts and Strogatz (1998), Chen et al. FastRP (CIKM 2019), Grover
     and Leskovec node2vec (KDD 2016), and Zachary (1977) for a test graph;
   - the Sparkles code and specs C01, C11, C12, C12b, F04, F07 and P06.
+- **Projection export:** written from the public Apache Arrow columnar format and IPC
+  specification and the FlatBuffers encoding it uses. No Arrow implementation was read, and
+  pyarrow only read the output back.
 - **Implementation:** not built. The spec plans no new dependency; `rand` and `rayon`
   are already used.
 - **Rejected** (spec §10):
@@ -1028,6 +1032,49 @@ changed, so `build` refuses a projection name that is not a valid catalog name a
 `metric` other than `jaccard` and `overlap`, with a test for each. Integer parameters
 keep their exact value. An integer literal is read as an integer, and a decimal or
 double is accepted for an integer parameter only when it is whole and at most 2^53.
+
+### Projection export
+
+A projection can leave the engine as Arrow tables, so that SQL, data frame, GPU and
+machine learning libraries run analyses that Sparkles does not have. The server embeds no
+runtime for this. `sparql/algoexport.rs` holds the export and `sparql/arrowipc.rs` writes
+the Arrow IPC stream format, both from the public Arrow columnar format specification and
+without a new dependency.
+
+* **Contents.** The `nodes` table maps a dense `uint32` index to an IRI or a labelled blank
+  node, and the `edges` table holds `src`, `dst` and an optional `float32` weight in the
+  order of the compressed sparse rows. Direction, aggregation, weights, the commit and the
+  definition are in the schema metadata of both tables, with a version for the layout.
+  Parallel edges stay separate rows without an aggregation, and an undirected projection
+  has a row for each direction.
+* **Access and commit.** The export plans an algorithm call on the projection and does not
+  run it. The edges therefore come from the same collector, graph view, triple masks and
+  projection cache as those of an algorithm, on one snapshot. A graph that the caller may
+  not read gives the same empty tables as a graph that does not exist.
+* **Memory and control.** The projection is charged to the query and stays charged until
+  the export is dropped. Each record batch of at most 65,536 rows is charged before it is
+  allocated and released after it is written, so no table is ever held whole. Cancellation
+  and the deadline are checked before each batch and within it, and the time spent waiting
+  for the reader is left out of the deadline.
+* **Surfaces.** `Algorithms::export` and `export_of` return the export in Rust.
+  `POST /$/algo/{ds}/export` streams one table or both, under Read through Query, the Query
+  limits, the memory pool and `--max-export-mb`. `sparkles algo export` replaces two files
+  atomically. Python's `export_projection` gives tables with the Arrow PyCapsule interface,
+  whose buffers point into the engine's messages.
+* **Bridge.** Of the bridges that the roadmap named, the DuckDB one was built, as
+  `register_duckdb` in the Python module `sparkles.projections`. `write_parquet` in the same
+  module writes Parquet through pyarrow. DuckDB and pyarrow stay optional packages of the
+  caller. A native Parquet writer, the GraphAr layout and a PostgreSQL loader were left out,
+  because each can be made from the Arrow tables and would add a dependency to the server.
+* **Tests.** The unit tests decode the streams with a reader of their own and compare fixed
+  messages byte for byte. They cover directions, self-loops, multiplicity, weights, isolated
+  and blank nodes, graph grants, batch boundaries, a memory budget smaller than the tables,
+  cancellation and commits. The HTTP, CLI, Rust library and Python surfaces have tests of
+  their own, and the Python tests read the tables with pyarrow and DuckDB when those are
+  installed. No measurement of the export has been made.
+
+Node.js and the JVM have no export call.
+[Roadmap item 1794](../ROADMAP-DETAILS.md#tier-5-backlog) tracks it.
 
 ### Scope changes
 

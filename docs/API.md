@@ -637,7 +637,7 @@ each request class per client:
 | Class | Requests |
 |-------|----------|
 | `auth` | Every path under `/$/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
-| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, and MCP tool calls and resource reads at `/$/mcp` |
+| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
 | `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, GraphQL mutations (which also count as `query`), `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
 | `admin` | `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
 | `preauth` | Every request, before authentication. Counts failed credential checks per client address and per IPv6 /48. Has no per-dataset form. |
@@ -10516,6 +10516,66 @@ Malformed JSON, duplicate known struct fields or malformed current definitions l
 the list empty, report why in `warning`, and refuse catalog changes, so that the damaged
 file is never overwritten.
 
+### Projection export
+
+`POST /$/algo/{ds}/export` streams a projection as Arrow tables, so that a library outside
+the server can analyse the graph that an algorithm would run on. The body names the
+projection, and an empty object stands for every predicate between resources except
+`rdf:type`.
+
+```sh
+curl -s 'http://localhost:3030/$/algo/social/export?table=edges' -o edges.arrows \
+  -H 'Content-Type: application/json' \
+  -d '{"projection": {"predicates": ["http://xmlns.com/foaf/0.1/knows"], "direction": "undirected"}}'
+```
+
+| Member of the body | Meaning |
+|---|---|
+| `projection` | The name of a [stored projection](#named-projections) or a definition with the same members. |
+| `graph` | The IRI of the named graph to read in place of the default graph. |
+
+| Query parameter | Meaning |
+|---|---|
+| `table` | `nodes` or `edges`. Without it the body is the stream of the nodes followed by the stream of the edges. |
+| `at`, `branch` | The state to read, as on a query. |
+| `timeout`, `memory-mb`, `max-result-mb` | A lower time, memory or size limit for this export. |
+| `reasoning`, `reasoningProfile`, `maxDerived` | Whether inferred edges are read, as on a query. |
+
+The answer has the type `application/vnd.apache.arrow.stream`, and `Sparkles-Commit` names
+the commit. Each table is an Arrow IPC stream of its own.
+
+| Table | Columns |
+|---|---|
+| `nodes` | `index` is a `uint32` that counts from 0. `node` is a string with the IRI, or with `_:` and the label of a blank node. |
+| `edges` | `src` and `dst` are `uint32` values of `index`. `weight` is a `float32` and is present only when the projection has weights or aggregates its edges with `sum`, `max` or `count`. |
+
+* **Numbering.** An `index` belongs to one export. Two requests with the same definition
+  at the same commit through the same view number the nodes alike, and a client that
+  fetches the tables with two requests passes the `Sparkles-Commit` of the first as `at`
+  to the second.
+* **Direction.** An edge runs from the subject to the object with `forward`, which is the
+  default of an export, and from the object to the subject with `backward`. With
+  `undirected` each edge has a row in both directions, and a self-loop has one row.
+* **Multiplicity.** With the `aggregate` value `none`, parallel edges are separate rows.
+  `sum`, `max` and `count` make one row of them.
+* **Isolated nodes.** The nodes of a `nodeClasses` definition include those without edges.
+* **Metadata.** The metadata of both schemas holds `sparkles.format` (`projection`),
+  `sparkles.version` (`1`), `sparkles.table`, `sparkles.commit`, `sparkles.nodes`,
+  `sparkles.edges`, `sparkles.direction`, `sparkles.symmetric`, `sparkles.aggregate` and
+  `sparkles.weighted`. It also has `sparkles.definition`, the definition as JSON with full
+  IRIs, and `sparkles.weight`, `sparkles.defaultWeight`, `sparkles.graph` and
+  `sparkles.projection` when they apply.
+
+An export needs `read` through the query endpoint and uses the Query limits. It holds the
+edges that the caller may read, under the same graph and triple protections as a query. The
+projection comes from the projection cache or is built there, and it is charged to the
+request's memory until the body ends. The tables are made one record batch at a time, with
+at most 65,536 rows each, so they add at most a few batches to that memory. Closing the
+connection, cancelling the request among the running queries or reaching the timeout stops
+the export. The time that the server waits for the client does not count against the
+timeout. `--max-export-mb` limits the body. A failure after the response has started aborts
+the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.
+
 ## GeoSPARQL
 
 With the `geo` cargo feature, which the server enables, Sparkles implements the [GeoSPARQL](specs/G01-geosparql/README.md)
@@ -13617,7 +13677,8 @@ fails the request with `507 Insufficient Storage` and a body like this:
   the same way.
 * `result-bytes` (`--max-result-mb`, default 1024) is the serialized, uncompressed body of
   a SPARQL query response. Graph Store GET, the export path for a graph or the whole
-  dataset, has its own budget, `--max-export-mb`, which is unlimited (`0`) by default.
+  dataset, has its own budget, `--max-export-mb`, which is unlimited (`0`) by default and
+  also covers a [projection export](#projection-export).
   Past that budget the export fails the same way and reports the same `result-bytes`
   budget.
 * `outbound-bytes` (`--outbound-request-max-mb`, default 4 × `--outbound-max-mb`, 128)
@@ -14123,6 +14184,7 @@ without the permission is a `403` before any connection or file is opened, even 
 | `/$/whoami`, `/$/auth/config`, `/$/auth/login`, `/$/auth/oidc/*` (including the back-channel logout), `/$/auth/device`, `/$/auth/token` | | Nothing. Invalid credentials are still `401`. |
 | `/$/server`, `/$/datasets` (GET), `/$/tasks`, `/$/tasks/{id}`, `/$/stats`, `/$/backups-list`, `/$/validate/*`, `/$/auth/logout`, `/$/format` (POST), `/$/lint` (POST), `/$/geo/convert` (POST) | | Any caller. `/$/format` and `/$/lint` admit nobody under `--format-endpoint off`, and only signed-in callers under `authenticated`. Listings show readable datasets only, and server-wide tasks only to `server-admin`. `/$/stats` covers the datasets the caller may read, and `/$/backups-list` the files of the datasets it administers. Cancelling a task (DELETE) needs `admin` on its dataset. |
 | `/$/algo/{ds}/run` | POST | Read-only runs need `read` through `query`, and so do view-only runs, including background ones. Runs with `write` need `write` through `update`. The body selects the policy before dataset access. |
+| `/$/algo/{ds}/export` | POST | `read` through `query`. |
 | `/$/graphrag/{ds}/memberships` | POST | `read` through `query`, with the reports graph proven for the caller. |
 | `/$/algo/{ds}/projections[/{name}]` | GET | `read` through `info`. |
 | `/$/graph/{ds}/groups` | POST | `read` through `query`. |
@@ -14209,7 +14271,7 @@ server_models = true
 
 | Endpoint | Requests |
 |---|---|
-| `query` | SPARQL queries on `/{ds}/sparql`, `/{ds}/query` and `/{ds}`, stored-query runs on `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/text`, `/{ds}/geo`, read-only algorithm runs and summaries on `POST /$/algo/{ds}/run`, and the MCP tools that query |
+| `query` | SPARQL queries on `/{ds}/sparql`, `/{ds}/query` and `/{ds}`, stored-query runs on `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/text`, `/{ds}/geo`, read-only algorithm runs and summaries on `POST /$/algo/{ds}/run`, projection exports on `POST /$/algo/{ds}/export`, and the MCP tools that query |
 | `update` | SPARQL Update on `/{ds}/update` and `/{ds}`, algorithm write-back on `POST /$/algo/{ds}/run`, and the MCP tool `sparql_update` |
 | `gsp-r` | Graph Store reads (`GET` and `HEAD` on `/{ds}/data`, `/{ds}/get` and `/{ds}`) |
 | `gsp-rw` | Graph Store reads and writes |

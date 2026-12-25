@@ -52,6 +52,17 @@
 - Added `--jsonld-mode`, `--context`, `--frame` and `--jsonld-context` to `sparkles convert`,
   `dump` and `query`. These forms are built in memory, while plain JSON-LD still streams.
 
+### Export of graph projections
+
+- Added `POST /$/algo/{ds}/export` and `sparkles algo export`, which write the nodes and
+  edges of a graph projection as Arrow IPC streams. The export reads one commit through the
+  caller's grants, and the schema metadata names the commit, direction, aggregation,
+  weights and definition.
+- Added `Algorithms::export` in Rust and `ds.algorithms.export_projection` in Python, whose
+  tables any library that reads the Arrow PyCapsule interface can open. The module
+  `sparkles.projections` registers them in a DuckDB connection or writes Parquet files.
+- `--max-export-mb` also limits the body of a projection export.
+
 ### Internal errors
 
 - Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed

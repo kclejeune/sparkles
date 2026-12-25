@@ -133,6 +133,8 @@ ORDER BY ?hop
 
 Sparkles runs PageRank, personalized PageRank, betweenness, WCC, SCC, label propagation, Louvain, Leiden, node similarity, triangle counting, local clustering, k-core, BFS, SSSP, FastRP, and node2vec across SPARQL, CLI, HTTP, MCP, Python, and Node.js ([algorithms API](../API.md#graph-algorithms), [spec outcome](../specs/F14-graph-algorithms.md#outcome)). Runs use cached CSR projections (`algo.json`) under grants and memory admission, with cancellable batched write-back, editor completion after `SERVICE algo:`, and UI [algorithm lenses](../USAGE.md#algorithm-lenses).
 
+A [projection export](../USAGE.md#projection-export) streams the nodes and edges of a projection as Arrow tables over HTTP, from the CLI and in Rust and Python. It is pinned to a commit and filtered by the caller's grants, and its metadata records the direction, aggregation and weights. Python helpers register the tables in DuckDB and write them to Parquet.
+
 ![Explore algorithm lenses sizing nodes by PageRank and colouring by Leiden communities](../images/explore-algo-lenses.png)
 
 ## GeoSPARQL
@@ -165,6 +167,6 @@ LIMIT 10
 | GeoSPARQL | Complete | Spatial joins, k-NN, and shift grids; omits GML solids, 3D, and exact curves. |
 
 - **Text and vector tradeoffs:** Thai ICU segmentation can differ from Java's dictionary. Large common offsets can erase differences in half precision, falling back to `f32`.
-- **Path and algorithm bounds:** unbounded multi-target paths and cycle-closing Yen spurs run one-sided, weight ratios above 2^28 can hide ties, and weighted betweenness needs finite positive weights. Sparkles omits openCypher.
+- **Path and algorithm bounds:** unbounded multi-target paths and cycle-closing Yen spurs run one-sided, weight ratios above 2^28 can hide ties, and weighted betweenness needs finite positive weights. Sparkles omits openCypher. Node.js and the JVM have no projection export call ([item 1794](../ROADMAP-DETAILS.md#tier-5-backlog)).
 - **Spatial limits:** `geo-epsg` covers part of EPSG. Sparkles omits intersection-splitting line unions and [Jena-compatible geometry mode](../COMPARISON.md#geosparql).
 - **References:** [CLI reference](../reference/cli.md), [HTTP API](../reference/http-api.md), [environment variables](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), and [architecture](../ARCHITECTURE.md#derived-data-search-schema-and-inference).

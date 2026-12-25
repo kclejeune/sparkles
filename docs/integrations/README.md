@@ -91,6 +91,7 @@ Readers and term streams are single-use unless a replay staging budget is config
   Calls default to local single-dataset scope with optional `at` history, open-transaction
   guards and typed refusal codes such as `profile-managed-graph`.
 - **Arrow export (Python):** Python SELECT results are [typed Arrow streams](../USAGE.md#arrow-export) that pyarrow, Polars and DuckDB read, with native columns where they are exact, dictionary-encoded IRIs and terms, and an N-Triples text mode. The export needs `pyarrow`, and the other bindings have none.
+- **Projection export (Python):** [`export_projection`](../USAGE.md#projection-export) gives the nodes and edges of a graph projection as Arrow tables, and `sparkles.projections` registers them in DuckDB or writes Parquet files.
 
 ### Runtime ownership, locking, and recovery
 

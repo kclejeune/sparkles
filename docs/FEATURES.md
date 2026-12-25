@@ -109,7 +109,7 @@ Entity search finds a resource by name, and full-text search finds passages of t
 | Search text | [Full-text search](search/README.md#full-text-search) ranks with BM25 or multi-field BM25F and has analyzers for Chinese, Japanese, Korean and Thai. |
 | Find similar items | [Vector search](search/README.md#vector-search-and-embeddings) offers exact and approximate search with configurable quantization. The guide includes a hybrid text and vector example that needs no model. |
 | Explain how two resources connect | [Path search](search/README.md#path-search) returns the edges between them. |
-| Rank nodes or find communities | [Graph algorithms](search/README.md#graph-algorithms) run on projections of the graph. The [Graphalytics tests](../testsuite/graphalytics/README.md) check six of them. |
+| Rank nodes or find communities | [Graph algorithms](search/README.md#graph-algorithms) run on projections of the graph. The [Graphalytics tests](../testsuite/graphalytics/README.md) check six of them. A [projection export](USAGE.md#projection-export) hands the graph to DuckDB and other Arrow tools. |
 | Query places | [GeoSPARQL](search/README.md#geosparql) answers spatial joins and nearest-neighbour queries, with optional datum shift grids. |
 
 ## Reasoning, validation and schema

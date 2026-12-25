@@ -690,7 +690,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-result-mb N` | `1024` | Budget for the body of a SPARQL query response; `0` means unlimited. |
-| `--max-export-mb N` | `0` | Budget for the body of a Graph Store GET, which exports a graph or the whole dataset; `0` means unlimited. |
+| `--max-export-mb N` | `0` | Budget for the body of a Graph Store GET, which exports a graph or the whole dataset, and of a projection export; `0` means unlimited. |
 | `--max-rows N` | `200000000` | Rows in any intermediate result. |
 | `--max-rows-produced N` | `0` | Rows that all the operators of one query produce together; `0` means unlimited. It caps the work of a query independently of the machine's speed. |
 | `--max-query-body-mb N` | `16` | Largest SPARQL query body, which also covers explain and `/shacl` shapes; `0` means unlimited. A larger body gets `413`. |
@@ -4293,6 +4293,9 @@ data skips the build. `--algo-threads` and `--algo-max-threads-per-call` bound t
 that algorithms take, and a call that is over its memory budget fails with a message that
 names the parameter that would make it fit.
 
+A projection can also leave the store. [Projection export](#projection-export) writes its
+nodes and edges as Arrow tables for other analytics tools.
+
 An algorithm checks cancellation and the deadline in its loops over nodes, edges and
 heap entries, with at most 128K units of work between two checks. A unit is a node, an
 edge of a row or a heap entry. The one exception is a single row of a node of high
@@ -4327,6 +4330,63 @@ Node.js handles return `node` and `coefficient`. The default direction is forwar
 and an explicit projection or predicate direction takes precedence. Summary requests
 remain available. A write mapping for `triangles` is refused before computation,
 while ordinary clustering continues to expose triangle counts.
+
+### Projection export
+
+An export writes the graph that an algorithm would run on as two Arrow tables, so that
+DuckDB, a data frame library or a GPU or machine learning library can run an analysis that
+Sparkles does not have. The `nodes` table pairs a number with each IRI or blank node, and
+the `edges` table refers to those numbers in `src` and `dst`, with a `weight` when the
+projection has one. Both tables come from one commit and hold only what the caller may
+read. The [API reference](API.md#projection-export) describes the columns, directions,
+parallel edges and schema metadata.
+
+From the command line, the tables become two files in the Arrow IPC stream format:
+
+```sh
+sparkles algo export --loc ./db --out ./people --predicate http://xmlns.com/foaf/0.1/knows
+sparkles algo export --loc ./db --out ./people --projection people --at 42
+```
+
+The command writes `people/nodes.arrows` and `people/edges.arrows` and prints the commit,
+the counts and the definition as JSON. It takes the options `--direction`, `--node-class`,
+`--weight`, `--default-weight`, `--aggregate`, `--graph` and `--timeout`. A server streams
+the same tables from `POST /$/algo/{ds}/export`.
+
+In Python the tables are read in the process, without a file:
+
+```python
+import duckdb
+import pyarrow as pa
+from sparkles.projections import register_duckdb, write_parquet
+
+con = duckdb.connect()
+with ds.algorithms.export_projection("people") as export:
+    print(export.info["commit"], export.info["nodes"], export.info["edges"])
+    edges = pa.table(export.edges)                # any reader of the Arrow PyCapsule interface
+    register_duckdb(con, export)                  # the views nodes and edges
+    con.sql("""SELECT n.node, count(*) AS degree
+               FROM edges JOIN nodes n ON n.index = src
+               GROUP BY ALL ORDER BY degree DESC LIMIT 10""").show()
+    write_parquet(export, "people", compression="zstd")
+```
+
+`export_projection` takes a name or a definition, and `graph`, `at`, `include_inferred`,
+`inference`, `timeout`, `max_memory_bytes` and `cancel`. Reading a table needs `pyarrow`,
+which the wheel does not install, and DuckDB is the caller's own connection. The Arrow
+buffers point into the memory that the engine wrote, so no cell is copied on the way. Each
+reader starts at the first row, and DuckDB reads a view again for each query. The export
+holds the projection's memory until it is closed, and batches that were already read stay
+valid after that. The time between two reads does not count against the timeout.
+
+`write_parquet` writes `nodes.parquet` and `edges.parquet` through pyarrow and keeps the
+schema metadata. Sparkles itself writes only the Arrow stream format. Other layouts, such as
+GraphAr or a PostgreSQL table, are made from these tables with the tools of that format.
+
+The async API has the same call, and the export it returns is read synchronously. The Rust
+library has `ds.algorithms().export(&request, &options)`, whose result writes a table with
+`write_ipc` or gives its record batches one at a time. Node.js and the JVM have no export
+call and can read the HTTP stream.
 
 ## Embeddings computed on write
 
@@ -8341,6 +8401,8 @@ reader = pa.RecordBatchReader.from_stream(ds.select(query))  # pyarrow
 duckdb.sql("SELECT class, avg(age) FROM reader GROUP BY class")   # DuckDB reads the reader
 text = pa.table(ds.select(query).arrow("ntriples"))          # every cell as N-Triples text
 ```
+
+A graph projection has [an export of its own](#projection-export).
 
 Opening the stream consumes the solutions that have not been iterated. DuckDB can open an
 object more than once, so it takes a `pyarrow` reader or table rather than the solutions.

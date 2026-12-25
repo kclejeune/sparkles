@@ -31,6 +31,15 @@ sparkles algo run --loc db pageRank --predicate http://xmlns.com/foaf/0.1/knows
 Queries invoke the same algorithm via `SERVICE algo:pageRank` and join scores with other
 patterns.
 
+## Analysis in other tools
+
+A [projection export](../USAGE.md#projection-export) writes the nodes and edges of the same
+graph as Arrow tables for DuckDB, data frame and machine learning libraries.
+
+```sh
+sparkles algo export --loc db --out people --predicate http://xmlns.com/foaf/0.1/knows
+```
+
 ## Status and limits
 
 All six Graphalytics algorithms match the two reference example graphs, with no runs on

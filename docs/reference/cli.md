@@ -215,7 +215,7 @@ A remote load prints no progress. Its server lists the load as a
 | `shex` | `validate` data or `parse` schemas. | `--loc` or `--data FILE`, `--schema FILE`, `--shex-max-imports 64`, `--shex-max-import-mb 16`. | Local lock on `--loc` only. |
 | `validation` | Manage write-time SHACL/ShEx guard. | `--loc`, `--lang shacl\|shex\|combined`, `--mode reject\|warn`, `--status`, `--off`. | Local lock. |
 | `index` | Manage `text`, `geo` and `vector` indexes. | `--loc` (all; `vector embed` local-only) or `--server --dataset` (other `vector` ops). | Write lock or HTTP task. |
-| `algo` | Run graph algorithms and manage projections (`run`, `projections`). | `--loc PATH`. | `projections list`/`get` read-only; others lock. |
+| `algo` | Run graph algorithms, export projections as Arrow files and manage named projections (`run`, `export`, `projections`). | `--loc PATH`; `export` takes `--out DIR`. | `projections list`/`get` read-only; others lock. |
 
 `sparkles ontology --iri-mode` controls IRI validation for functional-style and OWL/XML
 files (`strict` by default, reads `SPARKLES_IRI_MODE`); `--iri-mode=lenient` accepts

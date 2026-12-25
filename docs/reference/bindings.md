@@ -126,6 +126,7 @@ Type stubs live in `crates/sparkles-py/python/sparkles/_sparkles.pyi` and
 | Queries | `ds.query(q)`, `ds.select(q)`, `ds.ask(q)` | `await ds.query(q)`, `select(q)`, `ask(q)` |
 | Bounded cursors | Iterator rows (`row["name"]`, `row[0]`, `row.as_dict()`) | `async with (await ds.select_cursor(q, batch_rows=256, batch_bytes=1 << 20)) as cursor:` and `graph_cursor` |
 | [Arrow export](../USAGE.md#arrow-export) | `pl.DataFrame(ds.select(q))`, `ds.select(q).arrow("ntriples")` | The same calls on the result of `await ds.select(q)` |
+| [Projection export](../USAGE.md#projection-export) | `ds.algorithms.export_projection("people")`, then `.nodes` and `.edges` | `await ds.algorithms.export_projection("people")` |
 | Updates and transactions | `ds.update(u)`, `with ds.transaction() as tx:` | `await ds.update(u)`, `async with ds.transaction(timeout=5) as tx:` |
 | Loading and admin | `ds.load(path=...)`, `ds.dump("dump.rt.gz")` | All 26 `Dataset` handles plus `load_files`, `apply_patch`, `clone_to`, `clone_to_memory`, `backups` |
 

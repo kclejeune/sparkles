@@ -58,7 +58,7 @@ untrusted callers.
 | `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | Idle and total deadlines for request bodies and streamed responses. |
 | `--query-memory-mb N`, `--total-query-memory-mb N` | host-scaled (max `8192`, `small`: `1024`), half remaining RAM (`small`: `2048`) | Per-query budget and shared admission pool (`--query-admission-wait 2` s). |
 | `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | Disk spill mode/dir (`--spill-max-mb` quarter free, max `65536`; `--query-spill-mb 16384`). |
-| `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | Response ceilings for queries and Graph Store exports. |
+| `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | Response ceilings for queries, and for Graph Store and projection exports. |
 | `--max-rows N`, `--max-rows-produced N` | `200000000`, `0` | Max intermediate rows and optional total operator rows. |
 | `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | Body limits in MiB (`/$/auth/*` 64 KiB; `--max-decompressed-mb 65536`). |
 | `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, 25% RAM (`64..=4096`), `0` | Free-disk reserve, in-memory cap and per-dataset quota (`507`). |
