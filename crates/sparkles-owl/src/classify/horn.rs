@@ -2265,6 +2265,13 @@ pub fn defer_retries() -> bool {
     defer_mode() == DeferStates::Retry
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread polls the run's limits for [`absorb`], so that a test can stop a
+    /// run there.
+    pub(super) static ABSORB_POLLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Marks the expressions that [`HornIx::ABSORBED`] describes, as the greatest set
 /// closed under its definition, or marks none when `stop` says the run's deadline or
 /// cancellation came. The work is linear in the told subsumptions: a rejected candidate

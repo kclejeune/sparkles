@@ -1814,7 +1814,8 @@ fn seeded_alchoiq_answers_match_the_unbounded_run(part: u64) {
     // module's run settles the open classes
     let mut formed = Met::default();
     let mut formed_rooted = Met::default();
-    for seed in part * seeds / 3..(part + 1) * seeds / 3 {
+    let start = |part: u64| seeds / 3 * part + seeds % 3 * part / 3;
+    for seed in start(part)..start(part + 1) {
         let mut generator = Alchoiq::new(seed);
         let mut body = generator.body();
         if seed % 16 == 0 {

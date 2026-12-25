@@ -2,6 +2,7 @@
 //! Horn-SHIQ, the role constructs beside it and their interactions, on ontologies with
 //! the entailments and non-entailments written from the semantics.
 
+use crate::classify::horn::ABSORB_POLLS;
 use sparkles_owl::classify::{Classification, Classifier, Limits, Tier};
 use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
@@ -1195,13 +1196,25 @@ fn a_cancellation_polled_once_stops_a_horn_run_wherever_it_comes() {
         body.push_str(&format!("SubClassOf(:C{i} :D)\n"));
     }
     let ax = axioms(&body);
+    // the first poll of each call stack, and the polls inside the absorbed fillers' pass
+    let firsts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let absorbing = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let counting = |stop_at: usize| {
         let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let m = n.clone();
+        let (firsts, absorbing) = (firsts.clone(), absorbing.clone());
         let limits = Limits {
             threads: 1,
             cancelled: Some(std::sync::Arc::new(move || {
-                m.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == stop_at
+                let k = m.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if stop_at == 0 {
+                    let stack = std::backtrace::Backtrace::force_capture().to_string();
+                    firsts.lock().unwrap().entry(stack).or_insert(k);
+                    if ABSORB_POLLS.get() {
+                        absorbing.lock().unwrap().push(k);
+                    }
+                }
+                k == stop_at
             })),
             ..Limits::default()
         };
@@ -1211,12 +1224,26 @@ fn a_cancellation_polled_once_stops_a_horn_run_wherever_it_comes() {
     let out = Classifier::of(&ax).classify(&limits).unwrap();
     assert_eq!(out.stats.tier, Tier::Horn);
     let polls = n.load(std::sync::atomic::Ordering::Relaxed);
-    // The run polls about 3,500 times, mostly inside the same few loops. The test stops at
-    // each of the first and last 64 polls and at every seventh between them, and
+    let firsts: Vec<usize> = firsts.lock().unwrap().values().copied().collect();
+    // The absorbed fillers' pass returns no error, so its caller keeps the stop it saw. The
+    // pass polls once or twice in the whole run, and the test always stops there.
+    let absorbing = absorbing.lock().unwrap().clone();
+    assert!(!absorbing.is_empty(), "the pass did not poll");
+    // The run polls about 3,500 times, mostly inside the same few loops, while many places
+    // poll only once. The test stops at the first poll of each call stack and at the eight on
+    // either side, since a build without line tables merges the stacks of one function. It
+    // also stops at every seventh poll and at each of the first and last 64, and
     // SPARKLES_EVERY_STOP=1 makes it stop at every poll.
     let every = std::env::var_os("SPARKLES_EVERY_STOP").is_some();
     assert!(polls > 1000, "{polls} polls");
-    for k in (1..=polls).filter(|k| every || *k <= 64 || *k + 64 > polls || k % 7 == 0) {
+    for k in (1..=polls).filter(|k| {
+        every
+            || *k <= 64
+            || *k + 64 > polls
+            || k % 7 == 0
+            || absorbing.contains(k)
+            || firsts.iter().any(|f| f.abs_diff(*k) <= 8)
+    }) {
         let (_, limits) = counting(k);
         let r = Classifier::of(&ax).classify(&limits);
         assert!(

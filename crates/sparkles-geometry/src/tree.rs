@@ -826,12 +826,21 @@ mod tests {
         for l in 0..t.num_levels() {
             assert_eq!(t.tree().level_boxes(l), r.boxes_at_level(l).unwrap());
         }
+        // fixed values, so that both readers cannot agree on a changed layout
+        let per_level: Vec<usize> = (0..r.num_levels())
+            .map(|l| r.boxes_at_level(l).unwrap().len() / 4)
+            .collect();
+        assert_eq!(per_level, [1000, 63, 4, 1]);
+        let root = r.root();
+        assert_eq!((root.max_x(), root.max_y()), (39.5, 24.5));
+        assert_eq!(root.children().unwrap().count(), 4);
         let mut nodes = 0;
         let mut a = t.search(&[[0.0, 0.0, 1.0, 1.0]], &mut nodes);
         let mut b = r.search(0.0, 0.0, 1.0, 1.0);
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
+        assert_eq!(a.len(), 4);
         assert!(nodes > 0);
     }
 
