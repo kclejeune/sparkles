@@ -3,6 +3,10 @@
 //! explanations (`/{ds}/sparql/explain`), and unified GraphRAG community summarization
 //! (`/$/graphrag`, `sparkles graphrag`).
 
+// The proof that a request extension holding the server's state is `Send` descends through
+// a store's snapshot into its cached counts, past the default limit of 128.
+#![recursion_limit = "256"]
+
 pub mod ask;
 pub mod explain;
 pub mod graphrag;

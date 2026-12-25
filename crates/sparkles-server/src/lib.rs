@@ -4,6 +4,11 @@
 //! `infer` ≈ riot --infer, `shacl` ≈ jena `shacl validate`, `shex` ≈ jena `shex
 //! validate|parse`).
 
+// The handlers and tasks here need the proof that the server's state is `Send`, which
+// descends through a store's snapshot into its cached counts, close to or past the default
+// limit of 128.
+#![recursion_limit = "256"]
+
 mod cli;
 mod cli_docs;
 mod openapi;
