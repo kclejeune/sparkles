@@ -303,7 +303,8 @@ impl Runtime {
             return Ok(true);
         }
         for id in store.listed_branch_ids() {
-            if holds(&store.upstream_store(id)?)? {
+            let branch = store.upstream_store(id)?;
+            if holds(&branch)? {
                 return Ok(true);
             }
         }
@@ -971,7 +972,8 @@ impl Runtime {
         };
         clear(store)?;
         for id in store.listed_branch_ids() {
-            clear(&store.upstream_store(id)?)?;
+            let branch = store.upstream_store(id)?;
+            clear(&branch)?;
         }
         Ok(())
     }
