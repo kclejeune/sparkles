@@ -204,6 +204,8 @@ One process at a time can own a persistent dataset. That decides between an
 | One process owns the files | Embed Sparkles in [Rust](USAGE.md#embedding-the-library), [Python](USAGE.md#python), [Node.js](USAGE.md#javascript-and-typescript) or the [JVM](USAGE.md#jvm-apache-jena). Some Jena queries fall back to ARQ. |
 | Several processes need the same data | Let the server own the files. Connect over SPARQL HTTP or the typed [Rust](USAGE.md#rust-client), [Python](USAGE.md#python), [Java](USAGE.md#jvm-apache-jena) and [TypeScript](USAGE.md#javascript-and-typescript) HTTP clients. |
 
+Node.js dumps and query byte streams take
+[cancellation, deadlines and size limits](../js/engine/README.md#loading-and-exporting-rdf).
 Python also has an [async API](USAGE.md#async-datasets-and-cursors). Python also exports SELECT results as [typed Arrow streams](USAGE.md#arrow-export) for pyarrow, Polars and DuckDB, with native columns where they are exact and N-Triples terms otherwise. The
 [CLI](USAGE.md#load-and-query-rdf) and [Rust client](USAGE.md#graph-store-uploads-and-the-admin-api)
 stream remote loads and patches and return a receipt for each write. The Rust library, the

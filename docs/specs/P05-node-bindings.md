@@ -410,6 +410,11 @@ engine write the file and takes its format and codec from the name, as the Pytho
 package's `dump` to a path does. A quad format writes every graph, and a triple format
 writes the default graph or `fromGraph`.
 
+`maxBytes` bounds the encoded output of `dump`, `dumpToFile`, `dumpToString` and
+`queryToStream`. A stream fails before the chunk that would pass it, and `dumpToFile`
+leaves the destination as it was. The addon polls the abort flag and the deadline
+between a dump's writes.
+
 The module also exports `parse(input, options)`, which yields quads without a dataset,
 and `serialize(quads, options)`, which returns a byte stream.
 
@@ -545,8 +550,10 @@ bounded.
 
 * **Query results.** The iterator holds one decoded batch. When it is half consumed, the
   TypeScript layer asks the addon for the next one, which is decoded on the pool while
-  JavaScript reads the rest of the current batch. A consumer that stops reading leaves
-  at most one batch prepared. napi-rs's `AsyncGenerator` support could serve the same
+  JavaScript reads the rest of the current batch. Once the consumer has moved on to its
+  second batch, each later batch is requested as soon as the one before it arrives, and
+  waits in its wire form. A consumer that stops reading leaves at most one batch
+  prepared. napi-rs's `AsyncGenerator` support could serve the same
   purpose, but its documentation leaves overlapping `next()` calls to the implementer,
   and a batch interface in the TypeScript layer keeps native calls per batch rather
   than per row.
@@ -559,8 +566,9 @@ bounded.
   of the input and each chunk handed over also waits on the parser, so a parser that
   fails while the input stalls rejects the load with its own error at once.
 * **Dumps and `queryToStream`.** The returned `ReadableStream` has a `pull` callback that
-  asks the addon for the next chunk of about 64 KiB. The serializer runs on the pool and
-  stops when the stream's queue is full.
+  asks the addon for the next chunk. The chunks of a dump grow from 64 KiB to 256 KiB, and
+  those of a query stay at 64 KiB. `chunkBytes` sets the size that they grow to. The
+  serializer runs on the pool and stops when the stream's queue of two chunks is full.
 
 ThreadsafeFunctions are used only where Rust calls JavaScript on its own schedule. These
 are the `onProgress` callback of loads, compaction and index builds, and, in Phase 2, the
@@ -1594,6 +1602,48 @@ exports are 0.4% to 1.0% slower. Item 329 retains these accepted small export co
 query-control uncertainty. No export rewrite follows from this comparison. Term IDs and
 lazy term decoding already exist. The [benchmark record](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/bindings/RESULTS.md#native-term-validation)
 holds the method, limits and raw samples. Item 33 still covers the remaining binding gaps.
+
+### Read-ahead, id patterns and export controls
+
+This pass covers the code of items 33 and 329 and leaves their measurements open.
+
+A result now asks the engine for its next batch as soon as the current one arrives, from
+the caller's second batch on. The engine computes that batch while JavaScript decodes and
+reads the one before it. The result holds one raw batch, of at most `batchBytes`, in place
+of one decoded batch, and has one request in flight. A caller that stops within its first
+batch causes no third one, and every pull still checks the deadline.
+
+A batch whose text is all ASCII is decoded into strings of one byte per character. The
+text of a batch of up to 256 UTF-16 code units, such as the answer to a point lookup, is
+cut into slices without a copy, so a kept term can keep that much text alive. The encoder
+of a batch remembers the cell above each column's current one and does not search its
+dictionary for a repeat. The memory budget is still asked once for each term and query
+batch. The JavaScript term cache finds a typed literal by its datatype and then its lexical
+form, where it used to join the two into a key for every probe.
+
+`match` on a dataset in memory takes the ids of its terms from the table that `has()`
+uses. It neither copies nor looks up a term that an earlier call sent. A pattern with a
+blank node or a triple term is matched by its terms, as before.
+
+A dump joins the short pieces that a serializer writes into 32 KiB before its codec sees
+them. Its chunks reach 256 KiB, so a long dump crosses into JavaScript a quarter as often,
+and the queue and the writer hold up to 768 KiB in place of 192 KiB. The chunks of a query
+are charged to its memory budget, so they stay at 64 KiB unless `chunkBytes` asks for more.
+A larger chunk that the budget refuses falls back to 64 KiB. Each chunk is copied once into
+memory that the runtime owns, and the stream hands that memory to its consumer without the
+second copy it made before.
+
+`dump` and `dumpToFile` now stop within the serializer when the signal aborts or the
+timeout passes, including while a codec absorbs output, and the addon keeps the deadline
+itself while the event loop is busy. `maxBytes` and `chunkBytes` complete the controls of
+the byte streams. `onProgress` of a dump is still accepted and ignored.
+
+The target of 350 ms for the export of 500,000 rows has not been checked. A paired
+comparison of the two JavaScript builds over one older addon, in one process on a busy
+workstation, put the median ratio of an export of 100,000 rows at 0.78, of a full `match`
+at 0.67, of `has()` at 0.87 and of a value lookup at 0.88. Those figures leave out the
+changes to the addon and only show a direction. Items 33 and 329 keep the comparison on a
+quiet Intel host.
 
 ### Graph overview
 

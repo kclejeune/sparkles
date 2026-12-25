@@ -102,6 +102,19 @@
   `Dataset::load_sources_with_control` to the Rust API. Code that builds `WriteOptions` with
   every field named must set the new field.
 
+### Export controls and lookups in the bindings
+
+- `dump`, `dumpToFile` and `queryToStream` in Node take `maxBytes`, which fails a longer
+  output with `BudgetExceededError`. `dump` and `queryToStream` take `chunkBytes`, the size
+  that their chunks grow to. An aborted or timed-out dump now stops inside the serializer.
+- The chunks of `dump` in Node grow to 256 KiB, where they were 64 KiB. A dump stream can
+  hold up to 768 KiB in the engine in place of 192 KiB.
+- A Node result asks for its next batch as soon as the current one arrives, from the
+  caller's second batch on.
+- `match` in Node, `quads_for_pattern` in Python and `find` and `contains` on the JVM look
+  common terms up without copying them, on a dataset in memory in Node and Python.
+- Added `quads_by_ids` and `contains_by_ids` to `sparkles::embed` for patterns of term ids.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node
