@@ -2402,16 +2402,20 @@
 
   /** Named graphs of the dataset (schema graph selector). */
   let namedGraphs = $state<string[]>([]);
+  const starterRuns = new Generation();
   async function loadStarters(name: string) {
+    // the page stays mounted across datasets, so the graphs and a late answer may be of the
+    // one before, or of an earlier visit to this one
+    const run = starterRuns.bump();
+    namedGraphs = [];
     try {
       const s = await api.datasetStats(name);
-      // the page stays mounted across datasets, so a late answer may be of the one before
-      if (name !== ds) return;
+      if (!starterRuns.isCurrent(run)) return;
       namedGraphs = s.graphs
         .map((g) => g.name)
         .filter((g): g is string => !!g && g !== INFERRED_GRAPH);
     } catch {
-      if (name === ds) namedGraphs = [];
+      // the selector still offers the default graph and the union
     }
   }
 

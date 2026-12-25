@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 import { choosePathEnd, pathsPanel } from '../helpers/explore';
 import { selectDataset } from '../helpers/query';
 import { follow, hold, offline } from '../helpers/held';
+import { ontologyUrl } from '../helpers/workbench';
 
 test.describe.configure({ timeout: 60_000 });
 
@@ -199,6 +200,68 @@ test('the schema graph selector keeps the graphs of the dataset shown', async ({
   await late.release();
   await expect(select.locator('option', { hasText: 'graph-of-org' })).toHaveCount(1);
   await expect(select.locator('option', { hasText: 'graph-of-foaf' })).toHaveCount(0);
+});
+
+test('the schema graph selector drops an answer of an earlier visit to its dataset', async ({
+  page,
+}) => {
+  await selectDataset(page, 'foaf');
+  const stats = (graph: string) => (r: import('@playwright/test').Route) =>
+    r.fulfill({ json: { graphs: [{ name: graph, count: 1 }] } });
+  const options = page.getByRole('combobox', { name: 'Graph', exact: true }).locator('option');
+  await page.route(/\/stats\/foaf(\?|$)/, stats('urn:graph-now'));
+  const early = await hold(page, /\/stats\/foaf(\?|$)/, stats('urn:graph-before'));
+  await page.goto('/ui/explore?ds=foaf&tab=schema');
+  await early.asked;
+  await page.route(/\/stats\/org(\?|$)/, stats('urn:graph-of-org'));
+  await follow(page, '/ui/explore?ds=org&tab=schema');
+  await expect(options.filter({ hasText: 'graph-of-org' })).toHaveCount(1);
+  // the graphs of the dataset before go at once, not with the next answer
+  const next = await hold(page, /\/stats\/foaf(\?|$)/, stats('urn:graph-now'));
+  await follow(page, '/ui/explore?ds=foaf&tab=schema');
+  await next.asked;
+  await expect(options.filter({ hasText: 'graph-of-org' })).toHaveCount(0);
+  await next.release();
+  await expect(options.filter({ hasText: 'graph-now' })).toHaveCount(1);
+  await early.release();
+  await expect(options.filter({ hasText: 'graph-now' })).toHaveCount(1);
+  await expect(options.filter({ hasText: 'graph-before' })).toHaveCount(0);
+});
+
+test('the watch button does not act on the watches of the entity before', async ({
+  page,
+  request,
+}) => {
+  expect((await request.delete('/$/watches')).status()).toBe(204);
+  const made = await request.post('/$/watches', {
+    data: { dataset: 'uni', branch: 'main', entity: `${UNI}Professor`, scope: 'entity' },
+  });
+  expect(made.ok(), await made.text()).toBe(true);
+  try {
+    await page.goto(ontologyUrl({ ds: 'uni', iri: `${UNI}Professor` }));
+    await expect(page.getByRole('button', { name: 'Watching', exact: true })).toBeVisible({
+      timeout: 30_000,
+    });
+    const late = await hold(
+      page,
+      (u) => u.pathname === '/$/watches' && u.search.includes('Student'),
+      (r) => r.fallback(),
+    );
+    await follow(page, ontologyUrl({ ds: 'uni', iri: `${UNI}Student` }));
+    await late.asked;
+    const button = page.getByRole('button', { name: 'Watch', exact: true });
+    await expect(button).not.toHaveAttribute('aria-pressed');
+    await button.click();
+    const dialog = page.getByRole('dialog', { name: 'Watch this entity' });
+    await expect(dialog).toContainText(`${UNI}Student`);
+    await expect(dialog.getByRole('button', { name: 'Stop watching' })).toHaveCount(0);
+    const watch = dialog.getByRole('button', { name: 'Watch', exact: true });
+    await expect(watch).toBeDisabled();
+    await late.release();
+    await expect(watch).toBeEnabled();
+  } finally {
+    await request.delete('/$/watches');
+  }
 });
 
 test('a label search does not list its hits under an IRI pasted after it', async ({ page }) => {

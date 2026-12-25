@@ -119,6 +119,7 @@
   } from '$lib/browse';
   import type { EntitySearchKind } from '$lib/entity-search';
   import { WELL_KNOWN } from '$lib/rdf';
+  import { Generation } from '$lib/supersede';
   import Icon from '$components/Icon.svelte';
   import DownloadButtons from '$components/browse/DownloadButtons.svelte';
   import EntitySearchList from '$lib/browse/EntitySearchList.svelte';
@@ -194,6 +195,11 @@
   let treeError = $state<string | null>(null);
   /** The signal of the entity's reads, which a retry of one of them shares. */
   let termSignal: AbortSignal | undefined;
+  /** The reads of the hierarchy: the entity's own, a retry's and the one after a commit. */
+  const treeRuns = new Generation();
+  /** The reads after a commit, and how many of them the page shows. */
+  const refreshes = new Generation();
+  let refreshed = 0;
   let piece = $state<GraphPiece | null>(null);
   /** The header of the graph's ontology or scheme, for the breadcrumbs and the infobox. */
   let termHead = $state<{ head: OntologyHead; scheme: boolean } | null>(null);
@@ -232,14 +238,18 @@
     signal: AbortSignal,
     keepForms = false,
   ) {
-    if (!keepForms) term = null;
+    const before = refreshed;
     // Invalidate expansions as soon as a new read starts, including language refreshes.
     graphEpoch++;
     termError = null;
-    tree = null;
-    treeError = null;
-    piece = null;
-    reuse = { checked: [], found: [], loading: false };
+    // a refresh of the same entity keeps what it shows until the answers replace it
+    if (!keepForms) {
+      term = null;
+      tree = null;
+      treeError = null;
+      piece = null;
+      reuse = { checked: [], found: [], loading: false };
+    }
     let got: TermPage;
     try {
       got = await fetchTerm(t, s, i, {}, signal);
@@ -247,6 +257,9 @@
       if (signal.aborted) return;
       if (keepForms && term) {
         toasts.error('Could not refresh the entity names', e);
+        // the refresh gave up the reads of the entity that were still in flight
+        if (treeKind && !tree && !treeError) void loadTree(t, s, treeKind, i, signal);
+        if (reuse.loading || !reuse.checked.length) void loadReuse(i, signal);
         return;
       }
       termError = {
@@ -256,11 +269,13 @@
       return;
     }
     if (signal.aborted) return;
+    // an answer asked for before a commit does not replace the one read after it
+    if (keepForms && term && refreshed !== before) got = term;
     term = got;
     termTarget = t;
     piece = neighbourhood(got, prefixes);
     const kind = treeKindOf(got.kinds);
-    treeKind = kind;
+    setTreeKind(kind);
     if (kind) void loadTree(t, s, kind, i, signal);
     ontologyHead(t, s, langs, signal).then(
       (h) => {
@@ -274,7 +289,20 @@
     void loadReuse(i, signal);
   }
 
-  /** Read the hierarchy around the entity, for its card and the graph view. */
+  /** The hierarchy of another kind of entity does not stay while the new one is read. */
+  function setTreeKind(kind: TreeKind | null) {
+    if (kind !== treeKind) {
+      treeRuns.bump();
+      tree = null;
+      treeError = null;
+    }
+    treeKind = kind;
+  }
+
+  /**
+   * Read the hierarchy around the entity, for its card and the graph view. The newest read
+   * wins, and the hierarchy shown stays until it answers or if it fails.
+   */
   async function loadTree(
     t: string,
     s: BrowseSelection,
@@ -282,14 +310,18 @@
     i: string,
     signal?: AbortSignal,
   ) {
+    const run = treeRuns.bump();
+    const owns = () => !signal?.aborted && treeRuns.isCurrent(run);
     treeError = null;
     try {
       const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 }, signal);
-      if (signal?.aborted) return;
+      if (!owns()) return;
       tree = h;
       if (piece) piece = mergePieces(piece, lineagePiece(h));
     } catch (e) {
-      if (!signal?.aborted) treeError = api.errorMessage(e);
+      if (!owns()) return;
+      treeError = api.errorMessage(e);
+      if (tree && piece) piece = mergePieces(piece, lineagePiece(tree));
     }
   }
 
@@ -877,22 +909,21 @@
     const s = sel;
     const i = iri;
     if (!t || !i) return;
+    // another entity or label language aborts it, and its own read starts after the commit
+    const signal = termSignal;
+    const run = refreshes.bump();
+    const owns = () => !signal?.aborted && refreshes.isCurrent(run);
     try {
-      const got = await fetchTerm(t, s, i);
-      if (t !== target || i !== iri || s.graph !== graph || s.at !== at) return;
+      const got = await fetchTerm(t, s, i, {}, signal);
+      if (!owns()) return;
       term = got;
       termTarget = t;
+      refreshed++;
       const kind = treeKindOf(got.kinds);
-      treeKind = kind;
-      if (kind) {
-        const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 });
-        if (t === target && i === iri && s.graph === graph && s.at === at) {
-          tree = h;
-          treeError = null;
-        }
-      }
+      setTreeKind(kind);
+      if (kind) await loadTree(t, s, kind, i, signal);
     } catch (e) {
-      toasts.error('Could not read the entity again', e);
+      if (owns()) toasts.error('Could not read the entity again', e);
     }
   }
 
@@ -2250,33 +2281,36 @@
                       pins={inferredPins}
                       onopen={(i) => void goto(hrefOf(i))}
                     />
-                  {:else if tree}
-                    <LineageTree
-                      {langs}
-                      {prefixes}
-                      {target}
-                      {sel}
-                      kind={treeKind}
-                      iri={term.iri}
-                      {title}
-                      answer={tree}
-                      href={(i) => hrefOf(i)}
-                    />
-                  {:else if treeError}
-                    <p class="error-box" role="alert">
-                      <strong>Could not read the hierarchy.</strong>
-                      {treeError}
-                      <button
-                        class="btn sm"
-                        type="button"
-                        onclick={() => {
-                          if (treeKind && iri)
-                            void loadTree(target, sel, treeKind, iri, termSignal);
-                        }}>Retry</button
-                      >
-                    </p>
                   {:else}
-                    <p class="faint">Loading…</p>
+                    {#if treeError}
+                      <p class="error-box" role="alert">
+                        <strong>Could not read the hierarchy.</strong>
+                        {treeError}
+                        <button
+                          class="btn sm"
+                          type="button"
+                          onclick={() => {
+                            if (treeKind && iri)
+                              void loadTree(target, sel, treeKind, iri, termSignal);
+                          }}>Retry</button
+                        >
+                      </p>
+                    {/if}
+                    {#if tree}
+                      <LineageTree
+                        {langs}
+                        {prefixes}
+                        {target}
+                        {sel}
+                        kind={treeKind}
+                        iri={term.iri}
+                        {title}
+                        answer={tree}
+                        href={(i) => hrefOf(i)}
+                      />
+                    {:else if !treeError}
+                      <p class="faint">Loading…</p>
+                    {/if}
                   {/if}
                 </div>
               {/if}

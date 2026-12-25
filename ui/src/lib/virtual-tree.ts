@@ -69,9 +69,9 @@ export function sortByName(ids: readonly string[], name: (id: string) => string)
 
 /**
  * The rows a tree shows, depth first: each root, then the children of every open node,
- * with a more-row after a level that holds fewer children than its node has, or in place of a
- * level that could not be read. A node does
- * not appear below itself, and with a filter only the nodes it keeps are listed.
+ * with a more-row after a level that holds fewer children than its node has or that could not
+ * be read, below the children known without that read. A node does not appear below itself,
+ * and with a filter only the nodes it keeps are listed.
  */
 export function flattenTree(input: FlattenInput): TreeRow[] {
   const { children, name, open, keep, more, clipped, failed } = input;
@@ -95,16 +95,19 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
     const prefix = parent < 0 ? '' : `${rows[parent].key}\u0001`;
     if (frame.index === shown.length) {
       const clip = !keep ? (clipped?.(of) ?? null) : null;
-      if (clip && clip.shown < clip.total) {
+      const clippedLevel = !!clip && clip.shown < clip.total;
+      // the level may show children that a selection's path supplied, whose own read failed
+      const error = !keep ? (failed?.(of) ?? null) : null;
+      if (clippedLevel || error) {
         rows.push({
           kind: 'more',
           key: `${prefix}\u0002more`,
           of,
           depth,
           parent,
-          shown: clip.shown,
-          total: clip.total,
-          error: failed?.(of) ?? null,
+          shown: clippedLevel ? clip.shown : 0,
+          total: clippedLevel ? clip.total : 0,
+          error,
         });
       }
       if (of !== null) onPath.delete(of);

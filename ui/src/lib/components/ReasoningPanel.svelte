@@ -6,6 +6,7 @@
   import { fmtInt, fmtRelative } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
   import { poll, type PollRetry } from '$lib/poll';
+  import { Generation } from '$lib/supersede';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import { validImportLimit } from '$lib/reasoning-ux';
   import InferenceSettings from './InferenceSettings.svelte';
@@ -51,12 +52,25 @@
   /** Why the last read failed, while the status read before it stays shown. */
   let statusError = $state<string | null>(null);
   let now = $state(Date.now());
+  /** Every read and write of the status, so that only the newest one sets it. */
+  const statusRuns = new Generation();
+  let statusOf = '';
 
   async function loadStatus(retry?: PollRetry) {
+    const run = statusRuns.bump();
+    if (statusOf !== target) {
+      // the last status stays through a failed read, but not that of another dataset or branch
+      statusOf = target;
+      status = null;
+      statusError = null;
+    }
     try {
-      status = await api.reasonStatus(target, retry);
+      const read = await api.reasonStatus(target, retry);
+      if (!statusRuns.isCurrent(run)) return;
+      status = read;
       statusError = null;
     } catch (e) {
+      if (!statusRuns.isCurrent(run)) return;
       // older servers have no status route: fall back to the dataset info
       const missing = api.routeMissing(e);
       if (missing) status = null;
@@ -67,12 +81,16 @@
   let savingAuto = $state(false);
   /** Turn the dataset's own automatic re-runs on or off, or (null) follow the server. */
   async function setAuto(enabled: boolean | null) {
+    const t = target;
     savingAuto = true;
     try {
-      status =
-        enabled == null
-          ? await api.clearAutoReasoning(target)
-          : await api.setAutoReasoning(target, enabled);
+      const saved =
+        enabled == null ? await api.clearAutoReasoning(t) : await api.setAutoReasoning(t, enabled);
+      if (t !== target) return;
+      // a read still in flight may have seen the setting before this write
+      statusRuns.bump();
+      status = saved;
+      statusError = null;
     } catch (e) {
       toasts.error('Could not change automatic re-runs', e);
     } finally {

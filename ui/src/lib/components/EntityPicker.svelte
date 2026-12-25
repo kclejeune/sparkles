@@ -81,13 +81,14 @@
       })),
   ]);
 
-  /** Give up the search waiting or in flight, whose text is no longer the one typed. */
+  /** Give up the search waiting or in flight and its hits, whose text is no longer the one typed. */
   function stopSearch() {
     clearTimeout(timer);
     ctl?.abort();
     ctl = undefined;
     searching = false;
     err = null;
+    hits = [];
   }
 
   function onInput() {
@@ -96,10 +97,7 @@
     open = true;
     active = 0;
     const q = text.trim();
-    if (q.length < 2 || direct) {
-      hits = [];
-      return;
-    }
+    if (q.length < 2 || direct) return;
     searching = true;
     timer = setTimeout(async () => {
       const c = (ctl = new AbortController());
@@ -118,7 +116,6 @@
     stopSearch();
     value = { term: o.term, label: o.label };
     text = '';
-    hits = [];
     open = false;
     onpicked?.();
   }

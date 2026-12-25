@@ -24,6 +24,8 @@ export type IndividualQuery = {
   limit?: number;
 };
 export type IndividualReader = (q: IndividualQuery, signal: AbortSignal) => Promise<IndividualPage>;
+/** The key in `errors` of a failed `reveal`, which no level can have. */
+const REVEAL = '@reveal';
 type ReadControl = { signal?: AbortSignal; read?: IndividualReader };
 
 export class IndividualTree {
@@ -31,7 +33,8 @@ export class IndividualTree {
   counts = $state<Record<string, number>>({});
   types = $state<Record<string, string[]>>({});
   loading = $state(false);
-  error = $state<string | null>(null);
+  /** Why the last read of a level failed, by its key, until a read of that level succeeds. */
+  errors = $state<Record<string, string>>({});
   #next = new Map<string, string | null>();
   #pending = new Map<string, { promise: Promise<void>; signal: AbortSignal }>();
   #ctl = new AbortController();
@@ -42,6 +45,18 @@ export class IndividualTree {
     private read: IndividualReader,
     private onnames: (nodes: Name[]) => void = () => {},
   ) {}
+
+  /** Every failure that still stands, or null. */
+  get error(): string | null {
+    return [...new Set(Object.values(this.errors))].join(' ') || null;
+  }
+
+  #settle(key: string, failure: unknown = null) {
+    const { [key]: was, ...rest } = this.errors;
+    if (failure != null)
+      this.errors = { ...rest, [key]: (failure as Error).message ?? String(failure) };
+    else if (was !== undefined) this.errors = rest;
+  }
 
   get commit() {
     return this.#commit;
@@ -74,7 +89,7 @@ export class IndividualTree {
     this.counts = {};
     this.types = {};
     this.loading = false;
-    this.error = null;
+    this.errors = {};
   }
 
   reset(open: Iterable<string> = []) {
@@ -149,11 +164,10 @@ export class IndividualTree {
         if (g.total != null) counts[groupKey(g.type?.iri ?? null)] = g.total;
       this.counts = counts;
       this.#next.set(key, page.next);
-      this.error = null;
+      this.#settle(key);
     })()
       .catch((e: unknown) => {
-        if (gen === this.#generation && !signal.aborted)
-          this.error = (e as Error).message ?? String(e);
+        if (gen === this.#generation && !signal.aborted) this.#settle(key, e);
       })
       .finally(() => {
         if (gen !== this.#generation) return;
@@ -171,6 +185,7 @@ export class IndividualTree {
     const signal = control.signal
       ? AbortSignal.any([this.#ctl.signal, control.signal])
       : this.#ctl.signal;
+    this.#settle(REVEAL);
     await this.load(null);
     if (gen !== this.#generation || signal.aborted || this.#commit == null) return [];
     try {
@@ -195,7 +210,7 @@ export class IndividualTree {
       this.levels = levels;
       return groups;
     } catch (e) {
-      if (gen === this.#generation && !signal.aborted) this.error = (e as Error).message;
+      if (gen === this.#generation && !signal.aborted) this.#settle(REVEAL, e);
       return [];
     }
   }

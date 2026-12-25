@@ -112,6 +112,31 @@ describe('paged Individuals tab', () => {
     expect(t.error).toBeNull();
   });
 
+  it('keeps the failure of a group while another group is read', async () => {
+    let down = true;
+    const t = new IndividualTree(async (q) => {
+      if (!q.type)
+        return answer({
+          groups: [
+            { type: name(A), total: 1 },
+            { type: name(B), total: 1 },
+          ],
+          total: 2,
+        });
+      if (q.type === A && down) throw new Error('offline');
+      return answer({ individuals: [member('http://example.org/one')], total: 1 });
+    });
+    await t.load(null);
+    await t.load(key);
+    await t.load(groupKey(B));
+    expect(t.children(groupKey(B))).toHaveLength(1);
+    expect(t.error).toBe('offline');
+    expect(Object.keys(t.errors)).toEqual([key]);
+    down = false;
+    await t.load(key);
+    expect(t.error).toBeNull();
+  });
+
   it('aborts resets and drops stale rows, labels, errors and pending cleanup', async () => {
     let resolve!: (p: IndividualPage) => void;
     let oldSignal!: AbortSignal;

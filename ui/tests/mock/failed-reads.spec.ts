@@ -2,7 +2,8 @@
 // list, an endless "Loading…" or the look of a server without the feature.
 
 import { expect, test, type Page } from '@playwright/test';
-import { offline } from '../helpers/held';
+import { pathsPanel } from '../helpers/explore';
+import { hold, offline } from '../helpers/held';
 import { classesTree, ontologyUrl, openEntityHistory } from '../helpers/workbench';
 
 test.describe.configure({ timeout: 90_000 });
@@ -11,7 +12,7 @@ const UNI = 'http://example.org/uni#';
 const term = (name: string) => `/ui/browse?ds=uni&iri=${encodeURIComponent(UNI + name)}`;
 
 /** Fail the requests that match `url` until the returned switch is turned off. */
-async function failing(page: Page, url: string | RegExp) {
+async function failing(page: Page, url: string | RegExp | ((url: URL) => boolean)) {
   const state = { on: true, asked: 0 };
   await page.route(url, (route) => {
     if (!state.on) return route.fallback();
@@ -19,6 +20,14 @@ async function failing(page: Page, url: string | RegExp) {
     return offline(route);
   });
   return state;
+}
+
+/** Set the order of the label languages, which reads the entity's names again. */
+async function languages(page: Page, order: string) {
+  await page.getByRole('button', { name: 'Rendering preferences', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Rendering preferences' });
+  await dialog.getByRole('textbox', { name: 'Language order' }).fill(order);
+  await dialog.getByRole('button', { name: 'Apply', exact: true }).click();
 }
 
 test('the Hierarchy card says that its read failed and reads again', async ({ page }) => {
@@ -207,29 +216,32 @@ test('the memory settings report a failed maintenance read and hide a missing on
   await expect(alert).toHaveCount(0);
 });
 
-test('a failed reasoning status keeps the last one and is read again', async ({ page }) => {
-  let down = false;
-  const status = {
-    profile: 'rdfs',
-    stale: true,
-    commitsSince: 1,
-    commit: 1,
-    head: 2,
-    staleReason: null,
-    warnings: [],
-    auto: {
-      enabled: true,
-      source: 'dataset',
-      debounceSeconds: 5,
-      scheduledAt: new Date(Date.now() + 600_000).toISOString(),
-    },
-  };
+/** A planned automatic run: the panel polls a status like this one while it is on screen. */
+const planned = {
+  profile: 'rdfs',
+  stale: true,
+  commitsSince: 1,
+  commit: 1,
+  head: 2,
+  staleReason: null,
+  warnings: [],
+  auto: {
+    enabled: true,
+    source: 'dataset',
+    debounceSeconds: 5,
+    scheduledAt: new Date(Date.now() + 600_000).toISOString(),
+  },
+};
+
+/** Open the Reasoning panel of `org` with a planned run, polled until `state.down`. */
+async function reasoningPanel(page: Page) {
+  const state = { down: false };
   await page.route('**/$/reason/org', (route) =>
     route.request().method() !== 'GET'
       ? route.fallback()
-      : down
+      : state.down
         ? offline(route)
-        : route.fulfill({ json: status }),
+        : route.fulfill({ json: planned }),
   );
   // the panel follows a status only once inferences were materialized
   await page.route('**/$/datasets', async (route) => {
@@ -244,16 +256,114 @@ test('a failed reasoning status keeps the last one and is read again', async ({ 
   const panel = page.locator('section').filter({
     has: page.getByRole('heading', { name: 'Reasoning', exact: true }),
   });
-  await expect(panel).toContainText('next run in');
+  await expect(panel).toContainText('next run in', { timeout: 30_000 });
   // the panel is polled only while it is on screen; the page may still be rendering it anew
   await expect(async () => {
     await panel.scrollIntoViewIfNeeded({ timeout: 1000 });
     await expect(panel).toBeInViewport({ timeout: 1000 });
   }).toPass();
-  down = true;
+  return { panel, state };
+}
+
+test('a failed reasoning status keeps the last one and is read again', async ({ page }) => {
+  const { panel, state } = await reasoningPanel(page);
+  state.down = true;
   await expect(panel.getByRole('alert')).toContainText('offline', { timeout: 15_000 });
   await expect(panel).toContainText('next run in');
   // the poller goes on by itself
-  down = false;
+  state.down = false;
   await expect(panel.getByRole('alert')).toHaveCount(0, { timeout: 20_000 });
+});
+
+test('a late poll does not replace the reasoning status of a retry', async ({ page }) => {
+  const { panel, state } = await reasoningPanel(page);
+  state.down = true;
+  const retry = panel.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeVisible({ timeout: 15_000 });
+  const late = await hold(page, '**/$/reason/org', (r) =>
+    r.fulfill({
+      json: { ...planned, auto: { ...planned.auto, enabled: false, scheduledAt: null } },
+    }),
+  );
+  await late.asked;
+  state.down = false;
+  await retry.click();
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  await late.release();
+  await expect(panel).toContainText('next run in');
+});
+
+test('a failed refresh of the names leaves the Hierarchy card as it was', async ({ page }) => {
+  await page.goto(term('Professor'));
+  const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
+  await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible({ timeout: 30_000 });
+  await failing(page, /\/\$\/ontology\/uni\/term\?/);
+  await languages(page, 'fr, en');
+  await expect(
+    page.locator('.toast').filter({ hasText: 'Could not refresh the entity names' }),
+  ).toBeVisible();
+  await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible();
+  await expect(card).not.toContainText('Loading…');
+});
+
+test('a failed refresh of the names reads the hierarchy it interrupted', async ({ page }) => {
+  const late = await hold(page, '**/$/ontology/uni/hierarchy?*', (r) => r.fallback());
+  await page.goto(term('Professor'));
+  await late.asked;
+  await failing(page, /\/\$\/ontology\/uni\/term\?/);
+  await languages(page, 'fr, en');
+  const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
+  await expect(card.getByRole('list', { name: 'Lineage' })).toBeVisible();
+  await late.release();
+});
+
+test('a retry of the hierarchy does not replace the one read after a commit', async ({
+  page,
+  request,
+}) => {
+  const branch = 'retry-hierarchy';
+  const made = await request.post('/$/branches/uni', { data: { name: branch } });
+  expect(made.status()).toBe(201);
+  try {
+    const read = await failing(page, /\/ontology\/uni[^/]*\/hierarchy\?/);
+    await page.goto(`${term('Professor')}&branch=${branch}&edit=1`);
+    const card = page.getByRole('complementary', { name: 'Hierarchy', exact: true });
+    const retry = card.getByRole('button', { name: 'Retry' });
+    await expect(retry).toBeVisible({ timeout: 30_000 });
+    read.on = false;
+    const late = await hold(page, /\/ontology\/uni[^/]*\/hierarchy\?/, async (route) => {
+      const res = await route.fetch();
+      const h = await res.json();
+      h.children = [{ ...h.node, iri: `${UNI}BeforeCommit` }];
+      h.total = 1;
+      await route.fulfill({ response: res, json: h });
+    });
+    await retry.click();
+    await late.asked;
+    const written = await request.post(`/uni@${branch}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `INSERT DATA { <${UNI}Emeritus> a <http://www.w3.org/2002/07/owl#Class> ; <http://www.w3.org/2000/01/rdf-schema#subClassOf> <${UNI}Professor> }`,
+    });
+    expect(written.ok()).toBe(true);
+    await expect(card.locator('a[href*="Emeritus"]')).toBeVisible({ timeout: 30_000 });
+    await late.release();
+    await expect(card.locator('a[href*="Emeritus"]')).toBeVisible();
+    await expect(card.locator('a[href*="BeforeCommit"]')).toHaveCount(0);
+  } finally {
+    await request.delete(`/$/branches/uni/${branch}?force=true`);
+  }
+});
+
+test('a label search that fails does not offer the hits of the one before', async ({ page }) => {
+  await page.goto('/ui/explore?ds=foaf');
+  await expect(page.getByPlaceholder('Find a resource in foaf by label or IRI')).toBeEnabled();
+  await page.keyboard.press('Shift+P');
+  const from = pathsPanel(page).getByRole('combobox', { name: 'From' });
+  await from.fill('Ada');
+  const options = pathsPanel(page).getByRole('listbox').getByRole('option');
+  await expect(options.first()).toContainText('Ada');
+  await failing(page, (u) => u.pathname.startsWith('/foaf/'));
+  await from.fill('Adam');
+  await expect(pathsPanel(page).getByRole('listbox')).toContainText('offline');
+  await expect(options).toHaveCount(0);
 });

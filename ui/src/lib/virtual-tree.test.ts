@@ -145,6 +145,29 @@ describe('flattenTree', () => {
     ]);
   });
 
+  test('a failed level says so below the children that a selection supplied', () => {
+    const input = {
+      roots: ['a', 'b'],
+      ...treeOf({ a: ['chosen'] }),
+      open: (id: string) => id === 'a',
+      more: (id: string) => id === 'a',
+      failed: (p: string | null) => (p === 'a' || p === null ? 'offline' : null),
+    };
+    const rows = flattenTree(input);
+    expect(rows.map((r) => (r.kind === 'node' ? r.id : `${r.of}: ${r.error}`))).toEqual([
+      'a',
+      'chosen',
+      'a: offline',
+      'b',
+      'null: offline',
+    ]);
+    expect(rows[2]).toMatchObject({ depth: 1, parent: 0, shown: 0, total: 0 });
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+    // a filter reads its own tree, which the levels' failures do not concern
+    const keep = new Set(['a', 'chosen']);
+    expect(flattenTree({ ...input, keep }).every((r) => r.kind === 'node')).toBe(true);
+  });
+
   test('a next page that failed to read says why on the more-row', () => {
     const rows = flattenTree({
       roots: ['a'],
