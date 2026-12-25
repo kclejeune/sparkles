@@ -15,7 +15,7 @@ use super::errors::ToolError;
 use super::render::{Prefixes, Terms};
 use super::tools::{Tools, dataset_prefixes, parse};
 use crate::auth::{Endpoint, Level, Principal};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use spargebra::{GraphUpdateOperation, SparqlParser};
 use sparkles::commit::CommitKind;
@@ -116,6 +116,25 @@ struct UpdateArgs {
     patch: Option<String>,
 }
 
+/// The branch that an update of a caller is written to. Commit numbers repeat across
+/// branches, so a head alone does not say which branch it was read on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WriteTarget {
+    pub(super) branch: String,
+    /// the id of the branch, or `None` for a review branch that the update creates
+    pub(super) id: Option<String>,
+}
+
+impl WriteTarget {
+    pub(super) fn existing(branch: &str, id: uuid::Uuid) -> Self {
+        WriteTarget {
+            branch: branch.to_string(),
+            id: Some(id.to_string()),
+        }
+    }
+}
+
 /// Check that `head` is still commit `expected`, returning `PreconditionFailed` otherwise.
 pub(super) fn check_if_head(head: &Snapshot, expected: u64) -> sparkles::Result<()> {
     if head.commit == expected {
@@ -178,6 +197,17 @@ fn classify(u: &str, prefixes: &[(String, String)]) -> Parsed {
 
 impl Tools<'_> {
     pub(super) fn sparql_update(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        self.update_on(args, None)
+    }
+
+    /// [`Tools::sparql_update`]. With `expected`, the update is written only when it goes
+    /// to that branch, and is `precondition-failed` when the review policy or the branch
+    /// changed meanwhile. The result then has the branch as `target`.
+    pub(super) fn update_on(
+        &self,
+        args: Map<String, Value>,
+        expected: Option<&WriteTarget>,
+    ) -> Result<Outcome, ToolError> {
         let a: UpdateArgs = parse(args)?;
         let (text, is_patch) = match (&a.update, &a.patch) {
             (Some(u), None) => (u.as_str(), false),
@@ -226,6 +256,23 @@ impl Tools<'_> {
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = auth_tools.ctx(&names, timeout.as_secs_f64());
+        let target_branch = plan
+            .as_ref()
+            .map(|p| p.branch.as_str())
+            .or(p.branch.as_deref())
+            .unwrap_or(sparkles::branch::MAIN);
+        let moved = |e: &WriteTarget| {
+            ctx.engine(sparkles::Error::PreconditionFailed(format!(
+                "the update goes to branch {target_branch}, which is not the branch {} that was read",
+                e.branch
+            )))
+        };
+        // before a review branch is created
+        if let Some(e) = expected
+            && e.branch != target_branch
+        {
+            return Err(moved(e));
+        }
         let pv: Vec<(String, String)> = prefix_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -370,6 +417,13 @@ impl Tools<'_> {
         } else {
             main_ds.clone()
         };
+        if let Some(e) = expected {
+            let created = plan.is_some() && (queue_binding.is_none() || cleanup_guard.is_some());
+            let id = (!created).then(|| target_ds.store.branch_id().to_string());
+            if e.id != id {
+                return Err(moved(e));
+            }
+        }
         opts.write = sparkles::guard::WriteOptions {
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
@@ -468,6 +522,12 @@ impl Tools<'_> {
             out["notice"] = json!(plan.notice_commit);
             out["reviewRequired"] = json!(true);
             out["reviewBranch"] = json!(plan.branch);
+        }
+        if expected.is_some() {
+            out["target"] = json!(WriteTarget::existing(
+                target_branch,
+                target_ds.store.branch_id()
+            ));
         }
         Ok(Outcome::Structured(out))
     }

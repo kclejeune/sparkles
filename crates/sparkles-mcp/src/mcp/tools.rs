@@ -152,6 +152,7 @@ pub const RECALL_PREFLIGHT: &str = "recall:preflight";
 const INBOX_TOOLS: &[&str] = &[
     "assert_facts",
     "sparql_update",
+    "memory_retention_delete",
     "merge_branch",
     "delete_branch",
     "memory_promote",
@@ -251,6 +252,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         // the maintenance tasks of C18 Phase 5, never offered as tools
         "memory_consolidation_scan" => t.memory_consolidation_scan(args),
         "memory_retention_scan" => t.memory_retention_scan(args),
+        "memory_retention_delete" => t.memory_retention_delete(args),
         // a stored query of a dataset (`<dataset>__<query>`)
         name if super::services::NAMES.contains(&name) => t.service(name, args),
         name => t.stored_query(name, args),

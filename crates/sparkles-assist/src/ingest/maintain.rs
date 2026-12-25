@@ -548,10 +548,11 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let n = delete.len();
-    // the graphs left to delete, all judged at the commit `head`, which each deletion
-    // moves on
+    // the graphs left to delete, all judged at the commit `head` of the branch `target`,
+    // which each deletion moves on
     let mut left: VecDeque<String> = delete.iter().cloned().collect();
     let mut head = scan["head"].clone();
+    let mut target = scan["target"].clone();
     let mut attempt = 0;
     while let Some(g) = left.front().cloned() {
         r.check()?;
@@ -568,10 +569,12 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
             "update": format!("DROP SILENT GRAPH <{g}>"),
             "message": format!("Retention: delete the session graph <{g}>, older than {after}"),
             "ifHead": head,
+            "target": target,
         });
-        let e = match r.tool("sparql_update", u, None) {
+        let e = match r.tool("memory_retention_delete", u, None) {
             Ok(v) => {
                 head = v["commit"].clone();
+                target = v["target"].clone();
                 deleted.push(json!({ "graph": g, "commit": v["commit"] }));
                 left.pop_front();
                 attempt = 0;
@@ -579,8 +582,8 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
             }
             Err(e) => e,
         };
-        // another write moved the head: every graph that is left is judged again, since
-        // that write may have changed any of them
+        // another write moved the head, or the review policy changed the branch: every
+        // graph that is left is judged again, since any of them may differ there
         let e = if &*e.code == "precondition-failed" && attempt < DELETE_ATTEMPTS {
             let again = r.tool(
                 "memory_retention_scan",
@@ -590,6 +593,7 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
             match again {
                 Ok(scan) => {
                     head = scan["head"].clone();
+                    target = scan["target"].clone();
                     left.retain(|g| {
                         let Some(why) = kept(&scan, g) else {
                             return true;
@@ -640,7 +644,7 @@ fn kept(scan: &Value, g: &str) -> Option<Value> {
     let entry = scan["graphs"]
         .as_array()
         .and_then(|l| l.iter().find(|e| e["graph"] == g));
-    // a graph that is gone has no entry
+    // a graph that is not on the branch has no entry
     Some(entry.map_or_else(|| json!({ "graph": g, "kept": "gone" }), Value::clone))
 }
 

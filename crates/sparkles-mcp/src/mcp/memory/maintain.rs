@@ -11,14 +11,18 @@
 //! - `memory_retention_scan` reads the session graphs of agent memory with the time of
 //!   their newest fact and the facts that no reviewed graph asserts, and says which
 //!   graphs the retention of §8.4 deletes. When the caller's updates are held on a
-//!   review branch, a graph is deleted only when it is due on that branch too. `head` is
-//!   the head of the branch a deletion is written to, for the `ifHead` of the update.
+//!   review branch, a graph is deleted only when it is due on that branch too. `target`
+//!   is the branch a deletion is written to and `head` is its head.
+//! - `memory_retention_delete` is `sparql_update` with the `target` of a scan. It writes
+//!   only when the update still goes to that branch, since another branch can have a head
+//!   of the same number.
 
 use super::inbox::{ReifiedFact, asserting_graphs, copy_links, plain_facts, reified_facts};
 use super::{PROV, RDF_TYPE, Reader, SPK, policy, values_iris};
 use crate::mcp::Outcome;
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::tools::{Tools, bounded, parse};
+use crate::mcp::update::WriteTarget;
 use crate::state::Dataset;
 use oxrdf::{NamedNode, Term};
 use serde::Deserialize;
@@ -269,53 +273,79 @@ impl Tools<'_> {
             mut delete,
         } = on_main;
         let mut head = commit;
+        let mut target = WriteTarget::existing(sparkles::branch::MAIN, ds.store.branch_id());
         // `sparql_update` holds this caller's deletions on a review branch, which can have
         // facts that `main` does not, so a graph is deleted there only as it is there
         if !delete.is_empty()
             && let Some(plan) = policy::plan_update_redirect(self.server, &ds, self.call)?
-            && ds.store.branch_info(&plan.branch).is_ok()
         {
-            let id =
-                policy::verify_queue_branch(&ds, &plan.branch, &self.call.principal, &plan.queue)?;
-            let branch = self
-                .server
-                .state
-                .branch_dataset_by_id(&ds, &plan.branch, id)
-                .map_err(|e| ctx.engine(e))?;
-            let call = policy::call_on_branch(self.call, Some(&plan.branch));
-            let on_branch = Tools {
-                server: self.server,
-                call: &call,
+            target = WriteTarget {
+                branch: plan.branch.clone(),
+                id: None,
             };
-            rule.graphs = delete.clone();
-            let held = on_branch.judge_sessions(&branch, &memory, &rule, after, deadline, &ctx)?;
-            head = held.commit;
-            delete.retain(|g| held.delete.contains(g));
-            for entry in &mut graphs {
-                let g = entry["graph"].clone();
-                if entry["delete"] != true || delete.iter().any(|d| g == d.as_str()) {
-                    continue;
+            // the first deletion creates a missing branch from `main`, as judged above
+            if ds.store.branch_info(&plan.branch).is_ok() {
+                let id = policy::verify_queue_branch(
+                    &ds,
+                    &plan.branch,
+                    &self.call.principal,
+                    &plan.queue,
+                )?;
+                target = WriteTarget::existing(&plan.branch, id);
+                let branch = self
+                    .server
+                    .state
+                    .branch_dataset_by_id(&ds, &plan.branch, id)
+                    .map_err(|e| ctx.engine(e))?;
+                let call = policy::call_on_branch(self.call, Some(&plan.branch));
+                let on_branch = Tools {
+                    server: self.server,
+                    call: &call,
+                };
+                rule.graphs = delete.clone();
+                let held =
+                    on_branch.judge_sessions(&branch, &memory, &rule, after, deadline, &ctx)?;
+                head = held.commit;
+                delete.retain(|g| held.delete.contains(g));
+                for entry in &mut graphs {
+                    let g = entry["graph"].clone();
+                    if entry["delete"] != true || delete.iter().any(|d| g == d.as_str()) {
+                        continue;
+                    }
+                    // a graph without an entry is not on the branch: its deletion waits for
+                    // review, or the branch is older than the graph
+                    *entry = held
+                        .graphs
+                        .iter()
+                        .find(|e| e["graph"] == g)
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "graph": g, "kept": "gone" }));
                 }
-                // a graph without an entry is no longer on the branch: its deletion
-                // already waits for review
-                *entry = held
-                    .graphs
-                    .iter()
-                    .find(|e| e["graph"] == g)
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "graph": g, "kept": "gone" }));
             }
         }
         Ok(Outcome::Structured(json!({
             "dataset": ds.name,
             "commit": commit,
             "head": head,
+            "target": target,
             "after": a.after,
             "afterDays": after,
             "requireConsolidated": rule.require_consolidated,
             "graphs": graphs,
             "delete": delete,
         })))
+    }
+
+    /// `sparql_update` for a deletion of a retention pass: `target` is that of the scan
+    /// that judged the graph, or of the pass's last deletion.
+    pub fn memory_retention_delete(
+        &self,
+        mut args: Map<String, Value>,
+    ) -> Result<Outcome, ToolError> {
+        let target: WriteTarget =
+            serde_json::from_value(args.remove("target").unwrap_or(Value::Null))
+                .map_err(|e| ToolError::bad_argument(format!("target: {e}")))?;
+        self.update_on(args, Some(&target))
     }
 
     /// Judge the session graphs of `ds`, the dataset on this call's branch, by `rule`.

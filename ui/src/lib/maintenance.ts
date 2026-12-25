@@ -185,5 +185,5 @@ export const KEPT_TEXT: Record<NonNullable<RetentionGraph['kept']>, string> = {
   'no-time': 'no time on its facts',
   unconsolidated: 'has facts no reviewed graph asserts',
   'too-many-facts': 'more than 5,000 facts',
-  gone: 'already deleted, or its deletion waits for review',
+  gone: 'not on the target branch',
 };

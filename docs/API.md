@@ -15542,10 +15542,13 @@ another write the pass reads every graph that is left again, so a graph that gai
 recent or unconsolidated fact stays, and one that another writer removed is listed as
 `gone`. When the memory settings hold the caller's updates for review, the deletions go to
 the caller's review branch. A graph is then deleted only when it is due on that branch as
-well as on `main`, and one whose deletion already waits there is listed as `gone`. A
-graph whose deletion keeps meeting other writes stays until the next pass and is listed in
-`errors` with `precondition-failed`. The `outcome` is `deleted`, `dry-run` or `nothing-to-delete`. A deleted
-graph stays in history and backups.
+well as on `main`. One that is not on that branch is listed as `gone`, because its
+deletion already waits there or because the branch is older than the graph. A change of
+the review policy during the pass has the graphs that are left read again on the branch
+that the deletions then go to. A graph whose deletion keeps meeting other writes stays
+until the next pass and is listed in `errors` with `precondition-failed`. The `outcome`
+is `deleted`, `dry-run` or `nothing-to-delete`. A deleted graph stays in history and
+backups.
 
 #### Open review items
 

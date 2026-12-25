@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  KEPT_TEXT,
   jobOf,
   latestOf,
   nextRunText,
@@ -97,12 +98,14 @@ describe('memory maintenance', () => {
         { graph: 'urn:s/1', ageDays: 400, delete: true },
         { graph: 'urn:s/2', ageDays: 10, kept: 'recent' },
         { graph: 'urn:s/3', kept: 'no-time' },
+        { graph: 'urn:s/4', kept: 'gone' },
       ],
       delete: ['urn:s/1'],
     });
     expect(p.after).toBe('365d');
     expect(p.remove.map((g) => g.graph)).toEqual(['urn:s/1']);
-    expect(p.keep.map((g) => g.kept)).toEqual(['recent', 'no-time']);
+    expect(p.keep.map((g) => g.kept)).toEqual(['recent', 'no-time', 'gone']);
+    expect(KEPT_TEXT.gone).toBe('not on the target branch');
     expect(retentionPlan(undefined)).toEqual({ after: '', remove: [], keep: [] });
   });
 });

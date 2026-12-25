@@ -1661,23 +1661,15 @@ async fn retention_keeps_a_later_graph_written_before_an_earlier_deletion() {
     assert_eq!(kept(&out, "s3"), "recent", "{out}");
 }
 
-/// Deletions held for review go to the caller's review branch. A graph with newer facts
-/// there is kept, even when the heads of `main` and of the branch have the same number,
-/// and a write to the branch during the pass has its graphs judged again.
-#[tokio::test(flavor = "multi_thread")]
-async fn retention_judges_the_review_branch_it_deletes_on() {
+/// The memory settings that hold the updates of agent-7 for review.
+fn held_updates() -> Value {
+    json!({ "agents": { "agent-7": { "sparqlUpdates": "review" } } })
+}
+
+/// The user agent-7, an admin of `org`.
+fn agent_7() -> crate::auth::Principal {
     use crate::auth::{Access, Grants, Kind, Level, Principal, Scheme};
-    let (st, app) = app(None);
-    memory(
-        &app,
-        json!({ "agents": { "agent-7": { "sparqlUpdates": "review" } } }),
-    )
-    .await;
-    load_trig(
-        &st,
-        ["s1", "s2", "s3", "s4"].map(|g| stamp(g, OLD)).concat(),
-    );
-    let p = Principal::new(
+    Principal::new(
         Kind::User,
         "agent-7",
         Scheme::Basic,
@@ -1685,47 +1677,62 @@ async fn retention_judges_the_review_branch_it_deletes_on() {
             datasets: vec![("org".into(), Level::Admin)],
             ..Default::default()
         }),
+    )
+}
+
+/// Add a time to the session graph `g` with an update of `p` that is held on the review
+/// branch.
+fn held_fact(st: &Arc<AppState>, p: &crate::auth::Principal, g: &str, at: &str) -> Value {
+    let cfg = crate::mcp::rest::config(st, crate::mcp::rest::Mode::Write);
+    let server = crate::mcp::McpServer::new(st.clone(), cfg);
+    let mut call = crate::mcp::Call {
+        arrived: std::time::Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        request_id: String::new(),
+        principal: p.clone(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+        stored_writes: None,
+    };
+    let u = format!(
+        "INSERT DATA {{ GRAPH <{}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> }} }}",
+        session_iri(g)
     );
-    // an update of agent-7, which is held on the review branch
-    let update = |u: String| {
-        let cfg = crate::mcp::rest::config(&st, crate::mcp::rest::Mode::Write);
-        let server = crate::mcp::McpServer::new(st.clone(), cfg);
-        let mut call = crate::mcp::Call {
-            arrived: std::time::Instant::now(),
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            request_id: String::new(),
-            principal: p.clone(),
-            headers: None,
-            held: None,
-            grant: None,
-            preparation: None,
-            stored_writes: None,
-        };
-        let Value::Object(args) = json!({ "dataset": "org", "update": u }) else {
-            unreachable!()
-        };
-        let out = server
-            .run_now("sparql_update", args, &mut call)
-            .unwrap()
-            .into_json_value();
-        assert_eq!(out["reviewRequired"], true, "{out}");
-        out
+    let Value::Object(args) = json!({ "dataset": "org", "update": u }) else {
+        unreachable!()
     };
+    let out = server
+        .run_now("sparql_update", args, &mut call)
+        .unwrap()
+        .into_json_value();
+    assert_eq!(out["reviewRequired"], true, "{out}");
+    out
+}
+
+/// Deletions held for review go to the caller's review branch. A graph with newer facts
+/// there is kept, even when the heads of `main` and of the branch have the same number,
+/// and a write to the branch during the pass has its graphs judged again.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_judges_the_review_branch_it_deletes_on() {
+    let (st, app) = app(None);
+    memory(&app, held_updates()).await;
+    load_trig(
+        &st,
+        ["s1", "s2", "s3", "s4"].map(|g| stamp(g, OLD)).concat(),
+    );
+    let p = agent_7();
     let now = chrono::Utc::now().to_rfc3339();
-    let fact = |g: &str| {
-        format!(
-            "INSERT DATA {{ GRAPH <{}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{now}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> }} }}",
-            session_iri(g)
-        )
-    };
-    let held = tokio::task::block_in_place(|| update(fact("s1")));
+    let update = |g: &str| held_fact(&st, &p, g, &now);
+    let held = tokio::task::block_in_place(|| update("s1"));
     // `main` gets a commit of the same number
     load_trig(&st, "<urn:other> { <urn:a> <urn:b> <urn:c> . }".into());
     let main = st.get("org").unwrap();
     assert_eq!(held["commit"], main.store.head_commit().seq);
     let out = retain(&st, &p, |i| {
         if i == 0 {
-            update(fact("s3"));
+            update("s3");
         }
     });
     assert_eq!(deleted(&out), ["s2", "s4"], "{out}");
@@ -1745,6 +1752,63 @@ async fn retention_judges_the_review_branch_it_deletes_on() {
     let out = retain(&st, &p, |_| {});
     assert_eq!(out["outcome"], "nothing-to-delete", "{out}");
     assert_eq!(kept(&out, "s2"), "gone", "{out}");
+}
+
+/// A review policy that starts between the scan and a deletion sends the deletion to a
+/// branch the scan did not read. The graphs are judged again there, even when the branch
+/// has the head number of `main`.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_judges_again_when_the_review_policy_changes_its_branch() {
+    let (st, app) = app(None);
+    memory(&app, held_updates()).await;
+    load_trig(&st, ["s1", "s2"].map(|g| stamp(g, OLD)).concat());
+    let p = agent_7();
+    let now = chrono::Utc::now().to_rfc3339();
+    let held = tokio::task::block_in_place(|| held_fact(&st, &p, "s1", &now));
+    let main = st.get("org").unwrap();
+    let on_branch = st
+        .branch_dataset(&main, held["reviewBranch"].as_str().unwrap())
+        .unwrap();
+    // `main` gets a commit of the same number, and the pass reads `main` alone
+    load_trig(&st, "<urn:other> { <urn:a> <urn:b> <urn:c> . }".into());
+    memory(&app, json!({})).await;
+    let changed = std::cell::Cell::new(false);
+    let out = retain(&st, &p, |_| {
+        if !changed.replace(true) {
+            tokio::runtime::Handle::current().block_on(memory(&app, held_updates()));
+            assert_eq!(
+                main.store.head_commit().seq,
+                on_branch.store.head_commit().seq
+            );
+        }
+    });
+    assert!(changed.get(), "{out}");
+    assert_eq!(deleted(&out), ["s2"], "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    assert_eq!(kept(&out, "s1"), "recent", "{out}");
+    for (g, is_kept) in [("s1", true), ("s2", false)] {
+        let q = format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", session_iri(g));
+        assert!(ask(&app, &q).await, "{g} stays on main: {out}");
+        let r =
+            sparkles::sparql::query(on_branch.store.snapshot(), &q, &Default::default()).unwrap();
+        assert_eq!(r.boolean, is_kept, "{g}: {out}");
+    }
+}
+
+/// The first deletion of a pass creates a missing review branch, and the later ones go to
+/// that branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_creates_the_review_branch_it_deletes_on() {
+    let (st, app) = app(None);
+    memory(&app, held_updates()).await;
+    load_trig(&st, ["s1", "s2"].map(|g| stamp(g, OLD)).concat());
+    let out = retain(&st, &agent_7(), |_| {});
+    assert_eq!(deleted(&out), ["s1", "s2"], "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    for g in ["s1", "s2"] {
+        let q = format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", session_iri(g));
+        assert!(ask(&app, &q).await, "{g} stays on main: {out}");
+    }
 }
 
 /// §7.8: the values of an IRI column that names an existing class are linked with
