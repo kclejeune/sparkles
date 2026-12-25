@@ -366,13 +366,14 @@
 
 ### Incremental OWL 2 EL classification
 
-- Editing an axiom with `ObjectHasSelf` in an OWL 2 EL ontology keeps the classes that the
-  change cannot reach instead of saturating every class again.
+- Editing a class axiom or class assertion with `ObjectHasSelf` in an OWL 2 EL ontology
+  keeps the classes that the change cannot reach instead of saturating every class again.
 - Adding or removing assertions over a property with a range updates the kept index in
   place.
 - Removing axioms below a common superclass updates the kept taxonomy when few classes
   change their superclasses, however many classes the edit saturates again. The list of
-  those classes takes four bytes for each class during the edit.
+  those classes takes four bytes for each class and a bit for each expression during the
+  edit.
 
 ### Batched membership tests
 

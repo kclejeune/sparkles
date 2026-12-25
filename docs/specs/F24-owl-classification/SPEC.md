@@ -1361,7 +1361,9 @@ without assertions measured 0.67 to 0.89 of the base's time with one thread and 
 timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
 1365.
 
-An edit of a self restriction keeps the contexts of an OWL 2 EL run (item 1259). A negative
+An edit of a class axiom or class assertion with a self restriction keeps the contexts of
+an OWL 2 EL run (item 1259). A property range with one still starts the run again, as any
+change to a range does unless it only adds axioms without self restrictions. A negative
 `ObjectHasSelf(s)` gives its subsumer to every context with a loop by a subrole of `s`,
 whether the loop comes from a self restriction, a reflexive role, a chain or a link to an
 individual, and such a context may hold no expression that the edit changes. The
@@ -1400,7 +1402,10 @@ classes that did. Runs with conditional worlds count every cleared class as befo
 comparison runs on the run's threads, polls for cancellation, and stops once more classes
 have changed than the bound allows. It admits two four-byte entries for each taxonomy node
 and thread, and a budget that refuses them leaves the cleared classes as they are. The list
-of cleared classes now has room for every class, at four bytes each, while the run lasts.
+of cleared classes now has room for every class, at four bytes each, while the run lasts. A
+bit for each expression keeps a class that the invalidation and the saturation both give
+from being listed twice, so collecting the classes takes one step for each time one is
+given.
 
 Tests in `retained_norm_tests.rs` compare each patched index with a counted build, the
 changes it gives with a comparison of the two indexes, and each kept run's taxonomy and
