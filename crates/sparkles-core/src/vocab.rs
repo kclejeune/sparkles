@@ -4797,8 +4797,7 @@ mod tests {
         let Bytes::Map(offsets) = &vocab.offsets else {
             panic!("mapped offsets");
         };
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page = rustix::param::page_size();
         let id = 48000;
         let at = (id as usize / FC_BLOCK * 8) / page * page;
         assert!(at >= page && at + page < offsets.len());

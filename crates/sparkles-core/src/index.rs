@@ -263,8 +263,7 @@ pub(crate) fn advice_covers_span(spans: &[(usize, usize)], (from, to): (usize, u
 
 #[cfg(all(test, unix))]
 pub(crate) fn advice_page_size() -> usize {
-    // SAFETY: sysconf has no pointer arguments or other preconditions.
-    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap()
+    rustix::param::page_size()
 }
 
 /// Ask the kernel to start reading `len` bytes of `m` at `off` (see [`io_hints`]).

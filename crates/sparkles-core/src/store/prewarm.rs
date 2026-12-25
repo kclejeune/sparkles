@@ -329,8 +329,7 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     }
     // Linux answers mincore for a file the caller neither owns nor may write as if every
     // page were resident, so such a file is left out
-    // SAFETY: geteuid has no preconditions
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if meta.uid() != rustix::process::geteuid().as_raw() {
         return Ok(Vec::new());
     }
     // `page_files` leaves out the generation files that change in place, and the mapping's
@@ -340,7 +339,7 @@ fn resident_ranges(path: &Path, budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    let ps = page_size();
+    let ps = rustix::param::page_size();
     let pages = len.div_ceil(ps);
     let mut vec = vec![0u8; pages];
     // SAFETY: `map` is a live mapping of `len` bytes, and `vec` has one byte per page
@@ -369,13 +368,6 @@ fn resident_ranges(_path: &Path, _budget: &mut u64) -> Result<Vec<[u64; 2]>> {
     Ok(Vec::new())
 }
 
-#[cfg(unix)]
-fn page_size() -> usize {
-    // SAFETY: sysconf has no preconditions
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if p > 0 { p as usize } else { 4096 }
-}
-
 /// How far the read-ahead hints run ahead of the reads. A bounded window keeps a stop from
 /// leaving a long queue of hinted reads behind it.
 const HINT_AHEAD: u64 = 64 << 20;
@@ -393,18 +385,9 @@ fn read_ranges(path: &Path, ranges: &[[u64; 2]], stop: &dyn Fn() -> bool) -> Res
 
 #[cfg(target_os = "linux")]
 fn will_need(f: &std::fs::File, off: u64, n: u64) {
-    use std::os::fd::AsRawFd;
     // a hint only: a kernel that refuses it reads the ranges as before
-    // SAFETY: `f` is a valid open file descriptor owned by this process and
-    // `posix_fadvise` accesses no process memory.
-    unsafe {
-        libc::posix_fadvise(
-            f.as_raw_fd(),
-            off as libc::off_t,
-            n as libc::off_t,
-            libc::POSIX_FADV_WILLNEED,
-        );
-    }
+    let len = std::num::NonZeroU64::new(n);
+    let _ = rustix::fs::fadvise(f, off, len, rustix::fs::Advice::WillNeed);
 }
 
 #[cfg(not(target_os = "linux"))]

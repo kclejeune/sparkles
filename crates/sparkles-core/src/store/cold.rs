@@ -849,9 +849,8 @@ mod tests {
     #[cfg(unix)]
     fn metadata_outcome_after_short_read(annotation: bool) {
         use std::{
-            ffi::CString,
             io::Write,
-            os::{fd::AsRawFd, unix::ffi::OsStrExt, unix::fs::MetadataExt},
+            os::unix::fs::MetadataExt,
             time::{Duration, Instant},
         };
         let root = tempfile::tempdir().unwrap();
@@ -860,9 +859,7 @@ mod tests {
         } else {
             "commits.bin"
         });
-        let native = CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: native is a live, NUL-terminated path and permissions are valid.
-        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         let original = std::fs::metadata(&path).unwrap().ino();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -875,12 +872,7 @@ mod tests {
             writer.write_all(b"partial!").unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let mut available: libc::c_int = -1;
-                // SAFETY: writer is a live pipe descriptor and available points to
-                // writable c_int storage of the size FIONREAD requires.
-                let rc = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &mut available) };
-                assert_eq!(rc, 0);
-                if available == 0 {
+                if rustix::io::ioctl_fionread(&writer).unwrap() == 0 {
                     break;
                 }
                 assert!(
