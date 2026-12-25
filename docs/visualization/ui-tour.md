@@ -221,6 +221,37 @@ a gate refusal from a write guard report. An administrator can preview an
 override with a reason for the listed checks. The override applies to the two
 reviewed heads and expires when the candidate changes.
 
+### Release board
+
+The release board shows what a merge would do to the dataset's stored queries before
+anyone merges it. It opens from **Release board** on the merge page, at
+`/ui/datasets/NAME/releases?source=BRANCH&target=BRANCH`, and it only reads.
+
+Each required gate suite has a table of the answers that its checks pin, and the remaining
+stored queries follow in a table of their own. Every answer has one state.
+
+- **Unchanged:** the query returns the same rows on both branches.
+- **Changed:** the rows differ. Opening the state lists the added and removed rows, and
+  **Statements** lists the changed statements that name a term of one row.
+- **Blocked:** a check of the suite refuses the merge. Opening the state shows its report.
+- **Unavailable:** the answer could not be read or judged, and the board gives the reason.
+- **Unsupported:** the definition cannot be compared, as with an update, a required
+  parameter without a default or a query whose answer changes on every run.
+
+The gate judges the merged candidate, while the answers are read from the two branch heads
+over asserted data. The two agree only when the target has no commits that the source lacks.
+In any other case the board reports the gate verdict and leaves the other answers
+unavailable until the target is merged into the source. The audience column shows the
+visibility of the stored query.
+
+**Vocabulary upgrades** compares the old and new locks of each
+[lock proposal](../API.md#source-manager) on the source branch, with the version and digest
+of every changed pin. The impact table below covers all changes of the branch, because a
+proposal records locks and loads no vocabulary. A board whose branches, suites or queries
+have changed is marked out of date and keeps describing the commits it names. Separate
+audiences and answers on a merged candidate are
+[item 1767](../ROADMAP-DETAILS.md#tier-3-big-bets).
+
 Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)

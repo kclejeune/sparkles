@@ -175,6 +175,7 @@ opens any of them.
 | Read and edit an ontology | The [ontology browser](visualization/ontology-workbench.md#ontology-browser) shows hierarchies, and the [ontology editor](visualization/ontology-workbench.md#ontology-editor) changes class axioms. |
 | Curate a thesaurus | The [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor) edits labels, hierarchies and mappings. |
 | Review a proposal | A [change request](API.md#change-requests) collects a branch's changes and gate results. The [Review tab](visualization/ontology-workbench.md#ontology-review) compares classified revisions. |
+| Preview a release | The [release board](visualization/ui-tour.md#release-board) shows which stored answers a merge changes or a gate blocks, and compares vocabulary locks. |
 | Define constraints | The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor) writes SHACL and validates samples. |
 | Edit records | [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) are generated from shapes. A save fails if another commit changed the same field. |
 

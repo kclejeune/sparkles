@@ -75,6 +75,13 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 The Python, Node.js and JVM gate handles manage required suites and read run history. MCP checks target administrator access for overrides. An override pins both branch IDs and both heads.
 
+The web UI has a release board at `/ui/datasets/NAME/releases`. It groups the stored answers
+by the suite whose `chk:QueryCheck` pins them and shows the preview's verdict, the rows
+that differ between the two heads and the vocabulary lock proposals of the source. It
+compares answers only for a fast-forward, where the source head holds the candidate's
+asserted data. [Item 1767](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers named audiences
+and answers read from the merged candidate.
+
 Items 1236 and 1238 extend checked planning admission to the outer group that
 collects simple GRAPH patterns and to OPTIONAL joins. The source allowance
 covers the plan during construction, including the projection of a negated
