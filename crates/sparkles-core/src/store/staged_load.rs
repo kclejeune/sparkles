@@ -1007,6 +1007,8 @@ impl Store {
             || sources
                 .iter()
                 .any(|s| matches!(s.data, crate::io::SourceData::Reader(_)))
+            // a stage numbers its blank nodes before the writer can check stored ones
+            || sources.iter().any(|s| s.stored_nodes.is_some())
             || estimated_quads(sources) > stage_max() as u64
         {
             return Ok(false);

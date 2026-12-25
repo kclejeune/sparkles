@@ -19,10 +19,32 @@ const SHARDS: usize = 32;
 pub struct LabelScope {
     shards: Vec<Mutex<Shard>>,
     pub(super) archive_ordinals: Option<u64>,
+    /// The nodes that a source with stored nodes may name.
+    pub(super) stored: Option<IssuedNodes>,
     hash: RandomState,
     tmp: PathBuf,
     per_shard: usize,
     disk: ParseDisk,
+}
+
+/// The blank nodes issued before a build: those of an ordinal below `ordinals`, up to
+/// the first node of the build in its own range.
+#[derive(Clone, Copy)]
+pub(super) struct IssuedNodes {
+    pub ordinals: u64,
+    pub first: u64,
+}
+
+impl IssuedNodes {
+    fn check(self, id: u64) -> Result<u64> {
+        let ordinal = crate::branch::bnode_ordinal(id);
+        if ordinal >= self.ordinals
+            || (ordinal == crate::branch::bnode_ordinal(self.first) && id >= self.first)
+        {
+            return Err(crate::store::unallocated_lookup());
+        }
+        Ok(id)
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +68,7 @@ impl LabelScope {
     pub(super) fn new(tmp: &Path, bytes: usize, disk: ParseDisk) -> Self {
         Self {
             archive_ordinals: None,
+            stored: None,
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hash: RandomState::new(),
             tmp: tmp.into(),
@@ -72,6 +95,11 @@ impl LabelScope {
                 ));
             }
             return Ok(id);
+        }
+        if let Some(issued) = self.stored
+            && let Some(id) = crate::io::stored_payload(label)
+        {
+            return issued.check(id);
         }
         let bytes = label.as_bytes();
         let hash = self.hash.hash_one(bytes);

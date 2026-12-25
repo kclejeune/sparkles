@@ -143,6 +143,8 @@ mod simulation;
 mod snapshot;
 pub(crate) mod staged;
 mod staged_load;
+#[cfg(test)]
+mod stored_nodes_tests;
 pub(crate) mod text_pins;
 #[cfg(feature = "text")]
 pub(crate) mod text_recovery;
@@ -2932,6 +2934,11 @@ pub fn parse_bnode_label(label: &str) -> Option<Id> {
     id::parse_bnode_payload(label)
         .filter(|p| p & Id::LOCAL_BNODE_BIT == 0)
         .map(Id::bnode)
+}
+
+/// The refusal of a lookup's blank node that the store has not handed out.
+pub(crate) fn unallocated_lookup() -> Error {
+    Error::invalid("the lookup blank node is no longer allocated")
 }
 
 // ===================================================================================
@@ -10434,15 +10441,7 @@ impl Store {
                     }
                     let mut remember = |b: &BlankNode| -> Result<()> {
                         if let Some(id) = resolve(b) {
-                            if !txn.bnode_allocated(id)
-                                || (crate::branch::bnode_ordinal(id.payload())
-                                    == crate::branch::bnode_ordinal(txn.start_bnode)
-                                    && id.payload() >= txn.start_bnode)
-                            {
-                                return Err(Error::invalid(
-                                    "the lookup blank node is no longer allocated",
-                                ));
-                            }
+                            txn.check_stored_bnode(id)?;
                             labels.insert(b.as_str().to_owned(), id);
                         }
                         Ok(())
@@ -10679,6 +10678,8 @@ impl Store {
         let mut txn: Option<WriteTxn<'s>> = None;
         let mut staged = staged::StagedQuads::new(self);
         let mut labels: Vec<std::collections::HashMap<String, Id>> = Vec::new();
+        // the stored blank nodes the sources name, checked before the commit
+        let mut stored = std::collections::HashSet::new();
         let mut prefixes = BTreeMap::new();
         let mut parsed = 0usize;
         let mut parsed_reifier_keys = 0usize;
@@ -10720,11 +10721,17 @@ impl Store {
                 o.check().map_err(SparqlLoadError::Store)?;
                 labels.push(std::collections::HashMap::new());
                 let mut sink_err: Option<Error> = None;
-                let res = crate::io::parse_source_tracked(s, tracker, |q| {
+                let res = crate::io::parse_source_tracked(s, tracker, |mut q| {
                     let step = (|| -> Result<()> {
                         if s.skip_dump_record(&q) {
                             return o.check();
                         }
+                        s.link_stored(&mut q, |label, id| {
+                            stored.insert(id);
+                            if !labels[n].contains_key(label) {
+                                labels[n].insert(label.to_owned(), id);
+                            }
+                        });
                         parsed = parsed
                             .checked_add(1)
                             .ok_or_else(|| Error::invalid("load input count overflow"))?;
@@ -10801,6 +10808,10 @@ impl Store {
             if txn.is_none() || !staged.is_empty() {
                 open(&mut txn, &mut staged, &mut labels, &staged_sources)
                     .map_err(SparqlLoadError::Store)?;
+            }
+            let t = txn.as_ref().expect("opened above");
+            for &id in &stored {
+                t.check_stored_bnode(id).map_err(SparqlLoadError::Store)?;
             }
             Ok(())
         })();
@@ -11006,17 +11017,23 @@ impl Store {
                 t.encoded(quads.len() as u64);
             }
             prefixes.extend(p);
-            parsed.push(quads);
+            let mut labels = std::collections::HashMap::new();
+            for q in &mut quads {
+                s.link_stored(q, |label, id| {
+                    labels.insert(label.to_owned(), id);
+                });
+            }
+            parsed.push((quads, labels));
         }
         if let Some(t) = tracker {
             t.begin(LoadPhase::Writing);
         }
         // the transaction checks the precondition when it opens, after this check
         let mut early = None;
-        let total_quads: usize = parsed.iter().map(Vec::len).sum();
+        let total_quads: usize = parsed.iter().map(|(qs, _)| qs.len()).sum();
         let total_reifier_keys: usize = parsed
             .iter()
-            .flat_map(|qs| qs.iter())
+            .flat_map(|(qs, _)| qs.iter())
             .map(parsed_quad_reifier_keys)
             .sum();
         self.check_memory_before(
@@ -11049,11 +11066,13 @@ impl Store {
                 .collect(),
         };
         let mut ids = Vec::new();
-        for quads in &parsed {
+        for (quads, labels) in &mut parsed {
             o.check()?;
-            let mut labels = std::collections::HashMap::new();
-            for q in quads {
-                ids.push(txn.encode_quad(q, &mut labels)?);
+            for &id in labels.values() {
+                txn.check_stored_bnode(id)?;
+            }
+            for q in quads.iter() {
+                ids.push(txn.encode_quad(q, labels)?);
             }
         }
         // Only the old quads the new content lacks are deleted, and inserting a quad
@@ -12321,6 +12340,7 @@ impl Store {
             if let Some(limit) = preview_limit {
                 builder.cap_preview(limit);
             }
+            builder.allow_stored_nodes(self.branching.next_ordinal.load(Ordering::Relaxed));
             builder
                 .add_sources_classified(extra)
                 .map_err(|(index, e)| match e {
@@ -13973,6 +13993,19 @@ impl WriteTxn<'_> {
             return ord < self.store.branching.next_ordinal.load(Ordering::Relaxed);
         }
         p < next
+    }
+
+    /// Refuse a blank node that a lookup read, unless the store handed it out before
+    /// this transaction opened.
+    fn check_stored_bnode(&self, id: Id) -> Result<()> {
+        let ordinal = crate::branch::bnode_ordinal;
+        if !self.bnode_allocated(id)
+            || (ordinal(id.payload()) == ordinal(self.start_bnode)
+                && id.payload() >= self.start_bnode)
+        {
+            return Err(unallocated_lookup());
+        }
+        Ok(())
     }
 
     /// Encode a parsed quad; blank node labels are scoped by `labels` (fresh ids).

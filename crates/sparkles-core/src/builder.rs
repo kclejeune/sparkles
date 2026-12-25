@@ -637,6 +637,9 @@ pub struct Builder {
     tap: Option<ChangeTap>,
     /// the managed graphs a source quad must not be in (see [`crate::managed`])
     fence: Option<crate::managed::GraphFence>,
+    /// the end of the branch ordinals whose blank nodes a source may name
+    /// (see [`Source::stored_nodes`])
+    stored_ordinals: u64,
     // Returned after every parser, vocabulary, sort and statistics buffer drops.
     _grant: Option<sparkles_budget::MemoryLease>,
 }
@@ -855,6 +858,7 @@ impl Builder {
             phases: Mutex::new((iostat::Phases::start(), iostat::Phases::start())),
             tap: None,
             fence: None,
+            stored_ordinals: 0,
             _grant: None,
         })
     }
@@ -998,6 +1002,12 @@ impl Builder {
         self.parse_document(src, 1).map(|p| self.add_prefixes(p))
     }
 
+    /// Let sources name the blank nodes of the dataset this build replaces, whose
+    /// branches have the ordinals below `ordinals`.
+    pub(crate) fn allow_stored_nodes(&mut self, ordinals: u64) {
+        self.stored_ordinals = ordinals;
+    }
+
     pub(crate) fn cap_preview(&mut self, limit: u64) {
         self.preview_rows = Some((limit, AtomicU64::new(self.input_quads())));
     }
@@ -1050,7 +1060,7 @@ impl Builder {
             sink_err: Arc<Mutex<Option<Error>>>,
         }
         impl<S: QuadSink> QuadSink for TrackedSink<'_, S> {
-            fn quad(&mut self, q: Quad) -> Result<()> {
+            fn quad(&mut self, mut q: Quad) -> Result<()> {
                 if self.src.skip_dump_record(&q) {
                     return Ok(());
                 }
@@ -1062,6 +1072,7 @@ impl Builder {
                         .get_or_insert_with(|| preview_too_large(*limit));
                     return Err(Error::Cancelled);
                 }
+                self.src.link_stored(&mut q, |_, _| {});
                 self.inner.quad(q).map_err(|e| {
                     self.sink_err.lock().get_or_insert(e);
                     Error::Cancelled
@@ -1099,11 +1110,16 @@ impl Builder {
                 })
             }
         }
-        let scope = Arc::new(LabelScope::new(
+        let mut scope = LabelScope::new(
             self.tmp.path(),
             self.memory.share(512) / documents,
             self.parse_disk.clone(),
-        ));
+        );
+        scope.stored = src.stored_nodes.map(|_| labels::IssuedNodes {
+            ordinals: self.stored_ordinals,
+            first: self.opts.first_bnode,
+        });
+        let scope = Arc::new(scope);
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         let document = self.load.as_deref().map(|load| load.document(src));
         let read = document.as_ref().map(|d| move |n: u64| d.read(n));

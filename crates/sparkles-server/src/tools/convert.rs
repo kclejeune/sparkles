@@ -418,6 +418,7 @@ impl Input {
             name: self.name.clone(),
             lenient,
             triples_only: false,
+            stored_nodes: None,
         })
     }
 
@@ -585,6 +586,7 @@ fn file_reader(p: &Path, name: &str, compression: Option<Codec>) -> Result<Box<d
         name: name.to_string(),
         lenient: false,
         triples_only: false,
+        stored_nodes: None,
     };
     let codec = src.codec()?;
     let f = std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;

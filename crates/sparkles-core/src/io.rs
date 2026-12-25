@@ -10,11 +10,24 @@ pub use sparkles_io::io::{
 
 use crate::codec::Codec;
 use crate::error::{Error, Result};
-use oxrdf::{NamedNode, Quad};
+use crate::id::Id;
+use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Recognizes the blank nodes of a source that the engine read from this store.
+pub type StoredNodes = fn(&BlankNode) -> Option<Id>;
+
+/// What the label of a recognized node starts with between the parse and the encoding.
+/// No RDF syntax and no composite literal can write a NUL in a label.
+const STORED_PREFIX: &str = "\0stored:";
+
+/// The payload of the stored node that [`Source::link_stored`] wrote into `label`.
+pub(crate) fn stored_payload(label: &str) -> Option<u64> {
+    label.strip_prefix(STORED_PREFIX)?.parse().ok()
+}
 
 pub struct Source {
     pub data: SourceData,
@@ -44,9 +57,43 @@ pub struct Source {
     /// graph in one of Jena's syntaxes is then a parse error, as Jena's graph readers
     /// refuse it. The W3C quad syntaxes keep their named graphs either way.
     pub triples_only: bool,
+    /// Which blank nodes of the source are nodes that the store holds already, for a
+    /// file the engine wrote from a query on the same store. They keep their identity,
+    /// and every other blank node belongs to this source alone. Never set it for labels
+    /// that an RDF client supplied, since a client could then name any stored node.
+    pub stored_nodes: Option<StoredNodes>,
 }
 
 impl Source {
+    /// Give each subject and object blank node of `q` that [`stored_nodes`](Self::stored_nodes)
+    /// recognizes a label that only this function writes, and pass the label and the id
+    /// to `found`. The labels inside composite literals come from the data, so they stay
+    /// scoped by the source.
+    pub(crate) fn link_stored(&self, q: &mut Quad, mut found: impl FnMut(&str, Id)) {
+        let Some(resolve) = self.stored_nodes else {
+            return;
+        };
+        let mut link = |b: &mut BlankNode| {
+            if let Some(id) = resolve(b) {
+                *b = BlankNode::new_unchecked(format!("{STORED_PREFIX}{}", id.payload()));
+                found(b.as_str(), id);
+            }
+        };
+        if let NamedOrBlankNode::BlankNode(b) = &mut q.subject {
+            link(b);
+        }
+        let mut object = &mut q.object;
+        while let Term::Triple(triple) = object {
+            if let NamedOrBlankNode::BlankNode(b) = &mut triple.subject {
+                link(b);
+            }
+            object = &mut triple.object;
+        }
+        if let Term::BlankNode(b) = object {
+            link(b);
+        }
+    }
+
     /// Dataset dumps include the runs graph for inspection. Its records have
     /// authority only in their original history, never as imported RDF.
     pub(crate) fn skip_dump_record(&self, q: &Quad) -> bool {
@@ -88,6 +135,7 @@ impl Source {
             name: s.name,
             lenient: s.lenient,
             triples_only: s.triples_only,
+            stored_nodes: None,
         })
     }
 
@@ -108,6 +156,7 @@ impl Source {
             name: "<request body>".into(),
             lenient: false,
             triples_only: false,
+            stored_nodes: None,
         }
     }
 
