@@ -337,7 +337,7 @@ jobs:
   # wait for them.
   build-rest:
     name: Build tests (rest)
-    env: { PART: rest }
+    env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off" }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
@@ -379,18 +379,26 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: UI placeholder
         run: *ui-placeholder
+      # Boxington 2 stores each workspace crate's incremental state with its output, so a
+      # crate that changed compiles from the state the last main run saved. The runner's
+      # unpacked copy of that state stays out of the cache. rustc 1.99 keeps no such state
+      # for an optimized crate unless its link-time optimization is off, which is what
+      # CARGO_PROFILE_DEV_LTO sets. It turns off only the default thin LTO inside a crate.
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
-          path: *mbx-store
-          key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          path: &test-store |
+            ~/.cache/mbx
+            !~/.cache/mbx/targets
+            !~/.cache/mbx/incremental
+          key: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-${{ env.PART }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
       - uses: taiki-e/install-action@v2
         with:
@@ -441,7 +449,7 @@ jobs:
       - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
         with:
-          path: *mbx-store
+          path: *test-store
           key: ${{ steps.mbx-store.outputs.cache-primary-key }}
       - name: Disk space after test archive
         if: ${{ always() }}
@@ -479,7 +487,7 @@ jobs:
 
   build-core:
     name: Build tests (core)
-    env: { PART: core }
+    env: { PART: core, CARGO_PROFILE_DEV_LTO: "off" }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
@@ -488,7 +496,7 @@ jobs:
 
   build-owl:
     name: Build tests (owl)
-    env: { PART: owl }
+    env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off" }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
@@ -541,6 +549,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 45
     runs-on: *runner
+    # the build of the `rest` part, whose caches this job restores
+    env: { CARGO_PROFILE_DEV_LTO: "off" }
     steps:
       - uses: actions/checkout@v5
       # The same removal as in the test build, when the runner has less than 60 GiB free
@@ -561,15 +571,15 @@ jobs:
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
-          path: *mbx-store
-          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          path: *test-store
+          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
       - name: Disk space before doctests
         run: *free-disk-wait
@@ -733,6 +743,7 @@ jobs:
       matrix:
         set: [none, auth, mcp, memory, graphql, shacl]
     runs-on: ubuntu-24.04
+    env: { CARGO_PROFILE_DEV_LTO: "off" }
     steps:
       - uses: actions/checkout@v5
       # The server's test build and the swap file take much of the free disk of GitHub's
@@ -757,15 +768,15 @@ jobs:
       - uses: actions/cache/restore@v4
         id: mbx-store
         with:
-          path: *mbx-store
-          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          path: *test-store
+          key: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-tests-rest-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
       # the script runs the tests under nextest when it is installed, which stops a test
       # that hangs

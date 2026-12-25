@@ -1537,7 +1537,8 @@ to `ubuntu-24.04` unless the pull request's head repository is this one.
 ### Caches
 
 GitHub Actions installs the pinned `jdx/mr-boxington-action` after the toolchain from
-`rust-toolchain.toml`.
+`rust-toolchain.toml`. The test builds in `ci.yml` and the doctest and feature jobs that restore
+their caches use Boxington 2.5.1. Every other job uses 1.29.1, the version in `mise.toml`.
 
 Every workflow runs Boxington in the action's local mode, with no remote cache and no OIDC
 token. In `ci.yml`, `MBX_TARGET_VIEWS` is 0, so the target is a plain directory in the checkout. Two
@@ -1562,7 +1563,12 @@ of its inputs, so a workspace crate whose sources and dependencies did not chang
 restored instead of compiled. Clippy and Build tests each save their store under the
 commit on `main`, and every run restores the latest store saved for its job kind, its
 platform, the Boxington version and the toolchain. The doctests and the feature jobs
-restore the test build's store. Before a save, `mbx gc` trims the store's compiled
+restore the test build's store. In the test builds each stored workspace crate also carries
+rustc's incremental state, so a changed crate compiles from the state that the last run on
+`main` saved instead of from nothing. Rust 1.99 keeps that state for the crates at `opt-level = 1`
+only when their link-time optimization is off, so these jobs set `CARGO_PROFILE_DEV_LTO` to
+`off`. This turns off the thin LTO between the parts of one crate and makes the stores larger.
+Before a save, `mbx gc` trims the store's compiled
 outputs to the 3 GiB of `MBX_GC_MAX_SIZE`. The link cache is off, since it would add every test binary to the
 store.
 
