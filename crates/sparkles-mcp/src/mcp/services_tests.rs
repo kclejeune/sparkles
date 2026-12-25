@@ -36,6 +36,49 @@ async fn dataset_reads_obey_graph_and_query_endpoint_grants() {
     }
 }
 
+/// A caller without the `query` endpoint is refused before `atCommit` or `at` is
+/// resolved, so no answer depends on which past states exist (C33, item 1759).
+#[tokio::test]
+async fn query_grants_are_checked_before_history_is_resolved() {
+    let s = fixture_server();
+    let mut info = grant(Level::Read, None);
+    info.endpoints = Some(vec![Endpoint::Info]);
+    let info = user("info-only", vec![info]);
+    let reader = user("reader", vec![grant(Level::Read, None)]);
+    for (tool, args) in [
+        ("find_paths", json!({"source": "ex:alice"})),
+        ("search_semantic", json!({"query": "people"})),
+        ("recall", json!({"seeds": ["ex:alice"]})),
+        ("describe_resource", json!({"iri": "ex:alice"})),
+        ("check_query", json!({"query": QUERY})),
+        ("why_empty", json!({"query": QUERY})),
+        ("explain_query", json!({"query": QUERY})),
+        ("sparql_query", json!({"query": QUERY})),
+        ("graph_algorithm", json!({"algorithm": "pageRank"})),
+        (
+            "similar_entities",
+            json!({"predicate": "ex:vec", "vector": [1.0]}),
+        ),
+    ] {
+        let mut unknown = args.clone();
+        unknown["atCommit"] = json!(50000);
+        // the state does not exist, which only a caller with the grant learns
+        let e = run(&s, &reader, tool, unknown.clone()).await.unwrap_err();
+        assert_eq!(e.code, "unknown-commit", "{tool}: {}", e.message);
+        let mut named = args.clone();
+        named["at"] = json!("snapshot:absent");
+        for args in [unknown, named, args] {
+            let e = run(&s, &info, tool, args).await.unwrap_err();
+            assert_eq!((e.status, &*e.code), (403, "forbidden"), "{tool}");
+            assert!(!e.message.contains("head is"), "{tool}: {}", e.message);
+        }
+    }
+    // a recall that names a policy selects an evidence view instead of a snapshot
+    let args = json!({"seeds": ["ex:alice"], "reviewPolicy": "p", "atCommit": 50000});
+    let e = run(&s, &info, "recall", args).await.unwrap_err();
+    assert_eq!((e.status, &*e.code), (403, "forbidden"));
+}
+
 #[tokio::test]
 async fn reasoning_uses_the_info_endpoint_graph_view() {
     let s = writable();

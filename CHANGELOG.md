@@ -119,6 +119,8 @@
 
 - Deleting a protected branch whose directory is missing answers an MCP token without
   `sparkles:admin` with the scope challenge instead of `503`.
+- The MCP read tools check the caller's `query` endpoint grant before they resolve
+  `atCommit`, `at` or a cursor, so a refused caller learns nothing about past states.
 
 ### Batched membership tests
 

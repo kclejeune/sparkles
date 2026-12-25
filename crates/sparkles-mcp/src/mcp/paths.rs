@@ -196,7 +196,6 @@ impl Tools<'_> {
             "PREFIX path: <urn:x-sparkles:path#>\nSELECT ?path ?edge ?s ?p ?o ?length ?cost ?source ?target WHERE {{ {pattern} }} ORDER BY ?path ?edge"
         );
         let deadline = self.deadline(timeout);
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let mut opts = self
             .query_options(
@@ -207,6 +206,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         opts.typed_path_limits = bounded_component;
         let rows = match sparql::query(snap.clone(), &query, &opts).and_then(|result| result.rows())
         {

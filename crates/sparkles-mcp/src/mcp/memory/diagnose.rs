@@ -391,7 +391,6 @@ impl Tools<'_> {
         let deadline = self.deadline(timeout);
         let parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, Some(mode.reads_inferences()));
         let mut opts = self
             .query_options(
@@ -402,6 +401,7 @@ impl Tools<'_> {
                 &prefix_map,
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         self.apply_demand(
             &ds,
             mode,

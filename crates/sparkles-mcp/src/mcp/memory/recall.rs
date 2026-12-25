@@ -38,6 +38,8 @@ impl Tools<'_> {
         deadline: std::time::Instant,
         ctx: &ErrorContext,
     ) -> Result<sparkles::store::BoundEvidenceView, ToolError> {
+        // before the selector, which would tell which past states exist
+        self.read_endpoint(&ds.name, crate::auth::Endpoint::Query)?;
         let sel =
             crate::mcp::tools::selector(at_commit, at)?.unwrap_or(sparkles::history::At::Head);
         let main = match &ds.branch {

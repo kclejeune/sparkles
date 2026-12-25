@@ -146,7 +146,6 @@ impl Tools<'_> {
         let names = prefixes.names();
         let timeout = self.cfg().default_timeout();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.deadline(timeout))?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let deadline = self.deadline(timeout);
         let opts = self
@@ -158,6 +157,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let search = sparkles::handles::TextSearch {
             query: a.query.clone(),
             predicates: preds,
@@ -282,7 +282,6 @@ impl Tools<'_> {
             ToolError::new("no-vectors", 400, m)
                 .hint("list embedding predicates with describe_schema (vector=true)")
         };
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.deadline(timeout))?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let deadline = self.deadline(timeout);
         let opts = self
@@ -294,6 +293,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let fetch = k + usize::from(exclude_self);
         let order = if metric == Metric::Euclidean {
             "ASC"

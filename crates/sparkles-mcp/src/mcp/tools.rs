@@ -735,7 +735,8 @@ impl Tools<'_> {
 
     /// The snapshot a call reads: the state `atCommit` or `at` selects (see
     /// [`selector`]), else the head. A past state that the pin table does not hold is
-    /// read from the dataset's retained history, within `deadline`.
+    /// read from the dataset's retained history, within `deadline`. The caller checks
+    /// the principal's endpoint grant first, since an error here names the head.
     pub fn snapshot(
         &self,
         ds: &Arc<Dataset>,
@@ -1513,6 +1514,7 @@ impl Tools<'_> {
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let deadline = self.deadline(timeout);
+        self.read_endpoint(&ds.name, crate::auth::Endpoint::Query)?;
         let pins = &self.server.shared.pins;
         let (read, previous) = if let Some(token) = &a.cursor {
             let (read, cursor) = pins.resume(&ds, token)?;
@@ -2043,7 +2045,6 @@ impl Tools<'_> {
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let resource = parse_iri(&a.iri, &prefix_map, true)?;
         let deadline = self.deadline(timeout);
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let opts = self
             .query_options(
@@ -2054,6 +2055,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let q = Queries {
             snap: &snap,
             opts,

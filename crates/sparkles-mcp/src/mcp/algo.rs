@@ -134,7 +134,6 @@ impl Tools<'_> {
             .query_text_with_summary(&req)
             .map_err(|e| ToolError::bad_argument(e.to_string()))?;
         let deadline = self.deadline(timeout);
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let opts = self
             .query_options(
@@ -145,6 +144,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let result = sparql::query(snap.clone(), &query, &opts).map_err(|e| ctx.engine(e))?;
         let mut columns = result.variables().to_vec();
         let summary_at = columns.iter().position(|v| v == "summary");

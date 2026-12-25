@@ -163,7 +163,9 @@ HTTP and MCP repeat the checks immediately before publication.
 
 The explore profile adds `impact_analysis`, `recommend` and `explain_path`.
 The component reads share a snapshot, grant, cancellation flag, deadline and
-result budget. Query authorization precedes history resolution. A path
+result budget. Query authorization precedes history resolution, in these composites
+and in the standalone read tools (item 1759), so a caller without the `query` endpoint
+gets `forbidden` whether or not the state it names exists. A path
 visit limit marks just that component and preserves completed results with
 `status` set to `partial`. Recommendations use stored vectors and retain
 full identifiers when searching for connections. The

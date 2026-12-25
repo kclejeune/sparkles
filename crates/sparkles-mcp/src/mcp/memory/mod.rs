@@ -52,8 +52,12 @@ impl Tools<'_> {
         deadline: Instant,
         ctx: &ErrorContext,
     ) -> Result<Reader, ToolError> {
+        // The options check the caller's `query` grant, so a caller without it learns
+        // nothing about which past states exist.
+        let reasoning = Self::reasoning(ds, reasoning);
+        let opts = self.probe_options(ds, reasoning, deadline, ctx)?;
         let snap = self.snapshot(ds, at_commit, at, deadline)?;
-        self.reader_on(ds, snap, reasoning, deadline, ctx)
+        Ok(Reader::for_probes(snap, opts, deadline, reasoning))
     }
 
     /// The reader of `snap`, such as the snapshot of an evidence view, with the
@@ -67,16 +71,25 @@ impl Tools<'_> {
         ctx: &ErrorContext,
     ) -> Result<Reader, ToolError> {
         let reasoning = Self::reasoning(ds, reasoning);
-        let opts = self
-            .query_options(
-                &ds.name,
-                crate::auth::Endpoint::Query,
-                reasoning,
-                deadline,
-                &BTreeMap::new(),
-            )
-            .map_err(|e| ctx.engine(e))?;
+        let opts = self.probe_options(ds, reasoning, deadline, ctx)?;
         Ok(Reader::for_probes(snap, opts, deadline, reasoning))
+    }
+
+    fn probe_options(
+        &self,
+        ds: &Dataset,
+        reasoning: bool,
+        deadline: Instant,
+        ctx: &ErrorContext,
+    ) -> Result<sparkles::sparql::QueryOptions, ToolError> {
+        self.query_options(
+            &ds.name,
+            crate::auth::Endpoint::Query,
+            reasoning,
+            deadline,
+            &BTreeMap::new(),
+        )
+        .map_err(|e| ctx.engine(e))
     }
 
     /// The reader of an authenticated [`sparkles::store::BoundEvidenceView`], keeping
@@ -90,15 +103,7 @@ impl Tools<'_> {
         ctx: &ErrorContext,
     ) -> Result<Reader, ToolError> {
         let reasoning = Self::reasoning(ds, reasoning);
-        let mut opts = self
-            .query_options(
-                &ds.name,
-                crate::auth::Endpoint::Query,
-                reasoning,
-                deadline,
-                &BTreeMap::new(),
-            )
-            .map_err(|e| ctx.engine(e))?;
+        let mut opts = self.probe_options(ds, reasoning, deadline, ctx)?;
         opts.union_default_graph = Some(false);
         opts.default_graph_extra.clear();
         Ok(Reader::from_evidence(
