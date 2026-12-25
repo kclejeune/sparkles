@@ -94,7 +94,8 @@ impl Processor<'_> {
             top: true,
         };
         let mut framed = Vec::new();
-        framer.frame(at, &subjects, &sole_frame(&expanded_frame)?, &mut framed)?;
+        let top = sole_frame(&expanded_frame)?;
+        framer.frame(at, &subjects, &top, &mut framed)?;
 
         let mut uses = FxHashMap::default();
         if self.opts.prune_blank_node_identifiers {
@@ -296,7 +297,8 @@ impl<'g> Framer<'g, '_> {
                     continue;
                 };
                 let mut result = Vec::new();
-                self.frame(below, sources, &sole_frame(items(subframes))?, &mut result)?;
+                let subframe = sole_frame(items(subframes))?;
+                self.frame(below, sources, &subframe, &mut result)?;
                 insert_values(&mut framed, property, result);
             }
             if !framed.is_empty() {
