@@ -12,6 +12,7 @@
 
 use super::Outcome;
 use super::errors::ToolError;
+use super::memory::policy::{QueueBinding, UpdateQueuePlan};
 use super::render::{Prefixes, Terms};
 use super::tools::{Tools, dataset_prefixes, parse};
 use crate::auth::{Endpoint, Level, Principal};
@@ -154,6 +155,57 @@ pub(super) fn if_head(expected: u64) -> Precondition {
     Precondition::new(move |head: &Snapshot| check_if_head(head, expected))
 }
 
+/// Deletes the empty review branch a call created when the call writes nothing.
+pub(super) struct CreatedQueueCleanup {
+    main: Arc<crate::state::Dataset>,
+    branch: String,
+    id: uuid::Uuid,
+    pub(super) armed: bool,
+}
+
+impl Drop for CreatedQueueCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self
+            .main
+            .dataset
+            .delete_empty_branch_with_id(&self.branch, self.id)
+            .is_ok()
+        {
+            let mut cached = self.main.branches.lock();
+            if cached
+                .get(&self.branch)
+                .is_some_and(|d| d.store.branch_id() == self.id)
+            {
+                cached.remove(&self.branch);
+            }
+        }
+    }
+}
+
+/// The dataset an update writes, and for an update held for review its approval queue.
+pub(super) struct QueueTarget {
+    pub(super) ds: Arc<crate::state::Dataset>,
+    /// whether the review branch existed before the call
+    pub(super) existed: bool,
+    pub(super) binding: Option<QueueBinding>,
+    pub(super) cleanup: Option<CreatedQueueCleanup>,
+}
+
+impl QueueTarget {
+    /// The target of an update that no review policy redirects.
+    pub(super) fn direct(ds: Arc<crate::state::Dataset>) -> Self {
+        QueueTarget {
+            ds,
+            existed: false,
+            binding: None,
+            cleanup: None,
+        }
+    }
+}
+
 /// What the update parses to, as far as this tool cares.
 enum Parsed {
     Update,
@@ -196,6 +248,78 @@ fn classify(u: &str, prefixes: &[(String, String)]) -> Parsed {
 }
 
 impl Tools<'_> {
+    /// The review branch of `plan`, created when it does not exist and the call is not a
+    /// preview. A preview of the first update reads `main`, where the branch would start.
+    /// With `gone`, a missing branch is that error instead.
+    pub(super) fn open_queue(
+        &self,
+        main_ds: &Arc<crate::state::Dataset>,
+        plan: &UpdateQueuePlan,
+        dry_run: bool,
+        gone: Option<ToolError>,
+        engine: &dyn Fn(sparkles::Error) -> ToolError,
+    ) -> Result<QueueTarget, ToolError> {
+        if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(engine(sparkles::Error::Cancelled));
+        }
+        let binding = |id| QueueBinding {
+            main: main_ds.clone(),
+            branch: plan.branch.clone(),
+            id,
+            creator: self.call.principal.id(),
+            queue: plan.queue.clone(),
+        };
+        let open = |id| {
+            self.server
+                .state
+                .branch_dataset_by_id(main_ds, &plan.branch, id)
+                .map_err(engine)
+        };
+        if main_ds.store.branch_info(&plan.branch).is_ok() {
+            let id = super::memory::policy::verify_queue_branch(
+                main_ds,
+                &plan.branch,
+                &self.call.principal,
+                &plan.queue,
+            )?;
+            return Ok(QueueTarget {
+                ds: open(id)?,
+                existed: true,
+                binding: Some(binding(id)),
+                cleanup: None,
+            });
+        }
+        if let Some(e) = gone {
+            return Err(e);
+        }
+        // Verify branch-creation grants and limits before either a first dry run
+        // or a committing write so both see the same admission contract.
+        self.check_can_create_scratch_branch(main_ds, &plan.branch)?;
+        if dry_run {
+            return Ok(QueueTarget::direct(main_ds.clone()));
+        }
+        let qb = super::memory::policy::ensure_queue_branch(
+            self.server,
+            self.call,
+            main_ds,
+            &plan.branch,
+            plan.note.clone(),
+            &plan.queue,
+        )?;
+        let cleanup = qb.created.then(|| CreatedQueueCleanup {
+            main: main_ds.clone(),
+            branch: plan.branch.clone(),
+            id: qb.id,
+            armed: true,
+        });
+        Ok(QueueTarget {
+            ds: open(qb.id)?,
+            existed: false,
+            binding: Some(binding(qb.id)),
+            cleanup,
+        })
+    }
+
     pub(super) fn sparql_update(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         self.update_on(args, None)
     }
@@ -325,103 +449,21 @@ impl Tools<'_> {
                 sparkles::sparql::update::parse_update(text, &opts).map_err(|e| ctx.engine(e))?;
             }
         }
-        struct CreatedQueueCleanup {
-            main: std::sync::Arc<crate::state::Dataset>,
-            branch: String,
-            id: uuid::Uuid,
-            armed: bool,
-        }
-        impl Drop for CreatedQueueCleanup {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                if self
-                    .main
-                    .dataset
-                    .delete_empty_branch_with_id(&self.branch, self.id)
-                    .is_ok()
-                {
-                    let mut cached = self.main.branches.lock();
-                    if cached
-                        .get(&self.branch)
-                        .is_some_and(|d| d.store.branch_id() == self.id)
-                    {
-                        cached.remove(&self.branch);
-                    }
-                }
-            }
-        }
-        let mut branch_existed = false;
-        let mut cleanup_guard: Option<CreatedQueueCleanup> = None;
-        let mut queue_binding: Option<super::memory::policy::QueueBinding> = None;
-        let target_ds = if let Some(plan) = &plan {
-            if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(ctx.engine(sparkles::Error::Cancelled));
-            }
-            if main_ds.store.branch_info(&plan.branch).is_ok() {
-                let id = super::memory::policy::verify_queue_branch(
-                    &main_ds,
-                    &plan.branch,
-                    &self.call.principal,
-                    &plan.queue,
-                )?;
-                branch_existed = true;
-                queue_binding = Some(super::memory::policy::QueueBinding {
-                    main: main_ds.clone(),
-                    branch: plan.branch.clone(),
-                    id,
-                    creator: self.call.principal.id(),
-                    queue: plan.queue.clone(),
-                });
-                self.server
-                    .state
-                    .branch_dataset_by_id(&main_ds, &plan.branch, id)
-                    .map_err(|e| ctx.engine(e))?
-            } else {
+        let QueueTarget {
+            ds: target_ds,
+            existed: branch_existed,
+            binding: queue_binding,
+            cleanup: mut cleanup_guard,
+        } = match &plan {
+            Some(plan) => self.open_queue(
+                &main_ds,
+                plan,
+                dry_run,
                 // The branch that was read is gone, and a new one would not be that branch.
-                if let Some(e) = expected
-                    && e.id.is_some()
-                {
-                    return Err(moved(e));
-                }
-                // Verify branch-creation grants and limits before either a first dry run
-                // or a committing write so both see the same admission contract.
-                self.check_can_create_scratch_branch(&main_ds, &plan.branch)?;
-                if dry_run {
-                    main_ds.clone()
-                } else {
-                    let qb = super::memory::policy::ensure_queue_branch(
-                        self.server,
-                        self.call,
-                        &main_ds,
-                        &plan.branch,
-                        plan.note.clone(),
-                        &plan.queue,
-                    )?;
-                    if qb.created {
-                        cleanup_guard = Some(CreatedQueueCleanup {
-                            main: main_ds.clone(),
-                            branch: plan.branch.clone(),
-                            id: qb.id,
-                            armed: true,
-                        });
-                    }
-                    queue_binding = Some(super::memory::policy::QueueBinding {
-                        main: main_ds.clone(),
-                        branch: plan.branch.clone(),
-                        id: qb.id,
-                        creator: self.call.principal.id(),
-                        queue: plan.queue.clone(),
-                    });
-                    self.server
-                        .state
-                        .branch_dataset_by_id(&main_ds, &plan.branch, qb.id)
-                        .map_err(|e| ctx.engine(e))?
-                }
-            }
-        } else {
-            main_ds.clone()
+                expected.filter(|e| e.id.is_some()).map(&moved),
+                &|e| ctx.engine(e),
+            )?,
+            None => QueueTarget::direct(main_ds.clone()),
         };
         if let Some(e) = expected {
             let created = plan.is_some() && (queue_binding.is_none() || cleanup_guard.is_some());
@@ -437,9 +479,7 @@ impl Tools<'_> {
             author: crate::http::author(&auth_call.principal),
             precondition: a.if_head.map(if_head),
             preview_as_new_branch: dry_run && plan.is_some() && !branch_existed,
-            before_publish: queue_binding
-                .as_ref()
-                .map(super::memory::policy::QueueBinding::publish_hook),
+            before_publish: queue_binding.as_ref().map(QueueBinding::publish_hook),
             graphs: opts.graphs.clone(),
             dry_run: dry_run_options(dry_run, changes),
             ..Default::default()

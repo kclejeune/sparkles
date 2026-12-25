@@ -1807,11 +1807,9 @@ fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
     let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
     let ds = super::split_branch(&ds).0.to_string();
     let (version, owner) = crate::http::queries::run_target(req.uri(), req.headers());
-    // the catalog of the branch the request chose, which the run reads
+    // resolved on the branch the request chose, as the run does
     let writes = crate::http::selected_dataset(st, &ds).is_some_and(|open| {
-        open.dataset
-            .queries()
-            .get_visible(&name, version, p.viewer(&open.name, owner.as_deref()))
+        crate::http::queries::resolve_run(st, &open, p, &name, version, owner.as_deref())
             .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update)
     });
     req.extensions_mut()

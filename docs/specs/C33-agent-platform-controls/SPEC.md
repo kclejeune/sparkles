@@ -180,3 +180,10 @@ discarded scratch changes and historical reads. The release replay covers 200
 episodes across 12 releases, 30 property additions, 20 corrections and a
 withdrawal. It uses no model provider. Framework adapters and A2A skills belong
 to item 468. The JVM binding is outside this core phase.
+
+### Stored updates in the approval queue (item 1331, 2026-12-25)
+
+The `sparqlUpdates` policy now covers stored updates that MCP offers as tools. Both paths
+resolve the queue through `Tools::open_queue`, so a stored update shares the branch
+checks, the first preview against `main`, the publication hook and the cleanup of an
+empty branch with `sparql_update`.

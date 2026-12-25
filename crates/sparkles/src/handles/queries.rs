@@ -123,7 +123,8 @@ impl StoredQueries {
     }
 
     /// Run the stored update `name` at `version` (or its latest version) with parameter
-    /// values `params`, through [`Dataset::update_with`] with `opts`. A stored query is
+    /// values `params`, through [`Dataset::update_with`] with `opts`. Its preconditions
+    /// and its review policy apply (see [`crate::stored_update`]). A stored query is
     /// [`Error::Invalid`].
     pub fn update_version(
         &self,
@@ -132,13 +133,34 @@ impl StoredQueries {
         params: &BTreeMap<String, serde_json::Value>,
         opts: &QueryOptions,
     ) -> Result<crate::sparql::update::UpdateStats> {
-        let (stored, bindings) = self.bind(name, version, params)?;
+        let stored = self
+            .get(name, version)
+            .ok_or_else(|| Error::NotFound(format!("no stored query '{name}'")))?;
+        self.update_stored(name, &stored, params, opts)
+    }
+
+    /// [`update_version`](Self::update_version) for the definition `stored` that the
+    /// caller resolved as `name`.
+    pub fn update_stored(
+        &self,
+        name: &str,
+        stored: &Stored,
+        params: &BTreeMap<String, serde_json::Value>,
+        opts: &QueryOptions,
+    ) -> Result<crate::sparql::update::UpdateStats> {
         if stored.definition.kind != DefKind::Update {
             return Err(Error::invalid(format!(
                 "'{name}' is a stored query: run it with run_version"
             )));
         }
+        let bindings = self.bind_stored(stored, params)?;
         let mut opts = opts.clone();
+        if stored.definition.is_governed() && opts.pool.is_none() && opts.grant.is_none() {
+            // the preconditions run under the dataset's memory pool, as the update does
+            opts.pool = self.ds.query_options().pool;
+        }
+        let on_main = self.ds.store().branch_name() == crate::branch::MAIN;
+        crate::stored_update::govern(name, stored, &bindings, on_main, &mut opts)?;
         opts.initial_bindings.extend(bindings.initial);
         opts.list_bindings.extend(bindings.lists);
         self.ds.update_with(&stored.definition.query, &opts)

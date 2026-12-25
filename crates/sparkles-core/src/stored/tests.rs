@@ -1171,7 +1171,14 @@ fn list_bounds_are_checked() {
 
 #[test]
 fn update_reserved_names() {
-    for name in ["timeoutSeconds", "changes", "dryRun", "ifHead"] {
+    for name in [
+        "timeoutSeconds",
+        "changes",
+        "dryRun",
+        "ifHead",
+        "ifVersion",
+        "ifDigest",
+    ] {
         let u: Definition = serde_json::from_value(json!({
             "kind": "update",
             "query": format!("DELETE {{ ?s ?p ?o }} WHERE {{ ?s ?p ?o FILTER(?s = ?{name}) }}"),
@@ -1187,6 +1194,165 @@ fn update_reserved_names() {
         json!({ "changes": { "type": "iri" } }),
     );
     q.check().unwrap();
+}
+
+#[test]
+fn preconditions_are_checked() {
+    let with = |conditions: Value| -> Result<Kind> {
+        let d: Definition = serde_json::from_value(json!({
+            "kind": "update",
+            "query": "INSERT { ?s <http://ex.org/done> true } WHERE { ?s ?p ?o FILTER(?s = ?item) }",
+            "parameters": { "item": { "type": "iri" } },
+            "preconditions": conditions
+        }))
+        .unwrap();
+        d.check()
+    };
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:s> a sh:NodeShape ; sh:targetNode <urn:x> .";
+    with(json!([
+        { "ask": "ASK { ?item ?p ?o }", "message": "no such item" },
+        { "shapes": shapes, "message": "not conforming" }
+    ]))
+    .unwrap();
+    for (condition, want) in [
+        (json!({ "message": "m" }), "exactly one"),
+        (
+            json!({ "ask": "ASK {}", "shapes": shapes, "message": "m" }),
+            "exactly one",
+        ),
+        (json!({ "ask": "ASK {}", "message": " " }), "message"),
+        (
+            json!({ "ask": "ASK {}", "message": "x".repeat(MAX_REFUSAL_CHARS + 1) }),
+            "message",
+        ),
+        (
+            json!({ "ask": "SELECT * { ?s ?p ?o }", "message": "m" }),
+            "ASK query",
+        ),
+        (json!({ "ask": "ASK {", "message": "m" }), "ask: "),
+        (
+            json!({ "ask": "ASK FROM <urn:g> { ?s ?p ?o }", "message": "m" }),
+            "FROM",
+        ),
+        (
+            json!({ "ask": "ASK { FILTER EXISTS { SERVICE <urn:e> { ?s ?p ?o } } }", "message": "m" }),
+            "SERVICE",
+        ),
+        (
+            json!({ "ask": "ASK { BIND(<urn:x> AS ?item) }", "message": "m" }),
+            "assigns",
+        ),
+        (
+            json!({ "shapes": "<urn:a> <urn:b>", "message": "m" }),
+            "shapes: ",
+        ),
+        (
+            json!({ "shapes": "<urn:a> <urn:b> <urn:c> .", "message": "m" }),
+            "no SHACL shape",
+        ),
+    ] {
+        let e = with(json!([condition.clone()])).unwrap_err().to_string();
+        assert!(
+            e.contains("preconditions[0]") && e.contains(want),
+            "{condition}: {e}"
+        );
+    }
+    let many = vec![json!({ "ask": "ASK {}", "message": "m" }); MAX_PRECONDITIONS + 1];
+    assert!(with(Value::Array(many)).is_err());
+    // a query has neither preconditions nor a review policy
+    for extra in [
+        json!({ "preconditions": [{ "ask": "ASK {}", "message": "m" }] }),
+        json!({ "review": true }),
+    ] {
+        let mut j = json!({ "query": "ASK {}" });
+        for (k, v) in extra.as_object().unwrap() {
+            j[k] = v.clone();
+        }
+        let d: Definition = serde_json::from_value(j).unwrap();
+        let e = d.check().unwrap_err().to_string();
+        assert!(e.contains("stored updates only"), "{e}");
+    }
+}
+
+#[test]
+fn conditions_bind_the_parameters_they_mention() {
+    let b = Bindings {
+        initial: vec![
+            ("item".into(), NamedNode::new_unchecked("urn:i").into()),
+            ("other".into(), NamedNode::new_unchecked("urn:o").into()),
+        ],
+        lists: vec![
+            ("tags".into(), Vec::new()),
+            (
+                "items".into(),
+                vec![NamedNode::new_unchecked("urn:i").into()],
+            ),
+        ],
+    };
+    let m = b.mentioned_in("ASK { ?item ?p $tags }");
+    assert_eq!(m.initial.len(), 1);
+    assert_eq!(m.initial[0].0, "item");
+    assert_eq!(m.lists.len(), 1);
+    assert_eq!(m.lists[0].0, "tags");
+}
+
+#[test]
+fn a_run_pins_the_version_and_the_digest() {
+    let c = Catalog::open(None).unwrap();
+    let d = def("ASK {}", json!({}));
+    let first = c
+        .put("q", d.clone(), Change::default(), Viewer::TRUSTED)
+        .unwrap()
+        .stored;
+    let digest = first.version.digest.clone();
+    first.check_pins(None, None).unwrap();
+    first.check_pins(Some(1), Some(&digest)).unwrap();
+    assert!(matches!(
+        first.check_pins(Some(2), None),
+        Err(Error::PreconditionFailed(_))
+    ));
+    // a definition created anew has the version number again and another digest
+    assert!(c.delete("q", None, Viewer::TRUSTED).unwrap());
+    let again = c
+        .put(
+            "q",
+            def("ASK { ?s ?p ?o }", json!({})),
+            Change::default(),
+            Viewer::TRUSTED,
+        )
+        .unwrap()
+        .stored;
+    again.check_pins(Some(1), None).unwrap();
+    assert!(matches!(
+        again.check_pins(Some(1), Some(&digest)),
+        Err(Error::PreconditionFailed(_))
+    ));
+}
+
+#[test]
+fn a_newer_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer = format!(r#"{{"format":{},"queries":{{}}}}"#, FORMAT + 1);
+    std::fs::write(dir.path().join(FILE), &newer).unwrap();
+    assert!(matches!(
+        Catalog::open(Some(dir.path())),
+        Err(Error::Unsupported(_))
+    ));
+    // the unread file is not overwritten
+    let c = Catalog::open_or_broken(Some(dir.path()));
+    assert!(
+        c.put(
+            "q",
+            def("ASK {}", json!({})),
+            Change::default(),
+            Viewer::TRUSTED
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(FILE)).unwrap(),
+        newer
+    );
 }
 
 #[test]

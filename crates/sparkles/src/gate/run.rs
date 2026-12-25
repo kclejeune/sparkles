@@ -294,7 +294,7 @@ fn expired_at(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
-fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckResult {
+pub(crate) fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckResult {
     let t0 = Instant::now();
     if cancelled(controls) {
         return result(c, Err(cancelled_error()), t0);

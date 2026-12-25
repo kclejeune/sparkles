@@ -431,3 +431,119 @@ async fn stored_tools_bind_list_parameters() {
     assert!(ticked("bob"), "bob is ticked");
     assert!(!ticked("alice"), "alice is not ticked");
 }
+
+fn put_mark(s: &McpServer, extra: Value) {
+    let mut j: Value = serde_json::from_str(MARK).unwrap();
+    for (k, v) in extra.as_object().unwrap() {
+        j[k] = v.clone();
+    }
+    s.state
+        .get("t")
+        .unwrap()
+        .queries
+        .put(
+            "mark",
+            serde_json::from_value(j).unwrap(),
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preconditions_and_pins_refuse_a_stored_update() {
+    let s = writable();
+    put_mark(
+        &s,
+        json!({ "preconditions": [{
+            "ask": "PREFIX ex: <http://ex.org/> ASK { FILTER NOT EXISTS { ?item ex:done true } }",
+            "message": "the item is already done"
+        }] }),
+    );
+    let writer = user("w", vec![grant(Level::Write, None)]);
+    let main0 = head(&s, "t");
+    let alice = "<http://ex.org/alice>";
+    // the definition is at version 2
+    for pin in [json!({"ifVersion": 1}), json!({"ifDigest": "abc"})] {
+        let mut args = json!({ "item": alice });
+        for (k, v) in pin.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let e = run(&s, &writer, "t__mark", args).await.unwrap_err();
+        assert_eq!(&*e.code, "precondition-failed", "{}", e.message);
+        assert_eq!(head(&s, "t"), main0);
+    }
+    let out = run(
+        &s,
+        &writer,
+        "t__mark",
+        json!({ "item": alice, "ifVersion": 2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["definition"]["version"], 2, "{out}");
+    assert_eq!(out["message"], "stored update mark (version 2)", "{out}");
+    let e = run(&s, &writer, "t__mark", json!({ "item": alice }))
+        .await
+        .unwrap_err();
+    assert_eq!(&*e.code, "precondition-failed", "{}", e.message);
+    assert!(
+        e.message.contains("the item is already done"),
+        "{}",
+        e.message
+    );
+    let out = run(
+        &s,
+        &writer,
+        "t__mark",
+        json!({ "item": alice, "dryRun": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["outcome"], "precondition-failed", "{out}");
+    assert_eq!(head(&s, "t"), main0 + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewed_stored_update_writes_a_branch() {
+    let s = writable();
+    put_mark(&s, json!({ "review": true }));
+    let writer = user("w", vec![grant(Level::Write, None)]);
+    let (main0, dev0) = (head(&s, "t"), dev_head(&s));
+    let args = json!({ "item": "<http://ex.org/alice>" });
+    let e = run(&s, &writer, "t__mark", args.clone()).await.unwrap_err();
+    assert_eq!(&*e.code, "review-required", "{}", e.message);
+    let mut on_dev = args.clone();
+    on_dev["branch"] = "dev".into();
+    run(&s, &writer, "t__mark", on_dev).await.unwrap();
+    assert_eq!(head(&s, "t"), main0);
+    assert_eq!(dev_head(&s), dev0 + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_update_of_a_reviewed_agent_goes_to_its_queue() {
+    let s = writable();
+    put_mark(&s, json!({ "review": true }));
+    let ds = s.state.get("t").unwrap();
+    crate::settings::store_runtime(
+        &s.state,
+        &ds,
+        &crate::settings::MEMORY,
+        &json!({ "agents": { "agent-7": { "sparqlUpdates": "review" } } }),
+    )
+    .unwrap();
+    let agent = user("agent-7", vec![grant(Level::Admin, None)]);
+    let main0 = head(&s, "t");
+    let queue = "proposals.agent-7.updates";
+    let args = json!({ "item": "<http://ex.org/alice>" });
+    let mut dry = args.clone();
+    dry["dryRun"] = true.into();
+    let out = run(&s, &agent, "t__mark", dry).await.unwrap();
+    assert_eq!(out["reviewBranch"], queue, "{out}");
+    assert!(ds.store.branch_info(queue).is_err(), "a preview creates it");
+    let out = run(&s, &agent, "t__mark", args).await.unwrap();
+    assert_eq!(out["branch"], queue, "{out}");
+    assert_eq!(out["reviewRequired"], true, "{out}");
+    assert!(ds.store.branch_info(queue).is_ok());
+    assert_eq!(head(&s, "t"), main0, "main is untouched");
+}

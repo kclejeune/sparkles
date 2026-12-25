@@ -462,3 +462,155 @@ async fn a_stored_run_reads_its_body_under_the_limit_of_its_kind() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(named().await, false);
 }
+
+/// A stored update that retires a person, guarded by an ASK over its parameter.
+fn retire() -> J {
+    json!({
+        "kind": "update",
+        "query": "PREFIX ex: <http://ex.org/>\nINSERT { ?who ex:retired true } WHERE { ?who ex:name ?name }",
+        "parameters": { "who": { "type": "iri" } },
+        "preconditions": [{
+            "ask": "PREFIX ex: <http://ex.org/>\nASK { ?who ex:age ?age FILTER(?age >= 18) }",
+            "message": "only an adult can be retired"
+        }]
+    })
+}
+
+async fn run_retire(app: &Router, query: &str) -> Resp {
+    send(
+        app,
+        Request::post(format!("/t/queries/retire?{query}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+const ANN: &str = "who=%3Chttp%3A%2F%2Fex.org%2Fa%3E";
+const BOB: &str = "who=%3Chttp%3A%2F%2Fex.org%2Fb%3E";
+
+#[tokio::test]
+async fn a_precondition_refuses_a_stored_update() {
+    let s = server();
+    let r = put(&s.app, "retire", retire(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(
+        r.json()["preconditions"][0]["message"],
+        "only an adult can be retired"
+    );
+    let head = || s.state.datasets()["t"].store.head_commit().seq;
+    let before = head();
+    let r = run_retire(&s.app, BOB).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(r.json()["code"], "precondition-failed");
+    assert!(r.body.contains("only an adult"), "{}", r.body);
+    assert_eq!(head(), before);
+    // a preview reports the refusal and the changes that would be made
+    let r = run_retire(&s.app, &format!("{BOB}&dryRun=true")).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(r.json()["outcome"], "precondition-failed", "{}", r.body);
+    let r = run_retire(&s.app, &format!("{ANN}&dryRun=true&changes=5")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(head(), before);
+    let r = run_retire(&s.app, &format!("{ANN}&receipt=true")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(head(), before + 1);
+    assert_eq!(r.header("sparkles-query-version"), "1");
+    assert_eq!(r.header("sparkles-query-digest").len(), 64);
+    // the commit names the definition that made it
+    let log = get(&s.app, "/$/commits/t", "*/*").await;
+    assert!(
+        log.body.contains("stored update retire (version 1)"),
+        "{}",
+        log.body
+    );
+}
+
+#[tokio::test]
+async fn a_data_only_update_checks_its_preconditions() {
+    let s = server();
+    let def = json!({
+        "kind": "update",
+        "query": "INSERT DATA { <http://ex.org/x> <http://ex.org/y> 1 }",
+        "preconditions": [{
+            "ask": "ASK { <http://ex.org/none> ?p ?o }",
+            "message": "not yet"
+        }]
+    });
+    put(&s.app, "retire", def, &[]).await;
+    let before = s.state.datasets()["t"].store.head_commit().seq;
+    let r = run_retire(&s.app, "").await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.body);
+    assert_eq!(s.state.datasets()["t"].store.head_commit().seq, before);
+}
+
+#[tokio::test]
+async fn a_stored_update_pins_its_definition_and_head() {
+    let s = server();
+    let first = put(&s.app, "retire", retire(), &[]).await.json();
+    let digest = first["version"]["digest"].as_str().unwrap().to_string();
+    let head = s.state.datasets()["t"].store.head_commit().seq;
+    for (pin, status) in [
+        ("ifVersion=2".to_string(), StatusCode::PRECONDITION_FAILED),
+        ("ifVersion=x".to_string(), StatusCode::BAD_REQUEST),
+        ("ifDigest=abc".to_string(), StatusCode::PRECONDITION_FAILED),
+        (
+            format!("ifHead={}", head + 1),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+    ] {
+        let r = run_retire(&s.app, &format!("{ANN}&{pin}")).await;
+        assert_eq!(r.status, status, "{pin}: {}", r.body);
+        assert_eq!(s.state.datasets()["t"].store.head_commit().seq, head);
+    }
+    let r = run_retire(
+        &s.app,
+        &format!("{ANN}&ifVersion=1&ifDigest={digest}&ifHead={head}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_reviewed_update_is_refused_on_main() {
+    let s = server();
+    let mut def = retire();
+    def["review"] = true.into();
+    put(&s.app, "retire", def, &[]).await;
+    let main = s.state.get("t").unwrap();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let before = main.store.head_commit().seq;
+    let r = run_retire(&s.app, ANN).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.json()["code"], "review-required");
+    let r = run_retire(&s.app, &format!("{ANN}&dryRun=true")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = send(
+        &s.app,
+        Request::post(format!("/t@dev/queries/retire?{ANN}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    // the branch has no definition of its own, so it runs the one of main
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(main.store.head_commit().seq, before);
+    // a stored query stays with its branch
+    put(
+        &s.app,
+        "all",
+        json!({"query": "SELECT * WHERE { ?s ?p ?o }"}),
+        &[],
+    )
+    .await;
+    let r = send(
+        &s.app,
+        Request::post("/t@dev/queries/all")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+}

@@ -46,7 +46,7 @@ impl PyStoredQueries {
             }),
         )
     }
-    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None,kind="query",owner=None))]
+    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None,kind="query",owner=None,preconditions=None,review=false))]
     #[allow(clippy::too_many_arguments)]
     fn put<'py>(
         &self,
@@ -62,6 +62,8 @@ impl PyStoredQueries {
         if_version: Option<u64>,
         kind: &str,
         owner: Option<String>,
+        preconditions: Option<&Bound<'py, PyAny>>,
+        review: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.write(py)?;
         let def = sparkles::stored::Definition {
@@ -82,6 +84,11 @@ impl PyStoredQueries {
                 Default::default()
             },
             owner,
+            preconditions: preconditions
+                .map(|p| admin::from_py(p, "update preconditions"))
+                .transpose()?
+                .unwrap_or_default(),
+            review,
         };
         let change = sparkles::stored::Change {
             author: author.clone(),
@@ -144,12 +151,11 @@ impl PyStoredQueries {
             if stored.definition.kind != sparkles::stored::DefKind::Update {
                 return Err(sparkles::Error::invalid("expected a stored update"));
             }
-            let bindings = ds.queries().bind_stored(&stored, &params)?;
-            ds.update_with(
-                &stored.definition.query,
+            ds.queries().update_stored(
+                &name,
+                &stored,
+                &params,
                 &sparkles::sparql::QueryOptions {
-                    initial_bindings: bindings.initial,
-                    list_bindings: bindings.lists,
                     cancel: Some(ctl.cancel.flag()),
                     cancellation: extra,
                     deadline: ctl.deadline,

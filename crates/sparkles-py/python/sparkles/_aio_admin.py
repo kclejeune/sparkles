@@ -867,6 +867,8 @@ class StoredQueries(_HandleBase):
         message: str | None = None,
         if_version: int | None = None,
         owner: str | None = None,
+        preconditions: Sequence[Mapping[str, str]] | None = None,
+        review: bool = False,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -879,6 +881,8 @@ class StoredQueries(_HandleBase):
                 results=results,
                 mcp=mcp,
                 kind=kind,
+                preconditions=preconditions,
+                review=review,
                 owner=owner,
                 author=author,
                 message=message,

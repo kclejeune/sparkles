@@ -1908,9 +1908,16 @@ async fn legacy_update_at_c4fd43548(
     if update.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing 'update' parameter"));
     }
-    execute_update(st, ds, Principal::local(), params, headers, update, |_| {
-        Ok(())
-    })
+    execute_update(
+        st,
+        ds,
+        Principal::local(),
+        params,
+        headers,
+        update,
+        true,
+        |_| Ok(()),
+    )
     .await
 }
 

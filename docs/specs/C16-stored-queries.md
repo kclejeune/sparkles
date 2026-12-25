@@ -484,6 +484,39 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   update calls. The JVM builds a VALUES element per list parameter before evaluating
   the stored query. The UI's private query list remains under item 1355.
 
+### Item 1331: guarded stored updates
+
+**Delivered on 2026-12-25.**
+
+- **Definition.** `UpdateCondition` holds `ask` or `shapes` with a `message`, and
+  `Definition` gains `preconditions` and `review`. `Definition::check` refuses both fields
+  on a query. It refuses an ASK with `FROM`, `SERVICE` or an assignment of a parameter,
+  and shapes that do not parse or hold no SHACL term.
+- **Enforcement.** `sparkles::stored_update::govern` composes the conditions with the
+  other checks of the write in `WriteOptions::precondition`. The store runs that check
+  with the writer lock held, on the head snapshot, for a write and for a dry run. SHACL
+  conditions run through the evaluator of the merge gates, and an evaluation error
+  refuses the write. HTTP, MCP, the CLI, the Rust handle and the Python, Node.js and JVM
+  bindings all call `govern`.
+- **Permissions.** Conditions read the whole dataset. A caller with a graph view is
+  refused, because the view could hide what a condition looks for and an unrestricted
+  answer would disclose it.
+- **Pins.** `Stored::check_pins` compares `ifVersion` and `ifDigest` with the resolved
+  definition. `ifHead` now holds together with an `If-Match` header.
+- **Review.** `review: true` refuses a write on `main` with `review-required`. A run over
+  HTTP on a branch without a definition of the name uses the stored update of `main`, as
+  MCP does. The libraries read the catalog of the branch only. Over MCP a
+  stored update follows the `sparqlUpdates` policy of item 462, which it bypassed before.
+- **Provenance.** The commit of a governed run names the definition and its version when
+  the caller gives no message. The `stored_update` audit event records the principal, the
+  branch, the version, the digest, the outcome and the commit without parameter values.
+- **Format 3.** `queries.json` gains `preconditions` and `review`. Formats 1 and 2 are
+  read with the fields absent, the first write stamps format 3, and a reader refuses a
+  format it does not know.
+
+Calling external systems and running imperative scripts stay outside the database. The
+web console does not show or edit the new fields, which is item 1796.
+
 ### Scope changes
 
 **Scheduled stored queries and updates.** The non-goal in §1 excluded query scheduling. Scheduled stored queries and updates, and notebook runs, with delivery of their results are now planned under [ROADMAP](../ROADMAP.md) item 467 in the Roadmap follow-ups of [C26](C26-durable-jobs-and-delivery.md#roadmap-follow-ups).

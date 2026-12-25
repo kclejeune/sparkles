@@ -621,3 +621,81 @@ async fn a_caller_granted_only_the_branch_runs_its_update() {
     let r = post(&s.app, "/wiki/queries/flip", "devw", form, ITEM).await;
     assert!(r.status.is_client_error(), "{}: {}", r.status, r.text());
 }
+
+#[tokio::test]
+async fn preconditions_need_a_view_of_the_whole_dataset() {
+    let s = build(Fixture {
+        extra: format!(
+            r#"
+[[users]]
+name = "part"
+password = "{}"
+[[users.grants]]
+dataset = "wiki"
+level = "write"
+graphs = ["http://ex.org/g"]
+"#,
+            user_pw("part")
+        ),
+        ..Default::default()
+    });
+    let guarded = MARK.replacen(
+        '{',
+        r#"{ "preconditions": [{ "ask": "ASK { ?item ?p ?o }", "message": "no such item" }],"#,
+        1,
+    );
+    let r = put(&s.app, "/$/queries/wiki/mark", "carol", &guarded, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let form = "application/x-www-form-urlencoded";
+    let before = head(&s.state, "wiki");
+    let r = post(&s.app, "/wiki/queries/mark", "part", form, ITEM).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(!r.text().contains("no such item"), "{}", r.text());
+    assert_eq!(head(&s.state, "wiki"), before);
+    // an unrestricted writer runs it, and a missing item gets the definition's message
+    let r = post(&s.app, "/wiki/queries/mark", "bob", form, ITEM).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let none = "item=%3Chttp%3A%2F%2Fex.org%2Fnone%3E";
+    let r = post(&s.app, "/wiki/queries/mark", "bob", form, none).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert!(r.text().contains("no such item"), "{}", r.text());
+}
+
+#[test]
+fn a_governed_update_is_audited_without_its_values() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_, records) = crate::auth_test_support::capture_audit(|| {
+        rt.block_on(async {
+            let s = server();
+            let guarded = MARK.replacen(
+                '{',
+                r#"{ "preconditions": [{ "ask": "ASK { ?item ?p ?o }", "message": "no such item" }],"#,
+                1,
+            );
+            let r = put(&s.app, "/$/queries/wiki/mark", "carol", &guarded, &[]).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+            let form = "application/x-www-form-urlencoded";
+            for item in [ITEM, "item=%3Chttp%3A%2F%2Fex.org%2Fnone%3E"] {
+                post(&s.app, "/wiki/queries/mark", "bob", form, item).await;
+            }
+            post(&s.app, "/wiki/queries/mark?dryRun=true", "bob", form, ITEM).await;
+        })
+    });
+    let runs: Vec<&J> = records
+        .iter()
+        .map(|r| &r["fields"])
+        .filter(|f| f["event"] == "stored_update")
+        .collect();
+    assert_eq!(runs.len(), 2, "{records:?}");
+    assert_eq!(runs[0]["result"], "completed");
+    assert_eq!(runs[0]["version"], 1);
+    assert_eq!(runs[1]["result"], "refused");
+    assert_eq!(runs[1]["status"], 412);
+    for r in runs {
+        assert_eq!(r["query"], "mark");
+        assert!(!r.to_string().contains("ex.org"), "{r}");
+    }
+}

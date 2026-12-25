@@ -1068,7 +1068,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("history.json", 3),
     ds("branches.json", 8),
     ds("branch.json", 2),
-    ds("queries.json", 2),
+    ds("queries.json", crate::stored::FORMAT),
     ds("mappings.json", 1),
     ds("algo.json", 2),
     ds("validation.json", 4),

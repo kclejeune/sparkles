@@ -898,6 +898,13 @@ The console lists per-graph counts only through the listed changes, not as a sep
 table. A patch that ends in `TA` has no preview, because it never reaches the commit
 boundary that a dry run reports.
 
+### Preconditions of stored updates
+
+A dry run of a stored update checks the ASK and SHACL conditions of its definition
+([C16](C16-stored-queries.md#item-1331-guarded-stored-updates)) with the head
+precondition. A refusal has the outcome `precondition-failed` and the message of the
+condition, and an accepted preview lists the changes as for any update.
+
 ### Scope changes
 
 **Interactive multi-request HTTP transactions.** The non-goal in §1 and the rejected alternative in §8 left Sparkles with one request per transaction and no held transaction. Interactive multi-request transactions over HTTP are now planned under [ROADMAP](../ROADMAP.md) item 465 in this spec's Roadmap follow-ups. A dry run stays a preview and is not a held transaction.

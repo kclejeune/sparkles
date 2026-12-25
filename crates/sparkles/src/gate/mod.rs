@@ -91,6 +91,7 @@ mod run;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use run::run_check;
 pub use run::{
     CheckResult, GateControls, Inputs, MAX_MESSAGE_BYTES, Note, Status, SuiteReport, json_len, run,
     run_charged, run_controlled,

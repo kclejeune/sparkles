@@ -819,7 +819,7 @@ pub(super) fn queries(p: &mut Paths) {
         ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
             .params(&["format", "queryReasoningCompat", "reasoningProfile", "maxDerived", "nocache", "at", "send", "execution"])
             .q_int("version", "Run an older version.")
@@ -850,6 +850,14 @@ pub(super) fn queries(p: &mut Paths) {
                 .q_int(
                     "ifHead",
                     "A stored update: write only while this commit is the head.",
+                )
+                .q_int(
+                    "ifVersion",
+                    "A stored update: write only while the definition is at this version.",
+                )
+                .q_str(
+                    "ifDigest",
+                    "A stored update: write only while the definition has this digest.",
                 )
                 .q_str("message", "A stored update: the commit message.")
                 .body(

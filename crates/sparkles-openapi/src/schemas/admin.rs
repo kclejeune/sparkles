@@ -197,6 +197,11 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "datasetCommit": int(),
         "author": string(),
     };
+    let condition = obj_schema! {
+        "ask": string() => "An ASK query. The parameters of the update bind in it.",
+        "shapes": string() => "SHACL shapes in Turtle.",
+        *"message": string() => "What a refused run answers.",
+    };
     let members = props! {
         "name": string(),
         "dataset": string(),
@@ -209,6 +214,8 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "results": string() => "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
         "mcp": boolean() => "Whether the MCP server offers it as a tool.",
         "questions": strings().max_items(20) => "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them.",
+        "preconditions": array(condition).max_items(16) => "Conditions of a stored update, checked in order on the head it would change. Each has a `message` and exactly one of `ask`, an ASK query that must answer true, and `shapes`, SHACL shapes in Turtle that the dataset must conform to. A failed one answers `412` with its message.",
+        "review": boolean() => "Whether a stored update is staged for review: a run on `main` answers `409` with code `review-required`, and a run on a branch commits there.",
         "version": version,
         "changed": boolean() => "On a PUT: whether a new version was stored.",
     };

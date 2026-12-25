@@ -5133,7 +5133,7 @@ growing the write-ahead log.
 
 A dataset can keep [named SPARQL queries and updates](specs/C16-stored-queries.md) with typed parameters. Clients run
 them by name, and the MCP server offers each one as a tool. The definitions are kept in
-the database directory as `queries.json` (format 2), which backups and clones include. An
+the database directory as `queries.json` (format 3), which backups and clones include. An
 in-memory dataset keeps them in memory.
 
 ```json
@@ -5156,6 +5156,8 @@ in-memory dataset keeps them in memory.
 | `questions` | Up to 20 example questions the query answers, each at most 500 characters. The MCP tool `similar_queries` ranks stored queries by them. |
 | `kind` | `"query"` (the default) or `"update"`, which stores one SPARQL Update request. A read gives the SPARQL form, such as `"SELECT"` or `"UPDATE"`, and a `PUT` accepts either form. |
 | `visibility` | `"dataset"` (the default) for every reader of the dataset, or `"private"` for its owner and the dataset's admins. |
+| `preconditions` | Up to 16 conditions of a stored update, each `{ask, message}` or `{shapes, message}`. See [Guarded stored updates](#guarded-stored-updates). |
+| `review` | `true` makes a stored update write branches only, so that a merge brings its changes to `main`. The default is `false`. |
 
 A parameter has a `type`, and optionally a `description`, a `default`, `required`
 (which defaults to `true` without a default), and `enum`, the values a run may give. A
@@ -5244,14 +5246,70 @@ branch selection, the commit author and the receipt. `ifHead=N` writes only whil
 N is the head, and answers `412` otherwise. An `If-Match` or `If-None-Match` in the same
 request must hold as well. `message` sets the commit message, as the
 `Sparkles-Commit-Message` header does. An update's parameters may not be named `dryRun`,
-`message`, `ifHead`, `branch`, `validate`, `validationLimit`, `timeoutSeconds`,
-`changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,
+`message`, `ifHead`, `ifVersion`, `ifDigest`, `branch`, `validate`, `validationLimit`,
+`timeoutSeconds`, `changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,
 `profile`, `rules`, `inputs`, `vocabularies`, `geoDefaultGeometry`, `maxInferred` or
 `threads`, in addition to the names reserved for queries. A run is charged to the
 `update` rate-limit class and reads its body under `--max-update-body-mb`. The server
 resolves the definition in the catalog of the request's branch, from the URI's `version`
-and the owner header, before it charges the run, so a form body's `version` that names a definition of the other kind answers
+and the owner header, before it charges the run. A branch without a definition of the name
+runs the stored update of `main`, while a stored query is found only on its own branch. The
+resolution comes first, so a form body's `version` that names a definition of the other kind answers
 `409`, and so does a redefinition of the other kind while the request waits.
+
+`ifVersion=N` and `ifDigest=HEX` pin the definition. A run whose definition has another
+version or another digest answers `412` before anything executes. A version number starts
+again when a definition is deleted and created anew, so only the digest identifies the
+content. The response carries `Sparkles-Query-Version` and `Sparkles-Query-Digest`.
+
+#### Guarded stored updates
+
+A stored update can state what must hold before it writes. The following definition
+closes a task only while the task is open, and only on a branch.
+
+```json
+{
+  "kind": "update",
+  "query": "PREFIX ex: <http://ex.org/> DELETE { ?t ex:status ?s } INSERT { ?t ex:status \"closed\" } WHERE { ?t ex:status ?s FILTER(?t = ?task) }",
+  "parameters": { "task": { "type": "iri" } },
+  "preconditions": [
+    {
+      "ask": "PREFIX ex: <http://ex.org/> ASK { ?task ex:status \"open\" }",
+      "message": "only an open task can be closed"
+    }
+  ],
+  "review": true
+}
+```
+
+An `ask` condition is an ASK query that must answer `true`. The update's parameters bind
+in it. It cannot have a `FROM` clause, call `SERVICE` or assign a parameter. A `shapes`
+condition holds SHACL shapes in Turtle, and the default graph must conform to them. A
+parameter does not bind in shapes. A text has at most 64 KiB and a `message` at most 500
+characters.
+
+The conditions run in order while the write holds the writer lock, on the head that the
+update would change. No other commit can come between a check and the write. The first
+condition that fails answers `412` with its `message`, and nothing is written. A SHACL
+refusal adds the first violation. A condition that cannot be evaluated refuses the write.
+The conditions share the run's timeout and budgets, and other writers wait while they
+run. `using-graph-uri` and `using-named-graph-uri` do not affect them.
+
+A condition judges the whole dataset, so a caller whose grants cover only some graphs
+gets `403` for a definition with preconditions.
+
+A definition with `review: true` answers `409 review-required` on `main`. The run is sent
+to a branch as `/{ds}@{branch}/queries/{name}`, and the changes reach `main` through a
+[merge](#merges) or a change request. A `dryRun` is allowed on `main`. An MCP agent that
+the memory settings place under review keeps its own approval queue, and its stored
+updates are redirected there as its `sparql_update` calls are.
+
+A dry run checks the conditions as the write does. It reports a refusal with the outcome
+`precondition-failed`, and `changes=N` lists the quads that an accepted run would add and
+remove. A governed run without a `message` commits as `stored update NAME (version N)`.
+Each run that is not a preview is written to the `sparkles::audit` log as `stored_update`
+with the principal, the branch, the definition's version and digest, the outcome and the
+commit. The record leaves out the parameter values.
 
 **Private definitions.** A definition with `visibility: "private"` belongs to the caller
 that stores it, and any caller with `read` through the `query` endpoint keeps private

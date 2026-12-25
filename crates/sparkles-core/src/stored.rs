@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "queries.json";
 
 /// Version of the file's JSON shape. Format 2 adds `kind`, list parameters, `owner`
-/// and `visibility`.
-pub const FORMAT: u32 = 2;
+/// and `visibility`. Format 3 adds `preconditions` and `review` of stored updates.
+pub const FORMAT: u32 = 3;
 
 /// Versions kept per query; older ones are dropped.
 pub const MAX_VERSIONS: usize = 100;
@@ -50,6 +50,15 @@ pub const DEFAULT_MAX_LIST_ITEMS: usize = 1_000;
 
 /// Hard ceiling on list parameter `maxItems`.
 pub const MAX_LIST_ITEMS: usize = 10_000;
+
+/// Most preconditions of a stored update.
+pub const MAX_PRECONDITIONS: usize = 16;
+
+/// Largest text of one precondition, in bytes.
+pub const MAX_PRECONDITION_BYTES: usize = 64 << 10;
+
+/// Longest refusal message of a precondition, in characters.
+pub const MAX_REFUSAL_CHARS: usize = 500;
 
 /// Most example questions of a definition.
 pub const MAX_QUESTIONS: usize = 20;
@@ -92,6 +101,8 @@ pub const RESERVED_UPDATE: &[&str] = &[
     "dryRun",
     "message",
     "ifHead",
+    "ifVersion",
+    "ifDigest",
     "branch",
     "validate",
     "validationLimit",
@@ -304,6 +315,78 @@ impl Visibility {
     }
 }
 
+/// A condition the dataset must meet before a stored update writes. Exactly one of `ask`
+/// and `shapes` is given.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateCondition {
+    /// An ASK query that must answer `true`. The update's parameters bind in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+    /// SHACL shapes in Turtle that the dataset must conform to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shapes: Option<String>,
+    /// What a refused run answers.
+    pub message: String,
+}
+
+impl UpdateCondition {
+    /// Check the condition of an update whose parameters are `parameters`.
+    fn check(&self, parameters: &BTreeMap<String, Parameter>) -> std::result::Result<(), String> {
+        if self.message.trim().is_empty() {
+            return Err("message must not be empty".into());
+        }
+        if self.message.chars().count() > MAX_REFUSAL_CHARS {
+            return Err(format!(
+                "message has at most {MAX_REFUSAL_CHARS} characters"
+            ));
+        }
+        let bounded = |text: &str| {
+            if text.len() > MAX_PRECONDITION_BYTES {
+                return Err(format!(
+                    "the text has at most {MAX_PRECONDITION_BYTES} bytes"
+                ));
+            }
+            Ok(())
+        };
+        match (&self.ask, &self.shapes) {
+            (Some(ask), None) => {
+                bounded(ask)?;
+                let parsed = parse(ask).map_err(|e| format!("ask: {e}"))?;
+                if kind_of(&parsed) != Kind::Ask {
+                    return Err("ask must be an ASK query".into());
+                }
+                if parsed.dataset().is_some() {
+                    return Err("ask must not have a FROM clause".into());
+                }
+                crate::sparql::check_no_service(&parsed).map_err(|e| format!("ask: {e}"))?;
+                let mut assigns = Vec::new();
+                assigned(pattern(&parsed), &mut assigns);
+                if let Some(name) = assigns.iter().find(|a| parameters.contains_key(*a)) {
+                    return Err(format!("ask assigns the parameter ?{name} itself"));
+                }
+                Ok(())
+            }
+            (None, Some(shapes)) => {
+                bounded(shapes)?;
+                let mut shacl = false;
+                for t in oxttl::TurtleParser::new().for_slice(shapes.as_bytes()) {
+                    let t = t.map_err(|e| format!("shapes: {e}"))?;
+                    shacl |= t
+                        .predicate
+                        .as_str()
+                        .starts_with("http://www.w3.org/ns/shacl#");
+                }
+                if !shacl {
+                    return Err("shapes holds no SHACL shape".into());
+                }
+                Ok(())
+            }
+            _ => Err("give exactly one of ask and shapes".into()),
+        }
+    }
+}
+
 /// What a client stores: the query (or update) and how to run it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -338,6 +421,15 @@ pub struct Definition {
     /// the owner and to admins).
     #[serde(default, skip_serializing_if = "Visibility::is_dataset")]
     pub visibility: Visibility,
+    /// Conditions of a stored update, checked in order on the head the update would
+    /// change, with the writer lock held. The first one that fails refuses the run with
+    /// its message, and nothing is written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preconditions: Vec<UpdateCondition>,
+    /// Whether a run of a stored update must be staged for review: it commits on a
+    /// branch and is refused on `main`, where only a preview runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub review: bool,
 }
 
 /// The kind of a stored definition's SPARQL text after checking.
@@ -551,6 +643,20 @@ impl Definition {
                 (Kind::Update, assigns)
             }
         };
+        if self.kind == DefKind::Query && (!self.preconditions.is_empty() || self.review) {
+            return Err(invalid(
+                "preconditions and review apply to stored updates only",
+            ));
+        }
+        if self.preconditions.len() > MAX_PRECONDITIONS {
+            return Err(invalid(format!(
+                "preconditions: at most {MAX_PRECONDITIONS} conditions"
+            )));
+        }
+        for (i, c) in self.preconditions.iter().enumerate() {
+            c.check(&self.parameters)
+                .map_err(|e| invalid(format!("preconditions[{i}]: {e}")))?;
+        }
         let reserved_extra = match self.kind {
             DefKind::Update => RESERVED_UPDATE,
             DefKind::Query => &[],
@@ -685,6 +791,12 @@ impl Definition {
             return Err(invalid("a private definition must have an owner"));
         }
         Ok(kind)
+    }
+
+    /// Whether a run of this update is governed: it has preconditions or is staged for
+    /// review. A governed run names its definition in its commit and in the audit log.
+    pub fn is_governed(&self) -> bool {
+        self.review || !self.preconditions.is_empty()
     }
 
     /// The result of binding parameters: single-value bindings go into
@@ -1020,6 +1132,25 @@ impl Bindings {
     pub fn is_empty(&self) -> bool {
         self.initial.is_empty() && self.lists.is_empty()
     }
+
+    /// The bindings of the variables that occur in `text`. A list bound in a query that
+    /// does not use it would still join its rows.
+    pub fn mentioned_in(&self, text: &str) -> Bindings {
+        Bindings {
+            initial: self
+                .initial
+                .iter()
+                .filter(|(name, _)| mentions(text, name))
+                .cloned()
+                .collect(),
+            lists: self
+                .lists
+                .iter()
+                .filter(|(name, _)| mentions(text, name))
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 // ----------------------------------------------------------------- versions ------
@@ -1052,6 +1183,31 @@ pub struct Stored {
     #[serde(flatten)]
     pub version: Version,
     pub definition: Definition,
+}
+
+impl Stored {
+    /// Check the definition a run resolved against the version and the digest its caller
+    /// expects. Version numbers start again when a definition is deleted and created
+    /// anew, so only the digest pins its content.
+    pub fn check_pins(&self, version: Option<u64>, digest: Option<&str>) -> Result<()> {
+        if let Some(want) = version
+            && want != self.version.version
+        {
+            return Err(Error::PreconditionFailed(format!(
+                "ifVersion: the definition is at version {}, not {want}",
+                self.version.version
+            )));
+        }
+        if let Some(want) = digest
+            && want != self.version.digest
+        {
+            return Err(Error::PreconditionFailed(format!(
+                "ifDigest: version {} of the definition has another digest",
+                self.version.version
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

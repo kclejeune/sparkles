@@ -49,6 +49,7 @@ pub mod search;
 pub mod shared_entity;
 pub mod skos;
 pub mod stats;
+pub mod stored_update;
 pub mod syntax;
 pub mod terms;
 pub mod valid_time;

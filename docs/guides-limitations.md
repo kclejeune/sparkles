@@ -33,6 +33,7 @@ This page consolidates the current technical and operational boundaries across a
 - CSVW checks support strict failure and warning modes (`--csvw-errors warn`, `csvwErrors`). Template lookups keep stored blank nodes in every loader that has them, and the Node.js and JVM bindings have no table loader.
 - [JSON-LD forms](querying/formats-and-tooling.md#json-ld-forms) build the whole document in memory, refuse RDF 1.2 triple terms, and read only registered remote contexts. The JSON-LD 1.0 processing mode and JSON-LD in HTML scripts are unsupported, and the language bindings and MCP tools do not expose the forms (item 1782).
 - Sparkles omits openCypher, [JSON query languages](specs/C24-json-query-languages.md), and standalone Datalog `?-` queries, while `sparkles queries` manages stored queries locally and remotely via `--server`.
+- Preconditions of stored updates refuse callers limited to some graphs, and parameters do not bind in their SHACL shapes. The web console neither shows nor edits preconditions and review, and saving a query there under the name of a stored update replaces the update.
 
 ## Reasoning and validation
 

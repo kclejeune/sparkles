@@ -153,6 +153,25 @@
 - **Format.** `watches.json` is written as format 3 while a watch uses `inferred` or
   `mailOwn` or holds a match made under triple protections. Older releases refuse format 3.
 
+### Guarded stored updates
+
+- A stored update can carry `preconditions`, which are ASK queries or SHACL shapes with a
+  refusal message. They run under the writer lock on the head that the update would
+  change, and a refusal answers `412` and writes nothing. A dry run reports the same
+  refusal in its preview.
+- `review: true` in a stored update refuses runs on `main` with `409 review-required`, so
+  its changes arrive through a branch and a merge. Over HTTP, a branch without a
+  definition of the name runs the stored update of `main`.
+- Runs of stored updates accept `ifVersion` and `ifDigest`, which refuse a definition
+  that changed since it was reviewed. Their responses now carry `Sparkles-Query-Digest`.
+- Governed runs name their definition in the commit message and in the audit log.
+- Fixed stored updates over MCP, which wrote to `main` for agents whose `sparql_update`
+  calls are held for review. They now go to the same approval queue.
+- `ifHead` on a stored update no longer replaces an `If-Match` header of the same request.
+- `queries.json` is now format 3. Formats 1 and 2 are read, and earlier releases refuse a
+  file that this release has written. A stored update with a parameter named `ifVersion`
+  or `ifDigest` has to rename it, because both are request parameters now.
+
 ### Internal errors
 
 - Unexpected failures no longer send their cause to clients. REST and MCP answer a fixed

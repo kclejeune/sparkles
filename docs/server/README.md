@@ -71,7 +71,9 @@ runs requests and edits the schema.
 
 Manage versioned definitions at `/$/queries/{ds}` (`If-Match` on edits) or with the
 [stored query CLI](../USAGE.md#stored-queries), and invoke them at `/{ds}/queries/{name}`.
-Parameters bind RDF terms under caller grants and budgets. Definitions live in
+Parameters bind RDF terms under caller grants and budgets. A stored update can require
+ASK or SHACL [preconditions](../API.md#guarded-stored-updates), pin its head and definition
+and write only to a branch for review. Definitions live in
 `queries.json`, survive backups and clones, and expose MCP tools
 ([API.md](../API.md#stored-queries)).
 

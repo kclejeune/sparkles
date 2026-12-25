@@ -149,7 +149,7 @@ dataset beyond loopback.
 | Restrict access | [Grants](server/README.md#access-control-and-security) apply per dataset, graph, branch, endpoint or triple. |
 | Sign in with a smart card | [Client certificates](API.md#client-certificates) from CAC, PIV and YubiKey hardware name principals, with key usage, policy and CRL checks. |
 | Protect traffic | [TLS profiles](USAGE.md#tls-profiles) default to TLS 1.3 with hybrid post-quantum key exchange and include a CNSA 2.0 profile. |
-| Offer fixed operations | [Stored queries and updates](USAGE.md#stored-queries) take typed parameters. [GraphQL](USAGE.md#graphql) supports queries and optional mutations, with a [web playground and schema editor](visualization/explore-and-query.md#graphql-page). |
+| Offer fixed operations | [Stored queries and updates](USAGE.md#stored-queries) take typed parameters. An update can require [preconditions and review](API.md#guarded-stored-updates). [GraphQL](USAGE.md#graphql) supports queries and optional mutations, with a [web playground and schema editor](visualization/explore-and-query.md#graphql-page). |
 | Protect a branch | [Gate suites](API.md#required-gate-suites) must pass before a merge. A suite can combine SHACL shapes with SPARQL, lint and OWL [conservativity](reasoning/validation.md#gate-suite-validation) checks. HTTP, MCP, the [CLI](USAGE.md#merge-gates), the bindings and [C](USAGE.md#merge-gates-from-c) manage it. |
 | Track source vocabularies | The [resource catalog](server/README.md#resource-catalog) records downloads, versions and redistribution licences, and proposes version updates. |
 | Publish IRIs | [Linked-data publishing](server/README.md#linked-data-publishing) serves HTML to browsers and RDF to other clients at the same address. |

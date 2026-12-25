@@ -322,6 +322,8 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                         kind: Default::default(),
                         owner: None,
                         visibility: Default::default(),
+                        preconditions: Vec::new(),
+                        review: false,
                     }
                 }
             };

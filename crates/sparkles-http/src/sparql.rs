@@ -717,6 +717,7 @@ pub(super) async fn update_endpoint(
         headers,
         RequestText::new(update, body),
         dry_run,
+        true,
         |opts| {
             #[cfg(feature = "shacl")]
             {
@@ -936,7 +937,9 @@ fn preview_update(params: &Params, body: &[u8]) -> ApiResult<UpdatePreview> {
 /// outbound and file-load policy, the protocol's USING graphs, the update timeout and
 /// budgets, the caller's graph view, in-process SERVICE, the write options of `params`
 /// and `headers`, dry runs and the receipt. `adjust` changes the options last, as a stored
-/// update binds its parameters.
+/// update binds its parameters. `may_inline` is false for an update whose precondition
+/// evaluates queries, which must never run on a receiving thread.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_update(
     st: Arc<AppState>,
     ds: Arc<Dataset>,
@@ -944,6 +947,7 @@ pub async fn execute_update(
     params: Params,
     headers: HeaderMap,
     update: String,
+    may_inline: bool,
     adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
 ) -> ApiResult {
     execute_update_with_mode(
@@ -954,6 +958,7 @@ pub async fn execute_update(
         headers,
         RequestText::new(update, Default::default()),
         DryRunMode::Optional,
+        may_inline,
         adjust,
     )
     .await
@@ -968,6 +973,7 @@ async fn execute_update_with_mode(
     headers: HeaderMap,
     update: RequestText,
     dry_run: DryRunMode,
+    may_inline: bool,
     adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
 ) -> ApiResult {
     sparkles_runtime::obs::log_query_text(&update);
@@ -1005,17 +1011,18 @@ async fn execute_update_with_mode(
     opts.write.author = author(&p);
     opts.write.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
+    // a client that disconnects drops this future: the update stops at its next check
+    // (or while it waits for the writer lock) and commits nothing
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    opts.cancel = Some(cancel.clone());
+    opts.write.cancel = Some(cancel);
+    // after the cancel flags, which the preconditions of a stored update keep
     adjust(&mut opts)?;
     // a write that names the state it expects keeps the branch name through publication
     let reviewed_source = branches::conditional_write(&ds, &mut opts.write);
     if st.read_only && opts.write.dry_run.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
-    // a client that disconnects drops this future: the update stops at its next check
-    // (or while it waits for the writer lock) and commits nothing
-    let (cancel, _cancel_on_drop) = cancel_on_drop();
-    opts.cancel = Some(cancel.clone());
-    opts.write.cancel = Some(cancel);
     let wanted = receipt_wanted(&params, &headers);
     let timeout = opts.timeout;
     let restricted = opts.graphs.is_some();
@@ -1066,6 +1073,7 @@ async fn execute_update_with_mode(
     // blocking pool. A larger update, and a stored update whose list bindings the parse
     // expands into each operation, is parsed on the blocking pool.
     if feed.is_some()
+        || !may_inline
         || update.len() > inline::QUICK_UPDATE_BYTES
         || !opts.list_bindings.is_empty()
         || !inline::available()

@@ -5216,13 +5216,13 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Run a stored query
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         get: operations["runStoredQuery"];
         put?: never;
         /**
          * Run a stored query or update (POST)
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         post: operations["runStoredQueryPost"];
         delete?: never;
@@ -15792,11 +15792,22 @@ export interface components {
             parameters?: {
                 [key: string]: unknown;
             };
+            /** @description Conditions of a stored update, checked in order on the head it would change. Each has a `message` and exactly one of `ask`, an ASK query that must answer true, and `shapes`, SHACL shapes in Turtle that the dataset must conform to. A failed one answers `412` with its message. */
+            preconditions?: {
+                /** @description An ASK query. The parameters of the update bind in it. */
+                ask?: string;
+                /** @description What a refused run answers. */
+                message: string;
+                /** @description SHACL shapes in Turtle. */
+                shapes?: string;
+            }[];
             query: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
             /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
             results?: string;
+            /** @description Whether a stored update is staged for review: a run on `main` answers `409` with code `review-required`, and a run on a branch commits there. */
+            review?: boolean;
             version?: {
                 author?: string;
                 created: string;
@@ -15831,11 +15842,22 @@ export interface components {
             parameters?: {
                 [key: string]: unknown;
             };
+            /** @description Conditions of a stored update, checked in order on the head it would change. Each has a `message` and exactly one of `ask`, an ASK query that must answer true, and `shapes`, SHACL shapes in Turtle that the dataset must conform to. A failed one answers `412` with its message. */
+            preconditions?: {
+                /** @description An ASK query. The parameters of the update bind in it. */
+                ask?: string;
+                /** @description What a refused run answers. */
+                message: string;
+                /** @description SHACL shapes in Turtle. */
+                shapes?: string;
+            }[];
             query: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
             /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
             results?: string;
+            /** @description Whether a stored update is staged for review: a run on `main` answers `409` with code `review-required`, and a run on a branch commits there. */
+            review?: boolean;
             version?: {
                 author?: string;
                 created: string;
@@ -15872,10 +15894,21 @@ export interface components {
                 parameters?: {
                     [key: string]: unknown;
                 };
+                /** @description Conditions of a stored update, checked in order on the head it would change. Each has a `message` and exactly one of `ask`, an ASK query that must answer true, and `shapes`, SHACL shapes in Turtle that the dataset must conform to. A failed one answers `412` with its message. */
+                preconditions?: {
+                    /** @description An ASK query. The parameters of the update bind in it. */
+                    ask?: string;
+                    /** @description What a refused run answers. */
+                    message: string;
+                    /** @description SHACL shapes in Turtle. */
+                    shapes?: string;
+                }[];
                 /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
                 questions?: string[];
                 /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
                 results?: string;
+                /** @description Whether a stored update is staged for review: a run on `main` answers `409` with code `review-required`, and a run on a branch commits there. */
+                review?: boolean;
                 version: {
                     author?: string;
                     created: string;
@@ -36969,6 +37002,10 @@ export interface operations {
                 "using-named-graph-uri"?: string[];
                 /** @description A stored update: write only while this commit is the head. */
                 ifHead?: number;
+                /** @description A stored update: write only while the definition is at this version. */
+                ifVersion?: number;
+                /** @description A stored update: write only while the definition has this digest. */
+                ifDigest?: string;
                 /** @description A stored update: the commit message. */
                 message?: string;
             };

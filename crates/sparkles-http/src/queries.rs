@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use sparkles_runtime::http::queries_ctx::{
-    SPARKLES_QUERY_OWNER, SPARKLES_QUERY_VERSION, owner_header, run_target, version_param,
+    SPARKLES_QUERY_OWNER, SPARKLES_QUERY_VERSION, owner_header, resolve_run, run_target,
+    version_param,
 };
 
 /// Version numbers restart when a definition is deleted and recreated.
@@ -399,28 +400,100 @@ fn values(
     Ok(out)
 }
 
-/// The `ifHead` and `message` request parameters of a stored update's run.
-fn update_controls(params: &Params) -> ApiResult<(Option<u64>, Option<std::sync::Arc<str>>)> {
-    let if_head = params
-        .get("ifHead")
-        .map(|v| {
-            v.trim()
-                .parse::<u64>()
-                .map_err(|_| err(StatusCode::BAD_REQUEST, "ifHead must be a commit number"))
-        })
-        .transpose()?;
+/// The request parameters of a stored update's run that are not the write path's own.
+struct UpdateControls {
+    /// the head commit the write expects
+    if_head: Option<u64>,
+    /// the version of the definition the caller expects
+    if_version: Option<u64>,
+    /// the digest of the definition the caller expects
+    if_digest: Option<String>,
+    message: Option<Arc<str>>,
+}
+
+/// The `ifHead`, `ifVersion`, `ifDigest` and `message` request parameters of a stored
+/// update's run.
+fn update_controls(params: &Params) -> ApiResult<UpdateControls> {
+    let number = |name: &str, what: &str| {
+        params
+            .get(name)
+            .map(|v| {
+                v.trim().parse::<u64>().map_err(|_| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        format!("{name} must be a {what} number"),
+                    )
+                })
+            })
+            .transpose()
+    };
     let message = match params.get("message") {
         Some(m) => sparkles::annotations::validate_message(m)
             .map_err(|e| err(StatusCode::BAD_REQUEST, format!("message: {e}")))?,
         None => None,
     };
-    Ok((if_head, message))
+    Ok(UpdateControls {
+        if_head: number("ifHead", "commit")?,
+        if_version: number("ifVersion", "version")?,
+        if_digest: params.get("ifDigest").map(|d| d.trim().to_string()),
+        message,
+    })
+}
+
+/// The answer to a run that the policy of its definition refuses before it starts.
+fn governance_error(e: sparkles::Error) -> ApiError {
+    if let sparkles::Error::Conflict(m) = &e
+        && let Some(m) = m.strip_prefix(sparkles::stored_update::REVIEW_REQUIRED)
+    {
+        return super::err_code(StatusCode::CONFLICT, "review-required", m);
+    }
+    e.into()
+}
+
+/// Record the outcome of a governed update's run in the audit log. Parameter values stay
+/// out of it.
+fn audit_update(
+    ds: &Dataset,
+    p: &Principal,
+    name: &str,
+    stored: &Stored,
+    outcome: &ApiResult<Response>,
+) {
+    let (result, status) = match outcome {
+        Ok(r) => ("completed", r.status()),
+        Err(e) => ("refused", e.status()),
+    };
+    tracing::info!(
+        target: "sparkles::audit",
+        event = "stored_update",
+        principal = %p.id(),
+        dataset = %ds.name,
+        branch = %ds.branch_name(),
+        query = %name,
+        version = stored.version.version,
+        digest = %stored.version.digest,
+        result,
+        status = status.as_u16(),
+        commit = outcome
+            .as_ref()
+            .ok()
+            .and_then(|r| r.headers().get("sparkles-commit"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "a governed stored update ran"
+    );
 }
 
 /// `ifHead`: the write goes ahead only while commit `expected` is the dataset's head,
-/// checked with the writer lock held.
-fn head_precondition(expected: u64) -> sparkles::guard::Precondition {
+/// checked with the writer lock held after the condition `earlier`.
+fn head_precondition(
+    expected: u64,
+    earlier: Option<sparkles::guard::Precondition>,
+) -> sparkles::guard::Precondition {
     sparkles::guard::Precondition::new(move |head: &sparkles::store::Snapshot| {
+        if let Some(p) = &earlier {
+            p.check(head)?;
+        }
         if head.commit == expected {
             Ok(())
         } else {
@@ -468,8 +541,7 @@ pub(super) async fn run(
     let queries = ds.dataset.queries();
     // one lookup resolves the name for the caller and checks the requested version's own
     // visibility, and the run binds exactly that version
-    let stored = queries
-        .get_visible(&name, version, p.viewer(&ds.name, owner.as_deref()))
+    let stored = resolve_run(&st, &ds, &p, &name, version, owner.as_deref())
         .ok_or_else(|| not_found(&ds.name, &name))?;
     // Check the very definition we bind below. A name and version alone can
     // identify an update after a delete followed by a new definition.
@@ -529,39 +601,53 @@ pub(super) async fn run(
         super::history::reject_at(&params)?;
         let given = values(&params, json_body, true)?;
         let bindings = queries.bind_stored(&stored, &given)?;
-        let (if_head, message) = update_controls(&params)?;
-        let r = super::execute_update(
+        let controls = update_controls(&params)?;
+        stored.check_pins(controls.if_version, controls.if_digest.as_deref())?;
+        let governed = stored.definition.is_governed();
+        // a preview changes nothing, so the audit log leaves it out
+        let previewed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = super::execute_update(
             st.0.clone(),
-            ds,
-            p,
+            ds.clone(),
+            p.clone(),
             params,
             headers,
-            stored.definition.query,
-            move |opts| {
-                opts.initial_bindings = bindings.initial;
-                opts.list_bindings = bindings.lists;
-                if let Some(h) = if_head {
-                    // an `If-Match` of the request holds as well
-                    let conditional = opts.write.precondition.take();
-                    let head = head_precondition(h);
-                    opts.write.precondition =
-                        Some(sparkles::guard::Precondition::new(move |snap| {
-                            if let Some(conditional) = &conditional {
-                                conditional.check(snap)?;
-                            }
-                            head.check(snap)
-                        }));
+            stored.definition.query.clone(),
+            stored.definition.preconditions.is_empty(),
+            {
+                let (stored, name, previewed) = (stored.clone(), name.clone(), previewed.clone());
+                let on_main = ds.branch_name() == sparkles::branch::MAIN;
+                move |opts| {
+                    if let Some(h) = controls.if_head {
+                        // an If-Match of the request holds as well
+                        let earlier = opts.write.precondition.take();
+                        opts.write.precondition = Some(head_precondition(h, earlier));
+                    }
+                    if controls.message.is_some() {
+                        opts.write.message = controls.message;
+                    }
+                    previewed.store(
+                        opts.write.dry_run.is_some(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    sparkles::stored_update::govern(&name, &stored, &bindings, on_main, opts)
+                        .map_err(governance_error)?;
+                    opts.initial_bindings = bindings.initial;
+                    opts.list_bindings = bindings.lists;
+                    Ok(())
                 }
-                if message.is_some() {
-                    opts.write.message = message;
-                }
-                Ok(())
             },
         )
-        .await?;
-        let mut r = r;
+        .await;
+        if governed && !previewed.load(std::sync::atomic::Ordering::Relaxed) {
+            audit_update(&ds, &p, &name, &stored, &ran);
+        }
+        let mut r = ran?;
         if let Ok(h) = HeaderValue::from_str(&v.to_string()) {
             r.headers_mut().insert(SPARKLES_QUERY_VERSION, h);
+        }
+        if let Ok(h) = HeaderValue::from_str(&stored.version.digest) {
+            r.headers_mut().insert(SPARKLES_QUERY_DIGEST, h);
         }
         return Ok(r);
     }

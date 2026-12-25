@@ -347,10 +347,10 @@ pub(super) fn reviewed_write(
 }
 
 /// [`reviewed_write`] for an ordinary write that names the state it expects, whether by
-/// `If-Match`, `If-None-Match`, `ifHead` or `expect`. The caller has set the precondition
-/// of `opts`. A write without a precondition keeps the unconditional behaviour. A dry run
-/// publishes nothing, so it binds no branch name, but it stages its prefixes to be
-/// refused where the write would be.
+/// `If-Match`, `If-None-Match`, `ifHead`, `expect` or the conditions of a stored update.
+/// The caller has set the precondition of `opts`. A write without a precondition keeps
+/// the unconditional behaviour. A dry run publishes nothing, so it binds no branch name,
+/// but it stages its prefixes to be refused where the write would be.
 pub(super) fn conditional_write(
     ds: &Arc<Dataset>,
     opts: &mut sparkles::guard::WriteOptions,

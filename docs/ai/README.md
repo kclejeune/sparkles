@@ -20,7 +20,8 @@ Sparkles serves MCP over stdio, Streamable HTTP via `serve --mcp` at `/$/mcp` (r
 
 - **Profiles:** CLI and server flags select `all` (default), `explore`, `memory`, or admin subsets spanning schemas, SPARQL, plans, paths, semantic search, Ask, validation, algorithms, GraphQL, OWL 2, views, gates, and catalog tools ([tool profiles](../API.md#tool-profiles)).
 - **Grounding and auth:** grounding checks (query verification, entity linking, recall, and similar-query lookup) run bounded with `SERVICE` disabled. HTTP runs as the authenticated caller; OAuth 2.1 publishes RFC 9728 metadata and enforces sign-in with `--mcp-require-auth` ([OAuth guide](../USAGE.md#connecting-with-oauth)).
-- **Guarded writes:** writes require opt-in flags and grants, reject `LOAD`, enforce validation guards, and support dry-run, `ifHead`, and RDF Patch. Setting `sparqlUpdates` to review mode redirects `main` updates to a per-agent proposal branch.
+- **Guarded writes:** writes require opt-in flags and grants, reject `LOAD`, enforce validation guards, and support dry-run, `ifHead`, and RDF Patch. Setting `sparqlUpdates` to review mode redirects `main` updates, including stored updates, to a per-agent proposal branch.
+- **Typed actions:** a stored update is a tool of its own, and its definition can require ASK or SHACL [preconditions](../API.md#guarded-stored-updates) and review on a branch. `ifHead`, `ifVersion` and `ifDigest` pin what the agent reviewed.
 - **Scratch branches and resources:** branch tools create, preview-merge, delete, and hand off branches to up to 16 reviewers, expiring idle branches via TTL unless kept. The server also exposes schemas, prefixes, stored queries, inboxes, change URIs, and 8 workflow prompts.
 
 ## Questions in plain language

@@ -2247,6 +2247,19 @@ curl -X PUT localhost:3030/$/queries/books/finish -H 'Content-Type: application/
 curl -X POST 'localhost:3030/books/queries/finish?dryRun=true' --data-urlencode 'book=<http://ex.org/b1>'
 ```
 
+A stored update can carry `preconditions`, each an ASK query or SHACL shapes with the
+message of a refusal. The server checks them under the writer lock, so the state that was
+checked is the state that the update changes. `review: true` keeps the update off `main`
+and lets it write a branch, whose merge is the approval. `ifHead`, `ifVersion` and
+`ifDigest` make a run conditional on the reviewed head and definition.
+[Guarded stored updates](API.md#guarded-stored-updates) describes the rules.
+
+```sh
+sparkles queries put finish --server http://localhost:3030 --dataset books --json finish.json
+curl -X POST 'localhost:3030/books@review/queries/finish?ifVersion=1' \
+  --data-urlencode 'book=<http://ex.org/b1>'
+```
+
 A parameter with `list: true` takes several values, as `?city=a&city=b` or a JSON array,
 and an empty list matches nothing. A definition with `visibility: "private"` belongs to
 the caller that stores it and is shown to nobody else but the dataset's admins.
