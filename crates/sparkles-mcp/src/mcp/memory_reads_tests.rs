@@ -511,3 +511,141 @@ async fn reanchoring_keeps_stored_blank_nodes() {
     );
     assert_eq!(rows(&server, None, &copied), [["\"Ana\""]]);
 }
+
+/// Relinking counts a triple that names the entity twice once.
+#[tokio::test(flavor = "multi_thread")]
+async fn relink_counts_a_self_reference_once() {
+    let mut data = String::from("<urn:to> <urn:p> <urn:o> .\n");
+    for i in 0..5001 {
+        let _ = writeln!(data, "<urn:from> <urn:p{i}> <urn:from> .");
+    }
+    let (server, app) = writable(&format!("<urn:g> {{ {data} }}")).await;
+    branch(&server, "review.x");
+    let (s, v) = relink(&app).await;
+    assert_eq!(s, 200, "{v}");
+    let on = Some("review.x");
+    let moved = "SELECT ?p { GRAPH <urn:g> { <urn:to> ?p <urn:to> } }";
+    assert_eq!(rows(&server, on, moved).len(), 5001);
+    let left = "SELECT ?p { GRAPH <urn:g> { { <urn:from> ?p ?o } UNION { ?s ?p <urn:from> } } }";
+    assert!(rows(&server, on, left).is_empty());
+}
+
+/// Retention keeps every old session with a fact no reviewed graph asserts, also when no
+/// live reifier describes the fact and more graphs are reviewed than it reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_unconsolidated_facts_without_a_live_reifier() {
+    let old = "\"2001-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    let session = |name: &str, fact: &str| {
+        format!(
+            "<{BASE}kc/sessions/{name}> {{ {fact} . <urn:act-{name}> a prov:Activity ; prov:startedAtTime {old} }}\n"
+        )
+    };
+    let nested = "<urn:a> <urn:says> <<( <urn:x> <urn:y> <urn:z> )>>";
+    let invalidated = "<urn:a> <urn:was> <urn:b> . <urn:r> rdf:reifies <<( <urn:a> <urn:was> <urn:b> )>> ; prov:wasInvalidatedBy <urn:act>";
+    let trig = format!(
+        "{TRIG}{}<urn:consolidated> {{ <urn:a> <urn:known> <urn:b> }}\n{}{}{}{}{}",
+        graphs("urn:reviewed:", 5001),
+        session("known", "<urn:a> <urn:known> <urn:b>"),
+        session("plain", "<urn:a> <urn:open> <urn:b>"),
+        session(
+            "titled",
+            "<urn:book> <http://purl.org/dc/terms/title> \"t\""
+        ),
+        session("nested", nested),
+        session("invalidated", invalidated),
+    );
+    let (server, _) = writable(&trig).await;
+    let v = scan(
+        &server,
+        "memory_retention_scan",
+        json!({"dataset": "org", "after": "1d"}),
+    );
+    assert_eq!(
+        v["delete"],
+        json!([format!("{BASE}kc/sessions/known")]),
+        "{v}"
+    );
+    let kept = v["graphs"].as_array().unwrap();
+    assert_eq!(kept.len(), 5, "{v}");
+    let open = kept.iter().filter(|g| g["kept"] == "unconsolidated");
+    assert_eq!(open.count(), 4, "{v}");
+}
+
+/// The inbox lists the facts no reifier describes, and not what memory records about its
+/// own sources, activities and agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inbox_lists_plain_facts_without_bookkeeping() {
+    let g = format!("{BASE}kc/sessions/s1");
+    let trig = format!(
+        "{TRIG}@prefix dct: <http://purl.org/dc/terms/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <{g}> {{
+          <{g}> dct:title \"session\" ; rdfs:label \"session\" .
+          <urn:src> a prov:Entity ; spk:contentDigest \"d\" ; spk:rendition <urn:rend> ; dct:title \"source\" ; dct:format \"text/plain\" ; rdfs:label \"source\" .
+          <urn:rend> a spk:TextRendition ; prov:wasDerivedFrom <urn:src> .
+          <urn:act> a prov:Activity ; rdfs:label \"a commit\" ; <urn:decided> \"yes\" .
+          <urn:agent> a prov:SoftwareAgent ; rdfs:label \"agent\" .
+          <urn:book> a <urn:Book> ; dct:title \"book\" ; rdfs:label \"book\"
+        }}"
+    );
+    let (_, app) = writable(&trig).await;
+    let v = get(&app, "/$/memory/org/inbox").await;
+    let mut found: Vec<String> = inbox_facts(&v)
+        .iter()
+        .map(|f| format!("{} {}", f["s"].as_str().unwrap(), f["p"].as_str().unwrap()))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "<urn:act> <urn:decided>",
+            "<urn:book> <http://purl.org/dc/terms/title>",
+            "<urn:book> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+            "<urn:book> <http://www.w3.org/2000/01/rdf-schema#label>",
+        ],
+        "{v}"
+    );
+}
+
+/// The guard's dry run would write another blank node than the one a fact names, so the
+/// fact shows `unchecked` and does not pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_signal_of_a_blank_node_is_unchecked() {
+    let session = format!("{BASE}kc/sessions/s1");
+    let (_, app) = writable(&format!(
+        "{TRIG}<{session}> {{ {} <urn:a> <urn:object> _:b . <urn:a> <urn:iri> <urn:b> }}",
+        reified("urn:r", "_:b <urn:subject> <urn:a>"),
+    ))
+    .await;
+    let (s, v) = send(
+        &app,
+        "PUT",
+        "/$/settings/org/memory",
+        &json!({"agentGraphs": [format!("{BASE}*")], "consolidatedGraph": "urn:consolidated"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let v = get(&app, "/$/memory/org/inbox").await;
+    let mut found: Vec<(String, String)> = inbox_facts(&v)
+        .iter()
+        .map(|f| {
+            (
+                f["p"].as_str().unwrap().to_string(),
+                f["signals"]["guard"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    found.sort();
+    let expected = [
+        ("<urn:iri>", "pass"),
+        ("<urn:object>", "unchecked"),
+        ("<urn:subject>", "unchecked"),
+    ]
+    .map(|(p, s)| (p.to_string(), s.to_string()));
+    assert_eq!(found, expected, "{v}");
+    for f in inbox_facts(&v) {
+        if f["signals"]["guard"] == "unchecked" {
+            assert_eq!(f["passes"], false, "{f}");
+        }
+    }
+}

@@ -543,6 +543,32 @@ impl Tools<'_> {
             n = k;
             text = t;
         }
+        // the prefix line counts toward maxChars too: facts go until it fits
+        let used = terms.used();
+        let mut prefixes_used;
+        loop {
+            prefixes_used = used.clone();
+            // the recall scopes rendered with the same prefixes
+            for (k, v) in &prefix_map {
+                if !prefixes_used.contains_key(k) && text.contains(&format!("{k}:")) {
+                    prefixes_used.insert(k.clone(), v.clone());
+                }
+            }
+            if n == 0 || prefixes_used.is_empty() {
+                break;
+            }
+            let line = prefix_line(&prefixes_used);
+            if text.chars().count() + line.chars().count() <= max_chars {
+                text.push_str(&line);
+                break;
+            }
+            n -= 1;
+            text = if n == 0 {
+                header(0)
+            } else {
+                render(&header(n), &merged[..n], &heads, &cites)
+            };
+        }
         let shown = &merged[..n];
         // the JSON form
         let used_cites: Vec<usize> = {
@@ -585,22 +611,6 @@ impl Tools<'_> {
                 j
             })
             .collect();
-        let mut prefixes_used = terms.used();
-        // the recall scopes rendered with the same prefixes
-        for (k, v) in &prefix_map {
-            if text.contains(&format!("{k}:")) && !prefixes_used.contains_key(k) {
-                prefixes_used.insert(k.clone(), v.clone());
-            }
-        }
-        if !prefixes_used.is_empty() && n > 0 {
-            text.push_str("# prefixes");
-            for (name, ns) in &prefixes_used {
-                text.push_str(&format!(" {name}: <"));
-                escape_into(&mut text, ns);
-                text.push('>');
-            }
-            text.push('\n');
-        }
         let mut out = json!({
             "dataset": ds.name,
             "commit": commit,
@@ -1113,6 +1123,18 @@ fn expand_term(t: &str, prefixes: &BTreeMap<String, String>) -> String {
         return format!("{ns}{l}");
     }
     t.to_string()
+}
+
+/// The last line of a brief, which names the prefixes it uses.
+fn prefix_line(prefixes: &BTreeMap<String, String>) -> String {
+    let mut line = String::from("# prefixes");
+    for (name, ns) in prefixes {
+        line.push_str(&format!(" {name}: <"));
+        escape_into(&mut line, ns);
+        line.push('>');
+    }
+    line.push('\n');
+    line
 }
 
 /// The brief's text for the shown facts: entities in the order of their best fact.

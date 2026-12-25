@@ -18,7 +18,8 @@
 //!   of the same number.
 
 use super::inbox::{
-    ReifiedFact, agent_graphs, asserting_graphs, copy_links, plain_facts, reified_facts,
+    ReifiedFact, agent_graphs, asserted_facts, asserting_graphs, copy_links, plain_facts,
+    reified_facts,
 };
 use super::{PROV, RDF_TYPE, Reader, SPK, policy, values_iris};
 use crate::mcp::Outcome;
@@ -30,7 +31,7 @@ use oxrdf::{NamedNode, Term};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sparkles::error::Error;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -386,8 +387,12 @@ impl Tools<'_> {
                 let gs = std::slice::from_ref(g);
                 let (mut facts, cut) =
                     reified_facts(&r, gs, true, RETENTION_FACTS + 1).map_err(eng)?;
-                let room = (RETENTION_FACTS + 1).saturating_sub(facts.len());
-                facts.extend(plain_facts(&r, gs, room).map_err(eng)?);
+                // the graph goes with every fact it asserts, so the facts that no live
+                // reifier describes count too
+                let seen: HashSet<String> = facts.iter().map(ReifiedFact::triple_key).collect();
+                let all = asserted_facts(&r, gs, RETENTION_FACTS + 1).map_err(eng)?;
+                let cut = cut || all.len() > RETENTION_FACTS;
+                facts.extend(all.into_iter().filter(|f| !seen.contains(&f.triple_key())));
                 // facts that were not read may be unconsolidated
                 if cut || facts.len() > RETENTION_FACTS {
                     j["kept"] = "too-many-facts".into();

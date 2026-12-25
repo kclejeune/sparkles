@@ -10,7 +10,7 @@
 
 use super::ingest::{Renditions, SpanCheck, check_span, parse_span, read_rendition};
 use super::link::{Mention, default_labels};
-use super::{Asserted, PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri};
+use super::{Asserted, Kept, PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri};
 use crate::auth::on_branch;
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::render::{LABEL_PREDICATES, Prefixes, Terms};
@@ -296,26 +296,56 @@ pub fn reified_facts(
 }
 
 /// The facts of agent graphs that no reifier describes, such as the facts of an import
-/// of harness memory (§8.10): every triple of `graphs` except memory bookkeeping, the
-/// description of the graph itself, and the triples about reifiers and activities.
+/// of harness memory (§8.10): every triple of `graphs` except memory bookkeeping (see
+/// [`statements`]).
 pub fn plain_facts(
     r: &Reader,
     graphs: &[NamedNode],
     limit: usize,
 ) -> Result<Vec<ReifiedFact>, Error> {
+    let unreified = format!(
+        "FILTER(!isTRIPLE(?o)) FILTER NOT EXISTS {{ ?rf <{RDF_REIFIES}> <<( ?s ?p ?o )>> }}"
+    );
+    statements(r, graphs, &unreified, limit)
+}
+
+/// Every fact `graphs` assert, whether or not a reifier describes it, for a caller that
+/// must miss none. [`reified_facts`] and [`plain_facts`] both leave out a fact whose
+/// object is a triple term and one whose reifiers are all invalidated or blank nodes.
+pub fn asserted_facts(
+    r: &Reader,
+    graphs: &[NamedNode],
+    limit: usize,
+) -> Result<Vec<ReifiedFact>, Error> {
+    statements(r, graphs, "", limit)
+}
+
+/// The triples of `graphs` that pass `extra`, except memory bookkeeping: what describes
+/// the graph itself or a reifier, the statements and types of the memory vocabularies,
+/// the labels of activities, agents, projects and cited sources, and the title, format
+/// and modification time of what the memory vocabulary describes.
+fn statements(
+    r: &Reader,
+    graphs: &[NamedNode],
+    extra: &str,
+    limit: usize,
+) -> Result<Vec<ReifiedFact>, Error> {
     if graphs.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    // `?g` is unbound inside the group of its own GRAPH clause, so the filter that
+    // compares it stands outside
     let q = format!(
         "SELECT ?g ?s ?p ?o WHERE {{ {} GRAPH ?g {{ ?s ?p ?o
-          FILTER(?s != ?g && !isLiteral(?s) && !isTRIPLE(?o)
+          FILTER(!isLiteral(?s) && ?p != <{RDF_REIFIES}>
             && !STRSTARTS(STR(?p), \"{PROV}\") && !STRSTARTS(STR(?p), \"{SPK}\")
-            && ?p != <{RDF_REIFIES}> && ?p != <{DCT}title> && ?p != <{DCT}format> && ?p != <{DCT}modified>)
+            && !(?p = <{RDF_TYPE}> && isIRI(?o) && (STRSTARTS(STR(?o), \"{PROV}\") || STRSTARTS(STR(?o), \"{SPK}\"))))
+          {extra}
           FILTER NOT EXISTS {{ ?s <{RDF_REIFIES}> ?any }}
-          FILTER NOT EXISTS {{ ?s a <{PROV}Activity> }}
-          FILTER NOT EXISTS {{ ?s a <{PROV}SoftwareAgent> }}
-          FILTER NOT EXISTS {{ ?rf <{RDF_REIFIES}> <<( ?s ?p ?o )>> }}
-        }} }} LIMIT {limit}",
+          FILTER NOT EXISTS {{ ?s ?p ?o ; a ?c FILTER(?p = <{RDFS_LABEL}> && ?c IN (<{PROV}Activity>, <{PROV}SoftwareAgent>, <{SPK}mem:Project>)) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o . ?cites <{PROV}wasDerivedFrom> ?s FILTER(?p = <{RDFS_LABEL}>) }}
+          FILTER NOT EXISTS {{ ?s ?p ?o ; ?about ?x FILTER(?p IN (<{DCT}title>, <{DCT}format>, <{DCT}modified>) && STRSTARTS(STR(?about), \"{SPK}\")) }}
+        }} FILTER(?s != ?g) }} LIMIT {limit}",
         super::values_iris("g", graphs)
     );
     let mut out = Vec::new();
@@ -329,9 +359,6 @@ pub fn plain_facts(
         else {
             continue;
         };
-        if matches!(s, Term::Literal(_)) {
-            continue;
-        }
         out.push(ReifiedFact {
             s: s.clone(),
             p: p.clone(),
@@ -349,6 +376,7 @@ pub fn plain_facts(
     Ok(out)
 }
 
+const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const DCT: &str = "http://purl.org/dc/terms/";
 
 /// The graphs of `r` that assert the triple of each of `facts`, by its
@@ -669,9 +697,28 @@ fn fact_json(
     j
 }
 
+/// Whether `t` is a blank node or a triple term that names one.
+fn names_blank(t: &Term) -> bool {
+    match t {
+        Term::BlankNode(_) => true,
+        Term::Triple(t) => {
+            matches!(t.subject, NamedOrBlankNode::BlankNode(_)) || names_blank(&t.object)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the guard's dry run can speak for `f`. A label in its `INSERT DATA` would make
+/// a new blank node, so a verdict would be about another node, and promotion refuses a
+/// fact with a blank node anyway.
+fn guard_checks(f: &ReifiedFact) -> bool {
+    !names_blank(&f.s) && !names_blank(&f.o)
+}
+
 /// The guard's verdict on writing `facts` into `target` on `ds` as the caller: the
 /// subjects (and predicates) of the blocking results, or `None` when the dry run could
-/// not tell (no target, a graph the caller may not write, a timeout).
+/// not tell (no target, a graph the caller may not write, a timeout). Facts that
+/// [`guard_checks`] excludes are left out of the dry run.
 fn guard_failures(
     t: &Tools,
     ds: &Arc<Dataset>,
@@ -679,6 +726,7 @@ fn guard_failures(
     facts: &[&ReifiedFact],
     deadline: Instant,
 ) -> Option<GuardVerdict> {
+    let facts: Vec<&ReifiedFact> = facts.iter().copied().filter(|f| guard_checks(f)).collect();
     if facts.is_empty() {
         return Some((false, HashSet::new()));
     }
@@ -779,6 +827,7 @@ fn guard_verdict(v: &ValidationSummary) -> GuardVerdict {
 
 fn guard_signal(f: &ReifiedFact, verdict: &Option<GuardVerdict>) -> &'static str {
     match verdict {
+        _ if !guard_checks(f) => "unchecked",
         None => "unchecked",
         Some((_, fails)) => {
             let s = match &f.s {
@@ -850,12 +899,17 @@ impl Tools<'_> {
         let mut sigs: Vec<Signals> = Vec::with_capacity(facts.len());
         for f in &facts {
             let mut s = ck.signals(f)?;
-            let others = graphs_of.graphs(&f.triple_key()).map_or(0, |gs| {
-                gs.iter()
-                    .filter(|g| *g != f.g.as_str() && !linked(g, f.g.as_str()))
-                    .count()
-            });
-            s.corroboration = if others > 0 { "pass" } else { "none" };
+            s.corroboration = match graphs_of.graphs(&f.triple_key()) {
+                Some(gs)
+                    if gs
+                        .iter()
+                        .any(|g| *g != f.g.as_str() && !linked(g, f.g.as_str())) =>
+                {
+                    "pass"
+                }
+                Some(_) => "none",
+                None => "unchecked",
+            };
             sigs.push(s);
         }
         let verdict = match &target {
@@ -1366,11 +1420,15 @@ impl Tools<'_> {
             .hint("rename the entity with sparql_update")
         };
         let bind = || vec![("x".into(), from.clone().into())];
+        // a triple that names the entity twice belongs to the first arm only
         let q = format!(
-            "SELECT ?g ?s ?p ?o WHERE {{ {{ {} }} UNION {{ {} }} }}",
+            "SELECT ?g ?s ?p ?o WHERE {{ {{ {} }} UNION {{ {} }} }} LIMIT {}",
             r.quads("?s ?p ?o FILTER(?s = ?x)", &[]),
-            r.quads("?s ?p ?o FILTER(?o = ?x)", &[]),
+            r.quads("?s ?p ?o FILTER(?o = ?x) FILTER(!sameTerm(?s, ?x))", &[]),
+            MAX_RELINKED + 1
         );
+        // the statements of the update count until it has run
+        let mut kept = r.kept();
         let mut del: BTreeMap<String, String> = BTreeMap::new();
         let mut ins: BTreeMap<String, String> = BTreeMap::new();
         let mut stored = StoredTerms::default();
@@ -1382,54 +1440,66 @@ impl Tools<'_> {
                 t.clone()
             }
         };
-        let mut add = |to: &mut BTreeMap<String, String>,
+        let mut add = |kept: &mut Kept,
+                       to: &mut BTreeMap<String, String>,
                        g: &NamedNode,
-                       (s, p, o): (&Term, &NamedNode, &Term)| {
+                       (s, p, o): (&Term, &NamedNode, &Term)|
+         -> Result<(), Error> {
             let line = stored.statement(s, p, o);
+            // the lines of the graph, the operation around them and the final text
+            kept.keep_text(line.len().saturating_mul(3))?;
             let body = to.entry(g.as_str().to_string()).or_default();
             body.push_str(&line);
             body.push_str(" .\n");
+            Ok(())
         };
-        let read = r.rows_capped(&q, bind(), MAX_RELINKED).map_err(eng)?;
-        if read.truncated {
-            return Err(too_many("triples"));
-        }
-        for row in &read.rows {
+        let mut read = 0usize;
+        r.each_row(&q, bind(), &mut kept, |kept, row| {
+            read += 1;
             let [
                 Some(Term::NamedNode(g)),
                 Some(s),
                 Some(Term::NamedNode(p)),
                 Some(o),
-            ] = row.as_slice()
+            ] = row
             else {
-                continue;
+                return Ok(());
             };
-            add(&mut del, g, (s, p, o));
+            add(kept, &mut del, g, (s, p, o))?;
             if !(named(s) && own.contains(&p.as_str())) {
-                add(&mut ins, g, (&swap(s), p, &swap(o)));
+                add(kept, &mut ins, g, (&swap(s), p, &swap(o)))?;
             }
+            Ok(())
+        })
+        .map_err(eng)?;
+        if read > MAX_RELINKED {
+            return Err(too_many("triples"));
         }
         // reifiers of triples that name it
         let q = format!(
-            "SELECT ?g ?r ?t WHERE {{ {} }}",
+            "SELECT ?g ?r ?t WHERE {{ {} }} LIMIT {}",
             r.quads(
                 &format!(
                     "?r <{RDF_REIFIES}> ?t FILTER(isTRIPLE(?t) && (sameTerm(SUBJECT(?t), ?x) || sameTerm(OBJECT(?t), ?x)))"
                 ),
                 &[]
-            )
+            ),
+            MAX_RELINKED + 1
         );
         let reifies = iri(RDF_REIFIES);
-        let read = r.rows_capped(&q, bind(), MAX_RELINKED).map_err(eng)?;
-        if read.truncated {
-            return Err(too_many("reifiers of triples that"));
-        }
-        for row in &read.rows {
-            let [Some(Term::NamedNode(g)), Some(rf), Some(Term::Triple(t))] = row.as_slice() else {
-                continue;
+        let mut read = 0usize;
+        r.each_row(&q, bind(), &mut kept, |kept, row| {
+            read += 1;
+            let [
+                Some(Term::NamedNode(g)),
+                Some(rf),
+                Some(quoted @ Term::Triple(t)),
+            ] = row
+            else {
+                return Ok(());
             };
             let s: Term = t.subject.clone().into();
-            add(&mut del, g, (rf, &reifies, &Term::Triple(t.clone())));
+            add(kept, &mut del, g, (rf, &reifies, quoted))?;
             if !(named(&s) && own.contains(&t.predicate.as_str())) {
                 let subject: NamedOrBlankNode = if named(&s) {
                     to.clone().into()
@@ -1437,8 +1507,14 @@ impl Tools<'_> {
                     t.subject.clone()
                 };
                 let new = Triple::new(subject, t.predicate.clone(), swap(&t.object));
-                add(&mut ins, g, (rf, &reifies, &Term::Triple(Box::new(new))));
+                let new = Term::Triple(Box::new(new));
+                add(kept, &mut ins, g, (rf, &reifies, &new))?;
             }
+            Ok(())
+        })
+        .map_err(eng)?;
+        if read > MAX_RELINKED {
+            return Err(too_many("reifiers of triples that"));
         }
         if del.is_empty() {
             return Err(ToolError::new(
@@ -1689,5 +1765,18 @@ mod tests {
         assert_eq!(guard_signal(&fact, &verdict), "fail");
         fact.s = iri("urn:ok").into();
         assert_eq!(guard_signal(&fact, &verdict), "pass");
+        // no verdict speaks for a stored blank node, wherever the fact names it
+        let blank = oxrdf::BlankNode::new_unchecked("b1");
+        fact.o = blank.clone().into();
+        assert_eq!(guard_signal(&fact, &verdict), "unchecked");
+        fact.o = Term::Triple(Box::new(Triple::new(
+            iri("urn:s"),
+            iri("urn:p"),
+            blank.clone(),
+        )));
+        assert_eq!(guard_signal(&fact, &verdict), "unchecked");
+        fact.o = iri("urn:o").into();
+        fact.s = blank.into();
+        assert_eq!(guard_signal(&fact, &verdict), "unchecked");
     }
 }
