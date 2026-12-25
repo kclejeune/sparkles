@@ -7,7 +7,7 @@
 > are searched for (Phase 2). The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
 > combines declared relationships with observed counts (Phase 3). The validation overlay
 > badges results on graph nodes and reads them from the record at the head (Phase 4).
-> Items 1767 and 1772 hold the follow-ups.
+> Items 1767 and 1787 hold the follow-ups.
 >
 > **User docs:** [Data quality history](../API.md#data-quality-history),
 > [Quality card](../USAGE.md#the-quality-card),
@@ -622,7 +622,7 @@ measurement. `record: false` avoids the cost.
     file, and the old record's files are removed on a best-effort basis once the directory of
     that file is synced. A failed sync is an error for the caller, with the new guard in
     force and no file of the previous configuration removed. A shapes or schema file of the
-    same name has been replaced by then, as it was before this work, and item 1772 holds
+    same name has been replaced by then, as it was before this work, and item 1787 holds
     that gap. Leftover files are removed when the store opens. A configuration that turns
     the record on again is refused while they exist, so a new record never continues an old
     one.
@@ -642,7 +642,7 @@ commits, refuse or mark a backfill whose shapes differ from those the record beg
 and read the history through the Python, Node.js and JVM bindings, which now reach
 it through the HTTP routes only.
 
-**Crash-safe replacement of shapes and schema files (item 1772).** A standalone guard
+**Crash-safe replacement of shapes and schema files (item 1787).** A standalone guard
 replaces `validation-shapes.ttl`, `validation-schema.shex` or `validation-schema.json` in
 place before it writes `validation.json`. A crash or an error between the two, or a crash
 after a failed directory sync, can leave the previous configuration beside the new source.
