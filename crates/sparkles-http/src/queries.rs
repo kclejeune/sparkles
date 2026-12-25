@@ -541,7 +541,16 @@ pub(super) async fn run(
                 opts.initial_bindings = bindings.initial;
                 opts.list_bindings = bindings.lists;
                 if let Some(h) = if_head {
-                    opts.write.precondition = Some(head_precondition(h));
+                    // an `If-Match` of the request holds as well
+                    let conditional = opts.write.precondition.take();
+                    let head = head_precondition(h);
+                    opts.write.precondition =
+                        Some(sparkles::guard::Precondition::new(move |snap| {
+                            if let Some(conditional) = &conditional {
+                                conditional.check(snap)?;
+                            }
+                            head.check(snap)
+                        }));
                 }
                 if message.is_some() {
                     opts.write.message = message;

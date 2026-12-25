@@ -4440,10 +4440,9 @@ are removed again. A write large enough for the bulk path builds its new index
 generation, validates and measures it, then deletes it.
 
 A dry run keeps the write's timeout, query budgets, validation options and commit
-message. Graph Store writes and uploads also evaluate `If-Match` and `If-None-Match`.
-A dry run needs the permission the write needs. A read-only server refuses it
-unless started with `--allow-dry-runs`. An update can use `If-Match` to check
-the dataset head under the writer lock.
+message. Updates, Graph Store writes, uploads and RDF Patches also evaluate `If-Match`
+and `If-None-Match` under the writer lock. A dry run needs the permission the write
+needs. A read-only server refuses it unless started with `--allow-dry-runs`.
 
 On an RDF Graph Store PUT or POST or a file upload, `dryRun=estimate` uses the
 body size and current quad count without parsing the body. An unknown length
@@ -4553,9 +4552,14 @@ Apply rejects a missing or malformed tag, a list, a wildcard, repeated tags or
 `at`, `dryRun`, `changes` and `entailments` from the URI. Omit `Sparkles-Dry-Run`,
 `Sparkles-At` and `Accept-Datetime` too. The dataset root refuses this media type.
 Escape ampersands as `\u0026` in both JSON requests. If the server omits the
-capability or refuses the media type, stop. Raw and form updates check a supplied
-`If-Match` against the head, but they do not verify the reviewed `datasetId`.
-Never retry Apply in either form.
+capability or refuses the media type, stop. Never retry Apply as a raw or form update.
+
+Raw, form and stored updates, RDF Patches, Graph Store writes and uploads take
+`If-Match` too, with any value that a Graph Store write accepts. The writer checks the
+tag under its lock, keeps the requested branch name bound to that branch through
+publication, and answers `412` when either has changed. The successful response names
+the branch that served the write. These forms do not verify a reviewed `datasetId`,
+so a client compares `Sparkles-Dataset-Id` itself.
 
 For a reviewed upload, first check that `GET /$/branches/{ds}` returns
 `uploadBranchIfMatch: true`. Send the same form of tag using the selected row's
@@ -4661,8 +4665,10 @@ feed can therefore delete the blank nodes it names. A patch from another dataset
 Jena, adds new blank nodes and cannot delete existing ones by label.
 
 The commit's message is `Sparkles-Commit-Message`, or else a `message` header with a
-string. `dryRun=true` previews the patch as [Write previews](#write-previews) describes,
-and `If-Match` is not read. Write-time validation, storage quotas and receipts apply as
+string. `dryRun=true` previews the patch as [Write previews](#write-previews) describes.
+`If-Match` and `If-None-Match` compare the dataset head, and every condition the request
+gives must hold, including `expect` and an own-dataset `prev`. A patch that ends in `TA`
+answers a dry run like an ordinary aborted patch, without the preview document. Write-time validation, storage quotas and receipts apply as
 for any write. The request needs `write`, and the endpoint name `patch` in a grant limited
 to some endpoints. A caller whose grants cover some graphs can change only quads in the
 graphs it writes, and gets `403` for a row in another graph and for any `PA` or `PD`
@@ -4806,7 +4812,8 @@ answers `405`. The caller needs `write` through the `update` endpoint, as for
 same write path as `/{ds}/update`: the server's file-load and outbound policy, the USING
 parameters, the update timeout and budgets, the validation guard, the `dryRun` preview,
 branch selection, the commit author and the receipt. `ifHead=N` writes only while commit
-N is the head, and answers `412` otherwise. `message` sets the commit message, as the
+N is the head, and answers `412` otherwise. An `If-Match` or `If-None-Match` in the same
+request must hold as well. `message` sets the commit message, as the
 `Sparkles-Commit-Message` header does. An update's parameters may not be named `dryRun`,
 `message`, `ifHead`, `branch`, `validate`, `validationLimit`, `timeoutSeconds`,
 `changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,

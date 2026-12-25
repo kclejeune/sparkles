@@ -1153,6 +1153,127 @@ async fn reviewed_transactional_upload_keeps_the_inherited_head_on_no_change() {
     assert!(!s.ds().store.prefixes().contains_key("reviewed"));
 }
 
+/// Every write that `If-Match` conditions in its ordinary representation, as method,
+/// path under the dataset, content type and body. Each changes the review branch.
+const ORDINARY: &[(&str, &str, &str, &str)] = &[
+    ("POST", "/update", UPDATE, PREVIEW_INSERT),
+    (
+        "POST",
+        "/update",
+        "application/x-www-form-urlencoded",
+        "update=INSERT%20DATA%20%7B%20%3Curn%3Aform%3E%20%3Curn%3Ap%3E%201%20%7D",
+    ),
+    (
+        "POST",
+        "/patch",
+        "application/rdf-patch",
+        "TX .\nA <urn:patch> <urn:p> 1 .\nTC .\n",
+    ),
+    (
+        "PATCH",
+        "/patch",
+        "application/rdf-patch",
+        "D <urn:a> <urn:p> \"1\" .\n",
+    ),
+    (
+        "POST",
+        "",
+        "application/rdf-patch",
+        "A <urn:root> <urn:p> 1 .\n",
+    ),
+    ("PUT", "/data?graph=urn:g", TTL, "<urn:put> <urn:p> 1 ."),
+    ("POST", "/data?default", TTL, "<urn:post> <urn:p> 1 ."),
+    (
+        "POST",
+        "/data?default&base=http://ex.org/&key=id",
+        "text/csv",
+        "id,name\n1,Ada\n",
+    ),
+    ("DELETE", "/data?graph=urn:g", TTL, ""),
+];
+
+async fn ordinary(app: &Router, i: usize, query: &str, header: (&str, &str)) -> Resp {
+    let (method, path, media, body) = ORDINARY[i];
+    let sep = if path.contains('?') { "&" } else { "?" };
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("{sep}{query}")
+    };
+    call(
+        app,
+        method,
+        &format!("/d@review{path}{query}"),
+        &[("content-type", media), header],
+        body,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ordinary_representations_check_the_head_and_report_the_branch() {
+    for i in 0..ORDINARY.len() {
+        let what = format!("{:?}", ORDINARY[i]);
+        let s = server();
+        let ds = create_review(&s).await;
+        let review = Review::of(&ds);
+        let behind = Review {
+            head: review.head + 1,
+            ..review
+        };
+        let main = Review::of(&s.ds());
+        for (name, value) in [
+            ("if-match", behind.tag()),
+            // the tag of another branch names another dataset
+            ("if-match", main.tag()),
+            ("if-none-match", review.tag()),
+            ("if-none-match", "*".into()),
+        ] {
+            let r = ordinary(&s.app, i, "", (name, &value)).await;
+            assert_eq!(
+                r.status,
+                StatusCode::PRECONDITION_FAILED,
+                "{what} {name}: {}",
+                r.text()
+            );
+            stale(r);
+            let r = ordinary(&s.app, i, "dryRun=true", (name, &value)).await;
+            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{what} {name}");
+            assert_eq!(r.header("sparkles-dry-run").as_deref(), Some("true"));
+            assert_eq!(r.json()["precondition"]["status"], "failed", "{what}");
+            assert_eq!(ds.store.head_commit().seq, review.head, "{what}");
+        }
+        let preview = ordinary(&s.app, i, "dryRun=true", ("if-match", &review.tag())).await;
+        assert_eq!(preview.status, StatusCode::OK, "{what}: {}", preview.text());
+        assert_eq!(preview.json()["precondition"]["status"], "passed", "{what}");
+        assert_eq!(preview.json()["head"], review.head, "{what}");
+        assert_eq!(ds.store.head_commit().seq, review.head, "{what}");
+        let r = ordinary(&s.app, i, "", ("if-match", &review.tag())).await;
+        assert!(r.status.is_success(), "{what}: {} {}", r.status, r.text());
+        assert_eq!(
+            r.header("sparkles-commit"),
+            Some((review.head + 1).to_string()),
+            "{what}"
+        );
+        assert_eq!(
+            r.header("sparkles-branch-id"),
+            Some(review.branch.to_string()),
+            "{what}"
+        );
+        assert_eq!(r.header("sparkles-branch").as_deref(), Some("review"));
+        stale(ordinary(&s.app, i, "", ("if-match", &review.tag())).await);
+        assert_eq!(s.head(), main.head, "{what}");
+    }
+}
+
+/// Which request [`reviewed_writes_recheck_after_waiting_for_the_writer`] races.
+#[derive(Clone, Copy)]
+enum Raced {
+    Apply,
+    Upload,
+    Ordinary(usize),
+}
+
 /// Hold the writer until the HTTP request has selected its store and reached
 /// the writer. A rename publishes its table change before reading branch heads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1166,7 +1287,13 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
         .await
         .expect("request did not reach the race barrier");
     }
-    for (upload, rename) in [(false, false), (false, true), (true, true)] {
+    let mut cases = vec![
+        (Raced::Apply, false),
+        (Raced::Apply, true),
+        (Raced::Upload, true),
+    ];
+    cases.extend((0..ORDINARY.len()).map(|i| (Raced::Ordinary(i), true)));
+    for (raced, rename) in cases {
         let s = server_with(StoreOptions {
             group_commit: true,
             ..Default::default()
@@ -1196,10 +1323,12 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
         acquired.await.unwrap();
         let app = s.app.clone();
         let request = async move {
-            if upload {
-                review.upload(&app, "d@review").await
-            } else {
-                review.apply(&app, "d@review", PREVIEW_INSERT).await
+            match raced {
+                Raced::Upload => review.upload(&app, "d@review").await,
+                Raced::Apply => review.apply(&app, "d@review", PREVIEW_INSERT).await,
+                Raced::Ordinary(i) => {
+                    ordinary(&app, i, "", ("if-match", review.tag().as_str())).await
+                }
             }
         };
         // Poll both on this task. Only the blocking retry can still be

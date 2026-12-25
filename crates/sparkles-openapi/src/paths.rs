@@ -710,7 +710,8 @@ fn protocol(p: &mut Paths) {
             .query("using-graph-uri", strings(), "`USING` graphs.")
             .query("using-named-graph-uri", strings(), "`USING NAMED` graphs.")
             .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
-            .hdr_str("If-Match", r#"Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates check a supplied tag against the head without verifying the reviewed datasetId."#)
+            .hdr_str("If-Match", r#"Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates accept any `If-Match` value of a Graph Store write, keep the requested branch name through publication and do not verify the reviewed datasetId."#)
+            .param("ifNoneMatch")
             .body(true, "The update.", media_content([
                 ("application/sparql-update", string()),
                 ("application/vnd.sparkles.update-preview+json", preview_schema),
@@ -755,7 +756,7 @@ fn protocol(p: &mut Paths) {
             .q_enum("csvwMode", &["minimal", "standard"], "A CSVW mapping: standard mode adds the table group, table and row descriptions.")
             .q_enum("csvwCheck", &["keys", "none"], "A CSVW mapping: check primary and foreign keys (the default in standard mode).")
             .q_bool("lookup", "A CONSTRUCT template: read the dataset's head while mapping. The report gives `lookupCommit`, and `If-Match` makes the commit fail when the head moved.")
-            .param("ifMatch")
+            .params(&["ifMatch", "ifNoneMatch"])
             .body(true, "The files.", media_content([
                 ("multipart/form-data", open_schema! {
                     "file": array(string().extra("contentMediaType", "application/octet-stream")),
@@ -773,9 +774,10 @@ fn protocol(p: &mut Paths) {
     for (m, id) in [(POST, "patchPost"), (PATCH, "patch")] {
         p.add(
             op(m, "/{ds}/patch", id, "Graph Store", "Apply an RDF Patch")
-                .doc("Applies an RDF Patch as one write transaction, as Fuseki's `patch` operation does. The text form is `application/rdf-patch`, which a missing content type or `application/x-www-form-urlencoded` also means, and the binary form is `application/rdf-patch+thrift`. `TX`, `TC` and `Z` are markers, and `TA` aborts the whole patch with `200` and `aborted: true`. `PA` and `PD` change the dataset's prefixes. A `prev` header that names a commit of this dataset applies the patch only when that commit is the head, and is `412` otherwise. The body is limited by `--max-upload-mb`. A patch that changes data makes one commit of kind `patch`. The other methods are `405`.")
+                .doc("Applies an RDF Patch as one write transaction, as Fuseki's `patch` operation does. The text form is `application/rdf-patch`, which a missing content type or `application/x-www-form-urlencoded` also means, and the binary form is `application/rdf-patch+thrift`. `TX`, `TC` and `Z` are markers, and `TA` aborts the whole patch with `200` and `aborted: true`. `PA` and `PD` change the dataset's prefixes. A `prev` header that names a commit of this dataset applies the patch only when that commit is the head, and is `412` otherwise. `If-Match` and `If-None-Match` are checked with it as on a Graph Store write. The body is limited by `--max-upload-mb`. A patch that changes data makes one commit of kind `patch`. The other methods are `405`.")
                 .see("applying-rdf-patch")
                 .q_str("expect", "Strict authoring precondition urn:uuid:UUID#commit:N. Both source UUID and head must match under the writer lock or the response is 412. Unlike a foreign body prev, a foreign expectation is never ignored.")
+                .params(&["ifMatch", "ifNoneMatch"])
                 .body(true, "The patch.", props! {
                     "application/rdf-patch": text(),
                     "application/rdf-patch+thrift": binary(),

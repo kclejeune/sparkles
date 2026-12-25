@@ -155,6 +155,22 @@ async fn stored_update_write_controls_are_checked() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // an `If-Match` holds beside a matching ifHead
+    let id = s.state.get("wiki").unwrap().store.dataset_id();
+    let r = call(
+        &s.app,
+        "POST",
+        &format!("/wiki/queries/mark?ifHead={before}&{ITEM}"),
+        &[
+            ("authorization", &b("bob")),
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("if-match", &format!("W/\"{id}:{}:ttl\"", before + 7)),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(head(&s.state, "wiki"), before);
     let r = post(
         &s.app,
         &format!("/wiki/queries/mark?ifHead={before}&{ITEM}"),

@@ -121,10 +121,21 @@ pub(super) async fn apply(
     let wanted = receipt_wanted(&params, &headers);
     let (mut wopts, _cancel_on_drop) = body_write_options(&st, &params, &headers, Some(&p))?;
     wopts.opts.graphs = view;
+    // `If-Match`, `If-None-Match` and `expect` must all hold. The store composes them
+    // with a leading `prev` that names this dataset.
+    let conditional = super::conditional::write_precondition(
+        &headers,
+        ds.store.dataset_id(),
+        &super::Target::Dataset,
+    );
+    wopts.opts.precondition = conditional.clone();
     if let Some(expect) = params.get("expect") {
         let (expected_id, expected_seq) = super::conditional::expected_commit(expect)?;
         let actual_id = ds.store.dataset_id();
         wopts.opts.precondition = Some(sparkles::guard::Precondition::new(move |head| {
+            if let Some(conditional) = &conditional {
+                conditional.check(head)?;
+            }
             if actual_id != expected_id || head.commit != expected_seq {
                 return Err(Error::PreconditionFailed(
                     "the patch source or head changed since the graph was read".into(),
@@ -133,6 +144,7 @@ pub(super) async fn apply(
             Ok(())
         }));
     }
+    let reviewed_source = super::branches::conditional_write(&ds, &headers, &mut wopts.opts);
     let dry = wopts
         .opts
         .dry_run
@@ -183,16 +195,18 @@ pub(super) async fn apply(
             "prevChecked": o.prev_checked,
             "timing": { "totalMs": t0.elapsed().as_secs_f64() * 1000.0 },
         });
-        Ok(
-            write_report(Op::Patch, o.inserted + o.deleted).attach(write_response(
-                &ds,
-                StatusCode::OK,
-                Some(body),
-                &o.receipt,
-                wanted,
-                restricted,
-            )),
-        )
+        let mut response = write_report(Op::Patch, o.inserted + o.deleted).attach(write_response(
+            &ds,
+            StatusCode::OK,
+            Some(body),
+            &o.receipt,
+            wanted,
+            restricted,
+        ));
+        if let Some(source) = reviewed_source {
+            source.attach(&mut response);
+        }
+        Ok(response)
     })
     .await
     .map_err(|e| with_timeout(e, timeout))

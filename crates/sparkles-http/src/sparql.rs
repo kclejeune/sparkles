@@ -716,7 +716,7 @@ pub(super) async fn update_endpoint(
         UPDATE_APPLY => {
             let (update, head, selected) = apply_update(&params, &headers, &body)?;
             graph = selected;
-            reviewed = Some((ds.clone(), head));
+            reviewed = Some(head);
             update
         }
         "application/sparql-update" => String::from_utf8_lossy(&body).into_owned(),
@@ -735,7 +735,6 @@ pub(super) async fn update_endpoint(
     } else {
         DryRunMode::Optional
     };
-    let mut reviewed_source = None;
     let mut response = execute_update_with_mode(
         st,
         ds,
@@ -781,17 +780,13 @@ pub(super) async fn update_endpoint(
                     Graphs::Only(rule),
                 )));
             }
-            if let Some((ds, head)) = reviewed {
+            if let Some(head) = reviewed {
                 head.require(&mut opts.write);
-                reviewed_source = branches::reviewed_write(&ds, &mut opts.write);
             }
             Ok(())
         },
     )
     .await?;
-    if let Some(source) = reviewed_source {
-        source.attach(&mut response);
-    }
     if dry_run == DryRunMode::Required && response.headers().contains_key(dry_run::SPARKLES_DRY_RUN)
     {
         response.headers_mut().insert(
@@ -1034,11 +1029,11 @@ async fn execute_update_with_mode(
         validation::write_options_with_dry_run(&st, &params, &headers, opts.timeout, dry_run)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
-    if headers.contains_key(header::IF_MATCH) {
-        opts.write.precondition =
-            conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
-    }
+    opts.write.precondition =
+        conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
     adjust(&mut opts)?;
+    // every representation with `If-Match` keeps the branch name through publication
+    let reviewed_source = branches::conditional_write(&ds, &headers, &mut opts.write);
     if st.read_only && opts.write.dry_run.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
@@ -1073,9 +1068,13 @@ async fn execute_update_with_mode(
         move |ds: &Dataset, r: Result<sparkles::sparql::update::UpdateStats, Error>| match (r, dry)
         {
             (Err(Error::DryRun(p)), Some(d)) => Ok(d.respond(ds, &p)),
-            (r, _) => r
-                .map_err(|e| write_error(e, restricted))
-                .map(|stats| update_response(ds, stats, wanted, restricted)),
+            (r, _) => r.map_err(|e| write_error(e, restricted)).map(|stats| {
+                let mut response = update_response(ds, stats, wanted, restricted);
+                if let Some(source) = &reviewed_source {
+                    source.attach(&mut response);
+                }
+                response
+            }),
         };
     // `parsed` carries the parse's own interval for the trace, so that a run on the
     // blocking pool after a busy writer does not move the parse span to the run

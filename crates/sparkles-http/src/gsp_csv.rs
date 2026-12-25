@@ -156,6 +156,7 @@ pub(super) async fn write(
     wopts.opts.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &target);
     wopts.opts.graphs = view.clone();
+    let reviewed_source = super::branches::conditional_write(&ds, &headers, &mut wopts.opts);
     let dry = wopts
         .opts
         .dry_run
@@ -286,14 +287,18 @@ pub(super) async fn write(
             "mapped": triples,
             "tables": reports,
         });
-        Ok(write_report(Op::Gsp, count).attach(write_response(
+        let mut response = write_report(Op::Gsp, count).attach(write_response(
             &ds,
             status,
             Some(body),
             &receipt,
             wanted,
             restricted,
-        )))
+        ));
+        if let Some(source) = reviewed_source {
+            source.attach(&mut response);
+        }
+        Ok(response)
     })
     .await
     .map_err(|e| super::with_timeout(e, timeout))

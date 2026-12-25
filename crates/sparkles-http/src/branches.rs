@@ -343,6 +343,19 @@ pub(super) fn reviewed_write(
     reviewed_branch(ds, opts, selected)
 }
 
+/// [`reviewed_write`] for an ordinary write whose `If-Match` names the state it was
+/// reviewed against. A dry run publishes nothing, and a write without `If-Match` keeps
+/// the unconditional behaviour, so neither binds the branch name.
+pub(super) fn conditional_write(
+    ds: &Arc<Dataset>,
+    headers: &HeaderMap,
+    opts: &mut sparkles::guard::WriteOptions,
+) -> Option<ServingSource> {
+    (headers.contains_key(axum::http::header::IF_MATCH) && opts.dry_run.is_none())
+        .then(|| reviewed_write(ds, opts))
+        .flatten()
+}
+
 /// A form may select its branch in the request body.
 pub(super) fn reviewed_branch(
     ds: &Arc<Dataset>,

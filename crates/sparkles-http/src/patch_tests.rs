@@ -249,6 +249,56 @@ async fn authoring_expectation_never_ignores_a_foreign_source() {
 }
 
 #[tokio::test]
+async fn header_conditions_hold_together_with_expect_and_prev() {
+    let s = server();
+    let id = s.ds().store.dataset_id();
+    let tag = |seq: u64| format!("W/\"{id}:{seq}:ttl\"");
+    let patch = |prev: u64, n: &str| {
+        format!("H prev <urn:uuid:{id}#commit:{prev}> .\nA <urn:{n}> <urn:p> 1 .\n")
+    };
+    // each condition alone refuses a patch whose other two hold
+    for (seq, expect, prev, code) in [
+        (7, 0, 0, "precondition-failed"),
+        (0, 7, 0, "precondition-failed"),
+        (0, 0, 7, "prev-mismatch"),
+    ] {
+        let r = call(
+            &s.app,
+            "POST",
+            &format!("/ds/patch?expect=urn:uuid:{id}%23commit:{expect}"),
+            &[("content-type", TEXT), ("if-match", &tag(seq))],
+            patch(prev, "refused"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+        assert_eq!(r.json()["code"], code, "{}", r.text());
+        assert_eq!(s.head(), 0);
+    }
+    let r = call(
+        &s.app,
+        "POST",
+        &format!("/ds/patch?expect=urn:uuid:{id}%23commit:0"),
+        &[("content-type", TEXT), ("if-match", &tag(0))],
+        patch(0, "applied"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["prevChecked"], true);
+    assert_eq!(s.head(), 1);
+    // the binary form is conditioned as the text form is
+    let r = call(
+        &s.app,
+        "PATCH",
+        "/ds/patch",
+        &[("content-type", BINARY), ("if-match", &tag(0))],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(s.head(), 1);
+}
+
+#[tokio::test]
 async fn leading_prev_dry_run_preserves_precondition_preview() {
     let s = server();
     let id = s.ds().store.dataset_id();
