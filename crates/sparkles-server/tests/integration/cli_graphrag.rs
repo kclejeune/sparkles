@@ -233,3 +233,104 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     assert!(!o.status.success());
     assert_eq!(json_of(&o)["code"], "unknown-configuration");
 }
+
+/// A server that answers every request with `answer` and records its request line.
+fn stub(answer: Value) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let _ = r.read_exact(&mut vec![0; len]);
+            log.lock().unwrap().push(line.trim().to_string());
+            let body = answer.to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (port, seen)
+}
+
+fn remote(port: u16, args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    Command::new(BIN)
+        .args(["graphrag", "--server", &format!("http://127.0.0.1:{port}")])
+        .args(["--dataset", "org", "--json"])
+        .args(args)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// A server of a release before named configurations ignores `config` and answers for
+/// its one configuration. A run with `--config` is not sent to it, and its reports are
+/// not shown as the named configuration's.
+#[test]
+fn an_older_server_is_not_asked_to_build_another_configuration() {
+    let (port, seen) = stub(json!({
+        "dataset": "org", "enabled": true, "available": true, "id": "1", "state": "queued",
+        "reportsGraph": "urn:x-sparkles:graphrag:reports", "refresh": "manual",
+        "reports": {}, "levels": [], "communities": []
+    }));
+    for args in [
+        &["build", "--confirm", "--no-wait"][..],
+        &["refresh", "--confirm", "--no-wait"],
+        &["status"],
+        &["reports"],
+    ] {
+        let mut named = args.to_vec();
+        named.extend(["--config", "internal"]);
+        let o = remote(port, &named);
+        assert!(!o.status.success(), "{args:?}");
+        let v = json_of(&o);
+        assert_eq!(v["code"], "configuration-not-confirmed", "{v}");
+    }
+    let posts = || {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|l| l.starts_with("POST /$/graphrag/"))
+            .count()
+    };
+    assert_eq!(posts(), 0, "{seen:?}");
+    // without --config the command works against it as before
+    let o = remote(port, &["build", "--confirm", "--no-wait"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(posts(), 1, "{seen:?}");
+}
+
+/// A server that confirms the configuration gets the run.
+#[test]
+fn a_confirmed_configuration_is_built() {
+    let (port, seen) = stub(json!({
+        "dataset": "org", "available": true, "id": "1", "state": "queued",
+        "configuration": { "name": "internal" }
+    }));
+    let args = ["build", "--config", "internal", "--confirm", "--no-wait"];
+    let o = remote(port, &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|l| l.starts_with("POST /$/graphrag/org/build?config=internal")),
+        "{seen:?}"
+    );
+}

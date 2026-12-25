@@ -159,6 +159,12 @@ fn dispatch(args: GraphragArgs, opts: StoreOptions) -> Result<(Value, String), C
         .as_deref()
         .map(|c| format!("?config={}", enc(c)))
         .unwrap_or_default();
+    // a release before named configurations ignores the selector and would build the
+    // default one, so a run is sent only to a server that confirms the configuration
+    if let (Some(name), GraphragCmd::Build(_) | GraphragCmd::Refresh(_)) = (&args.config, &args.cmd)
+    {
+        confirms(&conn.get_json(&format!("{base}{query}"))?, name)?;
+    }
     match &args.cmd {
         GraphragCmd::Build(f) => start(&conn, &base, "build", &query, f, args.json),
         GraphragCmd::Refresh(f) => start(&conn, &base, "refresh", &query, f, args.json),
@@ -192,17 +198,41 @@ fn dispatch(args: GraphragArgs, opts: StoreOptions) -> Result<(Value, String), C
         }
         GraphragCmd::Status => {
             let v = conn.get_json(&format!("{base}{query}"))?;
+            answers_for(&v, args.config.as_deref())?;
             let t = status_text(&v);
             Ok((v, t))
         }
         GraphragCmd::Reports { status } => {
             let mut v = conn.get_json(&format!("{base}/communities{query}"))?;
+            answers_for(&v, args.config.as_deref())?;
             if let (Some(s), Some(list)) = (status, v["communities"].as_array_mut()) {
                 list.retain(|c| c["report"]["status"].as_str() == Some(s.as_str()));
             }
             let t = reports_text(&v);
             Ok((v, t))
         }
+    }
+}
+
+/// Check that the answer `v` is about the configuration `name`.
+fn confirms(v: &Value, name: &str) -> Result<(), CmdError> {
+    if v["configuration"]["name"].as_str() == Some(name) {
+        return Ok(());
+    }
+    Err(CmdError::error(
+        "configuration-not-confirmed",
+        format!(
+            "the server did not confirm the report configuration {name}, so nothing was started or shown: it may be an older release that ignores --config, or the configuration may not be available to this login"
+        ),
+    ))
+}
+
+/// Check that reports read with `--config` are of that configuration. An answer without
+/// reports names none when the configuration is not available to the caller.
+fn answers_for(v: &Value, name: Option<&str>) -> Result<(), CmdError> {
+    match name {
+        Some(n) if v["available"] == true || !v["configuration"].is_null() => confirms(v, n),
+        _ => Ok(()),
     }
 }
 
