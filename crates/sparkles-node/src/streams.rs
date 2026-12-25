@@ -1,7 +1,9 @@
 use super::*;
 use napi::{
-    Env,
-    bindgen_prelude::{Buffer, FromNapiValue, PromiseRaw, TypeName, ValidateNapiValue},
+    Env, JsValue,
+    bindgen_prelude::{
+        Buffer, BufferSlice, FromNapiValue, PromiseRaw, TypeName, ValidateNapiValue,
+    },
 };
 use oxrdfio::RdfParser;
 use sparkles::sparql::{QueryExecution, results};
@@ -521,20 +523,9 @@ impl ToNapiValue for OutputChunk {
         }
         // A runtime-owned copy retires query credit promptly, even if V8 keeps
         // the JS Buffer for many more pulls without running its collector.
-        let mut out = std::ptr::null_mut();
-        // SAFETY: val owns the initialized bytes throughout the synchronous
-        // copy, env is supplied by N-API and out is writable.
-        let status = unsafe {
-            napi::sys::napi_create_buffer_copy(
-                env,
-                val.bytes.len(),
-                val.bytes.as_ptr().cast(),
-                std::ptr::null_mut(),
-                &mut out,
-            )
-        };
-        napi::check_status!(status, "failed to copy result chunk")?;
-        Ok(out)
+        let buffer = BufferSlice::copy_from(&Env::from_raw(env), &val.bytes)
+            .map_err(|e| napi::Error::new(e.status, "failed to copy result chunk"))?;
+        Ok(buffer.raw())
     }
 }
 

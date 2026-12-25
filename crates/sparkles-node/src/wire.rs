@@ -24,7 +24,10 @@
 //! | 8 | triple term | `a`, `b` and `c` are the entries of its subject, predicate and object | |
 
 use crate::credit::{Budget, Credit};
-use napi::bindgen_prelude::{ToNapiValue, TypeName, Uint32Array, ValidateNapiValue};
+use napi::{
+    Env, JsValue,
+    bindgen_prelude::{ToNapiValue, TypeName, Uint32Array, Uint32ArraySlice, ValidateNapiValue},
+};
 use napi_derive::napi;
 use oxrdf::{BaseDirection, Term, TermRef};
 use rustc_hash::FxHashMap;
@@ -118,39 +121,9 @@ impl ToNapiValue for Words {
             // SAFETY: the caller supplied a valid env and data owns its backing.
             return unsafe { Uint32Array::to_napi_value(env, data) };
         }
-        let bytes = len * size_of::<u32>();
-        let mut buffer = std::ptr::null_mut();
-        let mut data = std::ptr::null_mut();
-        // SAFETY: `env` is a valid N-API env and `data`/`buffer` are valid writable out-pointers;
-        // on success V8 allocates a `bytes`-byte ArrayBuffer backing store at `data`.
-        let status =
-            unsafe { napi::sys::napi_create_arraybuffer(env, bytes, &mut data, &mut buffer) };
-        napi::check_status!(status, "failed to create a result buffer")?;
-        // SAFETY: `napi_create_arraybuffer` succeeded with `bytes = len * size_of::<u32>() > 0`,
-        // so `data` points to a distinct, writable `bytes`-byte buffer and `val.values` holds `bytes`
-        // readable bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                val.values.as_ptr().cast::<u8>(),
-                data.cast::<u8>(),
-                bytes,
-            )
-        };
-        let mut out = std::ptr::null_mut();
-        // SAFETY: `env` is valid, `buffer` is the `ArrayBuffer` of `len * size_of::<u32>()` bytes
-        // created above, offset 0 fits `len` `u32` elements, and `&mut out` is a valid out-pointer.
-        let status = unsafe {
-            napi::sys::napi_create_typedarray(
-                env,
-                napi::sys::TypedarrayType::uint32_array,
-                len,
-                buffer,
-                0,
-                &mut out,
-            )
-        };
-        napi::check_status!(status, "failed to create a result array")?;
-        Ok(out)
+        let array = Uint32ArraySlice::copy_from(&Env::from_raw(env), &val.values)
+            .map_err(|e| napi::Error::new(e.status, "failed to create a result array"))?;
+        Ok(array.raw())
     }
 }
 
@@ -194,19 +167,12 @@ impl ToNapiValue for Text {
             // SAFETY: caller upholds `ToNapiValue` preconditions (`env` is a valid N-API env).
             return unsafe { String::to_napi_value(env, val.text) };
         }
-        let mut out = std::ptr::null_mut();
-        // SAFETY: `env` is a valid N-API env, `val.text` is valid ASCII (hence valid Latin-1)
-        // live for the call's duration, and `&mut out` is a valid out-pointer.
-        let status = unsafe {
-            napi::sys::napi_create_string_latin1(
-                env,
-                val.text.as_ptr().cast(),
-                val.text.len() as isize,
-                &mut out,
-            )
-        };
-        napi::check_status!(status, "failed to create a result string")?;
-        Ok(out)
+        // ASCII bytes are also valid Latin-1.
+        let env = Env::from_raw(env);
+        let text = env
+            .create_string_latin1(&val.text)
+            .map_err(|e| napi::Error::new(e.status, "failed to create a result string"))?;
+        Ok(text.raw())
     }
 }
 
