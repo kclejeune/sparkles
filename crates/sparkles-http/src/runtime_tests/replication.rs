@@ -17,6 +17,7 @@ use sparkles_runtime::state::{AppState, DbType};
 use sparkles_runtime::transport;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -2450,44 +2451,54 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
     );
     assert_eq!(limited_count, 4);
 
-    // Mock primary serving a valid manifest but corrupt Content-Digest on piece download.
-    let real_manifest: sparkles::replication::CaptureManifest = {
-        let list = primary.st.replication.list_captures("ds");
-        let id = list[0]["id"].as_str().unwrap();
-        let r = client
-            .get(format!("{}/$/replication/ds/captures/{id}", primary.url))
-            .send()
-            .await
-            .unwrap();
-        serde_json::from_slice(&r.bytes().await.unwrap()).unwrap()
-    };
-    let manifest_json = Arc::new(serde_json::to_vec(&real_manifest).unwrap());
-    let m_c = Arc::clone(&manifest_json);
+    // A proxy in front of the primary's open capture. It passes every piece on with its
+    // true length and `Content-Digest`, and once `corrupt` is set it flips one bit of each
+    // body, so the digest is the only sign of the damage.
+    let id = primary.st.replication.list_captures("ds")[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let manifest_json = client
+        .get(format!("{}/$/replication/ds/captures/{id}", primary.url))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let corrupt = Arc::new(AtomicBool::new(false));
+    let (flip, upstream, base) = (Arc::clone(&corrupt), client.clone(), primary.url.clone());
     let mock_router = axum::Router::new()
         .route(
             "/$/replication/ds/captures",
             axum::routing::post(move || {
-                let b = Arc::clone(&m_c);
+                let b = manifest_json.clone();
                 async move {
                     (
                         axum::http::StatusCode::CREATED,
                         [("content-type", "application/json")],
-                        (*b).clone(),
+                        b,
                     )
                 }
             }),
         )
         .route(
             "/$/replication/ds/captures/{id}/files/{*path}",
-            axum::routing::get(|| async move {
-                (
-                    axum::http::StatusCode::OK,
-                    [(
-                        "content-digest",
-                        "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
-                    )],
-                    vec![0u8; 16],
-                )
+            axum::routing::get(move |uri: axum::http::Uri| {
+                let (flip, upstream, url) =
+                    (Arc::clone(&flip), upstream.clone(), format!("{base}{uri}"));
+                async move {
+                    let r = upstream.get(url).send().await.unwrap();
+                    assert!(r.status().is_success(), "{}", r.status());
+                    let digest = r.headers()["content-digest"].to_str().unwrap().to_string();
+                    let mut body = r.bytes().await.unwrap().to_vec();
+                    if flip.load(Ordering::SeqCst)
+                        && let Some(b) = body.first_mut()
+                    {
+                        *b ^= 1;
+                    }
+                    ([("content-digest", digest)], body)
+                }
             }),
         );
     let mock_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2503,27 +2514,43 @@ async fn p1_10_capture_cap_concurrency_and_corrupt_piece_rejection() {
     )
     .unwrap();
     let spec = replica_spec("ds", &format!("http://{mock_addr}"));
-    let res = sparkles_runtime::replication::follower::download_capture_to_dir(
-        &replica_st,
-        &client,
-        &spec,
-        "ds",
-    )
-    .await;
-    assert!(
-        res.is_err(),
-        "corrupt piece digest must fail capture download"
+    let seed_dirs = || {
+        std::fs::read_dir(r_dir.path().join("databases"))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(sparkles::replication::SEED_DIR_PREFIX)
+            })
+            .count()
+    };
+    let download = || {
+        sparkles_runtime::replication::follower::download_capture_to_dir(
+            &replica_st,
+            &client,
+            &spec,
+            "ds",
+        )
+    };
+    // Intact pieces through the same proxy make a capture that opens, in a staging
+    // directory that lives as long as its guard.
+    let (staging, _) = download().await.expect("intact pieces download");
+    assert_eq!(seed_dirs(), 1);
+    drop(staging);
+    assert_eq!(seed_dirs(), 0);
+
+    corrupt.store(true, Ordering::SeqCst);
+    let err = match download().await {
+        Ok(_) => panic!("corrupt piece digest must fail capture download"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("Content-Digest mismatch"), "{err}");
+    assert_eq!(
+        seed_dirs(),
+        0,
+        "corrupt capture download leaked .seed-* dir"
     );
-    // Verify no `.seed-*` staging directory leaked.
-    let db_dir = r_dir.path().join("databases");
-    if db_dir.exists() {
-        let leaked = std::fs::read_dir(&db_dir).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(sparkles::replication::SEED_DIR_PREFIX)
-        });
-        assert!(!leaked, "corrupt capture download leaked .seed-* dir");
-    }
     mock_handle.abort();
 }
 
