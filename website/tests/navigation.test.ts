@@ -11,7 +11,13 @@ import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/l
 test("primary destinations match the sidebar and identify nested pages without prefix matches", () => {
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
-    ["Docs", "/get-started/"], ["Benchmarks", "/benchmarks/"], ["Compare", "/comparison/"],
+    ["Get started", "/get-started/"],
+    ["Learn", "/learn/"],
+    ["Guides", "/guides/"],
+    ["Deploy", "/deploy/"],
+    ["Reference", "/reference/"],
+    ["Benchmarks", "/benchmarks/"],
+    ["Compare", "/comparison/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flatten = (items: ReturnType<typeof sidebarItems>): string[] =>
@@ -24,8 +30,13 @@ test("primary destinations match the sidebar and identify nested pages without p
     assert.equal(active[0]!.current, route === active[0]!.href);
     assert.deepEqual(primaryNavigation(route.slice(0, -1)), primaryNavigation(route));
   }
-  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Docs");
+  assert.equal(primaryNavigation("/getting-started/").find((link) => link.active)?.label, "Get started");
+  assert.equal(primaryNavigation("/use-cases/agent-memory/").find((link) => link.active)?.label, "Learn");
+  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/deploy/configure/").find((link) => link.active)?.label, "Deploy");
+  assert.equal(primaryNavigation("/reference/cli/").find((link) => link.active)?.label, "Reference");
   assert.equal(primaryNavigation("/benchmarks/watdiv/").find((link) => link.active)?.label, "Benchmarks");
+  assert.equal(primaryNavigation("/compare/migration/").find((link) => link.active)?.label, "Compare");
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
@@ -58,8 +69,8 @@ test("the quick start links to learn and use cases and the workbench sits in the
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
   assert.ok(start.render.includes("](/learn/)"));
   assert.ok(start.render.includes("](/use-cases/)"));
-  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Docs");
-  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Docs");
+  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Guides");
 });
 
 test("homepage and benchmark overview select one published WatDiv measurement", () => {

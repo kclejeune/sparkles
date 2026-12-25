@@ -73,14 +73,17 @@ const primaryLinks = primaryNavigation(currentSlug);
         </a>
       </slot>
 
-      {/* Product-level links, beside the brand on wide screens. */}
-      <nav aria-label="Primary" class="hidden xl:flex items-center gap-1 ms-2 ps-3 border-s border-border h-6">
+      {/* Top-level documentation sections, beside the brand on desktop screens. */}
+      <nav
+        aria-label="Primary"
+        class="hidden lg:flex items-center gap-0.5 xl:gap-1 ms-2 ps-3 border-s border-border h-6 min-w-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
         {primaryLinks.map((link) => (
           <a
             href={resolveSectionHref(link.href)}
             aria-current={link.current ? "page" : link.active ? "location" : undefined}
             class:list={[
-              "px-2 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors whitespace-nowrap",
+              "px-2 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors shrink-0 whitespace-nowrap",
               link.active ? "text-foreground bg-accent" : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
             ]}
           >
@@ -131,18 +134,26 @@ const primaryLinks = primaryNavigation(currentSlug);
       <ThemeToggle />
       {/* The native menu works without JavaScript on standalone pages.
           Docs normally use the full Nimbus drawer below the rail breakpoint. */}
-      <details class:list={["site-menu xl:hidden", showSidebar && "with-sidebar"]}>
+      <details class:list={["site-menu lg:hidden", showSidebar && "with-sidebar"]}>
         <summary class="flex size-10 cursor-pointer items-center justify-center rounded-md hover:bg-accent">
           <Icon name="ph:list" class="size-5" />
           <span class="sr-only">Browse documentation</span>
         </summary>
-        <nav aria-label="Browse documentation" class="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-border bg-card px-5 py-3 shadow-lg">
-          {primaryLinks.map((link) => (
-            <a href={resolveSectionHref(link.href)} aria-current={link.current ? "page" : link.active ? "location" : undefined}
-              class="block py-2.5 font-medium text-foreground hover:underline aria-[current]:underline">
-              {link.label}
-            </a>
-          ))}
+        <nav aria-label="Browse documentation" class="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-border bg-card px-4 py-3 shadow-lg">
+          <div class="flex flex-col gap-0.5">
+            {primaryLinks.map((link) => (
+              <a
+                href={resolveSectionHref(link.href)}
+                aria-current={link.current ? "page" : link.active ? "location" : undefined}
+                class:list={[
+                  "block rounded-md px-3 py-2 text-sm font-medium no-underline transition-colors",
+                  link.active ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                ]}
+              >
+                {link.label}
+              </a>
+            ))}
+          </div>
         </nav>
       </details>
       {showSidebar && (

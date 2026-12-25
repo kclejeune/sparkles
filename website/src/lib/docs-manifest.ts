@@ -340,7 +340,11 @@ const COMPARE: TopSection = {
  * and still needs.
  */
 export const DESTINATIONS: readonly Destination[] = [
-  { label: "Docs", sections: [GET_STARTED, LEARN, GUIDES, DEPLOY, REFERENCE] },
+  { label: "Get started", sections: [GET_STARTED] },
+  { label: "Learn", sections: [LEARN] },
+  { label: "Guides", sections: [GUIDES] },
+  { label: "Deploy", sections: [DEPLOY] },
+  { label: "Reference", sections: [REFERENCE] },
   { label: "Benchmarks", sections: [BENCHMARKS] },
   { label: "Compare", sections: [COMPARE] },
 ];
