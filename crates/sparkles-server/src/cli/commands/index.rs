@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{geo_index, vector};
+use crate::cli::progress::QuietArg;
 
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
@@ -59,6 +60,8 @@ pub struct TextIndexArgs {
     disable: bool,
     #[command(flatten)]
     dicts: TextDictsArg,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 #[derive(Args, Default)]
@@ -100,6 +103,8 @@ pub struct TextBuildArgs {
     target: TextTarget,
     #[command(flatten)]
     config: TextConfigArgs,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 #[derive(Subcommand)]
@@ -125,10 +130,10 @@ impl From<TextCmd> for TextIndexArgs {
         let rebuild = matches!(&cmd, TextCmd::Rebuild(_));
         let status = matches!(&cmd, TextCmd::Status(_));
         let disable = matches!(&cmd, TextCmd::Disable(_));
-        let (target, config) = match cmd {
-            TextCmd::Build(args) | TextCmd::Rebuild(args) => (args.target, args.config),
+        let (target, config, quiet) = match cmd {
+            TextCmd::Build(args) | TextCmd::Rebuild(args) => (args.target, args.config, args.quiet),
             TextCmd::Status(target) | TextCmd::Disable(target) => {
-                (target, TextConfigArgs::default())
+                (target, TextConfigArgs::default(), QuietArg::default())
             }
         };
         Self {
@@ -138,6 +143,7 @@ impl From<TextCmd> for TextIndexArgs {
             status,
             disable,
             dicts: target.dicts,
+            quiet,
         }
     }
 }
@@ -145,6 +151,8 @@ impl From<TextCmd> for TextIndexArgs {
 /// Run the legacy full-text command and its explicit subcommand equivalents.
 #[cfg(feature = "text")]
 pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
+    use crate::cli::progress::Bar;
+    use sparkles::progress::observed;
     use sparkles::text::{Languages, PredicateSet, TextConfig};
 
     let TextIndexArgs {
@@ -159,6 +167,7 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
         status,
         disable,
         dicts: TextDictsArg { text_dicts },
+        quiet,
     } = args;
     let configured = !predicates.is_empty() || !exclude_graph.is_empty() || !languages.is_empty();
     let languages = if disable || status {
@@ -190,15 +199,18 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
         return Ok(());
     }
     let t = Instant::now();
+    let bar = Bar::new(quiet.quiet);
+    let sample = || store.text_build_progress();
+    let report = |f| bar.measured(f, "building the full-text index");
     let s = match store.text_status() {
-        Some(_) if !configured && rebuild => store.rebuild_text()?,
+        Some(_) if !configured && rebuild => observed(|| store.rebuild_text(), sample, report)?,
         Some(s)
             if !configured
                 && (s.pending_config.is_some()
                     || matches!(s.state.as_str(), "rebuilding" | "failed")) =>
         {
             // This command completes recovery before dropping the store.
-            store.rebuild_text()?
+            observed(|| store.rebuild_text(), sample, report)?
         }
         Some(s) if !configured => s,
         _ => {
@@ -208,9 +220,10 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
             }
             cfg.graphs.exclude = exclude_graph;
             cfg.languages = languages;
-            store.enable_text(cfg)?
+            observed(|| store.enable_text(cfg), sample, report)?
         }
     };
+    bar.finish();
     let preds = match &s.config.predicates {
         PredicateSet::All => "all predicates".to_string(),
         PredicateSet::Only(v) => format!("{} predicates", v.len()),

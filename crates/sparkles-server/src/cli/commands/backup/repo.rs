@@ -5,7 +5,7 @@
 //! `$XDG_CONFIG_HOME/sparkles/backup.toml`) or a URL (`file:///abs/dir`,
 //! `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true`,
 //! `memory://`). The manifest cache is `$XDG_CACHE_HOME/sparkles/backup/<repo id>/`.
-//! Progress goes to stderr (a line per 5 % or 2 s); exit codes are 0 (ok), 1 (errors)
+//! A progress bar goes to stderr on a terminal; exit codes are 0 (ok), 1 (errors)
 //! and 2 (warnings, such as orphans in `repo verify`). Ctrl-C cancels the running
 //! operation (a second one quits at once).
 //!
@@ -20,6 +20,7 @@ use crate::backup::config::{
     self, ConfigFile, ConfiguredRepository, EncryptionPolicy, KeyInput, KeySource, RecipientInput,
     RepoToml, RepositoryEncryption,
 };
+use crate::cli::progress::{Bar, QuietArg, end_line};
 use crate::state;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
@@ -30,14 +31,14 @@ use sparkles::store::StoreOptions;
 use sparkles_backup::policy;
 use sparkles_backup::{
     BackupSummary, CheckLevel, Credentials, Ctl, GcOptions, Identity, ListFilter, OpenEnv,
-    ProgressFn, ProtectedVersions, RepoConfig, RepoType, Repository, RestoreOptions, Source,
-    VerifyLevel, VerifyOptions, VerifyReport, VerifyStatus,
+    ProtectedVersions, RepoConfig, RepoType, Repository, RestoreOptions, Source, VerifyLevel,
+    VerifyOptions, VerifyReport, VerifyStatus,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -508,6 +509,8 @@ pub enum BackupCmd {
         config: ConfigArg,
         #[command(flatten)]
         out: OutputArg,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Back up a database directory that no server has open to a repository
     Create {
@@ -654,6 +657,8 @@ pub enum BackupCmd {
         config: ConfigArg,
         #[command(flatten)]
         out: OutputArg,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Lifecycle policies of the backup config file
     Policy {
@@ -686,6 +691,8 @@ pub enum PolicyCmd {
         /// What to do when catalog data cannot be cleared for redistribution
         #[arg(long, value_enum, default_value_t = crate::resources::license::Policy::Warn)]
         license_policy: crate::resources::license::Policy,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// A policy's backups in its repository, by run, with the retention verdicts
     History { policy: String },
@@ -714,14 +721,24 @@ const WARNINGS: i32 = 2;
 struct Cli {
     rt: tokio::runtime::Runtime,
     cancel: Arc<AtomicBool>,
+    bar: Bar,
 }
 
 impl Cli {
+    /// A runtime for short operations, which draw no progress.
     fn new() -> Result<Cli> {
-        let cli = Self::with_cancel(Arc::new(AtomicBool::new(false)))?;
+        Self::with_bar(QuietArg { quiet: true })
+    }
+
+    /// A runtime whose operations draw a bar. The caller finishes the bar before it
+    /// prints its result.
+    fn with_bar(quiet: QuietArg) -> Result<Cli> {
+        let mut cli = Self::with_cancel(Arc::new(AtomicBool::new(false)))?;
+        cli.bar = Bar::beside_handler(quiet.quiet);
         let c = cli.cancel.clone();
         cli.rt.spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
+                end_line();
                 if c.swap(true, Ordering::Relaxed) {
                     std::process::exit(130);
                 }
@@ -737,18 +754,19 @@ impl Cli {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Cli { rt, cancel })
+        let bar = Bar::beside_handler(true);
+        Ok(Cli { rt, cancel, bar })
     }
 
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
 
-    /// Cancellation, and progress lines on stderr.
+    /// Cancellation, and the progress that the bar draws.
     fn ctl(&self) -> Ctl {
         Ctl {
             cancel: self.cancel.clone(),
-            progress: Some(progress_lines()),
+            progress: self.bar.progress().as_fn(),
         }
     }
 
@@ -811,18 +829,6 @@ impl Cli {
         self.block_on(Repository::open_with_options(&cfg.config, &env, options))
             .with_context(|| format!("repository {}", describe_repo(cfg)))
     }
-}
-
-/// A progress callback printing a line per 5 % or per 2 s.
-fn progress_lines() -> ProgressFn {
-    let last = Mutex::new((-1.0f32, Instant::now()));
-    Arc::new(move |f: f32, msg: &str| {
-        let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
-        if f - l.0 >= 0.05 || l.1.elapsed() >= Duration::from_secs(2) {
-            *l = (f, Instant::now());
-            eprintln!("{:>3.0}% {msg}", f * 100.0);
-        }
-    })
 }
 
 /// `$XDG_CONFIG_HOME`/`$XDG_CACHE_HOME` style directory: the variable if it is an
@@ -1496,7 +1502,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 return remote.repository(&repo, "/verify", Some(json!({"level":level})));
             }
             let cfg = resolve(&repo, &config)?;
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(remote.quiet)?;
             let r = cli.open(&cfg, false)?;
             let o = VerifyOptions {
                 level: verify_level(&level),
@@ -1504,6 +1510,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 ..Default::default()
             };
             let report = cli.block_on(r.verify(&[], &o))?;
+            cli.bar.finish();
             if out.is_json() {
                 print_json(&report)?;
             } else {
@@ -1557,7 +1564,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             if remote.enabled() {
                 return remote.repository(&source,"/copy",Some(json!({"destination":destination,"names":names,"dataset":dataset,"since":since,"allowPlaintextDestination":allow_plaintext_destination})));
             }
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(remote.quiet)?;
             let src = cli.open(&resolve(&source, &config)?, false)?;
             let dst = cli.open(&resolve(&destination, &config)?, false)?;
             let report = cli.block_on(src.copy_to(
@@ -1570,6 +1577,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                     ctl: cli.ctl(),
                 },
             ))?;
+            cli.bar.finish();
             if out.is_json() {
                 print_json(&report)
             } else {
@@ -1598,7 +1606,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 );
             }
             let cfg = resolve(&repo, &config)?;
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(remote.quiet)?;
             let r = cli.open(&cfg, false)?;
             let o = GcOptions {
                 dry_run,
@@ -1606,6 +1614,7 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 ctl: cli.ctl(),
             };
             let g = cli.block_on(r.gc(&o))?;
+            cli.bar.finish();
             if out.is_json() {
                 return print_json(&g);
             }
@@ -2025,6 +2034,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             config,
             out,
             to,
+            quiet,
             ..
         } => {
             let pins = read_inventory(&inventory)?;
@@ -2041,6 +2051,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 &to.context("--to is required")?,
                 false,
                 &out,
+                quiet,
             )
         }
         BackupCmd::Create {
@@ -2077,6 +2088,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                     &config,
                     &out,
                     &license,
+                    remote.quiet,
                 );
             }
             if dataset.len() > 1 {
@@ -2092,6 +2104,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 &out,
                 &license,
                 include_history,
+                remote.quiet,
             )
         }
         BackupCmd::RestoreServer {
@@ -2100,8 +2113,9 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             repo,
             config,
             out,
+            quiet,
         } => {
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(quiet)?;
             let r = cli.open_forbidden(
                 &resolve(&repo, &config)?,
                 false,
@@ -2117,6 +2131,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                     ..Default::default()
                 },
             ))?;
+            cli.bar.finish();
             if out.is_json() {
                 print_json(&report)
             } else {
@@ -2325,8 +2340,8 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 opts,
             };
             match (to, data) {
-                (Some(to), _) => restore_to(&cfg, a, &to, replace, &out),
-                (None, Some(data)) => restore_data(&cfg, a, &data, as_name, &out),
+                (Some(to), _) => restore_to(&cfg, a, &to, replace, &out, remote.quiet),
+                (None, Some(data)) => restore_data(&cfg, a, &data, as_name, &out, remote.quiet),
                 (None, None) => bail!("--to or --data is required"),
             }
         }
@@ -2349,7 +2364,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 );
             }
             let cfg = resolve(&repo, &config)?;
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(remote.quiet)?;
             let r = cli.open(&cfg, false)?;
             let o = VerifyOptions {
                 level: verify_level(&level),
@@ -2358,6 +2373,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 ..Default::default()
             };
             let report = cli.block_on(r.verify(std::slice::from_ref(&name), &o))?;
+            cli.bar.finish();
             if out.is_json() {
                 print_json(&report)?;
             } else {
@@ -2427,6 +2443,7 @@ fn create(
     out: &OutputArg,
     license: &crate::resources::export::LocalArgs,
     history: bool,
+    quiet: QuietArg,
 ) -> Result<()> {
     let dataset = match dataset {
         Some(d) => d,
@@ -2447,7 +2464,7 @@ fn create(
         );
     }
     let cfg = resolve(repo, config)?;
-    let cli = Cli::new()?;
+    let cli = Cli::with_bar(quiet)?;
     // opens the database (the "in use by another process" error while a server has it)
     let src = capture_closed(loc, license, history, &cli)?;
     let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
@@ -2468,6 +2485,7 @@ fn create(
         ctl: cli.ctl(),
     };
     let s = cli.block_on(r.create(src, &o))?;
+    cli.bar.finish();
     // the manifest (cached by the create) has the file and blob counts
     let stats = cli
         .block_on(r.manifest(&s.name))
@@ -2577,6 +2595,7 @@ fn restore_to(
     to: &Path,
     replace: bool,
     out: &OutputArg,
+    quiet: QuietArg,
 ) -> Result<()> {
     let to = std::path::absolute(to)?;
     let empty = |d: &Path| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_none());
@@ -2615,7 +2634,7 @@ fn restore_to(
         .ok_or_else(|| anyhow!("{} has no name", to.display()))?
         .to_string_lossy();
     let tmp = parent.join(format!(".{file_name}.restore-{}", Uuid::new_v4()));
-    let cli = Cli::new()?;
+    let cli = Cli::with_bar(quiet)?;
     let r = cli.open_forbidden(cfg, false, std::slice::from_ref(&to))?;
     let o = RestoreOptions {
         identity: a.identity,
@@ -2647,6 +2666,7 @@ fn restore_to(
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
+    cli.bar.finish();
     print_restore(&report, &to, None, out)
 }
 
@@ -2657,9 +2677,10 @@ fn restore_data(
     data: &Path,
     as_name: Option<String>,
     out: &OutputArg,
+    quiet: QuietArg,
 ) -> Result<()> {
     let catalog = sparkles::Catalog::open(data, a.opts.into())?;
-    let cli = Cli::new()?;
+    let cli = Cli::with_bar(quiet)?;
     let repo = cli.open_forbidden(cfg, false, &[data.to_path_buf()])?;
     let req = sparkles_backup::RestoreRequest {
         target: as_name,
@@ -2668,6 +2689,7 @@ fn restore_data(
         ..Default::default()
     };
     let (dataset, report) = catalog.restore_report(&repo, &a.name, &req, &cli.ctl().control())?;
+    cli.bar.finish();
     let root = dataset.store().root().expect("persistent restore");
     print_restore(&report, root, dataset.name(), out)
 }
@@ -2708,6 +2730,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
             policy: name,
             data,
             license_policy,
+            quiet,
         } => {
             use crate::resources::{Resources, export, license::Policy};
             if c.keys()?.is_some() {
@@ -2759,7 +2782,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                     .iter()
                     .filter_map(|r| r.path.as_ref().map(PathBuf::from)),
             );
-            let cli = Cli::new()?;
+            let cli = Cli::with_bar(quiet)?;
             let ctl = cli.ctl().control();
             // Keep the signal runtime responsive while the blocking facade opens
             // its catalog and drives repository operations on its own runtime.
@@ -2878,6 +2901,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                 .join()
                 .map_err(|_| anyhow!("backup policy worker failed"))?;
             let report = result??;
+            cli.bar.finish();
             if out.is_json() {
                 print_json(&report)?;
             } else {
@@ -3175,12 +3199,13 @@ fn create_catalog(
     config: &ConfigArg,
     out: &OutputArg,
     license: &crate::resources::export::LocalArgs,
+    quiet: QuietArg,
 ) -> Result<()> {
     let _lock = sparkles::catalog::lock_data_dir(data)?;
     if !data.join("config.json").is_file() {
         bail!("missing catalog config.json");
     }
-    let cli = Cli::new()?;
+    let cli = Cli::with_bar(quiet)?;
     let catalog = sparkles::Catalog::inspect(data)?;
     let all = datasets.is_empty() || datasets == ["*"];
     let mut sources = Vec::new();
@@ -3225,6 +3250,7 @@ fn create_catalog(
         ..Default::default()
     };
     let report = cli.block_on(r.create_run(sources, whole.then_some(data), &opts))?;
+    cli.bar.finish();
     if out.is_json() {
         print_json(&report)
     } else {

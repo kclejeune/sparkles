@@ -1,6 +1,7 @@
 //! `sparkles snapshot`: named snapshots and history retention.
 
 use super::branch;
+use crate::cli::progress::{Bar, QuietArg};
 use crate::{http, parse_duration_ms};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -40,6 +41,8 @@ pub enum SnapshotCmd {
         #[arg(long)]
         loc: PathBuf,
         name: String,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Remove a named snapshot (and the history only it kept)
     Delete {
@@ -189,9 +192,11 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
                 }
             }
         }
-        SnapshotCmd::Rebase { loc, name } => {
+        SnapshotCmd::Rebase { loc, name, quiet } => {
             let store = branch::open_db(&loc, opts)?;
-            let pin = store.rebase_snapshot(&name, &sparkles::task::Control::none())?;
+            let bar = Bar::new(quiet.quiet);
+            let pin = store.rebase_snapshot(&name, &bar.control())?;
+            bar.finish();
             println!("rebased {name} at commit {}", pin.seq);
         }
         SnapshotCmd::Delete { loc, name } => {

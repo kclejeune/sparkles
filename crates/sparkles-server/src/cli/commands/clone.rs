@@ -1,6 +1,7 @@
 //! `sparkles clone`: copy a database into a new, independent database.
 
 use super::branch;
+use crate::cli::progress::{Bar, QuietArg};
 use crate::clone;
 use anyhow::{Context, Result, bail};
 use sparkles::store::StoreOptions;
@@ -41,6 +42,8 @@ pub struct CloneArgs {
     /// `copy` needs every graph of the head
     #[arg(long, default_value = "drop")]
     pub jobs: String,
+    #[command(flatten)]
+    pub quiet: QuietArg,
 }
 
 pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
@@ -53,14 +56,16 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         graphs,
         mode,
         jobs,
+        quiet,
     } = args;
     if let Some(path) = from_archive {
         if branch::explicit_branch().is_some() {
             bail!("--branch selects a source and cannot be used with --from-archive");
         }
         let input = std::io::BufReader::new(std::fs::File::open(path)?);
-        let report =
-            sparkles::cloning::import_archive(input, &to, &opts, &sparkles::task::Control::none())?;
+        let bar = Bar::new(quiet.quiet);
+        let report = sparkles::cloning::import_archive(input, &to, &opts, &bar.control())?;
+        bar.finish();
         eprintln!(
             "cloned commit {} ({} quads) into {}",
             report.forked_from.seq,
@@ -96,7 +101,9 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
     }
     let (dataset, _main) = branch::open_db(&loc, opts)?.into_dataset();
     let t = Instant::now();
-    let r = dataset.clone_to_with(&to, &spec, &sparkles::task::Control::none())?;
+    let bar = Bar::new(quiet.quiet);
+    let r = dataset.clone_to_with(&to, &spec, &bar.control())?;
+    bar.finish();
     eprintln!(
         "cloned {} (commit {}, {} quads, {} graph{}) to {} by {} in {:.2}s",
         loc.display(),

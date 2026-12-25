@@ -1,8 +1,10 @@
 //! Build, rebuild or inspect a local spatial index through the dataset's index handle.
 
+use crate::cli::progress::{Bar, QuietArg};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::Value as J;
+use sparkles::progress::observed;
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 
@@ -24,6 +26,8 @@ pub struct IndexArgs {
     /// turn the spatial index off
     #[arg(long)]
     disable: bool,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 #[derive(Args, Default)]
@@ -59,6 +63,8 @@ pub struct GeoBuildArgs {
     loc: PathBuf,
     #[command(flatten)]
     config: GeoConfigArgs,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 #[derive(Subcommand)]
@@ -92,9 +98,11 @@ impl From<GeoCmd> for IndexArgs {
         let rebuild = matches!(&cmd, GeoCmd::Rebuild(_));
         let status = matches!(&cmd, GeoCmd::Status { .. });
         let disable = matches!(&cmd, GeoCmd::Disable { .. });
-        let (loc, config) = match cmd {
-            GeoCmd::Build(args) | GeoCmd::Rebuild(args) => (args.loc, args.config),
-            GeoCmd::Status { loc } | GeoCmd::Disable { loc } => (loc, GeoConfigArgs::default()),
+        let (loc, config, quiet) = match cmd {
+            GeoCmd::Build(args) | GeoCmd::Rebuild(args) => (args.loc, args.config, args.quiet),
+            GeoCmd::Status { loc } | GeoCmd::Disable { loc } => {
+                (loc, GeoConfigArgs::default(), QuietArg::default())
+            }
         };
         Self {
             loc,
@@ -102,6 +110,7 @@ impl From<GeoCmd> for IndexArgs {
             rebuild,
             status,
             disable,
+            quiet,
         }
     }
 }
@@ -132,7 +141,10 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
         return Ok(());
     }
     // the index is built in memory when the store opens: report it once built
-    let current = geo.wait();
+    let bar = Bar::new(a.quiet.quiet);
+    let sample = || geo.build_progress();
+    let report = |f| bar.measured(f, "building the spatial index");
+    let current = observed(|| geo.wait(), sample, report);
     if a.status {
         println!(
             "{}",
@@ -151,7 +163,7 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
         || a.config.wgs84
         || a.config.no_wgs84;
     let s = match current {
-        Some(_) if !configured && a.rebuild => geo.rebuild()?,
+        Some(_) if !configured && a.rebuild => observed(|| geo.rebuild(), sample, report)?,
         Some(s) if !configured => s,
         current => {
             let mut cfg = current.map(|s| s.config).unwrap_or_default();
@@ -174,9 +186,10 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
                 cfg.distance = distance;
             }
             crate::cli::common::prepare_index_base(&ds)?;
-            geo.enable(cfg)?
+            observed(|| geo.enable(cfg), sample, report)?
         }
     };
+    bar.finish();
     eprintln!(
         "spatial index: {} rows ({} base, {} overlay, {} tail), {} literals, {} in {:.0} ms",
         s.rows.base + s.rows.overlay + s.rows.tail,

@@ -2,6 +2,7 @@
 //! vector index handle, or of a dataset on a server: create, drop, rebuild, list,
 //! status, and the embedding of a local database's text.
 
+use crate::cli::progress::{Bar, QuietArg};
 use anyhow::{Context, Result, bail};
 use serde_json::Value as J;
 use sparkles::handles::VectorIndexes;
@@ -19,12 +20,14 @@ pub enum Action {
         name: String,
         config: VectorIndexConfig,
         dim: Option<usize>,
+        quiet: QuietArg,
     },
     Drop {
         name: String,
     },
     Rebuild {
         name: String,
+        quiet: QuietArg,
     },
     /// the status of every index, or of one
     Status {
@@ -133,6 +136,7 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
             name,
             mut config,
             dim,
+            quiet,
         } => {
             if dim.is_none() {
                 config.dimension = infer_local_dimension(&vector, &config.predicate)?;
@@ -141,7 +145,7 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
             let t = std::time::Instant::now();
             crate::cli::common::prepare_index_base(&ds)?;
             let created = vector.put(&name, config)?;
-            let s = vector.wait(&name).context("the index was dropped")?;
+            let s = wait_build(&vector, &name, quiet)?;
             eprintln!(
                 "{} @ main · vector index {name} {}: {} rows, {} in {:.0} ms",
                 loc.display(),
@@ -158,10 +162,10 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
             vector.drop(&name)?;
             eprintln!("{} @ main · vector index {name} dropped", loc.display());
         }
-        Action::Rebuild { name } => {
+        Action::Rebuild { name, quiet } => {
             let t = std::time::Instant::now();
             vector.rebuild(&name)?;
-            let s = vector.wait(&name).context("the index was dropped")?;
+            let s = wait_build(&vector, &name, quiet)?;
             eprintln!(
                 "{} @ main · vector index {name} rebuilt: {} rows, {} in {:.0} ms",
                 loc.display(),
@@ -205,6 +209,28 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
         }
     }
     Ok(())
+}
+
+/// The phase that a bar shows for the build of an index.
+const BUILDING: &str = "building the vector index";
+
+/// Wait for the build of index `name`, and draw its progress.
+fn wait_build(
+    vector: &VectorIndexes,
+    name: &str,
+    quiet: QuietArg,
+) -> Result<sparkles::vector::VectorIndexStatus> {
+    let bar = Bar::new(quiet.quiet);
+    let s = sparkles::progress::observed(
+        || vector.wait(name),
+        || vector.build_progress(name),
+        |f| bar.measured(f, BUILDING),
+    )
+    .context("the index was dropped")?;
+    if s.state == "ready" {
+        bar.finish();
+    }
+    Ok(s)
 }
 
 /// The dimension of a local create without `--dim`: that of the vectors its predicate
@@ -460,6 +486,8 @@ enum VectorCmd {
         target: Target,
         #[command(flatten)]
         args: CreateArgs,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Drop an index and its files
     Drop {
@@ -474,6 +502,8 @@ enum VectorCmd {
         target: Target,
         #[arg(long)]
         name: String,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// The indexes as a table
     List {
@@ -513,7 +543,11 @@ enum VectorCmd {
 /// `sparkles vector …`
 pub fn cli(a: VectorArgs, opts: StoreOptions) -> Result<()> {
     let (target, action) = match a.cmd {
-        VectorCmd::Create { target, args } => {
+        VectorCmd::Create {
+            target,
+            args,
+            quiet,
+        } => {
             let config = args.config()?;
             (
                 target,
@@ -521,11 +555,16 @@ pub fn cli(a: VectorArgs, opts: StoreOptions) -> Result<()> {
                     name: args.name,
                     config,
                     dim: args.dim,
+                    quiet,
                 },
             )
         }
         VectorCmd::Drop { target, name } => (target, Action::Drop { name }),
-        VectorCmd::Rebuild { target, name } => (target, Action::Rebuild { name }),
+        VectorCmd::Rebuild {
+            target,
+            name,
+            quiet,
+        } => (target, Action::Rebuild { name, quiet }),
         VectorCmd::List { target } => (target, Action::List),
         VectorCmd::Status { target, name } => (target, Action::Status { name }),
         VectorCmd::Reembed { target, name, run } => (target, Action::Reembed { name, run }),
@@ -565,11 +604,18 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     let base = format!("/$/vector/{}", enc(ds));
     let target = format!("{} /{ds} @ main", r.base);
     // follow a build until it is over
-    let wait = |name: &str| -> Result<J> {
+    let wait = |name: &str, quiet: QuietArg| -> Result<J> {
+        let bar = Bar::new(quiet.quiet);
         loop {
             let s = r.get_json(&format!("{base}/{}", enc(name)))?;
             if s["state"] != "building" {
+                if s["state"] == "ready" {
+                    bar.finish();
+                }
                 return Ok(s);
+            }
+            if let Some(done) = s["progress"].as_f64() {
+                bar.measured(done as f32, BUILDING);
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -586,7 +632,12 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
         Ok(())
     };
     match action {
-        Action::Create { name, config, dim } => {
+        Action::Create {
+            name,
+            config,
+            dim,
+            quiet,
+        } => {
             let body = remote_create_body(&config, dim)?;
             let resp = send_remote_request(
                 &r,
@@ -600,7 +651,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
             } else {
                 "replaced"
             };
-            report(&name, what, &wait(&name)?)?;
+            report(&name, what, &wait(&name, quiet)?)?;
         }
         Action::Drop { name } => {
             send_remote_request(
@@ -612,7 +663,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
             )?;
             eprintln!("{target} · vector index {name} dropped");
         }
-        Action::Rebuild { name } => {
+        Action::Rebuild { name, quiet } => {
             send_remote_request(
                 &r,
                 Method::POST,
@@ -620,10 +671,13 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
                 Some(ds),
                 None,
             )?;
-            report(&name, "rebuilt", &wait(&name)?)?;
+            report(&name, "rebuilt", &wait(&name, quiet)?)?;
         }
         Action::Status { name: Some(name) } => {
-            println!("{}", serde_json::to_string_pretty(&wait(&name)?)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&wait(&name, QuietArg { quiet: true })?)?
+            );
         }
         Action::Status { name: None } => {
             let j = r.get_json(&base)?;

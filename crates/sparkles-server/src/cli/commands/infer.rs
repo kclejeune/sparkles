@@ -6,6 +6,9 @@ use super::branch;
 #[cfg(feature = "reasoning")]
 use crate::cli::common::{no_limit_if_zero, open_for_write, validation_note, validation_timeout};
 #[cfg(feature = "reasoning")]
+use crate::cli::progress::Bar;
+use crate::cli::progress::QuietArg;
+#[cfg(feature = "reasoning")]
 use crate::reasoning;
 use crate::{outbound, state};
 #[cfg(feature = "reasoning")]
@@ -93,6 +96,8 @@ pub struct InferExportArgs {
         required_unless_present = "count_only"
     )]
     pub output: Option<PathBuf>,
+    #[command(flatten)]
+    pub quiet: QuietArg,
 }
 
 #[derive(clap::Args)]
@@ -273,6 +278,8 @@ pub struct InferRunArgs {
     /// The derived triples the run may produce before it fails (0: no limit)
     #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
     pub max_inferred: usize,
+    #[command(flatten)]
+    pub quiet: QuietArg,
     // where fetched imports may come from
     #[command(flatten)]
     pub outbound: outbound::OutboundArgs,
@@ -338,6 +345,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         refresh_imports,
         threads,
         max_inferred,
+        quiet,
         outbound,
     } = run;
     let loc = loc.context("--loc is required")?;
@@ -383,6 +391,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 format,
                 count_only,
                 output: export,
+                quiet,
             },
             opts,
         );
@@ -627,6 +636,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         if dry_run && storage == sparkles_reasoner::Storage::Layer {
             bail!("--dry-run requires graph storage");
         }
+        let bar = Bar::new(quiet.quiet);
         let result = sparkles_reasoner::materialize_request_incremental(
             &store,
             &profile_request,
@@ -640,9 +650,14 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 max_inferred: no_limit_if_zero(max_inferred),
                 inspect,
                 promotion_ceiling: promotion_ceiling.clone(),
+                progress: bar.progress().as_fn(),
                 ..Default::default()
             },
         );
+        if result.is_ok() {
+            bar.finish();
+        }
+        drop(bar);
         if dry_run {
             let report = match result {
                 // Incremental inference can finish without opening a write.
@@ -1256,6 +1271,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
         format,
         count_only,
         output,
+        quiet,
     } = args;
 
     if !count_only && output.is_none() {
@@ -1308,6 +1324,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     let snap = db.snapshot();
     let max_inferred_limit = no_limit_if_zero(max_inferred);
     let t_reason = Instant::now();
+    let bar = Bar::new(quiet.quiet);
     let closed = sparkles_reasoner::infer_compressed_request_with(
         snap,
         &profile_request,
@@ -1316,6 +1333,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
             inputs,
             threads,
             max_inferred: max_inferred_limit,
+            progress: bar.progress().as_fn(),
             ..Default::default()
         },
     )?;
@@ -1341,6 +1359,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     let report = closed.report();
 
     if count_only {
+        bar.finish();
         let total_ms = t_total.elapsed().as_millis() as u64;
         if format == "json" {
             let inferred_json = match u64::try_from(counts.valid_rdf) {
@@ -1409,12 +1428,15 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
 
     let target = output.expect("checked above");
     let emitted = if target.as_os_str() == "-" {
+        // the triples may go to the terminal that shows the bar
+        bar.finish();
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
         let n = closed.write_derived_ntriples(&mut lock)?;
         lock.flush()?;
         n
     } else {
+        bar.report(0.95, "writing triples");
         let direct_special = match std::fs::metadata(&target) {
             Ok(meta) => !meta.is_file(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1444,6 +1466,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
             n
         }
     };
+    bar.finish();
     let total_ms = t_total.elapsed().as_millis() as u64;
     eprintln!(
         "{emitted} inferred triples exported ({} rules, reason {} ms, total {} ms, peak {} bytes{})",
@@ -1687,6 +1710,7 @@ ex:c ex:sameTown ex:d .
                 format: "json".into(),
                 count_only: true,
                 output: None,
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )
@@ -1710,6 +1734,7 @@ ex:c ex:sameTown ex:d .
                 format: "text".into(),
                 count_only: false,
                 output: Some(out_file.clone()),
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )
@@ -1768,6 +1793,7 @@ ex:c ex:sameTown ex:d .
                 format: "text".into(),
                 count_only: false,
                 output: Some(blocked_file.clone()),
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )
@@ -1811,6 +1837,7 @@ ex:c ex:sameTown ex:d .
                 format: "text".into(),
                 count_only: false,
                 output: Some(exact_file.clone()),
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )
@@ -1836,6 +1863,7 @@ ex:c ex:sameTown ex:d .
                     format: "text".into(),
                     count_only: false,
                     output: Some(PathBuf::from("/dev/null")),
+                    quiet: QuietArg::default(),
                 },
                 StoreOptions::default(),
             )
@@ -1860,6 +1888,7 @@ ex:c ex:sameTown ex:d .
                     format: "text".into(),
                     count_only: false,
                     output: Some(bad_target),
+                    quiet: QuietArg::default(),
                 },
                 StoreOptions::default(),
             )
@@ -1909,6 +1938,7 @@ ex:c ex:sameTown ex:d .
                 format: "json".into(),
                 count_only: true,
                 output: None,
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )
@@ -1937,6 +1967,7 @@ ex:c ex:sameTown ex:d .
                 format: "text".into(),
                 count_only: false,
                 output: Some(blocked.clone()),
+                quiet: QuietArg::default(),
             },
             StoreOptions::default(),
         )

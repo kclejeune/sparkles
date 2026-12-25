@@ -2,6 +2,7 @@
 
 use super::branch;
 use crate::cli::common::report_index_overrides;
+use crate::cli::progress::{Bar, QuietArg};
 use crate::compaction;
 use anyhow::{Context, Result};
 use sparkles::store::StoreOptions;
@@ -20,6 +21,8 @@ pub struct CompactArgs {
     /// always (default: the dataset's partial setting, else auto)
     #[arg(long, value_name = "MODE")]
     pub partial: Option<String>,
+    #[command(flatten)]
+    pub quiet: QuietArg,
 }
 
 pub fn run(
@@ -32,6 +35,7 @@ pub fn run(
         loc,
         if_due,
         partial,
+        quiet,
     } = args;
     let partial = partial
         .map(|p| {
@@ -57,10 +61,13 @@ pub fn run(
     }
     report_index_overrides(&store, vocab_codec, no_patterns);
     let t = Instant::now();
-    let rep = store.compact_with(&sparkles::store::CompactOptions {
+    let bar = Bar::new(quiet.quiet);
+    let options = sparkles::store::CompactOptions {
         partial,
         ..Default::default()
-    })?;
+    };
+    let rep = store.compact_controlled(&options, &bar.control())?;
+    bar.finish();
     eprintln!(
         "compacted into {} in {:.2}s{}",
         store.snapshot().generation.name,

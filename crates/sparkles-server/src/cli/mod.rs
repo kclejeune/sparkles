@@ -3,6 +3,7 @@
 pub(crate) mod commands;
 pub(crate) mod common;
 mod discovery;
+pub(crate) mod progress;
 mod report;
 pub(crate) mod target;
 mod tls;

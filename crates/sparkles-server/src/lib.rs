@@ -235,6 +235,8 @@ unsafe fn run() -> Result<ExitCode> {
         {
             "warn"
         }
+        // the same holds for a compaction
+        Cmd::Compact(args) if args.quiet.quiet || commands::load::draws_progress() => "warn",
         Cmd::Serve(_) | Cmd::Load(_) | Cmd::Compact(_) => {
             "sparkles=info,sparkles_server=info,tower_http=warn"
         }

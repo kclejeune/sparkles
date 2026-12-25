@@ -7,6 +7,7 @@ pub mod repo;
 #[cfg(feature = "backup")]
 pub use repo::{BackupCmd, RepoCmd, run_backup, run_repo};
 
+use crate::cli::progress::{Bar, QuietArg};
 use crate::resources;
 use anyhow::{Context, Result, bail};
 use sparkles::store::{Store, StoreOptions};
@@ -63,6 +64,8 @@ pub struct BackupArgs {
     pub compress: CompressArgs,
     #[command(flatten)]
     pub license: resources::export::LocalArgs,
+    #[command(flatten)]
+    pub quiet: QuietArg,
     #[cfg(feature = "backup")]
     #[command(subcommand)]
     pub cmd: Option<BackupCmd>,
@@ -78,6 +81,7 @@ pub fn run(args: BackupArgs, opts: StoreOptions) -> Result<()> {
         out,
         compress,
         license,
+        quiet,
         ..
     } = args;
     // clap requires --loc without a subcommand
@@ -114,7 +118,16 @@ pub fn run(args: BackupArgs, opts: StoreOptions) -> Result<()> {
         .unwrap_or_else(|| "db".into());
     let codec = compress.codec(sparkles::codec::Codec::dump_default())?;
     let t = Instant::now();
-    let p = store.backup_with(&out, &name, codec, compress.level(), compress.threads())?;
+    let bar = Bar::new(quiet.quiet);
+    let p = store.backup_controlled(
+        &out,
+        &name,
+        codec,
+        compress.level(),
+        compress.threads(),
+        &bar.control(),
+    )?;
+    bar.finish();
     let size = std::fs::metadata(&p).map_or(0, |m| m.len());
     eprintln!(
         "N-Quads archive written to {} ({}, {:.1}s)",

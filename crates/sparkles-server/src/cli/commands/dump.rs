@@ -7,6 +7,7 @@
 //! default graph with `--merge`.
 
 use super::backup::CompressArgs;
+use crate::cli::progress::{Bar, QuietArg};
 use crate::resources::export::{self, DatasetCut, LocalArgs, Versions};
 use crate::tools::convert::{Output, Syntax, jsonld_syntax};
 use crate::tools::jsonld::{JsonLd, JsonLdArgs};
@@ -63,6 +64,8 @@ pub struct DumpArgs {
     insecure_http: bool,
     #[command(flatten)]
     license: LocalArgs,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 /// A graph that `--graph` names.
@@ -91,6 +94,7 @@ struct Plan {
     graphs: Vec<GraphSel>,
     merge: bool,
     cancelled: Arc<AtomicBool>,
+    bar: Bar,
 }
 
 impl Plan {
@@ -127,6 +131,10 @@ impl Plan {
             graphs,
             merge,
             cancelled,
+            // A dump to the terminal shows its own progress, and Ctrl-C has a handler here.
+            bar: Bar::beside_handler(
+                a.quiet.quiet || (a.out.is_none() && std::io::stdout().is_terminal()),
+            ),
         })
     }
 
@@ -245,10 +253,11 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
     } else {
         result?;
     }
-    match staged {
-        Some(o) => o.commit_checked(|| check_cancelled(&plan.cancelled)),
-        None => Ok(()),
+    if let Some(o) = staged {
+        o.commit_checked(|| check_cancelled(&plan.cancelled))?;
     }
+    plan.bar.finish();
+    Ok(())
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
@@ -396,6 +405,60 @@ fn open_local(
     Ok((store, snap))
 }
 
+/// Counts the quads that a dump through a serializer has read.
+struct QuadMeter<'a> {
+    bar: &'a Bar,
+    done: u64,
+    total: u64,
+}
+
+impl<'a> QuadMeter<'a> {
+    /// The quads between two reports.
+    const EVERY: u64 = 1 << 14;
+
+    /// The meter of the quads of `graphs`, or of every graph when there are none.
+    fn new(bar: &'a Bar, snap: &sparkles::store::Snapshot, graphs: &[GraphSel]) -> Result<Self> {
+        let mut total = 0;
+        if bar.draws() {
+            if graphs.is_empty() {
+                total = snap.len();
+            }
+            for graph in graphs {
+                let id = match graph {
+                    GraphSel::Default => Some(Id::DEFAULT_GRAPH),
+                    GraphSel::Named(iri) => snap.lookup_iri(iri),
+                };
+                if let Some(id) = id {
+                    total += snap.count(sparkles::index::Perm::Gspo, &[id.0])?;
+                }
+            }
+        }
+        let meter = QuadMeter {
+            bar,
+            done: 0,
+            total,
+        };
+        meter.report();
+        Ok(meter)
+    }
+
+    fn count(&mut self) {
+        self.done += 1;
+        if self.done.is_multiple_of(Self::EVERY) {
+            self.report();
+        }
+    }
+
+    fn report(&self) {
+        if self.bar.draws() {
+            self.bar.report(
+                self.done as f32 / self.total.max(1) as f32,
+                &sparkles::task::counted("writing quads", self.done, self.total, "quads"),
+            );
+        }
+    }
+}
+
 fn write_local(
     store: &sparkles::store::Store,
     snap: &sparkles::store::Snapshot,
@@ -405,14 +468,16 @@ fn write_local(
     // a dump reads every block once: keep the blocks queries use cached
     let snap = snap.without_cache_fill();
     if plan.plain_nquads() {
-        sparkles::store::dump_snapshot(&snap, &mut w)?;
+        sparkles::store::dump_snapshot_with(&snap, &mut w, &plan.bar.control())?;
         w.finish()?;
         return Ok(());
     }
     let mut out = GraphWriter::new(plan, w);
     out.inner.start(store.prefixes());
     let mut failed: Option<anyhow::Error> = None;
+    let mut meter = QuadMeter::new(&plan.bar, &snap, &plan.graphs)?;
     let mut write = |k: &[Id; 4]| -> sparkles::Result<()> {
+        meter.count();
         if let Some(q) = snap.quad_to_terms(k)
             && let Err(e) = out.write(q)
         {

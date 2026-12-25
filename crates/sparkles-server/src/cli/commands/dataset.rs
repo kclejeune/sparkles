@@ -1,4 +1,5 @@
 //! Dataset management over a stopped server's catalog or the HTTP API.
+use crate::cli::progress::{Bar, QuietArg};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
@@ -64,6 +65,8 @@ pub enum DatasetCmd {
         /// them
         #[arg(long, default_value = "drop", value_parser = ["copy", "drop"])]
         jobs: String,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
 }
 impl DatasetCmd {
@@ -170,6 +173,7 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
                 at,
                 inferences,
                 jobs,
+                quiet,
                 ..
             } => {
                 let request = CloneRequest {
@@ -187,12 +191,14 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
                 let source_dataset = catalog
                     .get(source)
                     .ok_or_else(|| sparkles::Error::NotFound(format!("no dataset /{source}")))?;
+                let bar = Bar::new(quiet.quiet);
                 let (created, report) = catalog.clone_from_reserved(
                     &source_dataset,
                     reservation,
                     &request,
-                    &Default::default(),
+                    &bar.control(),
                 )?;
+                bar.finish();
                 crate::audit::dataset(
                     "dataset_cloned",
                     Some(name),
@@ -303,7 +309,8 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
         return Ok(json!({"deleted": name}));
     }
     let mut value = response.json_value()?;
-    if matches!(cmd, DatasetCmd::Clone { .. }) {
+    if let DatasetCmd::Clone { quiet, .. } = cmd {
+        let bar = Bar::new(quiet.quiet);
         let id = value["id"].as_str().context("clone task id")?.to_string();
         loop {
             value = crate::cli::common::send_remote_json(
@@ -314,11 +321,17 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
                 None,
             )?;
             match value["state"].as_str() {
-                Some("done") => break,
+                Some("done") => {
+                    bar.finish();
+                    break;
+                }
                 Some("failed" | "cancelled" | "superseded") => {
                     bail!("clone task {id}: {}", value["message"])
                 }
-                _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+                _ => {
+                    bar.show_task(&value);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         }
     }

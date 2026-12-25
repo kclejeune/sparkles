@@ -3,6 +3,7 @@
 //! commits. `export` writes a projection as Arrow files, and `projections` manages the
 //! named projections of `algo.json`.
 
+use crate::cli::progress::{Bar, QuietArg};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use sparkles::algo::catalog::{Catalog, PredicateDef, ProjectionDef};
@@ -77,6 +78,8 @@ pub struct RunArgs {
     /// One commit for the whole write
     #[arg(long, requires = "write_graph")]
     atomic: bool,
+    #[command(flatten)]
+    quiet: QuietArg,
 }
 
 #[derive(clap::Args)]
@@ -324,21 +327,22 @@ pub fn run(cmd: AlgoCmd, opts: StoreOptions) -> Result<()> {
                 ..Default::default()
             };
             let algo = ds.algorithms();
+            let bar = Bar::new(a.quiet.quiet);
+            // the computation itself does not report how much of it is done
+            bar.report(0.0, "computing");
             if req.write.is_some() {
-                let ctl = sparkles::task::Control {
-                    progress: sparkles::task::Progress::new(|p, m| {
-                        eprintln!("{:>3.0}%  {m}", p * 100.0)
-                    }),
-                    ..sparkles::task::Control::none()
-                };
                 let author = std::env::var("USER").ok().map(Into::into);
-                let rep = algo.run_write(&req, &qopts, author, &ctl)?;
+                let rep = algo.run_write(&req, &qopts, author, &bar.control())?;
+                bar.finish();
                 serde_json::to_writer_pretty(&mut out, &rep)?;
                 writeln!(out)?;
             } else if a.summary {
-                writeln!(out, "{}", algo.stats(&req, &qopts)?)?;
+                let stats = algo.stats(&req, &qopts)?;
+                bar.finish();
+                writeln!(out, "{stats}")?;
             } else {
                 let r = algo.run(&req, &qopts)?;
+                bar.finish();
                 if a.format == "text" {
                     super::query::print_table(&r, ds.store(), &mut out)?;
                 } else {

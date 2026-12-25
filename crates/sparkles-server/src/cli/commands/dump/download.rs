@@ -63,6 +63,7 @@ impl<'a> Transfer<'a> {
             transfer: self,
             response,
             chunk: Bytes::new(),
+            received: 0,
         })
     }
 }
@@ -71,9 +72,31 @@ pub(super) struct Download<'a> {
     transfer: &'a Transfer<'a>,
     response: reqwest::Response,
     chunk: Bytes,
+    received: u64,
 }
 
 impl Download<'_> {
+    /// Show the bytes received, against the length of the body when the server named it.
+    fn report(&self) {
+        let bar = &self.transfer.plan.bar;
+        if !bar.draws() {
+            return;
+        }
+        match self.response.content_length().filter(|n| *n > 0) {
+            Some(total) => bar.report(
+                self.received as f32 / total as f32,
+                &sparkles::task::counted_bytes("receiving", self.received, total),
+            ),
+            None => bar.report(
+                0.0,
+                &format!(
+                    "receiving · {}",
+                    sparkles::error::human_bytes(self.received)
+                ),
+            ),
+        }
+    }
+
     pub(super) fn status(&self) -> reqwest::StatusCode {
         self.response.status()
     }
@@ -124,7 +147,9 @@ impl Read for Download<'_> {
             let Some(chunk) = self.transfer.wait(self.response.chunk())? else {
                 return Ok(0);
             };
+            self.received += chunk.len() as u64;
             self.chunk = chunk;
+            self.report();
         }
         let n = self.chunk.len().min(buf.len());
         buf[..n].copy_from_slice(&self.chunk.split_to(n));

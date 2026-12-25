@@ -16,6 +16,8 @@ pub struct Remote {
     /// Allow plaintext HTTP outside loopback.
     #[arg(long, requires = "server")]
     insecure: bool,
+    #[command(flatten)]
+    pub(super) quiet: QuietArg,
 }
 
 impl Remote {
@@ -44,7 +46,7 @@ impl Remote {
         query: &[(&str, &str)],
         body: Option<J>,
     ) -> Result<()> {
-        let cli = Cli::new()?;
+        let cli = Cli::with_bar(self.quiet)?;
         let client = self.client()?;
         let response = cli.block_on(client.call_json(method, path, query, body.as_ref()))?;
         if self.no_wait || !response["state"].is_string() || !response["id"].is_string() {
@@ -59,12 +61,12 @@ impl Remote {
             deadline: Instant::now() + Duration::from_secs(86400),
             cancel: Default::default(),
         };
-        let progress = progress_lines();
         let observe = client.wait_for_task_with(id, &wait, |task| {
-            progress(
-                task.progress.unwrap_or_default() as f32,
-                task.message.as_deref().unwrap_or(&task.state),
-            )
+            if cli.bar.draws()
+                && let Ok(task) = serde_json::to_value(task)
+            {
+                cli.bar.show_task(&task);
+            }
         });
         let observation = cli.block_on(async {
             tokio::select! {
@@ -75,10 +77,15 @@ impl Remote {
         let task = observation
             .last
             .with_context(|| format!("task {id} is unavailable"))?;
+        let failed = observation.state != WaitState::Ready
+            || task.detail.as_ref().is_some_and(|d| d["status"] == "error");
+        if failed {
+            cli.bar.end();
+        } else {
+            cli.bar.finish();
+        }
         print_json(&task)?;
-        if observation.state != WaitState::Ready
-            || task.detail.as_ref().is_some_and(|d| d["status"] == "error")
-        {
+        if failed {
             bail!(
                 "task {id} {:?}: {}",
                 observation.state,

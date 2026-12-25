@@ -2,6 +2,7 @@
 //! server (spec F13 §2.4), and `sparkles query --live`, which follows a live query on a
 //! server.
 
+use crate::cli::progress::{Bar, QuietArg};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
@@ -71,6 +72,8 @@ pub enum ViewsCmd {
         /// Wait this many seconds for the first evaluation (local databases)
         #[arg(long, default_value_t = 600.0)]
         wait: f64,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Remove a view and its state
     Delete {
@@ -80,7 +83,11 @@ pub enum ViewsCmd {
         drop_graph: bool,
     },
     /// Evaluate a view again from scratch
-    Rebuild { name: String },
+    Rebuild {
+        name: String,
+        #[command(flatten)]
+        quiet: QuietArg,
+    },
     /// List the output graphs of views and those marked as undeclassified
     Graphs,
     /// Remove the mark of a graph that a view wrote without declassify, so that readers
@@ -149,6 +156,21 @@ pub fn run(a: ViewsArgs, opts: StoreOptions) -> Result<()> {
     print(&out, &a.format)
 }
 
+/// Wait until view `name` has been evaluated. An evaluation does not know how much of its
+/// work is done, so the bar shows the phase alone.
+fn wait_built(
+    views: &sparkles::handles::Views,
+    name: &str,
+    timeout: Duration,
+    quiet: QuietArg,
+) -> Result<sparkles::incr::ViewInfo> {
+    let bar = Bar::new(quiet.quiet);
+    bar.report(0.0, "evaluating the view");
+    let view = views.wait_built(name, timeout)?;
+    bar.finish();
+    Ok(view)
+}
+
 fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> {
     let ds = crate::cli::common::open_dataset(loc, opts)?;
     let views = ds.views();
@@ -159,11 +181,13 @@ fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> 
         ViewsCmd::Get { name } => {
             serde_json::to_value(views.get(name).with_context(|| format!("no view {name}"))?)?
         }
-        ViewsCmd::Put { name, wait, .. } => {
+        ViewsCmd::Put {
+            name, wait, quiet, ..
+        } => {
             let def = definition(&a.cmd)?.expect("a put");
             views.put(name, def)?;
-            let v = views.wait_built(name, Duration::from_secs_f64(wait.max(0.0)))?;
-            serde_json::to_value(v)?
+            let timeout = Duration::from_secs_f64(wait.max(0.0));
+            serde_json::to_value(wait_built(&views, name, timeout, *quiet)?)?
         }
         ViewsCmd::Delete { name, drop_graph } => {
             if !views.delete_with(name, *drop_graph)? {
@@ -171,9 +195,9 @@ fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> 
             }
             json!({ "deleted": name })
         }
-        ViewsCmd::Rebuild { name } => {
+        ViewsCmd::Rebuild { name, quiet } => {
             views.rebuild(name)?;
-            serde_json::to_value(views.wait_built(name, Duration::from_secs(3600))?)?
+            serde_json::to_value(wait_built(&views, name, Duration::from_secs(3600), *quiet)?)?
         }
         ViewsCmd::Graphs => json!({ "graphs": views.graphs()? }),
         ViewsCmd::Declassify { graph } => {
@@ -231,7 +255,7 @@ fn remote(a: &ViewsArgs) -> Result<J> {
             )?;
             Ok(json!({ "deleted": name }))
         }
-        ViewsCmd::Rebuild { name } => send_remote_json(
+        ViewsCmd::Rebuild { name, .. } => send_remote_json(
             &r,
             Method::POST,
             &format!("{base}/{}/rebuild", enc(name)),
@@ -579,6 +603,7 @@ mod tests {
                 graph: None,
                 declassify: false,
                 wait: 30.0,
+                quiet: QuietArg::default(),
             }),
             StoreOptions::default(),
         )

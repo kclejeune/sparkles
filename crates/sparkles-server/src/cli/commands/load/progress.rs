@@ -2,24 +2,19 @@
 //! line now and then in a log. A load of several files has a line for each file above the
 //! line of the load, up to a number of files that leaves room on the terminal.
 
+#[cfg(unix)]
+use crate::cli::progress::interrupt;
+use crate::cli::progress::{Line, MAX_ROWS, Size, brackets, eta, in_place, terminal_size};
 use sparkles::error::human_bytes;
 use sparkles::task::{
     LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count, printable_name,
 };
-use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The characters inside the bar's brackets.
-const BAR_WIDTH: usize = 20;
-
-/// The most files with a line of their own.
-const FILE_ROWS: usize = 8;
-
-/// The most lines drawn at once: the files, their count and the load.
-#[cfg(any(unix, test))]
-const MAX_ROWS: usize = FILE_ROWS + 2;
+/// The most files with a line of their own. Their count and the load have a line each.
+const FILE_ROWS: usize = MAX_ROWS - 2;
 
 /// The widest column of file names.
 const NAME_WIDTH: usize = 32;
@@ -34,148 +29,13 @@ const LEAST_SIZE: Size = Size {
 const LINE_EVERY: Duration = Duration::from_secs(2);
 const LINE_STEP: f32 = 0.05;
 
-/// Whether progress is drawn in place, which log lines on stderr would break.
-pub fn in_place() -> bool {
-    std::io::stderr().is_terminal()
-}
-
-/// The size of a terminal in characters.
-#[derive(Clone, Copy)]
-struct Size {
-    columns: usize,
-    rows: usize,
-}
-
 /// The size of the terminal of stderr, or `None` when it is not known or when the terminal
 /// cannot move its cursor.
-#[cfg(unix)]
-fn terminal_size() -> Option<Size> {
+fn movable_size() -> Option<Size> {
     if std::env::var_os("TERM").is_none_or(|term| term.is_empty() || term == "dumb") {
         return None;
     }
-    // SAFETY: all zeroes is a valid value of `winsize`.
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    // SAFETY: `TIOCGWINSZ` writes one `winsize` to the pointer, which is valid for it.
-    let answer = unsafe {
-        libc::ioctl(
-            libc::STDERR_FILENO,
-            libc::TIOCGWINSZ,
-            std::ptr::from_mut(&mut size),
-        )
-    };
-    (answer == 0).then_some(Size {
-        columns: size.ws_col.into(),
-        rows: size.ws_row.into(),
-    })
-}
-
-#[cfg(not(unix))]
-fn terminal_size() -> Option<Size> {
-    None
-}
-
-/// The lines on the terminal that no newline has ended. The cursor is at the start of the
-/// first one.
-static OPEN_ROWS: AtomicUsize = AtomicUsize::new(0);
-
-/// Moves below the open lines when Ctrl-C or SIGTERM stops the process, so that the shell's prompt
-/// starts on its own line.
-///
-/// `sparkles load` runs one local load and exits, so the handler belongs to it for the rest
-/// of the process and is never taken back. Nothing else in that command handles the two
-/// signals, and other code must not do so while a [`Reporter`] exists. A signal that is
-/// already ignored or handled when the first reporter is made stays so.
-#[cfg(unix)]
-mod interrupt {
-    use super::{MAX_ROWS, OPEN_ROWS};
-    use nix::errno::Errno;
-    use std::ffi::{CStr, OsStr};
-    use std::fs::{File, OpenOptions};
-    use std::os::fd::IntoRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicI32, Ordering};
-
-    static NEWLINES: [u8; MAX_ROWS] = [b'\n'; MAX_ROWS];
-
-    /// A descriptor of the terminal that never blocks. It stays open with the handler.
-    static TERMINAL: AtomicI32 = AtomicI32::new(-1);
-
-    /// Open the terminal of stderr again. `O_NONBLOCK` belongs to the open file, which
-    /// stderr can share with the shell, so it is not set on stderr itself.
-    fn open_terminal() -> Option<File> {
-        let mut name: [libc::c_char; 256] = [0; 256];
-        // SAFETY: the buffer is valid for its length.
-        if unsafe { libc::ttyname_r(libc::STDERR_FILENO, name.as_mut_ptr(), name.len()) } != 0 {
-            return None;
-        }
-        // SAFETY: a successful `ttyname_r` has ended the name with a NUL byte.
-        let name = unsafe { CStr::from_ptr(name.as_ptr()) };
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(OsStr::from_bytes(name.to_bytes()))
-            .ok()
-    }
-
-    extern "C" fn end_line(signal: libc::c_int) {
-        let errno = Errno::last_raw();
-        let rows = OPEN_ROWS.swap(0, Ordering::Relaxed).min(MAX_ROWS);
-        if rows > 0 {
-            // SAFETY: `write` is async-signal-safe, and the bytes are static and at least
-            // `rows` long. The descriptor does not block, so a suspended or full terminal,
-            // or one that another thread is writing to, only loses the newlines.
-            let _ = unsafe {
-                libc::write(
-                    TERMINAL.load(Ordering::Relaxed),
-                    NEWLINES.as_ptr().cast(),
-                    rows,
-                )
-            };
-        }
-        // SAFETY: `raise` is async-signal-safe. `SA_RESETHAND` has restored the default
-        // action, which stops the process here, or when the handler returns if the system
-        // blocks the signal until then.
-        unsafe { libc::raise(signal) };
-        // The interrupted code goes on when the default action does not stop the process,
-        // as for the first process of a container.
-        Errno::set_raw(errno);
-    }
-
-    /// Install the handler, once. Without a terminal to write to, the signals keep their
-    /// default action.
-    pub(super) fn install() {
-        static INSTALLED: Once = Once::new();
-        INSTALLED.call_once(|| {
-            let Some(terminal) = open_terminal() else {
-                return;
-            };
-            TERMINAL.store(terminal.into_raw_fd(), Ordering::Relaxed);
-            let handler: extern "C" fn(libc::c_int) = end_line;
-            for signal in [libc::SIGINT, libc::SIGTERM] {
-                // SAFETY: both structs are valid for the calls, all zeroes is a valid
-                // value of `sigaction`, and the handler has the signature that a handler
-                // without `SA_SIGINFO` needs.
-                unsafe {
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
-                        || old.sa_sigaction != libc::SIG_DFL
-                    {
-                        continue;
-                    }
-                    let mut new: libc::sigaction = std::mem::zeroed();
-                    new.sa_sigaction = handler as *const () as libc::sighandler_t;
-                    new.sa_flags = libc::SA_RESETHAND;
-                    libc::sigemptyset(&mut new.sa_mask);
-                    // A write from the background would stop the process on a terminal
-                    // with `tostop` set.
-                    libc::sigaddset(&mut new.sa_mask, libc::SIGTTOU);
-                    libc::sigaction(signal, &new, std::ptr::null_mut());
-                }
-            }
-        });
-    }
+    terminal_size()
 }
 
 /// Prints the progress of one load to stderr.
@@ -191,7 +51,7 @@ impl Reporter {
         Reporter(Arc::new(Mutex::new(Printer::new(
             std::io::stderr(),
             in_place,
-            terminal_size,
+            movable_size,
         ))))
     }
 
@@ -209,31 +69,24 @@ impl Reporter {
 }
 
 struct Printer<W> {
-    out: W,
+    line: Line<W>,
     in_place: bool,
     /// asked before each redraw, since a terminal can be resized
     size: fn() -> Option<Size>,
-    /// the fraction and the time of the last line
+    /// the fraction and the time of the last line in a log
     last: Option<(f32, Duration)>,
-    /// the lines on the terminal, until newlines end them
-    rows: usize,
-    /// the width of the line on the terminal, when there is one
-    drawn: usize,
 }
 
 impl<W: Write> Printer<W> {
     fn new(out: W, in_place: bool, size: fn() -> Option<Size>) -> Printer<W> {
         Printer {
-            out,
+            line: Line::new(out),
             in_place,
             size,
             last: None,
-            rows: 0,
-            drawn: 0,
         }
     }
 
-    // Progress is a courtesy, so a closed stderr does not stop the load.
     fn show(&mut self, p: &LoadProgress) {
         if self.in_place
             && p.files.len() > 1
@@ -243,64 +96,32 @@ impl<W: Write> Printer<W> {
         {
             self.draw(p, size);
         } else if self.in_place {
-            if self.rows > 1 {
-                // The terminal became too small for the lines of the files.
-                let _ = write!(self.out, "\x1b[J");
-            }
-            // Spaces cover the rest of a longer line. The cursor goes back to the start,
-            // so that a warning is written over the bar and not after it.
             let line = bar_line(p);
-            let width = line.chars().count();
-            let pad = self.drawn.saturating_sub(width);
-            OPEN_ROWS.store(1, Ordering::Relaxed);
-            let _ = write!(self.out, "\r{line}{:pad$}\r", "");
-            self.rows = 1;
-            self.drawn = width;
             if p.phase == LoadPhase::Done {
-                // Draw it again without the padding, and leave it on the screen.
-                let _ = write!(self.out, "{line}");
-                self.close();
+                self.line.finish(&line);
+            } else {
+                self.line.draw(&line);
             }
-            let _ = self.out.flush();
         } else if self.due(p) {
             self.last = Some((p.fraction, p.elapsed));
-            let _ = writeln!(self.out, "{}", log_line(p));
+            // Progress is a courtesy, so a closed stderr does not stop the load.
+            let _ = writeln!(self.line.out, "{}", log_line(p));
         }
     }
 
-    /// Draw a line for each shown file and one for the load. They are written in one piece
-    /// over the last ones, and nothing is cleared before it is replaced, so they do not
-    /// flicker. The cursor goes back to the first line. A warning then replaces that line,
-    /// and the next redraw starts below the warning and keeps it.
+    /// Draw a line for each shown file and one for the load.
     fn draw(&mut self, p: &LoadProgress, size: Size) {
-        let done = p.phase == LoadPhase::Done;
-        let lines = if done {
+        // A full line would wrap on some terminals.
+        let fit = |line: &String| cut(line, size.columns - 1);
+        if p.phase == LoadPhase::Done {
             // One line is enough to say that every file was loaded.
-            vec![format!("{} · {} files", bar_line(p), p.files.len())]
+            let line = format!("{} · {} files", bar_line(p), p.files.len());
+            self.line.draw_rows(&[fit(&line)]);
+            self.line.close();
         } else {
-            file_lines(p, size)
-        };
-        let mut out = String::from("\r");
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                out.push_str("\x1b[K\r\n");
-            }
-            // A full line would wrap on some terminals.
-            out.push_str(&cut(line, size.columns - 1));
+            let lines: Vec<_> = file_lines(p, size).iter().map(fit).collect();
+            self.line.draw_rows(&lines);
         }
-        // Clear the rest of this line and what is left of more lines below.
-        out.push_str("\x1b[J\r");
-        if lines.len() > 1 {
-            out += &format!("\x1b[{}A", lines.len() - 1);
-        }
-        self.rows = lines.len();
-        self.drawn = 0;
-        OPEN_ROWS.store(self.rows, Ordering::Relaxed);
-        let _ = self.out.write_all(out.as_bytes());
-        if done {
-            self.close();
-        }
-        let _ = self.out.flush();
     }
 
     fn due(&self, p: &LoadProgress) -> bool {
@@ -312,12 +133,7 @@ impl<W: Write> Printer<W> {
     }
 
     fn close(&mut self) {
-        if self.rows > 0 {
-            let _ = write!(self.out, "{}", "\n".repeat(self.rows));
-            self.rows = 0;
-            self.drawn = 0;
-            OPEN_ROWS.store(0, Ordering::Relaxed);
-        }
+        self.line.close();
     }
 }
 
@@ -325,16 +141,6 @@ impl<W: Write> Printer<W> {
 fn percent(p: &LoadProgress) -> Option<u32> {
     (p.total_bytes.is_some() || p.phase > LoadPhase::Parsing)
         .then(|| (p.fraction.clamp(0.0, 1.0) * 100.0) as u32)
-}
-
-/// `[========>           ]`
-fn bar(fraction: f32) -> String {
-    let done = ((fraction.clamp(0.0, 1.0) * BAR_WIDTH as f32) as usize).min(BAR_WIDTH);
-    let mut bar = "=".repeat(done);
-    if done < BAR_WIDTH {
-        bar.push('>');
-    }
-    format!("[{bar:<BAR_WIDTH$}]")
 }
 
 /// The lines of a load of several files: the shown files, how many files are done when
@@ -378,11 +184,9 @@ fn file_line(f: &LoadFile, columns: usize) -> String {
     if f.quads > 0 {
         parts.push(format!("{} quads", human_count(f.quads)));
     }
-    if let Some(left) = f.estimated_remaining {
-        parts.push(format!("eta {}", duration(left)));
-    }
-    let bar = bar(f.fraction().unwrap_or(0.0));
-    format!("{name} {bar} {}", parts.join(" · "))
+    let bar = brackets(f.fraction().unwrap_or(0.0));
+    let eta = eta(f.estimated_remaining);
+    format!("{name} {bar}{}{eta}", parts.join(" · "))
 }
 
 /// `name` in exactly `columns` columns. A long name keeps its end, where paths differ.
@@ -435,11 +239,11 @@ fn cells(c: char) -> usize {
 
 /// `[========>           ] 42% · indexing · 1.2M quads · eta 14s`
 fn bar_line(p: &LoadProgress) -> String {
-    let mut line = bar(p.fraction) + " ";
+    let mut line = brackets(p.fraction);
     if let Some(percent) = percent(p) {
         line += &format!("{percent}% · ");
     }
-    line + &p.message() + &eta(p)
+    line + &p.message() + &eta(p.estimated_remaining)
 }
 
 /// ` 42% parsing · 1.2M quads (350.0k/s) · 3 of 12 files · eta 14s`
@@ -457,23 +261,11 @@ fn log_line(p: &LoadProgress) -> String {
     } else {
         String::new()
     };
-    format!("{percent} {}{rate}{files}{}", p.message(), eta(p))
-}
-
-fn eta(p: &LoadProgress) -> String {
-    p.estimated_remaining
-        .map(|d| format!(" · eta {}", duration(d)))
-        .unwrap_or_default()
-}
-
-/// `14s`, `2m 05s` or `1h 03m`, rounded up to whole seconds.
-fn duration(d: Duration) -> String {
-    let secs = d.as_millis().div_ceil(1000);
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
-    }
+    format!(
+        "{percent} {}{rate}{files}{}",
+        p.message(),
+        eta(p.estimated_remaining)
+    )
 }
 
 #[cfg(test)]
@@ -500,7 +292,7 @@ mod tests {
             printer.show(p);
         }
         printer.close();
-        String::from_utf8(printer.out).unwrap()
+        String::from_utf8(printer.line.out).unwrap()
     }
 
     #[test]
@@ -676,10 +468,10 @@ mod tests {
     fn a_warning_stays_above_the_lines() {
         let mut printer = Printer::new(Vec::new(), true, wide);
         printer.show(&many(3, 0));
-        printer.out.extend_from_slice(b"WARN careful\n");
+        printer.line.out.extend_from_slice(b"WARN careful\n");
         printer.show(&many(3, 1));
         printer.close();
-        let shown = screen(std::str::from_utf8(&printer.out).unwrap());
+        let shown = screen(std::str::from_utf8(&printer.line.out).unwrap());
         assert!(shown[0].starts_with("WARN careful"), "{shown:#?}");
         assert!(shown[1].starts_with("part-00.nt ["), "{shown:#?}");
         assert_eq!(shown.len(), 1 + 4 + 1, "{shown:#?}");
@@ -767,19 +559,5 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with(" 65% indexing · 1.2M quads\n100% done · 1.2M quads\n"));
-    }
-
-    #[test]
-    fn durations_are_short() {
-        for (ms, text) in [
-            (0, "0s"),
-            (1, "1s"),
-            (59_000, "59s"),
-            (59_001, "1m 00s"),
-            (125_000, "2m 05s"),
-            (3_780_000, "1h 03m"),
-        ] {
-            assert_eq!(duration(Duration::from_millis(ms)), text);
-        }
     }
 }

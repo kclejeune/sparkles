@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub use progress::in_place as draws_progress;
+pub use crate::cli::progress::in_place as draws_progress;
 
 #[derive(clap::Args)]
 pub struct LoadArgs {

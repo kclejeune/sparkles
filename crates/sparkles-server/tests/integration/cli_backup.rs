@@ -1922,8 +1922,8 @@ fn memory_repositories() {
             );
         }
     }
-    // progress went to stderr
-    assert!(stderr(&o).contains('%'), "{}", stderr(&o));
+    // no progress is drawn on a stderr that is no terminal
+    assert!(!stderr(&o).contains('%'), "{}", stderr(&o));
     // each process has its own memory repository
     let o = expect(h, &["backup", "list", "--repo", "memory://"], 0);
     assert!(stdout(&o).starts_with("no backups"), "{}", stdout(&o));
