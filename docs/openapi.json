@@ -47535,7 +47535,7 @@
                     },
                     "fields": {
                       "items": {
-                        "description": "`{id, path, inverse, editable, reason?, label, description?, group, order, widget, editor?, viewer?, constraints, sources, values}`, where each value is `{term, graph, label?, readOnly?, items?}` and `items` lists the members of a list field's `rdf:List`. `constraints.list` holds a list field's lengths and member constraints, and `constraints.or` the options of `sh:or` or `sh:xone` over value shapes.",
+                        "description": "`{id, path, inverse, editable, reason?, label, description?, group, order, widget, editor?, viewer?, constraints, sources, values, truncated?, addable?}`, where each value is `{term, graph, label?, readOnly?, reason?, items?}` and `items` lists the members of a list field's `rdf:List`. A value with `readOnly` cannot be changed, and its `reason` is `complex-path` when no single triple holds it on the field's path. `addable` is present only as `false`, for a path that ends at several places, where a new value only takes the place of a removed one. `truncated` says that the field has more values than it lists, and such a field is read-only. `constraints.list` holds a list field's lengths and member constraints, and `constraints.or` the options of `sh:or` or `sh:xone` over value shapes.",
                         "type": "object"
                       },
                       "type": "array"
@@ -47697,7 +47697,7 @@
                     "items": {
                       "properties": {
                         "add": {
-                          "description": "Values to add. A blank node is a new child that `nested` describes.",
+                          "description": "Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it.",
                           "items": {
                             "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                             "type": "object"
@@ -47717,7 +47717,7 @@
                           "type": "array"
                         },
                         "remove": {
-                          "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it.",
+                          "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed.",
                           "items": {
                             "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                             "type": "object"
@@ -47768,7 +47768,7 @@
                           "items": {
                             "properties": {
                               "add": {
-                                "description": "Values to add. A blank node is a new child that `nested` describes.",
+                                "description": "Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it.",
                                 "items": {
                                   "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                                   "type": "object"
@@ -47788,7 +47788,7 @@
                                 "type": "array"
                               },
                               "remove": {
-                                "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it.",
+                                "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed.",
                                 "items": {
                                   "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                                   "type": "object"
@@ -47978,7 +47978,7 @@
                     "items": {
                       "properties": {
                         "add": {
-                          "description": "Values to add. A blank node is a new child that `nested` describes.",
+                          "description": "Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it.",
                           "items": {
                             "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                             "type": "object"
@@ -47998,7 +47998,7 @@
                           "type": "array"
                         },
                         "remove": {
-                          "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it.",
+                          "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed.",
                           "items": {
                             "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                             "type": "object"
@@ -48049,7 +48049,7 @@
                           "items": {
                             "properties": {
                               "add": {
-                                "description": "Values to add. A blank node is a new child that `nested` describes.",
+                                "description": "Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it.",
                                 "items": {
                                   "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                                   "type": "object"
@@ -48069,7 +48069,7 @@
                                 "type": "array"
                               },
                               "remove": {
-                                "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it.",
+                                "description": "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed.",
                                 "items": {
                                   "description": "A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.",
                                   "type": "object"

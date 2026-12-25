@@ -20799,13 +20799,13 @@ export interface operations {
                     /** @description The branch the form was opened on. A form opened on `main` saves where the dataset's `forms` setting says, which may be the caller's session branch. */
                     branch?: string;
                     changes: {
-                        /** @description Values to add. A blank node is a new child that `nested` describes. */
+                        /** @description Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it. */
                         add?: Record<string, never>[];
                         /** @description The field's id, its path in SPARQL syntax. */
                         field: string;
                         /** @description For a list field, the members its `rdf:List` takes in order, replacing the stored list. `remove` and `add` stay empty. */
                         list?: Record<string, never>[];
-                        /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. */
+                        /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed. */
                         remove?: Record<string, never>[];
                     }[];
                     /** @description The class of a new instance, whose IRI the server mints from the `forms` setting's `newIri`. The change also adds the instance's `rdf:type`. */
@@ -20823,13 +20823,13 @@ export interface operations {
                     /** @description Changes to nested blank-node children, committed atomically with `changes`. Each entry names its `node`, the `parent` it hangs from (absent for the root, else another entry's node) and the parent's `field`. A stored child must be a visible value of that field now, and every node between it and the root needs an entry. */
                     nested?: {
                         changes?: {
-                            /** @description Values to add. A blank node is a new child that `nested` describes. */
+                            /** @description Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it. */
                             add?: Record<string, never>[];
                             /** @description The field's id, its path in SPARQL syntax. */
                             field: string;
                             /** @description For a list field, the members its `rdf:List` takes in order, replacing the stored list. `remove` and `add` stay empty. */
                             list?: Record<string, never>[];
-                            /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. */
+                            /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed. */
                             remove?: Record<string, never>[];
                         }[];
                         /** @description For a stored child, the values the form loaded for every changed field. */
@@ -20899,13 +20899,13 @@ export interface operations {
                     /** @description The branch the form was opened on. A form opened on `main` saves where the dataset's `forms` setting says, which may be the caller's session branch. */
                     branch?: string;
                     changes: {
-                        /** @description Values to add. A blank node is a new child that `nested` describes. */
+                        /** @description Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it. */
                         add?: Record<string, never>[];
                         /** @description The field's id, its path in SPARQL syntax. */
                         field: string;
                         /** @description For a list field, the members its `rdf:List` takes in order, replacing the stored list. `remove` and `add` stay empty. */
                         list?: Record<string, never>[];
-                        /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. */
+                        /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed. */
                         remove?: Record<string, never>[];
                     }[];
                     /** @description The class of a new instance, whose IRI the server mints from the `forms` setting's `newIri`. The change also adds the instance's `rdf:type`. */
@@ -20923,13 +20923,13 @@ export interface operations {
                     /** @description Changes to nested blank-node children, committed atomically with `changes`. Each entry names its `node`, the `parent` it hangs from (absent for the root, else another entry's node) and the parent's `field`. A stored child must be a visible value of that field now, and every node between it and the root needs an entry. */
                     nested?: {
                         changes?: {
-                            /** @description Values to add. A blank node is a new child that `nested` describes. */
+                            /** @description Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it. */
                             add?: Record<string, never>[];
                             /** @description The field's id, its path in SPARQL syntax. */
                             field: string;
                             /** @description For a list field, the members its `rdf:List` takes in order, replacing the stored list. `remove` and `add` stay empty. */
                             list?: Record<string, never>[];
-                            /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. */
+                            /** @description Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed. */
                             remove?: Record<string, never>[];
                         }[];
                         /** @description For a stored child, the values the form loaded for every changed field. */

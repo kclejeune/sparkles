@@ -912,8 +912,8 @@ pub(super) fn forms(p: &mut Paths) {
     let term = any_obj().desc("A term in the SPARQL JSON results form: `{\"type\": \"uri\", \"value\": …}` or `{\"type\": \"literal\", \"value\": …, \"datatype\"?: …, \"xml:lang\"?: …}`. A blank node `{\"type\": \"bnode\", \"value\": label}` names a nested child: a stored one by the label the nested model gives it, or a new one that `nested` describes.");
     let field_changes = array(obj_schema! {
         *"field": string() => "The field's id, its path in SPARQL syntax.",
-        "remove": array(term.clone()) => "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it.",
-        "add": array(term.clone()) => "Values to add. A blank node is a new child that `nested` describes.",
+        "remove": array(term.clone()) => "Values to remove. A stored blank node of a field that declares `sh:node` also removes the child's visible quads when nothing else refers to it. A value with `readOnly` cannot be removed.",
+        "add": array(term.clone()) => "Values to add. A blank node is a new child that `nested` describes. In a field with `addable: false`, each value takes the place of the value of `remove` at the same position, so `add` is no longer than `remove`. Such a value may equal another one that `remove` names, which moves it.",
         "list": array(term.clone()) => "For a list field, the members its `rdf:List` takes in order, replacing the stored list. `remove` and `add` stay empty.",
     });
     let change = closed_schema! {
@@ -954,7 +954,7 @@ pub(super) fn forms(p: &mut Paths) {
                 *"editable": boolean() => "The caller may save changes through this form.",
                 *"shapes": any_obj() => "`{source, nodeShapes, missing?, unknownHints}`.",
                 *"groups": array(any_obj().desc("`{iri, label, order}`.")),
-                *"fields": array(any_obj().desc("`{id, path, inverse, editable, reason?, label, description?, group, order, widget, editor?, viewer?, constraints, sources, values}`, where each value is `{term, graph, label?, readOnly?, items?}` and `items` lists the members of a list field's `rdf:List`. `constraints.list` holds a list field's lengths and member constraints, and `constraints.or` the options of `sh:or` or `sh:xone` over value shapes.")),
+                *"fields": array(any_obj().desc("`{id, path, inverse, editable, reason?, label, description?, group, order, widget, editor?, viewer?, constraints, sources, values, truncated?, addable?}`, where each value is `{term, graph, label?, readOnly?, reason?, items?}` and `items` lists the members of a list field's `rdf:List`. A value with `readOnly` cannot be changed, and its `reason` is `complex-path` when no single triple holds it on the field's path. `addable` is present only as `false`, for a path that ends at several places, where a new value only takes the place of a removed one. `truncated` says that the field has more values than it lists, and such a field is read-only. `constraints.list` holds a list field's lengths and member constraints, and `constraints.or` the options of `sh:or` or `sh:xone` over value shapes.")),
                 "alternatives": array(obj_schema! {
                     *"kind": string_enum(&["or", "xone"]),
                     *"options": array(obj_schema! {
