@@ -92,9 +92,9 @@ query uses full-text search.
 | Run ROBOT-style pipelines | [Command chains](reasoning/owl-classification.md#dl-query-and-robot-commands) read files, local stores or server datasets and can publish the result as one conditional edit. |
 
 New datasets store their indexes with
-[partitioned vocabularies](storage/README.md#storage-and-indexes) (Format 6), and
-`SPARKLES_INDEX_FORMAT=5` selects the flat layout. Virtual GSPO and log-structured delta
-runs (Format 7, Unix only) are opt-in.
+[partitioned vocabularies](storage/README.md#storage-and-indexes), the `partitioned`
+format, and `SPARKLES_INDEX_FORMAT=flat` selects the flat layout. BP128 columns, virtual
+GSPO and the log-structured delta runs of the Unix-only `lsm` format are opt-in.
 [Hot and cold segments](specs/X17-tiered-segments/README.md) are available through the library only.
 
 ## Search and graph analysis

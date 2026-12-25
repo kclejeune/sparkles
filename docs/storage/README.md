@@ -8,9 +8,10 @@ RDF workloads mix large analytical scans with small transactional edits that mus
 durable on crash. Sparkles keeps immutable, compressed base generations beneath a WAL-backed
 delta overlay so reads stay lock-free and writes acknowledge only after durability sync.
 Durable commits are complete. Storage, loading, and compaction are core complete. New
-persistent datasets build Format 6, Format 5 stays selectable, Unix-only Format 7 is
-opt-in, and server tiering remains open. NFS and read-only mounts are unsupported. FSST is off by default, and live indexes,
-vocabulary, and WAL stay unencrypted on disk
+persistent datasets build the `partitioned` index format, `flat` stays selectable, the
+Unix-only `lsm` format is opt-in, and server tiering remains open. NFS and read-only mounts
+are unsupported. FSST is off by default, and live indexes, vocabulary, and WAL stay
+unencrypted on disk
 ([feature index](../FEATURES.md#storage-and-history),
 [limits](../architecture-limitations.md#storage-and-durability)).
 
@@ -23,54 +24,73 @@ torn WAL tails and refuses mid-log corruption.
 ## Storage and indexes
 
 Sparkles exposes seven logical quad orders with a front-coded vocabulary and per-generation
-statistics. The first index build of a new persistent dataset writes Format 6 on every
-platform. The other layouts are selected explicitly.
+statistics. An index has one of three formats. The first index build of a new persistent
+dataset writes `partitioned` on every platform.
 
 | Format | Setting | Reader floor | Layout and tradeoff |
 |---|---|---|---|
-| Format 6 (default) | None, or `SPARKLES_INDEX_FORMAT=6` | Reader 15, or 17 with `stats.bin` | Splits the vocabulary and all seven physical quad orders into partitions, so a partial compaction can add new terms. |
-| Format 5 | `SPARKLES_INDEX_FORMAT=5` | Reader 5, or 17 with `stats.bin` | Stores one file set per quad order and one vocabulary. In-memory datasets and empty first generations always use it. |
-| Format 6 with virtual GSPO (experimental) | `SPARKLES_FORMAT6_DEFAULT_GSPO=1` | Reader 19 (`default-gspo-v1`) | Omits physical GSPO on default-graph-only bases by projecting SPO, cutting disk use. |
-| Format 7 (Unix only) | `SPARKLES_FORMAT7_LSM=1` | Reader 20 (`delta-runs-v1`) | Uses partitioned builds, mutable canonical deltas, and linked immutable runs. |
+| `partitioned` (default) | None, or `SPARKLES_INDEX_FORMAT=partitioned` | Reader 15, or 17 with `stats.bin` | Splits the vocabulary and the seven quad orders into immutable partitions, so a partial compaction can add new terms and link unchanged files. |
+| `flat` | `SPARKLES_INDEX_FORMAT=flat` | Reader 5, or 17 with `stats.bin` | Stores one file set per quad order and one vocabulary. In-memory datasets and empty first generations always use it. |
+| `lsm` (Unix only) | `SPARKLES_INDEX_FORMAT=lsm` | Reader 20 (`delta-runs-v1`) | Adds linked immutable runs and mutable canonical deltas to a partitioned base. The setting applies to every dataset in the process. |
 
-The setting applies when a dataset builds its first index, by a bulk load, a compaction,
-an archive import or a rebuilt clone of an in-memory dataset. Library callers set the same
-choice for one store with `BuildOptions::index_format`. A dataset that already holds an
-index keeps its format, so existing Format 5 datasets are not converted, and a rebuilt
-clone keeps the format of its source. `CompactOptions::format6` converts a Format 5
-dataset explicitly. A compaction limited to less than 128 MiB writes Format 5, because a
-partitioned build needs at least that much. An older build that does not know Reader 15
-refuses a dataset once its first Format 6 generation is published.
+On disk and in the wire protocols, `meta.json` records `flat`, `partitioned` and `lsm` as
+`format_version` 5, 6 and 7. The setting also accepts those numbers as aliases, and
+`SPARKLES_FORMAT7_LSM=1` is an older spelling of `lsm`.
 
-Format 6 has three costs that Format 5 does not have. A compaction under a build-memory
-limit rebuilds the whole index, and a server applies such a limit by default through its
-memory pool. A bulk load into a dataset with data holds the writer lock for the whole
-rebuild instead of staging the build beside other writers. A full compaction sorts through
-the bulk builder instead of streaming the previous generation. Deployments that depend on
-these paths can select Format 5 before the first load.
-[Item 1774](../ROADMAP-DETAILS.md#performance-follow-ups) tracks them.
+Two further writer settings change a `partitioned` base and are off by default.
 
-Format 7 is not the Unix default, for these reasons, which
-[item 1773](../ROADMAP-DETAILS.md#performance-follow-ups) tracks.
+| Setting | Reader floor | Effect |
+|---|---|---|
+| `SPARKLES_FORMAT6_BP128=1` | Reader 18 (`bp128-columns`) | Packs the columns of new ranges with BP128 where that applies. |
+| `SPARKLES_FORMAT6_DEFAULT_GSPO=1` | Reader 19 (`default-gspo-v1`) | Omits physical GSPO on bases that hold only the default graph and projects it from SPO, which cuts disk use. |
 
-- A build-memory limit disables its run flushes, so a server with a memory pool rebuilds the whole index at each compaction.
-- `SPARKLES_FORMAT7_LSM` changes the writer and the delta representation of the whole process, including Format 5 and in-memory datasets, so one dataset cannot select Format 7.
-- In-memory compactions with a grant below 128 MiB are refused under the Format 7 writer.
+The format is chosen when a dataset builds its first index, by a bulk load, a compaction,
+an archive import or a rebuilt clone of an in-memory dataset. Library callers choose
+`flat` or `partitioned` for one store with `BuildOptions::index_format`. Selecting `lsm`
+there is an error unless the process selects it as well. A dataset that already holds an
+index keeps its format, so existing `flat` datasets are not converted, and a rebuilt clone
+keeps the format of its source. A `partitioned` dataset stays `partitioned` after its last
+quad is deleted. `CompactOptions::format6` converts a `flat` dataset explicitly. An older
+build that does not know Reader 15 refuses a dataset once its first `partitioned`
+generation is published.
+
+A build-memory limit, which a server applies through its memory pool, also bounds the
+partial compaction of a `partitioned` dataset. The compaction charges the vocabulary it
+adds, its buffers, the statistics, the predicate patterns and the reifier index against
+the limit. When that working set does not fit, it removes what it wrote and runs a full
+build, which spills to disk, and the compaction report gives the reason. A caller that
+passes `CompactOptions::max_memory_bytes` always gets a full build. Below 128 MiB that
+build writes `flat`, also for a dataset that is `partitioned`, because a partitioned build
+needs at least 128 MiB. A warning is logged when a dataset changes format this way.
+
+The `partitioned` format has two costs that `flat` does not have. A bulk load into a
+dataset with data holds the writer lock for the whole rebuild instead of staging the build
+beside other writers. A full compaction sorts through the bulk builder instead of
+streaming the previous generation. Deployments that depend on these paths can select
+`flat` before the first load.
+[Item 1781](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks them, and
+[item 1772](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the timing of the default
+on quiet Intel hardware.
+
+The `lsm` format is not the Unix default, for these reasons, which
+[item 1780](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks.
+
+- The setting changes the writer and the delta representation of the whole process, including `flat` and in-memory datasets, so one dataset cannot select it.
+- In-memory compactions with a grant below 128 MiB are refused under the `lsm` writer.
 - Staged bulk loads do not apply, and generations with runs cannot move to a segment tier.
 - Continuous integration covers the writer through dedicated tests only, and no quiet Intel timing has been recorded.
 
-A virtual Format 6 base stays virtual across default-only partial compaction; the first
-named-graph write stays in the delta until a full rebuild writes physical GSPO. Format 7
-writes net changes into linked immutable runs and merges the two oldest runs before adding
-a fifth. Generations with runs stay local, and the pre-compaction history check assumes
-independent copies of all members, so it can defer a flush that would fit with hard links.
-Permission masks and metered overlays copy edited leaves into private storage, and old
-snapshots keep their rows alive until released, so requests can use more memory. Format 7
-falls back to a full build on cold, tier-bound, or linked seeds, run-budget overflows,
-exhausted vocabulary gaps, or a binding build-memory limit. Partitioned full builds need at
-least 128 MiB in the builder plan. Disabling either opt-in writer keeps the reader floor
-required by retained generations, and readers open existing Format 6 or 7 datasets without
-the setting.
+A base with virtual GSPO stays virtual across default-only partial compaction; the first
+named-graph write stays in the delta until a full rebuild writes physical GSPO. The `lsm`
+writer puts net changes into linked immutable runs and merges the two oldest runs before
+adding a fifth. Generations with runs stay local, and the pre-compaction history check
+assumes independent copies of all members, so it can defer a flush that would fit with
+hard links. Permission masks and metered overlays copy edited leaves into private storage,
+and old snapshots keep their rows alive until released, so requests can use more memory.
+An `lsm` dataset falls back to a full build on cold, tier-bound, or linked seeds,
+run-budget overflows, exhausted vocabulary gaps, or a working set above the build-memory
+limit. Disabling an opt-in writer keeps the reader floor required by retained generations,
+and readers open existing datasets of every format without the setting.
 
 With a server memory pool, a bulk builder reserves its working set before reading sources
 (usually at most half the pool, minimum 128 MiB), reusing that reservation across parsing,

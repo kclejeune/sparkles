@@ -684,7 +684,7 @@ grandfather baseline can retain existing violations.
 |---|---|---|
 | `--no-patterns` | | This global flag skips predicate patterns unless dataset index settings enable them. Predicate listings read the permutations when the tables are absent. |
 | `--pattern-memory-mb N` | `1024` | Budget for predicate patterns during bulk loads and compaction. Above it the generation omits patterns, records the reason in `meta.json` and uses permutations. This flag is global. |
-| `--vocab-codec front\|fsst` | | Set the global vocabulary codec for index format 5. Rebuilds inherit the current codec unless configured. Switching requires full compaction. |
+| `--vocab-codec front\|fsst` | | Set the global vocabulary codec of new index builds. Rebuilds inherit the current codec unless configured. Switching requires full compaction. |
 | `--max-prefixes N` | `1000` | Limit prefixes per dataset globally. Declared prefixes count and well-known ones do not. Zero removes the limit. |
 
 A prefix added beyond the limit returns `400`. Imports stop adding prefixes

@@ -371,8 +371,8 @@ updates under a hard cap and retain incremental statistics credit through serial
 Both generation formats write the summary, predicate counts, classes, graphs and
 remainders to `stats.json`. Its optional `binary` member records the length and SHA-256
 of `stats.bin`. Without this member, the reader takes both set arrays from JSON.
-Format 6 also lists the file in `stats_binary` in the generation directory. The
-descriptors must agree. The index writer still defaults to Format 5. A generation
+The `partitioned` format also lists the file in `stats_binary` in the generation directory. The
+descriptors must agree. New datasets default to `partitioned`. A generation
 without sets keeps the empty arrays inline. Before a generation with binary sets
 becomes current, the dataset and its branch family require reader 17. This keeps
 older readers from omitting the file during a backup or clone.

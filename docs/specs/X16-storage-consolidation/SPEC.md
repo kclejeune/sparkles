@@ -615,7 +615,7 @@ No code from another project is copied.
 
 ## Outcome
 
-Format 6 supports the opt-in `default-gspo-v1` feature at dataset reader
+The `partitioned` format supports the opt-in `default-gspo-v1` feature at dataset reader
 19. The writer checks the default graph while emitting SPO. It omits GSPO
 ranges and derives the graph count from the deduplicated row count. Readers
 rotate block and segment fences into logical order and resolve column offsets
@@ -1221,27 +1221,27 @@ identical limits to cached and replayed deltas (`192707058`), and per-volume unw
 bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd8059`,
 `8971be02d`).
 
-### Format 6 partitioned vocabularies, BP128 columns, virtual GSPO and Format 7 LSM runs (Readers 15, 18–20)
+### Partitioned vocabularies, BP128 columns, virtual GSPO and LSM runs (Readers 15, 18–20)
 
-- **Format 6 partitioned vocabularies (Reader 15, `1f2f6da42`).** Opt-in Format 6 splits
+- **Partitioned vocabularies (Reader 15, `1f2f6da42`).** The `partitioned` format splits
   the vocabulary into sorted key-range partitions with per-range generation segments and
-  partial compaction without full rebuilds when new terms arrive. Direct Format 6 full builds
+  partial compaction without full rebuilds when new terms arrive. Direct `partitioned` full builds
   also share cgroup-aware CPU budgets, parallel stdin parsing, 16-byte narrow sort keys
   for default-graph builds and shared validated block directories (`1360aa82d`,
   `f2849a5e7`, `96f87c633`, `b1c167dee`).
 - **BP128 column compression (`bp128-columns`, Reader 18, `2bd4fca86`, `67ff15f52`).**
-  Format 6 column frames negotiate versioned `BP01` packing per range across generation
+  Column frames of `partitioned` ranges negotiate versioned `BP01` packing per range across generation
   publication, compaction and linking. Writers validate reused frames in bounded buffers,
   share header and frame checks with offline verification, and raise `minimumReader` to 18
   whenever packed ranges survive a rewrite or link.
-- **Format 6 virtual GSPO (`default-gspo-v1`, Reader 19, `d70dabb37`).** Under
-  `SPARKLES_FORMAT6_DEFAULT_GSPO=1`, default-graph-only Format 6 builds omit physical GSPO
+- **Virtual GSPO (`default-gspo-v1`, Reader 19, `d70dabb37`).** Under
+  `SPARKLES_FORMAT6_DEFAULT_GSPO=1`, default-graph-only `partitioned` builds omit physical GSPO
   ranges and project GSPO directly from SPO frames, raising `minimumReader` to 19. Mixed
   graph folds rebuild all seven orders physically, and replication manifests carry the
   captured dataset reader, index format and feature list.
-- **Format 7 immutable LSM runs and single-copy delta (`delta-runs-v1`, Reader 20,
+- **Immutable `lsm` runs and single-copy delta (`delta-runs-v1`, Reader 20,
   `f6037bff1`, `785384da9`, `04114d8a8`, `94120da6b`).** On Unix, `SPARKLES_FORMAT7_LSM=1`
-  opts into Format 7 generations backed by immutable delta runs and a single-copy mutable
+  opts into `lsm` generations backed by immutable delta runs and a single-copy mutable
   `Delta` storing one canonical quad per edit with contiguous 32-bit row numbers. Partial
   compaction links the local seed and writes net edits into a new run, merging the two
   oldest runs before adding a fifth and cancelling opposite edits. Generation publication,
@@ -1249,19 +1249,42 @@ bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd
   mixed-graph folds, cold or tier-bound seeds and budget overflows fall back to full
   rebuilds.
 
-### Format 6 as the default writer
+### `partitioned` as the default index format
 
-The first index build of a new persistent dataset writes plain Format 6, with physical GSPO,
-on every platform. `BuildOptions::index_format` and `SPARKLES_INDEX_FORMAT` select Format 5
-or 6. The choice applies only while the base index is empty, and a later build keeps the
-format of the generation it replaces. The empty first generation and in-memory generations
-stay Format 5, so the first partitioned build raises the dataset's reader floor before
-`CURRENT` moves, as an explicit conversion does. The on-disk format itself is unchanged.
+`flat`, `partitioned` and `lsm` name the formats that `meta.json` records as
+`format_version` 5, 6 and 7. The numbers on disk and in the wire protocols are unchanged,
+and the settings accept them as aliases.
 
-Format 7 was considered as the Unix default and not chosen. An audit of the source found no
-durability defect, but a build-memory limit disables its run flushes, its writer switch and
-delta representation are process-wide, small private in-memory compactions are refused, and
-its generations with runs do not tier. Item 1773 lists the blockers. Format 6 carries the
-same partial-compaction limit and has neither staged loads nor streaming full compactions,
-which item 1774 tracks. No quiet Intel timing backs the change, and item 1772 requires one
-on `forge` before the release.
+The first index build of a new persistent dataset writes `partitioned`, with physical GSPO
+and LZ4 columns, on every platform. `BuildOptions::index_format` and
+`SPARKLES_INDEX_FORMAT` select another format. The choice applies only while the base is
+flat and empty, and a later build keeps the format of the generation it replaces, also
+when that generation is `partitioned` and has lost all its quads. The empty first
+generation and in-memory generations stay `flat`, so the first partitioned build raises
+the dataset's reader floor before `CURRENT` moves, as an explicit conversion does. BP128
+columns and virtual GSPO keep their own settings, because they would raise that floor to
+Reader 18 and 19.
+
+A partial compaction of a `partitioned` generation runs within the build-memory budget
+that a server's pool or `BuildOptions::memory_budget` sets. State that lives to the end,
+which is the open members, the new terms and the translated delta, is charged once. The
+phases then run one after another and each holds a lease for its working set: the member
+writers, a run flush, the statistics update, the pattern tables and the reifier sort. The
+statistics cache, the hub tallies, the FSST batch and the reifier sort buffer shrink with
+the budget, so that a small delta fits the smallest server grant of 128 MiB. The phases of
+known size are tested before any member is written. A refused charge removes the members
+written so far and selects the full build, whose sorts spill within the same budget. An
+explicit `CompactOptions::max_memory_bytes` still selects a full build, and below 128 MiB
+that build streams a `flat` generation.
+
+A staged bulk load merges into `flat` generations only. It checks the format of the head
+again when it captures the head and when it rebases, both under the writer lock, so a
+compaction that converts the dataset during the stage sends the load to the locked
+builder.
+
+`lsm` was considered as the Unix default and not chosen. An audit of the source found no
+durability defect, but its writer switch and delta representation are process-wide, small
+private in-memory compactions are refused, and its generations with runs do not tier.
+Item 1780 lists the blockers. `partitioned` has neither staged loads nor streaming full
+compactions, which item 1781 tracks. No quiet Intel timing backs the default, and item
+1772 requires one on `forge` before a release.

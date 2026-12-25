@@ -369,7 +369,7 @@ admissions. A growth of its table allocates the new table and reinserts the rows
 arena's order, where hashbrown's own growth reads the arena in the table's order. Both
 tables are live during the move, as the growth rule admits. The move checks for cancellation
 before each 1,024 rows and once after the last, and an interruption returns its own error
-and leaves the old table. Keys of several columns fold each ID before hashing, so Format 6 grid labels no longer give every row one table tag. Rows
+and leaves the old table. Keys of several columns fold each ID before hashing, so `partitioned` grid labels no longer give every row one table tag. Rows
 of two columns use an insert with a fixed key and one probe. An ordered run of at most 16
 rows that starts and ends in one batch is compared row by row and is not added to the set.
 The set still makes room for the run. A set that skipped it could first grow at a later run

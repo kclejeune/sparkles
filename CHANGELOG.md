@@ -129,17 +129,21 @@
 - The prefix rows of an RDF Patch, and the prefixes of a conditional Graph Store `PUT`, are
   published together with the write's commit.
 
-### Format 6 index default
+### Named index formats and the `partitioned` default
 
-- New persistent datasets build their first index in Format 6, with partitioned
-  vocabularies and quad orders. Builds that do not know dataset Reader 15 refuse such a
-  dataset. Existing Format 5 datasets stay readable and keep their format.
-- Added `SPARKLES_INDEX_FORMAT` and `BuildOptions::index_format`, which select Format 5
-  or 6 for a new dataset. Format 7 remains opt-in on Unix.
-- An ordinary compaction of a Format 6 dataset now stays in Format 6. It previously wrote
-  Format 5 unless the caller asked for Format 6 again.
-- Compactions of Format 6 datasets on a server with a memory pool rebuild the whole index,
-  and bulk loads into a populated Format 6 dataset block other writers until they finish.
+- The index formats are named `flat`, `partitioned` and `lsm`. `meta.json` still records
+  them as `format_version` 5, 6 and 7.
+- New persistent datasets build their first index in the `partitioned` format, with
+  partitioned vocabularies and quad orders. Builds that do not know dataset Reader 15
+  refuse such a dataset. Existing `flat` datasets stay readable and keep their format.
+- Added `SPARKLES_INDEX_FORMAT` and `BuildOptions::index_format`, which select the format
+  of a new dataset by name. The numbers 5, 6 and 7 are aliases. `lsm` remains opt-in on
+  Unix and applies to the whole process.
+- An ordinary compaction of a `partitioned` dataset now stays `partitioned`. It previously
+  wrote `flat` unless the caller asked for the conversion again.
+- Partial compaction of `partitioned` datasets now runs within a server's memory pool. It
+  falls back to a full build when its working set exceeds the build-memory limit.
+- Bulk loads into a populated `partitioned` dataset block other writers until they finish.
   [Storage guide](docs/storage/README.md#storage-and-indexes)
 
 ### Demo datasets
