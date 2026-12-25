@@ -43,7 +43,7 @@ const summaries = new Map([
   ["Candidate Write State", "Validation checks the proposed state before a write can commit."],
   ["UI or HTTP client", "Bindings open the engine in process. Remote clients use the server."],
   ["HTTP, Fuseki, GraphQL", "The server checks identity and access before granting access to graph data."],
-  ["Primary Server (Single Binary)", "The primary supplies backups, replicas, monitoring data and notifications."],
+  ["Primary server", "The primary supplies backups, replicas, monitoring data and notifications."],
   ["participant R as Replica", "A read can wait for the replica to reach the requested commit or time out."],
   ["Documents and Agents", "Documents and agent tools supply evidence for retrieval and answers."],
   ["Source revision and passages", "Review connects a proposed claim to the source passages that support it."],
