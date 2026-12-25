@@ -61,7 +61,8 @@ fn print_log(
     let first = all.first().map_or(0, |c| c.seq);
     let notes = sparkles::annotations::read(loc)?;
     // commits a point-in-time read can still see
-    let readable = sparkles::history::reconstructable_offline(loc, id).unwrap_or_default();
+    let readable = sparkles::history::reconstructable_offline(loc, id)
+        .with_context(|| format!("finding the readable commits of {}", loc.display()))?;
     let readable_at = |s: u64| readable.iter().any(|&(a, b)| a <= s && s <= b);
     let eligible = if let Some(at) = at {
         let seq = match at {

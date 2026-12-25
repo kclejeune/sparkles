@@ -939,10 +939,18 @@ impl Checker<'_> {
             .unwrap_or_default();
         names.sort();
         // generations kept on purpose: named snapshots and the retention window
+        let mut retention_known = true;
         let retained = match (self.dataset_id, cur_no) {
-            (Some(id), Some(c)) => {
-                crate::history::retained_offline(root, id, c).unwrap_or_default()
-            }
+            (Some(id), Some(c)) => match crate::history::retained_offline(root, id, c) {
+                Ok(kept) => kept,
+                Err(e) => {
+                    retention_known = false;
+                    run.add(Issue::error(format!(
+                        "the generations that snapshots and the retention window keep cannot be determined: {e}"
+                    )));
+                    Default::default()
+                }
+            },
             _ => Default::default(),
         };
         for (n, is_dir) in &names {
@@ -969,7 +977,9 @@ impl Checker<'_> {
                 Some("a damaged commit catalog an earlier open set aside".to_string())
             } else if *is_dir && is_gen_name(n) && Some(n.as_str()) != self.current.as_deref() {
                 let no = commit::generation_number(n);
-                Some(if cur_no.is_some_and(|c| no < c) {
+                Some(if cur_no.is_some_and(|c| no < c) && !retention_known {
+                    "an old generation that a snapshot or the retention window may keep; leave it in place until the error above is repaired".to_string()
+                } else if cur_no.is_some_and(|c| no < c) {
                     "an old generation whose removal after a compaction was interrupted; safe to remove".to_string()
                 } else {
                     "newer than CURRENT, which the next open removes if it is an unfinished rebuild and sets aside otherwise"

@@ -739,6 +739,44 @@ fn offline_retention_counts_holds() {
     assert_eq!(kept.get(&1), Some(&vec![Hold::Source]));
 }
 
+/// A failed read of what history keeps must not make `check` call a retained generation
+/// safe to remove.
+#[test]
+fn an_unreadable_history_never_makes_a_generation_safe_to_remove() {
+    let (_dir, root, s) = setup();
+    s.create_snapshot("p", &At::Commit(1), None).unwrap();
+    s.compact().unwrap();
+    drop(s);
+    let old = gens(&root)[0].clone();
+    let report = || {
+        crate::check::check(&root, &Default::default())
+            .unwrap()
+            .to_text()
+    };
+    assert!(!report().contains("an old generation"), "{}", report());
+    let history = root.join("history.json");
+    std::fs::remove_file(&history).unwrap();
+    std::fs::create_dir(&history).unwrap();
+    let text = report();
+    assert!(root.join(&old).exists());
+    assert!(text.contains("cannot be determined"), "{text}");
+    assert!(!text.contains("an old generation whose removal"), "{text}");
+}
+
+#[test]
+fn readable_commits_report_an_unreadable_current() {
+    let (_dir, root, s) = setup();
+    let id = s.dataset_id();
+    drop(s);
+    let readable = || crate::history::reconstructable_offline(&root, id);
+    assert!(!readable().unwrap().is_empty());
+    let current = root.join("CURRENT");
+    std::fs::remove_file(&current).unwrap();
+    assert!(readable().unwrap().is_empty(), "no generation is current");
+    std::fs::create_dir(&current).unwrap();
+    assert!(readable().is_err());
+}
+
 #[test]
 fn offline_retention_of_a_dataset_in_a_directory_named_branches_reads_its_own_holds() {
     let dir = tempfile::tempdir().unwrap();

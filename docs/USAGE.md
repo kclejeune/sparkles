@@ -2962,7 +2962,7 @@ warnings.
 
 | Check | What it verifies |
 |---|---|
-| `layout` | `CURRENT` resolves to a generation. Dataset and commit metadata agree on identity and the prefixes parse. |
+| `layout` | `CURRENT` resolves to a generation. Dataset and commit metadata agree on identity and the prefixes parse. An old generation counts as removable only when `history.json` can be read. |
 | `generation` | `meta.json` and `stats.json` agree on quad count. The build supports the index format. |
 | `vocabulary` | Keys decode in strictly increasing order. Sizes, permutation IDs, sparse entries and FSST tables agree. |
 | `delta-vocabulary` | Update terms are unique and well formed. The report gives the preallocated space that remains. |

@@ -2385,9 +2385,11 @@ fn offline_holds(root: &Path, store: uuid::Uuid) -> Option<Arc<[u64]>> {
 /// the current generation and of the older ones still on disk. A generation that the
 /// next collection would remove still counts.
 pub fn reconstructable_offline(root: &Path, dataset_id: uuid::Uuid) -> Result<Vec<(u64, u64)>> {
-    let current = std::fs::read_to_string(root.join("CURRENT"))
-        .map(|s| commit::generation_number(s.trim()))
-        .unwrap_or(0);
+    let current = match std::fs::read_to_string(root.join("CURRENT")) {
+        Ok(s) => commit::generation_number(s.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
     let recs = commit::read_catalog(&root.join("commits.bin"))?
         .map(|(_, r)| r)
         .unwrap_or_default();

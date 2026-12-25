@@ -147,6 +147,22 @@ fn a27_replay() {
     );
 }
 
+/// The log marks the commits a point-in-time read can still see, so it fails when it
+/// cannot tell rather than marking none of them.
+#[test]
+fn the_log_reports_an_unreadable_current() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    seed(dir);
+    let current = dir.join("db/CURRENT");
+    std::fs::remove_file(&current).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    let args = ["log", "--loc", "db", "--format", "json"];
+    let o = run(dir, &args);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("readable commits"), "{}", err(&o));
+}
+
 #[test]
 fn a28_a29_rename_and_delete_with_reparent() {
     let d = tempfile::tempdir().unwrap();
