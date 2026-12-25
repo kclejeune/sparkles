@@ -72,6 +72,15 @@ pub fn check_update(u: &Update) -> Result<usize> {
     walk.plan_bound(walk.update(u))
 }
 
+/// The levels a plan of `pattern` alone can have, for [`with_stack`] on a thread that did
+/// not start the query, such as a rayon worker that runs one part of it. The query was
+/// checked as a whole, so this clamps to [`MAX_PLAN_DEPTH`] where [`check_query`] refuses.
+pub(super) fn pattern_depth(pattern: &GraphPattern) -> usize {
+    let walk = Walk::new(MAX_PLAN_DEPTH, true);
+    let levels = walk.pattern(pattern, 1).min(MAX_PLAN_DEPTH);
+    walk.plan_bound(levels).unwrap_or(MAX_PLAN_DEPTH)
+}
+
 /// [`check_query`] for a query the caller gives up when it is refused: a refused query is
 /// taken apart without recursion (see [`discard_query`]).
 pub fn checked_query(q: Query) -> Result<(Query, usize)> {

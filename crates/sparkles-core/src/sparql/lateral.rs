@@ -19,6 +19,15 @@
 //! rows by their values of the variables `R` mentions, plans `R` for each group with
 //! those values as constants of the planner (as `EXISTS` is evaluated per row), runs it
 //! and joins its solutions with the group's rows.
+//!
+//! # Parallel groups
+//!
+//! The eager executor runs the groups of a large left side on the rayon pool, in batches
+//! of [`PARALLEL_GROUPS`], and appends each batch in the order its keys first appeared,
+//! so the rows and their order are those of a sequential run. A worker plans and runs a
+//! group on a stack sized for the right side, reads under the caller's tier policy and
+//! holds its result's memory until the batch is merged. A batch therefore needs the
+//! memory of its groups together, where a sequential run needs one group at a time.
 
 use super::ctx::Ctx;
 use super::cursor::collect_plan;
@@ -28,6 +37,7 @@ use super::query_memory::QueryMemoryLease;
 use super::table::{Materialized, Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
+use crate::store::tier::LocalOnly;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::GraphPattern;
 
@@ -57,6 +67,18 @@ pub struct LateralSpec {
     /// `SERVICE <loop:…>` over a remote endpoint: the right side is sent there, for
     /// several groups at once with `bulk` (see [`super::enhancer`])
     pub service: Option<Box<super::enhancer::RemoteLoop>>,
+}
+
+/// The groups that run in parallel before their results are merged. The query is checked
+/// for cancellation and its row limits between batches as well as inside each group.
+const PARALLEL_GROUPS: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called on the query's thread after each parallel batch is merged, with the
+    /// rows merged so far.
+    static BATCH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The names of the variables `R` mentions where substitution reaches them: in scope,
@@ -275,7 +297,7 @@ pub(super) fn run(
     let mut layout = super::checked_layout::Layout::unchecked(false);
     layout.slots::<Option<usize>>(spec.keys.len())?;
     layout.slots::<Id>(spec.keys.len())?;
-    let _scratch = ctx.charge(layout.bytes())?;
+    let scratch = ctx.charge(layout.bytes())?;
     let cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
     let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
     let mut order: Vec<Vec<Id>> = Vec::new();
@@ -292,6 +314,11 @@ pub(super) fn run(
             .is_some_and(|e| !super::exists::pure(e));
     let mut out = Table::new(vars.to_vec());
     let mut solutions = 0;
+    if !per_solution {
+        // The row numbers of the groups, whose lists grow by doubling.
+        scratch.add((l.len() as u64).saturating_mul(2 * size_of::<usize>() as u64))?;
+    }
+    let mut admitted = 0;
     for i in 0..l.len() {
         if i.is_multiple_of(1024) {
             ctx.check()?;
@@ -306,6 +333,13 @@ pub(super) fn run(
             solutions +=
                 ctx.with_bnode_scope(|| run_group(ctx, spec, l, &key, &[i], vars, &mut out))?;
             continue;
+        }
+        if order.len() == admitted {
+            // Admit the next groups before their keys are stored. The number doubles, as
+            // the capacity of the index and of the key list does.
+            let next = (admitted * 2).clamp(1, l.len());
+            scratch.add(((next - admitted) as u64).saturating_mul(group_bytes(spec.keys.len())))?;
+            admitted = next;
         }
         groups
             .entry(key)
@@ -330,30 +364,31 @@ pub(super) fn run(
         use rayon::prelude::*;
         drop(out);
         let mut merged = Materialized::empty_fast(ctx, vars, &[])?;
-        for batch in order.chunks(256) {
+        // A worker has neither the stack nor the tier policy of the query's thread.
+        let depth = super::depth::pattern_depth(&spec.pattern);
+        let local = LocalOnly::active();
+        let run = |key: &Vec<Id>| -> Result<(Table, usize, Option<QueryMemoryLease>)> {
+            let _local = local.then(LocalOnly::enter);
+            super::depth::with_stack(depth, || {
+                ctx.with_group_plans(|| {
+                    let mut rows = Table::new(vars.to_vec());
+                    let (n, hold) =
+                        run_group_into(ctx, spec, l, key, &groups[key], vars, &mut rows, true)?;
+                    Ok((rows, n, hold))
+                })
+            })
+        };
+        for batch in order.chunks(PARALLEL_GROUPS) {
             ctx.check()?;
-            let results: Vec<_> = crate::store::tier::LocalOnly::parallel(|| {
-                batch
-                    .par_iter()
-                    .map(|key| {
-                        ctx.with_group_plans(|| {
-                            let mut rows = Table::new(vars.to_vec());
-                            let (n, hold) = run_group_into(
-                                ctx,
-                                spec,
-                                l,
-                                key,
-                                &groups[key],
-                                vars,
-                                &mut rows,
-                                true,
-                            )?;
-                            Ok((rows, n, hold))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?;
+            let results =
+                LocalOnly::parallel(|| batch.par_iter().map(run).collect::<Result<Vec<_>>>())?;
             solutions += append_parallel_batch(ctx, &mut merged, results)?;
+            #[cfg(test)]
+            BATCH_HOOK.with_borrow_mut(|hook| {
+                if let Some(hook) = hook {
+                    hook(merged.table.len());
+                }
+            });
         }
         merged.into_lease_owned(ctx)?
     } else {
@@ -371,6 +406,15 @@ pub(super) fn run(
             batched: false,
         },
     ))
+}
+
+/// The bytes one group adds to the index by key and to the key list, with the spare
+/// capacity both have after they grow, and the first allocation of its list of rows.
+fn group_bytes(width: usize) -> u64 {
+    let key = size_of::<Vec<Id>>();
+    let entry = key + size_of::<Vec<usize>>() + 1;
+    let keys = width.saturating_mul(2 * size_of::<Id>());
+    (3 * entry + 2 * key + 4 * size_of::<usize>()).saturating_add(keys) as u64
 }
 
 // Admit growing the destination while all worker tables are still paid for.
@@ -542,3 +586,7 @@ fn parallel_lateral_retains_previous_batches_during_worker_admission() {
     drop(output);
     assert!(reserve_group(&ctx, 256, 7, 2).is_ok());
 }
+
+#[cfg(test)]
+#[path = "lateral_parallel_tests.rs"]
+mod parallel_tests;
