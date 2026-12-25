@@ -36,7 +36,7 @@ Unsupported operators fall back to whole-query recomputation with exact multiset
 
 - **Sharing and recovery:** unrelated commits skip the pass, identical queries under identical grants share one circuit, and state checkpoints to the change log.
 - **Aggregates:** `MIN`, `MAX`, `GROUP_CONCAT`, and `SAMPLE` keep ordered multisets (16 bytes per distinct value), preserving ordering and stable sample values.
-- **Transports and bindings:** live queries and views run over SSE, WebSocket, `SERVICE view:read`, `sparkles views`, and Rust, Python, Node.js, and JVM APIs (including CLI `query --live`). Embedded reads return one counted document; stream large reads with `view:read`.
+- **Transports and bindings:** live queries and views run over SSE, WebSocket, `SERVICE view:read`, `sparkles views`, CLI `query --live`, and Rust, Python, Node.js, and JVM APIs. Embedded reads return one counted document; stream large reads with `view:read`.
 - **MCP and inference:** MCP view tools check caller grants and end with their session; oversized events close the resource. Unrestricted circuits compile RDFS rewrites at snapshot time and refresh on schema changes.
 
 SSE and WebSocket streams deliver one page per read (up to 10,000 rows or 1 MiB, or one
@@ -64,7 +64,7 @@ sequenceDiagram
     C->>S: Subscribe (id, query, optional after / Last-Event-ID)
     S-->>C: Snapshot or reset pages (event + data, version pinned)
     Note over C,S: Client replaces prior answer only on final page
-    alt Update fits page limit
+    alt Diff or replacement fits
         S-->>C: Incremental diff (or reset if diff exceeds page limit)
     else Replacement cannot fit
         S-->>C: End stream with error

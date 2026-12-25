@@ -6,12 +6,12 @@ description: Numbered commits, point-in-time AS OF queries, retention and named 
 
 Curated graphs and agent memories break silently when edits overwrite past states without a
 record. Every committed write in Sparkles advances a gap-free commit sequence so callers
-can query prior states, diff revisions, and merge isolated branches. History, snapshots, and branches are core complete. Git export and import are partial
-without server-to-server sync. Expired commit metadata can remain in the catalog, and
-historical text search needs `text: true` pins. Clones omit snapshot text indexes and
-`git-sync.json`. Direct Rust branch mutations check conflicts only on the calling thread,
-and change requests cover governed vocabularies only
-([capability matrix](../CAPABILITIES.md#capability-status),
+can query prior states, diff revisions, and merge isolated branches. History, snapshots,
+and branches are core complete. Git export and import are partial without server-to-server
+sync. Expired commit metadata can remain in the catalog, and historical text search needs
+`text: true` pins. Clones omit snapshot text indexes and `git-sync.json`. Direct Rust
+branch mutations check conflicts only on the calling thread, and change requests cover
+governed vocabularies only ([capability matrix](../CAPABILITIES.md#capability-status),
 [limits](../architecture-limitations.md#versioning-and-branches)).
 
 See [storage](README.md) for WAL durability and compaction.
@@ -100,18 +100,18 @@ flowchart TD
     edits --> diverge{"Target diverged?"}
     diverge -->|"no (fast-forward)"| gate["Check protected-branch gates"]
     diverge -->|"yes"| preview["Three-way merge preview (base / ours / theirs)"]
-    preview -->|"conflicts (default onConflict: fail -> 409)"| resolve["Leave target unchanged, or apply policy / resolve cells"]
-    resolve --> gate
+    preview -->|"unresolved conflicts (default)"| conflict["409, keep target head"]
+    preview -->|"policy or resolutions"| gate
     preview -->|"clean"| gate
     gate -->|"pass"| publish["Publish merge commit"]
     gate -->|"fail"| abort["Keep target head"]
 ```
 
 By default, merges use `onConflict: "fail"` and return HTTP 409 leaving the target branch
-unchanged when conflicts remain. Fast-forward merges advance the target directly when no
-target commits diverge. Reverts and cherry-picks run as single-commit merges. Protected
-branches enforce SHACL, ShEx, diagnostic, and query
-[gate suites](../API.md#required-gate-suites) plus
+unchanged when conflicts remain. When the target has not moved since the merge base, the
+merge is a fast-forward: its result equals the source, recorded as one merge commit on the
+target. Reverts and cherry-picks run as single-commit merges. Protected branches enforce
+SHACL, ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus
 [change requests](../API.md#change-requests). `governance.json` tracks branch IDs across
 renames and deletions and records merge intents for crash recovery.
 
