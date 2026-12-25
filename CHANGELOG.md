@@ -1109,6 +1109,21 @@
 - **Reasoning** covers the patterns of an `EXISTS` in `ORDER BY`, aggregate and `FOLD`
   expressions.
 
+### GraphRAG report configurations
+
+- **Reports for distinct audiences (item 100, Phase 1).** The `graphrag` settings can hold
+  named report configurations, each with its own principal, projection, guarded reports
+  graph, build state and review history, and an explicit `defaultConfiguration`. All of
+  them share the dataset's daily token budget. The `/$/graphrag/{ds}` routes take
+  `?config=NAME`, `sparkles graphrag` takes `--config`, and `sparkles graphrag migrate`
+  names the configuration of an existing dataset without a model call.
+- **Shared footprints.** Removing a report's unused disclosure footprint keeps it while
+  another reports graph uses the same one.
+- **Format.** `graphrag.json` advances to format 2 for named configurations, the GraphRAG
+  build state to version 4 for a named configuration, and the GraphRAG ledger to version 2
+  once a configuration other than `default` has a charge. Datasets with a single
+  configuration keep writing the earlier versions. Older releases refuse the new ones.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an

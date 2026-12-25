@@ -128,7 +128,7 @@ every later extension or compatibility goal is built.
 | [C20](C20-declared-prefixes.md) | Global and per-dataset declared prefixes managed via settings files, HTTP, CLI and UI, with locks, shadow warnings and editor/LSP completion. | implemented |
 | [C21](C21-outbound-notifications.md) | Signed webhooks, ntfy and email support retries, deduplication and server settings. | implemented for adopted channels |
 | [C22](C22-graph-rag-community-summaries.md) | Hierarchical Leiden community summaries written as cited RDF triples, refreshed within a token budget and used by Ask, recall and memory briefs. | implemented in part (Phases 1 and 3, parts of Phase 2) |
-| [C22b](C22b-report-configurations.md) | Named community-report configurations scoped by principal, projection and language with shared budget enforcement. | specified |
+| [C22b](C22b-report-configurations.md) | Named community-report configurations scoped by principal, projection and language with shared budget enforcement. | implemented in part |
 | [C23](C23-batched-updates-and-triggers.md) | Resumable batched updates from SELECT results and commit triggers that run SPARQL updates or webhooks with ordering, recursion limits and a run log. | specified |
 | [C24](C24-json-query-languages.md) | JSON-LD node-pattern queries and JSON-LD 1.1 frames compiled to SPARQL algebra, plus n-ary Datalog queries evaluated via F17 demand transformation. | specified |
 | [C25](C25-evidence-and-assessments.md) | Shared sources, unasserted claims, evidence references, review decisions, reversible identity matches and managed accepted projections across Rust, HTTP, MCP, Ask, ingestion, GraphRAG and language bindings. | implemented in part |

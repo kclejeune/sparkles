@@ -19331,6 +19331,74 @@ read is left out and named in the member's `errors`. The metrics
 count reports, tokens, pending communities and anomalies per dataset. They hold the
 figures of the runs and reviews since the server started.
 
+#### Report configurations
+
+The `graphrag` settings have two forms. The single form above is one configuration, which
+reads as `default`. The named form holds several, for audiences with different access
+([spec](specs/C22b-report-configurations.md)).
+
+```json
+{ "defaultConfiguration": "shared",
+  "budget": { "tokensPerDay": 500000 },
+  "configurations": {
+    "shared": { "principal": "shared-reports",
+                "projection": { "graphs": ["urn:advisories"] },
+                "reportsGraph": "urn:x-sparkles:graphrag:shared",
+                "budget": { "tokensPerDay": 200000 } },
+    "internal": { "principal": "internal-reports",
+                  "projection": { "graphs": ["urn:advisories", "urn:inventory"] },
+                  "reportsGraph": "urn:x-sparkles:graphrag:internal" } } }
+```
+
+An entry has the members of the single form and is enabled unless it says otherwise. A
+name has 1 to 64 letters, digits, `-` and `_` and starts with a letter or digit, and a
+dataset has at most 64 configurations. `defaultConfiguration` is required and names an
+enabled entry. Two entries with one `reportsGraph` are a `409` with
+`report-graph-conflict`. Only the default configuration may set `refresh.mode` to `auto`.
+Members of the single form other than `budget` may not stand beside `configurations`.
+
+Each entry has an `id`, a UUID. An entry written without one gets the `id` that its name
+determines. The settings answer lists every configuration with its `name`, `id`,
+`revision` and whether it is the default. An entry written under a new name with the same
+`id` is a rename and keeps its reports, reviews, build state and charges. The `revision`
+is a digest of the entry's content.
+
+The dataset's `budget.tokensPerDay` bounds all configurations together, and an entry's
+`budget.tokensPerDay` bounds its own part. The lower `tokensPerBuild` of the two applies.
+A reservation has to fit every cap before a request is sent. The status gives an admin
+the dataset's use as `budget`, and the configuration's as `budget.configuration`.
+
+Every route of this section except `migrate` takes `?config=NAME`. Without it a request is
+for the default configuration, and no other one takes its place. Answers hold the
+`configuration` they are about in the named form or when the request named one.
+
+- For a reader, a configuration whose reports are not proven for them answers exactly as a
+  name that does not exist. The status is then `"available": false` with `enabled` `false`
+  and an empty `reportsGraph`, the lists are empty, and `community` and `review` are a
+  `404`. `configurations` in the status lists those the caller may read.
+- For a dataset admin, `configurations` lists all of them, and an unknown name is a `404`
+  with `unknown-configuration`.
+- A task keeps the configuration it was started for and records it in its `detail`. A
+  rename or another default does not redirect it. `confirm` with a `config` that is not
+  the task's is a `409` with `not-waiting`.
+
+`POST /$/graphrag/{ds}/migrate` needs `admin` and writes the single form as the named one
+with the configuration `default`. It calls no model and changes no report, build state or
+charge. It answers `"migrated": false` when the configurations are named already. A
+running GraphRAG task is a `409`, and so are settings that the settings file declares, with
+the code `declared-settings`.
+
+In the named form, reading the `graphrag` settings needs `admin` on the dataset, and
+`GET /$/settings/{ds}` leaves the kind out for other callers. The review inbox, Ask, the
+MCP tools and the grouping of the Explore overview read the default configuration.
+
+The named form is `graphrag.json` format 2. A named configuration's build state is format
+4, in `graphrag/state.json` for the configuration that was `default` and in
+`graphrag/configurations/<id>/state.json` for the others. `graphrag/ledger.json` is format
+2 once a configuration other than `default` has a charge. Older releases refuse these
+versions, and this release refuses versions it does not know. A dataset in the single form
+keeps the earlier versions.
+
 ### Settings
 
 A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths`, `forms`,
@@ -19394,7 +19462,7 @@ not define or a secret that no provider uses. The other subcommands of `sparkles
 | GET | `/$/settings` | `server-admin` | The settings file's `path`, `readAt`, the last reload `error` and `errorAt`, the `declared` dataset names, the `unmatched` names that match no dataset, the dataset-wide `kinds`, the `serverKinds`, and the same report for the model configuration under `models`. |
 | GET | `/$/settings/{ds}` | `read` | `{dataset, kinds}`, with each kind as below. |
 | GET | `/$/settings/{ds}/history` | `admin` on the whole dataset | The recorded changes of the runtime layers, as [below](#settings-history). |
-| GET | `/$/settings/{ds}/{kind}` | `read` or `admin` for `evidence` | The kind, with an `ETag` of its runtime layer. |
+| GET | `/$/settings/{ds}/{kind}` | `read`, or `admin` for `evidence` and for `graphrag` in its [named form](#report-configurations) | The kind, with an `ETag` of its runtime layer. |
 | PATCH | `/$/settings/{ds}/{kind}` | `admin` | Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. |
 | PUT | `/$/settings/{ds}/{kind}` | `admin` | Makes the effective object equal to the body. A member the body leaves out takes its built-in default, and a locked field it leaves out keeps its value. The runtime layer keeps the fields where the body differs from the declared values and the defaults, with `null` for a declared member the body removes. |
 | DELETE | `/$/settings/{ds}/{kind}[?field=PATH]` | `admin` | Clears the runtime layer, or one field of it. |

@@ -1,12 +1,14 @@
 # C22b: Report configurations for distinct audiences
 
-> **Status:** specified.
+> **Status:** implemented in part, Phase 1.
 >
-> **Phases:** None shipped. Phase 1 adds named configurations and an explicit default
-> with migration of the existing single configuration. Phase 2 connects automatic
-> selection surfaces, durable refresh and configuration-aware report review.
+> **Phases:** Phase 1 has named configurations with an explicit default, migration of the
+> single configuration, separate guarded states, a shared daily budget and selection over
+> HTTP and the command line. Phase 2 remains and connects Ask, the memory tools, the web
+> UI, durable refresh and backups.
 >
-> **User docs:** none for multiple configurations, because that extension is not built.
+> **User docs:** [Report configurations](../USAGE.md#report-configurations) and the
+> [GraphRAG routes](../API.md#graphrag).
 >
 > The [Outcome](#outcome) records implementation when it ships.
 
@@ -49,14 +51,14 @@ material edit creates an immutable revision. The settings API returns both ident
     "shared": {
       "principal": "shared-reports",
       "projection": {"graphs": ["urn:advisories:accepted"]},
-      "reportsGraph": "urn:reports:shared",
+      "reportsGraph": "urn:x-sparkles:graphrag:shared",
       "language": "en",
       "budget": {"tokensPerBuild": 100000, "tokensPerDay": 200000}
     },
     "internal": {
       "principal": "internal-reports",
       "projection": {"graphs": ["urn:advisories:accepted", "urn:inventory:accepted"]},
-      "reportsGraph": "urn:reports:internal",
+      "reportsGraph": "urn:x-sparkles:graphrag:internal",
       "language": "en",
       "budget": {"tokensPerBuild": 150000, "tokensPerDay": 300000}
     }
@@ -221,6 +223,76 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
-Multiple report configurations remain planned under roadmap item 100. The currently
-implemented single configuration retains its existing behavior. None of the migration,
-selection or accounting changes described here has shipped.
+Phase 1 is implemented. Phase 2 remains under roadmap item 100.
+
+### Phase 1
+
+The `graphrag` settings kind has two forms. The single form is the object that C22
+defines, and it reads as one configuration named `default`. The named form holds
+`configurations`, `defaultConfiguration` and the dataset's `budget`. A document that is
+ambiguous is refused when it is written, and one that became ambiguous through the
+settings file reads as disabled. Two configurations with one reports graph are refused
+with `409 report-graph-conflict`, two with the same identity are refused, and a default
+that is missing or disabled is refused.
+
+The routes of `/$/graphrag/{ds}` take `?config=NAME`, and `sparkles graphrag` takes
+`--config`. A request without a name reads the default configuration and never another
+one. A hidden configuration answers a reader byte for byte as a name that no
+configuration has, and the status lists only configurations whose reports the caller may
+read. In the named form, reading the settings needs `admin` on the dataset.
+
+A run compares its configuration by identity before every model request and commit. A
+rename or a change of the default leaves it running, and an edit of its content, its
+removal or a change of the dataset's cap ends it. A confirmation reaches the run through
+its task, and a `config` in it only checks the identity.
+
+Each configuration has its own build state, hierarchy, community identities and review
+history. Footprints are named by their content, so two reports graphs may share one, and
+removing it from one graph keeps it for the other.
+
+Every run reserves against its build cap, its configuration's daily cap and the dataset's
+daily cap in one operation on the dataset's ledger. The configuration dimension is a
+division of the dataset's total. What the single form spent belongs to the configuration
+`default`, so naming configurations during a day keeps its charges.
+
+### Differences from the design
+
+- **Identities are derived instead of stored by the server.** An entry without an `id`
+  has the UUID computed from its name, which gives every server and restart the same one
+  and lets a settings file declare configurations. A rename therefore has to state the
+  `id` that the settings API returned. A rename without it creates a configuration with
+  a new identity and an empty state.
+- **The revision is a content digest.** It is recorded in tasks and in the build state.
+  Earlier revisions of the settings are not kept.
+- **Migration replaces one file.** The configuration `default` keeps
+  `graphrag/state.json` and the ledger where they are, so
+  `POST /$/graphrag/{ds}/migrate` writes only `graphrag.json`. A crash leaves the old
+  form or the new one, and no marker or staged copy is needed.
+- **Older releases are kept out by the file formats.** The named form is `graphrag.json`
+  format 2, a named configuration's state is version 4, and a ledger with charges of a
+  configuration other than `default` is version 2. Older releases refuse each of them.
+  A dataset in the single form keeps writing format 1, state version 3 and ledger
+  version 1. The dataset's minimum reader is unchanged.
+- **One run at a time.** A dataset still runs one GraphRAG task at a time over all of its
+  configurations, so no fair scheduler is needed yet.
+- **Automatic refresh follows the default configuration only.** `refresh.mode: auto` on
+  another configuration is refused.
+
+### Remaining work
+
+- Ask, `community_reports`, `recall`, the memory brief, the review inbox, the Explore
+  overview and the web UI read the default configuration. Ask and `community_reports`
+  refuse a `config` member. The UI's settings fields edit the single form only.
+- Durable and automatic refresh of every configuration through F22 and C26.
+- Backups do not contain the GraphRAG settings, states and ledger, as they did not before
+  this item, so a restored dataset needs its configurations written again.
+- An export to the single form for a downgrade. A downgrade today restores the earlier
+  `graphrag.json` by hand, and it is refused by the older release once the state or the
+  ledger has the newer version.
+
+### Tests
+
+Tests with stub providers cover A1 to A5, and A10 for identities and review histories.
+A6 and A7 rest on the guard of C22, whose tests run per reports graph. A8 is covered as
+the refusal of unknown versions and the single settings replacement, without a
+crash-injection test. The part of A9 about restores waits for the backup work above.

@@ -36,6 +36,12 @@ In `auto` mode, themes, gaps, and cross-community questions route globally; sing
 
 Global Ask runs map-reduce over reports (falling back to local SPARQL without report access); local Ask grounds in SPARQL with optional community context. Reports surface in MCP, recall, briefs, CLI, and UI Communities, tracing each cited sentence to facts, passages, and commit ([provenance and staleness](../visualization/explore-and-query.md#ask-graphrag-and-agent-memory)).
 
+### Report configurations
+
+A dataset can hold several named report configurations for audiences with different access. Each one has its own principal, projection, reports graph, language, build state and review history. All of them charge one daily token budget. `defaultConfiguration` names the one that a request without a selection reads, and a caller who may not read it gets no other one in its place. A configuration that is hidden from a caller answers as one that does not exist.
+
+The `/$/graphrag/{ds}` routes take `?config=NAME` and `sparkles graphrag` takes `--config` ([USAGE.md](../USAGE.md#report-configurations), [spec](../specs/C22b-report-configurations.md)). Ask, the MCP tools, memory briefs, the review inbox, the UI and automatic refresh use the default configuration. Backups do not contain report configurations.
+
 ![Explore overview showing seven GraphRAG communities with the selected report](../images/explore-communities.png)
 
 ## Evidence profile
@@ -82,7 +88,7 @@ Maintained `analysis` runs record immutable input manifests, conservative read d
 | Area | Status | Current boundaries |
 |---|---|---|
 | Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution; offline replay does not publish. |
-| GraphRAG reports | Core complete | Leiden summaries and refresh budgets; no per-audience report configs per dataset. |
+| GraphRAG reports | Core complete | Leiden summaries, refresh budgets and named report configurations per audience over HTTP and the CLI. Other surfaces read the default configuration. |
 | Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync; batch jobs and the MCP and web UI analysis workflows remain open. |
 
 - **Ingestion limits:** omits images and audio; scanned PDFs need external OCR; office conversion runs outside the query pool; spreadsheet IRI suggestions need exact or folded labels.

@@ -7720,6 +7720,36 @@ evidence alone.
 sparkles settings set org graphrag.reviewPolicy=main 'graphrag.projection.graphs=[]'
 ```
 
+### Report configurations
+
+A dataset whose readers have different access can hold one report configuration per
+audience. Each has its own `principal`, projection, reports graph, language and reviews,
+and no report of one configuration appears in another. `migrate` turns the settings of a
+dataset that has one configuration into the named form. It calls no model and keeps the
+reports, their reviews and the tokens used that day, under the name `default`.
+
+```sh
+sparkles graphrag --dataset org migrate
+sparkles settings set org \
+  graphrag.configurations.partners.principal=partner-reports \
+  'graphrag.configurations.partners.projection.graphs=["urn:graph:public"]' \
+  graphrag.configurations.partners.reportsGraph=urn:x-sparkles:graphrag:partners
+sparkles graphrag --dataset org --config partners build
+sparkles graphrag --dataset org --config partners reports
+```
+
+Without `--config`, a command uses the configuration that
+`graphrag.defaultConfiguration` names. `graphrag.budget.tokensPerDay` caps the whole
+dataset, and `budget.tokensPerDay` of a configuration caps its share, so another
+configuration adds no spending. Each configuration needs a reports graph of its own under
+`urn:x-sparkles:graphrag:`. To rename a configuration, write it under the new name
+together with the `id` that `sparkles settings` shows for it. Without the `id` the new
+name is a new configuration with no reports. Automatic refresh, Ask, the memory tools and
+the web UI use the default configuration. The settings form of the web UI edits datasets
+with a single configuration only.
+
+An older release refuses a dataset's GraphRAG settings once its configurations are named.
+
 With `--loc DB` the command opens a database directory in the process and reads the
 model configuration from `--model-config`, as `serve` does.
 

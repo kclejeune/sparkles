@@ -3,8 +3,9 @@
 > **Status:** implemented in part, Phases 1 and 3 and parts of Phase 2.
 >
 > **Phases:** Community builds, cited reports, review, global Ask, memory retrieval and
-> automatic refresh from an internal F13 accumulator circuit are available. Reports for
-> distinct audiences remain planned under item 100. Evaluation limits are recorded
+> automatic refresh from an internal F13 accumulator circuit are available. Named report
+> configurations for distinct audiences are available over HTTP and the command line, and
+> item 100 connects the remaining surfaces. Evaluation limits are recorded
 > separately from implementation status.
 >
 > **User docs:** [Model settings](../USAGE.md#changing-models-and-keys-at-runtime) and
@@ -772,11 +773,10 @@ configurations per dataset moved to roadmap item 100.
    time would serve datasets that never build. The default chosen is a local answer.
 3. **Multilingual reports.** One `language` per configuration. Reports in several
    languages would multiply cost.
-4. **Several configurations per dataset.** Roadmap item 100 is designed in
-   [C22b](C22b-report-configurations.md). It uses stable configuration identities, an
-   explicit default, separate guarded report states and shared dataset accounting.
-   Configuration selection and format migration remain planned. The extension replaces
-   the earlier first-readable selection and independent-ledger proposal.
+4. **Several configurations per dataset.** [C22b](C22b-report-configurations.md) answers
+   this question with stable configuration identities, an explicit default, separate
+   guarded report states and shared dataset accounting. It replaces the earlier
+   first-readable selection and independent-ledger proposal.
 
 ## 14. Revisions
 
@@ -1137,3 +1137,12 @@ settings member `reviewPolicy`, as
 The GraphRAG state moves to format version 3, which records the build's policy and the
 claim and decision pairs each report read. This build reads version 2 states as states
 without a policy and refuses newer versions.
+
+### Report configurations
+
+Roadmap item 100 lets a dataset hold several named report configurations, as
+[C22b](C22b-report-configurations.md#outcome) specifies and records. This spec's settings
+object remains valid and reads as the configuration `default`. The state of a named
+configuration is format version 4, which adds the configuration's identity and revision,
+and version 2 and 3 states are still read. The ledger moves to version 2 once a
+configuration other than `default` has a charge.

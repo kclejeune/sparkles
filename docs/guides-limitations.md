@@ -79,7 +79,7 @@ This page consolidates the current technical and operational boundaries across a
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
 - Maintained analyses run full recomputation over C26 `analysis` jobs with C27 expiry fencing, while Phase 3 incremental maintenance over F13, configurable auto-refresh quotas, and redacted orphaned-UUID listings remain open ([read preparation limits](server/README.md#read-view-preparation-limits)).
 - Managed shared-entity resolution runs over live C25, C27, C26, and F22 records, while offline replay does not publish results. The [valid-time controls](ai/graphrag-and-ingestion.md#valid-time-profile) project stored SELECT candidates. Expiry leaves historical observations intact.
-- Daily token caps can delay GraphRAG refreshes and mark deferred reports with ended evidence `stale`. Per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
+- Daily token caps can delay GraphRAG refreshes and mark deferred reports with ended evidence `stale`. Ask, the memory tools, the web UI and automatic refresh read only the default [report configuration](ai/graphrag-and-ingestion.md#report-configurations), and backups omit report configurations. Auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
 - Operators register `quads`, `classify`, and `analysis` durable jobs alongside Git sync imports, and the web UI and Python, Node.js, and JVM bindings expose read, submit, and cancel job controls; batch jobs, binding worker leases, and CLI analysis commands remain open.
 
 ## Libraries, server and operations
