@@ -24,9 +24,10 @@ pub type StoredNodes = fn(&BlankNode) -> Option<Id>;
 /// No RDF syntax and no composite literal can write a NUL in a label.
 const STORED_PREFIX: &str = "\0stored:";
 
-/// The payload of the stored node that [`Source::link_stored`] wrote into `label`.
-pub(crate) fn stored_payload(label: &str) -> Option<u64> {
-    label.strip_prefix(STORED_PREFIX)?.parse().ok()
+/// The id that [`Source::link_stored`] wrote into `label`, as the resolver gave it. The
+/// reader checks that it is a stored blank node.
+pub(crate) fn stored_id(label: &str) -> Option<Id> {
+    label.strip_prefix(STORED_PREFIX)?.parse().ok().map(Id)
 }
 
 pub struct Source {
@@ -75,7 +76,7 @@ impl Source {
         };
         let mut link = |b: &mut BlankNode| {
             if let Some(id) = resolve(b) {
-                *b = BlankNode::new_unchecked(format!("{STORED_PREFIX}{}", id.payload()));
+                *b = BlankNode::new_unchecked(format!("{STORED_PREFIX}{}", id.0));
                 found(b.as_str(), id);
             }
         };

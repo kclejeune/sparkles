@@ -329,6 +329,8 @@ struct CMap {
 struct Table {
     parent: usize,
     keys: Vec<JoinKey>,
+    /// the call site of each key, apart from every other term map's
+    sites: Vec<usize>,
     /// the keys as written, which tell apart the tables of one parent
     key_id: String,
     rows: ParentTable,
@@ -1171,7 +1173,7 @@ struct Plan {
     joins: Vec<String>,
 }
 
-/// The site of the term maps whose values never leave the run: the keys of joins.
+/// The site of the term maps of a join that SQL runs, none of which has a value of one row.
 const NO_SITE: usize = usize::MAX;
 
 fn next(site: &mut usize) -> usize {
@@ -1250,15 +1252,21 @@ fn plan(m: &Mapping) -> Plan {
                                 let keys: Vec<JoinKey> =
                                     conditions.iter().map(|(_, b)| b.clone()).collect();
                                 let key_id = format!("{keys:?}");
-                                let t = match tables
-                                    .iter()
-                                    .position(|t| t.parent == *parent && t.key_id == key_id)
-                                {
+                                // the calls of two joins are independent, so a random key
+                                // is not shared
+                                let shared = !keys.iter().any(|k| row_scoped(&k.term_map()));
+                                let t = match tables.iter().position(|t| {
+                                    shared && t.parent == *parent && t.key_id == key_id
+                                }) {
                                     Some(t) => t,
                                     None => {
                                         tables.push(Table {
                                             parent: *parent,
                                             keys: keys.clone(),
+                                            sites: keys
+                                                .iter()
+                                                .map(|_| next(&mut next_site))
+                                                .collect(),
                                             key_id,
                                             rows: ParentTable::default(),
                                             desc: format!("the join of {} with {}", tm.id, p.id),
@@ -1280,7 +1288,10 @@ fn plan(m: &Mapping) -> Plan {
                                     table: t,
                                     keys: conditions
                                         .iter()
-                                        .map(|(a, _)| compile(&a.term_map(), &mut refs, 0, NO_SITE))
+                                        .map(|(a, _)| {
+                                            let site = next(&mut next_site);
+                                            compile(&a.term_map(), &mut refs, 0, site)
+                                        })
                                         .collect(),
                                 }
                             }
@@ -1320,8 +1331,8 @@ fn plan(m: &Mapping) -> Plan {
             .find(|sc| matches!(sc.kind, ScanKind::Source(s) if s == p.source))
             .expect("the parent's own scan");
         compile(&p.subject, &mut scan.refs, 0, t.parent);
-        for k in &t.keys {
-            compile(&k.term_map(), &mut scan.refs, 0, NO_SITE);
+        for (k, site) in t.keys.iter().zip(&t.sites) {
+            compile(&k.term_map(), &mut scan.refs, 0, *site);
         }
     }
     Plan {
@@ -2138,7 +2149,8 @@ pub fn run(
         let keys: Vec<CTerm> = p.tables[ti]
             .keys
             .iter()
-            .map(|k| compile(&k.term_map(), &mut refs, 0, NO_SITE))
+            .zip(&p.tables[ti].sites)
+            .map(|(k, site)| compile(&k.term_map(), &mut refs, 0, *site))
             .collect();
         g.source = pm.source;
         let mut src = source::open(&m.sources[pm.source], &refs.list, inputs, opts)?;

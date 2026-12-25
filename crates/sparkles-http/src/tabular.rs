@@ -212,10 +212,15 @@ pub(super) fn convert(
     if cx.lookup.is_some() && kind != Some(MappingKind::Template) && m.template.is_none() {
         return Err(bad("lookup applies to a CONSTRUCT template".into()));
     }
-    let (cancel, deadline) = (wopts.cancel.clone(), wopts.deadline);
+    let (cancel, cancellation, deadline) = (
+        wopts.cancel.clone(),
+        wopts.cancellation.clone(),
+        wopts.deadline,
+    );
     let check = move || {
         WriteOptions {
             cancel: cancel.clone(),
+            cancellation: cancellation.clone(),
             deadline,
             ..Default::default()
         }
@@ -295,7 +300,14 @@ pub(super) fn convert(
         o.query.max_rows = Some(st.limits.max_rows);
         // the upload's admitted grant covers its templates' CONSTRUCT queries
         o.query.grant = cx.grant.cloned();
-        o.check = Some(check.clone());
+        // the template's queries stop with the request or task, not only between batches
+        let check = check.clone();
+        o.with_controls(
+            wopts.cancel.clone(),
+            wopts.cancellation.clone(),
+            wopts.deadline,
+            move || check(),
+        );
         o.lookup = cx.lookup.as_ref().map(|p| p.lookup.clone());
         o
     };

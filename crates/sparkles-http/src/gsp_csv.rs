@@ -311,8 +311,8 @@ pub(super) async fn write(
 }
 
 /// `DELETE` with a table body: remove the mapped triples from the graph, read from the
-/// conversion's file as a stream, in one commit. A triple with a blank node of the mapping
-/// matches nothing, since that node is a new one. With `linked`, the nodes that a template's
+/// conversion's file as a stream, in one commit. A triple with a blank node of the mapping,
+/// also inside a triple term, matches nothing, since that node is a new one. With `linked`, the nodes that a template's
 /// lookup read are the stored ones.
 fn remove(
     ds: &Dataset,
@@ -347,9 +347,19 @@ fn remove(
             {
                 continue;
             }
-            if let Term::BlankNode(b) = &mut q.object
-                && !link(b)
-            {
+            // a triple term names nodes too, one subject at each level and the last object
+            let mut object = &mut q.object;
+            let mut stored = true;
+            while let Term::Triple(triple) = object {
+                if let NamedOrBlankNode::BlankNode(b) = &mut triple.subject {
+                    stored &= link(b);
+                }
+                object = &mut triple.object;
+            }
+            if let Term::BlankNode(b) = object {
+                stored &= link(b);
+            }
+            if !stored {
                 continue;
             }
             let g = match graph {

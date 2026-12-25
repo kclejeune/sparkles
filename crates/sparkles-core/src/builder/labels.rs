@@ -5,6 +5,7 @@
 use super::positional::Positioned;
 use super::{KeySet, ParseDisk};
 use crate::error::{Error, Result};
+use crate::id::{Id, Tag};
 use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
 use std::fs::File;
@@ -36,7 +37,13 @@ pub(super) struct IssuedNodes {
 }
 
 impl IssuedNodes {
-    fn check(self, id: u64) -> Result<u64> {
+    /// The payload of `id` when it is one of these nodes, by the rule of
+    /// `WriteTxn::bnode_allocated`.
+    fn check(self, id: Id) -> Result<u64> {
+        if id.tag() != Tag::BNode || id.payload() & Id::LOCAL_BNODE_BIT != 0 {
+            return Err(crate::store::unallocated_lookup());
+        }
+        let id = id.payload();
         let ordinal = crate::branch::bnode_ordinal(id);
         if ordinal >= self.ordinals
             || (ordinal == crate::branch::bnode_ordinal(self.first) && id >= self.first)
@@ -97,7 +104,7 @@ impl LabelScope {
             return Ok(id);
         }
         if let Some(issued) = self.stored
-            && let Some(id) = crate::io::stored_payload(label)
+            && let Some(id) = crate::io::stored_id(label)
         {
             return issued.check(id);
         }

@@ -780,3 +780,80 @@ async fn graph_store_tables_with_lookup_keep_stored_nodes() {
     assert_eq!(select_rows(&s.app, linked).await, 0);
     assert_eq!(select_rows(&s.app, fresh).await, 1);
 }
+
+#[tokio::test]
+async fn graph_store_delete_with_lookup_finds_stored_nodes_in_triple_terms() {
+    let s = server();
+    let seed = "[] <urn:code> \"A\" .";
+    let r = send(&s.app, req("POST", "/ds/data", Some("text/turtle"), seed)).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    // a stored node in the triple term, one two levels deep, and a new node beside one
+    let template = "CONSTRUCT {
+        <urn:r> <urn:says> <<( ?c <urn:id> ?id )>> ;
+            <urn:deep> <<( ?c <urn:in> <<( <urn:x> <urn:is> ?c )>> )>> ;
+            <urn:fresh> <<( ?c <urn:near> _:n )>> .
+    } WHERE { ?c <urn:code> ?code }";
+    let kind = Some("application/sparql-query");
+    let r = send(&s.app, req("PUT", "/$/mappings/ds/terms", kind, template)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let url = "/ds/data?graph=urn:links&mapping=terms&lookup=true";
+    let body = "id,code\n1,A\n";
+    let r = send(&s.app, req("POST", url, Some("text/csv"), body)).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let all = "SELECT * { GRAPH <urn:links> { ?s ?p ?o } }";
+    assert_eq!(select_rows(&s.app, all).await, 3);
+    let r = send(&s.app, req("DELETE", url, Some("text/csv"), body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["count"], 2, "{}", r.text());
+    assert_eq!(select_rows(&s.app, all).await, 1);
+    let fresh = "SELECT * { GRAPH <urn:links> { <urn:r> <urn:fresh> ?o } }";
+    assert_eq!(select_rows(&s.app, fresh).await, 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_mapping_run_stops_the_templates_running_query() {
+    use std::time::{Duration, Instant};
+    let s = server();
+    // the pairs of a long chain take far longer to count than this test may last
+    let mut chain = String::new();
+    for i in 0..30_000 {
+        chain.push_str(&format!("<urn:n{i}> <urn:next> <urn:n{}> .\n", i + 1));
+    }
+    let r = send(&s.app, req("POST", "/ds/data", Some("text/turtle"), &chain)).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let template = "CONSTRUCT { <urn:result> <urn:pairs> ?n ; <urn:of> ?id } WHERE {
+        { SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:next>* ?y } } }";
+    let kind = Some("application/sparql-query");
+    let r = send(&s.app, req("PUT", "/$/mappings/ds/pairs", kind, template)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let parts = [("file", Some("a.csv"), "id\n1\n")];
+    let run = send(
+        &s.app,
+        multipart("/ds/mappings/pairs/run?lookup=true", &parts),
+    );
+    let cancel = async {
+        let id = loop {
+            let running =
+                s.state.tasks.lock().iter().find_map(|t| {
+                    (t.kind == "mapping" && t.state == "running").then(|| t.id.clone())
+                });
+            match running {
+                Some(id) => break id,
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        };
+        // one row is one batch, so by now the run is in the query
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), None, "")).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        (id, Instant::now())
+    };
+    let (r, (id, cancelled)) = tokio::join!(run, cancel);
+    let took = cancelled.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(!r.status.is_success(), "{}", r.text());
+    let task = super::tasks::wait_done(&s.state, &id).await;
+    assert_eq!(task.state, "cancelled");
+    let q = "SELECT * { <urn:result> ?p ?o }";
+    assert_eq!(select_rows(&s.app, q).await, 0);
+}

@@ -4977,8 +4977,11 @@ Callers that read the whole branch see its mapping tasks. The caller that starte
 follows its own task even when its grants cover only some graphs, and those grants show
 it no other task of the branch. It loses sight of the task when its user, token or
 account changes, when what it may read or write through uploads changes, or when the
-branch is replaced or renamed. A changed grant does not stop a run that the server has
-already accepted. Previews and anonymous callers that read only some graphs wait for
+branch is replaced or renamed, even when it is later renamed back. A run keeps the
+branch and the grants it was accepted with, and checks both when it starts and again when
+it publishes. A branch that was renamed or deleted since stops the run with `412`. A
+reload of the access policy, or an expired or revoked credential, stops it with `503` and
+code `authority-changed`. Neither writes anything, and the run can be sent again. Previews and anonymous callers that read only some graphs wait for
 the result on the connection.
 
 ```sh

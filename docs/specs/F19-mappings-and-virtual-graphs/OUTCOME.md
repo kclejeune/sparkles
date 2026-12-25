@@ -36,6 +36,12 @@ only the counts that the run's response also gives. A caller without an identity
 as an anonymous one, cannot be told apart from another, so its run stays synchronous
 unless it reads the whole branch. Previews always stay synchronous.
 
+A run captures the branch's name, id and rename epoch together with the caller's grants
+under that name. It checks them before it reads the dataset and again inside the commit,
+where the authority fence and the branch metadata gate keep them unchanged until the
+commit is published. The task records the same rename epoch, so a branch that was renamed
+away and back also ends the starter's access to the task.
+
 * **Engine.** `crates/sparkles-mapping/src/mapping/` holds the model of §3.1 (`model.rs`),
   the R2RML, rml.io and RML-Core reader (`rdf.rs`), the YARRRML translator
   (`yarrrml.rs`, over `yaml-rust2`), R2RML string templates with the IRI-safe encoding
@@ -77,7 +83,8 @@ unless it reads the whole branch. Previews always stay synchronous.
 * **Run context.** `RunContext` in `functions.rs` holds the time and a random seed of one
   run. `RAND`, `UUID` and `STRUUID` digest the seed with the call's position in the
   mapping, the source and the row number, so a parent's subject read again for a join has
-  the same value. `BNODE` labels its nodes from the same numbers. A join whose subject,
+  the same value. `BNODE` labels its nodes from the same numbers. Each key of a join
+  condition is a position of its own, so two independent calls never match. A join whose subject,
   predicate or graph on either side uses one of these functions is not pushed into SQL,
   for the reason given below for a blank node per row. A function that gives a blank node
   in a term map of IRIs fails with a message that names the term type.

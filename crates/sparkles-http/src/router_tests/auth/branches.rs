@@ -1909,6 +1909,64 @@ async fn a_changed_grant_or_branch_ends_the_starters_hold_on_a_mapping_run() {
     drop(release);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_renamed_branch_ends_a_queued_mapping_run_and_its_starters_hold() {
+    for back in [false, true] {
+        let s = br_server(&graph_writers("http://ex/g"));
+        create_branches(&s.app, &["dev"]).await;
+        put_people_mapping(&s.app).await;
+        let release = hold_tasks(&s);
+        let r = run_people(&s.app, "ann", "&branch=dev").await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let id = r.json()["id"].as_str().unwrap().to_string();
+        let uri = format!("/$/tasks/{id}");
+        let r = get_as(&s.app, &uri, Some(&b("ann"))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let ds = s.state.get("br").unwrap();
+        ds.store.rename_branch("dev", "away").unwrap();
+        if back {
+            ds.store.rename_branch("away", "dev").unwrap();
+        }
+        for user in ["ann", "reader"] {
+            assert_eq!(
+                task_statuses(&s.app, user, &uri).await,
+                (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+                "{user}, back {back}"
+            );
+        }
+        release.send(()).unwrap();
+        let task = ended(&s, &id);
+        assert_eq!(task.state, "failed", "back {back}");
+        assert_eq!(
+            task.message.as_deref(),
+            Some("mapping run failed (HTTP 412 Precondition Failed)"),
+            "back {back}"
+        );
+        let name = if back { "dev" } else { "away" };
+        let branch = s.state.branch_dataset(&ds, name).unwrap();
+        assert_eq!(branch.store.snapshot().len(), 0, "back {back}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_mapping_run_does_not_publish_after_its_grants_change() {
+    let s = br_server(&graph_writers("http://ex/g"));
+    put_people_mapping(&s.app).await;
+    let release = hold_tasks(&s);
+    let r = run_people(&s.app, "ann", "").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    s.write_config(&Fixture {
+        extra: format!("{}\n{}", users(), graph_writers("http://ex/other")),
+        ..Default::default()
+    });
+    s.auth().reload().unwrap();
+    release.send(()).unwrap();
+    assert_eq!(ended(&s, &id).state, "failed");
+    let ds = s.state.get("br").unwrap();
+    assert_eq!(ds.store.snapshot().len(), 0);
+}
+
 #[cfg(feature = "ontology")]
 #[tokio::test]
 async fn semantic_diff_requires_branch_and_graph_access_on_both_sides() {

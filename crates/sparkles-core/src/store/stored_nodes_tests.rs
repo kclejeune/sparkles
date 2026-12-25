@@ -136,6 +136,37 @@ fn a_node_the_store_never_issued_is_refused() {
 }
 
 #[test]
+fn a_resolver_that_returns_another_kind_of_id_is_refused_on_every_path() {
+    // the payload is one the store has handed out to a blank node, under a wrong tag or
+    // with the bit of a query's own nodes
+    fn vocab(b: &BlankNode) -> Option<Id> {
+        resolve(b).map(|id| Id::new(Tag::Vocab, id.payload()))
+    }
+    fn local(b: &BlankNode) -> Option<Id> {
+        resolve(b).map(|id| Id::bnode(id.payload() | Id::LOCAL_BNODE_BIT))
+    }
+    for threshold in [1, 1_000_000] {
+        for replace in [false, true] {
+            for wrong in [vocab as crate::io::StoredNodes, local] {
+                let (store, label) = seeded(threshold);
+                let before = quads(&store);
+                let text = format!("<urn:x> <urn:link> _:keep-{label} .");
+                let mut linked = source(&text, true);
+                linked.stored_nodes = Some(wrong);
+                let sources = [linked];
+                let e = if replace {
+                    store.replace(ReplaceTarget::Default, &sources).unwrap_err()
+                } else {
+                    store.load(&sources).unwrap_err()
+                };
+                assert!(e.to_string().contains("no longer allocated"), "{e}");
+                assert_eq!(quads(&store), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_nul_label_is_only_a_link_for_a_linked_source() {
     let mut q = Quad::new(
         BlankNode::new_unchecked("keep-b5"),
@@ -147,7 +178,7 @@ fn a_nul_label_is_only_a_link_for_a_linked_source() {
     let mut found = Vec::new();
     source("", true).link_stored(&mut q, |label, id| found.push((label.to_owned(), id)));
     assert_eq!(found.len(), 1);
-    assert_eq!(crate::io::stored_payload(&found[0].0), Some(5));
+    assert_eq!(crate::io::stored_id(&found[0].0), Some(Id::bnode(5)));
     assert_eq!(found[0].1, Id::bnode(5));
     assert_eq!(q.object.to_string(), "_:own");
     assert!(BlankNode::new(found[0].0.as_str()).is_err());

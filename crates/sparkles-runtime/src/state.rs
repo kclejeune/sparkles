@@ -255,6 +255,10 @@ pub struct Task {
     pub branches: Vec<(String, uuid::Uuid)>,
     /// The id of the dataset `branches` belong to. Not serialized.
     pub dataset_id: Option<uuid::Uuid>,
+    /// The rename epoch of the one branch in `branches` when the task started. Once the
+    /// branch is renamed, also away and back, only server admins see the task. `None` for
+    /// a task that compares the names and ids alone. Not serialized.
+    pub branch_epoch: Option<u64>,
     /// The caller that started the task, when it may follow the task without reading
     /// `branches` whole. Not serialized.
     pub starter: Option<TaskStarter>,
@@ -276,6 +280,8 @@ pub struct BranchScope {
     pub dataset_id: uuid::Uuid,
     /// see [`Task::branches`]
     pub branches: Vec<(String, uuid::Uuid)>,
+    /// see [`Task::branch_epoch`]
+    pub branch_epoch: Option<u64>,
     /// see [`Task::starter`]
     pub starter: Option<TaskStarter>,
 }
@@ -2611,6 +2617,7 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             branches: Vec::new(),
             dataset_id: None,
+            branch_epoch: None,
             starter: None,
         };
         self.start_listed_task(task, work)
@@ -2632,6 +2639,7 @@ impl AppState {
         let scope = BranchScope {
             dataset_id,
             branches,
+            branch_epoch: None,
             starter: None,
         };
         self.start_task_scoped(id, kind, dataset, scope, work)
@@ -2664,6 +2672,7 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             branches: scope.branches,
             dataset_id: Some(scope.dataset_id),
+            branch_epoch: scope.branch_epoch,
             starter: scope.starter,
         };
         self.start_listed_task(task, work)

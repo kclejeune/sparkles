@@ -200,9 +200,11 @@ fn task_visible(st: &AppState, p: &Principal, t: &sparkles_runtime::state::Task)
     if !t.branches.is_empty() {
         let same = st.get(&t.dataset).is_some_and(|ds| {
             Some(ds.store.owner_dataset_id()) == t.dataset_id
-                && t.branches
-                    .iter()
-                    .all(|(b, id)| ds.store.branch_id_of(b).is_ok_and(|now| now == *id))
+                && t.branches.iter().all(|(b, id)| {
+                    ds.store.branch_incarnation(b).is_ok_and(|(now, epoch)| {
+                        now == *id && t.branch_epoch.is_none_or(|started| started == epoch)
+                    })
+                })
         });
         if !same {
             return p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin);

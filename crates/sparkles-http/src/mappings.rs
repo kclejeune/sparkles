@@ -19,11 +19,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use serde_json::{Value as J, json};
 use sparkles::Error;
+use sparkles::access::authority::AuthorityHold;
+use sparkles::branch::MAIN;
+use sparkles::guard::{PublishHook, WriteOptions};
+use sparkles::managed::{ManagedError, ManagedErrorKind};
 use sparkles::mapping::MappingKind;
 use sparkles::stored_mappings::{Change, Definition, LastRun, Stored};
 use sparkles_runtime::auth::{Endpoint, Level, Principal, on_branch};
 use sparkles_runtime::state::{AppState, BranchScope, Dataset, Task, TaskHandle, TaskStarter};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The kind of the tasks of stored mapping runs.
 pub(super) const TASK: &str = "mapping";
@@ -364,6 +369,132 @@ async fn spool_files(
     Ok(files)
 }
 
+thread_local! {
+    /// The authority guard of the mapping commit that this thread is making.
+    static AUTHORITY: std::cell::RefCell<Option<AuthorityHold>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Releases the authority guard a commit kept in [`AUTHORITY`].
+struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let hold = AUTHORITY.try_with(|a| a.borrow_mut().take());
+        drop(hold);
+    }
+}
+
+/// What a run was accepted with: the caller whose grants were checked, and the name and
+/// rename epoch of the branch they were checked on. The store holds the branch's id. The
+/// run may wait in the task queue, so it checks all of it again before it reads the
+/// dataset and when it publishes.
+#[derive(Clone)]
+struct Accepted {
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    principal: Option<Principal>,
+    branch: (String, u64),
+}
+
+impl Accepted {
+    /// The branch `ds` of the request and `principal` on it. Fails when the branch has
+    /// another name than the one the request chose, since its grants go by that name.
+    fn capture(
+        st: &Arc<AppState>,
+        ds: &Arc<Dataset>,
+        principal: Option<Principal>,
+    ) -> ApiResult<Accepted> {
+        let selected = super::branches::current().unwrap_or_else(|| MAIN.to_string());
+        let branch = ds
+            .store
+            .branch_identity()
+            .filter(|(name, _)| *name == selected)
+            .ok_or_else(|| {
+                super::err_code(
+                    StatusCode::CONFLICT,
+                    "branch-changed",
+                    format!("branch {selected} changed before the run started; retry"),
+                )
+            })?;
+        Ok(Accepted {
+            st: st.clone(),
+            ds: ds.clone(),
+            principal: principal.map(|p| p.on_branch(Some(&branch.0))),
+            branch,
+        })
+    }
+
+    /// Whether the branch still has the name it was accepted under, without a rename in
+    /// between.
+    fn check_branch(&self) -> sparkles::Result<()> {
+        if self.ds.store.branch_identity().as_ref() == Some(&self.branch) {
+            return Ok(());
+        }
+        Err(Error::PreconditionFailed(
+            "the branch of the mapping run was renamed or deleted; nothing was written".into(),
+        ))
+    }
+
+    /// Whether the branch, the grants and the caller's credential are those the run was
+    /// accepted with.
+    fn check(&self) -> sparkles::Result<()> {
+        self.check_branch()?;
+        if self
+            .principal
+            .as_ref()
+            .is_some_and(|p| !self.st.access_current(p))
+        {
+            return Err(ManagedError::error(
+                ManagedErrorKind::AuthorityChanged,
+                "authorization changed before the mapping run completed; nothing was written",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The shared fence that keeps grants and credentials as they are, once the caller's
+    /// are checked under it.
+    fn hold(&self) -> sparkles::Result<Option<AuthorityHold>> {
+        #[cfg(feature = "auth")]
+        if let (Some(auth), Some(p)) = (&self.st.auth, &self.principal) {
+            return auth
+                .verify_principal_authority(p)
+                .map_err(sparkles_runtime::auth::AuthorityFailure::into_managed_error);
+        }
+        Ok(None)
+    }
+
+    /// Make the commit of `opts`, which this thread must run, check the grants and the
+    /// branch right before it publishes. The authority guard is taken inside the commit,
+    /// before the branch metadata gate as evidence commits take it, and kept until the
+    /// returned [`Held`] drops, so a revocation waits for the publication. Renames wait
+    /// on the gate that the branch check runs under.
+    fn fence(&self, opts: &mut WriteOptions) -> Held {
+        let (caller, thread) = (self.clone(), std::thread::current().id());
+        let authority = PublishHook::new(move || {
+            // Drop the guard of an earlier attempt first. Taking a second one while an
+            // update waits for the first would never return.
+            let prior = AUTHORITY.with(|a| a.borrow_mut().take());
+            drop(prior);
+            let hold = caller.hold()?;
+            // on any other thread nothing would release the guard
+            if std::thread::current().id() == thread {
+                AUTHORITY.with(|a| *a.borrow_mut() = hold);
+            }
+            Ok(())
+        });
+        let accepted = self.clone();
+        let branch = PublishHook::branch_metadata(move || accepted.check_branch());
+        let check = PublishHook::compose(authority, branch);
+        opts.before_publish = Some(match opts.before_publish.take() {
+            Some(prior) => PublishHook::compose(prior, check),
+            None => check,
+        });
+        Held
+    }
+}
+
 /// `POST /{ds}/mappings/{name}/run`: run a stored mapping and commit once.
 pub(super) async fn run(
     st: St,
@@ -379,6 +510,9 @@ pub(super) async fn run(
     let params = Params::from_query(&uri);
     super::history::reject_at(&params)?;
     let principal = request.extensions().get::<Principal>().cloned();
+    let accepted = Accepted::capture(&st, &ds, principal)?;
+    // the grants below are those of the captured branch name
+    let principal = accepted.principal.clone();
     let wanted = super::receipt_wanted(&params, &headers);
     let replace = match params.get("mode") {
         None | Some("add") => false,
@@ -479,14 +613,14 @@ pub(super) async fn run(
     }
     let grant = sparkles_runtime::server_memory::current_grant();
     let author = wopts.author.as_ref().map(|a| a.to_string());
-    let branch = (ds.branch_name(), ds.store.branch_id());
+    let (branch, branch_epoch) = accepted.branch.clone();
     // A run becomes a task when its caller may follow the task, as a reader of the whole
     // branch or as the caller that started it. A preview, and a caller without an
     // identity of its own that reads only some graphs, need the response on this
     // connection.
     let starter = principal
         .as_ref()
-        .and_then(|p| task_starter(p, &ds_name, &branch.0));
+        .and_then(|p| task_starter(p, &ds_name, &branch));
     let can_follow = dry.is_none()
         && (starter.is_some()
             || !restricted
@@ -495,7 +629,8 @@ pub(super) async fn run(
                     .is_none_or(|p| p.can(&ds_name, Level::Read) && !p.restricted(&ds_name)));
     let scope = BranchScope {
         dataset_id: ds.store.owner_dataset_id(),
-        branches: vec![branch],
+        branches: vec![(branch, ds.store.branch_id())],
+        branch_epoch: Some(branch_epoch),
         starter,
     };
     let state = st.0.clone();
@@ -509,6 +644,9 @@ pub(super) async fn run(
             h.progress(0.05, "converting mapping sources");
         }
         wopts.check()?;
+        // a queued run may start long after its request was authorized
+        accepted.check()?;
+        let held = accepted.fence(&mut wopts);
         let lookup = match lookup {
             true => Some(super::tabular_lookup(
                 &st,
@@ -593,8 +731,12 @@ pub(super) async fn run(
                 )
                 .map(|(_, r)| r),
         };
+        drop(held);
         let receipt = match (result, dry) {
-            (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
+            (Err(Error::DryRun(p)), Some(d)) => {
+                accepted.check()?;
+                return Ok(d.respond(&ds, &p));
+            }
             (r, _) => r.map_err(|e| write_error(e, restricted))?,
         };
         drop(tmp);
@@ -663,7 +805,7 @@ pub(super) async fn run(
 fn load_lookup(
     ds: &Dataset,
     sources: &[sparkles::io::Source],
-    options: &sparkles::guard::WriteOptions,
+    options: &WriteOptions,
     replace: bool,
     graph: Option<&oxrdf::NamedNode>,
 ) -> sparkles::Result<sparkles::commit::Receipt> {
@@ -776,7 +918,6 @@ async fn run_or_task(
 mod tests {
     use super::*;
     use sparkles::commit::CommitKind;
-    use sparkles::guard::{PublishHook, WriteOptions};
     use sparkles::io::Source;
     use sparkles::store::{Store, StoreOptions};
     use sparkles_runtime::auth::{Access, Grants, Kind, Restricted, Scheme};
@@ -820,6 +961,101 @@ mod tests {
         ] {
             assert_eq!(starter(&none), None, "{none:?}");
         }
+    }
+
+    /// A state with the dataset `ds` and its branch `dev`, and one quad to load there.
+    fn branch_state(dir: &std::path::Path) -> (AppState, Arc<Dataset>, Source) {
+        let state = AppState::new(
+            dir,
+            StoreOptions::default(),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        let ds = state.attach("ds", DbType::Persistent, None).unwrap();
+        ds.store.create_branch("dev", &Default::default()).unwrap();
+        let quad = b"<urn:s> <urn:p> <urn:o> .\n".to_vec();
+        let source = Source::from_bytes(quad, oxrdfio::RdfFormat::NTriples, None);
+        (state, ds, source)
+    }
+
+    #[test]
+    fn a_rename_before_publication_refuses_the_commit() {
+        for back in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, ds, source) = branch_state(dir.path());
+            let dev = state.branch_dataset(&ds, "dev").unwrap();
+            let accepted = Accepted {
+                st: Arc::new(state),
+                ds: dev.clone(),
+                principal: None,
+                branch: dev.store.branch_identity().unwrap(),
+            };
+            accepted.check().unwrap();
+            let mut opts = WriteOptions::default();
+            let _held = accepted.fence(&mut opts);
+            // the run passed its first check before the rename
+            ds.store.rename_branch("dev", "away").unwrap();
+            if back {
+                ds.store.rename_branch("away", "dev").unwrap();
+            }
+            let e = dev
+                .store
+                .load_with(&[source], CommitKind::Load, &opts)
+                .unwrap_err();
+            assert!(matches!(e, Error::PreconditionFailed(_)), "{back}: {e}");
+            assert_eq!(dev.store.snapshot().len(), 0, "{back}");
+            assert!(accepted.check().is_err(), "{back}");
+        }
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn a_commit_holds_the_callers_authority_and_refuses_a_changed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, ds, source) = branch_state(dir.path());
+        let config = dir.path().join("auth.toml");
+        std::fs::write(&config, "version = 1").unwrap();
+        let (auth, _) = sparkles_runtime::auth::Auth::open(&config, dir.path()).unwrap();
+        let auth = Arc::new(auth);
+        state.auth = Some(auth.clone());
+        let ann = Principal::new(
+            Kind::User,
+            "ann",
+            Scheme::Basic,
+            Access::of(Grants::default()),
+        )
+        .with_guard(state.graphrag_guard.clone(), auth.epoch());
+        let accepted = Accepted {
+            st: Arc::new(state),
+            ds: ds.clone(),
+            principal: Some(ann),
+            branch: ds.store.branch_identity().unwrap(),
+        };
+        let kept = || AUTHORITY.with(|a| a.borrow().is_some());
+        let mut opts = WriteOptions::default();
+        let held = accepted.fence(&mut opts);
+        ds.store
+            .load_with(std::slice::from_ref(&source), CommitKind::Load, &opts)
+            .unwrap();
+        assert!(kept());
+        drop(held);
+        assert!(!kept());
+        // this returns only because the commit's guard is released
+        drop(auth.authority_registry().begin_update());
+        let mut opts = WriteOptions::default();
+        let _held = accepted.fence(&mut opts);
+        let other = b"<urn:s2> <urn:p> <urn:o> .\n".to_vec();
+        let other = Source::from_bytes(other, oxrdfio::RdfFormat::NTriples, None);
+        let e = ds
+            .store
+            .load_with(&[other], CommitKind::Load, &opts)
+            .unwrap_err();
+        assert!(
+            matches!(&e, Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged),
+            "{e}"
+        );
+        assert!(!kept());
+        assert_eq!(ds.store.snapshot().len(), 1);
     }
 
     #[test]

@@ -1152,6 +1152,40 @@ fn join_conditions_compare_expression_maps() {
 }
 
 #[test]
+fn independent_run_functions_in_join_keys_never_match() {
+    let call =
+        |f: &str| format!("[ rml:functionExecution [ rml:function <urn:x-sparkles:fn:{f}> ] ]");
+    let people = "id,code,k,n\n1,a,a,1\n2,b,b,2\n3,c,c,3\n";
+    for f in ["UUID", "STRUUID", "RAND", "BNODE"] {
+        let keys = format!("rml:childMap {} ; rml:parentMap {}", call(f), call(f));
+        let joins = JOINS.replace("CONDITION", &keys);
+        // the same rows on both sides, and the same row numbers of two sources
+        for mapping in [joins.replace("c.csv", "p.csv"), joins] {
+            let fs = [("p.csv", people), ("c.csv", people)];
+            let m = parse(&mapping, MappingKind::Rml, None).unwrap();
+            let used = if mapping.contains("c.csv") {
+                &fs[..]
+            } else {
+                &fs[..1]
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let inputs = files(dir.path(), used);
+            let out = nquads(&m, &inputs, &RunOptions::default()).unwrap();
+            assert!(out.is_empty(), "{f}: {out:?}");
+        }
+    }
+    // the string form of BNODE names one node in a row, so a row joins itself alone
+    let named = "[ rml:functionExecution [ rml:function <urn:x-sparkles:fn:BNODE> ;
+        rml:input [ rml:parameter <urn:x-sparkles:fn:arg1> ;
+          rml:inputValueMap [ rml:constant \"x\" ] ] ] ]";
+    let keys = format!("rml:childMap {named} ; rml:parentMap {named}");
+    let mapping = JOINS.replace("CONDITION", &keys).replace("c.csv", "p.csv");
+    let out = run_text(MappingKind::Rml, &mapping, &[("p.csv", people)]).unwrap();
+    let own = |i: u32| format!("<http://ex.org/c/{i}> <http://ex.org/p> <http://ex.org/p/{i}> .");
+    assert_eq!(out, BTreeSet::from([own(1), own(2), own(3)]), "{out:?}");
+}
+
+#[test]
 fn expression_map_joins_print_and_read_back() {
     let m = parse(
         &JOINS.replace(

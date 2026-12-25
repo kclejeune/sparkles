@@ -2823,6 +2823,24 @@ impl Store {
         Ok(self.owned_set()?.entry(name)?.id)
     }
 
+    /// The id and the monotonic rename epoch of the branch that `name` lists now, read
+    /// together from the branch table without opening the branch. The epoch tells a branch
+    /// that was renamed away and back from one that kept its name. `main` has epoch 0.
+    /// Call it on the dataset's own store.
+    pub fn branch_incarnation(&self, name: &str) -> Result<(uuid::Uuid, u64)> {
+        if name == MAIN {
+            return Ok((self.dataset_id(), 0));
+        }
+        let set = self.owned_set()?;
+        let t = set.table.lock();
+        let id = t
+            .by_name(name)
+            .ok_or_else(|| branch::no_such_branch(name))?
+            .id;
+        let epoch = set.rename_epochs.read().get(&id).copied().unwrap_or(0);
+        Ok((id, epoch))
+    }
+
     /// The name of branch `name`'s nearest listed upstream branch, read from the
     /// branch table without opening any branch store or taking any writer lock (`None`
     /// for `main` or when no listed upstream remains).
@@ -5980,6 +5998,23 @@ mod source_tests {
             main.listed_with(dev.id, &timed_out),
             Err(Error::Timeout)
         ));
+    }
+
+    #[test]
+    fn a_branch_incarnation_tells_a_rename_away_and_back() {
+        let main = Store::in_memory(Default::default());
+        assert_eq!(
+            main.branch_incarnation(MAIN).unwrap(),
+            (main.dataset_id(), 0)
+        );
+        let dev = main
+            .create_branch("dev", &BranchOptions::default())
+            .unwrap();
+        assert_eq!(main.branch_incarnation("dev").unwrap(), (dev.id, 0));
+        main.rename_branch("dev", "away").unwrap();
+        assert!(main.branch_incarnation("dev").is_err());
+        main.rename_branch("away", "dev").unwrap();
+        assert_eq!(main.branch_incarnation("dev").unwrap(), (dev.id, 2));
     }
 
     #[test]

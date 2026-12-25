@@ -401,7 +401,8 @@ impl RunContext {
             },
             "BNODE" => match args.first() {
                 None => {
-                    BlankNode::new_unchecked(format!("u{}c{}r{}", site.term_map, site.call, at.row))
+                    let (map, call) = (site.term_map, site.call);
+                    BlankNode::new_unchecked(format!("u{map}c{call}n{}r{}", at.source, at.row))
                         .into()
                 }
                 Some(None) => return Ok(None),
@@ -1161,6 +1162,7 @@ mod tests {
             named("a b", row(1, 1)),
             get("BNODE", &[], row(0, 1)),
             get("BNODE", &[], row(0, 2)),
+            get("BNODE", &[], row(1, 1)),
         ];
         let distinct: std::collections::BTreeSet<_> = nodes.iter().collect();
         assert_eq!(distinct.len(), nodes.len(), "{nodes:?}");
