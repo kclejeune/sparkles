@@ -12,6 +12,7 @@ use axum::extract::{MatchedPath, Request};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use futures_util::StreamExt;
+use parking_lot::Mutex;
 use sparkles::jsonld::{self, ContextLoader, Form, JsonLdError, Options};
 use sparkles_runtime::linked_data::MemoryCharge;
 use std::time::Instant;
@@ -20,10 +21,33 @@ const MEDIA: &str = "application/ld+json";
 const SAVED_QUERY: &str = "/{ds}/queries/{name}";
 const NS: &str = "http://www.w3.org/ns/json-ld#";
 
-/// Working memory reserved for each byte of the body, for the maps of the intermediate
-/// documents, and the least reserved for a small body.
-const WORKSPACE_PER_BYTE: u64 = 64;
-const MIN_WORKSPACE: u64 = 16 << 20;
+/// The budgets that hold for a response, which a route leaves in the response's extensions
+/// when the request lowered the server's.
+#[derive(Clone, Copy)]
+pub(super) struct ResponseLimits {
+    pub(super) memory_bytes: Option<u64>,
+    pub(super) result_bytes: Option<u64>,
+    pub(super) timeout: Duration,
+}
+
+/// The memory of a conversion, which its algorithms charge as they go.
+struct Workspace {
+    memory: MemoryCharge,
+    /// What the algorithms have charged.
+    used: u64,
+    /// The error of the last charge, when it was refused.
+    refused: Option<Error>,
+}
+
+impl Workspace {
+    fn take(&mut self, bytes: u64) -> bool {
+        self.refused = self.memory.charge(bytes).err();
+        if self.refused.is_none() {
+            self.used = self.used.saturating_add(bytes);
+        }
+        self.refused.is_none()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -256,9 +280,15 @@ pub(super) async fn forms(State(st): St, mut req: Request, next: Next) -> Respon
     if response.status() != StatusCode::OK || !is_jsonld(response.headers()) {
         return response;
     }
-    match rewrite(&st, selection, response, head, timeout).await {
+    let limits = response.extensions().get::<ResponseLimits>().copied();
+    let limits = limits.unwrap_or(ResponseLimits {
+        memory_bytes: st.limits.query_memory_bytes,
+        result_bytes: st.limits.max_result_bytes,
+        timeout,
+    });
+    match rewrite(&st, selection, response, head, limits).await {
         Ok(response) => response,
-        Err(e) => with_timeout(e, Some(timeout)).into_response(),
+        Err(e) => with_timeout(e, Some(limits.timeout)).into_response(),
     }
 }
 
@@ -267,7 +297,7 @@ async fn rewrite(
     selection: Selection,
     response: Response,
     head: bool,
-    timeout: Duration,
+    limits: ResponseLimits,
 ) -> ApiResult {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::ETAG);
@@ -284,35 +314,47 @@ async fn rewrite(
     if head {
         return Ok(Response::from_parts(parts, axum::body::Body::empty()));
     }
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + limits.timeout;
     let mut memory = MemoryCharge::new(
         sparkles_runtime::server_memory::current_grant(),
-        st.limits.query_memory_bytes,
+        limits.memory_bytes,
     );
-    let limit = st.limits.max_result_bytes;
+    let limit = limits.result_bytes;
     let text = read_whole(body, limit, &mut memory).await?;
-    let workspace = (text.len() as u64)
-        .saturating_mul(WORKSPACE_PER_BYTE)
-        .max(MIN_WORKSPACE);
-    // a small query budget still converts what fits in it
-    let workspace = match memory.engine_budget()? {
-        Some(left) => workspace.min(left),
-        None => workspace,
-    };
-    memory.charge(workspace)?;
     let (cancel, _guard) = cancel_on_drop();
-    let mut options = Options {
-        loader: st.jsonld_contexts.clone(),
-        cancel: Some(Arc::new(move || {
-            cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline
-        })),
-        ..Options::default()
-    };
-    options.limits.max_bytes = options.limits.max_bytes.min(workspace);
+    let loader = st.jsonld_contexts.clone();
     let bytes = blocking(move || {
-        let document = convert(&text, selection, &options)
-            .map_err(|e| jsonld_error(e, Instant::now() >= deadline))?;
+        let workspace = Arc::new(Mutex::new(Workspace {
+            memory,
+            used: 0,
+            refused: None,
+        }));
+        let options = Options {
+            loader,
+            cancel: Some(Arc::new(move || {
+                cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline
+            })),
+            memory: Some(Arc::new({
+                let workspace = workspace.clone();
+                move |bytes| workspace.lock().take(bytes)
+            })),
+            ..Options::default()
+        };
+        let converted = convert(&text, selection, &options);
+        let (mut memory, used, refused) = {
+            let mut w = workspace.lock();
+            let memory = std::mem::replace(&mut w.memory, MemoryCharge::new(None, None));
+            (memory, w.used, w.refused.take())
+        };
+        let document = converted.map_err(|e| match (e, refused) {
+            // the budget of the request, rather than a limit of the algorithms
+            (JsonLdError::Limit { .. }, Some(refused)) => refused.into(),
+            (e, _) => jsonld_error(e, Instant::now() >= deadline),
+        })?;
+        // only the document is left, and the output needs room besides it
+        memory.release((text.len() as u64).saturating_mul(BODY_CHARGE));
         drop(text);
+        memory.release(used.saturating_sub(jsonld::estimated_size(&document)));
         Ok(super::buffered::json(&document, memory, limit)?)
     })
     .await?;
@@ -321,6 +363,10 @@ async fn rewrite(
     }
     Ok(Response::from_parts(parts, bytes.into()))
 }
+
+/// Charged for each byte of the body, since a vector that grows can hold twice what it
+/// contains.
+const BODY_CHARGE: u64 = 2;
 
 /// The whole body, charged to the request as it arrives.
 async fn read_whole(
@@ -348,8 +394,7 @@ async fn read_whole(
             })
             .into());
         }
-        // a vector that grows can hold twice what it contains
-        memory.charge((chunk.len() as u64).saturating_mul(2))?;
+        memory.charge((chunk.len() as u64).saturating_mul(BODY_CHARGE))?;
         text.extend_from_slice(&chunk);
     }
     Ok(text)
@@ -363,25 +408,20 @@ fn convert(text: &[u8], selection: Selection, options: &Options) -> Result<J, Js
     })
     .lenient()
     .for_slice(text);
-    let mut quads = Vec::new();
-    let mut prefixes = Vec::new();
-    while let Some(quad) = parser.next() {
-        let quad = quad.map_err(|e| {
-            JsonLdError::Unsupported(format!("the response has no JSON-LD form: {e}"))
-        })?;
-        // they are in scope while the parser is inside the document
-        if quads.is_empty() {
-            prefixes = parser
-                .prefixes()
-                .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
-                .collect();
-        }
-        quads.push(quad);
-        if quads.len().is_multiple_of(4096) && options.cancel.as_ref().is_some_and(|stop| stop()) {
-            return Err(JsonLdError::Cancelled);
-        }
-    }
-    jsonld::transform_rdf(&quads, &selection.form(prefixes), options)
+    let first = parser.next();
+    // the prefixes are in scope while the parser is inside the document
+    let prefixes = match first {
+        Some(_) => parser
+            .prefixes()
+            .map(|(prefix, iri)| (prefix.to_string(), iri.to_string()))
+            .collect(),
+        None => Vec::new(),
+    };
+    // one quad at a time, each charged before the next is read
+    let quads = first.into_iter().chain(parser).map(|quad| {
+        quad.map_err(|e| JsonLdError::Unsupported(format!("the response has no JSON-LD form: {e}")))
+    });
+    jsonld::try_transform_rdf(quads, &selection.form(prefixes), options)
 }
 
 fn jsonld_error(e: JsonLdError, late: bool) -> ApiError {

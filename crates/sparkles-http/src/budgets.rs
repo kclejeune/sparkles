@@ -68,6 +68,11 @@ impl Overrides {
         .lower(o);
     }
 
+    /// Whether the request asked for a budget that also bounds its response.
+    pub(super) fn lowers_response(&self) -> bool {
+        self.memory_bytes.is_some() || self.result_bytes.is_some()
+    }
+
     /// The result-size budget of the response.
     pub(super) fn result_limit(&self, server: Option<u64>) -> Option<u64> {
         lower(server, self.result_bytes)

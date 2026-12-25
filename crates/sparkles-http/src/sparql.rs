@@ -339,6 +339,15 @@ async fn run_query_text(
     // budgets the request asked for, never above the server's
     let asked = budgets::Overrides::parse(&params)?;
     asked.apply(&mut opts);
+    let limit = asked.result_limit(st.limits.max_result_bytes);
+    // for the layer that writes the answer in another JSON-LD form
+    let lowered = (asked.lowers_response() || params.get("timeout").is_some()).then(|| {
+        jsonld::ResponseLimits {
+            memory_bytes: opts.max_memory_bytes,
+            result_bytes: limit,
+            timeout: timeout_param(&st, &params),
+        }
+    });
     opts.describe = describe::request_options(&ds, &params)?;
     ds.dataset.select_describe_handler(&mut opts);
     // a SERVICE call to this server runs in process, as this caller
@@ -370,10 +379,12 @@ async fn run_query_text(
         }
         resp.headers_mut().insert(SPARKLES_GRAPH_SCOPE, scope);
         resp.headers_mut().insert("sparkles-query-id", query_id);
+        if let Some(limits) = lowered {
+            resp.extensions_mut().insert(limits);
+        }
         resp
     };
     opts.cancel = Some(cancel);
-    let limit = asked.result_limit(st.limits.max_result_bytes);
     let formats = negotiation::Formats::new(&params, &headers);
     let sfmt = formats.solutions();
     if params.get("provenance").is_some() {

@@ -1,6 +1,7 @@
 //! JSON-LD forms selected with `Accept` or with URL parameters.
 
 use super::*;
+use serde_json::json;
 
 const PEOPLE: &str = "/ds/sparql?query=CONSTRUCT%20WHERE%20%7B%3Fs%20%3Chttp%3A%2F%2Fxmlns.com%2Ffoaf%2F0.1%2Fname%3E%20%3Fn%7D";
 const CONTEXT: &str = "%7B%22name%22%3A%22http%3A%2F%2Fxmlns.com%2Ffoaf%2F0.1%2Fname%22%7D";
@@ -214,4 +215,50 @@ async fn a_result_past_the_response_budget_is_refused() {
     )
     .await;
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+}
+
+const SMALL: &str = "CONSTRUCT { ?s <http://example.org/p> ?o } \
+                     WHERE { VALUES (?s ?o) { (<http://example.org/a> 1) } }";
+
+async fn small_query(s: &Server, params: &str) -> Resp {
+    let uri = format!("/ds/sparql?{params}");
+    let kind = Some("application/sparql-query");
+    send(&s.app, req("POST", &uri, kind, SMALL)).await
+}
+
+#[tokio::test]
+async fn a_small_document_fits_a_small_memory_budget() {
+    let s = server_with(
+        StoreOptions::default(),
+        |state| state.limits.query_memory_bytes = Some(8 << 20),
+        Some(("ds", DbType::Mem)),
+    );
+    let r = small_query(&s, "jsonld=expand").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()[0]["@id"], "http://example.org/a");
+}
+
+#[tokio::test]
+async fn the_budgets_of_the_request_hold_for_the_form() {
+    // the context makes a large document of a small answer, so only the form can exceed
+    // the budgets
+    let s = server_with(
+        StoreOptions::default(),
+        |state| {
+            let mut documents = sparkles::jsonld::MapLoader::new();
+            let iri = format!("http://example.org/{}", "x".repeat(1100 << 10));
+            documents.insert("http://ctx.test/large", json!({"@context": {"t": iri}}));
+            state.jsonld_contexts = Arc::new(documents);
+        },
+        Some(("ds", DbType::Mem)),
+    );
+    let form = "jsonld=compact&jsonld-context=http%3A%2F%2Fctx.test%2Flarge";
+    let r = small_query(&s, form).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    for budget in ["memory-mb=1", "max-result-mb=1"] {
+        let r = small_query(&s, &format!("{form}&{budget}")).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{budget}");
+        let r = small_query(&s, &format!("jsonld=expand&{budget}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{budget}: {}", r.text());
+    }
 }

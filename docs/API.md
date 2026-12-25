@@ -3768,10 +3768,10 @@ registers a document under its IRI at startup, and the option can be repeated. A
 context or frame can refer to registered IRIs only.
 
 A form is built in memory after the answer is complete, so it does not stream. The answer
-is buffered up to the server's result size limit, and its memory counts against the query's
-budget. Once the query starts to answer, reading and converting it may take the request's
-`timeout` again. The conversion stops when that expires or the client disconnects. The
-response has no `ETag` or `Last-Modified`, and conditional request headers are ignored.
+is buffered up to the result size limit, and its memory counts against the query's budget.
+`max-result-mb` and `memory-mb` lower both limits for the form as they do for the query. Once
+the query starts to answer, reading and converting it may take the request's `timeout` again.
+The conversion stops when that expires or the client disconnects. The response has no `ETag` or `Last-Modified`, and conditional request headers are ignored.
 
 | Status | Code | Cause |
 |---|---|---|
