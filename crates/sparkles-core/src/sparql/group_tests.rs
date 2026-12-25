@@ -6343,3 +6343,173 @@ fn parallel_distinct_single_group_sum_avg_charged_finite_budget() {
         );
     }
 }
+
+fn over(func: AggregateFunction, v: VarId, distinct: bool) -> Agg {
+    Agg {
+        func,
+        expr: Some(super::expr::Expr::Var(v)),
+        distinct,
+        fold: None,
+        registered: None,
+    }
+}
+
+/// Key-hash partitions keep RDF terms apart that are equal as values, group rows whose
+/// key is unbound together, take triple terms as keys and as arguments, and give the
+/// error of an aggregate over them, in the order of a sequential grouping (item 1066).
+#[test]
+fn hash_partitions_group_triple_terms_unbound_keys_and_equal_values_as_one_thread_does() {
+    use super::group::par::DispatchPath;
+    let ctx = ctx();
+    let (v_k, v_g, v_x) = (ctx.var("k"), ctx.var("g"), ctx.var("x"));
+    let name = |s: &str| oxrdf::NamedNode::new_unchecked(format!("http://ex.org/{s}"));
+    let triple = |i: usize| {
+        ctx.intern_value(&Value::Triple(std::sync::Arc::new(oxrdf::Triple::new(
+            name("s"),
+            name("p"),
+            oxrdf::Literal::from(i as i64),
+        ))))
+    };
+    let mut table = Table::new(vec![v_k, v_g, v_x]);
+    for i in 0..20_000usize {
+        // integers, doubles and floats of equal value, triple terms and unbound keys
+        let n = i * 7 % 900;
+        let key = match i % 5 {
+            0 => int(&ctx, n as i64),
+            1 => dbl(&ctx, n as f64),
+            2 => flt(&ctx, n as f32),
+            3 => triple(n),
+            _ => Id::UNDEF,
+        };
+        let group = if i % 3 == 0 {
+            Id::UNDEF
+        } else {
+            int(&ctx, (i % 4) as i64)
+        };
+        let value = match i % 97 {
+            0 => triple(i % 11),
+            1 => Id::UNDEF,
+            _ => int(&ctx, (i % 23) as i64),
+        };
+        table.push_row(&[key, group, value]);
+    }
+    let concat = AggregateFunction::GroupConcat {
+        separator: Some("|".into()),
+    };
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, false)),
+        (11, over(AggregateFunction::Count, v_x, true)),
+        (12, over(AggregateFunction::Sum, v_x, false)),
+        (13, over(AggregateFunction::Min, v_x, false)),
+        (14, over(AggregateFunction::Sample, v_x, false)),
+        (15, over(concat, v_x, false)),
+        (16, over(AggregateFunction::Count, v_k, false)),
+    ];
+    let ctx = ctx.into_shared();
+    for keys in [&[v_k][..], &[v_k, v_g][..]] {
+        for charged in [false, true] {
+            let label = format!("keys {keys:?}, charged {charged}");
+            let (one, _) = run_whole_in_pool(1, &ctx, &table, keys, &aggs, charged).unwrap();
+            let (four, _, _, path) =
+                run_parallel_observing_path(4, &ctx, &table, keys, &aggs, charged).unwrap();
+            assert_eq!(path, DispatchPath::KeyHash, "{label}");
+            assert_tables_exact_eq(&ctx, &four, &one, &label);
+        }
+    }
+}
+
+/// Under every memory limit a partitioned grouping gives the sequential answer or a
+/// memory refusal, it answers wherever the sequential grouping has a little room to
+/// spare, it stays within the limit, and it releases what it charged (item 1066).
+#[test]
+fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
+    let base = ctx();
+    let mut table = Table::new(vec![0, 1]);
+    for i in 0..20_000usize {
+        table.push_row(&[
+            int(&base, (i * 7 % 3000) as i64),
+            int(&base, (i % 17) as i64),
+        ]);
+    }
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, false)),
+        (11, over(AggregateFunction::Sum, 1, false)),
+        (12, over(AggregateFunction::Count, 1, true)),
+    ];
+    let limited = |limit: u64| {
+        let mut c = ctx();
+        c.mem_limit = limit;
+        c.into_shared()
+    };
+    for charged in [false, true] {
+        let free = limited(u64::MAX);
+        let (expected, _) = run_whole_in_pool(1, &free, &table, &[0], &aggs, charged).unwrap();
+        let peak = free.mem_peak();
+        assert!(peak > 0);
+        for limit in [
+            peak / 8,
+            peak / 2,
+            peak,
+            peak + (64 << 10),
+            peak + peak / 2,
+            peak * 2,
+            peak * 4,
+            peak * 16,
+        ] {
+            let label = format!("limit {limit} of a peak of {peak}, charged {charged}");
+            let c = limited(limit);
+            let baseline = c.live_bytes();
+            match run_whole_in_pool(4, &c, &table, &[0], &aggs, charged) {
+                Ok((got, _)) => assert_tables_exact_eq(&c, &got, &expected, &label),
+                Err(crate::error::Error::BudgetExceeded(b)) => {
+                    assert_eq!(b.kind, crate::BudgetKind::Memory, "{label}");
+                    assert!(limit < peak + (64 << 10), "refused at {label}");
+                }
+                Err(other) => panic!("{label}: {other:?}"),
+            }
+            assert!(c.mem_peak() <= limit, "{label}");
+            assert_eq!(c.live_bytes(), baseline, "{label}");
+        }
+    }
+}
+
+/// A query cancelled while its partitions scatter, fold or assemble gives the whole
+/// answer or `Cancelled`, never a partial one, and releases what it charged (item 1066).
+#[test]
+fn hash_partitions_cancelled_while_running_release_their_memory() {
+    use std::sync::atomic::Ordering;
+    let base = ctx();
+    let mut table = Table::new(vec![0, 1]);
+    for i in 0..200_000usize {
+        table.push_row(&[
+            int(&base, (i * 7 % 50_000) as i64),
+            int(&base, (i % 17) as i64),
+        ]);
+    }
+    let aggs = vec![
+        (10, agg(AggregateFunction::Count, false, false)),
+        (11, over(AggregateFunction::Sum, 1, false)),
+        (12, over(AggregateFunction::Count, 1, true)),
+    ];
+    let (expected, _) = run_whole_in_pool(1, &base, &table, &[0], &aggs, false).unwrap();
+    for micros in [0, 100, 500, 2_000, 5_000, 10_000, 20_000] {
+        let c = ctx().into_shared();
+        let baseline = c.live_bytes();
+        let cancel = c.cancel.clone();
+        let result = std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(micros));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_whole_in_pool(4, &c, &table, &[0], &aggs, true)
+        });
+        match result {
+            Ok((got, _)) => {
+                assert_tables_exact_eq(&c, &got, &expected, &format!("{micros} µs"));
+            }
+            Err(crate::error::Error::Cancelled) => {}
+            Err(other) => panic!("{micros} µs: {other:?}"),
+        }
+        assert_eq!(c.live_bytes(), baseline, "{micros} µs");
+    }
+}
