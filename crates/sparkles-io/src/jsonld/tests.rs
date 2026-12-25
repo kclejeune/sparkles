@@ -770,6 +770,29 @@ mod compaction {
     }
 
     #[test]
+    fn a_reverse_term_can_be_indexed_by_a_property() {
+        let context = json!({
+            "@vocab": "http://v.test/",
+            "states": {"@reverse": "subject", "@container": "@index", "@index": "predicate"},
+            "predicate": {"@type": "@vocab"}
+        });
+        let input = json!({
+            "@context": context,
+            "@id": "http://a.test/",
+            "states": {"knows": {"object": 1}}
+        });
+        let long = expanded(input.clone());
+        assert_eq!(
+            long,
+            json!([{"@id": "http://a.test/", "@reverse": {"http://v.test/subject": [{
+                "http://v.test/predicate": [{"@id": "http://v.test/knows"}],
+                "http://v.test/object": [{"@value": 1}]
+            }]}}])
+        );
+        assert_eq!(compact(&long, &context, &options()).unwrap(), input);
+    }
+
+    #[test]
     fn iris_are_relative_to_the_base() {
         let input = json!([{"@id": "http://b.test/x", "http://p.test/": [{"@value": 1}]}]);
         let relative = Options {

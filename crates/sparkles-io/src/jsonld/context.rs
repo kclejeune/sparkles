@@ -846,6 +846,7 @@ impl Processor<'_> {
                         })?;
                 }
             }
+            def.index = self.index_mapping(active, defining, term, value, def.container)?;
             return self.finish_term(active, defining, term, def, previous);
         }
 
@@ -939,20 +940,7 @@ impl Processor<'_> {
                 }
             }
         }
-        if let Some(index) = value.get("@index") {
-            let name = index
-                .as_str()
-                .filter(|_| def.container.any(Container::INDEX))
-                .ok_or_else(|| invalid("has an @index without an @index container"))?;
-            let is_iri = self
-                .expand_defining(active, defining, name)?
-                .is_some_and(|i| has_scheme(&i));
-            if !is_iri {
-                return Err(invalid("has an @index that is not an IRI"));
-            }
-            self.charge(index)?;
-            def.index = Some(name.to_string());
-        }
+        def.index = self.index_mapping(active, defining, term, value, def.container)?;
         if let Some(context) = value.get("@context") {
             // processed now only to find its errors, and again wherever it applies
             let scope = Scope {
@@ -1044,6 +1032,38 @@ impl Processor<'_> {
             return Err(invalid(&format!("has the unknown entry '{unknown}'")));
         }
         self.finish_term(active, defining, term, def, previous)
+    }
+
+    /// Step 20: the property that indexes the values of a term.
+    fn index_mapping(
+        &self,
+        active: &mut Context,
+        defining: &mut Defining<'_>,
+        term: &str,
+        definition: &Map,
+        container: Container,
+    ) -> Result<Option<String>> {
+        let Some(index) = definition.get("@index") else {
+            return Ok(None);
+        };
+        let invalid = |message: &str| {
+            JsonLdError::new(
+                ErrorCode::InvalidTermDefinition,
+                format!("the definition of '{term}' {message}"),
+            )
+        };
+        let name = index
+            .as_str()
+            .filter(|_| container.any(Container::INDEX))
+            .ok_or_else(|| invalid("has an @index without an @index container"))?;
+        let is_iri = self
+            .expand_defining(active, defining, name)?
+            .is_some_and(|i| has_scheme(&i));
+        if !is_iri {
+            return Err(invalid("has an @index that is not an IRI"));
+        }
+        self.charge(index)?;
+        Ok(Some(name.to_string()))
     }
 
     /// Steps 27 and 28: check the protection of the definition being replaced, and store
