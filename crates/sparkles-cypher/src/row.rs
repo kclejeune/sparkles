@@ -6,7 +6,7 @@
 use crate::error::{CypherError, Result};
 use crate::meter::Meter;
 use crate::names::RDF_REIFIES;
-use oxrdf::vocab::{rdf, xsd};
+use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, Term, TermRef};
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
@@ -316,6 +316,29 @@ impl io::Write for Text<'_> {
 
 // --------------------------------------------------------------- Cypher JSON ------
 
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// The XSD datatypes whose literals are booleans or numbers.
+const SCALARS: [&str; 17] = [
+    "boolean",
+    "double",
+    "float",
+    "decimal",
+    "integer",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+];
+
 /// What a literal is in a language without datatypes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -333,48 +356,39 @@ impl<'a> Scalar<'a> {
     pub fn of(l: &'a Literal) -> Scalar<'a> {
         let text = l.value();
         let dt = l.datatype();
-        if dt == xsd::BOOLEAN {
-            return match text {
-                "true" | "1" => Scalar::Boolean(true),
-                "false" | "0" => Scalar::Boolean(false),
-                _ => Scalar::String(text),
-            };
+        let Some(name) = dt.as_str().strip_prefix(XSD) else {
+            return Scalar::String(text);
+        };
+        // the other datatypes have no scalar, and an ill-typed literal has no value
+        if !SCALARS.contains(&name) || !sparkles_core::xsd::is_valid(l) {
+            return Scalar::String(text);
         }
-        if dt == xsd::DOUBLE || dt == xsd::FLOAT {
-            return match text.trim() {
-                "INF" | "+INF" => Scalar::Float(f64::INFINITY),
-                "-INF" => Scalar::Float(f64::NEG_INFINITY),
-                t => t.parse::<f64>().map_or(Scalar::String(text), Scalar::Float),
-            };
-        }
-        let name = dt
-            .as_str()
-            .strip_prefix("http://www.w3.org/2001/XMLSchema#");
+        let t = text.trim_matches([' ', '\t', '\n', '\r']);
+        let float = |x: Option<f64>| x.map_or(Scalar::String(text), Scalar::Float);
         match name {
-            Some("decimal") if is_json_number(text) => Scalar::digits(text),
-            Some("decimal") => match text.trim().parse::<f64>() {
-                Ok(x) if x.is_finite() => Scalar::Float(x),
-                _ => Scalar::String(text),
-            },
-            Some(
-                "integer" | "long" | "int" | "short" | "byte" | "nonNegativeInteger"
-                | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
-                | "unsignedInt" | "unsignedShort" | "unsignedByte",
-            ) => Scalar::digits(text),
-            _ => Scalar::String(text),
-        }
-    }
-
-    /// Digits of any length.
-    fn digits(text: &'a str) -> Scalar<'a> {
-        if let Ok(n) = text.parse::<i64>() {
-            return Scalar::Integer(n);
-        }
-        let t = text.trim().trim_start_matches('+');
-        if is_json_number(t) {
-            Scalar::Number(t)
-        } else {
-            Scalar::String(text)
+            "boolean" => Scalar::Boolean(matches!(t, "true" | "1")),
+            "double" => float(t.parse().ok()),
+            // the value is the nearest of single precision, as SPARQL computes with it
+            "float" => float(t.parse::<f32>().ok().map(f64::from)),
+            _ => {
+                if let Ok(n) = t.parse::<i64>() {
+                    return Scalar::Integer(n);
+                }
+                let digits = t.strip_prefix('+').unwrap_or(t);
+                if is_json_number(digits) {
+                    return Scalar::Number(digits);
+                }
+                if name == "decimal" {
+                    return float(t.parse().ok().filter(|x: &f64| x.is_finite()));
+                }
+                // leading zeros, which JSON does not have
+                let digits = digits.trim_start_matches('0');
+                if is_json_number(digits) {
+                    Scalar::Number(digits)
+                } else {
+                    Scalar::String(text)
+                }
+            }
         }
     }
 }
@@ -457,6 +471,7 @@ impl Serialize for Relationship {
 mod tests {
     use super::*;
     use crate::meter::unlimited;
+    use oxrdf::vocab::xsd;
 
     fn literal(l: Literal) -> Value {
         Value::Literal(Arc::new(l))
@@ -477,6 +492,32 @@ mod tests {
         assert_eq!(typed("3.50", xsd::DECIMAL), "3.50");
         assert_eq!(typed(".5", xsd::DECIMAL), "0.5");
         assert_eq!(typed("INF", xsd::DOUBLE), "\"Infinity\"");
+        assert_eq!(typed("-INF", xsd::FLOAT), "\"-Infinity\"");
+        assert_eq!(typed("NaN", xsd::FLOAT), "\"NaN\"");
+        // a float has single precision
+        assert_eq!(typed("16777217", xsd::FLOAT), "16777216.0");
+        assert_eq!(typed("16777217", xsd::DOUBLE), "16777217.0");
+        assert_eq!(typed("0.1", xsd::FLOAT), f64::from(0.1f32).to_string());
+        assert_eq!(typed(" 5 ", xsd::INTEGER), "5");
+        assert_eq!(
+            typed("0099999999999999999999", xsd::INTEGER),
+            "99999999999999999999"
+        );
+        // an ill-typed literal is its text
+        for (text, t) in [
+            ("1.5", xsd::INTEGER),
+            ("1e3", xsd::INTEGER),
+            ("", xsd::INTEGER),
+            ("123456789012345678901.5", xsd::INTEGER),
+            ("1.5", xsd::LONG),
+            ("300", xsd::BYTE),
+            ("-1", xsd::NON_NEGATIVE_INTEGER),
+            ("1e3", xsd::DECIMAL),
+            ("inf", xsd::DOUBLE),
+            ("nan", xsd::FLOAT),
+        ] {
+            assert_eq!(typed(text, t), format!("\"{text}\""), "{t}");
+        }
         assert_eq!(typed("maybe", xsd::BOOLEAN), "\"maybe\"");
         assert_eq!(typed("2020-01-02", xsd::DATE), "\"2020-01-02\"");
         let tagged = Literal::new_language_tagged_literal("ACME", "en").unwrap();
