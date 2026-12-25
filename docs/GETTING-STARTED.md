@@ -13,7 +13,7 @@ proof tree, catches a contradictory write, and repeats a dataset workflow over H
 > **Experimental software:** Keep source data and rebuild steps. On-disk formats and APIs
 > can change without a migration path, and restores require a compatible build.
 
-## Run Sparkles
+## Installation and run options
 
 [Install Sparkles](get-started/install.md) with Docker Compose, Kubernetes, Nix or a library, then start a server on port 3030.
 
@@ -33,7 +33,7 @@ proof tree, catches a contradictory write, and repeats a dataset workflow over H
 
 [Open a store from Rust, Python, the JVM or JavaScript](get-started/install.md#embedded-libraries-and-http-clients).
 
-### Build from source
+### Source build
 
 [The install guide](get-started/install.md#source-build) lists the toolchain and the build commands.
 

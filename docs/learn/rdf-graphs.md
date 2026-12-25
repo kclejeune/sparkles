@@ -12,7 +12,7 @@ whenever new facts arrive.
 **RDF** (Resource Description Framework) breaks knowledge into uniform three-part statements
 that connect automatically whenever they name the same global entity.
 
-## From plain facts to triples
+## Triples and graph edges
 
 An RDF graph is a set of directed, labeled edges. Each edge is a **triple** with three
 positions in fixed order:
@@ -95,7 +95,7 @@ flowchart TD
     ledger -->|"rdf:type"| pii["ops:PiiStore"]
 ```
 
-## The four term kinds in RDF 1.2
+## RDF 1.2 term kinds
 
 Every triple `(subject, predicate, object)` draws from four disjoint term kinds. Subjects
 must be IRIs or blank nodes, predicates must be IRIs, and objects may be any of the four.
@@ -265,7 +265,7 @@ sparkles load --create --loc ./ops-memory ops-memory.trig
 Sparkles loads 39 quads into `./ops-memory`. Both the cross-graph alias and the missing
 runbook drive the queries and reasoning checks on the next two pages.
 
-## Common predicates cheat sheet
+## Common predicates
 
 Shared W3C predicates let tools, search indexes, and reasoners interpret common
 relationships without custom glue.
@@ -295,7 +295,7 @@ relationships without custom glue.
 - **`prov:wasDerivedFrom`:** links a resource or reified statement back to the document,
   feed, or artifact that produced it.
 
-## The Semantic Web vocabulary stack
+## Semantic Web vocabulary stack
 
 RDF, RDFS, SKOS, OWL, and upper ontologies are concentric layers stored in the same triple
 model. Adopt only the layers a workload needs.

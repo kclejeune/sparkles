@@ -102,7 +102,7 @@ ORDER BY ?kind'
 
 The query returns `ops:session-cache` as `"cache"` and `ops:ledger-db` as `"pii"`.
 
-## Following chains with property paths
+## Property paths
 
 Fixed two-hop patterns break as soon as another service sits between `ops:checkout` and
 `ops:ledger-db`. A **property path** generalizes a predicate into a regular expression over
@@ -139,7 +139,7 @@ SPARQL returns four result shapes from the same pattern-matching engine:
 - **`CONSTRUCT`:** a new RDF graph built from a triple template for exports and views.
 - **`DESCRIBE`:** an RDF graph summarizing one or more resources in a single round trip.
 
-### Building derived graphs with `CONSTRUCT`
+### Derived graphs with `CONSTRUCT`
 
 Collapse multi-hop dependency chains into direct summary edges from each service to the
 store classes it reaches:
@@ -163,7 +163,7 @@ ops:checkout ops:touchesStoreKind ops:PiiStore , ops:CacheStore .
 ops:status-page ops:touchesStoreKind ops:CacheStore .
 ```
 
-### Fetching context for several resources with `DESCRIBE`
+### Resource descriptions with `DESCRIBE`
 
 `DESCRIBE` accepts multiple IRIs (or variables bound in `WHERE`) and returns one combined
 graph. SPARQL 1.2 leaves the exact contents implementation-defined; Sparkles defaults to
@@ -236,7 +236,7 @@ SELECT ?dep ?doc ?verified WHERE {
 
 Sparkles returns `ops:ledger-db`, `ops:arch-doc-42`, and `"2026-09-15"^^xsd:date`.
 
-## Aggregating results
+## Aggregates
 
 SPARQL groups matches with `GROUP BY`, summarizes them with aggregate functions (`COUNT`,
 `SUM`, and siblings for averages, extrema, sampling, and concatenation), and filters groups
@@ -256,7 +256,7 @@ ORDER BY DESC(?deps)'
 
 Only `ops:checkout` qualifies, with `3` distinct transitive dependencies.
 
-## Updating the graph and querying the past
+## Updates and historical snapshots
 
 **SPARQL Update** applies deletions and insertions atomically in one transaction. Suppose
 the payments team migrates `ops:billing-api` from `ops:ledger-db` onto a tokenized proxy
@@ -288,7 +288,7 @@ The live store answers `no`, while the pinned snapshot answers `yes`.
 [Time travel and snapshots](../storage/versioning.md#time-travel-and-snapshots) also accepts
 commit numbers and timestamps for audit reproduction without separate backup tables.
 
-## Search, graph analysis, and visual querying in Sparkles
+## Search, graph analysis, and visual queries
 
 Sparkles integrates full-text search, vector similarity, spatial predicates, graph
 algorithms, and history inspection directly as SPARQL patterns so their scores join with

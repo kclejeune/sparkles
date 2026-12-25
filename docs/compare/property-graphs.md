@@ -44,7 +44,7 @@ flowchart TD
    sparkles load --create --loc ./db --mapping graph.yarrrml
    ```
 
-See [how RDF compares with tables and property graphs](../learn/rdf-graphs.md#how-rdf-compares-with-tables-and-property-graphs)
+See [comparison with tables and property graphs](../learn/rdf-graphs.md#comparison-with-tables-and-property-graphs)
 for worked examples of nodes, edge annotations and named graphs.
 
 ## Translating Cypher to SPARQL

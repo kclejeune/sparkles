@@ -186,7 +186,7 @@ catalog.
   contract, reporting each failing focus node and, when a constraint specifies one, the
   failing path.
 
-### Validating completeness with SHACL
+### Completeness validation with SHACL
 
 **SHACL** (Shapes Constraint Language) stores closed-world contracts as RDF shapes. Each
 `sh:NodeShape` targets a class via `sh:targetClass` and constrains properties with
