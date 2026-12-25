@@ -213,9 +213,36 @@ export function parseLeadingNumber(cell: string): number {
   return Number(match[0]);
 }
 
+/**
+ * Parse a strictly positive finite plain-decimal measurement (e.g. a latency).
+ * Rejects non-finite tokens (NaN, Infinity), scientific notation (1e-3, 2.5E+2),
+ * and zero or negative values instead of silently truncating or accepting 0.
+ */
+export function parsePositivePlainDecimal(cell: string, context = "latency"): number {
+  const cleaned = cell.replace(/,/g, "").replace(/−/g, "-").trim();
+  if (/^[+-]?(?:nan|infinity|inf)(?:$|[\s),a-zA-Zµμ/])/i.test(cleaned)) {
+    throw new Error(`benchmark-charts: invalid non-finite ${context} "${cell}"`);
+  }
+  const token = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(cleaned);
+  if (!token) {
+    throw new Error(`benchmark-charts: could not parse ${context} from cell "${cell}"`);
+  }
+  if (/[eE][+-]?\d+$/.test(token[0])) {
+    throw new Error(`benchmark-charts: unsupported scientific notation ${context} "${cell}"`);
+  }
+  const val = Number(token[0]);
+  if (!Number.isFinite(val)) {
+    throw new Error(`benchmark-charts: invalid non-finite ${context} "${cell}"`);
+  }
+  if (val <= 0) {
+    throw new Error(`benchmark-charts: invalid non-positive ${context} "${cell}"`);
+  }
+  return val;
+}
+
 /** Parse a latency cell into milliseconds (supports ns, µs, ms, s). */
 export function parseTimeMs(cell: string): number {
-  const val = parseLeadingNumber(cell);
+  const val = parsePositivePlainDecimal(cell, "latency");
   if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) return val / 1_000_000;
   if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) return val / 1000;
   if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) return val;
@@ -225,7 +252,7 @@ export function parseTimeMs(cell: string): number {
 
 /** Parse a short latency cell into microseconds (supports ns, µs, ms, s). */
 export function parseTimeUs(cell: string): number {
-  const val = parseLeadingNumber(cell);
+  const val = parsePositivePlainDecimal(cell, "latency");
   if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) return val / 1000;
   if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) return val;
   if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) return val * 1000;
@@ -1147,21 +1174,20 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   );
   const nlGrBm25Col = colIndex(nlGraphRagTable, /^vs BM25/i);
   const nlGrJudgeCol = colIndex(nlGraphRagTable, /^Judge model$/i);
-  const nlGrOverviewBars: BenchmarkBar[] = sortBars(
-    nlGraphRagTable.rows.map((r) => {
-      const model = cell(r, 0);
-      const judge = cell(r, nlGrJudgeCol);
-      const [c, d, e, dir] = parseFourCriteria(cell(r, nlGrBm25Col));
-      const meanPct = ((c + d + e + dir) / 4) * 100;
-      return {
-        label: model,
-        note: `judge: ${judge}`,
-        value: meanPct,
-        display: `${fmtPct(meanPct)} (${Math.round(c * 100)}/${Math.round(d * 100)}/${Math.round(e * 100)}/${Math.round(dir * 100)})`,
-      };
-    }),
-    "higher",
-  ).map((b, i) => ({ ...b, highlight: i === 0 }));
+  const nlGrOverviewBars: BenchmarkBar[] = nlGraphRagTable.rows.map((r) => {
+    const model = cell(r, 0);
+    const judge = cell(r, nlGrJudgeCol);
+    const [c, d, e, dir] = parseFourCriteria(cell(r, nlGrBm25Col));
+    const meanPct = ((c + d + e + dir) / 4) * 100;
+    return {
+      label: model,
+      note: `judge: ${judge}`,
+      value: meanPct,
+      display: `${fmtPct(meanPct)} (${Math.round(c * 100)}/${Math.round(d * 100)}/${Math.round(e * 100)}/${Math.round(dir * 100)})`,
+    };
+  });
+  const nlGrOverviewMin = Math.min(...nlGrOverviewBars.map((b) => b.value));
+  const nlGrOverviewMax = Math.max(...nlGrOverviewBars.map((b) => b.value));
 
   const writesTables = readDocTables(docsDir, "benchmarks/writes/RESULTS.md");
   const gcTputTable = requireTable(
@@ -1231,6 +1257,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const spatialKnnWith = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /with the index/i)));
   const spatialKnnWithout = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /^without/i)));
   const spatialKnnRewritesOff = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /rewrites off/i)));
+  const spatialKnnSpeedup = cell(spatialKnnRow, colIndex(spatialTable, /^speedup$/i));
 
   const bindTables = readDocTables(docsDir, "benchmarks/bindings/RESULTS.md");
   const bindPyTable = requireTable(bindTables, (t) => /^Python$/i.test(t.heading) && /Case, ms/i.test(t.headers[0] ?? ""), "Overview Python bindings");
@@ -1522,10 +1549,9 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · Comprehensiveness / Diversity / Empowerment / Directness",
             direction: "higher",
             maxValue: 100,
-            headline: fmtPct(nlGrOverviewBars[0]!.value),
-            badge: nlGrOverviewBars[0]!.label,
+            headline: `${nlGrOverviewMin.toFixed(1)}–${nlGrOverviewMax.toFixed(1)}%`,
             bars: nlGrOverviewBars,
-            caption: "Dec 25 multi-model GraphRAG sweep on the demo organisation graph; each row uses its named judge model.",
+            caption: "Dec 25 multi-model GraphRAG sweep on the demo organisation graph; each row uses a different judge model, so win rates are not ranked across rows.",
             href: "/benchmarks/natural-language/",
             hrefLabel: "Natural language report",
             methodHref: "/benchmarks/natural-language/#workload-method",
@@ -1565,7 +1591,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(spatialKnnWith),
-            badge: `${fmtRatio(speedupRatio(spatialKnnWith, spatialKnnWithout, "lower"))} speedup`,
+            badge: `${spatialKnnSpeedup} speedup`,
             bars: [
               { label: "With spatial index", value: spatialKnnWith, display: fmtMs(spatialKnnWith), highlight: true },
               { label: "Rewrites off", value: spatialKnnRewritesOff, display: fmtMs(spatialKnnRewritesOff) },
@@ -2069,8 +2095,8 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
           makeQ(forgeTable, "sp2b-q3c", "q3c", "q3c · articles with isbn", "empty-result filter"),
           makeQ(forgeTable, "sp2b-q8", "q8", "q8 · Erdos-style co-author UNION", "QLever exceeds 8 GiB budget"),
           makeQ(forgeTable, "sp2b-q10", "q10", "q10 · Paul Erdos mentions", "reverse subject/object lookup"),
-          makeQ(forgeTable, "sp2b-q12a", "q12a", "q12a · ASK co-authors (paired)", "JSON ASK response"),
-          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK author/editor (tie)", "within 10% of Oxigraph", true),
+          makeQ(forgeTable, "sp2b-q12a", "q12a", "q12a · ASK article & proceedings author names (paired)", "JSON ASK response"),
+          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK Erdős coauthor graph (tie)", "within 10% of Oxigraph", true),
           makeQ(forgeTable, "sp2b-q12c", "q12c", "q12c · ASK specific person", "JSON ASK response"),
         ],
       },
@@ -2524,9 +2550,9 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
           makeBsbm(bi, "bsbm-bi-q2", "q2", "BI q2 · product similarity (paired)", true),
           makeBsbm(bi, "bsbm-bi-q3", "q3", "BI q3 · review growth ratio (paired)", true),
           makeBsbm(bi, "bsbm-bi-q4", "q4", "BI q4 · feature price averages"),
-          makeBsbm(bi, "bsbm-bi-q5", "q5", "BI q5 · top products by review ratio"),
+          makeBsbm(bi, "bsbm-bi-q5", "q5", "BI q5 · review counts by country"),
           makeBsbm(bi, "bsbm-bi-q6", "q6", "BI q6 · reviewers above average"),
-          makeBsbm(bi, "bsbm-bi-q7", "q7", "BI q7 · popular products by feature"),
+          makeBsbm(bi, "bsbm-bi-q7", "q7", "BI q7 · offer counts with country exclusions"),
           makeBsbm(bi, "bsbm-bi-q8", "q8", "BI q8 · vendor competitiveness", true),
         ],
       },
@@ -2843,7 +2869,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
         display: `${fmtRatio(mult)} slower`,
       };
     }),
-    "higher",
+    "lower",
   ).map((b, i) => ({ ...b, highlight: i === 0 }));
 
   // Directed closure second Forge comparison (d359588bd)
@@ -2983,10 +3009,10 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "reas-witnesses",
             title: "Reasoner witnesses overhead · LUBM(10) rdfs (bound 8)",
-            subtitle: "Higher is better · log scale · slowdown multiplier with witnesses enabled",
-            direction: "higher",
+            subtitle: "Lower is better · log scale · slowdown multiplier with witnesses enabled",
+            direction: "lower",
             scale: "log",
-            headline: witBars[0]!.display,
+            headline: `${fmtRatio(witBars[0]!.value)}–${fmtRatio(witBars.at(-1)!.value)}`,
             badge: "Off by default",
             badgeTone: "caution",
             bars: witBars,
@@ -3712,8 +3738,8 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · completed within time & 10 GiB memory caps",
             direction: "higher",
             maxValue: 591,
-            headline: "591 / 591",
-            badge: peerBadge(oreCoverageBars, "higher"),
+            headline: `${forgeSummary.dl.sparkles_t4_120s_complete} / 591`,
+            badge: `+${forgeSummary.dl.sparkles_t4_120s_complete - 583} Konclude · +${forgeSummary.dl.sparkles_t4_120s_complete - 459} HermiT`,
             bars: oreCoverageBars,
             caption: `Phase 8 held-out/final baseline: ${dlData.phase8.complete}/${dlData.phase8.inputs} complete with ${dlData.phase8.koncludeExact} Konclude & ${dlData.phase8.hermitExact} HermiT exact parity.`,
           },
@@ -4359,7 +4385,7 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
             direction: "higher",
             maxValue: 100,
             headline: `${spTotalCorrect} / ${spTotalQueries}`,
-            badge: peerBadge(complianceTotalBars, "higher"),
+            badge: `+${spTotalCorrect - fusekiCorrect} vs GeoSPARQL Fuseki`,
             bars: complianceTotalBars,
             caption: "88.5% mean per requirement (R17 has no query); 19 differences are deliberate empty-geometry, geodesic-distance and DE-9IM semantics.",
           },
@@ -5816,53 +5842,52 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   const grSpendCol = colIndex(grTable, /^Status and spend$/i);
 
   const buildGrWinBars = (col: number): BenchmarkBar[] =>
-    sortBars(
-      grTable.rows.map((r) => {
-        const model = cell(r, 0);
-        const judge = cell(r, grJudgeCol);
-        const [c, d, e, dir] = parseFourCriteria(cell(r, col));
-        const meanPct = ((c + d + e + dir) / 4) * 100;
-        return {
-          label: model,
-          note: `judge: ${judge}`,
-          detail: `C ${Math.round(c * 100)}% · D ${Math.round(d * 100)}% · E ${Math.round(e * 100)}% · Dir ${Math.round(dir * 100)}%`,
-          value: meanPct,
-          display: fmtPct(meanPct),
-        };
-      }),
-      "higher",
-    ).map((b, i) => ({ ...b, highlight: i === 0 }));
+    grTable.rows.map((r) => {
+      const model = cell(r, 0);
+      const judge = cell(r, grJudgeCol);
+      const [c, d, e, dir] = parseFourCriteria(cell(r, col));
+      const meanPct = ((c + d + e + dir) / 4) * 100;
+      return {
+        label: model,
+        note: `judge: ${judge}`,
+        detail: `C ${Math.round(c * 100)}% · D ${Math.round(d * 100)}% · E ${Math.round(e * 100)}% · Dir ${Math.round(dir * 100)}%`,
+        value: meanPct,
+        display: fmtPct(meanPct),
+      };
+    });
+
+  const rangePct = (bars: readonly BenchmarkBar[]): string => {
+    const vals = bars.map((b) => b.value);
+    return `${Math.min(...vals).toFixed(1)}–${Math.max(...vals).toFixed(1)}%`;
+  };
 
   const grBm25Bars = buildGrWinBars(grBm25Col);
   const grLocalBars = buildGrWinBars(grLocalCol);
   const grCoarseBars = buildGrWinBars(grCoarseCol);
 
-  const grOrderBars: BenchmarkBar[] = sortBars(
-    grTable.rows.map((r) => {
-      const model = cell(r, 0);
-      const judge = cell(r, grJudgeCol);
-      const frac = parseFraction(cell(r, grOrderCol));
-      return {
-        label: model,
-        note: `judge: ${judge}`,
-        value: frac.pct,
-        display: `${frac.num}/${frac.den} (${fmtPct(frac.pct)})`,
-      };
-    }),
-    "higher",
-  ).map((b, i) => ({ ...b, highlight: i === 0 }));
+  const grOrderBars: BenchmarkBar[] = grTable.rows.map((r) => {
+    const model = cell(r, 0);
+    const judge = cell(r, grJudgeCol);
+    const frac = parseFraction(cell(r, grOrderCol));
+    return {
+      label: model,
+      note: `judge: ${judge}`,
+      value: frac.pct,
+      display: `${frac.num}/${frac.den} (${fmtPct(frac.pct)})`,
+    };
+  });
 
   const heliumFineLatMatch =
-    /Gemini 4 Helium \(`org`\):[^\n]*?median latencies[^\n]*?(\d+(?:\.\d+)?)\s*s fine/i.exec(rawMd);
+    /Gemini 4 Helium \(`org`\):[^\n]*?median latencies[^\n]*?([^\s,()]+)\s*s fine/i.exec(rawMd);
   if (!heliumFineLatMatch) {
     throw new Error("benchmark-charts: missing Gemini 4 Helium GraphRAG fine latency in natural-language/RESULTS.md");
   }
-  const heliumFineSec = Number(heliumFineLatMatch[1]);
+  const heliumFineSec = parsePositivePlainDecimal(heliumFineLatMatch[1]!, "Gemini 4 Helium GraphRAG latency");
   const grLatencyBars: BenchmarkBar[] = sortBars(
     [
       ...grTable.rows.map((r) => {
         const model = cell(r, 0);
-        const sec = parseLeadingNumber(cell(r, grLatCol));
+        const sec = parseTimeMs(cell(r, grLatCol)) / 1000;
         return { label: model, value: sec, display: fmtSec(sec) };
       }),
       {
@@ -6092,7 +6117,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             headline: geminiCapBars[0]!.display,
             badge: `+${neon16kNum - neon4kNum} answers at 16k`,
             bars: geminiCapBars,
-            caption: "Raising Gemini 4 Neon from 4k to 16k eliminated reasoning exhaustion (14 schema failures -> 3 empty length replies).",
+            caption: `On multi-domain-combined, raising Gemini 4 Neon from 4,096 to 16,384 output tokens lifted strict accuracy from ${neon4kNum}/${neon4kDen} to ${neon16kNum}/${neon16kDen}; Gemini 4 Helium did not rerun at 16,384.`,
           },
         ],
       },
@@ -6172,10 +6197,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · 30 org questions, bidirectional verdicts",
             direction: "higher",
             maxValue: 100,
-            headline: grBm25Bars[0]!.display,
-            badge: grBm25Bars[0]!.label,
+            headline: rangePct(grBm25Bars),
             bars: grBm25Bars,
-            caption: "Each row uses its named judge model; bars show the mean across Comprehensiveness, Diversity, Empowerment and Directness.",
+            caption: "Each row uses a different judge model, so win rates are not ranked across models; bars show the mean across Comprehensiveness, Diversity, Empowerment and Directness.",
           },
           {
             id: "nl-graphrag-vs-local",
@@ -6183,10 +6207,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · 30 org questions, bidirectional verdicts",
             direction: "higher",
             maxValue: 100,
-            headline: grLocalBars[0]!.display,
-            badge: grLocalBars[0]!.label,
+            headline: rangePct(grLocalBars),
             bars: grLocalBars,
-            caption: "Local Ask answered 12/30 global questions for Terra and 15/30 for Opus 5.6; remaining replies were clarifications or refusals.",
+            caption: "Each row uses a different judge model and is not ranked across models. Local Ask answered 12/30 global questions for Terra and 15/30 for Opus 5.6; remaining replies were clarifications or refusals.",
           },
           {
             id: "nl-graphrag-vs-coarse",
@@ -6194,10 +6217,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · 46 fine vs 7 coarse communities",
             direction: "higher",
             maxValue: 100,
-            headline: grCoarseBars[0]!.display,
-            badge: grCoarseBars[0]!.label,
+            headline: rangePct(grCoarseBars),
             bars: grCoarseBars,
-            caption: "GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (0.308–0.575) spans 0.5.",
+            caption: "Each row uses a different judge model and is not ranked across models. GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (0.308–0.575) spans 0.5.",
           },
           {
             id: "nl-graphrag-latency",
@@ -6207,7 +6229,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             headline: grLatencyBars[0]!.display,
             badge: grLatencyBars[0]!.label,
             bars: grLatencyBars,
-            caption: "Gemini 4 Helium completed all 120 answers (23.4 s fine median) before judge Gemini 4 Neon returned empty completions.",
+            caption: "Median fine latency is comparable across models on wally. Gemini 4 Helium completed all 120 answers (23.4 s fine median) before judge Gemini 4 Neon returned empty completions.",
           },
           {
             id: "nl-graphrag-order",
@@ -6215,9 +6237,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · consistent verdicts across A/B swaps",
             direction: "higher",
             maxValue: 100,
-            headline: grOrderBars[0]!.display,
-            badge: grOrderBars[0]!.label,
+            headline: rangePct(grOrderBars),
             bars: grOrderBars,
+            caption: "Order agreement depends on each row's judge model and is not ranked across models.",
           },
           {
             id: "nl-graphrag-spend",
@@ -7226,8 +7248,8 @@ function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
     const baseRaw = cell(row, 1).trim();
     const afterRaw = cell(row, 2).trim();
     return {
-      base: isMissingCell(baseRaw) ? null : parseLeadingNumber(baseRaw),
-      after: parseLeadingNumber(afterRaw),
+      base: isMissingCell(baseRaw) ? null : parsePositivePlainDecimal(baseRaw, `web-ui-scale ${caseName} baseline`),
+      after: parsePositivePlainDecimal(afterRaw, `web-ui-scale ${caseName} after3`),
     };
   };
 
@@ -7270,16 +7292,16 @@ function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
     const arm = dsMatch[2]!;
     const bucket = wallyMetrics.get(ds)!;
     if (arm === "base") {
-      const fullM = /full1\s+(\d+(?:\.\d+)?)\s+200\s+VmHWM:=(\d+)/.exec(line);
+      const fullM = /full1\s+(\S+)\s+200\s+VmHWM:=(\S+)/.exec(line);
       if (fullM) {
-        bucket.fullMs.push(Number(fullM[1]) * 1000);
-        bucket.fullMiB.push(Number(fullM[2]) / 1024);
+        bucket.fullMs.push(parsePositivePlainDecimal(fullM[1]!, `web-ui-scale ${ds} full latency`) * 1000);
+        bucket.fullMiB.push(parsePositivePlainDecimal(fullM[2]!, `web-ui-scale ${ds} full VmHWM`) / 1024);
       }
     } else {
-      const headM = /head1\s+(\d+(?:\.\d+)?)\s+200\s+VmHWM:=(\d+)/.exec(line);
+      const headM = /head1\s+(\S+)\s+200\s+VmHWM:=(\S+)/.exec(line);
       if (headM) {
-        bucket.headMs.push(Number(headM[1]) * 1000);
-        bucket.headMiB.push(Number(headM[2]) / 1024);
+        bucket.headMs.push(parsePositivePlainDecimal(headM[1]!, `web-ui-scale ${ds} head latency`) * 1000);
+        bucket.headMiB.push(parsePositivePlainDecimal(headM[2]!, `web-ui-scale ${ds} head VmHWM`) / 1024);
       }
     }
   }
@@ -7318,14 +7340,14 @@ function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
             bars: sortBars(
               [
                 { label: "300k taxonomy (after3)", value: t300First.after, display: fmtMs(t300First.after), highlight: true },
-                { label: "1M taxonomy (after3)", value: t1mFirst.after, display: fmtMs(t1mFirst.after), highlight: true, note: "baseline n/a" },
+                { label: "1M taxonomy (after3)", value: t1mFirst.after, display: fmtMs(t1mFirst.after), highlight: true, note: "baseline unmeasured" },
                 { label: "ChEBI lite (after3)", value: chebiFirst.after, display: fmtMs(chebiFirst.after), highlight: true },
                 { label: "300k taxonomy (baseline)", value: t300First.base!, display: fmtMs(t300First.base!) },
                 { label: "ChEBI lite (baseline)", value: chebiFirst.base!, display: fmtMs(chebiFirst.base!) },
               ],
               "lower",
             ),
-            caption: `ChEBI lite cut ${fmtRatio(speedupRatio(chebiFirst.after, chebiFirst.base!, "lower"))} (${fmtMs(chebiFirst.base!)} → ${fmtMs(chebiFirst.after)}); baseline did not open 1M classes.`,
+            caption: `ChEBI lite cut ${fmtRatio(speedupRatio(chebiFirst.after, chebiFirst.base!, "lower"))} (${fmtMs(chebiFirst.base!)} → ${fmtMs(chebiFirst.after)}); baseline was unmeasured on 1M classes.`,
           },
           {
             id: "ui-open-heap",

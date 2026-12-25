@@ -22,9 +22,11 @@ import {
   invalidateBenchmarkCharts,
   logDotPositionPercent,
   parseLeadingNumber,
+  parsePositivePlainDecimal,
   parseRangeMidpoint,
   parseSizeMiB,
   parseTimeMs,
+  parseTimeUs,
   peerBadge,
   shortPeerName,
   speedupRatio,
@@ -579,6 +581,8 @@ describe("benchmark-charts extraction", () => {
     const capAudit = allNl.find((c) => c.id === "nl-packs-gemini-cap")!;
     assert.equal(capAudit.bars.find((b) => b.label === "Gemini 4 Neon (16,384 cap)")!.display, "26/36 (72.2%)");
     assert.equal(capAudit.bars.find((b) => b.label === "Gemini 4 Neon (4,096 cap)")!.display, "21/36 (58.3%)");
+    assert.match(capAudit.caption!, /21\/36 to 26\/36/);
+    assert.doesNotMatch(capAudit.caption!, /eliminated reasoning exhaustion/i);
 
     // Tab 2: Cost per correct & per-pack breakdowns
     const costPerCorrect = allNl.find((c) => c.id === "nl-packs-cost-per-correct")!;
@@ -594,12 +598,43 @@ describe("benchmark-charts extraction", () => {
     assert.equal(opusByPack.bars.find((b) => b.label === "agent-memory")!.display, "24/27 (88.9%)");
 
     // Tab 3: Dec 25 GraphRAG Multi-Model sweep
+    // Judge-dependent metrics keep criterion means, order agreement and judge notes,
+    // without winner highlighting or badges across different judges.
+    for (const id of [
+      "nl-graphrag-vs-bm25",
+      "nl-graphrag-vs-local",
+      "nl-graphrag-vs-coarse",
+      "nl-graphrag-order",
+    ]) {
+      const chart = allNl.find((c) => c.id === id)!;
+      assert.equal(chart.badge, undefined, `${id} must not award a cross-judge winner badge`);
+      assert.equal(
+        chart.bars.filter((b) => b.highlight).length,
+        0,
+        `${id} must not highlight a cross-judge winner`,
+      );
+      for (const bar of chart.bars) {
+        assert.match(bar.note!, /^judge:/);
+      }
+    }
+    const overviewGr = getBenchmarkCharts("benchmarks/index")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "overview-graphrag-bm25")!;
+    assert.equal(overviewGr.badge, undefined);
+    assert.equal(overviewGr.bars.filter((b) => b.highlight).length, 0);
+
     const grBm25 = allNl.find((c) => c.id === "nl-graphrag-vs-bm25")!;
     assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "Claude Opus 5.6")!.value - 95.25) < 0.01);
     assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.2 Sol")!.value - 89.5) < 0.01);
     assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.1 Terra")!.value - 87.75) < 0.01);
 
+    // Median fine latency IS comparable across rows and keeps winner highlighting & badge.
     const grLat = allNl.find((c) => c.id === "nl-graphrag-latency")!;
+    assert.equal(grLat.badge, "GPT-6.1 Terra");
+    assert.deepEqual(
+      grLat.bars.filter((b) => b.highlight).map((b) => b.label),
+      ["GPT-6.1 Terra"],
+    );
     assert.equal(grLat.bars.find((b) => b.label === "GPT-6.1 Terra")!.value, 13.7);
     assert.equal(grLat.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 17.5);
     assert.equal(grLat.bars.find((b) => b.label === "Gemini 4 Helium")!.value, 23.4);
@@ -646,6 +681,8 @@ describe("benchmark-charts extraction", () => {
     assert.equal(firstRow.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 415);
     assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (after3)")!.value, 902);
     assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (baseline)")!.value, 9892);
+    assert.match(firstRow.caption!, /baseline was unmeasured on 1M classes/);
+    assert.doesNotMatch(firstRow.caption!, /did not open/i);
 
     const scrollDom = allWebUi.find((c) => c.id === "ui-scroll-dom")!;
     assert.equal(scrollDom.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 2557);
@@ -669,6 +706,12 @@ describe("benchmark-charts extraction", () => {
     const geoComp = spatial.tabs![1]!.charts.find((c) => c.id === "geo-compliance-total")!;
     assert.equal(geoComp.bars.find((b) => b.label === "Sparkles")!.display, "187/206 (90.8%)");
     assert.equal(geoComp.bars.find((b) => b.label === "GeoSPARQL Fuseki 3.17")!.display, "177/206 (85.9%)");
+    assert.equal(geoComp.badge, "+10 vs GeoSPARQL Fuseki");
+
+    const overviewSpatial = getBenchmarkCharts("benchmarks/index")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "overview-spatial-knn")!;
+    assert.equal(overviewSpatial.badge, "68.0× speedup");
 
     const graph = getBenchmarkCharts("benchmarks/graph")!;
     const pathCharts = graph.tabs![0]!.charts;
@@ -686,11 +729,15 @@ describe("benchmark-charts extraction", () => {
     assert.equal(sp2b.tabs![0]!.charts.length, 8);
     assert.equal(sp2b.tabs![1]!.charts.length, 9);
     assert.equal(sp2b.tabs![2]!.charts.length, 4);
+    assert.match(sp2b.tabs![1]!.charts.find((c) => c.id === "sp2b-q12a")!.title, /article & proceedings author names/i);
+    assert.match(sp2b.tabs![1]!.charts.find((c) => c.id === "sp2b-q12b")!.title, /Erdős coauthor graph/i);
 
     const bsbm = getBenchmarkCharts("benchmarks/bsbm")!;
     assert.equal(bsbm.tabs![0]!.charts.length, 8);
     assert.equal(bsbm.tabs![1]!.charts.length, 10);
     assert.equal(bsbm.tabs![2]!.charts.length, 6);
+    assert.match(bsbm.tabs![0]!.charts.find((c) => c.id === "bsbm-bi-q5")!.title, /review counts by country/i);
+    assert.match(bsbm.tabs![0]!.charts.find((c) => c.id === "bsbm-bi-q7")!.title, /offer counts with country exclusions/i);
 
     const watdiv = getBenchmarkCharts("benchmarks/watdiv")!;
     assert.equal(watdiv.tabs![0]!.charts.length, 5);
@@ -698,9 +745,17 @@ describe("benchmark-charts extraction", () => {
 
     const owlDl = getBenchmarkCharts("benchmarks/owl-dl")!;
     assert.equal(owlDl.tabs![1]!.charts.length, 15);
+    const dlCoverage = owlDl.tabs![0]!.charts.find((c) => c.id === "dl-ore591-coverage")!;
+    assert.equal(dlCoverage.badge, "+8 Konclude · +132 HermiT");
 
     const owlRlQl = getBenchmarkCharts("benchmarks/owl-rl-ql")!;
     assert.equal(owlRlQl.tabs!.find((t) => t.label === "LUBM(100) Queries (14)")!.charts.length, 14);
+    const witnesses = owlRlQl.tabs!.flatMap((t) => t.charts).find((c) => c.id === "reas-witnesses")!;
+    assert.equal(witnesses.direction, "lower");
+    assert.match(witnesses.subtitle, /^Lower is better/i);
+    assert.equal(witnesses.bars[0]!.label, "Full run");
+    assert.equal(witnesses.bars[0]!.highlight, true);
+    assert.ok(witnesses.bars[0]!.value < witnesses.bars.at(-1)!.value);
 
     const bindings = getBenchmarkCharts("benchmarks/bindings")!;
     assert.equal(bindings.tabs![0]!.charts.length, 14);
@@ -723,9 +778,82 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(parseTimeMs("25.1 ms"), 25.1);
     assert.equal(parseTimeMs("5.63 s"), 5630);
     assert.equal(parseTimeMs("500 µs"), 0.5);
+    assert.equal(parseTimeUs("500 ns"), 0.5);
     assert.equal(parseSizeMiB("287 MiB"), 287);
     assert.equal(parseSizeMiB("1.5 GiB"), 1536);
     assert.equal(parseRangeMidpoint("63 to 66 MiB"), 64.5);
+  });
+
+  test("strictly validates positive plain-decimal latencies across parsers, GraphRAG, and web-ui-scale", () => {
+    assert.equal(parsePositivePlainDecimal("17.5 s"), 17.5);
+    assert.equal(parsePositivePlainDecimal("0.006 ms"), 0.006);
+    assert.equal(parsePositivePlainDecimal("6,117"), 6117);
+
+    for (const badZeroNeg of ["0", "0 s", "0.000 ms", "-1.2 ms", "−3.4 s"]) {
+      assert.throws(() => parsePositivePlainDecimal(badZeroNeg), /non-positive/i);
+      assert.throws(() => parseTimeMs(badZeroNeg), /non-positive/i);
+      assert.throws(() => parseTimeUs(badZeroNeg), /non-positive/i);
+    }
+    for (const badNonFinite of ["NaN", "NaN s", "Infinity", "Infinity ms", "-Infinity s"]) {
+      assert.throws(() => parsePositivePlainDecimal(badNonFinite), /non-finite/i);
+      assert.throws(() => parseTimeMs(badNonFinite), /non-finite/i);
+    }
+    for (const badSci of ["1e-3 s", "2.5E+2 ms", "1e3", "1.5e-03"]) {
+      assert.throws(() => parsePositivePlainDecimal(badSci), /scientific notation/i);
+      assert.throws(() => parseTimeMs(badSci), /scientific notation/i);
+    }
+
+    // End-to-end rejection on GraphRAG latency table & web-ui-scale run records.
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-latency-val-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      const copyDoc = (rel: string) => {
+        const dest = path.join(tmpDocs, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
+      };
+      const nlRel = "benchmarks/natural-language/RESULTS.md";
+      const uiTablesRel = "benchmarks/web-ui-scale/runs/2026-11-04-stanley-4ab93ecb-a199a8ae/tables.md";
+      const uiWallyRel = "benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt";
+      copyDoc(nlRel);
+      copyDoc(uiTablesRel);
+      copyDoc(uiWallyRel);
+
+      const nlPath = path.join(tmpDocs, nlRel);
+      const origNl = fs.readFileSync(nlPath, "utf8");
+      for (const [bad, pattern] of [
+        ["0 s", /non-positive/i],
+        ["1e-3 s", /scientific notation/i],
+        ["NaN s", /non-finite/i],
+      ] as const) {
+        fs.writeFileSync(nlPath, origNl.replace("| 17.5 s |", `| ${bad} |`));
+        invalidateBenchmarkCharts();
+        assert.throws(() => getBenchmarkCharts("benchmarks/natural-language", tmpDocs), pattern);
+      }
+      fs.writeFileSync(nlPath, origNl);
+
+      const uiTablesPath = path.join(tmpDocs, uiTablesRel);
+      const origTables = fs.readFileSync(uiTablesPath, "utf8");
+      fs.writeFileSync(uiTablesPath, origTables.replace("| 415 |", "| 1e-3 |"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /scientific notation/i);
+      fs.writeFileSync(uiTablesPath, origTables.replace("| 415 |", "| 0 |"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /non-positive/i);
+      fs.writeFileSync(uiTablesPath, origTables);
+
+      const uiWallyPath = path.join(tmpDocs, uiWallyRel);
+      const origWally = fs.readFileSync(uiWallyPath, "utf8");
+      fs.writeFileSync(uiWallyPath, origWally.replace(/full1\s+\d+(?:\.\d+)?\s+200/, "full1 1e-3 200"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /scientific notation/i);
+      fs.writeFileSync(uiWallyPath, origWally.replace(/head1\s+\d+(?:\.\d+)?\s+200/, "head1 0 200"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /non-positive/i);
+    } finally {
+      invalidateBenchmarkCharts();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   test("computes speedup ratios and linear/log bar widths safely", () => {
