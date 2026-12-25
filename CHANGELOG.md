@@ -4637,6 +4637,13 @@ The CLI contract now makes `--loc` conditional for both commands. The
 `queries` subcommands also retain `--loc` for local use and accept a server
 and dataset for remote use.
 
+Four reasoner functions of the Rust API return a `Result`, whose error means that the
+store could not be read. They are `Cache::witnesses`, `Cache::derivation`,
+`CompressedClosure::same_as` and `CompressedClosure::equiv_class`. Each used to answer as
+if the fact, the derivation or the equality were absent, and `Ok` holds the value it
+returned before. `GET /$/graphrag/{ds}` leaves `budget.usedToday` out when the token
+ledger cannot be read, and that answer and the review inbox can hold an `errors` array.
+
 A disabled full-text or spatial index can report `state` and `degradedIndexes`
 when its settings cannot be read. Both status responses keep `enabled` as the
 discriminator for generated clients.

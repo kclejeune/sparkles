@@ -11,6 +11,7 @@ use crate::graph::{Graph, Triple};
 use crate::incremental::tests::{compiled, limits};
 use crate::incremental::{Closure, Plans, revive_overdeleted};
 use crate::inputs::{Inputs, resolve_ids_controlled};
+use crate::maintain::recorded_derivation;
 use crate::terms::Terms;
 use crate::witness::Witnesses;
 use crate::{Extras, GraphRef, Profile, ReasonOptions, RunRules, infer_compressed};
@@ -261,4 +262,32 @@ fn the_witnesses_of_an_unreadable_fact_are_an_error() {
     };
     assert_eq!(report(&[]).unwrap().unwrap().witnesses.len(), 1);
     assert!(report(&["gspo", "spo", "pso", "pos"]).is_err());
+}
+
+/// The premise of a recorded derivation is looked up in the input graphs, so a derivation
+/// whose premise cannot be read is an error, and not a fact without a derivation.
+#[test]
+fn a_recorded_derivation_with_an_unreadable_premise_is_an_error() {
+    let derivation = |indexes: &[&str]| {
+        let data = "<urn:x> <urn:p> <urn:y> . <urn:r> <urn:p> <urn:y> .";
+        let (_dir, snap) = damaged(data, indexes);
+        let terms = Terms::new(snap.clone());
+        let rules = compiled("[r: (?x <urn:p> <urn:y>) -> (?x <urn:r> <urn:y>)]", &terms);
+        let mut g = graph(&snap);
+        // the derived fact and its record, as a run over the readable index leaves them
+        let derived: Triple = ["urn:x", "urn:r", "urn:y"].map(|i| id(&snap, i));
+        g.enable_records(rules.iter()).unwrap();
+        g.add_batch([derived]);
+        let row = g.position(&derived).unwrap();
+        g.record_instance(row, 0, &[derived[0]]).unwrap();
+        let c = Closure::new(g, terms).unwrap();
+        let node = NamedNode::new_unchecked;
+        let fact = oxrdf::Triple::new(node("urn:x"), node("urn:r"), node("urn:y"));
+        recorded_derivation(&c, 1, &fact)
+    };
+    let found = derivation(&[]).unwrap().expect("a recorded derivation");
+    assert_eq!(found.rule, "r");
+    assert_eq!(found.bindings, [iri("urn:x")]);
+    assert_eq!(found.premises.len(), 1);
+    assert!(derivation(&["gspo"]).is_err(), "the premise is unreadable");
 }

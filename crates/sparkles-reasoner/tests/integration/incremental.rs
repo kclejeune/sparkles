@@ -2366,7 +2366,7 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
         .unwrap()
         .commit
         .seq;
-    let proof = cache.derivation(&a).unwrap();
+    let proof = cache.derivation(&a).unwrap().unwrap();
     assert_eq!(proof.commit, since);
     assert_eq!(proof.rule, "first");
     assert_eq!(proof.bindings.len(), 2);
@@ -2374,6 +2374,7 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
     assert_eq!(
         cache
             .derivation(&t("ex:a", "ex:next", "ex:b"))
+            .unwrap()
             .unwrap()
             .premises,
         std::slice::from_ref(&a)
@@ -2388,12 +2389,13 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
     assert_eq!(rep.method, Method::Incremental);
     since = rep.receipt.unwrap().commit.seq;
     assert_eq!(
-        cache.derivation(&a).unwrap().premises,
+        cache.derivation(&a).unwrap().unwrap().premises,
         std::slice::from_ref(&premise)
     );
     assert_eq!(
         cache
             .derivation(&t("ex:c", "ex:result", "ex:d"))
+            .unwrap()
             .unwrap()
             .premises,
         [new]
@@ -2401,8 +2403,13 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
     change(&s, &[], &[premise]);
     let rep = run(&s, &rules, Some(since), Some(&cache));
     check(&s, &rules, &rep, "broken proof");
-    assert!(cache.derivation(&a).is_none());
-    assert!(cache.derivation(&t("ex:a", "ex:next", "ex:b")).is_none());
+    assert!(cache.derivation(&a).unwrap().is_none());
+    assert!(
+        cache
+            .derivation(&t("ex:a", "ex:next", "ex:b"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -2428,7 +2435,7 @@ fn closure_records_give_grounded_transitive_and_symmetric_paths() {
         } else {
             t("ex:a", "ex:p", "ex:d")
         };
-        let step = cache.derivation(&target).unwrap();
+        let step = cache.derivation(&target).unwrap().unwrap();
         assert_eq!(step.rule, "trans");
         assert_eq!(step.premises.len(), 2);
         let (commit, witness) = cache.why(&target, &Default::default()).unwrap().unwrap();
@@ -2441,7 +2448,11 @@ fn closure_records_give_grounded_transitive_and_symmetric_paths() {
         assert!(cache.why(&target, &limited).is_err());
         if symmetric {
             assert_eq!(
-                cache.derivation(&t("ex:b", "ex:p", "ex:a")).unwrap().rule,
+                cache
+                    .derivation(&t("ex:b", "ex:p", "ex:a"))
+                    .unwrap()
+                    .unwrap()
+                    .rule,
                 "reverse"
             );
             assert_eq!(
@@ -2479,11 +2490,14 @@ fn a_broken_record_uses_a_grounded_alternative_instead_of_a_cycle() {
         .unwrap()
         .commit
         .seq;
-    assert_eq!(cache.derivation(&target).unwrap().rule, "first");
+    assert_eq!(cache.derivation(&target).unwrap().unwrap().rule, "first");
     change(&s, &[], &[t("ex:a", "ex:p", "ex:b")]);
     let r = run(&s, &rules, Some(since), Some(&cache));
     check(&s, &rules, &r, "surviving alternate");
-    assert_eq!(cache.derivation(&target).unwrap().rule, "alternative");
+    assert_eq!(
+        cache.derivation(&target).unwrap().unwrap().rule,
+        "alternative"
+    );
     assert_eq!(
         cache
             .why(&target, &Default::default())
@@ -2501,7 +2515,7 @@ fn a_broken_record_uses_a_grounded_alternative_instead_of_a_cycle() {
         Some(&cache),
     );
     check(&s, &rules, &r, "ungrounded cycle");
-    assert!(cache.derivation(&target).is_none());
+    assert!(cache.derivation(&target).unwrap().is_none());
 }
 
 #[test]
@@ -2537,11 +2551,17 @@ fn operator_survivor_replaces_the_deleted_diamond_route() {
     let target = t("ex:a", "ex:p", "ex:d");
     let proof = |c: &Cache| {
         c.derivation(&target)
+            .unwrap()
             .map(|d| (d.rule, d.bindings, d.premises))
     };
     let witnesses = |c: &Cache| c.witnesses(&target).unwrap().map(|w| w.annotation);
     for remaining in [true, false] {
-        let edge = cache.derivation(&target).unwrap().premises.remove(0);
+        let edge = cache
+            .derivation(&target)
+            .unwrap()
+            .unwrap()
+            .premises
+            .remove(0);
         change(&s, &[], &[edge]);
         let report = build(&s, &cache, Some(since));
         assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
@@ -2571,7 +2591,13 @@ fn operator_survivor_expires_when_ambiguous_literals_disable_equivalence() {
     // The middle node's self-loop survives the loss of its recorded route.
     let b = t("ex:b", "ex:p", "ex:b");
     let mut edges = [t("ex:a", "ex:p", "ex:b"), t("ex:b", "ex:p", "ex:c")];
-    if cache.derivation(&b).unwrap().premises.contains(&edges[1]) {
+    if cache
+        .derivation(&b)
+        .unwrap()
+        .unwrap()
+        .premises
+        .contains(&edges[1])
+    {
         edges.reverse();
     }
     change(&s, &[], &edges[..1]);

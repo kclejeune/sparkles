@@ -120,6 +120,53 @@ pub struct FactDerivation {
     pub premises: Vec<oxrdf::Triple>,
 }
 
+/// The derivation of `t` that the records of `c`, the closure of `commit`, hold (see
+/// [`Cache::derivation`]).
+pub(crate) fn recorded_derivation(
+    c: &Closure,
+    commit: u64,
+    t: &oxrdf::Triple,
+) -> anyhow::Result<Option<FactDerivation>> {
+    let id = |term: &Term| c.terms.lookup_id(term);
+    let (Some(s), Some(p), Some(o)) = (
+        id(&t.subject.clone().into()),
+        id(&t.predicate.clone().into()),
+        id(&t.object),
+    ) else {
+        return Ok(None);
+    };
+    let fact = [s, p, o];
+    if c.graph.position(&fact).is_none_or(|row| c.flagged(row)) {
+        return Ok(None);
+    }
+    let Some((schema, bindings)) = c.graph.live_record(&fact)? else {
+        return Ok(None);
+    };
+    let premise = |[s, p, o]: Triple| {
+        let subject = match c.terms.term(s)? {
+            Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+            Term::BlankNode(n) => oxrdf::NamedOrBlankNode::BlankNode(n),
+            _ => return None,
+        };
+        let Term::NamedNode(predicate) = c.terms.term(p)? else {
+            return None;
+        };
+        Some(oxrdf::Triple::new(subject, predicate, c.terms.term(o)?))
+    };
+    let premises: Option<Vec<_>> = crate::tier::records::premises(schema, bindings)
+        .map(premise)
+        .collect();
+    let values: Option<Vec<_>> = bindings.iter().map(|&v| c.terms.term(v)).collect();
+    Ok(premises
+        .zip(values)
+        .map(|(premises, bindings)| FactDerivation {
+            commit,
+            rule: schema.name.to_string(),
+            bindings,
+            premises,
+        }))
+}
+
 impl Default for Cache {
     fn default() -> Cache {
         Cache::new(DEFAULT_CACHE_TRIPLES)
@@ -269,44 +316,15 @@ impl Cache {
     }
 
     /// Read a recorded derivation without searching. Returns `None` for
-    /// explicit facts, missing records and non-RDF premises. Like `witnesses`,
+    /// explicit facts, missing records and non-RDF premises, and an error when
+    /// a premise cannot be looked up in the store. Like `witnesses`,
     /// this requires access to the whole cached input, including its schema.
-    pub fn derivation(&self, t: &oxrdf::Triple) -> Option<FactDerivation> {
+    pub fn derivation(&self, t: &oxrdf::Triple) -> anyhow::Result<Option<FactDerivation>> {
         let slot = self.kept.lock();
-        let k = slot.kept.as_ref()?;
-        let c = &k.closure;
-        let id = |term: &Term| c.terms.lookup_id(term);
-        let fact = [
-            id(&t.subject.clone().into())?,
-            id(&t.predicate.clone().into())?,
-            id(&t.object)?,
-        ];
-        if c.flagged(c.graph.position(&fact)?) {
-            return None;
+        match slot.kept.as_ref() {
+            Some(k) => recorded_derivation(&k.closure, k.commit, t),
+            None => Ok(None),
         }
-        let (schema, bindings) = c.graph.live_record(&fact).ok()??;
-        let premises = crate::tier::records::premises(schema, bindings)
-            .map(|[s, p, o]| {
-                let subject = match c.terms.term(s)? {
-                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                    Term::BlankNode(n) => oxrdf::NamedOrBlankNode::BlankNode(n),
-                    _ => return None,
-                };
-                let Term::NamedNode(predicate) = c.terms.term(p)? else {
-                    return None;
-                };
-                Some(oxrdf::Triple::new(subject, predicate, c.terms.term(o)?))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(FactDerivation {
-            commit: k.commit,
-            rule: schema.name.to_string(),
-            bindings: bindings
-                .iter()
-                .map(|&v| c.terms.term(v))
-                .collect::<Option<_>>()?,
-            premises,
-        })
     }
 
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
