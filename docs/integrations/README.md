@@ -4,7 +4,11 @@ description: Embedding Sparkles in Rust, Python, JVM and Node.js applications, t
 
 # Libraries and integrations
 
-Embed a binding when your process owns the dataset directory; use an HTTP client when `sparkles serve` holds the lock.
+Choose an embedded binding when one application process owns the dataset directory, and an
+HTTP client when `sparkles serve` holds the lock. Core support is complete across Rust,
+Python, JVM and Node.js bindings plus Rust and TypeScript HTTP clients, all built from
+source. Transaction boundaries, admin coverage and Jena fallback vary by binding, and
+browser WebAssembly is not supported.
 
 ```mermaid
 flowchart TD
@@ -12,46 +16,80 @@ flowchart TD
     tools["MCP host"] -->|"Streamable HTTP"| server
     server -->|"In process"| engine["Rust engine"]
     app["Embedded app"] -->|"In process"| engine
-    engine --> store["Dataset & lock"]
+    engine --> store["Dataset and sparkles.lock"]
 ```
 
-When `sparkles serve` owns `books`, clients [query it over HTTP](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) and MCP hosts connect to `/$/mcp` via `--mcp` ([USAGE.md](../USAGE.md#over-http)). A standalone `sparkles mcp --loc` process opens the store directly over stdio ([USAGE.md](../USAGE.md#mcp-server-llm-agents)).
+Once a server owns `books`, HTTP clients query it over the network
+([getting started](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui)) and MCP
+hosts connect over Streamable HTTP when MCP is enabled ([over HTTP](../USAGE.md#over-http)).
+A standalone stdio MCP process opens the store directly
+([MCP server](../USAGE.md#mcp-server-llm-agents)).
 
 ## Libraries and bindings
 
-Sparkles ships embedded Rust, Python, JVM, and Node.js bindings plus Rust and TypeScript HTTP clients ([capability matrix](../CAPABILITIES.md#capability-status), [library boundaries](../ARCHITECTURE.md#library-boundaries-and-entry-points)).
+Sparkles separates in-process bindings from remote HTTP clients
+([library boundaries](../ARCHITECTURE.md#library-boundaries-and-entry-points),
+[API reference](../reference/bindings.md)).
 
 ### Language APIs
 
 | Caller | Embedded library | HTTP client |
 |---|---|---|
-| Rust | [`sparkles`](../USAGE.md#embedding-the-library): `Dataset` / `Catalog` | [`sparkles-client`](../USAGE.md#rust-client): Tokio & blocking |
-| Python | [`sparkles`](../USAGE.md#python): CPython 3.10+ abi3 (sync, `sparkles.aio`, rdflib) | Any SPARQL client |
-| Java / Kotlin | [`sparkles-jena`](../USAGE.md#jvm-apache-jena): Jena `DatasetGraph`, Java 17+ (`sparkles-ffi`, UniFFI/JNA) | Jena remote client |
-| JS / TS | [`@sparkles-rdf/engine`](../USAGE.md#javascript-and-typescript): Node-API, Node 22.12+ (RDF/JS, Comunica) | [`@sparkles-rdf/client`](../../js/client/README.md): Fetch + Web Streams |
+| Rust | [`sparkles`](../USAGE.md#embedding-the-library): `Dataset`, `Catalog` | [`sparkles-client`](../USAGE.md#rust-client): Tokio and blocking |
+| Python | [`sparkles`](../USAGE.md#python): CPython 3.10+ abi3, `sparkles.aio`, rdflib | Any SPARQL client |
+| Java / Kotlin | [`sparkles-jena`](../USAGE.md#jvm-apache-jena): Jena `DatasetGraph`, Java 17+ | Jena remote client |
+| JS / TS | [`@sparkles-rdf/engine`](../USAGE.md#javascript-and-typescript): Node-API, Node 22.12+ | [`@sparkles-rdf/client`](../../js/client/README.md): Fetch and Streams |
 
-Python releases the GIL during engine calls, Node.js streams rows lazily, and the JVM binding falls back to ARQ for Java-only functions. The Rust and TypeScript HTTP clients work with standard SPARQL and Graph Store endpoints and add typed Sparkles admin calls, with `sparkles-client` honoring cancellation, deadlines, and `Retry-After` without retrying uncertain writes.
+Python releases the GIL during engine calls, Node.js streams rows lazily, and the JVM
+binding falls back to ARQ for Java-only functions. Both HTTP clients support standard
+SPARQL and Graph Store endpoints plus typed Sparkles admin calls. The Rust client honors
+cancellation, deadlines and `Retry-After` without retrying uncertain writes.
 
 The CLI and Rust client share [streaming writes](../USAGE.md#graph-store-uploads-and-the-admin-api).
-Each request carries one RDF document, one multipart upload or one RDF Patch
-transaction. A reader or term stream makes the request single-use unless
-the caller sets a replay staging budget.
+Each request carries one RDF document, one multipart upload or one RDF Patch transaction.
+Readers and term streams are single-use unless a replay staging budget is configured.
 
 ### Shared cross-binding capabilities
 
-- Batch membership tests quads against one snapshot in order via `contains_all` in Rust and Python, `containsAll` on the JVM, and `hasAll` in Node.js ([USAGE.md](../USAGE.md#python)).
-- Python and Node.js accept an `at` selector on `dataset.algorithms.stats`. Python `tx.algorithm_stats`, Node.js `tx.algorithmStats` and JVM transaction statistics include uncommitted changes and share the same native snapshot implementation.
-- [Async Python (`sparkles.aio`)](../USAGE.md#async-datasets-and-cursors) exposes all 26 `Dataset` handles, `TxnWorker`-backed transactions, bulk loads, patches, clones, and backups on a dataset worker. [Release builds](../DEVELOPMENT.md#releases) package x64 and arm64 libraries for Linux, macOS and Windows. Python and Node.js also target Alpine Linux.
-- Python (`run_mapping`, `mappings.run`), Rust (`run_mapping_with`, `StoredMappings::run`), JVM (`mappings()`), and Node.js (`mappings`) run R2RML, RML, and YARRRML mappings with cancellation and deadlines, keeping SQLite and Parquet sources off by default.
-- Python (`Dataset.ontology`), Node.js (`dataset.ontology`), and JVM (`DatasetGraphSparkles.ontology()`) expose `/$/ontology` JSON ([API.md](../API.md#ontology)) through frozen hashable Python `Axiom` objects, commit-pinned Node.js pages, and transactional JVM `SparklesOnt.model` (`OntModel`). Native Rust, Python, Node.js, and JVM bindings all expose kept-classification selectors ([OWL 2](../reasoning/owl-classification.md#owl-2-ontologies)).
-- Embedded agent memory runs through transport-free `sparkles::agent_memory::AgentMemory` in the `sparkles` crate so Python and Node.js bindings do not depend on `sparkles-mcp`, and all bindings map engine errors through canonical `sparkles::error_class::ErrorCategory`.
-- Python, Node.js, and JVM expose `.evidence` handles for settings, holds, resolution, proposals, reviews, withdrawals, states, identities, [validity projections](../ai/graphrag-and-ingestion.md#valid-time-profile), and dependents ([spec](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)). Calls default to `urn:x-sparkles:principal:local`, single-dataset scope, optional `at` history, open-transaction guards, and typed refusal codes such as `profile-managed-graph`.
+- **Batch membership:** `contains_all` (Rust, Python), `containsAll` (JVM) and `hasAll`
+  (Node.js) test quads against one snapshot in order ([Python](../USAGE.md#python)).
+- **Algorithm statistics:** Python and Node.js accept an `at` selector on snapshot stats;
+  Python, Node.js and JVM transaction handles include uncommitted writes via the same
+  native snapshot path.
+- **Async Python and platforms:** [`sparkles.aio`](../USAGE.md#async-datasets-and-cursors)
+  covers all 26 `Dataset` handles, `TxnWorker` transactions, bulk loads, patches, clones
+  and backups. [Release builds](../DEVELOPMENT.md#releases) target x64 and arm64 on Linux,
+  macOS and Windows, plus Alpine for Python and Node.js.
+- **Mappings:** Rust, Python, JVM and Node.js execute R2RML, RML and YARRRML mappings with
+  cancellation and deadlines; SQLite and Parquet sources stay off by default.
+- **Ontology and classification:** Python, Node.js and JVM expose ontology JSON
+  ([API.md](../API.md#ontology)) as frozen `Axiom` objects, commit-pinned pages and
+  transactional `OntModel` views. All four native bindings expose kept-classification
+  selectors ([OWL 2](../reasoning/owl-classification.md#owl-2-ontologies)).
+- **Agent memory and errors:** Embedded agent memory runs through transport-free
+  `AgentMemory` in the `sparkles` crate so Python and Node.js avoid depending on
+  `sparkles-mcp`. Every binding maps errors through `ErrorCategory`.
+- **Evidence handles:** Python, Node.js and JVM expose `.evidence` for settings, holds,
+  resolution, proposals, reviews, withdrawals, states, identities,
+  [validity projections](../ai/graphrag-and-ingestion.md#valid-time-profile) and
+  dependents ([evidence spec](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)).
+  Calls default to local single-dataset scope with optional `at` history, open-transaction
+  guards and typed refusal codes such as `profile-managed-graph`.
 
 ### Runtime ownership, locking, and recovery
 
-- Persistent stores and `BranchSet` hold `sparkles.lock` until all handles drop, while in-memory branches take no lock. Shutdown flushes embeddings and unwinds panicking callbacks, and deletes, renames, and swaps require exclusive ownership (`Catalog::defer` queues post-disposal callbacks).
-- Managed deletes recover via `delete.json` ([interrupted deletes](../operations/README.md#interrupted-dataset-deletes)), and `Catalog::open` isolates damaged datasets ([API.md](../API.md#startup)). Native libraries and JVM JARs must match versions ([policy](../DEVELOPMENT.md#api-compatibility)).
+- **Exclusive lock:** Persistent stores and `BranchSet` hold `sparkles.lock` until all
+  handles drop; in-memory branches take no lock. Shutdown flushes embeddings and unwinds
+  panicking callbacks. Deletes, renames and swaps require exclusive ownership
+  (`Catalog::defer` queues post-disposal callbacks).
+- **Recovery and versions:** Managed deletes reconcile via `delete.json`
+  ([interrupted deletes](../operations/README.md#interrupted-dataset-deletes)), and catalog
+  open isolates damaged datasets ([startup](../API.md#startup)). Native libraries and JVM
+  JARs must match versions ([compatibility](../DEVELOPMENT.md#api-compatibility)).
 
 ## Configuration and usage
 
-See [Rust](../USAGE.md#embedding-the-library), [Python](../USAGE.md#python), [JVM](../USAGE.md#jvm-apache-jena), [Node.js](../USAGE.md#javascript-and-typescript), [Rust client](../USAGE.md#rust-client), and [ENVIRONMENT.md](../ENVIRONMENT.md#bindings-web-ui-and-memory-import-adapters).
+See [Rust](../USAGE.md#embedding-the-library), [Python](../USAGE.md#python),
+[JVM](../USAGE.md#jvm-apache-jena), [Node.js](../USAGE.md#javascript-and-typescript),
+[Rust client](../USAGE.md#rust-client) and
+[ENVIRONMENT.md](../ENVIRONMENT.md#bindings-web-ui-and-memory-import-adapters).

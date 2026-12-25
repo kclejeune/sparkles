@@ -4,26 +4,28 @@ description: Packaging, layered configuration, notifications, memory pools and q
 
 # Deployment and operations
 
-Sparkles runs as one server process that owns its data directory. Check [readiness](#startup-and-shutdown)
-before routing traffic to it, and [test a restore](#test-a-restore) before relying on a backup or
-upgrading. The on-disk format can change without a migration path, so keep the source data, the steps
-that regenerate it and a build that can read the current files. For step-by-step setup and
-operations workflows, start from the [Deploy guides](../deploy/README.md).
+Sparkles runs as one process that owns its data directory. Verify [readiness](#startup-and-shutdown)
+before routing traffic and [test a restore](#test-a-restore) before relying on backups or
+upgrading. On-disk formats can change without a migration path, so retain source data,
+rebuild steps and the writer build. Settings and declared prefixes are complete; backups
+and operations are partial, with optional encryption and asynchronous single-dataset
+`main`-branch replicas that require manual promotion. Step-by-step setup starts in the
+[Deploy guides](../deploy/README.md).
 
 | Task | Section |
 |---|---|
-| Choose how to run the server | [Deployment](#deployment) |
-| Decide when it can take traffic | [Startup and shutdown](#startup-and-shutdown) |
-| Find out why a request returned `503` or `507` | [Memory and resource limits](#memory-and-resource-limits) |
-| Capture and restore data | [Backups](#backups), [Test a restore](#test-a-restore) and [Recovery limits](#recovery-limits) |
-| Follow a primary or fail over to a replica | [Replication](#replication) |
+| Choose packaging | [Deployment](#deployment) |
+| Check traffic readiness | [Startup and shutdown](#startup-and-shutdown) |
+| Diagnose `503` or `507` | [Memory and resource limits](#memory-and-resource-limits) |
+| Back up and restore | [Backups](#backups), [Test a restore](#test-a-restore), [Recovery limits](#recovery-limits) |
+| Follow or promote a replica | [Replication](#replication) |
 | Move to a new build | [Upgrades and on-disk formats](#upgrades-and-on-disk-formats) |
 
 ```mermaid
 flowchart TD
     primary["Primary server"]
-    primary -->|"incremental backups"| backups["Backup repository on disk or S3 (optional encryption)"]
-    primary -->|"commit stream, by grant or mutual TLS"| replicas["Read replicas"]
+    primary -->|"incremental backups"| backups["Backup repo (disk or S3, optional encryption)"]
+    primary -->|"commit stream (grant or mTLS)"| replicas["Read replicas"]
     primary -->|"metrics, traces, logs"| obs["Prometheus and OpenTelemetry"]
     primary -->|"webhooks, ntfy, email"| notify["Notifications"]
 ```
@@ -32,169 +34,167 @@ flowchart TD
 
 ### Deployment
 
-- [NixOS](../USAGE.md#deploying-on-nixos) configures `services.sparkles` under systemd, and [Home Manager](../USAGE.md#home-manager) configures `programs.sparkles` for the CLI and agent hooks.
-- [Server distributions](../DEVELOPMENT.md#server-artifact-candidates) include the CLI, embedded UI, man pages, completions, OpenAPI and license notices. Signed release files carry a separate Sigstore bundle.
-- [Docker and Compose](../USAGE.md#docker) ship an unprivileged server and UI image, with Compose binding loopback by default.
-- [Kubernetes Helm](../USAGE.md#kubernetes-helm) deploys a single-replica StatefulSet once the image and authentication configuration are supplied.
-- [Source builds](../DEVELOPMENT.md#building-from-source) compile the single binary with the required Cargo features.
+- [NixOS](../USAGE.md#deploying-on-nixos) configures `services.sparkles` under systemd; [Home Manager](../USAGE.md#home-manager) configures `programs.sparkles` for CLI and agent hooks.
+- [Server distributions](../DEVELOPMENT.md#server-artifact-candidates) ship the CLI, embedded UI, man pages, completions, OpenAPI, license notices and Sigstore bundles.
+- [Docker and Compose](../USAGE.md#docker) run an unprivileged image bound to loopback by default.
+- [Kubernetes Helm](../USAGE.md#kubernetes-helm) deploys a single-replica StatefulSet once image and auth values are supplied.
+- [Source builds](../DEVELOPMENT.md#building-from-source) compile the single binary with selected Cargo features.
 
 ### Startup and shutdown
 
-`/$/ping` answers as soon as the process listens, so use it for liveness. `/$/ready` answers `200`
-once the server is ready for traffic, so use it for routing. On a server with authentication,
-asking about one dataset needs access to it.
+`/$/ping` responds as soon as the listener binds (liveness); `/$/ready` returns `200` once
+traffic can route (readiness). Authenticated servers require dataset access to query
+`/$/ready/{ds}`.
 
 ```sh
 curl -sS 'http://127.0.0.1:3030/$/ping'
 curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 ```
 
-- **HTTP `200`:** the server is ready, and `books` is open or idle. An idle dataset opens on its first request.
-- **HTTP `503`:** the server or `books` is not ready. The body reports the server `status` and the dataset `state`.
-- **HTTP `404`:** the dataset is unknown, or the caller has no grant on it.
+- **HTTP `200`:** ready; `books` is open or idle (opens on first request).
+- **HTTP `503`:** server or `books` is not ready; body gives `status` and `state`.
+- **HTTP `404`:** dataset is unknown or caller lacks a grant.
 
-A `503` can have a cause outside `books`. The server is not ready while startup is incomplete, during
-shutdown, or when any dataset failed to open. `books` itself is not ready while it is opening, after it
-failed to open, or while it is a replica that is paused, has not reached its primary or exceeds its lag limit.
-`/$/ready` without a name checks every dataset and replica.
+A server-wide `503` occurs during startup, shutdown, or after any dataset fails to open.
+Dataset `503` occurs while opening, after open failure, or when a replica is paused,
+unconnected or past lag limit.
 
-A dataset that fails to open does not stop the others from serving requests. It only makes the
-server report that it is not ready. `--ready-ignore-failed` removes that effect, although the failed
-dataset still answers `503` on its own readiness route. `--require-all-datasets` stops startup instead
-when any dataset fails.
+A failed dataset still leaves other datasets serving traffic. To ignore failed datasets
+in server-wide readiness while keeping their own routes at `503`, pass
+`--ready-ignore-failed`. To abort startup when any dataset fails instead, pass
+`--require-all-datasets`.
 
-To shut down, drain traffic, send SIGTERM or SIGINT and wait for the process to exit. After
-`--shutdown-grace` seconds the server cancels requests still in flight, although a write that is
-already committing may finish. Check the commit history before retrying an interrupted write. The API
-guide has the full [startup](../API.md#startup) and [shutdown](../API.md#shutdown) rules.
+During startup, [readiness](../API.md#startup) reports scanned write-ahead log bytes per
+dataset. Datasets with an unavailable full-text, vector or spatial index report `degraded`
+and continue serving RDF; check `degradedIndexes` as server admin before routing index
+queries.
 
-During startup, [readiness](../API.md#startup) reports how many bytes of the
-write-ahead log each dataset has scanned. A dataset with an unavailable full-text,
-vector or spatial index reports `degraded` and continues serving RDF. Check
-`degradedIndexes` with server administrator access for the reason before routing
-requests that depend on those indexes.
+To shut down, drain traffic, send SIGTERM or SIGINT and wait for exit. After
+`--shutdown-grace` seconds, in-flight requests cancel, though committing writes may still
+finish. Inspect commit history before retrying interrupted writes. See
+[startup](../API.md#startup) and [shutdown](../API.md#shutdown).
 
 ### Settings and notifications
 
-`serve --settings FILE` sets defaults for every dataset and can lock them against dataset edits.
-Read a dataset's [settings](../API.md#settings) at `/$/settings/{ds}/{kind}` and change them with
-`If-Match`. A data load cannot overwrite [declared prefixes](../USAGE.md#declared-prefixes).
-
-Global model providers and budgets are managed through the CLI or Server Models UI.
+Locked server-wide defaults load from a settings file; dataset [settings](../API.md#settings)
+update at `/$/settings/{ds}/{kind}` with `If-Match`. Declared prefixes supply completion
+across CLI, language server and web UI, and data loads cannot overwrite them
+([declared prefixes](../USAGE.md#declared-prefixes)).
 
 ```sh
 sparkles settings --global show
 ```
 
-Secrets entered at runtime are sealed with a key from `--secrets-key`, a systemd credential or the
-data directory. Keep an independent copy of that key, for these reasons:
+Runtime secrets seal under a key from `--secrets-key`, a systemd credential or the data
+directory. Keep an independent copy of that key:
 
-- The server does not start when sealed secrets exist and the key is missing.
-- A dataset backup contains neither the sealed secrets nor the key.
-- A whole-server backup contains the sealed secrets but not the key.
+- Startup fails when sealed secrets exist without the key.
+- Dataset backups omit both sealed secrets and the key.
+- Whole-server backups include sealed secrets without the key.
 
-Sealing does not cover RDF or log files, which rely on the host's disk encryption.
+Sealing does not cover RDF or log files, which rely on disk encryption.
 
-[Notifications](../USAGE.md#sending-notifications) report backup and garbage collection failures, stale
-reviews and exhausted token budgets. Webhook, ntfy and email channels each have
-[their own retry queue](../API.md#notifications). [Watches](../API.md#watches) send email digests of changes
-to an entity or subtree to verified addresses.
+[Notifications](../USAGE.md#sending-notifications) report backup and GC failures, stale
+reviews and exhausted token budgets through webhook, ntfy and email
+[retry queues](../API.md#notifications). [Watches](../API.md#watches) email digests of
+entity or subtree changes to verified addresses.
 
 ### Memory and resource limits
 
-Run a dry run with `serve` to print the [limits](../USAGE.md#deployment-limits) a configuration
-produces. On a running server, `/$/server/memory` reports the startup estimate and current
-headroom, while Prometheus tracks query pool usage.
-[Memory profiles](../USAGE.md#memory-and-caches) set the defaults for each cache and budget. They do not
-cap the total resident memory of the process. See [sizing and scale](../deploy/sizing.md) for
-published benchmark profiles.
+Dry-run `serve` to print computed [limits](../USAGE.md#deployment-limits). On a live
+server, `/$/server/memory` reports startup estimates and headroom, while Prometheus tracks
+query pool use. [Memory profiles](../USAGE.md#memory-and-caches) set cache and budget
+defaults without capping total RSS. See [sizing and scale](../deploy/sizing.md) for
+measured profiles.
+
+```mermaid
+flowchart TD
+    ram["Available RAM or cgroup cap"] --> caches["Block, result, history, and derived caches"]
+    ram --> pool["Shared query and update pool"]
+    pool --> overflow{"Exceeds query budget?"}
+    overflow -->|"yes"| spill["Encrypted or plain disk spill (or 507)"]
+    overflow -->|"no"| exec["In-memory execution"]
+```
 
 | Symptom | Check |
 |---|---|
-| `503` with `Retry-After` after a wait | The [query pool](../API.md#query-memory-pool) is full. Check its size and `--query-admission-wait`. |
-| `503 write-backpressure` | The write feed is full, or an update overlaps one in progress. Wait for `Retry-After`, then resend the same observation. |
-| `507` on a query | The body names the exhausted [budget](../API.md#budgets), such as rows, response bytes, memory or spill. |
-| `507` on a write | Check free disk space and the [storage quota](../API.md#storage-quotas) with `sparkles quota`. |
+| `503` with `Retry-After` after wait | [Query pool](../API.md#query-memory-pool) full; inspect size and admission wait. |
+| `503 write-backpressure` | Write feed full or overlapping update; wait for `Retry-After`, then resend. |
+| `507` on a query | Body names exhausted [budget](../API.md#budgets): rows, response bytes, memory or spill. |
+| `507` on a write | Free disk space and [storage quota](../API.md#storage-quotas) via `sparkles quota`. |
 
-A query that outgrows its memory budget can write temporary files. Spill mode encrypts
-temporary spill files on disk with keys kept only in memory, or disables disk spill
-completely to keep query data off disk. Location and size limits are set through the
-[memory and caches](../USAGE.md#memory-and-caches) server flags.
+Spill mode encrypts temporary files with in-memory keys or disables spill entirely
+([memory and caches](../USAGE.md#memory-and-caches)). Spill files, staged uploads, local
+backups, restores and storage writes share per-filesystem disk reservations, keeping room
+for active writes and the highest free-space reserve. Other processes still consume disk
+outside those reservations.
 
-Spill files, staged uploads, local backups, restores and storage writes in one process share
-disk reservations per filesystem. A new reservation must leave room for the writes already
-running and for the highest free-space reserve in use. Other processes can still take the
-space, and dataset quotas and per-query spill limits apply separately.
+Uploads, tabular conversions and N-Quads backups reserve 64 MiB at a time (or more for
+larger writes). Bulk loads reserve compressed batches and blank-node spills upfront,
+including temporary storage for in-memory datasets, subtracting output already on disk
+when space is tight.
 
-Uploads, tabular conversions and N-Quads backups reserve 64 MiB at a time, or more for a larger
-single write. A bulk load reserves space for its compressed batches and blank-node spills before
-writing them, including on temporary storage for in-memory datasets. When space is tight, the
-check subtracts output already on disk from the estimated peak.
-
-Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity` through
-`DatasetOptions::pool`. The retained allowance covers cache entries and index generations
-separately from query work, while an explicit `MemoryOptions::pool_bytes` selects a
-separate work pool for the catalog. In Rust, `ServiceCache::get` returns a shared handle
-that dereferences to rows; a full cache hit keeps its reservation through eviction until
-the last reader releases it.
+Embedded datasets and catalogs share `QueryPool::with_retained_capacity` via
+`DatasetOptions::pool`, separating retained caches and generations from query work
+(explicit `MemoryOptions::pool_bytes` assigns a separate catalog work pool).
+`ServiceCache::get` returns a shared handle that retains its reservation through eviction
+until the last reader drops.
 
 ### Observability
 
-Every response carries an `X-Request-Id` that also appears in the access log. Administrative actions
-are logged under `sparkles::audit`.
+Every response carries `X-Request-Id` matching the access log. Administrative actions log
+under `sparkles::audit`.
 
-- `/$/metrics` serves Prometheus metrics. `--metrics-addr` adds a separate listener, and
-  `--metrics-fuseki-names` adds Fuseki's metric names for existing dashboards.
-- The `otel` feature exports [OpenTelemetry](../ENVIRONMENT.md#logging-and-opentelemetry) traces, metrics and
-  logs, and passes the trace context to outbound `SERVICE` and `LOAD` requests.
+- `/$/metrics` serves Prometheus metrics; `--metrics-addr` isolates the listener and
+  `--metrics-fuseki-names` adds Fuseki metric names.
+- The `otel` feature exports [OpenTelemetry](../ENVIRONMENT.md#logging-and-opentelemetry)
+  traces, metrics and logs, propagating trace context to outbound `SERVICE` and `LOAD`.
 
 ### Backups
 
-A backup repository on local disk or S3 holds deduplicated backups, each pinned to a commit. A backup
-consists of a manifest and the blobs it names, and the manifest alone cannot restore it.
-[Repository encryption](../USAGE.md#encrypted-repositories) is optional. When it is on, keep an
-independent recovery key and test it.
+Local or S3 repositories store deduplicated, commit-pinned backups pairing a manifest with
+referenced blobs; manifests alone cannot restore.
+[Repository encryption](../USAGE.md#encrypted-repositories) is optional and requires an
+independent recovery key.
 
 | Task | Command or route |
 |---|---|
-| Back up one dataset on a running server | Use **Backups** in the UI, or `POST /$/backups/{ds}` with repository JSON. The route returns `202` and a [task](../API.md#backup-routes). |
-| Back up several datasets or the whole server | `POST /$/repositories/{repo}/backups` and `POST /$/server/backups` publish one atomic [run](../API.md#backup-runs). |
-| Back up a stopped database | Use [`sparkles backup create`](../USAGE.md#backup-repositories). `--server URL` sends the same command to a running server. |
-| Copy verified backups to another repository | Use `sparkles repo copy` or `POST /$/repositories/{repo}/copy`. |
-| Schedule captures and retention | Set a [lifecycle policy](../API.md#lifecycle-policies). |
-| Write a Fuseki-style dump | Send `POST /$/backups/{ds}` with an empty body to get N-Quads. |
+| Live single-dataset backup | UI **Backups**, or `POST /$/backups/{ds}` returning `202` ([task](../API.md#backup-routes)). |
+| Multi-dataset or server run | `POST /$/repositories/{repo}/backups` or `POST /$/server/backups` ([runs](../API.md#backup-runs)). |
+| Offline or CLI backup | [`sparkles backup create`](../USAGE.md#backup-repositories); add `--server URL` for live servers. |
+| Copy verified backups | `sparkles repo copy` or `POST /$/repositories/{repo}/copy`. |
+| Scheduled capture and retention | Configure a [lifecycle policy](../API.md#lifecycle-policies). |
+| Fuseki-style N-Quads dump | `POST /$/backups/{ds}` with an empty body. |
 
-A repository registration can require FastCDC chunking for vocabularies, an S3 storage class or an
-Object Lock policy. With Object Lock, [save the protected version inventory](../USAGE.md#recover-protected-s3-versions)
-outside the repository. The CLI and [admin API](../API.md#protected-s3-versions) use it to find
-shadowed keys and recover the recorded versions.
+Repositories can enforce FastCDC vocabulary chunking, S3 storage classes and Object Lock.
+With Object Lock, keep the [protected version inventory](../USAGE.md#recover-protected-s3-versions)
+outside the repository for shadowed-key recovery ([API](../API.md#protected-s3-versions)).
 
 ### Test a restore
 
-This exercise backs up a one-title dataset, changes it and restores the original title. Run it offline
-in an empty directory with a build that has the `backup` feature, and with `jq` installed. Never run
-`backup create --loc` on a directory that a server has open.
+Run this offline drill in an empty directory with the `backup` feature and `jq` installed.
+Never run offline backup creation on a directory held by a live server.
 
-1. Load the title and check that the query prints `yes`:
+1. Load one title and confirm `ASK` prints `yes`:
    ```sh
    printf '%s\n' '<https://example.org/book> <https://example.org/title> "First edition" .' > books.nt
    sparkles load --create --loc books books.nt
    query='ASK { <https://example.org/book> <https://example.org/title> "First edition" }'
    sparkles query --loc books "$query"
    ```
-2. Capture a backup, record its commit reference and verify that it restores:
+2. Capture a backup, save its commit ref and verify restoration:
    ```sh
    repo="file://$(pwd -P)/backups"
    sparkles backup create --loc books --repo "$repo" --name first --json > first.json
    ref=$(jq -er '.commit.ref' first.json)
    sparkles backup verify --repo "$repo" first --level restore
    ```
-3. Delete the title from the source, so that the query prints `no`:
+3. Delete the title so the query prints `no`:
    ```sh
    sparkles update --loc books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
    sparkles query --loc books "$query"
    ```
-4. Restore into a new directory, check its integrity and history, and confirm that the query prints `yes` at `$ref`:
+4. Restore into a fresh directory, check integrity and history, and confirm `yes` at `$ref`:
    ```sh
    sparkles backup restore --repo "$repo" first --to restored --identity new --check full
    sparkles check --loc restored
@@ -202,50 +202,44 @@ in an empty directory with a build that has the `backup` feature, and with `jq` 
    sparkles query --loc restored --at "$ref" "$query"
    ```
 
-In a real recovery, run known application queries and any required historical reads before switching
-traffic. Account for writes made after the capture when choosing a rollback point. If a check fails,
-leave the original dataset in place and inspect the [backup](../USAGE.md#backup-repositories) and the
-[integrity report](../USAGE.md#checking-a-database).
-
-The [multi-dataset restore check](../benchmarks/recovery/README.md#catalog-recovery) covers a stopped
-catalog with pinned history, changed grants, search indexes and paused jobs.
+In production recoveries, run application queries and required historical reads before
+switching traffic, and keep the original store if any check fails
+([backups](../USAGE.md#backup-repositories), [integrity](../USAGE.md#checking-a-database)).
+The [catalog recovery check](../benchmarks/recovery/README.md#catalog-recovery) covers
+stopped catalogs with pinned history, changed grants, search indexes and paused jobs.
 
 ### Recovery limits
 
-A dataset backup covers one branch, normally `main`. A whole-server backup
-[omits the other branches](../specs/F09-branches-and-merges.md#branch-aware-backups) even with history
-enabled. Capture each one with `backup create --branch NAME`, and run `backup verify --level restore` on
-the capture before deleting its source. Restoring it creates a new dataset without the job
-settings, queued work or deliveries of `main`.
+A dataset backup covers one branch (default `main`). Whole-server backups
+[omit other branches](../specs/F09-branches-and-merges.md#branch-aware-backups) even with
+history enabled; capture each branch individually and verify with `--level restore` before
+deleting its source. Restoring a non-`main` branch creates a dataset without `main`'s job
+settings, queue or deliveries.
 
-A backup holds the current generation and omits older generations, named snapshots
-and the retention policy. `--include-history` (`includeHistory` in the API) adds them for a persistent
-`main` branch. The restore verifies each generation, and retention resumes at the first normal open.
+Backups keep the current generation and omit older generations, snapshots and retention
+policies unless `--include-history` (`includeHistory`) is set for a persistent `main`
+branch. Restores verify each generation and resume retention on first open.
 
-Server-wide offline restores require an absent or empty data directory. Run the restore
-subcommand before starting the new server.
+Offline server-wide restores require an absent or empty data directory:
 
 ```sh
 sparkles backup restore-server --repo "$repo" server-backup --data /var/lib/sparkles
 ```
 
-Backup policies, repository registrations, notifications, watches, connections,
-`models.json` and embedding settings are placed under `restore-paused/`, so the restored server
-contacts nothing until an operator moves them back.
+Policies, repository registrations, notifications, watches, connections, `models.json` and
+embedding settings land under `restore-paused/` until moved back. In-memory datasets
+restore as persistent stores starting at the captured head; full-text indexes rebuild on
+open and incremental views resume separately.
 
-An in-memory dataset restores as a persistent one whose
-history starts at the captured head. Full-text indexes rebuild when the dataset opens, and incremental
-views resume separately.
-
-Repository backups omit `secrets.key`, files the operator manages (`auth.toml`,
-`--backup-config` and `--settings`), external credentials, repository keys and source data. Keep
-copies of these elsewhere ([backup contents](../API.md#backup-repositories)).
+Repository backups omit `secrets.key`, operator files (`auth.toml`, backup config and
+settings), external credentials, repository keys and source data; back those up elsewhere
+([backup contents](../API.md#backup-repositories)).
 
 ### Replication
 
-An asynchronous replica follows one dataset's `main` branch and can lag behind the primary. It keeps the
-primary's commit numbers and refuses local writes with `403`. A reader that needs a recent write sends
-`minCommit=N` to wait for it, and `at=commit:N` reads an exact state.
+Asynchronous replicas follow one dataset's `main` branch, keep primary commit numbers and
+reject local writes with `403`. Readers send `minCommit=N` to wait for a write or
+`at=commit:N` for an exact state.
 
 ```mermaid
 sequenceDiagram
@@ -268,51 +262,65 @@ sequenceDiagram
     Note over P,R: Promotion mints new UUID and lineage
 ```
 
-A replica starts from a verified capture or backup. It needs whole-dataset read access on the
-`replication` endpoint through a [replication grant](../server/README.md#replication-grants), or a verified
-mutual TLS peer in the configured roster. [Replication status](../API.md#replication) reports lag and
-the last contact. `/$/health/replica` succeeds when any replica is ready. The web console shows the same
-status under **Admin > Replication**, where a server admin can pause, resume, reseed, promote or demote
-the dataset. The page does not point a replica at another primary, which takes
+Replicas bootstrap from verified captures or backups and require either a whole-dataset
+`replication` [grant](../server/README.md#replication-grants) or an mTLS peer entry.
+[Replication status](../API.md#replication) reports lag and last contact, and
+`/$/health/replica` succeeds when any replica is ready. **Admin > Replication** exposes
+pause, resume, reseed, promote and demote; retargeting a primary uses
 [`sparkles replication follow`](../USAGE.md#replication) or
 [`POST /$/replication/{ds}/follow`](../API.md#replication).
 
-Failover is manual, and promoting a lagging replica can lose recent writes.
+Failover is manual; promoting a lagging replica can drop recent writes:
 
 1. Stop writes on the primary.
-2. Compare the heads of the primary and the replica.
+2. Compare primary and replica heads.
 3. [Promote the replica](../USAGE.md#replication).
 
-The promoted dataset gets a new ID and records the old one in `forkedFrom`. Clients that send the
-original `Sparkles-Dataset-Id` with `minCommit` can detect commits that the fork does not have.
+Promotion mints a new ID and records the prior one in `forkedFrom`. Clients sending the
+original `Sparkles-Dataset-Id` with `minCommit` detect commits absent from the fork.
 
 ### Upgrades and on-disk formats
 
-1. Inspect `formats` in `GET /$/server` and [test a restore](#test-a-restore) with the current build, keeping the build and its data together.
-2. Stop all database processes and check migration compatibility on the new build. Unsupported formats require dumping with the compatible build and reloading into a fresh database.
+```mermaid
+flowchart TD
+    check["Inspect formats and test restore"] --> compat["sparkles migrate --check"]
+    compat -->|"supported"| migrate["sparkles migrate --keep-old"]
+    compat -->|"unsupported"| reload["Dump and reload fresh store"]
+    migrate --> verify{"Checks and readiness pass?"}
+    verify -->|"yes"| serve["Resume writes"]
+    verify -->|"no"| rollback["Preserve previous copy and roll back"]
+```
+
+1. Inspect `formats` in `GET /$/server` and [test a restore](#test-a-restore) on the current build.
+2. Stop all database processes and check migration compatibility (unsupported formats need dump and reload):
 
    ```sh
    sparkles migrate --loc db --check
    ```
 
-3. Run the migration while preserving the previous directory copy, and keep writes paused until integrity, readiness, and application checks pass.
+3. Migrate while preserving the previous directory copy, keeping writes paused until integrity, readiness and application checks pass:
 
    ```sh
    sparkles migrate --loc db --keep-old
    ```
 
-4. If verification fails, preserve both copies and roll back using the compatible build with a verified pre-upgrade copy. If a migration was interrupted, resolve it using [migration recovery](../USAGE.md#upgrading-databases) before attempting a restore or changing directories.
+4. On failure, keep both copies and roll back to the verified pre-upgrade copy. Resolve interrupted migrations via [migration recovery](../USAGE.md#upgrading-databases) before restoring or moving directories.
 
 ### Interrupted dataset deletes
 
-Restart the server after an interrupted delete or in-place restore. Startup [reconciles the catalog](../API.md#startup)
-from `delete.json` and `config.json`. Keep any `databases/.kept-*` or `.replaced-*` copy whose
-state is unclear, and stop every process that uses the database before recovering it by hand.
+Restart the server after an interrupted delete or in-place restore so startup
+[reconciles the catalog](../API.md#startup) from `delete.json` and `config.json`. Keep any
+unclear `databases/.kept-*` or `.replaced-*` copy and stop all processes before manual
+recovery.
 
 ### API compatibility
 
-The [compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP routes, the CLI and the libraries. Pin a build for scripts that depend on exact JSON or exit codes.
+The [compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP routes, CLI
+and libraries. Pin a build when scripts depend on exact JSON or exit codes.
 
 ## Configuration and usage
 
-See [server flags](../USAGE.md#serve-options), [runtime variables](../ENVIRONMENT.md#server-cli-and-http-runtime), [backup commands](../USAGE.md#backup-repositories), and [replication commands](../USAGE.md#replication).
+See [server flags](../USAGE.md#serve-options),
+[runtime variables](../ENVIRONMENT.md#server-cli-and-http-runtime),
+[backup commands](../USAGE.md#backup-repositories) and
+[replication commands](../USAGE.md#replication).
