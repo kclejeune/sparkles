@@ -67,6 +67,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 
 <script>
   import { lockScroll, mount, unlockScroll } from "@cloudflare/nimbus-docs/client";
+  import { activeThemedImage, themedImageAlt } from "../lib/themed-shot-client";
 
   interface GalleryItem {
     sectionId: string;
@@ -95,25 +96,6 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     alt: string;
   }
 
-  function isDarkMode(): boolean {
-    return document.documentElement.getAttribute("data-mode") === "dark";
-  }
-
-  function activeImage(root: ParentNode): HTMLImageElement | null {
-    return (
-      root.querySelector<HTMLImageElement>(isDarkMode() ? "img.sp-shot-dark" : "img.sp-shot-light") ??
-      root.querySelector<HTMLImageElement>("img")
-    );
-  }
-
-  function imageAlt(root: ParentNode): string {
-    for (const img of root.querySelectorAll<HTMLImageElement>("img")) {
-      const alt = img.alt.trim();
-      if (alt) return alt;
-    }
-    return "";
-  }
-
   function extractStandaloneImage(el: Element): StandaloneMedia | null {
     if (el.tagName !== "P") return null;
     const themed = el.querySelector<HTMLElement>(".sp-themed-shot");
@@ -128,7 +110,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
       mediaSource instanceof HTMLImageElement
         ? [mediaSource]
         : [...mediaSource.querySelectorAll<HTMLImageElement>("img")];
-    return { mediaSource, imgs, alt: imageAlt(mediaSource) };
+    return { mediaSource, imgs, alt: themedImageAlt(mediaSource) };
   }
 
   mount("[data-ui-gallery]", (filterBar) => {
@@ -229,7 +211,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
           currentGrid.append(button);
           child.remove();
 
-          const current = activeImage(button) ?? imgs[0];
+          const current = activeThemedImage(button) ?? imgs[0];
           currentSectionRecord.count += 1;
           items.push({
             sectionId: currentSectionId,
@@ -253,13 +235,13 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
         const buttons = [...sec.querySelectorAll<HTMLButtonElement>("button.ui-gallery-card")];
         sections.push({ id, title, element: sec, count: buttons.length });
         for (const button of buttons) {
-          const img = activeImage(button);
+          const img = activeThemedImage(button);
           if (!img) continue;
           items.push({
             sectionId: id,
             sectionTitle: title,
             src: img.currentSrc || img.src,
-            alt: imageAlt(button),
+            alt: themedImageAlt(button),
             button,
           });
         }
@@ -337,7 +319,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     const renderLightbox = () => {
       const item = filteredItems[currentIndex];
       if (!item) return;
-      const img = activeImage(item.button);
+      const img = activeThemedImage(item.button);
       imgEl.src = img?.currentSrc || img?.src || item.src;
       imgEl.alt = item.alt;
       sectionEl.textContent = item.sectionTitle;

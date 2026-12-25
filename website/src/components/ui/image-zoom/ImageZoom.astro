@@ -65,9 +65,12 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     background: color-mix(in oklch, var(--nb-background) 85%, transparent);
     backdrop-filter: blur(4px);
   }
-  .nb-zoom picture,
-  .nb-zoom .sp-themed-shot {
+  .nb-zoom picture {
     display: contents;
+  }
+  .nb-zoom .sp-themed-shot {
+    display: grid;
+    place-items: center;
   }
   .nb-zoom-img {
     max-width: 95vw;

@@ -57,8 +57,43 @@ export function docsLoader(
       if (!entryType?.getRenderFunction) throw new Error("sparkles-docs: Astro has no Markdown entry type");
       const render = await entryType.getRenderFunction(config);
 
-      async function sync(page: DocPage): Promise<void> {
+      const imageOwners = new Map<string, Set<DocPage>>();
+      const pageLightPaths = new Map<string, string[]>();
+      const watchedLightDirs = new Set<string>();
+
+      function trackLightDependencies(page: DocPage, images: readonly string[]): void {
+        for (const prev of pageLightPaths.get(page.id) ?? []) {
+          const set = imageOwners.get(prev);
+          set?.delete(page);
+          if (set?.size === 0) imageOwners.delete(prev);
+        }
+        const candidates: string[] = [];
+        for (const img of images) {
+          const candidate = site.lightCandidatePath(img);
+          if (!candidate) continue;
+          const resolved = path.resolve(candidate);
+          candidates.push(resolved);
+          let set = imageOwners.get(resolved);
+          if (!set) {
+            set = new Set<DocPage>();
+            imageOwners.set(resolved, set);
+          }
+          set.add(page);
+          if (watcher) {
+            const lightDir = path.dirname(resolved);
+            if (!watchedLightDirs.has(lightDir)) {
+              watchedLightDirs.add(lightDir);
+              watcher.add(lightDir);
+              watcher.add(path.dirname(lightDir));
+            }
+          }
+        }
+        pageLightPaths.set(page.id, candidates);
+      }
+
+      async function sync(page: DocPage, force = false): Promise<void> {
         const prepared = site.preparePage(page);
+        trackLightDependencies(page, prepared.images);
         const fileUrl = pathToFileURL(prepared.filePath);
         const contents = prepared.frontmatter + prepared.render;
         const exported = exportInlineChart
@@ -70,10 +105,15 @@ export function docsLoader(
           .map((img) => site.lightCounterpart(img))
           .filter((img): img is string => img !== undefined)
           .sort();
-        const digest = generateDigest(JSON.stringify([page, contents, markdown, captions, pairedLights]));
+        // Bump when HAST plugin markup changes so Astro's content store
+        // re-renders cached entries even when Markdown and assets are unchanged.
+        const renderFormat = "themed-shots-v2";
+        const digest = generateDigest(
+          JSON.stringify([renderFormat, page, contents, markdown, captions, pairedLights]),
+        );
         const filePath = path.relative(root, prepared.filePath).split(path.sep).join("/");
         const existing = store.get(page.id);
-        if (existing && existing.digest === digest && existing.filePath) {
+        if (!force && existing && existing.digest === digest && existing.filePath) {
           if (existing.assetImports?.length) store.addAssetImports(existing.assetImports, existing.filePath);
           return;
         }
@@ -104,8 +144,9 @@ export function docsLoader(
       for (const page of site.pages) await sync(page);
 
       if (!watcher) return;
-      // In `astro dev`, re-render a page when one of its sources or any
-      // underlying benchmark/inline-chart data dependency changes.
+      // In `astro dev`, re-render a page when one of its Markdown sources,
+      // paired light screenshots, or underlying benchmark/inline-chart data
+      // dependencies is added, changed, or removed.
       const owners = new Map<string, DocPage>();
       const chartDataFiles = new Set<string>();
       const chartDependentIds = new Set<string>(CHART_DEPENDENT_PAGE_IDS);
@@ -125,11 +166,35 @@ export function docsLoader(
         if (fs.existsSync(file)) watcher.add(file);
       }
 
+      const reloadLightImage = async (changedPath: string): Promise<boolean> => {
+        const resolved = path.resolve(changedPath);
+        const pages = imageOwners.get(resolved);
+        if (!pages || pages.size === 0) return false;
+        for (const target of [...pages]) {
+          try {
+            await sync(target, true);
+          } catch (error) {
+            logger.error(`Failed to reload ${target.id}: ${(error as Error).message}`);
+          }
+        }
+        logger.info(`Reloaded ${pages.size} page(s) after light image update ${path.basename(resolved)}`);
+        return true;
+      };
+
+      watcher.on("add", (added) => {
+        void reloadLightImage(added);
+      });
+      watcher.on("unlink", (removed) => {
+        void reloadLightImage(removed);
+      });
       watcher.on("change", async (changed) => {
         const resolved = path.resolve(changed);
         const page = owners.get(resolved);
         const isChartData = chartDataFiles.has(resolved);
-        if (!page && !isChartData) return;
+        if (!page && !isChartData) {
+          await reloadLightImage(resolved);
+          return;
+        }
         // A joined workload page's heading ids decide where links into its
         // results point, from this page and from any other, so a change to
         // either of its sources maps them again and refreshes every page.

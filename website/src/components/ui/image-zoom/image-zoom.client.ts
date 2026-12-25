@@ -3,36 +3,16 @@
  *  appear (a tab or disclosure opening) or the viewport changes. */
 
 import { lockScroll, mount, unlockScroll } from "@cloudflare/nimbus-docs/client";
+import {
+  THEMED_SHOT_SELECTOR,
+  activeThemedImage,
+  themedImageAlt,
+} from "../../../lib/themed-shot-client";
 
 // Below this gain, zooming isn't worth a button (a phone screenshot already
 // fills the column).
 const MIN_GAIN = 1.2;
 const TRIGGER = "[data-nb-zoom-trigger]";
-const THEMED = ".sp-themed-shot";
-
-const isDarkMode = () => document.documentElement.getAttribute("data-mode") === "dark";
-
-const activeImageOf = (target: HTMLElement): HTMLImageElement | null => {
-  if (target.matches(THEMED)) {
-    return (
-      target.querySelector<HTMLImageElement>(isDarkMode() ? "img.sp-shot-dark" : "img.sp-shot-light") ??
-      target.querySelector<HTMLImageElement>("img")
-    );
-  }
-  return target instanceof HTMLImageElement ? target : target.querySelector<HTMLImageElement>("img");
-};
-
-const altOf = (target: HTMLElement): string => {
-  const imgs =
-    target instanceof HTMLImageElement
-      ? [target]
-      : [...target.querySelectorAll<HTMLImageElement>("img")];
-  for (const img of imgs) {
-    const alt = img.alt.trim();
-    if (alt) return alt;
-  }
-  return "";
-};
 
 mount("[data-nb-image-zoom]", (root) => {
   const dialog = root as HTMLDialogElement;
@@ -43,7 +23,7 @@ mount("[data-nb-image-zoom]", (root) => {
   let opener: HTMLElement | null = null;
 
   const worthZooming = (target: HTMLElement): boolean => {
-    const img = activeImageOf(target);
+    const img = activeThemedImage(target);
     if (!img) return false;
     if (img.closest(`a, button:not(${TRIGGER}), [data-nb-zoom="off"]`)) return false;
     // The dialog shows the file at its own size, which can beat the attribute.
@@ -57,7 +37,7 @@ mount("[data-nb-image-zoom]", (root) => {
   };
 
   const wrap = (target: HTMLElement, display: string) => {
-    const alt = altOf(target);
+    const alt = themedImageAlt(target);
     const button = document.createElement("button");
     button.type = "button";
     button.setAttribute("data-nb-zoom-trigger", "");
@@ -73,7 +53,7 @@ mount("[data-nb-image-zoom]", (root) => {
   const seen = new Set<HTMLElement>();
   for (const img of images) {
     const target =
-      img.closest<HTMLElement>(THEMED) ??
+      img.closest<HTMLElement>(THEMED_SHOT_SELECTOR) ??
       (img.parentElement instanceof HTMLPictureElement ? img.parentElement : img);
     if (!seen.has(target)) {
       seen.add(target);
@@ -96,7 +76,7 @@ mount("[data-nb-image-zoom]", (root) => {
 
   const open = (trigger: HTMLElement) => {
     const source =
-      trigger.querySelector<HTMLElement>(THEMED) ??
+      trigger.querySelector<HTMLElement>(THEMED_SHOT_SELECTOR) ??
       trigger.querySelector<HTMLElement>("picture") ??
       trigger.querySelector<HTMLElement>("img");
     if (!source) return;
@@ -104,7 +84,7 @@ mount("[data-nb-image-zoom]", (root) => {
     // viewport so the browser picks the largest source that fits and CSS swaps
     // light/dark variants automatically if <html data-mode> changes while open.
     const clone = source.cloneNode(true) as HTMLElement;
-    const isThemed = clone.matches(THEMED);
+    const isThemed = clone.matches(THEMED_SHOT_SELECTOR);
     for (const el of [clone, ...clone.querySelectorAll("source, img")]) {
       if (el.hasAttribute("srcset")) el.setAttribute("sizes", "100vw");
     }

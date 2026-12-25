@@ -605,7 +605,7 @@ const conformance = [
                             aria-label={`View full-size screenshot: ${shot.alt}`}
                           >
                             {shot.lightImage ? (
-                              <span class="sp-themed-shot block h-full w-full">
+                              <span class="sp-themed-shot block h-full w-full" role="img" aria-label={shot.alt}>
                                 <Image
                                   src={shot.lightImage}
                                   alt=""
@@ -621,7 +621,8 @@ const conformance = [
                                 />
                                 <Image
                                   src={shot.image}
-                                  alt={shot.alt}
+                                  alt=""
+                                  aria-hidden="true"
                                   width={1200}
                                   quality={85}
                                   loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
@@ -858,6 +859,7 @@ const conformance = [
 
 <script>
   import { lockScroll, mount, unlockScroll } from "@cloudflare/nimbus-docs/client";
+  import { activeThemedImage, themedImageAlt } from "../lib/themed-shot-client";
 
   interface LightboxShot {
     button: HTMLButtonElement;
@@ -895,27 +897,11 @@ const conformance = [
     let currentIndex = 0;
     let opener: HTMLButtonElement | null = null;
 
-    const activeImage = (root: ParentNode): HTMLImageElement | null => {
-      const isDark = document.documentElement.getAttribute("data-mode") === "dark";
-      return (
-        root.querySelector<HTMLImageElement>(isDark ? "img.sp-shot-dark" : "img.sp-shot-light") ??
-        root.querySelector<HTMLImageElement>("img")
-      );
-    };
-
-    const imageAlt = (root: ParentNode): string => {
-      for (const img of root.querySelectorAll<HTMLImageElement>("img")) {
-        const alt = img.alt.trim();
-        if (alt) return alt;
-      }
-      return "";
-    };
-
     const render = () => {
       const item = items[currentIndex];
       if (!item) return;
-      const img = activeImage(item.button);
-      const alt = imageAlt(item.button);
+      const img = activeThemedImage(item.button);
+      const alt = themedImageAlt(item.button);
       imgEl.src = img?.currentSrc || img?.src || "";
       imgEl.alt = alt;
       sectionEl.textContent = item.group;

@@ -577,7 +577,7 @@
   display: none;
 }
 
-.docs-content .sp-themed-shot > img {
+.docs-content :where(.sp-themed-shot > img:not(.ui-gallery-thumb)) {
   display: block;
   max-width: 100%;
   height: auto;

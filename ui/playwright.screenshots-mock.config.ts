@@ -6,10 +6,13 @@ import { defineConfig, devices } from '@playwright/test';
 // It starts mock/server.mjs and `vite dev` on free ports, as playwright.mock.config.ts does,
 // and the specs in tests/screenshots-mock write both dark (docs/images/*.png) and light
 // (docs/images/light/*.png) variants.
-const mockPort = (process.env.MOCK_SCREENSHOTS_PORT ??= String(
-  20000 + Math.floor(Math.random() * 20000),
-));
-const uiPort = String(Number(mockPort) + 1);
+const basePort = Number(
+  (process.env.MOCK_SCREENSHOTS_PORT ??= String(20000 + Math.floor(Math.random() * 20000))),
+);
+const darkMockPort = String(basePort);
+const darkUiPort = String(basePort + 1);
+const lightMockPort = String(basePort + 2);
+const lightUiPort = String(basePort + 3);
 
 const desktopChrome = {
   ...devices['Desktop Chrome'],
@@ -20,14 +23,14 @@ const desktopChrome = {
 
 export default defineConfig({
   testDir: 'tests/screenshots-mock',
-  // one page at a time, in order: the mock keeps its state across tests
+  // one page at a time, in order: each theme project uses its own isolated mock server
   workers: 1,
   fullyParallel: false,
   retries: 0,
   timeout: 90_000,
   reporter: 'list',
   use: {
-    baseURL: `http://127.0.0.1:${uiPort}`,
+    baseURL: `http://127.0.0.1:${darkUiPort}`,
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 2,
     colorScheme: 'dark',
@@ -39,6 +42,7 @@ export default defineConfig({
       name: 'dark',
       use: {
         ...desktopChrome,
+        baseURL: `http://127.0.0.1:${darkUiPort}`,
         colorScheme: 'dark',
       },
     },
@@ -46,6 +50,7 @@ export default defineConfig({
       name: 'light',
       use: {
         ...desktopChrome,
+        baseURL: `http://127.0.0.1:${lightUiPort}`,
         colorScheme: 'light',
       },
     },
@@ -53,14 +58,27 @@ export default defineConfig({
   webServer: [
     {
       command: 'node mock/server.mjs',
-      url: `http://127.0.0.1:${mockPort}/$/ping`,
-      env: { PORT: mockPort },
+      url: `http://127.0.0.1:${darkMockPort}/$/ping`,
+      env: { PORT: darkMockPort },
       reuseExistingServer: false,
     },
     {
-      command: `pnpm exec vite dev --host 127.0.0.1 --port ${uiPort} --strictPort`,
-      url: `http://127.0.0.1:${uiPort}/ui/`,
-      env: { SPARKLES_API: `http://127.0.0.1:${mockPort}`, VITE_FMT_WASM: 'off' },
+      command: `pnpm exec vite dev --host 127.0.0.1 --port ${darkUiPort} --strictPort`,
+      url: `http://127.0.0.1:${darkUiPort}/ui/`,
+      env: { SPARKLES_API: `http://127.0.0.1:${darkMockPort}`, VITE_FMT_WASM: 'off' },
+      reuseExistingServer: false,
+      timeout: 120_000,
+    },
+    {
+      command: 'node mock/server.mjs',
+      url: `http://127.0.0.1:${lightMockPort}/$/ping`,
+      env: { PORT: lightMockPort },
+      reuseExistingServer: false,
+    },
+    {
+      command: `pnpm exec vite dev --host 127.0.0.1 --port ${lightUiPort} --strictPort`,
+      url: `http://127.0.0.1:${lightUiPort}/ui/`,
+      env: { SPARKLES_API: `http://127.0.0.1:${lightMockPort}`, VITE_FMT_WASM: 'off' },
       reuseExistingServer: false,
       timeout: 120_000,
     },

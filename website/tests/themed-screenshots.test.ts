@@ -1,21 +1,31 @@
 /**
- * Tests of the themedScreenshots() Sätteri HAST plugin and paired light/dark
- * asset boundary checks in src/lib/docs-markdown.ts and src/lib/docs-source.ts.
+ * Tests of the themedScreenshots() Sätteri HAST plugin, paired light/dark asset
+ * boundary checks, Astro Sätteri image registration, dev-watcher reload, and
+ * client DOM helpers.
  */
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, test } from "node:test";
 import { markdownToHtml } from "satteri";
+import { docsLoader } from "../src/lib/docs-loader.ts";
 import { themedScreenshots } from "../src/lib/docs-markdown.ts";
 import { createDocsSite, DOCS_DIR, docsSite, PublicationBoundaryError } from "../src/lib/docs-source.ts";
+import {
+  activeThemedImage,
+  themedImageAlt,
+  type ThemedElementLike,
+} from "../src/lib/themed-shot-client.ts";
 
 function makeFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-themed-shots-"));
   const docsDir = path.join(root, "docs");
   fs.mkdirSync(path.join(docsDir, "images", "light"), { recursive: true });
+  fs.mkdirSync(path.join(docsDir, "images", "sub", "light"), { recursive: true });
   fs.mkdirSync(path.join(docsDir, "guides"), { recursive: true });
   fs.mkdirSync(path.join(docsDir, "plans", "light"), { recursive: true });
 
@@ -23,6 +33,14 @@ function makeFixture() {
   fs.writeFileSync(path.join(docsDir, "images", "light", "paired.png"), "light-bytes");
   fs.writeFileSync(path.join(docsDir, "images", "dark-only.png"), "dark-only-bytes");
   fs.writeFileSync(path.join(docsDir, "images", "diagram.svg"), "<svg/>");
+  fs.writeFileSync(path.join(docsDir, "images", "light", "diagram.svg"), "<svg/>");
+  fs.writeFileSync(path.join(docsDir, "images", "sub", "target.png"), "sub-dark");
+  fs.writeFileSync(path.join(docsDir, "images", "sub", "light", "target.png"), "sub-light");
+  fs.writeFileSync(path.join(docsDir, "images", "light", "alias.png"), "decoy-light");
+  fs.symlinkSync(
+    path.join(docsDir, "images", "sub", "target.png"),
+    path.join(docsDir, "images", "alias.png"),
+  );
   fs.writeFileSync(path.join(docsDir, "plans", "secret.png"), "secret-dark");
   fs.writeFileSync(path.join(docsDir, "plans", "light", "secret.png"), "secret-light");
   fs.writeFileSync(
@@ -70,8 +88,25 @@ function render(
   return typeof result === "string" ? result : (result as { html: string }).html;
 }
 
+async function loadAstroSatteri() {
+  const websiteDir = path.resolve(import.meta.dirname, "..");
+  const realNimbus = fs.realpathSync(
+    path.join(websiteDir, "node_modules/@cloudflare/nimbus-docs/dist/index.js"),
+  );
+  const req = createRequire(realNimbus);
+  const modPath = req.resolve("@astrojs/markdown-satteri");
+  return (await import(pathToFileURL(modPath).href)) as {
+    createSatteriMarkdownProcessor: (opts: Record<string, unknown>) => Promise<{
+      render: (
+        content: string,
+        opts: { fileURL: URL },
+      ) => Promise<{ code: string; metadata: { localImagePaths: string[] } }>;
+    }>;
+  };
+}
+
 describe("themedScreenshots HAST plugin", () => {
-  test("wraps paired local images in .sp-themed-shot with alt on primary and aria-hidden on duplicate", () => {
+  test("wraps paired local images with one accessible role=img label for both themes", () => {
     const fx = makeFixture();
     try {
       const localImagePaths = new Set(["../images/paired.png"]);
@@ -82,43 +117,95 @@ describe("themedScreenshots HAST plugin", () => {
         localImagePaths,
       );
 
-      assert.match(html, /<span class="sp-themed-shot">/);
+      assert.match(
+        html,
+        /<span class="sp-themed-shot" role="img" aria-label="Ontology workbench">/,
+      );
       assert.match(
         html,
         /<img src="\.\.\/images\/light\/paired\.png" alt="" aria-hidden="true" class="sp-shot-light">/,
       );
       assert.match(
         html,
-        /<img src="\.\.\/images\/paired\.png" alt="Ontology workbench" class="sp-shot-dark">/,
+        /<img src="\.\.\/images\/paired\.png" alt="" aria-hidden="true" class="sp-shot-dark">/,
       );
       assert.equal(localImagePaths.has("../images/light/paired.png"), true);
+
+      // Decorative image with empty alt omits role="img" and aria-label.
+      const emptyAltHtml = render(
+        "![](../images/paired.png)",
+        path.join(fx.docsDir, "guides", "page.md"),
+        fx.site,
+      );
+      assert.match(emptyAltHtml, /<span class="sp-themed-shot">/);
+      assert.doesNotMatch(emptyAltHtml, /role="img"|aria-label=/);
     } finally {
       fx.cleanup();
     }
   });
 
-  test("pairs images referenced from root docs/ without leading ../", () => {
+  test("derives emitted light URL from the validated canonical file when the primary is a symlink", () => {
     const fx = makeFixture();
     try {
-      const localImagePaths = new Set(["images/paired.png"]);
+      const localImagePaths = new Set(["../images/alias.png"]);
       const html = render(
-        "![Root shot](images/paired.png?v=1#top)",
-        path.join(fx.docsDir, "root-page.md"),
+        "![Aliased screenshot](../images/alias.png)",
+        path.join(fx.docsDir, "guides", "page.md"),
         fx.site,
         localImagePaths,
       );
-      assert.match(html, /src="images\/light\/paired\.png\?v=1#top"/);
-      assert.match(html, /src="images\/paired\.png\?v=1#top"/);
-      assert.equal(localImagePaths.has("images/light/paired.png"), true);
+
+      // Must emit ../images/sub/light/target.png (the validated canonical sibling),
+      // never ../images/light/alias.png (the decoy at the symlink's directory).
+      assert.match(html, /src="\.\.\/images\/sub\/light\/target\.png"/);
+      assert.doesNotMatch(html, /images\/light\/alias\.png/);
+      assert.equal(localImagePaths.has("../images/sub/light/target.png"), true);
     } finally {
       fx.cleanup();
     }
   });
 
-  test("leaves dark-only PNGs, SVGs, remote URLs, and already-light paths untouched", () => {
+  test("registers exact decoded light paths through the full Astro Sätteri pipeline including suffixed links", async () => {
+    const fx = makeFixture();
+    try {
+      const { createSatteriMarkdownProcessor } = await loadAstroSatteri();
+      const processor = await createSatteriMarkdownProcessor({
+        syntaxHighlight: false,
+        hastPlugins: [themedScreenshots({ site: fx.site })],
+      });
+
+      const rootFile = path.join(fx.docsDir, "root-page.md");
+      const rendered = await processor.render(
+        "![Root shot](images/paired.png?v=1#top)\n\n![Plain shot](images/paired.png)",
+        { fileURL: pathToFileURL(rootFile) },
+      );
+
+      assert.ok(
+        rendered.metadata.localImagePaths.includes("images/light/paired.png"),
+        "localImagePaths should contain the canonical light image path without suffix",
+      );
+      assert.doesNotMatch(
+        rendered.code,
+        /src="images\/light\/paired\.png/,
+        "Astro's image-marker plugin should mark every emitted light <img> with __ASTRO_IMAGE_",
+      );
+      const markers = [...rendered.code.matchAll(/__ASTRO_IMAGE_="([^"]+)"/g)];
+      const lightMarkers = markers.filter((m) => m[1]!.includes("images/light/paired.png"));
+      assert.equal(lightMarkers.length, 2, "both plain and suffixed images should emit Astro-marked light siblings");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("leaves dark-only PNGs, SVGs (even with matching light/ SVGs), remote URLs, and light/ paths untouched", () => {
     const fx = makeFixture();
     try {
       const file = path.join(fx.docsDir, "guides", "page.md");
+      assert.equal(
+        fx.site.lightCounterpart(path.join(fx.docsDir, "images", "diagram.svg")),
+        undefined,
+        "non-PNG assets must never pair even when a matching file exists under light/",
+      );
       for (const md of [
         "![Dark only](../images/dark-only.png)",
         "![Diagram](../images/diagram.svg)",
@@ -195,8 +282,177 @@ describe("themedScreenshots HAST plugin", () => {
     const html = render("![Ontology editor](../images/ontology-editor.png)", tourPath, docsSite);
     const hasLight = fs.existsSync(path.join(DOCS_DIR, "images", "light", "ontology-editor.png"));
     if (hasLight) {
-      assert.match(html, /class="sp-themed-shot"/);
+      assert.match(html, /class="sp-themed-shot" role="img" aria-label="Ontology editor"/);
       assert.match(html, /src="\.\.\/images\/light\/ontology-editor\.png"/);
+    }
+  });
+});
+
+describe("themed-shot client DOM helpers", () => {
+  function fakeNode(
+    tagName: string,
+    opts: {
+      classes?: string[];
+      attrs?: Record<string, string>;
+      alt?: string;
+      children?: ThemedElementLike[];
+    } = {},
+  ): ThemedElementLike {
+    const classes = new Set(opts.classes ?? []);
+    const attrs = opts.attrs ?? {};
+    const children = opts.children ?? [];
+
+    const matchesSelector = (node: ThemedElementLike, selector: string): boolean => {
+      const m = /^([a-z]*)((?:\.[a-z0-9_-]+)*)$/i.exec(selector.trim());
+      if (!m) return false;
+      const [, tag, clsStr] = m;
+      if (tag && node.tagName.toUpperCase() !== tag.toUpperCase()) return false;
+      const required = clsStr ? clsStr.slice(1).split(".") : [];
+      const nodeClasses = (node.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+      return required.every((c) => nodeClasses.includes(c));
+    };
+
+    const walk = (nodes: ThemedElementLike[], selector: string): ThemedElementLike[] => {
+      const out: ThemedElementLike[] = [];
+      for (const child of nodes) {
+        if (matchesSelector(child, selector)) out.push(child);
+        out.push(...child.querySelectorAll(selector));
+      }
+      return out;
+    };
+
+    const node: ThemedElementLike = {
+      tagName,
+      ...(opts.alt !== undefined ? { alt: opts.alt } : {}),
+      matches: (selector) => matchesSelector(node, selector),
+      getAttribute: (name) => {
+        if (name === "class") return [...classes].join(" ") || null;
+        return name in attrs ? attrs[name]! : null;
+      },
+      querySelector: <T = ThemedElementLike>(selector: string) =>
+        (walk(children, selector)[0] as T | undefined) ?? null,
+      querySelectorAll: <T = ThemedElementLike>(selector: string) =>
+        walk(children, selector) as unknown as Iterable<T>,
+    };
+    return node;
+  }
+
+  test("preserves captions and accessible alt text for standalone bare <img> elements", () => {
+    const bareImg = fakeNode("IMG", { alt: "Query editor running SPARQL with RDFS reasoning" });
+    assert.equal(themedImageAlt(bareImg), "Query editor running SPARQL with RDFS reasoning");
+    assert.equal(activeThemedImage(bareImg, false), bareImg);
+    assert.equal(activeThemedImage(bareImg, true), bareImg);
+
+    const picture = fakeNode("PICTURE", { children: [bareImg] });
+    assert.equal(themedImageAlt(picture), "Query editor running SPARQL with RDFS reasoning");
+    assert.equal(activeThemedImage(picture, false), bareImg);
+  });
+
+  test("reads aria-label and selects light/dark variant for .sp-themed-shot wrappers and card buttons", () => {
+    const lightImg = fakeNode("IMG", {
+      classes: ["sp-shot-light"],
+      alt: "",
+      attrs: { "aria-hidden": "true" },
+    });
+    const darkImg = fakeNode("IMG", {
+      classes: ["sp-shot-dark"],
+      alt: "",
+      attrs: { "aria-hidden": "true" },
+    });
+    const wrapper = fakeNode("SPAN", {
+      classes: ["sp-themed-shot"],
+      attrs: { role: "img", "aria-label": "Ontology workbench frame" },
+      children: [lightImg, darkImg],
+    });
+    const button = fakeNode("BUTTON", { children: [wrapper] });
+
+    assert.equal(themedImageAlt(wrapper), "Ontology workbench frame");
+    assert.equal(themedImageAlt(button), "Ontology workbench frame");
+    assert.equal(activeThemedImage(button, false), lightImg);
+    assert.equal(activeThemedImage(button, true), darkImg);
+  });
+});
+
+describe("docsLoader light-image dev watcher", () => {
+  test("reloads referencing pages when a paired light screenshot is added, changed, or unlinked", async () => {
+    const fx = makeFixture();
+    try {
+      const watched: string[] = [];
+      const watcher = Object.assign(new EventEmitter(), {
+        add(target: string) {
+          watched.push(target);
+        },
+      });
+      const entries = new Map<string, { digest?: string; filePath?: string; assetImports?: string[] }>();
+      const renderCalls: string[] = [];
+
+      const loader = docsLoader(fx.site);
+      await loader.load({
+        config: { root: pathToFileURL(fx.root) },
+        store: {
+          get: (id: string) => entries.get(id),
+          set: (entry: { id: string; digest?: string; filePath?: string; assetImports?: string[] }) => {
+            entries.set(entry.id, entry);
+          },
+          delete: (id: string) => entries.delete(id),
+          keys: () => entries.keys(),
+          addAssetImports: () => {},
+        },
+        parseData: async ({ data }: { data: Record<string, unknown> }) => data,
+        generateDigest: (s: string) => s,
+        entryTypes: new Map([
+          [
+            ".md",
+            {
+              getEntryInfo: ({ contents }: { contents: string }) => ({ body: contents, data: {} }),
+              getRenderFunction: async () => async ({ id }: { id: string }) => {
+                renderCalls.push(id);
+                return { html: `<p>${id}</p>`, metadata: { imagePaths: [] } };
+              },
+            },
+          ],
+        ]),
+        watcher,
+        logger: { info() {}, error(msg: string) { throw new Error(msg); } },
+      } as never);
+
+      const lightDir = path.join(fs.realpathSync(fx.docsDir), "images", "light");
+      assert.ok(watched.includes(lightDir), "watcher should watch docs/images/light/");
+
+      const initialDigest = entries.get("guides/page")?.digest;
+      assert.deepEqual(renderCalls, ["guides/page", "root-page"]);
+
+      const addedLight = path.join(lightDir, "dark-only.png");
+      fs.writeFileSync(addedLight, "new-light-bytes");
+      watcher.emit("add", addedLight);
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.deepEqual(renderCalls, ["guides/page", "root-page", "guides/page"]);
+      const afterAddDigest = entries.get("guides/page")?.digest;
+      assert.notEqual(afterAddDigest, initialDigest, "adding a light image should change page digest");
+
+      fs.writeFileSync(addedLight, "updated-light-bytes");
+      watcher.emit("change", addedLight);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(renderCalls, ["guides/page", "root-page", "guides/page", "guides/page"]);
+
+      fs.unlinkSync(addedLight);
+      watcher.emit("unlink", addedLight);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(renderCalls, [
+        "guides/page",
+        "root-page",
+        "guides/page",
+        "guides/page",
+        "guides/page",
+      ]);
+      assert.equal(
+        entries.get("guides/page")?.digest,
+        initialDigest,
+        "unlinking the light image should restore the original digest",
+      );
+    } finally {
+      fx.cleanup();
     }
   });
 });

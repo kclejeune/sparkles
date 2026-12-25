@@ -222,9 +222,11 @@ export interface ThemedScreenshotsOptions {
  * exists under `<dir>/light/<file>` inside a `<span class="sp-themed-shot">`
  * containing `.sp-shot-light` and `.sp-shot-dark` `<img>` elements.
  *
- * The primary dark image keeps the authored `alt` text while the light sibling
- * carries `alt=""` and `aria-hidden="true"`. Registers the light sibling in
- * Astro's `localImagePaths` so Astro optimizes both assets. Markdown exports
+ * The wrapper carries `role="img"` and `aria-label` (when `alt` is non-empty)
+ * while both child `<img>` elements stay decorative (`alt=""`, `aria-hidden="true"`),
+ * exposing one accessible image description in both light and dark modes
+ * without duplication. Registers the exact decoded light path in Astro's
+ * `localImagePaths` so Astro optimizes both assets. Markdown exports
  * (`index.md`, `llms-full.txt`) bypass HAST plugins and stay pure Markdown.
  */
 export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastPluginDefinition {
@@ -250,10 +252,9 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
         if (!pair) return;
 
         const astro = ctx.data.astro as { localImagePaths?: Set<string> } | undefined;
-        const lightPathname = pair.lightSrc.replace(/[?#].*$/, "");
-        let decodedLight = lightPathname;
+        let decodedLight = pair.lightSrc;
         try {
-          decodedLight = decodeURI(lightPathname);
+          decodedLight = decodeURI(pair.lightSrc);
         } catch {
           // Keep as written.
         }
@@ -261,12 +262,16 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
 
         const { src: _src, alt, className: _className, class: _rawClass, ...rest } = props;
         const classAttr = (extra: string) => [...new Set([...existingClasses, extra])].join(" ");
-        const primaryAlt = typeof alt === "string" ? alt : "";
+        const primaryAlt = typeof alt === "string" ? alt.trim() : "";
+        const wrapperProps: Record<string, unknown> = {
+          className: ["sp-themed-shot"],
+          ...(primaryAlt ? { role: "img", "aria-label": primaryAlt } : {}),
+        };
 
         return {
           type: "element",
           tagName: "span",
-          properties: { className: ["sp-themed-shot"] },
+          properties: wrapperProps,
           children: [
             {
               type: "element",
@@ -286,7 +291,8 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
               properties: {
                 ...rest,
                 src: rawSrc,
-                alt: primaryAlt,
+                alt: "",
+                "aria-hidden": "true",
                 class: classAttr("sp-shot-dark"),
               },
               children: [],

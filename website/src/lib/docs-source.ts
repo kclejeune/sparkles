@@ -662,14 +662,25 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   }
 
   /**
-   * Resolve the paired light-mode screenshot for a checked primary asset, if
-   * `<dir>/light/<file>` exists. Throws `PublicationBoundaryError` when a file
-   * or symlink exists at the sibling path but escapes the public asset
-   * directories.
+   * The expected light-mode sibling path for a primary `.png` asset inside a
+   * public asset directory, or `undefined` for non-PNG files or files already
+   * inside a `light/` directory.
+   */
+  function lightCandidatePath(primaryReal: string): string | undefined {
+    if (path.extname(primaryReal).toLowerCase() !== ".png") return undefined;
+    if (path.basename(path.dirname(primaryReal)) === "light") return undefined;
+    return path.join(path.dirname(primaryReal), "light", path.basename(primaryReal));
+  }
+
+  /**
+   * Resolve the paired light-mode screenshot for a checked primary `.png`
+   * asset, if `<dir>/light/<file>` exists. Throws `PublicationBoundaryError`
+   * when a file or symlink exists at the sibling path but escapes the public
+   * asset directories.
    */
   function lightCounterpart(primaryReal: string): string | undefined {
-    if (path.basename(path.dirname(primaryReal)) === "light") return undefined;
-    const candidate = path.join(path.dirname(primaryReal), "light", path.basename(primaryReal));
+    const candidate = lightCandidatePath(primaryReal);
+    if (!candidate) return undefined;
     try {
       fs.lstatSync(candidate);
     } catch {
@@ -694,7 +705,10 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   /**
    * Resolve a Markdown `<img>` `src` written in `fromFile` to its paired
    * light-mode sibling (`<dir>/light/<file>`) when both live inside the public
-   * asset directories and the light sibling exists on disk.
+   * asset directories and the light sibling exists on disk. The emitted
+   * `lightSrc` is always derived from the validated canonical `lightReal` path
+   * (with no query/fragment suffix) so aliased or symlinked primaries can
+   * never emit a different asset than the one validated.
    */
   function pairedLightImage(
     src: string,
@@ -703,7 +717,6 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     if (!src || SCHEME.test(src) || src.startsWith("//") || src.startsWith("/")) return undefined;
     const match = /^([^?#]*)([?#].*)?$/.exec(src);
     const pathname = match?.[1] ?? src;
-    const suffix = match?.[2] ?? "";
     if (!pathname) return undefined;
     let decoded = pathname;
     try {
@@ -724,10 +737,15 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     }
     const lightReal = lightCounterpart(primaryReal);
     if (!lightReal) return undefined;
-    const dir = path.posix.dirname(pathname);
-    const base = path.posix.basename(pathname);
-    const lightPathname = dir === "." ? `light/${base}` : `${dir}/light/${base}`;
-    return { lightSrc: `${lightPathname}${suffix}`, lightReal };
+    let fromDir: string;
+    try {
+      fromDir = fs.realpathSync(path.dirname(fromFile));
+    } catch {
+      fromDir = path.dirname(fromFile);
+    }
+    const rel = toPosix(path.relative(fromDir, lightReal));
+    const lightSrc = rel.split("/").map(encodeURIComponent).join("/");
+    return { lightSrc, lightReal };
   }
 
   /** The URL an export uses for a checked local image: a copy the build serves. */
@@ -1017,6 +1035,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     resolveLink,
     preparePage,
     assetTarget,
+    lightCandidatePath,
     lightCounterpart,
     pairedLightImage,
     /**
