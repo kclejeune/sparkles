@@ -13,6 +13,7 @@ This page consolidates the current technical and operational boundaries across a
 - `SERVICE` cache administration, host-scoped Prometheus metrics, and direct dispatch budget reservation are available, while out-of-order streaming JSON and loop or parallel-wave stalled-download qualification remain open.
 - Exact integer and decimal arithmetic caps at 4,096 digits, non-terminating division keeps 18 digits, and `AVG` rounds repeating quotients to 24 fractional digits.
 - Unprofiled joins use distinct-value estimates.
+- Adaptive replanning and general factorized results remain unavailable.
 - Sparkles maintains asynchronous `table` views across branches and inferred data with `view:witness` and `view:why` provenance, while `mode: graph`, `onFailure: reject`, and `declassify: true` return `unsupported-option`.
 - Live queries support SSE and WebSocket (`/{ds}/live/ws`), with view and live-query controls across MCP, Python, Node.js, JVM, and the web UI.
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
@@ -76,6 +77,7 @@ This page consolidates the current technical and operational boundaries across a
 - Python, Node.js, and JVM bindings expose views, live queries, stored updates, kept-classification selectors, durable job read/submit/cancel controls, and query-time reasoning settings; binding worker lease operations and parameterized plan reuse remain open.
 - [Direct Rust branch mutations](architecture-limitations.md#versioning-and-branches) detect conflicts on the calling thread only and may miss worker conflicts.
 - Fuseki assemblers cover single datasets and omit text, spatial, inference and `ja:data` assembler bodies, while per-dataset direct Graph Store naming and JVM metrics are available alongside the unsupported query extensions listed in [COMPARISON.md](COMPARISON.md).
+- Protected branches enforce gate suites across HTTP, MCP, bindings and the web UI, while CLI and C gate controls remain open.
 - Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
 - GraphQL lacks mutations, subscriptions, persisted queries, and a UI page.
 - The resource catalog requires admin access and lacks automatic remote mirroring and Croissant export ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
