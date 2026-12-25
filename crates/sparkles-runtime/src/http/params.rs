@@ -264,6 +264,27 @@ pub fn timeout_param(st: &AppState, params: &Params) -> Duration {
         .unwrap_or(st.default_timeout)
 }
 
+/// The deadline of a request that counts its `timeout` from its arrival, so that the time
+/// it waits for admission is part of it. [`crate::obs::observe`] puts it in the request.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestDeadline {
+    pub timeout: Duration,
+    /// `None` when the timeout is too long to add to the clock
+    pub at: Option<std::time::Instant>,
+}
+
+impl RequestDeadline {
+    /// The deadline of a request that arrives now, for the routes that have one.
+    pub(crate) fn of(st: &AppState, route: Option<&str>, uri: &Uri) -> Option<RequestDeadline> {
+        if route != Some("/$/export/{ds}") {
+            return None;
+        }
+        let timeout = timeout_param(st, &Params::from_query(uri));
+        let at = std::time::Instant::now().checked_add(timeout);
+        Some(RequestDeadline { timeout, at })
+    }
+}
+
 /// The `timeout` parameter of an update, capped at `--max-timeout`, else the server's
 /// update timeout (none by default).
 pub fn update_timeout(st: &AppState, params: &Params) -> Option<Duration> {

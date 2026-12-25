@@ -3,6 +3,7 @@
 
 pub mod feed;
 pub mod transfer;
+use crate::http::params::{RequestDeadline, with_timeout};
 use crate::ratelimit::Class;
 use crate::state::AppState;
 use axum::extract::{MatchedPath, Request, State};
@@ -663,11 +664,19 @@ pub fn initial_grant(st: &AppState, pool: &sparkles::sparql::pool::QueryPool) ->
 /// Run `next` with an initial grant of the query memory pool, waiting in arrival order
 /// up to `--query-admission-wait`, as [`admit`] does for the requests it classifies.
 /// The algorithm route selects its class from its body, so it calls this itself.
+///
+/// A request with a [`RequestDeadline`] waits no longer than that, and answers `408` once
+/// it has passed.
 pub async fn granted(st: &AppState, req: Request, next: Next) -> Response {
-    match acquire(st).await {
+    let limit = req.extensions().get::<RequestDeadline>().copied();
+    let control = limit.map(|limit| sparkles::task::Control {
+        deadline: limit.at,
+        ..Default::default()
+    });
+    match acquire_engine(st, control.as_ref()).await {
         Ok(Some(grant)) => GRANT.scope(Arc::new(grant), next.run(req)).await,
         Ok(None) => next.run(req).await,
-        Err(rejected) => rejected.into_response(),
+        Err(refused) => with_timeout(refused.into(), limit.map(|l| l.timeout)).into_response(),
     }
 }
 

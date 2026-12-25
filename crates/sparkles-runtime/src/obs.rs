@@ -604,6 +604,10 @@ pub async fn observe(State(st): State<Arc<AppState>>, mut req: Request, next: Ne
         .extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string());
+    let deadline = crate::http::params::RequestDeadline::of(&st, route.as_deref(), req.uri());
+    if let Some(deadline) = deadline {
+        req.extensions_mut().insert(deadline);
+    }
     let span = crate::otel::request_span(&id, req.method(), route.as_deref());
     let otel = crate::otel::on_request(&span, &req, route.as_deref(), &id);
     req.extensions_mut().insert(RequestSpan(span.clone()));

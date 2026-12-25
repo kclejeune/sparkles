@@ -1134,13 +1134,15 @@ impl futures_util::Stream for ExportBody {
 
 /// `GET /$/export/{ds}[?branch=&at=&timeout=]`: stream one snapshot as an archive. The
 /// export is listed as a task until its last byte is sent, so that cancelling the task,
-/// closing the connection or passing the deadline each stop it. It takes one of the
+/// closing the connection or passing the deadline each stop it. The deadline counts from
+/// the request's arrival, before it waited for query memory. An export takes one of the
 /// server's export slots, and is refused with `503` when none is free. A remote clone sends the
 /// time it has left as `timeout`, so both servers give up at the same moment.
 pub(super) async fn export(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    Extension(limit): Extension<params::RequestDeadline>,
     uri: Uri,
 ) -> ApiResult {
     if p.view(&name, sparkles_runtime::auth::Endpoint::GspR)
@@ -1154,8 +1156,7 @@ pub(super) async fn export(
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let at = history::at_param(&params)?;
-    let timeout = timeout_param(&st, &params);
-    let deadline = std::time::Instant::now().checked_add(timeout);
+    let deadline = limit.at;
     let branch = (ds.branch_name(), ds.store.branch_id());
     let task = match st.start_export(
         sparkles_runtime::auth::split_branch(&name).0,
@@ -1216,7 +1217,7 @@ pub(super) async fn export(
         },
     )
     .await
-    .map_err(|e| params::with_timeout(e, Some(timeout)))?;
+    .map_err(|e| params::with_timeout(e, Some(limit.timeout)))?;
     let abort = stream.abort_handle();
     let body = match stream {
         stream::Serialized::Whole { body, .. } => axum::body::Body::from(body),

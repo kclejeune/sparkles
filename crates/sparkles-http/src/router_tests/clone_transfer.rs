@@ -411,11 +411,58 @@ async fn an_export_takes_the_deadline_it_is_given() {
         assert_eq!(body.is_ok(), expected == "done", "{query}");
         assert_eq!(export_ended(&st).await.state, expected, "{query}");
     }
-    // a deadline that passes before the first byte is an error status
+    // a deadline that passes before the export starts is an error status without a task
+    let last = find(&st, EXPORT_TASK).unwrap().id;
     let r = get_uri(&app, "/$/export/prod?timeout=0.000001").await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
     assert_eq!(r.json()["timeoutSeconds"], 0.000001);
-    assert_eq!(export_ended(&st).await.state, "failed");
+    assert_eq!(find(&st, EXPORT_TASK).unwrap().id, last);
+}
+
+/// An export waits for query memory within its own deadline, which does not start again
+/// once the memory is free.
+#[tokio::test]
+async fn an_exports_deadline_includes_its_wait_for_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_secs(600);
+    let mut st =
+        AppState::with_memory(dir.path(), StoreOptions::default(), timeout, Some(64 << 20))
+            .unwrap();
+    st.admission.wait = timeout;
+    st.stream_idle_timeout = timeout;
+    let st = Arc::new(st);
+    let ds = st.create("prod", DbType::Persistent).unwrap();
+    load_rdf(&ds.store, &large(), oxrdfio::RdfFormat::TriG);
+    let app = router(st.clone());
+    let pool = st.catalog.pool().unwrap();
+
+    // the memory stays in use: the deadline ends the wait, and no export starts
+    let held = pool.try_grant(pool.capacity()).unwrap();
+    let r = get_uri(&app, "/$/export/prod?timeout=0.3");
+    let r = tokio::time::timeout(WAIT, r).await.unwrap();
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+    assert_eq!(r.json()["timeoutSeconds"], 0.3);
+    assert_eq!(pool.waiting(), 0);
+    assert!(find(&st, EXPORT_TASK).is_none());
+
+    // the memory is freed after 3 of 5 seconds: the unread export has the other 2
+    let start = Instant::now();
+    let request = empty_req("GET", "/$/export/prod?timeout=5");
+    let waiting = tokio::spawn(app.clone().oneshot(request));
+    eventually("a waiting export", || pool.waiting() == 1).await;
+    tokio::time::sleep_until((start + Duration::from_secs(3)).into()).await;
+    assert!(find(&st, EXPORT_TASK).is_none());
+    drop(held);
+    let r = waiting.await.unwrap().unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let task = export_ended(&st).await;
+    let took = start.elapsed();
+    assert_eq!(task.state, "failed", "{task:?}");
+    assert_eq!(task.message, Some(sparkles::Error::Timeout.to_string()));
+    // a deadline that started after the wait would pass at 8 seconds
+    assert!(took < Duration::from_millis(7500), "{took:?}");
+    let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+    assert!(body.is_err());
 }
 
 #[tokio::test]

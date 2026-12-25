@@ -2114,6 +2114,10 @@ it needs `admin` on that branch. The deadline is the server's default timeout, o
 the `timeout` query parameter in seconds, capped at `--max-timeout`. It counts from
 the request. The export byte limit applies as well.
 
+An export waits for its share of the query memory pool as a query does. The wait counts
+against the deadline. An export whose deadline passes during the wait answers `408` and
+is never listed, and one that waits longer than `--query-admission-wait` answers `503`.
+
 A server sends at most eight exports at once. This limit is separate from
 `--max-tasks`, so servers that clone from each other do not wait for each other's
 task slots. A further export is refused at once with `503`,
