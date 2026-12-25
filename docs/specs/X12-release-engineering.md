@@ -267,6 +267,7 @@ locking whose semantics differ from `flock`.
 | Generated secrets key | `secrets.key` in the server data directory | The existing opaque key representation is unversioned format 0. | primary |
 | Full-text index | Tantivy directory and `text.json` | `FORMAT` 2 (`text.rs`); another format is rebuilt on open | derived |
 | Vector index | `vector.json`, index files | config `FORMAT_VERSION` 1, file `SPKVEC` `FILE_VERSION` 1 | derived |
+| Vector projections | `gen-*/vectors/INDEX.METHOD.spkp` | magic `SPKPROJ\0`, `FILE_VERSION` 1; another version is not read, and the next projection replaces the file | derived |
 | Spatial index | `geo.json`, index files | config `FORMAT_VERSION` 1, `LITERALS_VERSION` 2, file `SPKGEO` `FILE_VERSION` 1 | derived |
 | ShEx guard typing | `validation-typing.bin` | magic `SPXTYP01` and a u32 format 1; another version is discarded and rebuilt | derived |
 | Checked migration state | `.migrate-checked` at the root or checked copy | JSON format 1 records the cleanup mode and the exact old sibling directory. Unknown versions and ambiguous bare legacy markers are refused. | config |

@@ -32,6 +32,7 @@ use crate::vector::config::{
     VectorIndexConfig, VectorIndexStatus, VectorMemory, VectorOverlay, validate_name,
 };
 use crate::vector::persist::{self, Identity};
+use crate::vector::projection_file;
 use crate::vector::{BuildCtl, Built, Carry, Outcome, build_index};
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::BTreeMap;
@@ -221,6 +222,9 @@ impl Store {
             }
             None => {
                 gv.remove_built(name);
+                if let Some(dir) = self.own_vector_dir(&snap) {
+                    gv.with_files(|| projection_file::remove(&dir, name));
+                }
                 self.spawn_vector_build(entry, snap, true, None);
             }
         }
@@ -252,7 +256,10 @@ impl Store {
         gv.remove_built(name);
         self.embed_configure(name, None);
         if let Some(dir) = self.vector_dir(&snap) {
-            gv.with_files(|| persist::remove(&dir, Some(name)));
+            gv.with_files(|| {
+                persist::remove(&dir, Some(name));
+                projection_file::remove(&dir, name);
+            });
         }
         Ok(())
     }
@@ -483,6 +490,168 @@ impl Store {
             check,
             progress,
         )
+    }
+
+    /// The configured indexes, by name, with their configurations.
+    pub fn vector_index_configs(&self) -> Result<Vec<(String, VectorIndexConfig)>> {
+        self.snapshot().check_index_config(AuxiliaryIndex::Vector)?;
+        Ok((self.vector.indexes.read().iter())
+            .map(|(n, e)| (n.clone(), e.config.clone()))
+            .collect())
+    }
+
+    /// The indexes that [`vector_projection_for`](Self::vector_projection_for) projects for
+    /// `access`: those with a row it reads. An index it reads no vector of is left out
+    /// whether it is hidden, being built or failed, since naming it would tell of its
+    /// predicate. `preparation` pays for the view and stops the work, as it does there.
+    pub fn vector_indexes_for(
+        &self,
+        access: &crate::access::GraphAccess,
+        preparation: &crate::access::Preparation,
+    ) -> Result<Vec<(String, VectorIndexConfig)>> {
+        use crate::vector::projection::{Readable, any_row};
+        preparation.check()?;
+        let Ok(mut all) = self.vector_index_configs() else {
+            return Ok(Vec::new());
+        };
+        all.retain(|(name, _)| self.check_vector_index(name).is_ok());
+        if all.is_empty() {
+            return Ok(all);
+        }
+        let head = self.snapshot().pin_live_evidence();
+        let (snap, readable) = Readable::of(access, &head, preparation)?;
+        let check = || preparation.check();
+        let mut out = Vec::new();
+        for (name, cfg) in all {
+            let Some(b) = snap.generation.vectors.built(&name) else {
+                continue;
+            };
+            // the build of an index since replaced names another predicate
+            if b.config.predicate != cfg.predicate {
+                continue;
+            }
+            let Some(pred) = crate::vector::live::pred_in(&b, &snap) else {
+                continue;
+            };
+            if any_row(&snap, &readable, pred, &b.segment, &check)? {
+                out.push((name, cfg));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The directory of `snap`'s index files when this store writes them. A linked branch
+    /// reads its base's files and writes none.
+    fn own_vector_dir(&self, snap: &Snapshot) -> Option<std::path::PathBuf> {
+        (self.opts.vector_files
+            && snap.generation.linked().is_none()
+            && snap.generation._base.is_none())
+        .then(|| self.vector_dir(snap))
+        .flatten()
+    }
+
+    /// What a projection file of `snap`'s state records. `None` for a state without a
+    /// commit record, whose projections are not written.
+    fn projection_identity(&self, snap: &Snapshot) -> Option<projection_file::Identity> {
+        if snap.historical || snap.mask.is_some() || !snap.cacheable {
+            return None;
+        }
+        let c = self.commit(snap.commit)?;
+        Some(projection_file::Identity {
+            dataset: snap.dataset_id,
+            branch: snap.branch_id,
+            generation: snap.generation.name.clone(),
+            commit: snap.commit,
+            timestamp_ms: c.timestamp_ms,
+            inserted: c.inserted,
+            deleted: c.deleted,
+            quads: c.quads,
+        })
+    }
+
+    /// Write `p` beside its index's file, for [`load_vector_projection`](Self::load_vector_projection)
+    /// after a restart. `false` when this store keeps no such files, as an in-memory store
+    /// and a branch do not, when `p` was computed under a view, or when its generation was
+    /// replaced meanwhile.
+    pub fn save_vector_projection(&self, p: &crate::vector::Projection) -> Result<bool> {
+        let snap = &p.snapshot;
+        if p.readable.restricted() {
+            return Ok(false);
+        }
+        let (Some(dir), Some(identity)) =
+            (self.own_vector_dir(snap), self.projection_identity(snap))
+        else {
+            return Ok(false);
+        };
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        let path = projection_file::file_of(&dir, &p.index, p.method);
+        // the lock keeps the write and a drop or replacement of the index apart, so a
+        // dropped index's projection is not written after its files went
+        snap.generation
+            .vectors
+            .with_files(|| {
+                let current = self.vector.indexes.read().get(&p.index).is_some_and(|e| {
+                    e.config.predicate == p.predicate
+                        && e.config.dimension == p.dimension
+                        && e.config.metric == p.metric
+                });
+                if current {
+                    projection_file::write(&path, &identity, p)?;
+                }
+                Ok(current)
+            })
+            .unwrap_or(Ok(false))
+    }
+
+    /// The projection of index `name` by `method` that was written at the head's own
+    /// commit, or `None`. `admit` hears its bytes before they are read, and its error
+    /// refuses them. A file of another state, a damaged one and one of an unknown format
+    /// version are left alone, and the next projection computed replaces them.
+    pub fn load_vector_projection(
+        &self,
+        name: &str,
+        method: crate::vector::ProjectionMethod,
+        admit: crate::vector::projection::Admit<'_>,
+    ) -> Result<Option<crate::vector::Projection>> {
+        let snap = self.snapshot();
+        let Some(cfg) = (self.vector.indexes.read().get(name)).map(|e| e.config.clone()) else {
+            return Ok(None);
+        };
+        let (Some(dir), Some(identity)) =
+            (self.own_vector_dir(&snap), self.projection_identity(&snap))
+        else {
+            return Ok(None);
+        };
+        let path = projection_file::file_of(&dir, name, method);
+        let unused = |p: projection_file::Problem| {
+            use projection_file::Problem;
+            match p {
+                Problem::Missing | Problem::Other => {}
+                p => {
+                    tracing::warn!(target: "sparkles::store::vector", "projection file {}: {p}; it is not used", path.display())
+                }
+            }
+            Ok(None)
+        };
+        let bytes = match projection_file::bytes(&path) {
+            Ok(b) => b,
+            Err(p) => return unused(p),
+        };
+        admit(bytes)?;
+        let expect = projection_file::Expect {
+            identity: &identity,
+            index: name,
+            method,
+            predicate: &cfg.predicate,
+            metric: cfg.metric,
+            dimension: cfg.dimension,
+        };
+        match projection_file::read(&path, &expect, &snap) {
+            Ok(p) => Ok(Some(p)),
+            Err(p) => unused(p),
+        }
     }
 
     /// Measure index `name`'s recall@k against the exact search: `samples` stored

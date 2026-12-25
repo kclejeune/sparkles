@@ -496,6 +496,31 @@ impl Rows {
     }
 }
 
+/// Whether a view reads a row of `pred`: exactly when [`Rows::count`] counts one for it. It
+/// stops at the first row.
+pub(crate) fn any_row(
+    snap: &Snapshot,
+    readable: &Readable,
+    pred: u64,
+    seg: &Segment,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<bool> {
+    let pi = Perm::Pso.index();
+    for (i, k) in snap.delta.ins[pi].range(keys_of(pred)).enumerate() {
+        tick(i, check)?;
+        if readable.reads(k[3]) {
+            return Ok(true);
+        }
+    }
+    for (i, [s, o, g]) in seg.ids.iter().enumerate() {
+        tick(i, check)?;
+        if readable.reads(*g) && !snap.delta.del[pi].contains(&[pred, *s, *o, *g]) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// An upper bound of the bytes of a set of `n` deletions allocated at once: keys of 24
 /// bytes and a control byte each, in a table at most seven eighths full whose size is a
 /// power of two.
@@ -797,7 +822,7 @@ fn layout_edges(
     edges
 }
 
-fn bounds_of(xy: &[[f32; 2]]) -> [f32; 4] {
+pub(super) fn bounds_of(xy: &[[f32; 2]]) -> [f32; 4] {
     if xy.is_empty() {
         return [0.0, 0.0, 1.0, 1.0];
     }

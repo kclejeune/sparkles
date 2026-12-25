@@ -2427,6 +2427,12 @@ impl Checker<'_> {
                     .file(format!("{}/{f}", crate::vector::persist::DIR)),
             );
         }
+        for (f, problem) in crate::vector::projection_file::check_files(gen_dir, self.full) {
+            run.add(
+                Issue::warning(format!("{problem}: the projection is computed again"))
+                    .file(format!("{}/{f}", crate::vector::persist::DIR)),
+            );
+        }
         let mut done = run.done(format!(
             "{} indexes configured; {} {}",
             cfg.indexes.len(),

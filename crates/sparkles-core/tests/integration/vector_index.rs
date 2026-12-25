@@ -1034,3 +1034,142 @@ fn small_carries_stay_on_the_compaction_thread() {
     assert!(st.last_build.unwrap().carried);
     s.pause_vector_builds(false);
 }
+
+/// The projection of index `emb`, computed at the head.
+fn projection(s: &Store) -> vector::Projection {
+    s.vector_projection(
+        "emb",
+        &vector::ProjectionConfig::default(),
+        &|_| Ok(()),
+        &|| Ok(()),
+        &|_| {},
+    )
+    .unwrap()
+}
+
+/// A projection's file answers the same projection after a restart, only at the commit it
+/// was made at, and a damaged file and one of an unknown version are left alone.
+#[test]
+fn a_projection_file_is_read_only_for_its_own_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let vs = clustered(300, 11);
+    let s = store_with(
+        Store::open(dir.path(), StoreOptions::default()).unwrap(),
+        &vs,
+    );
+    load(
+        &s,
+        "<urn:n1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:C> .\n".into(),
+    );
+    s.create_vector_index("emb", config(0)).unwrap();
+    s.wait_vector_index("emb").unwrap();
+    let p = projection(&s);
+    assert!(s.save_vector_projection(&p).unwrap());
+    let pca = vector::ProjectionMethod::Pca;
+    let none = |_: u64| Ok(());
+    // the bytes are heard before the columns are read, and a refusal is passed on
+    let heard = std::sync::Mutex::new(0);
+    s.load_vector_projection("emb", pca, &|b| {
+        *heard.lock().unwrap() = b;
+        Ok(())
+    })
+    .unwrap()
+    .expect("the file is of the head");
+    assert_eq!(*heard.lock().unwrap(), p.bytes());
+    assert!(
+        s.load_vector_projection("emb", pca, &|_| Err(sparkles_core::Error::invalid("no")))
+            .is_err()
+    );
+    drop(s);
+
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let r = s
+        .load_vector_projection("emb", pca, &none)
+        .unwrap()
+        .expect("the file outlives a restart");
+    assert_eq!(r.subjects, p.subjects);
+    assert_eq!(r.xy, p.xy);
+    assert_eq!(r.classes, p.classes);
+    assert_eq!(r.class_ids, p.class_ids);
+    assert_eq!(r.class_counts, p.class_counts);
+    assert_eq!(r.priority, p.priority);
+    assert_eq!(r.bounds, p.bounds);
+    assert_eq!(r.explained, p.explained);
+    assert_eq!((r.vectors, r.dimension), (p.vectors, p.dimension));
+    // no file was written for the other method
+    let neighbours = vector::ProjectionMethod::Neighbours;
+    assert!(
+        s.load_vector_projection("emb", neighbours, &none)
+            .unwrap()
+            .is_none()
+    );
+
+    let file = walk(dir.path())
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|x| x == "spkp"))
+        .expect("a projection file");
+    let good = std::fs::read(&file).unwrap();
+    let refused = |bytes: &[u8]| {
+        std::fs::write(&file, bytes).unwrap();
+        assert!(
+            s.load_vector_projection("emb", pca, &none)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "the file is kept");
+        assert!(
+            !vector::projection_file::check_files(file.parent().unwrap().parent().unwrap(), true)
+                .is_empty()
+        );
+    };
+    let mut newer = good.clone();
+    newer[8] = 2;
+    refused(&newer);
+    for at in [0, 12, 40, good.len() / 2, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 0x40;
+        refused(&bad);
+    }
+    refused(&good[..good.len() - 1]);
+    refused(&good[..10]);
+    refused(&[good.as_slice(), &[0]].concat());
+
+    // the next projection replaces a file that cannot be used
+    assert!(s.save_vector_projection(&projection(&s)).unwrap());
+    assert!(
+        s.load_vector_projection("emb", pca, &none)
+            .unwrap()
+            .is_some()
+    );
+    // a commit ends its use, and dropping the index removes it
+    load(&s, "<urn:x> <urn:p> <urn:y> .\n".into());
+    assert!(
+        s.load_vector_projection("emb", pca, &none)
+            .unwrap()
+            .is_none()
+    );
+    assert!(file.exists());
+    s.drop_vector_index("emb").unwrap();
+    assert!(!file.exists());
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.file_type().unwrap().is_dir() {
+            out.extend(walk(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// A store in memory keeps no projection file.
+#[test]
+fn a_store_in_memory_writes_no_projection() {
+    let s = store_with(Store::in_memory(StoreOptions::default()), &clustered(50, 3));
+    s.create_vector_index("emb", config(0)).unwrap();
+    s.wait_vector_index("emb").unwrap();
+    assert!(!s.save_vector_projection(&projection(&s)).unwrap());
+}

@@ -535,6 +535,17 @@ pub const VECTOR: FileKind = FileKind {
     reads: &[1],
 };
 
+/// The kept projections of the vector indexes (spec U11). A version this build does not
+/// read is left in place until the next projection of its index replaces it.
+pub const VECTOR_PROJECTION: FileKind = FileKind {
+    id: "vector-projection",
+    files: "gen-NNNN/vectors/INDEX.METHOD.spkp",
+    marker: "the u32 after the `SPKPROJ` magic; another version is ignored and the projection computed again",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The spatial index.
 pub const GEO: FileKind = FileKind {
     id: "geo",
@@ -959,6 +970,7 @@ pub const KINDS: &[&FileKind] = &[
     &SECRETS_KEY,
     &TEXT,
     &VECTOR,
+    &VECTOR_PROJECTION,
     &GEO,
     &VALIDATION_TYPING,
     &VALIDATION_RECORD,
@@ -1912,6 +1924,10 @@ mod tests {
         );
         assert_eq!(crate::commit::DATASET_FORMAT, 2);
         assert_eq!(VECTOR.writes, crate::vector::config::FORMAT_VERSION);
+        assert_eq!(
+            VECTOR_PROJECTION.writes,
+            crate::vector::projection_file::FILE_VERSION
+        );
         assert_eq!(GEO.writes, crate::geo::config::FORMAT_VERSION);
         assert_eq!(SPILL.writes, u32::from(crate::spill::FORMAT_VERSION));
         assert_eq!(VIEW_STATE.writes, crate::view_contract::persist::FORMAT);

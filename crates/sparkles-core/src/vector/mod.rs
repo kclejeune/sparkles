@@ -779,6 +779,7 @@ pub mod live;
 pub mod persist;
 pub(crate) mod pq;
 pub mod projection;
+pub mod projection_file;
 pub(crate) mod quant;
 mod search;
 
