@@ -19,7 +19,7 @@ pub(crate) fn damaged(trig: &str, indexes: &[&str]) -> (tempfile::TempDir, PathB
         bulk_threshold: 0,
         // the damage below names the files of the flat layout
         build: crate::builder::BuildOptions::default()
-            .with_index_format(crate::builder::IndexFormat::Format5),
+            .with_index_format(crate::builder::IndexFormat::Flat),
         ..StoreOptions::default()
     };
     let s = Store::open(&root, bulk).unwrap();

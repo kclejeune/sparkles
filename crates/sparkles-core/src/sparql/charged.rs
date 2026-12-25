@@ -66,7 +66,7 @@ use std::hash::Hasher;
 use std::ops::Deref;
 
 /// Hash tables keyed by term IDs keep the full words for equality.
-/// Format 6 grid labels have many trailing zeros. FxHash multiplies the word
+/// `partitioned` grid labels have many trailing zeros. FxHash multiplies the word
 /// and rotates it left by 26 on 64-bit hosts, so a shift of 38 or more leaves
 /// all seven hashbrown tag bits zero. Fold high bits down before multiplying.
 pub(super) type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
@@ -637,7 +637,7 @@ impl Rows {
 
     /// The hash of a row of IDs. Every row of a set has the set's width, so the hash
     /// leaves the length out. [`IdHasher`] folds each ID, which keeps the table's tags
-    /// apart when every column holds Format 6 grid labels.
+    /// apart when every column holds `partitioned` grid labels.
     #[inline]
     pub(super) fn hash(key: &[Id]) -> u64 {
         let mut hasher = IdHasher::default();

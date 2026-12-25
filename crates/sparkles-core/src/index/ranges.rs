@@ -269,7 +269,7 @@ impl PermIndex {
         let bytes = (count as u64)
             .checked_mul(size_of::<BlockMeta>() as u64)
             .ok_or_else(|| bad("block directory size"))?;
-        // Stat outside LIVE. An older Format 6 snapshot or an independent
+        // Stat outside LIVE. An older `partitioned` snapshot or an independent
         // copy can share the directory without sharing verified seed files.
         let mut files = Vec::new();
         if layered {

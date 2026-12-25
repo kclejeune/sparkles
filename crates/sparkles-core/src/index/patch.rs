@@ -54,7 +54,7 @@ impl PermWriter {
             data: src.mapping(b)?,
         };
         let segments = src.segs.count(b);
-        // Format 6 checks coverage when opening its range directory. Format 5
+        // `partitioned` checks coverage when opening its range directory. `flat`
         // also needs to reject unclaimed trailing bytes before a patch.
         if src.ranges.is_none() {
             for (c, len) in m.col_len.iter().enumerate() {

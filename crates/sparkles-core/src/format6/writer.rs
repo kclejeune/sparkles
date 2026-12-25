@@ -1,4 +1,4 @@
-//! Format 6 member installation and directory publication.
+//! `partitioned` member installation and directory publication.
 pub(crate) mod full;
 use super::*;
 #[cfg(test)]

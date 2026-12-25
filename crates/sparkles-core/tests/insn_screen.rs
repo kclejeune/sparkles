@@ -215,7 +215,7 @@ fn options(codec: Option<VocabCodec>) -> StoreOptions {
         build: BuildOptions {
             vocab_codec: codec,
             // the cases read the vocabulary files of the flat layout
-            index_format: Some(sparkles_core::builder::IndexFormat::Format5),
+            index_format: Some(sparkles_core::builder::IndexFormat::Flat),
             ..Default::default()
         },
         ..Default::default()

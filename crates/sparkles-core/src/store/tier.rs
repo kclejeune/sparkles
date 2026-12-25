@@ -1,4 +1,4 @@
-//! Immutable, version-addressed Format 6 permutation data. A backend must
+//! Immutable, version-addressed `partitioned` permutation data. A backend must
 //! provide conditional creation and retention of both objects and receipts.
 //! No list or delete operation is required or permitted.
 use crate::{
@@ -711,7 +711,7 @@ impl super::Store {
         Ok(())
     }
 
-    /// Transfer the current, durably switched Format 6 base. Each range is
+    /// Transfer the current, durably switched `partitioned` base. Each range is
     /// independently retryable. A failure leaves the affected data local.
     pub fn tier_current(&self) -> Result<usize> {
         allow_remote()?;

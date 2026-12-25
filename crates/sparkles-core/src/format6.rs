@@ -136,7 +136,7 @@ pub(crate) fn parse<C: BudgetControl>(
         struct LayoutVersion {
             version: u32,
         }
-        let probe = control.json::<Probe>(bytes, "Format 7 layout")?;
+        let probe = control.json::<Probe>(bytes, "lsm layout")?;
         control.release(probe.charge);
         runs::check_version(probe.value.layout.version)?;
     }
@@ -145,7 +145,7 @@ pub(crate) fn parse<C: BudgetControl>(
     crate::builder::check_features(label, &meta.features, by)?;
     let layered = meta.format_version == runs::VERSION;
     if layered != h.value.2 || layered != meta.has_feature(runs::FEATURE) {
-        return Err(bad("Format 7 requires layout and delta-runs-v1 together"));
+        return Err(bad("lsm requires layout and delta-runs-v1 together"));
     }
     if meta.format_version == VERSION || layered {
         let directory = meta
@@ -155,10 +155,10 @@ pub(crate) fn parse<C: BudgetControl>(
         directory.validate(meta)?;
     } else {
         if meta.has_feature(crate::builder::FEATURE_DEFAULT_GSPO) {
-            return Err(bad("default-gspo-v1 requires Format 6"));
+            return Err(bad("default-gspo-v1 requires partitioned"));
         }
         if meta.has_feature(crate::builder::FEATURE_BP128) {
-            return Err(bad("bp128-columns requires Format 6"));
+            return Err(bad("bp128-columns requires partitioned"));
         }
         meta.directory = None;
     }

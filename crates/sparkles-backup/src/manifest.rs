@@ -294,7 +294,7 @@ pub(crate) fn validate_controlled(
     {
         return bad(
             "indexFormat",
-            "inconsistent Format 7 feature requirements".into(),
+            "inconsistent lsm feature requirements".into(),
         );
     }
     if matches!(m.index_format, 6 | 7) {
@@ -808,7 +808,7 @@ pub(crate) fn check_generation(
             }
             _ => bad(&e.to_string()),
         })?;
-    // A legacy Format 5 manifest may omit its feature list. The generation
+    // A legacy `flat` manifest may omit its feature list. The generation
     // reader above still checks all features declared in meta.json.
     if generation == m.generation
         && (m.index_format != meta.format_version
@@ -817,7 +817,7 @@ pub(crate) fn check_generation(
         return Err(bad("index metadata differs from manifest"));
     }
     if meta.format_version == 7 && !m.requires.iter().any(|f| f == "delta-runs/1") {
-        return Err(bad("missing Format 7 backup requirement"));
+        return Err(bad("missing lsm backup requirement"));
     }
     let required = meta.required_reader(files.contains_key("stats.bin"));
     let Some(d) = meta.directory else {

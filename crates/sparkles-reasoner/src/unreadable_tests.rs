@@ -36,7 +36,7 @@ fn damaged(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
         bulk_threshold: 0,
         // the damage below names the files of the flat layout
         build: sparkles_core::builder::BuildOptions::default()
-            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+            .with_index_format(sparkles_core::builder::IndexFormat::Flat),
         ..StoreOptions::default()
     };
     let s = Store::open(&root, bulk).unwrap();

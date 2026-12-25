@@ -10,7 +10,7 @@ async fn retained_format5_requires_the_declared_binary_sets() {
     make_db(&dir);
     let options = sparkles_core::store::StoreOptions {
         build: sparkles_core::builder::BuildOptions::default()
-            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+            .with_index_format(sparkles_core::builder::IndexFormat::Flat),
         ..Default::default()
     };
     let db = Store::open(&dir, options).unwrap();

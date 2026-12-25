@@ -152,45 +152,102 @@ impl BuildOptions {
         self.index_format = Some(format);
         self
     }
+
+    /// Refuse a selection of `lsm` that this process cannot write.
+    pub(crate) fn check_index_format(&self) -> Result<()> {
+        if self.index_format == Some(IndexFormat::Lsm) && !*crate::format6::runs::WRITE {
+            return Err(Error::Unsupported(
+                "the lsm index format is selected for the whole process: start it with \
+                 SPARKLES_INDEX_FORMAT=lsm on a Unix host"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// The index formats a new persistent dataset can select. Format 7 is not among them,
-/// since its writer switch (`SPARKLES_FORMAT7_LSM=1`) applies to the whole process.
+/// The index formats a new persistent dataset can select. `meta.json` and the wire
+/// protocols record the number that [`format_version`](Self::format_version) gives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IndexFormat {
-    /// One file per permutation column set and one vocabulary.
-    Format5,
-    /// Partitioned vocabularies and permutation ranges (spec X16 Phase 7).
+    /// `flat` (`format_version` 5): one file per permutation column set and one
+    /// vocabulary.
+    Flat,
+    /// `partitioned` (`format_version` 6): partitioned vocabularies and immutable
+    /// permutation ranges (spec X16 Phase 7).
     #[default]
-    Format6,
+    Partitioned,
+    /// `lsm` (`format_version` 7): a partitioned base with linked immutable runs. Its
+    /// writer changes the delta representation of every store in the process, so it is
+    /// selected for the whole process with `SPARKLES_INDEX_FORMAT=lsm`, on Unix only.
+    /// Opening a dataset with this value in any other process is an error.
+    Lsm,
 }
 
 impl IndexFormat {
-    /// The format of `SPARKLES_INDEX_FORMAT` (`5` or `6`), read once per process, else
-    /// Format 6. Any other value is reported and ignored.
+    /// The format that `SPARKLES_INDEX_FORMAT` names, read once per process, else
+    /// `partitioned`. An unknown name is reported and ignored, and so is `lsm` where
+    /// its writer is not available.
     pub fn process_default() -> Self {
-        static DEFAULT: std::sync::LazyLock<IndexFormat> =
-            std::sync::LazyLock::new(|| match std::env::var_os("SPARKLES_INDEX_FORMAT") {
-                None => IndexFormat::default(),
-                Some(value) => IndexFormat::parse(&value).unwrap_or_else(|| {
+        static DEFAULT: std::sync::LazyLock<IndexFormat> = std::sync::LazyLock::new(|| {
+            let Some(value) = std::env::var_os("SPARKLES_INDEX_FORMAT") else {
+                return IndexFormat::default();
+            };
+            match value.to_str().and_then(IndexFormat::parse) {
+                Some(IndexFormat::Lsm) if !cfg!(unix) => {
+                    tracing::warn!(
+                        target: "sparkles::builder",
+                        "the lsm index format needs a Unix host, using partitioned"
+                    );
+                    IndexFormat::default()
+                }
+                Some(format) => format,
+                None => {
                     tracing::warn!(
                         target: "sparkles::builder",
                         ?value,
-                        "SPARKLES_INDEX_FORMAT must be 5 or 6, using Format 6"
+                        "SPARKLES_INDEX_FORMAT must be flat, partitioned or lsm, using partitioned"
                     );
                     IndexFormat::default()
-                }),
-            });
+                }
+            }
+        });
         *DEFAULT
     }
 
-    pub(crate) fn parse(value: &std::ffi::OsStr) -> Option<Self> {
-        match value.to_str()? {
-            "5" => Some(Self::Format5),
-            "6" => Some(Self::Format6),
+    /// The format called `name`: `flat`, `partitioned` or `lsm`, or the number `5`, `6`
+    /// or `7` as an older alias.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "flat" | "5" => Some(Self::Flat),
+            "partitioned" | "6" => Some(Self::Partitioned),
+            "lsm" | "7" => Some(Self::Lsm),
             _ => None,
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Partitioned => "partitioned",
+            Self::Lsm => "lsm",
+        }
+    }
+
+    /// The `format_version` that a generation of this format records.
+    pub fn format_version(self) -> u32 {
+        match self {
+            Self::Flat => FORMAT_VERSION,
+            Self::Partitioned => crate::format6::VERSION,
+            Self::Lsm => crate::format6::runs::VERSION,
+        }
+    }
+}
+
+impl std::fmt::Display for IndexFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -376,7 +433,7 @@ impl IndexMeta {
         reader
     }
 
-    /// Common logical metadata. The Format 6 writer attaches its physical
+    /// Common logical metadata. The `partitioned` writer attaches its physical
     /// directory only after the ranges and all sidecar descriptors are complete.
     pub(crate) fn generation(
         quads: u64,
@@ -464,8 +521,8 @@ impl IndexMeta {
 
 /// The flat index format (spec X16 Phase 1), which [`Builder::finish`] writes. It holds
 /// the empty first generation of every dataset, in-memory datasets, and datasets that
-/// select [`IndexFormat::Format5`]. New persistent datasets otherwise build Format 6
-/// ([`IndexFormat`]).
+/// select [`IndexFormat::Flat`]. New persistent datasets otherwise build
+/// [`IndexFormat::Partitioned`].
 /// Each column is one frame per segment with a `.seg` directory (spec X07 §6.5), the
 /// `features` of [`IndexMeta`] are always listed, and the sparse vocabulary index
 /// `vocab.idx` is required. The pre-release formats 2 to 4 are refused with the
@@ -482,7 +539,7 @@ pub const FEATURE_FSST_VOCAB: &str = "fsst-vocab";
 /// The generation writes a version 2 sparse vocabulary index.
 pub const FEATURE_VOCAB_DIGEST: &str = "vocab-idx-digest";
 
-/// A Format 6 generation with at least one BP01 column range.
+/// A `partitioned` generation with at least one BP01 column range.
 pub(crate) const FEATURE_BP128: &str = "bp128-columns";
 
 /// GSPO projects the single default graph from physical SPO ranges.
@@ -2204,7 +2261,7 @@ enum EitherWriter<'a> {
     Ranges(Output<'a>),
 }
 
-/// Statistics, row count and any completed Format 6 ranges.
+/// Statistics, row count and any completed `partitioned` ranges.
 type Built = (
     Perm,
     Option<StatsCollector<sparkles_budget::MemoryLease>>,

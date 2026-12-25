@@ -380,7 +380,7 @@ impl Stats {
         Ok(())
     }
 
-    /// Format 5 enumerates files by name. Recheck the path used for a live
+    /// `flat` enumerates files by name. Recheck the path used for a live
     /// backup or clone, since a valid mapping can outlive an unlinked file.
     pub(crate) fn verify_set_source(
         &self,

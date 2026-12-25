@@ -2950,7 +2950,7 @@ pub(crate) fn unallocated_lookup() -> Error {
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
-    /// Optional versioned cache and immutable backend for Format 6 ranges.
+    /// Optional versioned cache and immutable backend for `partitioned` ranges.
     pub segment_tier: Option<Arc<tier::SegmentTier>>,
     /// Observes WAL replay during this open. Use a fresh handle for each opening.
     pub replay_progress: Option<Arc<ReplayProgress>>,
@@ -5004,6 +5004,7 @@ impl Store {
         index_settings_source: Option<IndexSettingsSource>,
         collect_on_open: bool,
     ) -> Result<Store> {
+        opts.build.check_index_format()?;
         // Do not retain startup hooks in the store or propagate them to branch opens.
         let progress = opts.replay_progress.take();
         let progress = progress.as_deref();

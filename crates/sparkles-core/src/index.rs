@@ -3,7 +3,7 @@
 //! Every quad `(s, p, o, g)` is stored in several *permutations*, each a fully sorted
 //! sequence of 4-column keys. A permutation file is a sequence of blocks of up to
 //! [`BLOCK_ROWS`] rows. Each block stores its four columns separately
-//! with LZ4-compressed delta varints or the optional Format 6 BP01 codec. Block
+//! with LZ4-compressed delta varints or the optional `partitioned` BP01 codec. Block
 //! metadata holds the first and last keys, row offset and byte range in memory.
 //! A scan with a bound prefix touches only the blocks that can
 //! contain it, and exact range counts need at most two block decodes.
@@ -45,7 +45,7 @@ pub(crate) fn supported_segment_rows(n: usize) -> bool {
 }
 const SEG_MAGIC: &[u8; 8] = b"SPKSEG01";
 /// The segment header holds the magic, the segment size and the codec version.
-/// Zero denotes legacy LZ4. Only Format 6 permits the BP01 extension.
+/// Zero denotes legacy LZ4. Only `partitioned` permits the BP01 extension.
 const SEG_HEADER: usize = 16;
 
 pub(crate) fn parse_segment_header(bytes: &[u8], range: bool) -> Result<(usize, bool)> {
@@ -1316,7 +1316,7 @@ impl PermWriter {
             }
             return self.flush_block();
         }
-        // An unchanged Format 5 block has no range digest. Check every
+        // An unchanged `flat` block has no range digest. Check every
         // frame with the same bounded scratch as a patched block.
         let bytes = src.raw_block(b)?;
         let data = src.mapping(b)?;
@@ -1364,7 +1364,7 @@ impl PermWriter {
         self.data.get_ref().get_ref().sync_all()?;
         if let Some(mut seg) = self.seg.take() {
             if self.codec() == crate::format6::Codec::Bp01 {
-                // Legacy Format 6 readers require zero here and refuse the
+                // Legacy `partitioned` readers require zero here and refuse the
                 // range before any query or compaction can use its frames.
                 use std::io::{Seek, SeekFrom};
                 seg.seek(SeekFrom::Start(12))?;

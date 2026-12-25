@@ -22,10 +22,10 @@ fn uncached() -> StoreOptions {
     }
 }
 
-/// [`uncached`] with the flat Format 5 layout, whose `vocab.num` the legacy tests replace.
+/// [`uncached`] with the `flat` layout, whose `vocab.num` the legacy tests replace.
 fn uncached_flat() -> StoreOptions {
     let mut options = uncached();
-    options.build.index_format = Some(sparkles_core::builder::IndexFormat::Format5);
+    options.build.index_format = Some(sparkles_core::builder::IndexFormat::Flat);
     options
 }
 

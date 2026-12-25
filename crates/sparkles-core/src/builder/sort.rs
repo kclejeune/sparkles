@@ -74,7 +74,7 @@ impl Row for Compact {
             let value = u64::from(id);
             let tag = (value & !MASK) << 32;
             let payload = value & MASK;
-            // Full Format 6 grids start at one. Only vocabulary ranks use
+            // Full `partitioned` grids start at one. Only vocabulary ranks use
             // the grid, regardless of the column after reordering.
             if let Some(shift) = shift
                 && tag == (crate::id::Tag::Vocab as u64) << crate::id::PAYLOAD_BITS

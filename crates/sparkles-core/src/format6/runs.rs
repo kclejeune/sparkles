@@ -1,4 +1,4 @@
-//! Format 7. A run holds canonical SPOG transitions and six sorted u32
+//! The `lsm` format. A run holds canonical SPOG transitions and six sorted u32
 //! projections. Cuts are local to this seed, independent of the WAL sequence.
 use super::*;
 use crate::id::Id;
@@ -11,12 +11,13 @@ use std::{
 pub(crate) const VERSION: u32 = 7;
 pub(crate) const READER: u32 = 20;
 pub(crate) const FEATURE: &str = "delta-runs-v1";
-/// Opt-in experimental writer switch (`SPARKLES_FORMAT7_LSM=1`, Unix only), read at
-/// process startup. Enabling it permanently raises the written generation's on-disk
+/// Opt-in experimental writer switch (`SPARKLES_INDEX_FORMAT=lsm`, or the older
+/// `SPARKLES_FORMAT7_LSM=1`, Unix only), read at process startup. Enabling it permanently raises the written generation's on-disk
 /// `minimumReader` to 20 ([`READER`]).
 pub(crate) static WRITE: LazyLock<bool> = LazyLock::new(|| {
     cfg!(unix)
-        && std::env::var_os("SPARKLES_FORMAT7_LSM").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && (std::env::var_os("SPARKLES_FORMAT7_LSM").as_deref() == Some(std::ffi::OsStr::new("1"))
+            || crate::builder::IndexFormat::process_default() == crate::builder::IndexFormat::Lsm)
 });
 const HEADER: usize = 72;
 const ROW: usize = 33;
@@ -26,7 +27,7 @@ const MAX_ROWS: usize = 1 << 22;
 pub(super) fn check_version(version: u32) -> Result<()> {
     if version != 1 {
         return Err(Error::Unsupported(format!(
-            "Format 7 run layout version {version}"
+            "lsm run layout version {version}"
         )));
     }
     Ok(())
@@ -70,7 +71,7 @@ pub(crate) fn preflight(root: &Path, dir: &Path) -> Result<()> {
     }
     let meta = crate::builder::parse_index_meta(&bytes, "meta.json", None)?;
     if crate::commit::read_dataset_versions(root)?.is_none_or(|v| v.minimum_reader < READER) {
-        return Err(bad("Format 7 requires dataset reader 20"));
+        return Err(bad("lsm requires dataset reader 20"));
     }
     let layout = meta
         .directory

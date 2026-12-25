@@ -583,7 +583,7 @@ async fn the_inbox_reports_community_reports_it_cannot_read() {
         bulk_threshold: 0,
         // the damage below names the files of the flat layout
         build: sparkles::builder::BuildOptions::default()
-            .with_index_format(sparkles::builder::IndexFormat::Format5),
+            .with_index_format(sparkles::builder::IndexFormat::Flat),
         ..StoreOptions::default()
     };
     let store = Store::open(&db, bulk).unwrap();

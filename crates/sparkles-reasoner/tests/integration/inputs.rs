@@ -1065,9 +1065,9 @@ fn a_strict_closure_reports_an_unreadable_imports_scan() {
         &root,
         StoreOptions {
             bulk_threshold: 1,
-            // the test damages a Format 5 permutation file
+            // the test damages a `flat` permutation file
             build: sparkles_core::builder::BuildOptions::default()
-                .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+                .with_index_format(sparkles_core::builder::IndexFormat::Flat),
             ..StoreOptions::default()
         },
     )

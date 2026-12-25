@@ -208,6 +208,7 @@ impl Store {
     ) -> Result<CloneReport> {
         let started = std::time::Instant::now();
         check_control(opts)?;
+        options.build.check_index_format()?;
         let parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -315,7 +316,7 @@ impl Store {
             .build
             .index_format
             .unwrap_or_else(crate::builder::IndexFormat::process_default);
-        let meta = if prefer_virtual || format == crate::builder::IndexFormat::Format6 {
+        let meta = if prefer_virtual || format != crate::builder::IndexFormat::Flat {
             builder.finish_partitioned(id, 1, prefer_virtual)?
         } else {
             builder.finish()?

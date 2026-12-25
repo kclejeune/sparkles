@@ -1,4 +1,4 @@
-//! Format 6 column codec v1. Each segment starts with a frame tag outside
+//! `partitioned` column codec v1. Each segment starts with a frame tag outside
 //! the range of valid LZ4 size prefixes. Each group consumes 128 rows except
 //! the tail, whose length the block directory supplies. Packed groups store
 //! two independent lanes of 64 values in little-endian 128-bit words.

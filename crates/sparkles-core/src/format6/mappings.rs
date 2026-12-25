@@ -1,4 +1,4 @@
-//! Shared leases for immutable Format 6 members. A basename includes kind,
+//! Shared leases for immutable `partitioned` members. A basename includes kind,
 //! physical build UUID, local slot and suffix. A lease has no open descriptor.
 //! Only permutation data have a warm cache. The infallible fence and vocabulary
 //! APIs pin their local directories and tables for the lifetime of the reader.

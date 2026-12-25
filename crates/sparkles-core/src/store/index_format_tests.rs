@@ -12,7 +12,7 @@ const DATA: &str = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> \"x\" <urn:g> .\n
 fn default_writer() -> bool {
     !*crate::format6::WRITE_DEFAULT_GSPO
         && !*crate::format6::runs::WRITE
-        && IndexFormat::process_default() == IndexFormat::Format6
+        && IndexFormat::process_default() == IndexFormat::Partitioned
 }
 
 fn bulk(format: Option<IndexFormat>) -> StoreOptions {
@@ -70,14 +70,36 @@ fn sound(root: &Path, expected: &[String]) {
 }
 
 #[test]
-fn only_five_and_six_name_a_format() {
-    let parse = |s: &str| IndexFormat::parse(std::ffi::OsStr::new(s));
-    assert_eq!(parse("5"), Some(IndexFormat::Format5));
-    assert_eq!(parse("6"), Some(IndexFormat::Format6));
-    for other in ["", "7", "06", "format6"] {
-        assert_eq!(parse(other), None, "{other}");
+fn formats_are_selected_by_name_or_by_the_number_they_record() {
+    use IndexFormat::{Flat, Lsm, Partitioned};
+    for (format, name, number) in [
+        (Flat, "flat", 5),
+        (Partitioned, "partitioned", 6),
+        (Lsm, "lsm", 7),
+    ] {
+        assert_eq!(IndexFormat::parse(name), Some(format));
+        assert_eq!(IndexFormat::parse(&number.to_string()), Some(format));
+        assert_eq!(format.name(), name);
+        assert_eq!(format.to_string(), name);
+        assert_eq!(format.format_version(), number);
     }
-    assert_eq!(IndexFormat::default(), IndexFormat::Format6);
+    for other in ["", "4", "8", "06", "Flat", "format6"] {
+        assert_eq!(IndexFormat::parse(other), None, "{other}");
+    }
+    assert_eq!(IndexFormat::default(), Partitioned);
+}
+
+/// The `lsm` writer is a process-wide choice, so one store cannot ask for it.
+#[test]
+fn one_store_cannot_select_lsm() {
+    if *crate::format6::runs::WRITE {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let refused = Store::open(&root, bulk(Some(IndexFormat::Lsm)));
+    assert!(matches!(refused, Err(Error::Unsupported(_))));
+    assert!(!root.exists(), "the refusal created a dataset");
 }
 
 #[test]
@@ -116,7 +138,7 @@ fn a_new_dataset_builds_format6_by_bulk_load_and_by_compaction() {
 #[test]
 fn a_format6_dataset_survives_losing_every_quad() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Format6))).unwrap();
+    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Partitioned))).unwrap();
     s.load(&[source(DATA)]).unwrap();
     update(&s, "CLEAR ALL", &QueryOptions::default()).unwrap();
     s.compact().unwrap();
@@ -135,7 +157,7 @@ fn a_dataset_keeps_the_format_it_was_built_with() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Format5))).unwrap();
+    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Flat))).unwrap();
     s.load(&[source(DATA)]).unwrap();
     assert_eq!(format(&s), 5);
     drop(s);
@@ -150,7 +172,7 @@ fn a_dataset_keeps_the_format_it_was_built_with() {
     assert_eq!(format(&s), 6);
     let expected = dump(&s);
     drop(s);
-    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Format5))).unwrap();
+    let s = Store::open(dir.path(), bulk(Some(IndexFormat::Flat))).unwrap();
     insert(&s, "urn:after");
     s.compact().unwrap();
     assert_eq!(format(&s), 6);
@@ -199,7 +221,7 @@ fn rebuilt_clones_and_archive_imports_choose_their_format() {
     };
     for (kind, options, expected_format) in [
         ("six", bulk(None), 6),
-        ("five", bulk(Some(IndexFormat::Format5)), 5),
+        ("five", bulk(Some(IndexFormat::Flat)), 5),
     ] {
         let s = Store::open(&dir.path().join(kind), options.clone()).unwrap();
         s.load(&[source(DATA)]).unwrap();

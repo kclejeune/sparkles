@@ -133,13 +133,12 @@ mod write_lookup_sequences;
 mod writer_goldens;
 mod x07_warm_hints;
 
-/// Options of a dataset whose first index build keeps the flat Format 5 layout, for tests
-/// that read or damage its files or assert the streaming, staged and block-level
-/// partial builds.
+/// Options of a dataset whose first index build is `flat`, for tests that read or damage
+/// its files or assert the streaming, staged and block-level partial builds.
 fn flat_options() -> sparkles_core::store::StoreOptions {
     sparkles_core::store::StoreOptions {
         build: sparkles_core::builder::BuildOptions::default()
-            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+            .with_index_format(sparkles_core::builder::IndexFormat::Flat),
         ..Default::default()
     }
 }

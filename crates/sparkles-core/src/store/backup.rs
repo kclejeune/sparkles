@@ -1507,7 +1507,7 @@ impl BackupCapture {
         crate::commit::captured_dataset_reader(bytes)
     }
 
-    /// Enumerate a Format 6 closure only after all immutable members have
+    /// Enumerate a `partitioned` closure only after all immutable members have
     /// been verified. Legacy generations keep their existing file selection.
     #[doc(hidden)]
     pub fn partitioned_files(

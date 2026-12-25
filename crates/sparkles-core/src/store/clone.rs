@@ -1201,6 +1201,9 @@ impl Store {
         .max(1);
         let mut seen = 0u64;
         report(opts, 0.0, "copying quads");
+        if persistent.is_some() && self.root.is_none() {
+            self.opts.build.check_index_format()?;
+        }
         let meta = self.build_from_snapshot(
             gdir,
             snap,

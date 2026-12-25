@@ -209,7 +209,7 @@ pub const DATASET: FileKind = FileKind {
     ],
 };
 
-/// Physical proof of an immutable object version for one Format 6 range.
+/// Physical proof of an immutable object version for one `partitioned` range.
 pub const TIER_RECEIPT: FileKind = FileKind {
     id: "tier-receipt",
     files: "gen-*/*.tier",
@@ -230,11 +230,11 @@ pub const SEGMENT_CACHE: FileKind = FileKind {
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
-/// Format 5 is the segmented layout of spec X07 §6.5 with the `features` list of spec
+/// `flat` is the segmented layout of spec X07 §6.5 with the `features` list of spec
 /// X11 §7.1 always present in meta.json, empty for a generation without one, and the
 /// sparse vocabulary index `vocab.idx` required. `writes` is that layout, which holds
-/// every empty first generation. Formats 6 and 7 are written as well, for the datasets
-/// that [`crate::builder::IndexFormat`] or the Format 7 writer selects.
+/// every empty first generation. `partitioned` (6) and `lsm` (7) are written
+/// as well, for the datasets that [`crate::builder::IndexFormat`] selects.
 pub const INDEX: FileKind = FileKind {
     id: "index",
     files: "gen-*/meta.json and the index files",
@@ -265,7 +265,7 @@ pub const VOCAB_INDEX: FileKind = FileKind {
     reads: &[1, 2],
 };
 
-/// The optional off-grid labels of a Format 6 vocabulary partition.
+/// The optional off-grid labels of a `partitioned` vocabulary partition.
 pub const VOCAB_IDS: FileKind = FileKind {
     id: "vocab-ids",
     files: "gen-*/v-*.ids",

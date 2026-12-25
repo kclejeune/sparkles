@@ -19,13 +19,13 @@ mod history_cold_preparation;
 mod history_preparation_allocations;
 mod projection_memory;
 
-/// Options of a dataset whose first index build keeps the flat Format 5 layout, for tests
+/// Options of a dataset whose first index build keeps the `flat` layout, for tests
 /// that read or damage its files or assert the streaming, staged and block-level
 /// partial builds.
 fn flat_options() -> sparkles_core::store::StoreOptions {
     sparkles_core::store::StoreOptions {
         build: sparkles_core::builder::BuildOptions::default()
-            .with_index_format(sparkles_core::builder::IndexFormat::Format5),
+            .with_index_format(sparkles_core::builder::IndexFormat::Flat),
         ..Default::default()
     }
 }

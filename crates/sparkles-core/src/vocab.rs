@@ -52,7 +52,7 @@ pub const FC_BLOCK: usize = 16;
 pub struct VocabRank(pub u64);
 
 impl VocabRank {
-    /// A Format 5 writer assigns consecutive labels. Never truncate a high bit
+    /// A `flat` writer assigns consecutive labels. Never truncate a high bit
     /// into a different label, even at an exclusive scan boundary.
     #[inline]
     pub(crate) fn format5_id(self) -> Option<Id> {
@@ -1302,7 +1302,7 @@ impl Vocab {
     }
 
     /// A strictly increasing slice of occupied vocabulary IDs has only singleton runs.
-    /// Full Format 6 builds use a one-based grid. Even between valid endpoints, every
+    /// Full `partitioned` builds use a one-based grid. Even between valid endpoints, every
     /// label must be aligned. Leave exceptional partitions to the per-run lookup.
     pub(crate) fn distinct_dense_ranks(&self, ids: &[u64]) -> Option<Vec<u64>> {
         let shift = match &self.labels {
@@ -1440,7 +1440,7 @@ impl Vocab {
     pub(crate) fn ensure_numeric_column(&self, dir: &Path) -> Result<Option<u64>> {
         if self.labels.is_some() {
             return Err(crate::Error::Unsupported(
-                "Format 6 numeric columns require a fresh build".into(),
+                "partitioned numeric columns require a fresh build".into(),
             ));
         }
         if self.has_current_numeric_column(dir) {
@@ -3891,7 +3891,7 @@ pub fn add_numeric_column(dir: &Path) -> Result<u64> {
 fn write_numeric_column(dir: &Path, v: &Vocab) -> Result<u64> {
     if v.labels.is_some() {
         return Err(crate::Error::Unsupported(
-            "Format 6 numeric columns require a fresh build".into(),
+            "partitioned numeric columns require a fresh build".into(),
         ));
     }
     let mut w = numeric::NumWriter::create(dir)?;

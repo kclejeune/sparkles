@@ -1,12 +1,12 @@
 //! Helpers for the engine's own tests.
 
-/// Options of a dataset whose first index build is Format 5, for tests that read or damage
+/// Options of a dataset whose first index build is `flat`, for tests that read or damage
 /// the files of that layout or assert its streaming, staged and block-level partial
 /// builds.
 pub(crate) fn flat_options() -> super::StoreOptions {
     super::StoreOptions {
         build: crate::builder::BuildOptions::default()
-            .with_index_format(crate::builder::IndexFormat::Format5),
+            .with_index_format(crate::builder::IndexFormat::Flat),
         ..Default::default()
     }
 }

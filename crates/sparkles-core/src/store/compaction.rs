@@ -632,7 +632,8 @@ impl Drop for Rebuilding<'_> {
 /// How [`Store::compact_with`] builds.
 #[derive(Clone, Default)]
 pub struct CompactOptions {
-    /// Opt in to Format 6. Only a Format 6 base can share its immutable ranges.
+    /// Convert to the `partitioned` format. Only a partitioned base can share its
+    /// immutable ranges.
     pub format6: bool,
     /// threads for the build (`None` uses the background CPU policy)
     pub threads: Option<usize>,
@@ -2078,7 +2079,7 @@ impl Store {
         let codec = snap.generation.vocab_codec();
         let why = match mode {
             _ if o.format6 && snap.generation.meta.directory.is_none() => {
-                "conversion to Format 6 requires a full build".into()
+                "conversion to partitioned requires a full build".into()
             }
             _ if *crate::format6::WRITE_DEFAULT_GSPO
                 && !snap.generation.meta.virtual_gspo()
@@ -2456,13 +2457,14 @@ impl Store {
             }
     }
 
-    /// Whether a new persistent dataset builds Format 6.
+    /// Whether a new persistent dataset starts with a partitioned base (`partitioned` or
+    /// `lsm`).
     pub(super) fn default_partitioned(&self) -> bool {
         self.opts
             .build
             .index_format
             .unwrap_or_else(crate::builder::IndexFormat::process_default)
-            == crate::builder::IndexFormat::Format6
+            != crate::builder::IndexFormat::Flat
     }
 
     /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].
