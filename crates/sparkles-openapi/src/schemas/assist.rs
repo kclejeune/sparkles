@@ -688,7 +688,7 @@ fn maintenance(put: &mut dyn FnMut(&str, J)) {
             *"created": string(),
             "facts": int() => "The facts the branch proposes, for the 10 newest branches.",
         }),
-        *"truncated": boolean() => "More than 5,000 unreviewed facts wait, and the count stopped there.",
+        *"truncated": boolean() => "A limit on the graphs, facts or reifiers read stopped the count, so more unreviewed facts may wait.",
         *"updated": string() => "When the server last counted.",
     }};
     put_obj! { put, "MaintenanceStatus", "The schedules of consolidation and retention, and for a caller with `write` on a dataset with memory settings, the open items of its review inbox.", a => {
@@ -826,7 +826,7 @@ fn review(put: &mut dyn FnMut(&str, J)) {
         *"facts": array(fact.clone()),
         *"retracts": array(fact),
         "rejected": int() => "Facts made and retracted on the branch.",
-        "truncated": boolean() => "The branch changes more facts than the review lists.",
+        "truncated": boolean() => "A read limit stopped the scan of the branch, so the review may leave out changes.",
         *"entities": array(obj_schema! { *"iri": string(), "shown": string(), "label": string(), *"types": strings(), *"candidates": array(candidate()) }),
         *"sources": array(obj_schema! {
             *"rendition": string(), "source": string(), "title": string(), "format": string(),

@@ -16032,6 +16032,7 @@ failures' common code, or `invalid-facts` when they differ, and its status is 42
 | `forbidden` | error | A retraction in a graph the caller may not write. |
 | `too-many-values` | error | A fact with `mode: "replace"` would supersede more than 10,000 values. Nothing is written, since a part of the old values would stay. |
 | `too-many-citations` | error | `retractStale` would check more citations of the source's earlier renditions than one call reads. Nothing is written. |
+| `too-many-reifiers` | error | The facts to supersede or retract have more than 10,000 live reifiers. Nothing is written, since a reifier left out would stay live for a deleted triple. |
 
 **Supersession and retraction.** A fact with `mode: "replace"` supersedes every other
 value of its subject and predicate in the target graph, or with `replaceScope:
@@ -16839,7 +16840,7 @@ scope, as plain text a session start hook can print:
 | `scope` | `project` (with `projectKey`), `entity` (with `entity`, an IRI or a label that must link exactly) or `session` (with `query`). |
 | `includeProjectAliases` | Include readable imports under both the project key and its redacted alias in a project brief. The default is false. |
 | `includeUnreviewed` | Adds unreviewed facts, each marked `(unreviewed)`. By default the brief holds reviewed facts only. |
-| `maxChars`, `maxFacts` | The bounds, 8000 characters and 60 facts by default. The brief stops at whichever comes first. |
+| `maxChars`, `maxFacts` | The bounds, 8000 characters and 60 facts by default. The brief stops at whichever comes first. Every line counts toward `maxChars`, the one that names the prefixes too. |
 | `halfLifeDays`, `unreviewedWeight` | The ranking: a fact's weight halves every 90 days by default, grows with the number of graphs that assert it, and is multiplied by 0.7 when it is unreviewed. |
 
 The project scope reads the import graphs of that project for every principal the
@@ -17135,7 +17136,9 @@ A retention pass looks at the agent graphs that match its patterns. A graph's ag
 that of its newest `xsd:dateTime` under a `prov:`, `mem:`, `dcterms:modified` or
 `dcterms:created` predicate. A graph older than `after` is deleted with
 `DROP SILENT GRAPH`, one commit per graph, unless `requireConsolidated` is on and one of
-its facts appears in no reviewed graph. The result lists each graph with `delete: true`
+its facts appears in no reviewed graph. A fact counts whether or not a reifier describes
+it. Only the records that memory keeps about its own sources, activities and agents do
+not count. The result lists each graph with `delete: true`
 or the reason it stays: `recent`, `no-time`, `unconsolidated` or `too-many-facts` (more
 than 5,000, or more reifiers than the pass reads). `truncated` says that more agent
 graphs match, on `main` or on the review branch, than the 5,000 a pass looks at. Each
@@ -17180,8 +17183,9 @@ the kinds with open items. `oldest` is when the oldest item arrived: a fact's re
 time, a branch's creation, or for a fact without a time the moment the server first
 counted its graph, which it keeps in `<db>/review.json`. `branches` lists the open
 review branches the caller may read, newest first, with the facts each proposes for the
-10 newest. The server counts as itself, up to 5,000 unreviewed facts (`truncated` says
-when more wait), without the inbox's signals. It counts every minute with the
+10 newest. The server counts as itself, up to 5,000 unreviewed facts, without the
+inbox's signals. `truncated` says that a limit on the graphs, facts or reifiers read
+stopped the count, so more facts may wait. It counts every minute with the
 maintenance schedule, also on a read-only server, and right after a successful
 `assert_facts`, `sparql_update`, `merge_branch`, `delete_branch`, inbox action, merge
 or branch deletion on the dataset. The maintenance answer, the brief and the resource
@@ -17204,16 +17208,18 @@ guard as the caller, so the grants on the graphs and branches it touches decide.
 by session graph, and the open review branches (`proposals.*`, `ingest.*` and
 `review.*`) with the facts each proposes and retracts. A fact is unreviewed when it is
 asserted only in graphs that `agentGraphs` matches. Facts without a reifier, such as
-imported harness memory, are listed after the others. A fact with a blank node is listed
+imported harness memory, are listed after the others. The records that memory keeps about
+its own sources, activities and agents are left out. A fact with a blank node is listed
 too, but promoting or rejecting it is refused, since its text form does not name the stored
-node. `truncated` says that more waits than was read. Each fact carries four signals,
+node. `truncated` says that a limit on the graphs, facts or reifiers read stopped the
+scan, so more may wait. Each fact carries four signals,
 each `pass`, `fail`, `none` or `unchecked`:
 
 | Signal | Passes when |
 |---|---|
 | `span` | The fact cites a span and its quote is still the text there. A fact without a span shows `none`. |
 | `link` | No other entity of a matching type has the same label as an entity the fact names. The other entities are listed in `candidates`. |
-| `guard` | A dry run that writes the fact into the consolidated graph reports no violation for it. |
+| `guard` | A dry run that writes the fact into the consolidated graph reports no violation for it. A fact with a blank node shows `unchecked`, since the dry run cannot name the stored node. |
 | `corroboration` | Another graph asserts the same triple. A triple that could not be looked up shows `unchecked`. |
 
 `passes` is true when the span, link and guard signals pass, which is what **Accept all
@@ -17223,7 +17229,8 @@ that pass** selects. `limit` is 1 to 500, 200 by default.
 asserts with reifiers that `main` does not know, the facts of `main` it retracts, the
 entities it types that `main` does not know with their possible duplicates, and the
 text of the sources the facts cite or the branch registers, up to 2 MiB. `truncated`
-says that the branch changes more facts than the review lists.
+says that a read limit stopped the scan of the branch, so the review may leave out
+changes.
 
 **`POST /$/memory/{ds}/promote`** takes `facts` as the inbox lists them (`s`, `p`, `o`
 and `graph`), an optional `target` graph (the consolidated graph by default) and an

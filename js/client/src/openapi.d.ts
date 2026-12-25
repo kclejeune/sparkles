@@ -6578,7 +6578,7 @@ export interface components {
                 textOmitted?: boolean;
                 title?: string;
             }[];
-            /** @description The branch changes more facts than the review lists. */
+            /** @description A read limit stopped the scan of the branch, so the review may leave out changes. */
             truncated?: boolean;
         };
         BranchSettings: {
@@ -14932,7 +14932,7 @@ export interface components {
             oldest?: string;
             /** @description Open items: unreviewed facts, and open review branches counted once each. */
             open: number;
-            /** @description More than 5,000 unreviewed facts wait, and the count stopped there. */
+            /** @description A limit on the graphs, facts or reifiers read stopped the count, so more unreviewed facts may wait. */
             truncated: boolean;
             /** @description When the server last counted. */
             updated: string;

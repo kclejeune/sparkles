@@ -903,14 +903,22 @@
   graph limit. `list_sources` applies `needsExtraction` and the brief its project before
   their limits. The scans, the review of a branch and the brief report a cut read as
   `truncated`, and retention keeps a graph whose facts it could not read in full.
+- **Facts without a reifier.** The inbox, the count of open items, consolidation and
+  retention read the facts that no reifier describes, which a filter had hidden. Retention
+  also keeps a graph for an unreviewed fact whose object is a triple term or whose reifiers
+  are all invalidated. The prefix line of a brief counts toward `maxChars`.
 - **Writes from a cut plan.** `mode: "replace"` with more than 10,000 old values,
   `retractStale` with more citations than it reads and a relink of more than 10,000
   triples are refused with `422` (`too-many-values`, `too-many-citations` and
-  `too-many-triples`) instead of changing a part.
+  `too-many-triples`) instead of changing a part. A plan with more than 10,000 live
+  reifiers is refused with `too-many-reifiers`, and a relink counts a triple that names
+  the entity twice once. What these operations keep between their queries counts against
+  the query memory limit and the server's memory pool, and stops with a cancelled call.
 - **Blank nodes and triple terms.** `recall`, the inbox and the review of a branch look up
   every fact they return, including those with a blank node or a triple term, by its
   stored terms. Relinking, `retractStale` and re-anchoring write the stored blank node
-  instead of failing or minting another one.
+  instead of failing or minting another one. The guard signal of a fact with a blank node
+  is `unchecked`.
 
 ### Performance recovery
 
