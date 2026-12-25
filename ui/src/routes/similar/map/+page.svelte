@@ -302,12 +302,16 @@
     }
   }
 
+  /** The listing has the index with this layout. Nothing is asked for before, since an address
+      can name an index that is gone or a layout that the index does not have. */
+  const available = $derived(!!chosen?.methods.includes(method));
+
   // a new index, method or colouring loads again
   $effect(() => {
     void indexName;
     void method;
     void colourIri;
-    if (!ds || !indexName) return;
+    if (!ds || !available) return;
     untrack(() => {
       task = null;
       clearTimeout(polling);

@@ -311,6 +311,48 @@ test('The layouts on offer are those of the index', async ({ page }) => {
   await expect(layout.locator('option')).toHaveText(['PCA', 'Neighbours']);
 });
 
+test('A link to a layout that the index lacks asks for the PCA alone', async ({ page }) => {
+  // the page knows the layouts of `flat` only once the late listing is there
+  let answer = () => {};
+  const held = new Promise<void>((ok) => (answer = ok));
+  await page.route('**/$/vector-projections/foaf', async (r) => {
+    await held;
+    await r.fulfill({
+      json: {
+        limited: false,
+        indexes: [
+          {
+            name: 'flat',
+            predicate: 'http://example.org/ontology/flat',
+            dimension: 8,
+            metric: 'cosine',
+            methods: ['pca'],
+          },
+        ],
+      },
+    });
+  });
+  const asked: string[] = [];
+  await page.route('**/$/vector/foaf/flat/projection*', async (r) => {
+    const q = r.request();
+    asked.push(`${q.method()} ${new URL(q.url()).searchParams.get('method')}`);
+    await (q.method() === 'GET'
+      ? r.fulfill({ status: 404, json: { error: 'no projection yet' } })
+      : r.fulfill({ status: 500, json: { error: 'not computed in this test' } }));
+  });
+  const listing = page.waitForRequest('**/$/vector-projections/foaf');
+  await page.goto('/ui/similar/map?ds=foaf&index=flat&method=neighbours');
+  await listing;
+  // long enough for a request that did not wait
+  await page.waitForTimeout(500);
+  expect(asked).toEqual([]);
+  answer();
+  await expect(page.getByLabel('Layout')).toHaveValue('pca');
+  await expect(page.getByText('not computed in this test')).toBeVisible();
+  expect(asked).toEqual(['GET pca', 'POST pca']);
+  await expect(page).not.toHaveURL(/method=/);
+});
+
 test('An index without a graph is listed with the PCA alone', async ({ page }) => {
   const at = '/$/vector/foaf/embedding';
   const before = await (await page.request.get('/$/vector-projections/foaf')).json();
@@ -325,10 +367,16 @@ test('An index without a graph is listed with the PCA alone', async ({ page }) =
 });
 
 test("Explore links to the map of the open branch, with that branch's index", async ({ page }) => {
+  // the server takes the branch as a parameter, and not in the dataset's name
+  const listing = '/$/vector-projections/foaf';
+  expect((await page.request.get(`${listing}?branch=dev`)).ok()).toBe(true);
+  expect((await page.request.get(`${listing}%40dev`)).status()).toBe(404);
   // the branch's readable indexes are not those of main
+  const asked: string[] = [];
   await page.route(/\/\$\/vector-projections\//, (r) => {
     const u = new URL(r.request().url());
-    const branch = /(@|%40)dev$/.test(u.pathname) || u.searchParams.get('branch') === 'dev';
+    asked.push(u.pathname + u.search);
+    const branch = u.searchParams.get('branch') === 'dev';
     return r.fulfill({
       json: {
         limited: false,
@@ -351,8 +399,11 @@ test("Explore links to the map of the open branch, with that branch's index", as
     'href',
     /\/ui\/similar\/map\?ds=foaf&branch=dev&index=only-dev$/,
   );
+  expect(new Set(asked)).toEqual(new Set([`${listing}?branch=dev`]));
+  asked.length = 0;
   await page.goto(`/ui/explore?ds=foaf&iri=${iri}`);
   await expect(link).toHaveAttribute('href', /\/ui\/similar\/map\?ds=foaf&index=only-main$/);
+  expect(new Set(asked)).toEqual(new Set([listing]));
 });
 
 test('Shift+M colours the points by Leiden communities, and the address keeps it', async ({
