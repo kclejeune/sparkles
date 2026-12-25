@@ -8,14 +8,22 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import data_params  # noqa: E402
+
+# A shell function that tells whether the work directory $1 is locked.
+PROBE = f"""lock_state() {{
+  {sys.executable} -I {SCRIPTS / "data_params.py"} lock 8 8> "$1/.data-params.lock" 2> /dev/null && echo free || echo held
+}}
+"""
 
 
 class Fixture(unittest.TestCase):
@@ -52,6 +60,47 @@ class Manifest(Fixture):
             m.write_text(text)
             self.assertIsNotNone(data_params.difference(m, {}), text)
 
+    def test_concurrent_writers_leave_one_whole_manifest(self):
+        m = self.root / "p.json"
+        failures = []
+
+        def writer(n):
+            try:
+                for _ in range(50):
+                    data_params.write(m, {f"k{i}": n for i in range(50)})
+            except BaseException as error:
+                failures.append(error)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
+        self.assertEqual(len(set(json.loads(m.read_text())["params"].values())), 1)
+        self.assertEqual([p.name for p in self.root.iterdir()], ["p.json"])
+
+    def test_a_failed_write_keeps_the_old_manifest(self):
+        m = self.root / "p.json"
+        data_params.write(m, {"n": 1})
+        with mock.patch.object(data_params.os, "replace", side_effect=OSError("full")), self.assertRaises(OSError):
+            data_params.write(m, {"n": 2})
+        self.assertIsNone(data_params.difference(m, {"n": 1}))
+        self.assertEqual([p.name for p in self.root.iterdir()], ["p.json"])
+
+    def test_one_run_at_a_time_holds_the_lock(self):
+        def cli_lock():
+            with open(self.root / data_params.LOCK_NAME, "w") as f:
+                return subprocess.run([sys.executable, "-I", str(SCRIPTS / "data_params.py"), "lock", str(f.fileno())],
+                                      pass_fds=[f.fileno()], capture_output=True, text=True)
+
+        with data_params.locked(self.root):
+            with self.assertRaises(data_params.Busy), data_params.locked(self.root):
+                pass
+            r = cli_lock()
+            self.assertEqual((r.returncode, r.stderr), (1, "data_params: another run is using this work directory\n"))
+        self.assertEqual(cli_lock().returncode, 0)
+
     def test_the_command_line(self):
         m = self.root / "p.json"
         self.assertEqual(self.cli("check", m, "n=1").returncode, 1)
@@ -70,7 +119,9 @@ class BenchVector(Fixture):
     def setUp(self):
         super().setUp()
         self.program(self.root / "bin" / "python3", f"""#!/bin/sh
+{PROBE}
 if [ "$1" = - ]; then
+  lock_state . >> locks
   shift
   [ -z "$FAIL_GENERATION" ] || {{ echo partial | tee data.nt > queries.jsonl; exit 1; }}
   echo "$*" | tee data.nt > queries.jsonl
@@ -78,7 +129,7 @@ else
   exec {sys.executable} "$@"
 fi
 """)
-        self.program(self.root / "bin" / "du", "#!/bin/sh\nexit 1\n")
+        self.program(self.root / "bin" / "du", f"#!/bin/sh\n{PROBE}\nlock_state . >> locks\nexit 1\n")
         self.work = self.root / "w" / "10x4"
 
     def bench(self, **env):
@@ -106,6 +157,17 @@ fi
             self.assertEqual(self.data(), want)
             self.assertFalse((self.work / "db").exists())
 
+    def test_a_run_holds_the_lock_and_a_second_run_stops(self):
+        self.bench()
+        self.bench()
+        # during the generation and after the section of the first run, then on reuse
+        self.assertEqual((self.work / "locks").read_text().split(), ["held"] * 3)
+        with data_params.locked(self.work):
+            r = self.bench(SEED="7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot lock", r.stderr)
+        self.assertEqual(self.data()[3], "42")
+
     def test_an_interrupted_generation_is_not_reused(self):
         self.bench()
         self.bench(SEED="7", fail="1")
@@ -127,6 +189,9 @@ class RlReference(Fixture):
     Sparkles. It stops after the data section, because the copy has no rl_terms.py."""
 
     GENERATE = """#!/bin/bash
+{probe}
+mkdir -p "$2"
+lock_state "$2/.." >> "$2/../locks"
 mkdir -p "$2/gen" && cd "$2" || exit 1
 want="{suite} $1"
 [ ! -f gen/params ] || [ "$(cat gen/params)" = "$want" ] || exit 1
@@ -148,7 +213,7 @@ esac
         for name in ("bench-tools.sh", "data_params.py"):
             shutil.copy(SCRIPTS / name, scripts)
         for suite in ("lubm", "owl2bench"):
-            self.program(scripts / f"bench-{suite}.sh", self.GENERATE.format(suite=suite))
+            self.program(scripts / f"bench-{suite}.sh", self.GENERATE.format(suite=suite, probe=PROBE))
         self.sparkles = self.program(self.root / "bin" / "sparkles", self.SPARKLES)
         self.program(self.root / "bin" / "gtime", "#!/bin/sh\n")
         self.work = self.root / "w"
@@ -173,6 +238,12 @@ esac
         for suite, scale in (("lubm", "10"), ("owl2bench", "1")):
             self.assertIn(f"holds other data than {suite}({scale})", self.bench(suite, scale))
         self.assertEqual(self.base(), "lubm 1")
+
+    def test_a_run_holds_the_lock_and_a_second_run_stops(self):
+        self.bench("lubm", "1")
+        self.assertEqual((self.work / "locks").read_text().split(), ["held"])
+        with data_params.locked(self.work):
+            self.assertIn("cannot lock", self.bench("lubm", "1"))
 
     def test_unrecorded_data_is_checked_by_its_own_suite(self):
         self.bench("lubm", "1")

@@ -17,7 +17,8 @@
 #
 # data-params.json records N, DIM, QUERIES, CLUSTERS and SEED once the data is complete.
 # A run with other values, or over data without that record, generates the data again and
-# loads it, and with SKIP_LOAD=1 it stops instead of replacing the store.
+# loads it, and with SKIP_LOAD=1 it stops instead of replacing the store. A run locks the
+# directory until it ends, and a second run in it stops.
 #
 # Env: QUERIES (default 1000), EFS (default "16 32 64 128 256"), K (default 10), RUNS
 # (default 20), WARMUP (default 3), M (default 16), EFC (efConstruction, default 128),
@@ -58,6 +59,11 @@ cd "$WORK"
 echo "== vector benchmark: $N x $DIM in $WORK"
 
 # ---------------------------------------------------------------------------- data
+exec 9> .data-params.lock
+python3 -I "$ROOT/scripts/data_params.py" lock 9 || {
+  echo "bench-vector.sh: cannot lock $WORK" >&2
+  exit 1
+}
 PARAMS=("n=$N" "dim=$DIM" "queries=$QUERIES" "clusters=$CLUSTERS" "seed=$SEED")
 if [ ! -s data.nt ] || [ ! -s queries.jsonl ] ||
   ! python3 -I "$ROOT/scripts/data_params.py" check data-params.json "${PARAMS[@]}"; then

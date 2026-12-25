@@ -11,6 +11,7 @@ with 10 LDBC SNB BI analytical SPARQL queries.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import gzip
 import io
@@ -359,7 +360,7 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
     """Convert the archive's CSV tables, at most max_rows rows of each when it is above 0.
 
     A table's rows count across all of its part files, in archive order, and the sample
-    query parameters come from its first rows."""
+    query parameters come from its first rows. The caller holds the work directory's lock."""
     if not dry_run and out_nt_zst.exists():
         reason = conversion_difference(out_nt_zst, params_out, max_rows)
         if reason is None:
@@ -388,6 +389,7 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
         enc.stdin.write(f"{s} {p} {o} .\n".encode("utf-8"))
         triples += 1
 
+    complete = False
     try:
         with tarfile.open(fileobj=dec.stdout, mode="r|*") as tf:
             for member in tf:
@@ -547,14 +549,22 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             emit(_uri(SN, f"pers{p1}"), _uri(SNVOC, "likes"), like_node)
                             pred = "hasPost" if "Post" in table else "hasComment"
                             emit(like_node, _uri(SNVOC, pred), _uri(SN, f"msg{m1}"))
-    finally:
+        # tarfile stops at the end-of-archive marker, and takes a stream that is cut at a
+        # member boundary for a whole archive. The decoder reads its input to the end only
+        # when its output is read to the end, and then its exit status tells the two apart.
+        while dec.stdout.read(1 << 20):
+            pass
         enc.stdin.close()
+        complete = True
+    finally:
         dec.stdout.close()
-        dec.wait()
-        rc = enc.wait()
-        if rc != 0:
+        with contextlib.suppress(BrokenPipeError):
+            enc.stdin.close()
+        dec_rc, enc_rc = dec.wait(), enc.wait()
+        if not complete or dec_rc != 0 or enc_rc != 0:
             part.unlink(missing_ok=True)
-            common.die(f"zstd failed while converting LDBC SNB data (exit {rc})")
+    if dec_rc != 0 or enc_rc != 0:
+        common.die(f"zstd failed while converting LDBC SNB data (decoder exit {dec_rc}, encoder exit {enc_rc})")
 
     manifest = conversion_manifest(out_nt_zst)
     manifest.unlink(missing_ok=True)
@@ -742,20 +752,33 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     sf = normalize_sf(args)
+    workdir = common.resolve_workdir("ldbc-snb", f"sf{sf}", args.workdir)
+
+    if args.dry_run:
+        common.log(f"[dry-run] LDBC SNB RDF sf={sf} workload={args.workload} (est_peak_disk≈{SF_EST_GIB[sf]} GiB)")
+        common.log(f"[dry-run] archive_url={SF_URLS[sf]}")
+        common.log(f"[dry-run] params_url={LDBC_PARAMS_URL}")
+        common.log(f"[dry-run] interactive_templates={LDBC_INTERACTIVE_RAW}/ (21 queries) + 10 BI SPARQL queries")
+        return run_action(args, sf, workdir)
+    if args.action in ("clean", "verify") and not workdir.exists():
+        return run_action(args, sf, workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        # held over the download, the conversion and the run, which all share the directory
+        with data_params.locked(workdir):
+            return run_action(args, sf, workdir)
+    except data_params.Busy as error:
+        common.die(f"{workdir}: {error}")
+
+
+def run_action(args: argparse.Namespace, sf: str, workdir: Path) -> int:
     scale_label = f"sf{sf}"
-    workdir = common.resolve_workdir("ldbc-snb", scale_label, args.workdir)
     archive_url = SF_URLS[sf]
     tar_path = workdir / "download" / f"bi-sf{sf}-composite-merged-fk.tar.zst"
     params_zip = workdir / "download" / "ldbc-snb-bi-parameters-sf1-to-sf30000.zip"
     nt_path = workdir / "data" / f"ldbc-sf{sf}.nt.zst"
     sample_params = workdir / "data" / f"ldbc-sf{sf}.sample-params.json"
     cap = conversion_params(args.max_rows_per_table)["max_rows_per_table"]
-
-    if args.dry_run:
-        common.log(f"[dry-run] LDBC SNB RDF sf={sf} workload={args.workload} (est_peak_disk≈{SF_EST_GIB[sf]} GiB)")
-        common.log(f"[dry-run] archive_url={archive_url}")
-        common.log(f"[dry-run] params_url={LDBC_PARAMS_URL}")
-        common.log(f"[dry-run] interactive_templates={LDBC_INTERACTIVE_RAW}/ (21 queries) + 10 BI SPARQL queries")
 
     if args.action == "clean":
         common.clean_workdir(workdir, scope=args.clean_scope, purge_results=args.purge_results, dry_run=args.dry_run)

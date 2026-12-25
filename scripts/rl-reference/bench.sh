@@ -12,7 +12,8 @@
 #    it into WORKDIR/base.db, and the default graph of that database, WORKDIR/base.nt, is
 #    the input of every run, so both engines read the same terms. Both profiles share the
 #    data, and each writes the rest under WORKDIR/PROFILE. WORKDIR/data-params.json records
-#    the suite and SCALE of the data, and a run with others stops.
+#    the suite and SCALE of the data, and a run with others stops. A run locks WORKDIR
+#    until it ends, and a second run in it stops.
 # 2. Correctness. compare.sh compares the closures triple for triple (the aligned and, for
 #    owl-rl, the core comparison of compare.sh). A difference stops the run.
 # 3. Full materialization. Each of RUNS rounds times Nemo's run of the aligned program on
@@ -62,7 +63,7 @@ INCREMENTAL=${INCREMENTAL:-1}
 INFERRED=urn:x-sparkles:inferred
 
 [ $# -eq 3 ] || {
-  sed -n '2,49p' "$0" >&2
+  sed -n '2,50p' "$0" >&2
   exit 2
 }
 case $PROFILE in owl-rl | rdfs) ;; *)
@@ -212,6 +213,8 @@ cd "$WORK"
 LAST_STATUS=ok
 
 # ------------------------------------------------------------------------------- data
+exec 9> .data-params.lock
+"$PYTHON" -I "$ROOT/scripts/data_params.py" lock 9 || die "cannot lock $WORK"
 DATA_PARAMS=("suite=$suite" "scale=$scale")
 if [ -f data-params.json ]; then
   "$PYTHON" -I "$ROOT/scripts/data_params.py" check data-params.json "${DATA_PARAMS[@]}" ||
