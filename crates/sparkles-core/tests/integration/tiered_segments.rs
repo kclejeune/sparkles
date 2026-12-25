@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -1027,6 +1027,50 @@ fn local(dir: &Path, capacity: u64) -> (Store, Arc<SegmentTier>, Arc<Held>) {
     tier.defer_transfers();
     let store = seed(&root, &tier);
     (store, tier, backend)
+}
+
+#[test]
+fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
+    use sparkles_core::sparql::QueryOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, tier, backend) = local(tmp.path(), 1 << 20);
+    assert_eq!(store.tier_current().unwrap(), 6);
+    drop(store);
+    let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
+    for source in [
+        "SELECT ?s WHERE { ?s <urn:p> <urn:o> }",
+        "ASK { ?s <urn:p> <urn:o> }",
+        "CONSTRUCT { ?s <urn:r> ?s } WHERE { ?s <urn:p> <urn:o> }",
+        "DESCRIBE ?s WHERE { ?s <urn:p> <urn:o> }",
+    ] {
+        backend.hold("get v1/objects/");
+        tier.evict().unwrap();
+        let before = backend.waiting.load(SeqCst);
+        let flag = Arc::new(AtomicBool::new(false));
+        let options = QueryOptions {
+            cancel: Some(flag.clone()),
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| query(store.snapshot(), source, &options).map(drop));
+            backend.reached(before);
+            flag.store(true, SeqCst);
+            let result = running.join().unwrap();
+            assert!(matches!(result, Err(Error::Cancelled)), "{source}");
+        });
+        let options = QueryOptions {
+            timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let result = query(store.snapshot(), source, &options).map(drop);
+        assert!(matches!(result, Err(Error::Timeout)), "{source}");
+        // the last reader of each download has left it
+        until("the downloads", || {
+            tier.status().unwrap().reserved_bytes == 0
+        });
+        backend.hold("");
+        query(store.snapshot(), source, &Default::default()).unwrap();
+    }
 }
 
 #[test]

@@ -2615,6 +2615,8 @@ fn prepare_query_input_policy(
     if let Some(started) = started {
         ctx.deadline = opts.effective_deadline(started)?;
     }
+    // Reasoning inputs, constants and a prefetch can read cold ranges before the plan runs.
+    let _waiting = ctx.tier_wait();
     // a provider that rewrites the query (OWL 2 QL, spec F17 §7) plans the rewritten one
     if opts.reasoning.is_some()
         && ctx
@@ -2797,6 +2799,8 @@ fn execute_prepared_parts(
         kind,
         plan_depth: _,
     } = prepared;
+    // A whole result is read and formed here, without a cursor's pulls.
+    let _waiting = ctx.tier_wait();
     let (_, dataset, _) = split(parsed);
     // A SELECT result's variables follow from the prepared query alone, so they are
     // built and admitted before execution, as a cursor builds them when it opens. Their
