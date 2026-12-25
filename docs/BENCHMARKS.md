@@ -146,7 +146,7 @@ identical hardware?
 - **GraphRAG global answering (demo organisation graph, `wally`):** with GPT-6.2 Sol building
   and answering and GPT-6.1 Terra judging 30 global questions, fine-level global answers reach
   0.85 comprehensiveness over local Ask and 0.93 over BM25 (local Ask answered only 12/30 to
-  15/30 questions in the two runs with recorded outcome splits); all 4,995 cited facts exist
+  15/30 questions in the two judged runs with recorded outcome splits); all 4,995 cited facts exist
   in the graph, 67.9% of claims were judged fully supported and `auto` mode classified 29/30
   global and 20/20 local queries
   ([results](benchmarks/natural-language/RESULTS.md#multi-model-graphrag-comparison)).

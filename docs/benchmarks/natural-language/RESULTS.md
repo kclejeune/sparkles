@@ -195,7 +195,7 @@ Eight domain RDF packs (`multi-domain-combined`, `bio-kg`, `cyber-cti`, `softwar
 
 - **Host and build:** `wally` (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8, shared workstation; wall times are context), Sparkles binary SHA-256 `e50d361d3d1c...`, harness commit `2f590616`.
 - **Settings:** single repeat per model and pack, medium effort, answered clarifications, 100,000-token Ask budget, 5 s query timeout, 300 s Ask deadline, four concurrent jobs and batched workers.
-- **Output caps and timeouts:** 4,096 output tokens and 120 s harness request timeout for Anthropic, OpenAI and the initial Gemini run (`ask-gemini-4`), raised to 16,384 output tokens and 180 s for the Gemini pack follow-up (`ask-gemini-16k-packs`). Sparkles' outbound HTTP client kept its fixed 60 s `DEFAULT_TIMEOUT` (`crates/sparkles-core/src/outbound.rs:67`), so raising the harness request timeout to 180 s did not lift the 60 s client limit.
+- **Output caps and timeouts:** 4,096 output tokens and 120 s harness request timeout for Anthropic, OpenAI and the initial Gemini run (`ask-gemini-4`), raised to 16,384 output tokens and 180 s for the Gemini pack follow-up (`ask-gemini-16k-packs`). The harness did not set `--outbound-timeout`, so the outbound HTTP client kept its default 60 s limit and raising the request timeout to 180 s had no effect on it.
 - **Campaign spend:** $20.62 Anthropic ($4.39 + $16.23), $6.10 OpenAI ($1.25 + $4.85) and $22.59 Gemini ($5.53 + $17.06) across all completed cases and preflights.
 
 Summary across all eight packs (245 answerable, 300 total) and the six-pack subset where Gemini 4 Neon also completed (159 answerable, 198 total)
