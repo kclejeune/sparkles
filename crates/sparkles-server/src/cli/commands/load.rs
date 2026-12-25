@@ -21,8 +21,9 @@ pub use progress::in_place as draws_progress;
 pub struct LoadArgs {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
-    /// Report the candidate change as JSON without committing to the local database.
-    #[arg(long, requires = "loc", conflicts_with_all = ["create", "receipt"])]
+    /// Report the candidate change as JSON without committing it, on a local database or
+    /// on a server that advertises write previews. A remote preview is one request.
+    #[arg(long, conflicts_with_all = ["create", "receipt"])]
     dry_run: bool,
     /// Write a versioned receipt to stdout for each completed write
     #[arg(long, value_parser = ["json", "jsonl"])]
@@ -299,7 +300,13 @@ pub fn run(
             message.as_deref(),
             receipt,
         )?
-        .run(|writer| writer.load(&sources, stdin_index, &input, &mut stage));
+        .run(|writer| {
+            if dry_run {
+                writer.preview_load(&sources, stdin_index, &input, &mut stage)
+            } else {
+                writer.load(&sources, stdin_index, &input, &mut stage)
+            }
+        });
         #[cfg(not(feature = "auth"))]
         {
             let _ = stdin_index;

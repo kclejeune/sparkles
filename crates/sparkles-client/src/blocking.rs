@@ -341,6 +341,9 @@ impl Dataset {
     pub fn supports_upload(&self) -> Result<bool> {
         self.wait(self.ds().supports_upload())
     }
+    pub fn supports_dry_run(&self, input: &crate::Load) -> Result<bool> {
+        self.wait(self.ds().supports_dry_run(input))
+    }
     pub fn upload(&self, parts: Vec<UploadPart>, opts: &UploadOptions) -> Result<Receipt> {
         self.wait(self.ds().upload(parts, opts))
     }

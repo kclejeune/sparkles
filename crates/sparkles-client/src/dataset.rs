@@ -64,6 +64,15 @@ pub enum Load {
     Patch(PatchBody),
 }
 
+/// The operation that carries a load.
+fn load_op(input: &Load) -> &'static routes::Op {
+    match input {
+        Load::Rdf(_) => &routes::GSP_POST,
+        Load::Patch(_) => &routes::PATCH,
+        Load::Multipart(_) => &routes::UPLOAD,
+    }
+}
+
 /// Options of an upload.
 #[derive(Clone, Debug, Default)]
 pub struct UploadOptions {
@@ -280,9 +289,34 @@ impl Dataset {
     /// Whether the server advertises an atomic multipart upload. A failed
     /// discovery other than an absent endpoint is an error.
     pub async fn supports_upload(&self) -> Result<bool> {
+        let doc = self.openapi().await?;
+        Ok(doc["paths"][routes::UPLOAD.path]["post"]["requestBody"]["content"]["multipart/form-data"].is_object())
+    }
+
+    /// Whether the server advertises `dryRun` on the route that `input` is sent to. A
+    /// server that ignores the parameter would commit the write, so check this before
+    /// sending a preview to a server whose version is unknown. A failed discovery other
+    /// than an absent endpoint is an error.
+    pub async fn supports_dry_run(&self, input: &Load) -> Result<bool> {
+        let doc = self.openapi().await?;
+        let op = &doc["paths"][load_op(input).path]["post"];
+        let shared = &doc["components"]["parameters"];
+        Ok(op["parameters"].as_array().is_some_and(|params| {
+            params.iter().any(|p| {
+                let p = p["$ref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/components/parameters/"))
+                    .map_or(p, |name| &shared[name]);
+                p["name"] == "dryRun" && p["in"] == "query"
+            })
+        }))
+    }
+
+    /// The server's OpenAPI description, or an empty one when it serves none.
+    async fn openapi(&self) -> Result<Value> {
         let r = self.client.op_req(&routes::OPENAPI, &[])?;
         let resp = match self.client.send(r).await {
-            Err(e) if matches!(e.status(), Some(404 | 405)) => return Ok(false),
+            Err(e) if matches!(e.status(), Some(404 | 405)) => return Ok(Value::Null),
             other => other?,
         };
         let bytes = crate::client::read_limited(resp, 16 << 20).await?;
@@ -290,17 +324,13 @@ impl Dataset {
         if !doc["paths"].is_object() {
             return Err(Error::parse("OpenAPI", "expected paths"));
         }
-        Ok(doc["paths"][routes::UPLOAD.path]["post"]["requestBody"]["content"]["multipart/form-data"].is_object())
+        Ok(doc)
     }
 
     /// Load a typed input, selecting the default graph for triples and the
     /// dataset for quads unless a graph was specified.
     pub async fn load_with(&self, input: Load, opts: &UploadOptions) -> Result<Receipt> {
-        let op = match &input {
-            Load::Rdf(_) => &routes::GSP_POST,
-            Load::Patch(_) => &routes::PATCH,
-            Load::Multipart(_) => &routes::UPLOAD,
-        };
+        let op = load_op(&input);
         if !matches!(input, Load::Multipart(_)) && (opts.base.is_some() || opts.key.is_some()) {
             return Err(Error::config("table mapping requires a multipart upload"));
         }

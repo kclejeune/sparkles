@@ -181,8 +181,7 @@ mod remote {
             let target = format!("{} · {graph}", self.target);
             let atomic = sources.len() > 1 && self.rt.block_on(self.ds.supports_upload())?;
             let requests = if atomic {
-                let parts = sources.iter().map(part).collect::<Result<Vec<_>>>()?;
-                vec![Load::Multipart(parts)]
+                vec![multipart(sources)?]
             } else {
                 if sources.len() > 1 {
                     ensure!(
@@ -265,6 +264,90 @@ mod remote {
             Ok(())
         }
 
+        /// Preview a load as the one request that would commit it. Files that a server
+        /// takes only in separate requests have no single candidate state to report.
+        pub fn preview_load(
+            &self,
+            sources: &[Source],
+            stdin: Option<usize>,
+            input: &InputOptions,
+            stage: &mut Staging,
+        ) -> Result<()> {
+            let mut opts = self.opts.clone();
+            if let Some(graph) = &sources[0].graph {
+                opts = opts.graph(graph.as_str());
+            }
+            if stdin.is_some() {
+                opts = input.stdin_options(opts);
+            }
+            let request = if sources.len() > 1 {
+                ensure!(
+                    self.rt.block_on(self.ds.supports_upload())?,
+                    "--dry-run previews one commit, and the server loads several files in separate commits. Preview one file at a time"
+                );
+                multipart(sources)?
+            } else {
+                Load::Rdf(single(&sources[0], stage)?)
+            };
+            self.rt.block_on(self.advertises_preview(&request))?;
+            self.report_preview(self.send(request, &opts.dry_run()))
+        }
+
+        pub fn preview_patch(
+            &self,
+            path: &Path,
+            format: Option<&str>,
+            input: &InputOptions,
+        ) -> Result<()> {
+            let result = self.rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    Ok(()) = tokio::signal::ctrl_c() => {
+                        Err(anyhow::Error::new(sparkles_client::Error::Cancelled))
+                    }
+                    result = async {
+                        let (request, options, _staged) = self.patch_request(path, format, input).await?;
+                        self.advertises_preview(&request).await?;
+                        Ok::<_, anyhow::Error>(
+                            self.ds.load_with(request, &options.dry_run()).await,
+                        )
+                    } => result,
+                }
+            })?;
+            self.report_preview(result)
+        }
+
+        /// A server that ignores `dryRun` would commit the write, so nothing is sent
+        /// until the server's description names the parameter on the write's own route.
+        async fn advertises_preview(&self, request: &Load) -> Result<()> {
+            ensure!(
+                self.ds.supports_dry_run(request).await?,
+                "{} · server does not advertise previews of this write",
+                self.target
+            );
+            Ok(())
+        }
+
+        /// Print a preview as `load --loc --dry-run` does, and fail for a refused one.
+        fn report_preview(&self, result: sparkles_client::Result<Receipt>) -> Result<()> {
+            let (mut doc, refused) = match result {
+                Ok(r) => (r.body, false),
+                Err(sparkles_client::Error::Status(status)) if status.body["dryRun"] == true => {
+                    check_refusal(&status.body, status.status, self.ds.name())
+                        .with_context(|| self.target.clone())?;
+                    (status.body, true)
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context(self.target.clone()));
+                }
+            };
+            let outcome = doc["outcome"].as_str().unwrap_or_default().to_owned();
+            doc["version"] = report::VERSION.into();
+            println!("{doc}");
+            ensure!(!refused, "preview outcome: {outcome}");
+            Ok(())
+        }
+
         pub fn patches(
             &self,
             paths: &[PathBuf],
@@ -335,6 +418,28 @@ mod remote {
             format: Option<&str>,
             input: &InputOptions,
         ) -> Result<Receipt> {
+            let (request, options, _staged) = self.patch_request(path, format, input).await?;
+            self.ds.load_with(request, &options).await.map_err(|error| {
+                let hint = match &error {
+                    sparkles_client::Error::Config(_) | sparkles_client::Error::Io { .. } => "",
+                    _ => " · check the server before retrying",
+                };
+                anyhow::Error::new(error).context(format!(
+                    "{} · {}{hint}",
+                    self.target,
+                    path.display()
+                ))
+            })
+        }
+
+        /// The request that sends a patch, with the decoded file it reads, which must
+        /// live until the request ends.
+        async fn patch_request(
+            &self,
+            path: &Path,
+            format: Option<&str>,
+            input: &InputOptions,
+        ) -> Result<(Load, UploadOptions, Option<tempfile::TempPath>)> {
             let form = if super::super::patch::binary(path, format) {
                 PatchFormat::Binary
             } else {
@@ -357,38 +462,24 @@ mod remote {
                 Ok((codec, head, reader))
             })
             .await??;
-            let staged;
+            let mut staged = None;
             let body = if codec != Codec::None {
                 // Keep the path in the cancellable future. A blocking read
                 // can outlive it, but the temporary file must be unlinked.
                 let (file, name) = tempfile::NamedTempFile::new()?.into_parts();
-                staged = name;
                 let limit = input.max_stage_bytes;
                 tokio::task::spawn_blocking(move || {
                     let decoded = codec.reader(head.as_slice().chain(reader), None)?;
                     copy_limited(decoded, file, limit)
                 })
                 .await??;
-                PatchBody::file(&staged, form)
+                PatchBody::file(&*staged.insert(name), form)
             } else if stdin {
                 PatchBody::reader(stdin_bytes(head), form)
             } else {
                 PatchBody::file(path, form)
             };
-            self.ds
-                .load_with(Load::Patch(body), &options)
-                .await
-                .map_err(|error| {
-                    let hint = match &error {
-                        sparkles_client::Error::Config(_) | sparkles_client::Error::Io { .. } => "",
-                        _ => " · check the server before retrying",
-                    };
-                    anyhow::Error::new(error).context(format!(
-                        "{} · {}{hint}",
-                        self.target,
-                        path.display()
-                    ))
-                })
+            Ok((Load::Patch(body), options, staged))
         }
     }
 
@@ -404,6 +495,35 @@ mod remote {
 
     fn stdin_bytes(head: Vec<u8>) -> impl tokio::io::AsyncRead {
         tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head), tokio::io::stdin())
+    }
+
+    /// The files as one atomic upload.
+    fn multipart(sources: &[Source]) -> Result<Load> {
+        Ok(Load::Multipart(
+            sources.iter().map(part).collect::<Result<_>>()?,
+        ))
+    }
+
+    /// A refused preview arrives as an error status. Accept it as a report only when the
+    /// status, the outcome and the target agree.
+    fn check_refusal(doc: &serde_json::Value, status: u16, target: &str) -> Result<()> {
+        let expected = match doc["outcome"].as_str() {
+            Some("precondition-failed") => 412,
+            Some("rejected") => 422,
+            Some("storage-refused") => 507,
+            _ => bail!("invalid preview outcome"),
+        };
+        let (dataset, branch) = target.split_once('@').unwrap_or((target, "main"));
+        ensure!(
+            status == expected
+                && doc["committed"] == false
+                && doc["head"].is_u64()
+                && doc["error"].is_string()
+                && (doc["dataset"] == dataset || doc["dataset"] == target)
+                && doc.get("branch").is_none_or(|name| name == branch),
+            "invalid preview summary"
+        );
+        Ok(())
     }
 
     fn part(s: &Source) -> Result<UploadPart> {

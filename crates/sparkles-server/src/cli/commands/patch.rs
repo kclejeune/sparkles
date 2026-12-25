@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct PatchArgs {
     #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
-    /// Report the candidate change as JSON without committing to the local database.
-    #[arg(long, requires = "loc", conflicts_with_all = ["create", "receipt"])]
+    /// Report the candidate change of one patch as JSON without committing it, on a local
+    /// database or on a server that advertises write previews.
+    #[arg(long, conflicts_with_all = ["create", "receipt"])]
     dry_run: bool,
     /// Write a versioned receipt to stdout for each completed write
     #[arg(long, value_parser = ["jsonl"])]
@@ -109,7 +110,13 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
             message.as_deref(),
             a.receipt,
         )?
-        .run(|writer| writer.patches(&a.files, a.format.as_deref(), &a.input));
+        .run(|writer| {
+            if a.dry_run {
+                writer.preview_patch(&a.files[0], a.format.as_deref(), &a.input)
+            } else {
+                writer.patches(&a.files, a.format.as_deref(), &a.input)
+            }
+        });
         #[cfg(not(feature = "auth"))]
         return crate::cli::common::no_remote(&ds, a.insecure_http);
     };

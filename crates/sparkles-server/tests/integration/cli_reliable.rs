@@ -728,6 +728,169 @@ mod remote {
         assert_eq!(probe.finish().len(), 1);
     }
 
+    /// Advertises previews on all three bulk routes, inline and by reference.
+    const BULK_DISCOVERY: &str = r##"{"paths":{"/{ds}/upload":{"post":{"parameters":[{"name":"dryRun","in":"query"}],"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/data":{"post":{"parameters":[{"name":"dryRun","in":"query"}]}},"/{ds}/patch":{"post":{"parameters":[{"$ref":"#/components/parameters/dryRun"}]}}},"components":{"parameters":{"dryRun":{"name":"dryRun","in":"query"}}}}"##;
+
+    #[test]
+    fn live_bulk_previews_match_the_writes_and_change_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (_child, port) = crate::common::ServerProcess::start(
+            crate::common::serve()
+                .args(["--mem", "ds"])
+                .arg("--data")
+                .arg(d.path().join("data")),
+            &d.path().join("server.log"),
+        );
+        crate::common::wait_ready(port);
+        let base = format!("http://127.0.0.1:{port}");
+        for (name, text) in [
+            ("a.nt", "<urn:a> <urn:p> 1 .\n"),
+            ("b.nt", "<urn:b> <urn:p> 2 .\n"),
+            ("c.rdfp", "A <urn:c> <urn:p> 3 .\nD <urn:a> <urn:p> 1 .\n"),
+        ] {
+            fs::write(d.path().join(name), text).unwrap();
+        }
+        for (args, inserted, deleted) in [
+            (&["load", "a.nt", "b.nt"][..], 2, 0),
+            (&["load", "--graph", "urn:g", "a.nt"], 1, 0),
+            (&["patch", "c.rdfp"], 1, 1),
+        ] {
+            let command = [args, &["--dataset", "ds"]].concat();
+            let preview = || {
+                let o = run(
+                    d.path(),
+                    Some(&base),
+                    &[&command[..], &["--dry-run"]].concat(),
+                );
+                expect(&o, 0);
+                serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+            };
+            let first = preview();
+            assert_eq!(first["version"], 1);
+            assert_eq!(first["dryRun"], true);
+            assert_eq!(first["outcome"], "commit");
+            assert_eq!(first["commit"]["inserted"], inserted, "{args:?}");
+            assert_eq!(first["commit"]["deleted"], deleted, "{args:?}");
+            // the preview left the head where it was
+            assert_eq!(preview()["head"], first["head"]);
+            expect(&run(d.path(), Some(&base), &command), 0);
+            let after = preview();
+            assert_eq!(after["head"], first["commit"]["seq"], "{args:?}");
+            assert_eq!(after["outcome"], "no-change", "{args:?}");
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
+            .current_dir(d.path())
+            .env("XDG_CONFIG_HOME", d.path().join("config"))
+            .args(["load", "--server", &base, "--dataset", "ds", "--dry-run"])
+            .args(["--format", "nt", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"<urn:stdin> <urn:p> 1 .\n")
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        expect(&o, 0);
+        let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(doc["commit"]["inserted"], 1);
+    }
+
+    #[test]
+    fn bulk_previews_send_no_write_to_a_server_without_them() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.nt"), "<urn:a> <urn:p> 1 .\n").unwrap();
+        fs::write(d.path().join("b.nt"), "<urn:b> <urn:p> 1 .\n").unwrap();
+        fs::write(d.path().join("c.rdfp"), "A <urn:c> <urn:p> 1 .\n").unwrap();
+        for (discovery, args, message) in [
+            (DISCOVERY, &["load", "a.nt"][..], "does not advertise"),
+            (DISCOVERY, &["load", "a.nt", "b.nt"], "does not advertise"),
+            (DISCOVERY, &["patch", "c.rdfp"], "does not advertise"),
+            // files that need separate commits have no single preview
+            (
+                r#"{"paths":{}}"#,
+                &["load", "a.nt", "b.nt"],
+                "Preview one file at a time",
+            ),
+        ] {
+            let probe = HttpProbe::new(Some(("200 OK", discovery)));
+            let o = run(
+                d.path(),
+                Some(&probe.url),
+                &[args, &["--dataset", "ds", "--dry-run"]].concat(),
+            );
+            assert!(expect(&o, 1).contains(message), "{args:?}: {o:?}");
+            assert!(o.stdout.is_empty());
+            let requests = probe.finish();
+            assert!(!requests.is_empty());
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.line.starts_with("GET /$/openapi.json ")),
+                "{requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_preview_refusals_are_reported_and_unmarked_answers_are_not() {
+        const HEAD: &str = r#""dryRun":true,"committed":false,"wouldCommit":false,"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","branch":"main","head":2,"commit":{"seq":2},"graphs":[]"#;
+        let rejected: &'static str =
+            format!(r#"{{{HEAD},"outcome":"rejected","error":"the write does not conform"}}"#)
+                .leak();
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.nt"), "<urn:a> <urn:p> 1 .\n").unwrap();
+        fs::write(d.path().join("c.rdfp"), "A <urn:c> <urn:p> 1 .\n").unwrap();
+        for args in [&["load", "a.nt"][..], &["patch", "c.rdfp"]] {
+            for (status, body, message, report) in [
+                (
+                    "422 Unprocessable Content\r\nSparkles-Dry-Run: true\r\nSparkles-Dry-Run-Outcome: rejected",
+                    rejected,
+                    "preview outcome: rejected",
+                    true,
+                ),
+                // the status and the outcome disagree
+                (
+                    "412 Precondition Failed\r\nSparkles-Dry-Run: true",
+                    rejected,
+                    "invalid preview summary",
+                    false,
+                ),
+                // the server took the write for an ordinary one
+                ("200 OK", RECEIPT, "receipt unknown", false),
+            ] {
+                let probe = HttpProbe::responses(
+                    move |i| {
+                        Some(if i == 0 {
+                            ("200 OK", BULK_DISCOVERY)
+                        } else {
+                            (status, body)
+                        })
+                    },
+                    "application/json",
+                );
+                let o = run(
+                    d.path(),
+                    Some(&probe.url),
+                    &[args, &["--dataset", "ds", "--dry-run"]].concat(),
+                );
+                assert!(expect(&o, 1).contains(message), "{args:?}: {o:?}");
+                assert_eq!(!o.stdout.is_empty(), report, "{o:?}");
+                if report {
+                    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+                    assert_eq!(doc["outcome"], "rejected");
+                    assert_eq!(doc["version"], 1);
+                }
+                let requests = probe.finish();
+                assert_eq!(requests.len(), 2, "{requests:?}");
+                assert!(requests[1].line.contains("dryRun=true"), "{requests:?}");
+            }
+        }
+    }
+
     #[test]
     fn preview_needs_an_advertisement_and_a_typed_summary() {
         let d = tempfile::tempdir().unwrap();
