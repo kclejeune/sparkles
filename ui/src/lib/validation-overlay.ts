@@ -7,6 +7,7 @@ import {
   receiptOf,
   request,
   type DiffQuad,
+  type EntailmentDiff,
   type GuardReport,
   type ShaclReport,
   type ShaclResult,
@@ -480,6 +481,8 @@ export type WritePreview = {
   changes?: { total: number; limit: number; truncated: boolean; quads: DiffQuad[] };
   validation?: GuardReport & { strategy?: string; focused?: ShaclReport & { nodes: Term[] } };
   error?: string;
+  entailments?: EntailmentDiff | null;
+  entailmentsUnavailable?: string;
 };
 
 const PREVIEW = 'application/vnd.sparkles.update-preview+json';

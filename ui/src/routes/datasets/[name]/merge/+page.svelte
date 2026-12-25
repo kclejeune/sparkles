@@ -274,7 +274,9 @@
     void includeReasoning;
     void analysisProfile;
     untrack(() => {
+      // the run this replaces no longer owns the flag, and no other has to follow
       runs.claim('dry');
+      dryLoading = false;
       override = undefined;
       gate = undefined;
       reason = '';

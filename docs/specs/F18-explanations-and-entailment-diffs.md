@@ -774,8 +774,13 @@ inferences, shape results and removed supports of a pending write. It adds no ro
 triple is explained by `/explain` at the preview's head commit, and the answer is refused
 when it comes from another commit. A gained triple has no stored state to explain, so the
 drawer asks for a `whyNot` answer on the state before the write and accepts a hypothesis
-only when every missing fact is one the write adds. Findings and unsatisfiable classes use
-`/justify`, which takes no other triple. Which stored answers a write changes stays unknown,
+only when the write adds every missing fact to a graph the program names, removes no
+premise, and the tree has no cut or unexplained node. An explanation can use another
+program or other input graphs than a comparison, because the query-time reasoning setting
+applies to it alone, so the drawer compares both first and refuses a proof when they
+differ. Findings and unsatisfiable classes use `/justify`, which takes no other triple and
+reads one commit. For a merge that is not a fast-forward it can only inspect the source
+branch, and the drawer labels it so. Which stored answers a write changes stays unknown,
 since no route reports it. That needs the executable answer contracts for merges listed
 under the roadmap's [delivery checks](../ROADMAP-DETAILS.md#delivery-checks).
 

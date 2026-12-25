@@ -12,6 +12,7 @@
     STATE_LABELS,
     tabCounts,
     type ConsequenceInput,
+    type ReadHead,
     type Section,
     type SupportState,
   } from '$lib/consequences';
@@ -51,7 +52,7 @@
     subject: string;
     input: ConsequenceInput;
     /** The branch heads the preview read. */
-    heads: { branch: string; seq: number }[];
+    heads: ReadHead[];
     prefixes: PrefixMap;
     /** The rule program of the inferences, or '' for the recorded one. */
     profile?: string;
@@ -79,22 +80,36 @@
 
   // --- the target: whether its heads moved, and its results before the write ---------
 
-  let branches = $state.raw<{ name: string; list: api.Branch[] } | null>(null);
+  let branches = $state.raw<{ of: string; list: api.Branch[]; heads: ReadHead[] } | null>(null);
   let guard = $state.raw<{ ds: string; head: number; value: api.WriteValidation | null } | null>(
     null,
   );
   const head = $derived(input.facts.report?.head ?? null);
 
+  /** The heads one preview read, as a key that a rerender of the page keeps. */
+  const reading = $derived(JSON.stringify([where.name, heads]));
+
   $effect(() => {
-    const name = where.name;
+    // every list is asked for after the preview it is held against
+    const of = reading;
+    const [name, read] = JSON.parse(of) as [string, ReadHead[]];
+    if (!read.length) return;
+    const ctl = new AbortController();
+    let known = read;
     const p = poll(
       async () => {
-        const list = await api.branches(name);
-        branches = { name, list: list.branches };
+        const { branches: list } = await api.branches(name, ctl.signal);
+        if (ctl.signal.aborted) return;
+        // a preview that names no branch identity is held to the first one seen
+        known = known.map((h) => ({ ...h, id: h.id ?? list.find((b) => b.name === h.branch)?.id }));
+        branches = { of, list, heads: known };
       },
       { interval: 10_000 },
     );
-    return () => p.stop();
+    return () => {
+      ctl.abort();
+      p.stop();
+    };
   });
 
   $effect(() => {
@@ -113,7 +128,7 @@
 
   const view = $derived(
     consequencesOf(input, {
-      moved: branches?.name === where.name ? movedHeads(branches.list, heads) : null,
+      moved: branches?.of === reading ? movedHeads(branches.list, branches.heads) : null,
       validation: guard && guard.ds === ds && guard.head === head ? guard.value : undefined,
     }),
   );
@@ -132,6 +147,8 @@
     item('shapes', 'Shapes', view.shapes, counts.shapes),
     item('impact', 'Answers', view.impact),
   ]);
+
+  const INSPECTION = 'Source branch inspection';
 
   // --- proofs ------------------------------------------------------------------------
 
@@ -160,6 +177,7 @@
           commit: p.state?.commit ?? head,
           profile: program,
           scopeNotice: p.state?.notice,
+          title: p.state && !p.state.exact ? INSPECTION : undefined,
           opener: from,
         },
       };
@@ -167,12 +185,10 @@
       proof = {
         ds,
         target: {
-          kind: 'triple',
+          kind: 'prior',
           triple: p.triple,
-          badge: 'Lost inference',
-          title: `As derived at commit ${head}, before the write`,
-          context: program ? { source: 'demand', profile: program } : undefined,
-          atCommit: head,
+          commit: head,
+          profile,
           opener: from,
         },
       };
@@ -184,7 +200,7 @@
           triple: p.triple,
           commit: head,
           facts: view.facts.data,
-          profile: program,
+          profile,
           opener: from,
         },
       };
@@ -202,7 +218,7 @@
         commit: candidate.commit,
         profile: profile || undefined,
         scopeNotice: candidate.notice,
-        title: 'New finding',
+        title: candidate.exact ? 'New finding' : INSPECTION,
         opener: from,
       },
     };
@@ -333,10 +349,13 @@
           {prefixes}
           onproof={view.facts.data ? prove : undefined}
           onfinding={candidate ? support : undefined}
+          findingLabel={candidate && !candidate.exact ? 'Inspect on the source' : undefined}
         />
-        {#if view.inferences.data.newFindings.length && !candidate}
+        {#if view.inferences.data.newFindings.length && !candidate?.exact}
           <p class="faint">
-            Supports for a new finding can be read once the change is on a branch.
+            {candidate
+              ? 'No commit holds the merged state, so a justification of a new finding in it is unavailable. The source branch alone can be inspected.'
+              : 'Supports for a new finding can be read once the change is on a branch.'}
           </p>
         {/if}
       {/if}

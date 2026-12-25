@@ -15,6 +15,7 @@
   let {
     ds,
     subject,
+    branchId,
     preview,
     busy,
     run,
@@ -27,6 +28,8 @@
   }: {
     ds: string;
     subject: string;
+    /** The identity of the branch the edit names, when the editor read it. */
+    branchId?: string;
     preview: WritePreview | null;
     busy: boolean;
     /** The same dry run again with other listing or analysis options. */
@@ -111,7 +114,7 @@
   {ds}
   {subject}
   input={{ facts, inferences: { ...inferred, requested } }}
-  heads={preview ? [{ branch: splitTarget(ds).branch, seq: preview.head }] : []}
+  heads={preview ? [{ branch: splitTarget(ds).branch, seq: preview.head, id: branchId }] : []}
   {prefixes}
   {profile}
   {canWrite}

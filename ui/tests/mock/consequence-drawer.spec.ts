@@ -106,6 +106,18 @@ const entail = (page: Page, name: string, diff: EntailmentDiff | null, reason?: 
     await route.fulfill({ response, json: value });
   });
 
+/** The recorded program and the query-time setting, which choose what explanations read. */
+async function program(page: Page, name: string, setting: object = {}) {
+  await page.route(new RegExp(`/\\$/reason/${name}$`), (route) =>
+    route.fulfill({
+      json: { profile: 'rdfs', inferred: 0, commit: 0, head: 0, stale: false, warnings: [] },
+    }),
+  );
+  await page.route(new RegExp(`/\\$/reason/${name}/query$`), (route) =>
+    route.fulfill({ json: setting }),
+  );
+}
+
 test('the facts are exact and copied exactly, and the keyboard drives the drawer', async ({
   page,
   context,
@@ -161,6 +173,7 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
 }) => {
   await kennel(request, 'cq-proof');
   await entail(page, 'cq-proof', DIFF);
+  await program(page, 'cq-proof');
   const explained: Record<string, unknown>[] = [];
   const head = (await (await request.get('/$/branches/cq-proof/main')).json()).head;
   await page.route('**/$/reason/cq-proof/explain', async (route) => {
@@ -250,12 +263,15 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
   await expect(proof).toContainText('derived by rdfs9');
   await page.keyboard.press('Escape');
   await expect(lost).toBeFocused();
-  expect(explained.map((b) => b.mode)).toEqual(['whyNot', 'why']);
+  expect(explained).toMatchObject([
+    { mode: 'whyNot', source: 'demand', profile: 'rdfs' },
+    { mode: 'why', source: 'demand', profile: 'rdfs' },
+  ]);
 
   await drawer(page).getByRole('button', { name: 'Why?', exact: true }).click();
   await expect(proof).toContainText('Minimal asserted supports');
   await expect(proof).toContainText('Data assertions');
-  await expect(proof).toContainText('These supports hold on dev at commit');
+  await expect(proof).toContainText('the merged state is dev at commit');
   expect(justified!.body.at).toBe(
     String((await (await request.get('/$/branches/cq-proof/dev')).json()).head),
   );
@@ -266,9 +282,75 @@ test('each inference opens its proof, and Escape leaves one layer at a time', as
   await expect(opener(page)).toBeFocused();
 });
 
+test('a proof under other input graphs or from a cut tree is not claimed', async ({
+  page,
+  request,
+}) => {
+  await kennel(request, 'cq-scope');
+  await entail(page, 'cq-scope', DIFF);
+  const inputs = { dataGraphs: ['default', 'urn:other'] };
+  await program(page, 'cq-scope', { inputs });
+  await openMerge(page, 'cq-scope');
+  await tab(page, 'Inferences').click();
+  await drawer(page).getByRole('button', { name: 'Compute inference changes' }).click();
+  const proof = page.getByTestId('why-drawer');
+  for (const row of [/Animal/, /Pet/]) {
+    await drawer(page).getByRole('button', { name: row }).click();
+    await expect(proof).toContainText('The proof cannot be verified');
+    await expect(proof).toContainText('other input graphs than the preview');
+    await page.keyboard.press('Escape');
+  }
+
+  await program(page, 'cq-scope');
+  await page.route('**/$/reason/cq-scope/explain', async (route) => {
+    const response = await route.fetch();
+    const value = await response.json();
+    for (const h of value.hypotheses)
+      h.tree.premises = h.tree.premises.map((p: { missing?: boolean }) =>
+        p.missing ? p : { ...p, kind: 'ref' },
+      );
+    await route.fulfill({ response, json: value });
+  });
+  await drawer(page)
+    .getByRole('button', { name: /Animal/ })
+    .click();
+  await expect(proof).toContainText('The proof cannot be verified');
+  await expect(proof.getByRole('list', { name: 'Derivation' })).toHaveCount(0);
+});
+
+test('the supports of a real merge are an inspection of the source alone', async ({
+  page,
+  request,
+}) => {
+  await kennel(request, 'cq-inspect');
+  await update(request, 'cq-inspect', 'INSERT DATA { <urn:only> <urn:on> <urn:main> }');
+  await entail(page, 'cq-inspect', DIFF);
+  await page.route('**/$/reason/cq-inspect/justify?branch=dev', (route) =>
+    route.fulfill({
+      json: {
+        justificationFormat: 1,
+        commit: Number(route.request().postDataJSON().at),
+        checks: 1,
+        complete: true,
+        results: [{ class: null, holds: false, complete: true, justifications: [] }],
+      },
+    }),
+  );
+  await openMerge(page, 'cq-inspect');
+  await tab(page, 'Inferences').click();
+  await drawer(page).getByRole('button', { name: 'Compute inference changes' }).click();
+  await expect(drawer(page)).toContainText('a justification of a new finding in it is unavailable');
+  await drawer(page).getByRole('button', { name: 'Inspect on the source' }).click();
+  const proof = page.getByTestId('why-drawer');
+  await expect(proof).toContainText('Source branch inspection');
+  await expect(proof).toContainText('It is not a proof of the merged state');
+  await expect(proof).toContainText('also needs facts of main has no support here');
+});
+
 test('a proof of a later commit is refused', async ({ page, request }) => {
   await kennel(request, 'cq-late');
   await entail(page, 'cq-late', DIFF);
+  await program(page, 'cq-late');
   await page.route('**/$/reason/cq-late/explain', (route) =>
     route.fulfill({
       json: { mode: 'why', entailed: true, commit: 999, source: 'demand', more: false, trees: [] },
@@ -301,6 +383,136 @@ test('a target that moves makes the open drawer stale until it is refreshed', as
   await tab(page, 'Facts').click();
   await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toBeVisible();
   await expect(state(page)).toHaveCount(0);
+});
+
+test('a branch that is replaced at the same commit makes the drawer stale', async ({
+  page,
+  request,
+}) => {
+  await kennel(request, 'cq-replaced');
+  let replaced = false;
+  await page.route('**/$/branches/cq-replaced', async (route) => {
+    const response = await route.fetch();
+    const value = await response.json();
+    if (replaced) for (const b of value.branches) if (b.name === 'dev') b.id = 'another-branch';
+    await route.fulfill({ response, json: value });
+  });
+  const listed = page.waitForResponse('**/$/branches/cq-replaced');
+  await openMerge(page, 'cq-replaced');
+  await listed;
+  await expect(state(page)).toHaveCount(0);
+  await page.waitForTimeout(500);
+  replaced = true;
+  await expect(state(page)).toHaveAttribute('data-state', 'stale', { timeout: 20_000 });
+  await expect(state(page)).toContainText('The branch dev was replaced');
+});
+
+test('a late branch list cannot replace a newer one', async ({ page, request }) => {
+  await kennel(request, 'cq-retired');
+  const held: { release: () => void }[] = [];
+  let hold = false;
+  let ahead = 0;
+  await page.route('**/$/branches/cq-retired', async (route) => {
+    const response = await route.fetch();
+    const value = await response.json();
+    for (const b of value.branches) if (b.name === 'main') b.head += ahead;
+    if (hold) await new Promise<void>((release) => held.push({ release }));
+    // an aborted request has nobody to answer
+    await route.fulfill({ response, json: value }).catch(() => {});
+  });
+  await page.goto(merge('cq-retired'));
+  await expect(page.getByRole('list', { name: 'Changes of the merge' })).toBeVisible({
+    timeout: 30_000,
+  });
+  hold = true;
+  await opener(page).click();
+  await expect.poll(() => held.length).toBe(1);
+  await update(request, 'cq-retired', 'INSERT DATA { <urn:new> <urn:p> 1 }');
+  hold = false;
+  ahead = 1;
+  await page.getByRole('button', { name: 'Compare again' }).evaluate((b: HTMLElement) => b.click());
+  await expect(drawer(page)).toContainText(/previewed on cq-retired at commit\s+2/);
+  // the list for this preview shows another commit since
+  await expect(state(page)).toHaveAttribute('data-state', 'stale');
+  await expect(state(page)).toContainText('main is at commit 3 now');
+  held[0].release();
+  await page.waitForTimeout(500);
+  await expect(state(page)).toHaveAttribute('data-state', 'stale');
+});
+
+test('a dry run that is dropped leaves nothing loading', async ({ page, request }) => {
+  await kennel(request, 'cq-dropped');
+  for (const name of ['same', 'broken'])
+    expect((await request.post('/$/branches/cq-dropped', { data: { name } })).status()).toBe(201);
+  let dry = 0;
+  await page.route('**/$/merge/cq-dropped', async (route) => {
+    dry++;
+    await new Promise((r) => setTimeout(r, 60_000));
+    await route.abort().catch(() => {});
+  });
+  await page.route('**/$/merge/cq-dropped?source=broken**', (route) =>
+    route.fulfill({ status: 503, json: { error: 'overloaded' } }),
+  );
+  await page.goto(merge('cq-dropped'));
+  await expect.poll(() => dry, { timeout: 30_000 }).toBe(1);
+  await opener(page).click();
+  await expect(state(page)).toHaveAttribute('data-state', 'loading');
+  const source = page.getByRole('combobox', { name: 'Source branch' });
+  // an up-to-date comparison starts no dry run of its own
+  await source.selectOption('same');
+  await expect(drawer(page).getByText('The write would change nothing.')).toBeVisible();
+  await expect(state(page)).toHaveCount(0);
+  // nor does a failed one
+  await source.selectOption('dev');
+  await expect.poll(() => dry).toBe(2);
+  await expect(state(page)).toHaveAttribute('data-state', 'loading');
+  await source.selectOption('broken');
+  await expect(state(page)).toHaveAttribute('data-state', 'unavailable');
+  await expect(state(page)).toContainText('Overloaded.');
+});
+
+test('a gate override shows its own preview beside the refusal it overrides', async ({
+  page,
+  request,
+}) => {
+  await kennel(request, 'cq-gate');
+  await page.route('**/$/merge/cq-gate', async (route) => {
+    const body = route.request().postDataJSON();
+    const gate = {
+      passed: false,
+      source: { branch: 'dev', seq: body.expect.source, branchId: 'a' },
+      target: { branch: 'main', seq: body.expect.target, branchId: 'b' },
+      suites: [{ suite: 'urn:suite', blocked: ['urn:check'], passed: false }],
+    };
+    if (!body.gateOverride)
+      return route.fulfill({ status: 422, json: { code: 'gate-failed', error: 'Blocked', gate } });
+    const { gateOverride: _, expect: heads, ...rest } = body;
+    const response = await route.fetch({
+      postData: { ...rest, expect: { source: heads.source, target: heads.target } },
+    });
+    await route.fulfill({ response });
+  });
+  await page.goto(merge('cq-gate'));
+  await expect(page.getByText('Merge gate refused this candidate.')).toBeVisible({
+    timeout: 30_000,
+  });
+  await opener(page).click();
+  await expect(state(page)).toHaveAttribute('data-state', 'unavailable');
+  await expect(state(page)).toContainText('The merge gate refused this candidate');
+  await drawer(page).getByRole('button', { name: 'Close consequences' }).click();
+  await page.getByLabel('Reason for overriding').fill('known exception');
+  await page.getByRole('button', { name: 'Preview override' }).click();
+  await expect(page.getByRole('button', { name: 'Override and merge into main' })).toBeVisible();
+  await opener(page).click();
+  await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toContainText('urn:note');
+  await expect(state(page)).toHaveCount(0);
+  await tab(page, 'Shapes').click();
+  await expect(state(page)).not.toContainText('merge gate refused');
+  await tab(page, 'Answers').click();
+  await expect(drawer(page).getByRole('region', { name: 'Overridden refusal' })).toContainText(
+    '1 blocking: urn:check',
+  );
+  await expect(drawer(page).getByRole('region', { name: 'Required checks' })).toHaveCount(0);
 });
 
 test('failed reads say why instead of showing nothing', async ({ page, request }) => {

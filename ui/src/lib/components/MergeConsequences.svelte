@@ -53,10 +53,12 @@
     onclose: () => void;
   } = $props();
 
-  const verdict = $derived(gate ?? dry?.merge?.gate ?? preview?.gate ?? null);
+  /** A preview under an override answers, so the refusal before it is only its context. */
+  const refused = $derived(dry ? null : gate);
+  const verdict = $derived(dry?.merge?.gate ?? refused ?? preview?.gate ?? null);
   const why = $derived<Failure | null>(
     failure ??
-      (gate
+      (refused
         ? {
             state: 'unavailable',
             message: 'The merge gate refused this candidate, so its changes are not listed',
@@ -105,21 +107,26 @@
       failure: inferred ? null : why,
     },
     gate: verdict,
+    overridden: dry ? gate : null,
     provisional: open
       ? `This preview keeps the values of ${target} for ${open} conflict${open === 1 ? '' : 's'} without a choice.`
       : null,
   }}
   heads={preview
     ? [
-        { branch: preview.target.branch, seq: preview.target.seq },
-        { branch: preview.source.branch, seq: preview.source.seq },
+        { branch: preview.target.branch, seq: preview.target.seq, id: preview.target.branchId },
+        { branch: preview.source.branch, seq: preview.source.seq, id: preview.source.branchId },
       ]
     : []}
   candidate={preview
     ? {
         ds: onBranch(name, source),
         commit: preview.source.seq,
-        notice: `These supports hold on ${source} at commit ${preview.source.seq}, before it is merged with ${target}.`,
+        // a fast-forward makes the target the source's state
+        exact: preview.fastForward === true,
+        notice: preview.fastForward
+          ? `This merge is a fast-forward, so the merged state is ${source} at commit ${preview.source.seq}.`
+          : `This inspects ${source} at commit ${preview.source.seq} alone. It is not a proof of the merged state, whose justification is unavailable because no commit holds it. A result that also needs facts of ${target} has no support here.`,
       }
     : null}
   {prefixes}

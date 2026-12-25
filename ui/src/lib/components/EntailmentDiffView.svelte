@@ -9,6 +9,7 @@
     onopen,
     onproof,
     onfinding,
+    findingLabel = 'Why?',
   }: {
     diff: EntailmentDiff;
     prefixes: PrefixMap;
@@ -17,6 +18,7 @@
     onproof?: (triple: [Term, Term, Term], change: 'gained' | 'lost', opener: HTMLElement) => void;
     /** Asks for the supports of a new finding. */
     onfinding?: (finding: DiagnosticFinding, opener: HTMLElement) => void;
+    findingLabel?: string;
   } = $props();
 </script>
 
@@ -90,7 +92,7 @@
             {#if onfinding}<button
                 type="button"
                 class="btn ghost sm"
-                onclick={(e) => onfinding(finding, e.currentTarget)}>Why?</button
+                onclick={(e) => onfinding(finding, e.currentTarget)}>{findingLabel}</button
               >{/if}
           </li>{/each}
       </ul>

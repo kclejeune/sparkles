@@ -2119,7 +2119,10 @@ export type OwlQlStatus = {
 export type QueryReasoningConfig = {
   default?: ReasoningMode | 'false' | 'off' | boolean;
   profile?: string;
+  requestedProfile?: string;
   rules?: string;
+  /** The input graphs of a derivation on demand, in place of the recorded ones. */
+  inputs?: Partial<ReasonInputs>;
   maxDerived?: number;
   maxRewriteBranches?: number;
   stale?: string;
@@ -2649,8 +2652,8 @@ export type MergeOutcome = {
   merged?: boolean;
   upToDate?: boolean;
   fastForward?: boolean;
-  source: { branch: string; seq: number };
-  target: { branch: string; seq: number };
+  source: { branch: string; branchId?: string; seq: number };
+  target: { branch: string; branchId?: string; seq: number };
   base: { branch: string; seq: number } | null;
   changes?: { inserted: number; deleted: number };
   /** A preview's or a result's `{found, resolved}`; a conflict report's count. */

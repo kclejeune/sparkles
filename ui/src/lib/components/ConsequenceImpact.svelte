@@ -6,6 +6,7 @@
   import { splitTarget } from '$lib/branches';
   import { removedFact, statementOf, type Impact } from '$lib/consequences';
   import { fmtInt } from '$lib/format';
+  import type { GateVerdict } from '$lib/merge-gate';
   import type { PrefixMap } from '$lib/rdf';
   import ReviewPage from './ReviewPage.svelte';
   import SupportRemovalPreview from './SupportRemovalPreview.svelte';
@@ -38,11 +39,11 @@
   }
 </script>
 
-{#if impact.gate}
-  <section aria-label="Required checks">
-    <h3>Required checks</h3>
+{#snippet checks(label: string, gate: GateVerdict)}
+  <section aria-label={label}>
+    <h3>{label}</h3>
     <ul>
-      {#each impact.gate.suites as s (s.suite)}
+      {#each gate.suites as s (s.suite)}
         <li>
           <span class="badge {s.passed ? 'ok' : 'danger'}">{s.passed ? 'Passed' : 'Blocked'}</span>
           <span class="mono">{s.suite}</span>
@@ -55,6 +56,14 @@
       {/each}
     </ul>
   </section>
+{/snippet}
+
+{#if impact.gate}{@render checks('Required checks', impact.gate)}{/if}
+{#if impact.overridden}
+  <p class="faint">
+    The merge gate refused this candidate. This preview overrides the checks that blocked it.
+  </p>
+  {@render checks('Overridden refusal', impact.overridden)}
 {/if}
 <section aria-label="Removed support">
   <h3>

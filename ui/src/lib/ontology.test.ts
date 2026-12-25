@@ -558,6 +558,19 @@ describe('reverts', () => {
     });
   });
 
+  it('keeps the comparison of an up-to-date revert, or why there is none', async () => {
+    const upToDate = { upToDate: true, commit: null, target: { branch: 'main', seq: 9 } };
+    const entailments = { added: 0, removed: 0 };
+    answer({ ...upToDate, entailments });
+    const o = { dryRun: true, entailments: true };
+    expect(await revertCommit('uni', 4, o)).toMatchObject({ outcome: 'no-change', entailments });
+    answer({ ...upToDate, entailments: null, entailmentsUnavailable: 'over budget' });
+    expect(await revertCommit('uni', 4, o)).toMatchObject({
+      entailments: null,
+      entailmentsUnavailable: 'over budget',
+    });
+  });
+
   it('answers the commit a revert made as its receipt', async () => {
     answer({ upToDate: false, commit: { seq: 10 }, changes: { inserted: 2, deleted: 3 } });
     const r = await revertCommit('uni', 4, { head: 9 });

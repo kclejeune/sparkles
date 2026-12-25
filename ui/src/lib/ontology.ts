@@ -1099,6 +1099,11 @@ export async function revertCommit(
       wouldCommit: false,
       outcome: 'no-change',
       head: Number((r.target as { seq?: number } | undefined)?.seq ?? o.head ?? 0),
+      // a requested comparison stays part of the answer, and an absent one stays absent
+      ...('entailments' in r ? { entailments: r.entailments as WritePreview['entailments'] } : {}),
+      ...(typeof r.entailmentsUnavailable === 'string'
+        ? { entailmentsUnavailable: r.entailmentsUnavailable }
+        : {}),
     };
   const c = r.commit as Receipt['commit'] | null | undefined;
   const changes = (r.changes ?? {}) as { inserted?: number; deleted?: number };

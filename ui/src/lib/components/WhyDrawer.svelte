@@ -14,8 +14,15 @@
         badge?: string;
         pinnedMaterialization?: MaterializationPin | null;
         past?: boolean;
-        /** Refuse a derivation that does not describe the data of this commit. */
-        atCommit?: number;
+      }
+    | {
+        /** An inference that a previewed write loses. */
+        kind: 'prior';
+        triple: WhyTriple;
+        /** The commit the preview read. */
+        commit: number;
+        /** The comparison's profile, or '' for the recorded program. */
+        profile: string;
       }
     | {
         /** An inference that only holds once a previewed write commits. */
@@ -24,7 +31,8 @@
         /** The commit the preview read. */
         commit: number;
         facts: Facts;
-        profile?: string;
+        /** The comparison's profile, or '' for the recorded program. */
+        profile: string;
       }
     | {
         kind: 'class';
@@ -59,6 +67,7 @@
   import { auth } from '$lib/auth.svelte';
   import { cachedServerInfo, type SupportFact } from '$lib/api';
   import { splitTarget } from '$lib/branches';
+  import PriorProof from './PriorProof.svelte';
   import SupportRemovalPreview from './SupportRemovalPreview.svelte';
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
@@ -208,7 +217,7 @@
       <div class="head-meta">
         <!-- svelte-ignore a11y_autofocus (initial focus for the proof dialog) -->
         <h2 id={titleId} tabindex="-1" autofocus>
-          {#if target.kind === 'triple'}
+          {#if target.kind === 'triple' || target.kind === 'prior'}
             <Icon name="info" size={15} /> Why is this inferred?
           {:else if target.kind === 'candidate'}
             <Icon name="info" size={15} /> Why would this be inferred?
@@ -224,6 +233,11 @@
           <div class="banner-title">
             <span class="badge inferred">{target.badge ?? 'Inferred triple'}</span>
             {#if target.title}<span class="faint small">{target.title}</span>{/if}
+          </div>
+        {:else if target.kind === 'prior'}
+          <div class="banner-title">
+            <span class="badge inferred">Lost inference</span>
+            <span class="faint small">As derived at commit {target.commit}, before the write</span>
           </div>
         {:else if target.kind === 'class' && target.subtitle}
           <span class="faint small">{target.subtitle}</span>
@@ -250,10 +264,19 @@
           {prefixes}
           past={target.past}
           pinnedMaterialization={target.pinnedMaterialization ?? null}
-          atCommit={target.atCommit}
           {onshow}
           {onopen}
           embedded
+        />
+      </div>
+    {:else if target.kind === 'prior'}
+      <div class="drawer-body">
+        <PriorProof
+          {ds}
+          triple={target.triple}
+          commit={target.commit}
+          profile={target.profile}
+          {prefixes}
         />
       </div>
     {:else if target.kind === 'candidate'}

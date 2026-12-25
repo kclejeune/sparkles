@@ -92,7 +92,7 @@
   /** The tag and head of the state the dry run read, which the commit names too. */
   let tag: string | null = null;
   let at: number | null = null;
-  let sourceId: string | undefined;
+  let sourceId = $state<string | undefined>();
   let ranCoedit = $state.raw<CoeditMergeTarget | null>(null);
   /** The target and graphs the dry run ran on, which the commit writes to. */
   let ranTarget = $state('');
@@ -379,6 +379,7 @@
     <EditConsequences
       ds={ranTarget}
       subject={title}
+      branchId={sourceId}
       {preview}
       {busy}
       run={analyse}

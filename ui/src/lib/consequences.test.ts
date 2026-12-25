@@ -5,6 +5,7 @@ import {
   type DiffQuad,
   type EntailmentDiff,
   type GuardReport,
+  type ReasonInputs,
   type Term,
   type ValidationBaseline,
   type WriteValidation,
@@ -294,12 +295,20 @@ describe('shapes', () => {
 });
 
 describe('heads', () => {
-  const heads = [{ branch: 'main', seq: 7 }];
-  it('reports a later head and a missing branch, and trusts an older list', () => {
-    expect(movedHeads([{ name: 'main', head: 7 }], heads)).toBeNull();
-    expect(movedHeads([{ name: 'main', head: 6 }], heads)).toBeNull();
-    expect(movedHeads([{ name: 'main', head: 9 }], heads)).toContain('commit 9 now');
+  const heads = [{ branch: 'main', seq: 7, id: 'a' }];
+  const main = (head: number, id = 'a') => [{ name: 'main', head, id }];
+  it('reports a later head and a missing branch', () => {
+    expect(movedHeads(main(7), heads)).toBeNull();
+    expect(movedHeads(main(9), heads)).toContain('commit 9 now');
     expect(movedHeads([], heads)).toContain('no longer exists');
+  });
+  it('reports a branch replaced at the same or a lower commit', () => {
+    expect(movedHeads(main(7, 'b'), heads)).toContain('was replaced');
+    expect(movedHeads(main(3, 'b'), heads)).toContain('was replaced');
+    // without a known identity, a lower head alone says so
+    const unnamed = [{ branch: 'main', seq: 7 }];
+    expect(movedHeads(main(3), unnamed)).toContain('was replaced');
+    expect(movedHeads(main(7), unnamed)).toBeNull();
   });
 });
 
@@ -341,7 +350,7 @@ describe('proofs', () => {
     kind: 'derived',
     depth: 1,
     premises: [
-      { id: 2, triple: type('urn:a', 'urn:C'), kind: 'asserted', depth: 0 },
+      { id: 2, triple: type('urn:a', 'urn:C'), kind: 'asserted', depth: 0, graph: 'default' },
       {
         id: 3,
         triple: { s: uri('urn:C'), p: uri(SUBCLASS), o: uri('urn:D') },
@@ -365,25 +374,85 @@ describe('proofs', () => {
   });
   const axiom = quad('+', 'urn:C', SUBCLASS, '<urn:D>');
 
+  const inputs: ReasonInputs = {
+    dataGraphs: ['default'],
+    ontologyGraphs: ['urn:onto'],
+    imports: 'dataset',
+  };
+  const prove = (f: Facts, a: WhyNotExplanation = answer) => candidateDerivation(a, f, inputs);
+  const withTree = (premises: Derivation[], over: Partial<Derivation> = {}): WhyNotExplanation => ({
+    ...answer,
+    hypotheses: [{ ...answer.hypotheses![0], tree: { ...tree, premises, ...over } }],
+  });
+  const none = { ok: false, unverified: false };
+  const unverified = { ok: false, unverified: true };
+  const [typed, sub] = tree.premises!;
+
   it('proves a gained inference only from facts the write adds and keeps', () => {
-    expect(candidateDerivation(answer, facts([axiom]))).toEqual({ tree, uses: [axiom] });
-    expect(candidateDerivation(answer, facts([quad('+', 'urn:z')]))).toBeNull();
-    expect(
-      candidateDerivation(answer, facts([axiom], [quad('-', 'urn:a', RDF_TYPE, '<urn:C>')])),
-    ).toBeNull();
+    expect(prove(facts([axiom]))).toEqual({ ok: true, tree, uses: [axiom] });
+    expect(prove(facts([quad('+', 'urn:z')]))).toEqual(none);
+    expect(prove(facts([axiom], [quad('-', 'urn:a', RDF_TYPE, '<urn:C>')]))).toEqual(unverified);
     // a removal that is not listed or not readable could be a premise
-    expect(candidateDerivation(answer, facts([axiom], [], false))).toBeNull();
-    expect(
-      candidateDerivation(answer, facts([axiom], [quad('-', 'urn:a', 'urn:p', '<<( … )>>')])),
-    ).toBeNull();
+    expect(prove(facts([axiom], [], false))).toEqual(unverified);
+    expect(prove(facts([axiom], [quad('-', 'urn:a', 'urn:p', '<<( … )>>')]))).toEqual(unverified);
     const open = { ...answer.hypotheses![0], placeholders: ['_:x'] };
-    expect(candidateDerivation({ ...answer, hypotheses: [open] }, facts([axiom]))).toBeNull();
+    expect(prove(facts([axiom]), { ...answer, hypotheses: [open] })).toEqual(none);
+  });
+
+  it('refuses a tree that hides premises, whatever they are', () => {
+    // the cut node can rest on the assertion the write deletes
+    const deleted = facts([axiom], [quad('-', 'urn:a', 'urn:hidden')]);
+    for (const kind of ['ref', 'unexplained'] as const)
+      expect(prove(deleted, withTree([{ ...typed, kind }, sub]))).toEqual(unverified);
+    // a derived node without premises, and a repeat of a node the tree does not explain
+    expect(prove(deleted, withTree([{ ...typed, kind: 'derived' }, sub]))).toEqual(unverified);
+    expect(
+      prove(deleted, withTree([{ ...typed, id: 9, kind: 'derived', shared: true }, sub])),
+    ).toEqual(unverified);
+    const repeated = withTree([typed, sub, { ...typed, shared: true }]);
+    expect(prove(deleted, repeated).ok).toBe(true);
+    // a capped search does not weaken a tree it verified, and a later whole tree is used
+    const cut = withTree([{ ...typed, kind: 'ref' }, sub]).hypotheses!;
+    const both = { ...answer, complete: false, hypotheses: [...cut, ...answer.hypotheses!] };
+    expect(prove(deleted, both)).toMatchObject({ ok: true, tree });
+  });
+
+  it('refuses a rule that rests on absent facts or on list links the write changes', () => {
+    const calls = (call: string) => withTree([typed, sub], { builtins: [{ call, holds: true }] });
+    for (const call of ['noValue(?x, ex:p)', 'not (?x ex:p ?y)', 'not hidden(?x)'])
+      expect(prove(facts([axiom]), calls(call))).toEqual(unverified);
+    expect(prove(facts([axiom]), calls('notEqual(?x, ?y)')).ok).toBe(true);
+    const link = quad('-', 'urn:l', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest');
+    expect(prove(facts([axiom]), calls('listContains(?l, ?x)')).ok).toBe(true);
+    expect(prove(facts([axiom], [link]), calls('listContains(?l, ?x)'))).toEqual(unverified);
+  });
+
+  it('counts an added fact only in a graph the program reads', () => {
+    const elsewhere = { ...axiom, graph: '<urn:excluded>' };
+    expect(prove(facts([elsewhere]))).toEqual(unverified);
+    const ontology = { ...axiom, graph: '<urn:onto>' };
+    expect(prove(facts([ontology]))).toMatchObject({ ok: true, uses: [ontology] });
+    // the same triple in both graphs counts where it is read
+    for (const both of [
+      [axiom, elsewhere],
+      [elsewhere, axiom],
+    ])
+      expect(prove(facts(both))).toMatchObject({ ok: true, uses: [axiom] });
+  });
+
+  it('rests on an imported graph only while the write leaves the imports alone', () => {
+    const imported = withTree([{ ...typed, graph: 'urn:imported' }, sub]);
+    expect(prove(facts([axiom]), imported).ok).toBe(true);
+    const unlink = quad('-', 'urn:o', 'http://www.w3.org/2002/07/owl#imports', '<urn:imported>');
+    expect(prove(facts([axiom], [unlink]), imported)).toEqual(unverified);
+    const other = { ...quad('-', 'urn:x'), graph: '<urn:imported>' };
+    expect(prove(facts([axiom], [other]), imported)).toEqual(unverified);
   });
 
   it('reads supports of an unsatisfiable class where a commit entails it', () => {
     const nothing = uri('http://www.w3.org/2002/07/owl#Nothing');
     const row: [Term, Term, Term] = [uri('urn:C'), uri(SUBCLASS), nothing];
-    const dev = { ds: 'x@dev', commit: 3, notice: '' };
+    const dev = { ds: 'x@dev', commit: 3, notice: '', exact: true };
     expect(proofOf(row, 'lost', dev)).toEqual({ kind: 'class', classIri: 'urn:C', state: null });
     expect(proofOf(row, 'gained', dev)).toMatchObject({ kind: 'class', state: dev });
     expect(proofOf(row, 'gained', null).kind).toBe('candidate');

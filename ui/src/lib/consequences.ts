@@ -10,11 +10,13 @@ import {
   type DiffQuad,
   type EntailmentDiff,
   type GuardReport,
+  type ReasonInputs,
   type SupportFact,
   type Term,
   type ValidationBaseline,
   type WriteValidation,
 } from './api';
+import { namedGraphs } from './explanation-program';
 import { fmtInt } from './format';
 import { parseTermText } from './forms';
 import type { GateVerdict } from './merge-gate';
@@ -63,6 +65,8 @@ export type ConsequenceInput = {
   /** The read that asked for entailments, which can be the same one. */
   inferences: PreviewRead & { requested: boolean };
   gate?: GateVerdict | null;
+  /** The refusal that this preview overrides. */
+  overridden?: GateVerdict | null;
   /** Why the previewed write is not the final one, such as conflicts without a choice. */
   provisional?: string | null;
 };
@@ -96,6 +100,8 @@ export type ShapeDelta = {
 
 export type Impact = {
   gate: GateVerdict | null;
+  /** The refusal that this preview overrides. */
+  overridden: GateVerdict | null;
   /** The facts the write removes, or null when the preview does not list them. */
   removed: DiffQuad[] | null;
   removalsComplete: boolean;
@@ -144,15 +150,23 @@ export function failureOf(e: unknown): Failure {
   return { state: 'unavailable', message };
 }
 
-/** Why the branches' heads no longer match the ones a preview read, or null. */
+/** A branch head a preview read, with the branch's identity when it is known. */
+export type ReadHead = { branch: string; seq: number; id?: string };
+
+/**
+ * Why the branches' heads no longer match the ones a preview read, or null. `branches` must
+ * be a list that was requested after the preview answered, since any other head than the
+ * preview's then means that the branch moved or was replaced.
+ */
 export function movedHeads(
-  branches: Pick<Branch, 'name' | 'head'>[],
-  heads: { branch: string; seq: number }[],
+  branches: Pick<Branch, 'name' | 'head' | 'id'>[],
+  heads: ReadHead[],
 ): string | null {
   for (const h of heads) {
     const now = branches.find((b) => b.name === h.branch);
     if (!now) return `The branch ${h.branch} no longer exists.`;
-    // a list read before the preview names an older head, which says nothing
+    if (now.head < h.seq || (h.id !== undefined && now.id !== h.id))
+      return `The branch ${h.branch} was replaced after this preview read it at commit ${h.seq}.`;
     if (now.head > h.seq)
       return `${h.branch} is at commit ${now.head} now. This preview read commit ${h.seq}.`;
   }
@@ -330,9 +344,11 @@ const ANSWERS =
 
 function impactOf(input: ConsequenceInput, facts: Section<Facts>): Section<Impact> {
   const gate = input.gate ?? null;
-  if (!gate && !facts.data) return { state: facts.state, data: null, message: facts.message };
+  if (!gate && !input.overridden && !facts.data)
+    return { state: facts.state, data: null, message: facts.message };
   return none('unsupported', ANSWERS, {
     gate,
+    overridden: input.overridden ?? null,
     removed: facts.data?.removed ?? null,
     removalsComplete: facts.data?.removalsComplete ?? false,
   });
@@ -410,55 +426,115 @@ export function removedFact(q: DiffQuad): SupportFact | null {
 
 const keyOf = (t: readonly Term[]) => t.map(termKey).join(' ');
 
-export type CandidateDerivation = {
-  tree: Derivation;
-  /** The added quads the derivation uses. */
-  uses: DiffQuad[];
-};
+export type CandidateDerivation =
+  | {
+      ok: true;
+      tree: Derivation;
+      /** The added quads the derivation uses. */
+      uses: DiffQuad[];
+    }
+  | {
+      ok: false;
+      /** Whether a derivation from the added facts exists that could not be verified. */
+      unverified: boolean;
+    };
+
+const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+const OWL_IMPORTS = '<http://www.w3.org/2002/07/owl#imports>';
+const LIST_LINKS = [`<${RDF}first>`, `<${RDF}rest>`];
+/** A call that reads the absence of facts, or one the server gives no name. */
+const ABSENCE = /^(noValue|not|builtin)([\s(]|$)/;
+/** A call that walks an RDF list, whose links are no premises of the node. */
+const LIST = /^list[A-Z]/;
+
+/** Whether a tree shows every premise down to its asserted facts. */
+function complete(nodes: Derivation[]): boolean {
+  const explained = new Set(nodes.filter((n) => !n.shared).map((n) => n.id));
+  return nodes.every((n) => {
+    if (n.kind === 'ref' || n.kind === 'unexplained') return false;
+    if (n.shared) return explained.has(n.id);
+    return n.kind !== 'derived' || !!n.premises?.length;
+  });
+}
 
 /**
- * A derivation of a gained inference: a verified why-not hypothesis on the state before the
- * write whose missing facts are all facts the write adds, and which rests on nothing the
- * write removes. Null when the search gave none.
+ * The derivation of a gained triple from the state before the write and facts it adds. A
+ * why-not hypothesis is a verified tree over that state plus its missing facts, so it
+ * holds after the write when the write adds each missing fact to an input graph and leaves
+ * every other premise in place. A tree whose premises are not all shown, or whose inputs
+ * the write can change, proves nothing. `inputs` are the ones both routes read.
  */
 export function candidateDerivation(
   result: WhyNotExplanation,
   facts: Facts,
-): CandidateDerivation | null {
-  // an unlisted removal could take away a premise
-  if (!facts.removalsComplete) return null;
+  inputs: ReasonInputs,
+): CandidateDerivation {
+  const graphs = namedGraphs(inputs);
+  const graphOf = (q: DiffQuad) => {
+    if (!q.graph) return 'default';
+    const g = exactTerm(q.graph);
+    return g?.type === 'uri' ? g.value : null;
+  };
+  const isInput = (q: DiffQuad) => {
+    const g = graphOf(q);
+    return g !== null && graphs.has(g);
+  };
+  const changes = [...facts.added, ...facts.removed];
+  const allListed = facts.removalsComplete && changes.length === facts.total;
+  // an import, or a graph that appears or goes, can change which graphs are imported
+  const importsKept = allListed && changes.every((q) => isInput(q) && q.predicate !== OWL_IMPORTS);
+  const listsKept = allListed && !changes.some((q) => LIST_LINKS.includes(q.predicate));
+
   const added = new Map<string, DiffQuad>();
   for (const q of facts.added) {
     const t = exactTriple(q);
-    if (t) added.set(keyOf(t), q);
+    if (t && (isInput(q) || !added.has(keyOf(t)))) added.set(keyOf(t), q);
   }
   const removed = new Set<string>();
+  let removalsKnown = facts.removalsComplete;
   for (const q of facts.removed) {
     const t = exactTriple(q);
-    // a removal this parser cannot read could be a premise
-    if (!t) return null;
-    removed.add(keyOf(t));
+    // a removal that this parser cannot read could be a premise
+    if (t) removed.add(keyOf(t));
+    else removalsKnown = false;
   }
+  const key = (t: WhyTriple) => keyOf([t.s, t.p, t.o]);
+
+  let unverified = false;
   for (const h of result.hypotheses ?? []) {
     if (h.placeholders.length || !h.missing.length) continue;
-    const uses = h.missing.map((t) => added.get(keyOf([t.s, t.p, t.o])));
+    const uses = h.missing.map((t) => added.get(key(t)));
     if (!uses.every((q) => q !== undefined)) continue;
+    const missing = new Set(h.missing.map(key));
     const nodes = walk(h.tree);
-    const holds = nodes.every(
-      (n) =>
-        (n.kind !== 'asserted' ||
-          n.missing ||
-          !removed.has(keyOf([n.triple.s, n.triple.p, n.triple.o]))) &&
-        // the write's other changes can break an absence test
-        !n.builtins?.some((b) => b.call.startsWith('noValue')),
-    );
-    if (holds) return { tree: h.tree, uses };
+    const holds =
+      removalsKnown &&
+      uses.every(isInput) &&
+      complete(nodes) &&
+      nodes.every((n) => {
+        if (n.builtins?.some((b) => ABSENCE.test(b.call) || (LIST.test(b.call) && !listsKept)))
+          return false;
+        // it rests on the feature having no second geometry
+        if (n.rule?.name === 'geo-default-geometry') return false;
+        if (n.kind !== 'asserted') return true;
+        if (n.missing) return missing.has(key(n.triple));
+        return (
+          !removed.has(key(n.triple)) &&
+          n.graph !== undefined &&
+          (graphs.has(n.graph) || importsKept)
+        );
+      });
+    if (holds) return { ok: true, tree: h.tree, uses };
+    unverified = true;
   }
-  return null;
+  return { ok: false, unverified };
 }
 
-/** The state to read supports from for what only the candidate holds. */
-export type SupportState = { ds: string; commit: number; notice: string };
+/**
+ * A commit to read supports from for what only the candidate holds. Unless it is `exact`,
+ * the commit is not the candidate state, so its supports are an inspection and no proof.
+ */
+export type SupportState = { ds: string; commit: number; notice: string; exact: boolean };
 
 export type InferenceProof =
   | { kind: 'before'; triple: WhyTriple }
