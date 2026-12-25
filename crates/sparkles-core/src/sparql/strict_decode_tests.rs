@@ -442,7 +442,8 @@ fn propertyext_propagates_memory_error_instead_of_invalid() {
         .unwrap(),
     );
 
-    // 1. Property input decode refusal (propertyext.rs:736) must return Memory error, not Error::invalid.
+    // 1. Property input decode refusal (propertyext::run_inner) must return Memory error, not
+    // Error::invalid.
     {
         let mut ctx = Ctx::new(store.snapshot());
         ctx.mem_limit = MIB;
@@ -458,7 +459,8 @@ fn propertyext_propagates_memory_error_instead_of_invalid() {
         assert_memory_budget_error(res, "propertyext input decode");
     }
 
-    // 2. Captured triple read decode refusal (propertyext.rs:289) must return Memory error, not Error::invalid.
+    // 2. Captured triple read decode refusal (PropertyScan::next_batch) must return Memory error,
+    // not Error::invalid.
     {
         let mut ctx = Ctx::new(store.snapshot());
         ctx.mem_limit = MIB;
@@ -1087,7 +1089,7 @@ fn geopf_and_georewrite_propagate_memory_error() {
         );
     }
 
-    // 2. geopf::spatial_leaf -> on::decode (geopf.rs:401)
+    // 2. geopf::spatial_leaf -> on::decode
     {
         let mut planner = Planner::new(&ctx);
         planner.subst.insert(v_w, wkt_id);

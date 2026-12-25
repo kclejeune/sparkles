@@ -6012,7 +6012,8 @@ mod tests {
         assert_eq!(member(&path), kept);
     }
 
-    /// Direct white-box lock-ordering regression for `PublishFence -> GroupVocab` (`group.rs:549-555`).
+    /// Direct white-box lock-ordering regression for `PublishFence -> GroupVocab` in
+    /// `Coordinator::drive_sealed`.
     ///
     /// Parks a grouped branch leader at `group-sealed`, holds `group.vocab` on the test thread,
     /// releases `group-sealed`, and directly observes `branching.publish_fence.try_write().is_none()`

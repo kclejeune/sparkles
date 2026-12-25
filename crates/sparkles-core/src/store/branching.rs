@@ -9703,7 +9703,8 @@ mod source_tests {
         }
     }
 
-    /// Direct white-box lock-ordering regression for `delete_branch` retirement (`branching.rs:4625-4667`).
+    /// Direct white-box lock-ordering regression for retirement in
+    /// `delete_branch_with_checked_id`.
     ///
     /// 1. Checked non-force retirement (`force: false, reparent: true`) holds `dev.writer` across
     ///    `branch-delete-committed` and MUST finalize and drop `dev.writer` BEFORE waiting on
@@ -9798,8 +9799,9 @@ mod source_tests {
 
             // Hold `set.opening` while releasing `branch-delete-committed`: checked retirement
             // must finalize its retired state and DROP `dev.writer` BEFORE reaching the cleanup
-            // `set.opening.write()` at line 4664. Under the reverted `writer -> opening` order,
-            // it blocks on `set.opening` while still holding `dev.writer` so `try_lock()` stays `None`.
+            // `set.opening.write()` in `delete_branch_with_checked_id`. Under the reverted
+            // `writer -> opening` order, it blocks on `set.opening` while still holding
+            // `dev.writer` so `try_lock()` stays `None`.
             let opening_guard = set.opening.write();
             gate_a.release();
             let deadline = Instant::now() + Duration::from_secs(2);
