@@ -132,6 +132,7 @@ combining newly scoped operational work with items promoted from later tiers.
   wrapping with CNSA 2.0-aligned defaults (65), and wire X17 tiered-segment
   server configuration, transfer scheduling and S3 storage integration (1764).
   Redact the failure causes that status fields retain (1792).
+  Extend the advisory scan to images, vendored crates and binding releases (1793).
 
 [Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
 

@@ -208,6 +208,7 @@ mise run node:build     # host Node-API addon and TypeScript packages
 mise run node:test      # Node runtime, protocol and lifecycle tests (in ci, with node:lint and node:client:check)
 mise run ci             # default CI gate with per-task logs and summary (scripts/ci.sh)
 mise run ci:fast        # fmt:check + lint:shell + lint:doc-paths + api:check + client:types:check + lint + test
+mise run audit:advisories      # known advisories of the shipped lockfiles (network, no build, not in ci)
 mise run doc            # API docs for the library crates
 mise run openapi        # rewrite docs/openapi.json after an API change
 mise run docs:screenshots      # regenerate docs/images screenshots (demo dataset + mock backend)
@@ -1510,9 +1511,55 @@ and overrides `sparkles-core` to `opt-level = 0` without test debug info to shor
 Windows build times. It caches only dependencies through `Swatinem/rust-cache` and
 prunes superseded `v0-rust-windows-storage-` entries on `main`.
 
+`advisories.yml` scans the shipped lockfiles for known advisories daily at 05:40 UTC, on
+manual dispatch, before a server release and on changes to those lockfiles or to its own
+files. The [Dependency advisories](#dependency-advisories) section describes its policy.
+
 `nix.yml` builds the flake's `cacheable` output with nix-fast-build on x86_64 Linux,
 arm64 Linux and arm64 macOS only when started manually through `workflow_dispatch`.
 Pushes and pull requests do not start Nix jobs. The [Nix](#nix) section describes its build set.
+
+### Dependency advisories
+
+`mise run audit:advisories` runs `scripts/advisories.py`, the command of `advisories.yml`.
+It compiles and installs no project code, and it needs the network. The batch gate does
+not run it, because its answer changes without a commit.
+
+| Lockfiles | Scanner | Findings that fail the scan |
+|---|---|---|
+| `Cargo.lock` and those of `sparkles-ffi`, `sparkles-py` and `sparkles-node` | `cargo-audit` against the RustSec database | Vulnerabilities of any severity and unsound crates. Unmaintained and yanked crates are reported. |
+| `ui/pnpm-lock.yaml` and `js/pnpm-lock.yaml` | `pnpm audit --prod` against the npm registry | Moderate, high and critical advisories. Low and informational ones are reported. |
+
+The fuzz targets, the website's build tools and the binding benchmark harness ship in no
+release, so their lockfiles are listed as unshipped in the script. A test fails when a
+tracked lockfile outside `testsuite` is in neither list.
+
+The scan exits with status 1 when a finding needs a decision and with status 2 when a
+scanner could not run, so an unreachable registry never counts as a clean result.
+`.artifacts/advisories/report.json` records the findings, the commit and date of the
+RustSec database and the time of each registry query. The workflow keeps the report and
+the scanners' own output as an artifact for 90 days.
+
+The `owner` in the `[policy]` table of `.github/advisory-exceptions.toml` triages a failed
+scan. The first choice is to update the dependency in every lockfile that holds it. When
+no fixed version exists or shipped code cannot reach the defect, an `[[exception]]` entry
+accepts one advisory for one package in the lockfiles it names. The entry records an
+owner, a rationale and the dates it was added and expires, at most 90 days apart. The scan
+fails when an exception expires and when it no longer matches a finding, so stale entries
+are removed. `python3 scripts/advisories.py --check-policy` checks the file without the
+network.
+
+The workflow pins its actions to commits and names the tag of each in a comment. To update
+one, read the changes between the two commits, resolve the new tag with
+`gh api repos/OWNER/REPO/commits/TAG --jq .sha`, and change the commit and the comment
+together. To update `cargo-audit`, change `CARGO_AUDIT` in the script and copy the digest
+of each archive from the release's asset list.
+
+The scan has three limits. The vendored parsers in `vendor/` are path dependencies that
+`cargo-audit` does not match, so a RustSec advisory for `spargebra` or `oxrdfxml` needs a
+manual check against their `PATCHED.md` files. The UI bundle contains code from Svelte and
+SvelteKit, which are development dependencies that `--prod` leaves out. The Debian
+packages of the container images are not scanned.
 
 ### Larger runners
 
@@ -1829,7 +1876,8 @@ A manual `release.yml` run defaults to a dry run. A stable `vX.Y.Z` tag must nam
 a commit on `main`. The workspace, binding manifests and chart must agree with the
 tag. The matching `CHANGELOG.md` entry needs `Format` and `Compatibility` sections.
 The [server release preflight](../scripts/server_preflight.py) checks these inputs
-before the builds. Binding publication still uses its own workflows.
+before the builds. The [advisory scan](#dependency-advisories) must also pass before the
+builds start. Binding publication still uses its own workflows, which do not run the scan.
 
 Set the repository variables `SERVER_PUBLISH=true`, `DOCKERHUB_IMAGE` to the
 Docker Hub namespace and image name, and `DOCKERHUB_USERNAME` to the publisher.

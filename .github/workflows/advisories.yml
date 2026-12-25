@@ -1,0 +1,58 @@
+name: Advisories
+
+# Dependency advisories of the shipped lockfiles. Nothing is compiled or installed here.
+# docs/DEVELOPMENT.md "Dependency advisories" describes the policy and the exceptions.
+on:
+  schedule:
+    - cron: '40 5 * * *'
+  workflow_dispatch:
+  # release.yml waits for this scan
+  workflow_call:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'Cargo.lock'
+      - 'crates/sparkles-ffi/Cargo.lock'
+      - 'crates/sparkles-py/Cargo.lock'
+      - 'crates/sparkles-node/Cargo.lock'
+      - 'ui/pnpm-lock.yaml'
+      - 'js/pnpm-lock.yaml'
+      - 'scripts/advisories.py'
+      - '.github/advisory-exceptions.toml'
+      - '.github/workflows/advisories.yml'
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: advisories-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan lockfiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to commits, and the comment names the tag each came from.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.34.5 # the version of mise.toml
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: python3 scripts/advisories.py
+      # The report names the RustSec database commit and the date of each query.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: advisories
+          path: .artifacts/advisories/*.json
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 90

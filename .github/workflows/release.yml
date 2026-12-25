@@ -50,8 +50,12 @@ jobs:
             echo publish=true >> "$GITHUB_OUTPUT"
           fi
 
-  candidates:
+  advisories:
     needs: preflight
+    uses: ./.github/workflows/advisories.yml
+
+  candidates:
+    needs: [preflight, advisories]
     uses: ./.github/workflows/server-artifacts.yml
 
   images:

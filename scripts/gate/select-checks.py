@@ -234,6 +234,9 @@ WORKFLOW_UNMAPPED = {
     "package-smoke.yml",
     "nix.yml",
     "codeql.yml",
+    # The advisory scan needs the network and its answer changes without a commit, so the
+    # workflow owns it. Its script's tests run with every batch.
+    "advisories.yml",
     # Runs on a daily schedule and manual dispatch rather than push/PR CI.
     "windows-storage.yml",
 }
@@ -323,7 +326,7 @@ SCREEN_SKIP = [
     "scripts/node-native.sh", "scripts/with-lock.py", "scripts/test-*", "scripts/third-party-licenses.py",
     "scripts/package_publish.py", "scripts/package-smoke.py", "scripts/sparkles_test_server.py",
     "scripts/server-artifact*", "scripts/check-doc-*", "scripts/client-types.py", "scripts/api-compat*",
-    "scripts/build-fmt-wasm.sh", "scripts/codex-review.sh", "scripts/install-mbx-container.sh",
+    "scripts/build-fmt-wasm.sh", "scripts/codex-review.sh", "scripts/advisories.py", "scripts/install-mbx-container.sh",
     # Crates the screen never runs: OWL classification, SHACL, SHACLC and ShEx validation,
     # the HTTP client library, office and memory imports, the browser formatter and the
     # bindings, which are not part of the server.

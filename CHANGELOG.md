@@ -14,6 +14,12 @@
   the text of the failure.
 - MCP errors over HTTP name the `X-Request-Id` of the request instead of its JSON-RPC id.
 
+### Dependency advisories
+
+- Server releases now wait for a scan of the shipped Cargo and pnpm lockfiles for known
+  advisories, which also runs daily. Accepted findings are listed with an owner, a
+  rationale and an expiry date in `.github/advisory-exceptions.toml`.
+
 ### GraphQL page in the web UI
 
 - The web UI has a **GraphQL** page for the selected dataset and branch. Its playground runs
