@@ -116,6 +116,9 @@ tokio-util = { version = "0.7", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 http-body = "1"
 http-body-util = "0.1"
+# the server's connection handling (sparkles_runtime::transport)
+hyper = { version = "1.12", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
 url = "2.5"
 mime_guess = "2"
 form_urlencoded = "1"

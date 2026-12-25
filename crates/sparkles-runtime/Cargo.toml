@@ -54,6 +54,9 @@ chrono.workspace = true
 quick_cache.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
@@ -80,7 +83,6 @@ rustix.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sparkles = { workspace = true, features = ["failpoints"] }
-tower.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 aws-lc-rs.workspace = true

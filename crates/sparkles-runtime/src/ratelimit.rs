@@ -1337,6 +1337,11 @@ impl RateLimiter {
         Ok(move || self.inner.store(Arc::new(next)))
     }
 
+    /// Whether `peer` is a trusted proxy of the current configuration.
+    pub fn trusts(&self, peer: PeerAddr) -> bool {
+        self.inner.load().trusted.trusts(peer)
+    }
+
     /// Drop the state of idle clients (bucket full again, nothing in flight) and paid
     /// debts; returns how many clients were dropped.
     pub fn sweep(&self) -> usize {

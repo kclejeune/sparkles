@@ -13,6 +13,7 @@
 //! connections reach the server through a channel.
 
 use crate::auth::Peer;
+use crate::transport::{Accept, Admission, Permit};
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -183,18 +184,16 @@ pub fn extract_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
     sparkles_tls::x509::spki_sha256(cert_der)
 }
 
-/// A TCP listener whose connections are TLS sessions. It implements axum's `Listener`,
-/// so `axum::serve` runs over it unchanged.
+/// A TCP listener whose connections are TLS sessions, for [`crate::transport::serve`].
 pub struct TlsListener {
-    rx: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, Peer)>,
-    local: SocketAddr,
+    rx: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, Peer, Permit)>,
 }
 
 impl TlsListener {
     /// Accept on `tcp` and run handshakes in the background. The background task ends
-    /// when the listener is dropped (the server stopped accepting).
-    pub fn new(tcp: TcpListener, tls: ServerTls) -> Result<TlsListener> {
-        let local = tcp.local_addr()?;
+    /// when the listener is dropped (the server stopped accepting). `admission` counts a
+    /// connection before its handshake.
+    pub fn new(tcp: TcpListener, tls: ServerTls, admission: Admission) -> TlsListener {
         let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
         let acceptor = TlsAcceptor::from(tls.config);
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
@@ -209,6 +208,9 @@ impl TlsListener {
                     a = axum::serve::Listener::accept(&mut tcp) => a,
                     () = tx.closed() => return,
                 };
+                let Some(admitted) = admission.admit(Some(addr.ip())) else {
+                    continue;
+                };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 let client_auth = tls.client_auth.clone();
                 tokio::spawn(async move {
@@ -216,7 +218,7 @@ impl TlsListener {
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(tls)) => match peer(&tls, addr, client_auth) {
                             Some(peer) => {
-                                let _ = tx.send((tls, peer)).await;
+                                let _ = tx.send((tls, peer, admitted)).await;
                             }
                             None => {
                                 tracing::debug!(target: "sparkles::tls", "unreadable client certificate from {addr}")
@@ -232,7 +234,7 @@ impl TlsListener {
                 });
             }
         });
-        Ok(TlsListener { rx, local })
+        TlsListener { rx }
     }
 }
 
@@ -253,26 +255,15 @@ fn peer(
     ))
 }
 
-impl axum::serve::Listener for TlsListener {
+impl Accept for TlsListener {
     type Io = TlsStream<TcpStream>;
-    type Addr = Peer;
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    async fn accept(&mut self) -> (Self::Io, Peer, Permit) {
         match self.rx.recv().await {
             Some(c) => c,
             // the accept task ended (it cannot while this receiver lives): accept nothing
             None => std::future::pending().await,
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Peer> {
-        Ok(Peer::Tls(self.local, None))
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
-    fn connect_info(s: axum::serve::IncomingStream<'_, TlsListener>) -> Peer {
-        s.remote_addr().clone()
     }
 }
 
@@ -337,6 +328,7 @@ pub fn spawn_reload(certs: Arc<Certs>, client_auth: Option<Arc<ClientAuth>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{Limits, Stats};
 
     const CA: &str = include_str!("tls/testdata/ca.pem");
     const CERT_A: &str = include_str!("tls/testdata/cert-a.pem");
@@ -394,8 +386,10 @@ mod tests {
     /// A server over TLS on 127.0.0.1 answering `/` with the HTTP version it saw.
     async fn serve(certs: Arc<Certs>, auth: Option<Arc<ClientAuth>>) -> SocketAddr {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let l = TlsListener::new(tcp, ServerTls::new(certs, auth).unwrap()).unwrap();
-        let addr = l.local;
+        let addr = tcp.local_addr().unwrap();
+        let (limits, stats) = (Limits::default(), Arc::new(Stats::default()));
+        let admission = Admission::new(&limits, stats.clone(), Box::new(|_| false));
+        let l = TlsListener::new(tcp, ServerTls::new(certs, auth).unwrap(), admission);
         let app = axum::Router::new()
             .route(
                 "/",
@@ -424,7 +418,7 @@ mod tests {
             )
             .layer(axum::middleware::map_request(mark_https));
         tokio::spawn(async move {
-            axum::serve(l, app.into_make_service_with_connect_info::<Peer>())
+            crate::transport::serve(l, app, limits, stats, std::future::pending())
                 .await
                 .unwrap()
         });

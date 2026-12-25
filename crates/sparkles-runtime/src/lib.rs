@@ -59,6 +59,7 @@ pub mod state;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod tools;
+pub mod transport;
 pub mod validation_common;
 pub mod vector;
 pub mod watches;

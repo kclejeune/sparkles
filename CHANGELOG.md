@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Connection limits
+
+- `sparkles serve` now limits its connections before any request is read. It keeps at most
+  4096 connections open, and at most 256 from one address or IPv6 /64. Loopback peers and
+  trusted proxies are outside the limit per address. `--max-connections` and
+  `--max-connections-per-peer` change the limits, and `0` turns one off.
+- A client that does not finish a request's headers within 75 seconds is disconnected. The
+  server used to wait for them without a limit. `--http-header-timeout` changes the time.
+- Connections without a request in flight close after 75 seconds, which
+  `--http-idle-timeout` changes. A proxy that reuses connections to the server should drop
+  them sooner than that.
+- Added `--http-max-headers`, `--http-max-header-kb`, `--http2-max-streams` and
+  `--http2-ping-interval`.
+- Added the `sparkles_http_connections*` metrics. They count refused connections apart from
+  the requests that a rate limit or a query budget refuses.
 ### Agent memory coverage, timelines and episodes
 
 - `link_entities` now gives each candidate a `coverage` with the number of facts and graphs

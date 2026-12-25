@@ -322,6 +322,39 @@ that cannot be used from several threads is refused. RSA, P-256 and P-384 keys o
 are supported on Unix. The `pkcs11` Cargo feature is on by default in the `sparkles` binary
 and off in the Rust client crate.
 
+### Connection limits
+
+The server limits its connections before authentication, rate limits and query budgets,
+which only see complete requests. `--max-connections` bounds all open connections and
+`--max-connections-per-peer` those of one address. Both are checked when a connection is
+accepted, before a TLS handshake. A connection over a limit is closed without an answer,
+because answering it would cost more than refusing it. On a Unix socket, only the total
+applies.
+
+The limit per address leaves out loopback peers, since a proxy on the same host carries
+every client over one address. It also leaves out the proxies that
+`--rate-limit-trusted-proxy` or the auth configuration's `proxy.trusted` names. A proxy on
+another host that neither setting names shares one limit of 256 connections among all its
+clients, so it should be listed.
+
+`--http-header-timeout` starts when a connection opens and again after each response on
+HTTP/1. A client that sends its headers a byte at a time is therefore disconnected when the
+time is up. Request bodies and responses have limits of their own, such as
+`--stream-idle-timeout`. `--http-idle-timeout` closes a connection that has no request in
+flight. A long query, a streamed response and an open WebSocket count as requests in
+flight. Once an HTTP/2 connection has carried a WebSocket, it has no idle limit, and only
+its pings close it.
+
+On HTTP/1 the header timeout also covers the wait between requests, so the shorter of the
+two ends an idle connection. The default of 75 seconds is above the 60 seconds for which
+nginx and AWS load balancers keep idle connections to a server. If the server closed them
+first, the proxy could send a request to a closing connection and answer `502`. A server
+that clients reach directly can use a shorter time, such as `--http-header-timeout 30`.
+
+The `sparkles_http_connections*` [metrics](API.md#connection-metrics) report open, accepted
+and refused connections, and those that a timeout closed. The `--metrics-addr` listener has
+the same limits with counts of its own, so it still answers when the main listener is full.
+
 ### Endpoints and operations
 
 A dataset `ds` has the Fuseki-style endpoints `/ds/sparql`, `/ds/update`, `/ds/data`
@@ -660,6 +693,21 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--tls-client-crl-mode MODE` | `require` | `best-effort` accepts a certificate whose issuer has no current CRL. |
 | `--tls-client-min-rsa-bits N` | `3072` | The smallest RSA key in a client's chain, at least 2048. |
 | `--cors-origin ORIGIN` | none | Allow this browser origin. Repeat for additional origins and review the [access implications](#network-exposure). |
+
+#### Connections
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-connections N` | `4096` | Most open connections, WebSockets and TLS handshakes included; `0` means unlimited. |
+| `--max-connections-per-peer N` | `256` | Most open connections of one address or IPv6 /64; `0` means unlimited. Loopback counts only when the flag is given, and trusted proxies never count. |
+| `--http-header-timeout S` | `75` | Close a connection that does not complete a request's headers in this time; `0` means never. |
+| `--http-idle-timeout S` | `75` | Close a connection that has had no request in flight for this time; `0` means never. |
+| `--http-max-headers N` | `100` | Most header fields of an HTTP/1 request. Larger requests get `431`. |
+| `--http-max-header-kb N` | `408` | Largest header block of an HTTP/1 request in KiB. HTTP/2 requests are also held to 16 KiB. |
+| `--http2-max-streams N` | `200` | Most requests in flight on one HTTP/2 connection. |
+| `--http2-ping-interval S` | `30` | Time between the pings that find dead HTTP/2 peers; `0` sends none. |
+
+[Connection limits](#connection-limits) explains how they work together.
 
 #### Deadlines and execution
 

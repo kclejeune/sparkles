@@ -53,6 +53,7 @@ pub use api::maintain;
 pub use api::{
     PrincipalKeyer, cors_layer, flush, load, proxy_host_warning, public_url, render_metrics,
     restrict, routes, server_json, set_service_cache_mgmt, spawn_reload_on_sighup, throttle,
+    trusted_proxy,
 };
 pub use contract::AuthorityFailure;
 pub use proxy::Peer;

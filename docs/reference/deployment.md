@@ -41,6 +41,10 @@ The server binds `127.0.0.1:3030` by default and refuses non-loopback addresses 
 | `--tls-client-ca FILE`, `--tls-client-auth MODE` | unset, `optional` | Verifies [client certificates](../USAGE.md#client-certificates); `required` refuses clients without one. |
 | `--tls-client-crl PATH`, `--tls-client-crl-mode MODE` | none, `require` | Repeatable CRL file or directory; hot-reloaded. When set, a missing or expired CRL fails closed unless `best-effort`. |
 | `--tls-client-min-rsa-bits N` | `3072` | Smallest RSA key in a client certificate chain (minimum `2048`). |
+| `--max-connections N`, `--max-connections-per-peer N` | `4096`, `256` | Open connections in total and per address; loopback and trusted proxies are outside the second. |
+| `--http-header-timeout S`, `--http-idle-timeout S` | `75`, `75` | Close connections with unfinished request headers or without a request in flight. |
+| `--http-max-headers N`, `--http-max-header-kb N` | `100`, `408` | Header limits of a request (`431` on HTTP/1). |
+| `--http2-max-streams N`, `--http2-ping-interval S` | `200`, `30` | Concurrent requests per HTTP/2 connection, and the pings that find dead peers. |
 | `--cors-origin ORIGIN` | none | Repeatable browser origin; open servers refuse cross-origin writes (`403`). |
 | `--rate-limit SPEC`, `--rate-limit-config FILE` | off (`preauth=30/min,burst=60` with auth) | Per-client rate and concurrency caps (`query=100/s,burst=200,concurrency=64`). |
 | `--rate-limit-trusted-proxy CIDR`, `--rate-limit-trusted-proxy-header H` | none, `x-forwarded-for` | Trusts client IP headers only from listed CIDRs or `unix`. |

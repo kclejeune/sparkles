@@ -2725,6 +2725,9 @@ pub fn render_prometheus(st: &AppState) -> String {
         let _ = writeln!(o, "sparkles_result_cache_capacity_bytes {result}");
     }
     crate::server_memory::render_prometheus(st, &mut o);
+    if let Some(t) = st.transport.get() {
+        t.render_metrics(&mut o);
+    }
     for (name, kind, help, f) in per_dataset {
         family(&mut o, name, kind, help);
         for (ds, g) in &gauges {

@@ -149,6 +149,26 @@ pub fn public_url(st: &AppState) -> Option<String> {
     None
 }
 
+/// Whether `peer` is a proxy that the server was told to trust: one that names the client
+/// (`--rate-limit-trusted-proxy`, `trustedProxies`) or the user (`proxy.trusted`).
+pub fn trusted_proxy(st: &AppState, peer: crate::ratelimit::PeerAddr) -> bool {
+    if st.rate_limit.as_ref().is_some_and(|rl| rl.trusts(peer)) {
+        return true;
+    }
+    #[cfg(feature = "auth")]
+    if let Some(a) = &st.auth
+        && let Some(proxy) = &a.policy().proxy
+    {
+        use super::Peer;
+        use crate::ratelimit::PeerAddr;
+        return proxy.trusted.trusts(Some(&match peer {
+            PeerAddr::Ip(ip) => Peer::Tcp((ip, 0).into()),
+            PeerAddr::Unix => Peer::Unix,
+        }));
+    }
+    false
+}
+
 /// The `auth` member of `/$/server`.
 pub fn server_json(st: &AppState) -> J {
     match &st.auth {

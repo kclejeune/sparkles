@@ -415,6 +415,19 @@ series report the size of each limiter's client state:
 `X-Forwarded-For` or `Forwarded` header came from a peer that is not a trusted proxy. The
 server ignores those headers.
 
+#### Connection metrics
+
+These series describe the main listener's connections. The connection limits act before a
+request is read, so what they refuse appears in none of the request, rate limit or query
+budget series.
+
+| Series | Meaning |
+|---|---|
+| `sparkles_http_connections` | Open connections, TLS handshakes included. |
+| `sparkles_http_connections_accepted_total` | Connections accepted within the limits. |
+| `sparkles_http_connections_refused_total{limit}` | Connections closed on arrival. `limit` is `total` for `--max-connections` and `peer` for `--max-connections-per-peer`. |
+| `sparkles_http_connections_closed_total{reason}` | Connections closed by a deadline: `header_timeout`, `idle` or `ping_timeout`. |
+
 Backup repositories add the `sparkles_backup_*` families listed under
 [Backup repositories](#backup-metrics).
 

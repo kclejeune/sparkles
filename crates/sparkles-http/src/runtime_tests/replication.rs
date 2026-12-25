@@ -11,6 +11,8 @@ use sparkles_runtime::replication::config::StaticPeer;
 use sparkles_runtime::replication::config::{BulkMode, PeerRoster, ReplicaSpec, ReplicationConfig};
 use sparkles_runtime::replication::{FollowerState, ReplicationManager, SPARKLES_REPLICATION};
 use sparkles_runtime::state::{AppState, DbType};
+#[cfg(feature = "tls")]
+use sparkles_runtime::transport;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1686,16 +1688,17 @@ endpoints = ["replication"]
     let tls_cfg = sparkles_runtime::tls::ServerTls::new(certs, Some(client_auth)).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
-    let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg).unwrap();
+    let (limits, stats) = (
+        transport::Limits::default(),
+        Arc::<transport::Stats>::default(),
+    );
+    let admission = transport::Admission::new(&limits, stats.clone(), Box::new(|_| false));
+    let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg, admission);
     let app = crate::router(st.clone()).layer(axum::middleware::map_request(
         sparkles_runtime::tls::mark_https,
     ));
     let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<sparkles_runtime::auth::Peer>(),
-        )
-        .await;
+        let _ = transport::serve(tls_listener, app, limits, stats, std::future::pending()).await;
     });
     let primary_https = format!("https://localhost:{port}");
 
@@ -1897,16 +1900,17 @@ async fn p1_1_and_p1_2_mtls_without_auth_policy_inline_sighup_revocation_and_ano
     let tls_cfg = sparkles_runtime::tls::ServerTls::new(certs, Some(client_auth)).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
-    let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg).unwrap();
+    let (limits, stats) = (
+        transport::Limits::default(),
+        Arc::<transport::Stats>::default(),
+    );
+    let admission = transport::Admission::new(&limits, stats.clone(), Box::new(|_| false));
+    let tls_listener = sparkles_runtime::tls::TlsListener::new(tcp, tls_cfg, admission);
     let app = crate::router(st.clone()).layer(axum::middleware::map_request(
         sparkles_runtime::tls::mark_https,
     ));
     let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<sparkles_runtime::auth::Peer>(),
-        )
-        .await;
+        let _ = transport::serve(tls_listener, app, limits, stats, std::future::pending()).await;
     });
     let base = format!("https://localhost:{port}");
 

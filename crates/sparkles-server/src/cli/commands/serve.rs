@@ -17,7 +17,7 @@ use crate::{
     THREAD_STACK, alloc, assistant, auth, compaction, compress, config_watch, cpus, exposure,
     fuseki_config, geo, git_sync, governance, http, jobs, model_store, models, notify, obs, otel,
     outbound, prewarm, ratelimit, rdfs, reasoning, replication, resources, server_memory, settings,
-    shutdown, startup, state, ui, warm, watches,
+    shutdown, startup, state, transport, ui, warm, watches,
 };
 #[cfg(feature = "mcp")]
 use crate::{graphrag, ingest, mcp};
@@ -367,6 +367,8 @@ pub struct ServeArgs {
         help_heading = "Network and HTTP"
     )]
     pub http_compression: String,
+    #[command(flatten, next_help_heading = "Network and HTTP")]
+    pub transport: transport::TransportArgs,
     /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
     /// are cancelled (a cancelled write commits nothing)
     #[arg(
@@ -992,6 +994,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         reason_max_inferred,
         reason_max_derived,
         http_compression,
+        transport,
         stream_idle_timeout,
         stream_transfer_timeout,
         max_decompressed_mb,
@@ -1613,6 +1616,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     #[cfg(feature = "mcp")]
     graphrag::refresh::start(&st, rt.handle());
     let grace = Duration::from_secs_f64(shutdown_grace);
+    let connection_limits = transport.limits();
     let st_after = st.clone();
     // a startup step that fails after the listener is bound stops the server with
     // its error
@@ -1673,10 +1677,15 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 maddr.clone()
             };
             tracing::info!(target: "sparkles", "metrics at http://{bound}/$/metrics");
-            let service =
-                obs::metrics_router(st.clone()).into_make_service_with_connect_info::<auth::Peer>();
+            // the same limits, counted apart so that a full main listener leaves room for
+            // the scrape that reports it
+            let limits = connection_limits.clone();
+            let stats = Arc::<transport::Stats>::default();
+            let l = transport::Plain::new(l, admission(&st, &limits, &stats));
+            let app = obs::metrics_router(st.clone());
             tokio::spawn(async move {
-                if let Err(e) = axum::serve(l, service).await {
+                let forever = std::future::pending();
+                if let Err(e) = transport::serve(l, app, limits, stats, forever).await {
                     tracing::error!(target: "sparkles", "metrics listener failed: {e}");
                 }
             });
@@ -1832,6 +1841,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             tracing::info!(target: "sparkles", "shutting down: finishing requests in flight (up to {grace:?})");
             let _ = draining_tx.send(());
         };
+        let limits = connection_limits;
+        let stats = st.transport.get_or_init(Default::default).clone();
+        let admission = admission(&st, &limits, &stats);
         // over TLS the connection's handshakes run beside the accept loop, and
         // requests say they came over https
         #[cfg(feature = "tls")]
@@ -1846,7 +1858,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                     Some(tls::TlsListener::new(
                         l,
                         tls::ServerTls::new(certs, client_auth)?,
-                    )?),
+                        admission.clone(),
+                    )),
                     None,
                 )
             }
@@ -1855,10 +1868,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         #[cfg(feature = "tls")]
         if let Some(l) = tls {
             let app = app.layer(axum::middleware::map_request(tls::mark_https));
-            let service = app.into_make_service_with_connect_info::<auth::Peer>();
-            use std::future::IntoFuture;
-            let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
-            let drained = shutdown::drain(serve.into_future(), draining, grace).await?;
+            let serve = transport::serve(l, app, limits, stats, shutdown);
+            let drained = shutdown::drain(serve, draining, grace).await?;
             if drained == shutdown::Drained::GraceElapsed {
                 tracing::warn!(target: "sparkles",
                     "shutdown grace of {grace:?} elapsed: cancelling the requests still in flight"
@@ -1866,26 +1877,26 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             }
             return anyhow::Ok(());
         }
-        // the peer address feeds trusted-proxy checks
-        let service = app.into_make_service_with_connect_info::<auth::Peer>();
-        use std::future::IntoFuture;
         #[cfg(unix)]
         let drained = match (unix, tcp) {
             (Some(l), _) => {
-                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
-                shutdown::drain(serve.into_future(), draining, grace).await?
+                let l = transport::Plain::new(l, admission);
+                let serve = transport::serve(l, app, limits, stats, shutdown);
+                shutdown::drain(serve, draining, grace).await?
             }
             (None, Some(l)) => {
-                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
-                shutdown::drain(serve.into_future(), draining, grace).await?
+                let l = transport::Plain::new(l, admission);
+                let serve = transport::serve(l, app, limits, stats, shutdown);
+                shutdown::drain(serve, draining, grace).await?
             }
             (None, None) => shutdown::Drained::Finished,
         };
         #[cfg(not(unix))]
         let drained = match tcp {
             Some(l) => {
-                let serve = axum::serve(l, service).with_graceful_shutdown(shutdown);
-                shutdown::drain(serve.into_future(), draining, grace).await?
+                let l = transport::Plain::new(l, admission);
+                let serve = transport::serve(l, app, limits, stats, shutdown);
+                shutdown::drain(serve, draining, grace).await?
             }
             None => shutdown::Drained::Finished,
         };
@@ -1926,6 +1937,18 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         Some(e) => Err(e),
         None => served,
     }
+}
+
+/// The connection caps of a listener. A trusted proxy carries many clients, so the cap per
+/// peer leaves it out.
+fn admission(
+    st: &Arc<state::AppState>,
+    limits: &transport::Limits,
+    stats: &Arc<transport::Stats>,
+) -> transport::Admission {
+    let st = st.clone();
+    let trusted = move |ip| auth::trusted_proxy(&st, ratelimit::PeerAddr::Ip(ip));
+    transport::Admission::new(limits, stats.clone(), Box::new(trusted))
 }
 
 /// The disk all queries' spill files may reserve when `--spill-max-mb` is not given: a

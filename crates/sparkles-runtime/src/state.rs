@@ -639,6 +639,9 @@ pub struct AppState {
     /// the TCP listener `serve` bound, once it has, for recognising SERVICE calls to
     /// this server (see [`crate::http::self_service`])
     pub listener: std::sync::OnceLock<crate::http::self_service::Listener>,
+    /// the connections of the main listener, once `serve` runs one (see
+    /// [`crate::transport`])
+    pub transport: std::sync::OnceLock<Arc<crate::transport::Stats>>,
     /// the MapLibre style of the UI's maps (`serve --map-style-url`); `None`: the
     /// bundled basemap
     pub map_style_url: Option<String>,
@@ -1508,6 +1511,7 @@ impl AppState {
             cors_origins: Vec::new(),
             hosts: crate::exposure::Hosts::default(),
             listener: Default::default(),
+            transport: Default::default(),
             map_style_url: None,
             jsonld_contexts: Default::default(),
             gsp_direct_naming: GspDirectNaming::default(),
@@ -1635,6 +1639,7 @@ impl AppState {
             cors_origins: Vec::new(),
             hosts: crate::exposure::Hosts::default(),
             listener: Default::default(),
+            transport: Default::default(),
             map_style_url: None,
             jsonld_contexts: Default::default(),
             gsp_direct_naming: GspDirectNaming::default(),

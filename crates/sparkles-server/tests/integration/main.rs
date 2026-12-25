@@ -88,6 +88,7 @@ mod cli_targets;
 #[cfg(feature = "text-cjk-dict")]
 mod cli_text_dict;
 mod cli_tools;
+mod cli_transport;
 mod cli_update_targets;
 #[cfg(feature = "shex")]
 mod cli_validation;
