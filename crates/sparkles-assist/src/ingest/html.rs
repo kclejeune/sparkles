@@ -4,9 +4,10 @@
 //!
 //! The converter reads the markup with a small tolerant tokenizer rather than a full
 //! HTML5 parser. When the page has a `<main>` or an `<article>`, only the first such
-//! element is kept; `<nav>`, `<header>`, `<footer>`, `<aside>` and `<form>` are dropped
-//! everywhere, as are `<script>`, `<style>`, `<template>`, `<svg>` and the like. The
-//! output is deterministic, so the same page always gives the same rendition.
+//! element is kept, with any others nested in it; `<nav>`, `<header>`, `<footer>`,
+//! `<aside>` and `<form>` are dropped everywhere, as are `<script>`, `<style>`,
+//! `<template>`, `<svg>` and the like. The output is deterministic, so the same page
+//! always gives the same rendition.
 
 /// Elements whose content is never text.
 const SKIP: &[&str] = &[
@@ -416,9 +417,11 @@ pub fn to_markdown(html: &str) -> Page {
     let toks = tokens(html);
     let mut title = None;
     // the title, and where the main content is
-    let mut main: Option<(usize, usize)> = None;
+    let mut range = (0, toks.len());
     {
-        let mut depth: Vec<(&str, usize)> = Vec::new();
+        // the first main or article, and how many elements of its name are open. One that
+        // is never closed runs to the end of the page.
+        let mut main: Option<(&str, usize)> = None;
         let mut in_title = false;
         for (i, t) in toks.iter().enumerate() {
             match t {
@@ -426,19 +429,29 @@ pub fn to_markdown(html: &str) -> Page {
                     if name == "title" {
                         in_title = true;
                     }
-                    if (name == "main" || name == "article") && !closed && main.is_none() {
-                        depth.push((name.as_str(), i));
+                    if (name == "main" || name == "article") && !closed {
+                        match &mut main {
+                            None => {
+                                main = Some((name, 1));
+                                range.0 = i + 1;
+                            }
+                            Some((n, open)) if n == name && *open > 0 => *open += 1,
+                            Some(_) => {}
+                        }
                     }
                 }
                 Token::Close(name) => {
                     if name == "title" {
                         in_title = false;
                     }
-                    if let Some((n, a)) = depth.last()
+                    if let Some((n, open)) = &mut main
                         && n == name
+                        && *open > 0
                     {
-                        main = Some((*a + 1, i));
-                        depth.clear();
+                        *open -= 1;
+                        if *open == 0 {
+                            range.1 = i;
+                        }
                     }
                 }
                 Token::Text(s) if in_title && title.is_none() => {
@@ -451,7 +464,6 @@ pub fn to_markdown(html: &str) -> Page {
             }
         }
     }
-    let range = main.unwrap_or((0, toks.len()));
     let mut w = Writer {
         out: String::new(),
         line: String::new(),
@@ -721,6 +733,29 @@ let y = 2;</code></pre>
         assert!(md.contains("> Ship it."), "{md}");
         for gone in ["Home", "color", "var x", "secret", "Acme\n", "©"] {
             assert!(!md.contains(gone), "{gone} in {md}");
+        }
+    }
+
+    #[test]
+    fn nested_articles_do_not_replace_the_outer_element() {
+        for (html, want) in [
+            (
+                "<p>before</p><main><h1>T</h1><article>a</article><article>b</article><p>c</p></main><p>after</p>",
+                "# T\n\na\n\nb\n\nc\n",
+            ),
+            (
+                "<article><p>post</p><article>one</article><article>two</article><p>end</p></article><article>next</article>",
+                "post\n\none\n\ntwo\n\nend\n",
+            ),
+            // only the first of two siblings is kept
+            ("<article>a</article><main>b</main>", "a\n"),
+            // an element that is never closed runs to the end of the page
+            (
+                "<p>before</p><main><p>a</p><article>b</article><p>c</p>",
+                "a\n\nb\n\nc\n",
+            ),
+        ] {
+            assert_eq!(to_markdown(html).markdown, want, "{html}");
         }
     }
 
