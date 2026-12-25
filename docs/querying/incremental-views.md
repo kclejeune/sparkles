@@ -12,8 +12,7 @@ pushes live diffs over SSE and WebSocket
 Asynchronous table views are core complete across branches, inferred data, provenance,
 MCP, language bindings, and the web UI. Graph views, `onFailure: reject`, and
 `declassify: true` return `unsupported-option`. Commit-time triggers and window witnesses
-remain open. The shared worker pool serializes independent datasets across rounds, and
-backups or clones restore views suspended
+remain open. Backups or clones restore views suspended
 ([feature index](../FEATURES.md#querying),
 [limits](../guides-limitations.md#querying)).
 
@@ -85,7 +84,7 @@ views; renames and merges update affected views automatically. Management requir
 access on every selected branch (or all branches for wildcards).
 
 - **History retention:** `keepCommits` keeps recent diffs in memory within the circuit budget; pressure evicts old diffs and restarts drop them. Older `?at=` reads rerun at retained snapshots and emit `Sparkles-View: evaluated`.
-- **Worker pool:** `--view-threads N` sizes the shared pool (default: available parallelism). Workers run independent circuits in parallel per dataset round; join probes above 10,000 changed rows partition by join key.
+- **Worker pool:** `--view-threads N` sizes the shared pool (default: available parallelism). Workers run independent circuits in parallel per dataset round; join probes above 10,000 changed rows partition by join key. While one dataset's round has the workers, up to N other datasets run their passes on their own threads, so at most 2N passes run at once.
 
 ## Maintained property paths and ordered windows
 

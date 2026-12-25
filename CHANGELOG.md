@@ -115,6 +115,11 @@
   common terms up without copying them, on a dataset in memory in Node and Python.
 - Added `quads_by_ids` and `contains_by_ids` to `sparkles::embed` for patterns of term ids.
 
+### Incremental views
+
+- A long view-maintenance pass of one dataset no longer holds up the views of other
+  datasets, which run their passes on their own threads until the shared workers are free.
+
 ### MCP authorization
 
 - Deleting a protected branch whose directory is missing answers an MCP token without

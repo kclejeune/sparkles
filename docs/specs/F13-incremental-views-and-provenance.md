@@ -892,8 +892,14 @@ Node.js and JVM expose view management, counted table reads and live queries. MC
 ### Parallel maintenance, branch state and query transports
 
 The runtime shares a configurable pass pool and partitions large ordinary join
-deltas. Unrestricted circuits compile eligible RDFS rewrites and merged default
-scans, rebuilding on schema changes. Format 3 records branch selection, in-memory
+deltas. One round at a time has the pool's workers, because a worker that waits inside
+one pass must not start another dataset's pass on the same stack. A round that finds the
+workers taken runs its passes one by one on its own dataset's thread, and moves the rest
+to the workers when they come free (item 1760). A long pass therefore holds up no other
+dataset. As many rounds as `--view-threads` may run beside the pool, so a server runs up
+to twice that many passes at once, and the state of those passes is reserved from the
+shared pool at the same time. Unrestricted circuits compile eligible RDFS rewrites and
+merged default scans, rebuilding on schema changes. Format 3 records branch selection, in-memory
 diff retention and provenance, including the restore pause. Each matching open
 branch keeps independent state. Persistent forks can share an immutable checkpoint
 at the fork commit when the view is unrestricted and its fingerprint matches.

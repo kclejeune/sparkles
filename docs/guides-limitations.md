@@ -19,7 +19,7 @@ This page consolidates the current technical and operational boundaries across a
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
 - Property paths return one witness, and unbound endpoints scan all step subjects.
-- View maintenance runs parallel passes within a dataset, while the shared worker pool serializes independent datasets across rounds.
+- View maintenance gives the shared worker pool to one dataset's round at a time. Other datasets run their passes one after another on their own threads meanwhile, as many datasets at once as the pool has threads.
 - Backups and persistent or in-memory clones restore views suspended.
 - Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
