@@ -48,8 +48,6 @@ import org.apache.jena.sparql.engine.iterator.QueryIteratorWrapper
 import org.apache.jena.sparql.engine.iterator.QueryIterPlainWrapper
 import org.apache.jena.sparql.engine.main.QueryEngineMain
 import org.apache.jena.sparql.engine.main.StageBuilder
-import org.apache.jena.sparql.engine.binding.BindingFactory
-import org.apache.jena.sparql.syntax.ElementTriplesBlock
 import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
 import org.apache.jena.sparql.serializer.SerializationContext
 import org.apache.jena.sparql.serializer.SerializerRegistry
@@ -142,7 +140,7 @@ public object QueryEngineSparkles {
             log.debug("query runs in ARQ: {}", reason)
             dsg.handle.fallbackQueries.incrementAndGet()
             val fallbackContext = if (mode == SparklesFallback.AUTO && !query.hasDatasetDescription() &&
-                !unionDefaultGraph(dsg, context) && FallbackDetector.hooks(context) == null
+                FallbackDetector.hooks(context) == null
             ) batchContext(dsg, context) else context
             return arqPlan(query, dsg, input, fallbackContext)
         }
@@ -221,40 +219,9 @@ public object QueryEngineSparkles {
         return context
     }
 
-    // Only an unbound root on the original default graph can be replaced
-    // wholesale. ARQ still owns the surrounding filters, Java functions,
-    // joins with non-identity inputs and any user-installed stage.
     private fun batchContext(dsg: DatasetGraphSparkles, original: Context): Context {
         val context = original.copy()
-        val standard = StageBuilder.chooseStageGenerator(original)
-        StageBuilder.setGenerator(context) { pattern, input, exec ->
-            val graph = exec.activeGraph as? GraphViewSparkles
-            if (!input.isJoinIdentity || pattern.size() < 2 || graph == null ||
-                graph.dataset !== dsg || !Quad.isDefaultGraph(graph.graphName) ||
-                pattern.list.any { t ->
-                    listOf(t.subject, t.predicate, t.`object`).any { n ->
-                        n.isBlank || n.isTripleTerm || (n.isVariable && !Var.isNamedVar(n))
-                    }
-                }
-            ) {
-                standard.execute(pattern, input, exec)
-            } else {
-                val q = Query().apply {
-                    setQuerySelectType()
-                    setQueryResultStar(true)
-                    queryPattern = ElementTriplesBlock(pattern)
-                }
-                if (FallbackDetector.check(q, original, knownOf(dsg)) != null) {
-                    standard.execute(pattern, input, exec)
-                } else {
-                    input.close()
-                    QueryIterSparkles(
-                        dsg, q, sparklesText(q), requestOptions(dsg, original, null),
-                        BindingFactory.empty(), exec.context, SparklesFallback.NEVER,
-                    )
-                }
-            }
-        }
+        StageBuilder.setGenerator(context, StageBatching(dsg, original))
         return context
     }
 
@@ -350,6 +317,10 @@ internal class QueryIterSparkles(
     input: Binding,
     private val context: Context,
     private val mode: SparklesFallback,
+    /** The variable of a result column, which is the column's name unless a stage renamed it. */
+    private val column: (String) -> Var = Var::alloc,
+    /** What replaces the query when Sparkles refuses it, in place of ARQ's plan. */
+    private val recover: (() -> QueryIterator)? = null,
 ) : QueryIteratorBase(Context.getCancelSignal(context)) {
     private val input: Binding = input
     private val cancelSignal = Context.getCancelSignal(context)
@@ -377,6 +348,10 @@ internal class QueryIterSparkles(
      */
     private var drained = false
     @Volatile private var delegate: QueryIterator? = null
+
+    /** Whether [recover] answers in place of the query. */
+    var recovered: Boolean = false
+        private set
     private val decoder = RowDecoder()
     private var frames: SparklesJni.Frames? = null
     private var batch: RowBatch? = null
@@ -388,7 +363,7 @@ internal class QueryIterSparkles(
     private var varIndex: Map<Var, Int>? = null
 
     private fun setVars(names: List<String>) {
-        vars = names.map { Var.alloc(it) }.toTypedArray()
+        vars = names.map(column).toTypedArray()
         varIndex = BindingSparkles.indexOf(vars)
     }
 
@@ -495,6 +470,12 @@ internal class QueryIterSparkles(
 
     private fun fallBack(why: String) {
         release()
+        recover?.let {
+            LOG.debug("a basic graph pattern runs in ARQ after Sparkles refused it: {}", why)
+            recovered = true
+            delegate = it()
+            return
+        }
         if (mode == SparklesFallback.NEVER) {
             recordFailure()
             throw QueryExecException("Sparkles cannot run the query, and the fallback mode is NEVER: $why")
