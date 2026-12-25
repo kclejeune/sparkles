@@ -1618,7 +1618,7 @@ text of a batch of up to 256 UTF-16 code units, such as the answer to a point lo
 cut into slices without a copy, so a kept term can keep that much text alive. The encoder
 of a batch remembers the cell above each column's current one and does not search its
 dictionary for a repeat. The memory budget is still asked once for each term and query
-batch. The JavaScript term cache finds a typed literal by its datatype and then its lexical
+batch, and it also admits the memory of the remembered cells. The JavaScript term cache finds a typed literal by its datatype and then its lexical
 form, where it used to join the two into a key for every probe.
 
 `match` on a dataset in memory takes the ids of its terms from the table that `has()`

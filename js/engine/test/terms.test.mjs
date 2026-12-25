@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Dataset, factory as f } from '../dist/index.js';
+import { TermCache } from '../dist/terms.js';
 
 const n = (s) => f.namedNode(`urn:x:${s}`);
 const q = (s, p, o, g = f.defaultGraph()) => f.quad(s, p, o, g);
@@ -395,4 +396,27 @@ test('literals that share a lexical form keep numbers of their own', async () =>
   } finally {
     await ds.close();
   }
+});
+
+test('each numbered literal counts the copy of its datatype that the addon keeps', () => {
+  const cache = new TermCache();
+  const datatype = f.namedNode('urn:x:' + 'd'.repeat(1 << 20));
+  const units = 4 << 20;
+  let kept = 0;
+  let retained = 0;
+  for (let i = 0; i < 20; i++) {
+    const { data } = cache.encode([q(n('s'), n('p'), f.literal(String(i), datatype))]);
+    for (let e = 1; e < data[1]; e++) {
+      const at = 4 + 4 * e;
+      if (!(data[at] >>> 8)) continue; // sent in full and not numbered
+      retained += data[at + 2] - data[at + 1];
+      // a typed literal, whose last word names its datatype
+      if ((data[at] & 0xff) === 3) {
+        retained += datatype.value.length;
+        kept++;
+      }
+    }
+  }
+  assert.ok(kept > 0 && kept < 20);
+  assert.ok(retained <= units, `${retained} units for ${kept} literals`);
 });

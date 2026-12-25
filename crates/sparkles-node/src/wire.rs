@@ -217,6 +217,23 @@ pub struct TermTable {
     scratch: Credit,
 }
 
+/// The key and the entry of each column's cell in the row above, for
+/// [`TermTable::repeated`]. Its memory is admitted by the budget of the table that sizes
+/// it and is given back when it is dropped, which also covers a pull that fails.
+#[derive(Default)]
+pub(crate) struct RowAbove {
+    cells: Vec<Option<(u64, u32)>>,
+    /// after `cells`, so that the allocation retires before its reservation
+    credit: Option<Credit>,
+}
+
+impl RowAbove {
+    /// Forget the row. The next one has no cell above it.
+    pub fn clear(&mut self) {
+        self.cells.clear();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TableMark {
     text_len: usize,
@@ -293,6 +310,25 @@ impl TermTable {
 
     pub fn reserve_row(&mut self, cells: &mut Vec<u32>, width: usize) -> sparkles::Result<()> {
         grow(cells, width, &mut self.scratch)
+    }
+
+    /// The cells of `above` for a row of `width` columns.
+    pub(crate) fn above<'a>(
+        &self,
+        above: &'a mut RowAbove,
+        width: usize,
+    ) -> sparkles::Result<&'a mut [Option<(u64, u32)>]> {
+        if width > above.cells.capacity() {
+            if above.credit.is_none() {
+                above.credit = Some(self.budget.reserve(0)?);
+            }
+            if let Some(credit) = &mut above.credit {
+                let extra = width - above.cells.len();
+                grow(&mut above.cells, extra, credit)?;
+            }
+        }
+        above.cells.resize(width, None);
+        Ok(&mut above.cells)
     }
 
     pub(crate) fn mark(&self) -> TableMark {
@@ -777,6 +813,31 @@ mod tests {
             assert_eq!(external[1], 1);
             drop(external);
             assert_eq!(live(), held - bytes - words);
+        }
+    }
+
+    #[test]
+    fn the_row_above_is_admitted_before_it_is_allocated_and_refunded_with_its_owner() {
+        for shared in [false, true] {
+            let r = answer(shared);
+            let table = TermTable::new(Budget::Query(r.output_budget())).unwrap();
+            let before = r.live_memory_bytes();
+            let mut above = RowAbove::default();
+            assert_eq!(table.above(&mut above, 100).unwrap(), [None; 100]);
+            let held = (above.cells.capacity() * size_of::<Option<(u64, u32)>>()) as u64;
+            assert!(held >= 100 * size_of::<Option<(u64, u32)>>() as u64);
+            assert_eq!(r.live_memory_bytes(), before + held);
+            // the rows after the first, also of the next query batch, allocate nothing
+            table.above(&mut above, 100).unwrap()[99] = Some((1, 2));
+            above.clear();
+            assert_eq!(table.above(&mut above, 100).unwrap(), [None; 100]);
+            assert_eq!(r.live_memory_bytes(), before + held);
+            // a row that the budget refuses leaves the old allocation and its charge
+            let err = table.above(&mut above, 1 << 20).unwrap_err();
+            assert!(matches!(err, sparkles::Error::BudgetExceeded(_)));
+            assert_eq!(r.live_memory_bytes(), before + held);
+            drop(above);
+            assert_eq!(r.live_memory_bytes(), before);
         }
     }
 

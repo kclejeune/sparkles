@@ -26,6 +26,7 @@ import {
   StorageError,
   UnsupportedError,
 } from '../dist/index.js';
+import { native } from '../dist/native.js';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-dump-'));
@@ -366,5 +367,55 @@ test('byte streams obey maxBytes, chunkBytes and timeout, and hand over their me
     await assert.rejects(async () => read(await open({ timeout: 0 })), QueryTimeoutError);
     for (const options of [{ maxBytes: -1 }, { chunkBytes: 10 }, { chunkBytes: 5 << 20 }])
       await assert.rejects(async () => open(options), InvalidInputError);
+  }
+});
+
+test('a dump with a timeout of zero is refused by the engine', async (t) => {
+  const { ds, path } = await fixture(t);
+  const { dumpFile, dumpStream } = ds.handle;
+  t.after(() => Object.assign(ds.handle, { dumpFile, dumpStream }));
+  const sent = [];
+  ds.handle.dumpFile = function (file, options, cancel) {
+    sent.push(JSON.parse(options).timeout);
+    return dumpFile.call(this, file, options, cancel);
+  };
+  ds.handle.dumpStream = function (options, cancel) {
+    sent.push(JSON.parse(options).timeout);
+    return dumpStream.call(this, options, cancel);
+  };
+  await assert.rejects(ds.dump({ timeout: 0 }).getReader().read(), QueryTimeoutError);
+  await assert.rejects(ds.dumpToFile(path, { timeout: 0 }), QueryTimeoutError);
+  assert.equal(await readFile(path, 'utf8'), 'old');
+  assert.ok(sent.length > 0 && sent.every((timeout) => timeout === 0));
+  // The addon refuses it alone, with no timer of JavaScript's to race.
+  const options = JSON.stringify({ format: 'nq', timeout: 0 });
+  assert.throws(() => dumpStream.call(ds.handle, options, new native.Cancellation()), /time/i);
+  await assert.rejects(dumpFile.call(ds.handle, path, options, new native.Cancellation()), /time/i);
+  assert.equal(await readFile(path, 'utf8'), 'old');
+});
+
+test('queryToStream reads inherited and non-enumerable limits', async (t) => {
+  const { ds } = await fixture(t);
+  const { queryStream } = ds.handle;
+  t.after(() => Object.assign(ds.handle, { queryStream }));
+  let sent;
+  ds.handle.queryStream = function (text, options, cancel) {
+    sent = JSON.parse(options);
+    return queryStream.call(this, text, options, cancel);
+  };
+  const query = 'SELECT ?s WHERE { ?s ?p ?o }';
+  for (const inherited of [true, false]) {
+    const hold = (values) => {
+      const holder = {};
+      for (const [key, value] of Object.entries(values))
+        Object.defineProperty(holder, key, { get: () => value, enumerable: inherited });
+      return inherited ? Object.create(holder) : holder;
+    };
+    const stream = await ds.queryToStream(query, hold({ maxBytes: 1, chunkBytes: 2048 }));
+    assert.equal(sent.chunkBytes, 2048);
+    assert.equal('maxBytes' in sent, false);
+    await assert.rejects(new Response(stream).text(), BudgetExceededError);
+    for (const wrong of [{ maxBytes: -1 }, { chunkBytes: 1 }])
+      await assert.rejects(ds.queryToStream(query, hold(wrong)), InvalidInputError);
   }
 });

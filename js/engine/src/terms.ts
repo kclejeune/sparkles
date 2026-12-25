@@ -232,8 +232,9 @@ export class TermCache {
     const c = this.iri(datatype);
     const a = this.add(value);
     const b = this.units;
-    // a datatype's own map is made, and its key counted, only with a literal to keep
-    const h = this.handle(values ? value.length : value.length + datatype.length);
+    // The addon's literal owns a copy of its datatype, so each one counts it. A
+    // datatype's own map is made only with a literal to keep.
+    const h = this.handle(value.length + datatype.length);
     const e = this.entry(TYPED, h, a, b, c);
     if (h) {
       if (!values) this.typed.set(datatype, (values = new Map()));

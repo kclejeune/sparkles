@@ -234,9 +234,10 @@ function dumpOptions(options: DumpOptions, textOnly = false) {
     fromGraph: graph?.termType === 'DefaultGraph' ? null : graph?.value,
     textOnly,
     chunkBytes: chunkLimit(options.chunkBytes),
-    // The engine keeps the deadline too, so that a busy event loop does not extend it.
+    // The engine keeps the deadline too, so that a busy event loop does not extend it and
+    // a dump with no time at all never starts.
     timeout:
-      Number.isInteger(timeout) && timeout! > 0 && timeout! <= 0x7fff_ffff ? timeout : undefined,
+      Number.isInteger(timeout) && timeout! >= 0 && timeout! <= 0x7fff_ffff ? timeout : undefined,
   });
 }
 import { inputBytes, inputIterator, type RdfInput } from './rdf.js';
@@ -2029,14 +2030,17 @@ export class Dataset extends Queryable implements QueryAdministration {
     text: string,
     options: QueryOptions & ByteStreamOptions & { accept?: string; format?: string } = {},
   ): Promise<ReadableStream<Uint8Array> & { contentType: string }> {
-    const { maxBytes, ...resolved } = resolveQueryOptions(this.queryDefaults, options, [
+    const resolved = resolveQueryOptions(this.queryDefaults, options, [
       'accept',
       'format',
       'maxBytes',
       'chunkBytes',
     ]);
-    options = resolved;
-    chunkLimit(options.chunkBytes);
+    // Read the stream's limits directly, as a dump does. The spread above leaves out
+    // inherited and non-enumerable ones.
+    const maxBytes = byteLimit(options.maxBytes);
+    const chunkBytes = chunkLimit(options.chunkBytes);
+    options = { ...resolved, maxBytes: undefined, chunkBytes };
     if (options.factory !== undefined)
       throw new UnsupportedError('queryToStream does not use a term factory');
     if (options.execution === 'eager' && options.allowMaterialization === false)

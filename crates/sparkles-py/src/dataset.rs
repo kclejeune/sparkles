@@ -515,7 +515,7 @@ impl PyDataset {
     }
 
     /// The engine's handle of an open dataset in memory.
-    fn in_memory(&self) -> Option<sparkles::Dataset> {
+    fn memory_ds(&self) -> Option<sparkles::Dataset> {
         self.inner
             .read()
             .unwrap()
@@ -1448,7 +1448,7 @@ impl PyDataset {
     ) -> PyResult<PyQuadIterator> {
         // Native terms are looked up where they lie, on a dataset in memory. Any other
         // argument, one of the wrong type included, goes through the conversions below.
-        if let Some(ds) = self.in_memory()
+        if let Some(ds) = self.memory_ds()
             && let Some(pattern) = NativePattern::new(subject, predicate, object, graph_name)
         {
             let snap = ds.store().snapshot();

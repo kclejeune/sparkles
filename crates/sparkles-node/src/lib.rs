@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use wire::{TermTable, WireBatch};
+use wire::{RowAbove, TermTable, WireBatch};
 
 fn err(e: EngineError) -> napi::Error {
     use sparkles::{ErrorCategory as C, ErrorExt};
@@ -1448,8 +1448,7 @@ fn encode_batch(
     let max_bytes = max_bytes.clamp(1, 16 << 20) as usize;
     let mut mark = table.mark();
     let mut scanned = None;
-    // the key and the entry of each column's cell in the row above
-    let mut above: Vec<Option<(u64, u32)>> = Vec::new();
+    let mut above = RowAbove::default();
     loop {
         // A row is indivisible. Allow one oversized row for progress, otherwise
         // retry the last row against a fresh dictionary on the next pull.
@@ -1519,8 +1518,7 @@ fn encode_batch(
             // reserves its own storage before copying any bytes.
             width = batch.width();
             table.reserve_row(&mut cells, width)?;
-            above.resize(width, None);
-            for (column, last) in above.iter_mut().enumerate() {
+            for (column, last) in table.above(&mut above, width)?.iter_mut().enumerate() {
                 cells.push(match batch.key(state.row, column)? {
                     Some(key) => table.repeated(last, key, || batch.term(state.row, column))?,
                     None => 0,
@@ -1553,8 +1551,7 @@ fn encode_batch(
             }
             width = view.width();
             table.reserve_row(&mut cells, width)?;
-            above.resize(width, None);
-            for (column, last) in above.iter_mut().enumerate() {
+            for (column, last) in table.above(&mut above, width)?.iter_mut().enumerate() {
                 let id = view.get(pos, column)?;
                 cells.push(if id.is_undef() {
                     0
@@ -1637,6 +1634,8 @@ fn encode_batch(
         Rows::Streaming(state) if state.continued && !drained => Some(&mut state.dictionary),
         _ => None,
     };
+    // its memory goes back to the budget before the published words ask for theirs
+    drop(above);
     let batch = table.publish(cells, rows, width, drained, retain)?;
     if drained {
         match &c.rows {
