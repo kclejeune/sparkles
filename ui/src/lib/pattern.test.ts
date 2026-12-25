@@ -336,7 +336,7 @@ describe('edits as splices', () => {
       edit(text, p, { kind: 'optional', edge: edgeAt(p, idx('?u')) }),
     );
     expect(shared).toBe(
-      'PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  ?org ex:name ?n .\n  OPTIONAL { ?org ex:locatedIn ?c . } .\n  OPTIONAL { ?org ex:size ?z .  }\n  ?z ex:unit ?u .\n}\n',
+      'PREFIX ex: <http://example.org/>\nSELECT * WHERE {\n  ?org ex:name ?n .\n  OPTIONAL { ?org ex:locatedIn ?c . } .\n  ?z ex:unit ?u .\n  OPTIONAL { ?org ex:size ?z .  }\n}\n',
     );
     expect(parses(lone) && parses(shared)).toBe(true);
   });

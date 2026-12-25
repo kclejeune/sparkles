@@ -22,7 +22,7 @@ import {
   groupLabel,
   groupsOf,
   hash,
-  checkFree,
+  checkReaders,
   gives,
   graphFor,
   homeOf,
@@ -396,9 +396,21 @@ const prefixLines = (declare: Prefixes): Change[] =>
  * The changes an edit makes to `text`, whose pattern is `p`. The kinds of the splice core
  * go to `edit` in `pattern.ts`. Deleting a node needs `parse`, since it deletes one triple
  * at a time and reads the pattern again between them, and the steps are composed into one
- * list of changes in the coordinates of `text`.
+ * list of changes in the coordinates of `text`. With `parse`, an edit that moves an edge is
+ * refused when something that stays would read the edge's variables less surely.
  */
 export function editAny(text: string, p: PatternOk, e: AnyEdit, parse?: Parse): Change[] {
+  const changes = changesOf(text, p, e, parse);
+  if (parse && (e.kind === 'move' || e.kind === 'optional' || e.kind === 'alternative')) {
+    const placed = resolveEdit(p, e.edge);
+    const after = parse(applyChanges(text, changes));
+    if (placed && after.ok)
+      checkReaders(p, after, placed, e.kind === 'optional' && !isOptional(placed.path));
+  }
+  return changes;
+}
+
+function changesOf(text: string, p: PatternOk, e: AnyEdit, parse?: Parse): Change[] {
   switch (e.kind) {
     case 'add':
     case 'delete':
@@ -564,7 +576,6 @@ function move(text: string, p: PatternOk, e: Phase3Edit & { kind: 'move' }): Cha
   // every solution at once
   if (![...binds].some((v) => given.has(v)))
     throw new EditError(`${word} needs a variable that the rest of the pattern binds too`);
-  checkFree(placed);
   return e.to === 'minus'
     ? // it takes away from what stands before it, so it goes last
       replaceIn(text, placed, others.at(-1) ?? null, `MINUS { ${words} }`)

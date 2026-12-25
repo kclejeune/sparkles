@@ -354,8 +354,9 @@ export function groupLabel(path: Group[]): string {
  * is drawn, and where a new triple or filter on it goes. It is the innermost group around
  * all of its uses. A term of two branches of a union belongs to the group around the union,
  * one of two GRAPHs to the group around both, and one that only several OPTIONALs of a
- * group use to the first of them. A use in a `MINUS`
- * or a `NOT EXISTS` counts only when there is no other, and so does a locked block's.
+ * group use to the first of them. A locked block uses the variables it binds. A use in a
+ * locked `OPTIONAL` counts only when there is no other, and then one in a `MINUS` or a
+ * `NOT EXISTS`.
  */
 export function owners(p: PatternOk): Map<string, Group[]> {
   const strong = new Map<string, Group[][]>();
@@ -375,7 +376,8 @@ export function owners(p: PatternOk): Map<string, Group[]> {
     else if (item.type === 'group' && item.graph?.kind === 'var')
       add(to, termKey(item.graph), path);
     else if (item.type === 'locked')
-      for (const v of item.binds ?? item.vars) add(blocks, `v:${v}`, path);
+      for (const v of item.binds ?? item.vars)
+        add(item.kind === 'OPTIONAL' ? blocks : strong, `v:${v}`, path);
   });
   const out = new Map<string, Group[]>();
   for (const from of [strong, blocks, weak])
@@ -1137,40 +1139,114 @@ const ordered = (i: Item): boolean =>
   (i.type === 'locked' && !JOINS.has(i.kind)) ||
   (i.type === 'group' && (i.kind === 'minus' || i.kind === 'optional'));
 
-/**
- * The items of a triple's group that use a variable of it that nothing else gives them: a
- * filter or a `NOT EXISTS` anywhere in the group, and a `MINUS`, an `OPTIONAL` or a locked
- * block such as a `BIND` after the triple, which read only what stands before them. Such a
- * `MINUS` removes nothing once the triple is gone or stands after it.
- */
-export function dependents({ triple, path, index }: Placed): Item[] {
-  const g = last(path);
-  const binds = bindsOf(triple.s, triple.p, triple.o);
-  return g.items.filter((item, n) => {
-    const late = ordered(item);
-    const scoped = item.type === 'filter' || (item.type === 'group' && item.kind === 'not-exists');
-    if (!(late && n > index) && !scoped) return false;
-    const given = new Set(
-      g.items.filter((x, k) => x !== triple && x !== item && (!late || k < n)).flatMap(gives),
-    );
-    return varsOf(item).some((v) => binds.has(v) && !given.has(v));
-  });
+/** How surely a variable is bound: 2 in every solution, 1 in some. One that is missing is
+ * bound in none. */
+type Levels = Map<string, 1 | 2>;
+
+/** `to` joined with `more`, the variables of which hold at `cap` at most. */
+function join(to: Levels, more: Levels, cap: 1 | 2 = 2) {
+  for (const [v, l] of more)
+    if (l === 2 && cap === 2) to.set(v, 2);
+    else if (!to.has(v)) to.set(v, 1);
 }
 
-/** Refuse to take a triple away from what depends on it in its group. */
-export function checkFree(placed: Placed) {
-  const [item] = dependents(placed);
-  if (!item) return;
-  const { triple: t } = placed;
-  const binds = bindsOf(t.s, t.p, t.o);
-  const v = varsOf(item).find((x) => binds.has(x));
-  const what =
-    item.type === 'filter'
-      ? 'A filter'
-      : item.type === 'locked'
-        ? `The locked ${item.kind}`
-        : `The ${groupLabel([...placed.path, item as Group])}`;
-  throw new EditError(`${what} beside the edge needs ?${v} from it. Move or delete that first`);
+/** What an item gives the solutions of its group, and how surely. A locked block other than
+ * a triples statement may leave a variable unbound, as an `UNDEF` or a failed `BIND` does.
+ * The triple `weak` counts as one of an OPTIONAL. */
+function levelsOf(item: Item, weak?: Triple): Levels {
+  const out: Levels = new Map();
+  if (item.type === 'group' && item.kind === 'union') {
+    const branches = item.items.map((b) => levelsOf(b, weak));
+    for (const v of new Set(branches.flatMap((b) => [...b.keys()])))
+      out.set(v, branches.every((b) => b.get(v) === 2) ? 2 : 1);
+  } else if (item.type === 'group' && item.kind !== 'minus' && item.kind !== 'not-exists') {
+    if (item.graph?.kind === 'var') out.set(item.graph.value, 2);
+    const cap = item.kind === 'optional' ? 1 : 2;
+    for (const i of item.items) join(out, levelsOf(i, weak), cap);
+  } else {
+    const sure = item !== weak && (item.type !== 'locked' || item.kind === 'triples');
+    for (const v of gives(item)) out.set(v, sure ? 2 : 1);
+  }
+  return out;
+}
+
+/** An item that reads the solutions of others, with how surely each of its variables is
+ * bound where it reads them. */
+type Reader = { key: string; label: string; levels: Map<string, 0 | 1 | 2> };
+
+/**
+ * Every item of the pattern that depends on its place or its scope, in text order: a
+ * `MINUS`, an `OPTIONAL` or a locked block such as a `BIND` reads what stands before it in
+ * its group, and a filter or a `NOT EXISTS` reads its whole group, with what stands before
+ * the group too in an `OPTIONAL`. The key is what the item says without the triple `moved`.
+ */
+function readers(p: PatternOk, moved?: Triple, weak?: Triple): Reader[] {
+  const out: Reader[] = [];
+  const into = (g: Group, path: Group[], left: Levels) => {
+    const own: Levels = new Map();
+    const whole = new Map(left);
+    for (const item of g.items) join(whole, levelsOf(item, weak));
+    for (const item of g.items) {
+      const here = [...path, item as Group];
+      const before = new Map(left);
+      join(before, own);
+      const scoped =
+        item.type === 'filter' || (item.type === 'group' && item.kind === 'not-exists');
+      if (scoped || ordered(item)) {
+        const says =
+          item.type === 'group'
+            ? item.items
+                .filter((i) => i !== moved)
+                .map((i) => (i.type === 'triple' ? signature(i.s, i.p, i.o) : textOf(i)))
+            : [textOf(item)];
+        const sees = scoped ? whole : before;
+        // a group that only held the moved triple goes with it
+        if (says.length > 0)
+          out.push({
+            key: [item.type === 'group' ? item.kind : item.type, ...says].join('\n'),
+            label:
+              item.type === 'filter'
+                ? 'A filter'
+                : item.type === 'locked'
+                  ? `The locked ${item.kind}`
+                  : `The ${groupLabel(here)}`,
+            levels: new Map(varsOf(item).map((v) => [v, sees.get(v) ?? 0])),
+          });
+      }
+      if (item.type === 'group' && !negated(here))
+        into(item, here, item.kind === 'optional' ? before : new Map());
+      join(own, levelsOf(item, weak));
+    }
+  };
+  if (p.root) into(p.root, [p.root], new Map());
+  return out;
+}
+
+const textOf = (i: Item): string =>
+  i.type === 'filter' || i.type === 'locked' || i.type === 'values' ? normalized(i.text) : '';
+
+/**
+ * Refuse a move of a triple after which something that stays reads a variable less surely
+ * than before: a `MINUS` that no longer shares one removes nothing, and a filter or a
+ * `BIND` fails without it. With `optional` the triple becomes optional, which may leave its
+ * own variables unbound, but no more than an OPTIONAL in its place would.
+ */
+export function checkReaders(
+  before: PatternOk,
+  after: PatternOk,
+  { triple }: Placed,
+  optional = false,
+) {
+  const now = readers(after);
+  for (const r of readers(before, triple, optional ? triple : undefined)) {
+    const k = now.findIndex((x) => x.key === r.key);
+    const levels = k < 0 ? undefined : now.splice(k, 1)[0].levels;
+    for (const [v, l] of r.levels)
+      if ((levels?.get(v) ?? 0) < l)
+        throw new EditError(
+          `${r.label} needs ?${v} from the edge where it stands. Move or delete that first`,
+        );
+  }
 }
 
 /** The item that a replacement of a triple in its own place follows: the rest of its
@@ -1511,7 +1587,7 @@ export function resolveTerm(t: string, p: PatternOk, extra: Prefixes = []): Term
  *   or a NOT EXISTS goes with its last triple, since an empty one means something else;
  * - `optional` moves the triple into `OPTIONAL { s p o . }` in its group, placed like a
  *   new triple but before a MINUS or a locked block that needs it, or back out of its
- *   OPTIONAL to the same place in the group around it, deleting the OPTIONAL when nothing
+ *   OPTIONAL to right before it in the group around it, deleting the OPTIONAL when nothing
  *   else is left in it.
  */
 export function edit(text: string, p: PatternOk, e: Edit): Change[] {
@@ -1547,7 +1623,13 @@ export function edit(text: string, p: PatternOk, e: Edit): Change[] {
   const words = statement(triple.s.text, triple.p.text, triple.o.text);
   const rest = new Set<Item>([triple]);
   let after = anchor(g, binds, rest);
-  const needs = dependents(placed).find(ordered);
+  // the first item after it that reads a variable no other item before it surely binds
+  const needs = g.items.find((item, n) => {
+    if (n <= placed.index || !ordered(item)) return false;
+    const given: Levels = new Map();
+    for (const i of g.items.slice(0, n)) if (i !== triple) join(given, levelsOf(i));
+    return varsOf(item).some((v) => binds.has(v) && given.get(v) !== 2);
+  });
   if (needs) {
     // before what reads it, which nothing that joins with it may follow
     const n = g.items.indexOf(needs);
@@ -1573,16 +1655,16 @@ export function replaceIn(
 
 /** Move a triple out of its group into the one around it (around the union, for a branch),
  * with the group when nothing else is left in it. It takes the group's place or stands
- * right after it, so a `MINUS` that follows the group still sees it. */
+ * right after it, so a `MINUS` that follows the group still sees it, but right before an
+ * `OPTIONAL`, which reads what stands before it. */
 export function moveOut(text: string, placed: Placed): Change[] {
   const { triple, path } = placed;
   const parentPath = path.slice(0, last(path).kind === 'union-branch' ? -2 : -1);
   const parent = last(parentPath);
   const child = path[parentPath.length] as Item & { type: 'group' };
   const empty = path.slice(parentPath.length).every((g) => g.items.length === 1);
-  // a filter that stays in an OPTIONAL becomes the condition of its join
-  if (!isOptional(path) && !negated(path)) checkFree(placed);
-  const after = empty ? (parent.items[parent.items.indexOf(child) - 1] ?? null) : child;
+  const after =
+    empty || isOptional(path) ? (parent.items[parent.items.indexOf(child) - 1] ?? null) : child;
   const words = statement(triple.s.text, triple.p.text, triple.o.text);
   const changes = insertItem(text, parent, after, words, true);
   const dels = empty ? dropItem(text, parent, child, after) : removeTriple(text, placed, parent);

@@ -250,7 +250,7 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
       it('or refuses to take the edge from it', () => {
         const inner = q('GRAPH ?g { ?s ex:p ?x MINUS { ?s ex:q ?o } }');
         expect(refuse(inner, { kind: 'move', edge: edge(inner, 'ex:p'), to: 'out' })).toThrow(
-          /MINUS beside the edge needs \?s/,
+          /MINUS needs \?s from the edge/,
         );
         const two = q('?s ex:r ?y .', '?s ex:p ?x .', 'MINUS { ?x ex:q ?o }');
         expect(refuse(two, { kind: 'move', edge: edge(two, 'ex:p'), to: 'minus' })).toThrow(
@@ -258,7 +258,38 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
         );
         const f = q('?s ex:r ?y .', '?s ex:p ?x .', 'FILTER(?x > 1)');
         expect(refuse(f, { kind: 'move', edge: edge(f, 'ex:p'), to: 'not-exists' })).toThrow(
-          /A filter beside the edge needs \?x/,
+          /A filter needs \?x from the edge/,
+        );
+      });
+
+      it('or refuses to take it from the group around its own', () => {
+        const label = q('GRAPH ?g { ?s ex:p ?x }', 'BIND(STR(?g) AS ?label)');
+        expect(refuse(label, { kind: 'move', edge: edge(label, 'ex:p'), to: 'out' })).toThrow(
+          /locked BIND needs \?g/,
+        );
+        const outer = q('GRAPH ex:g { ?s ex:p ?x . ?s ex:q ?y }', 'MINUS { ?x ex:r ?z }');
+        for (const to of ['minus', 'not-exists'] as const)
+          expect(refuse(outer, { kind: 'move', edge: edge(outer, 'ex:p'), to })).toThrow(
+            /MINUS needs \?x/,
+          );
+        // the other edge of the GRAPH is free to go
+        run(outer, { kind: 'move', edge: edge(outer, 'ex:q'), to: 'minus' });
+      });
+
+      it('into an OPTIONAL when only another OPTIONAL binds the variable too', () => {
+        const text = q('OPTIONAL { ?s ex:q ?x }', '?s ex:p ?x .', 'BIND(STR(?x) AS ?label)');
+        expect(run(text, { kind: 'optional', edge: edge(text, 'ex:p') })).toBe(
+          text.replace('?s ex:p ?x .', 'OPTIONAL { ?s ex:p ?x . }'),
+        );
+      });
+
+      it('out of an OPTIONAL whose filter reads it', () => {
+        const text = q('OPTIONAL { ?s ex:p ?x . ?s ex:q ?y FILTER(?x > 1) }');
+        expect(run(text, { kind: 'optional', edge: edge(text, 'ex:p') })).toBe(
+          q('?s ex:p ?x .', 'OPTIONAL {  ?s ex:q ?y FILTER(?x > 1) }'),
+        );
+        expect(run(text, { kind: 'move', edge: edge(text, 'ex:p'), to: 'out' })).toBe(
+          q('?s ex:p ?x .', 'OPTIONAL {  ?s ex:q ?y FILTER(?x > 1) }'),
         );
       });
 
@@ -471,6 +502,14 @@ describe.skipIf(!existsSync(built))('the groups of Phase 3', async () => {
         'group',
         'filter',
       ]);
+    });
+
+    it('counts what a locked block binds as a use', () => {
+      const text = q('BIND(1 AS ?x)', 'OPTIONAL { ?s ex:p ?x }');
+      expect(run(text, { kind: 'filter-add', var: 'x', expr: '?x > 1' })).toBe(
+        q('BIND(1 AS ?x)', 'OPTIONAL { ?s ex:p ?x }', 'FILTER(?x > 1)'),
+      );
+      expect(draw(text).nodes.find((n) => n.id === 'v:x')!.parent).toBeUndefined();
     });
 
     it('renames a GRAPH, and its variable everywhere', () => {

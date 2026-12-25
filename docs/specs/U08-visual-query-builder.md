@@ -742,12 +742,16 @@ The edits keep the splice core and its R3 check. An edge's panel moves its tripl
 `MINUS`, a `FILTER NOT EXISTS` or a `GRAPH`, writes an alternative predicate beside it in a
 `UNION`, and takes it out into the group around its own. A new `GRAPH` or `UNION` takes the
 edge's own place, and an edge taken out of a group stands where the group was or right
-after it, so a `MINUS` or a `BIND` after it still reads its variables. A move into a
+after it, so a `MINUS` or a `BIND` after it still reads its variables. One taken out of an
+`OPTIONAL` stands before what is left of it, whose filters may read it. A move into a
 `GRAPH` joins a `GRAPH` of that name in the same group unless something between the two
 depends on the order. An edge that becomes optional goes after the other patterns as
-before, but stays ahead of a `MINUS` or a locked block that only it serves. Where no place
-keeps the meaning, and where a filter, a `MINUS` or a `BIND` left behind would lose a
-variable that only the edge binds, the edit is refused. A `MINUS` is written after
+before, but stays ahead of a `MINUS` or a locked block that only it serves. After a move
+the pane compares what each filter, `MINUS`, `OPTIONAL`, `NOT EXISTS` and locked block of
+the whole query reads with what it read before. The edit is refused when one of their
+variables would be bound in no solution, or only in some where it was bound in all, such as
+the name of a `GRAPH` that goes with its last edge. An edge made optional may leave its own
+variables unbound, as an `OPTIONAL` in its place would. A `MINUS` is written after
 everything that binds a variable it uses, because its place in the group decides what it
 takes away from. A move into either negation is refused when no other pattern of the group
 shares a variable with the triple, since such a `MINUS` removes nothing and such a
@@ -764,15 +768,16 @@ lists the first 50.
 The variables a locked block binds leave out those of its filters and `MINUS` parts and
 those that a subquery inside it does not project. A variable belongs to the innermost group
 around all of its uses, so one shared by a branch and a `GRAPH` belongs to the group around
-both. One that only several `OPTIONAL`s use stays with the first, as in Phase 2. A new
-triple still goes to the group that owns its subject. A filter goes after the binding
-triple of the outermost group, as in Phase 2, and never into a `MINUS` or a `NOT EXISTS`,
-whose variables are also left out of the projection. Deleting a node that names a `GRAPH`
-is refused. **Use in query** and **Apply to query** of [U11](U11-linked-views.md) read the
-new kinds, and a `VALUES` that **Use in query** writes opens in the same panel. The plan
-overlay of [U04](U04-live-query-profiling.md) matches the patterns inside a `GRAPH` by the
-graph's name, and gives the handle of a `MINUS`, a `UNION` or a `FILTER NOT EXISTS` of the
-`WHERE` group its operator's numbers.
+both, and what a locked block binds counts as a use. One that only several `OPTIONAL`s use
+stays with the first, as in Phase 2. A new triple still goes to the group that owns its
+subject. A filter goes after the binding triple of the outermost group, as in Phase 2, and
+never into a `MINUS` or a `NOT EXISTS`, whose variables are also left out of the
+projection. Deleting a node that names a `GRAPH` is refused. **Use in query** and **Apply
+to query** of [U11](U11-linked-views.md) read the new kinds, and a `VALUES` that **Use in
+query** writes opens in the same panel. The plan overlay of
+[U04](U04-live-query-profiling.md) matches the patterns inside a `GRAPH` by the graph's
+name, and gives the handle of a `MINUS`, a `UNION` or a `FILTER NOT EXISTS` of the `WHERE`
+group its operator's numbers.
 
 **Build a query** is a button in the details of a class of the Explore overview. It opens a
 new editor tab with `SELECT * WHERE { ?person a ex:Person . }`, named by §2.2's rule for
