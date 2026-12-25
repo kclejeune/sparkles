@@ -693,7 +693,7 @@ mod tests {
             cache.get_cols(&idx, 1, 0b1).unwrap();
             cache.get_segment(&idx, 0, 1, 0b1, true).unwrap();
             let held = vec![(0, 2, 0b1), (1, WHOLE, 0b1)];
-            assert_eq!(cache.held_parts(&[&idx]), [held.clone()]);
+            assert_eq!(cache.held_parts(&[&idx]), std::slice::from_ref(&held));
             assert_eq!(cache.held_parts(&[&again]), [held]);
             // The last cloned reader must still own the process reservation.
             let directory = Arc::downgrade(&idx.ranges.as_ref().unwrap().directory);
