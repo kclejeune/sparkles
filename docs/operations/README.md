@@ -260,7 +260,9 @@ sequenceDiagram
 A replica starts from a verified capture or backup. It needs whole-dataset read access on the
 `replication` endpoint through a [replication grant](../server/README.md#replication-grants), or a verified
 mutual TLS peer in the configured roster. [Replication status](../API.md#replication) reports lag and
-the last contact. `/$/health/replica` succeeds when any replica is ready.
+the last contact. `/$/health/replica` succeeds when any replica is ready. The web console shows the same
+status under **Admin > Replication**, where a server admin can pause, resume, reseed, promote or demote
+the dataset. Pointing a replica at another primary needs the `sparkles` command.
 
 Failover is manual, and promoting a lagging replica can lose recent writes.
 

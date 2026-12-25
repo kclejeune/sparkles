@@ -76,6 +76,7 @@ const KEYWORDS: Record<string, string[]> = {
   '/similar/map': ['embedding map', 'vectors', 'projection', 'umap'],
   '/admin/tokens': ['access tokens', 'api keys'],
   '/admin/backups': ['backup', 'snapshots', 'restore'],
+  '/admin/replication': ['replica', 'follower', 'primary', 'failover', 'promote'],
   '/workbench/ontology': ['editor', 'owl', 'classes', 'dl query', 'edit ontology'],
   '/workbench/thesaurus': ['editor', 'skos', 'concepts', 'edit thesaurus'],
 };
