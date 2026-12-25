@@ -47,6 +47,8 @@ pub use sparkles_core::evidence::review::{POLICY_PREFIX, policy_iri};
 pub mod claims;
 #[path = "dependents.rs"]
 pub mod dependents;
+#[path = "history.rs"]
+pub(crate) mod history;
 #[path = "legacy_replay.rs"]
 mod legacy_replay;
 use legacy_replay::LegacyPublisher;

@@ -135,6 +135,43 @@ fn withdraw(ds: &Dataset, claim: &Target) {
     .unwrap();
 }
 
+/// An entity timeline of a store that keeps no configuration history reads the claims of
+/// its current state under the current settings, and says that it read none for a past one.
+#[test]
+fn entity_timelines_read_claims_with_and_without_configuration_history() {
+    use sparkles::agent_memory::Operation;
+    for history in [true, false] {
+        let ds = configured(history);
+        let claim = propose_in(&ds, SOURCES_A, CLAIMS_A, "src-a", "a1", affected());
+        let commit = ds.store().head_commit().seq;
+        let read = |args: serde_json::Value| {
+            Operation::Timeline
+                .run_value(&ds, &args, &Control::none())
+                .unwrap()
+        };
+        let now = read(serde_json::json!({"entity": "urn:release"}));
+        assert_eq!(now["claims"], true, "{now}");
+        let entries = now["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{now}");
+        assert_eq!(entries[0]["record"], claim.0.to_string());
+        assert_eq!(entries[0]["state"], "claimed");
+        assert!(entries[0]["source"].is_string(), "{now}");
+        let then = read(serde_json::json!({"entity": "urn:release", "atCommit": commit}));
+        assert_eq!(then["claims"], history, "{then}");
+        assert_eq!(
+            then["entries"].as_array().unwrap().len(),
+            usize::from(history),
+            "{then}"
+        );
+        withdraw(&ds, &claim);
+        let ended = read(serde_json::json!({"entity": "urn:release"}));
+        assert_eq!(ended["entries"][0]["state"], "withdrawn", "{ended}");
+        assert!(ended["entries"][0]["endedAt"].is_string(), "{ended}");
+        let live = read(serde_json::json!({"entity": "urn:release", "includeSuperseded": false}));
+        assert_eq!(live["entries"], serde_json::json!([]), "{live}");
+    }
+}
+
 fn output_objects_legacy(ds: &Dataset, access: Option<Arc<GraphAccess>>) -> Vec<String> {
     let opts = QueryOptions {
         graphs: access,

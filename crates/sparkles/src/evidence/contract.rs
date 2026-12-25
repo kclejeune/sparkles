@@ -657,11 +657,33 @@ fn read_occurrence_first_available(
     let Some(rev) = rev else {
         return Ok(Some(claim_time_ms));
     };
+    let found = authenticated_revision(
+        reads,
+        &settings.source_records,
+        &|g| can_read_graph(prepared_view, g),
+        &nonce_of,
+        &rev,
+    )?;
+    Ok(found.map(|(_, rev_avail_ms)| claim_time_ms.max(rev_avail_ms)))
+}
+
+/// The source-record graph that holds the source revision `rev` and the time it became
+/// available there, when both are proved: `rev` is an `ev:SourceRevision` of exactly one
+/// readable graph of `graphs`, it and its receipt operation carry the graph's protection
+/// nonce, and its `ev:firstAvailableAt` is the time the receipt ended. `None` otherwise,
+/// so a forged, ambiguous or partly hidden revision proves nothing.
+pub(super) fn authenticated_revision<'g>(
+    reads: &mut Reads<'_>,
+    graphs: &'g [String],
+    readable: &dyn Fn(&str) -> bool,
+    nonce_of: &dyn Fn(&str) -> Option<Uuid>,
+    rev: &NamedNode,
+) -> Result<Option<(&'g str, i64)>> {
     let rev_type_iri = format!("{EV}SourceRevision");
     let rev_type_term = Term::NamedNode(NamedNode::new_unchecked(rev_type_iri.as_str()));
     let mut rev_graph: Option<&str> = None;
-    for sg in &settings.source_records {
-        if !can_read_graph(prepared_view, sg) {
+    for sg in graphs {
+        if !readable(sg) {
             continue;
         }
         if reads.contains(rev.as_str(), RDF_TYPE, &rev_type_term, sg)? {
@@ -692,7 +714,7 @@ fn read_occurrence_first_available(
     if rev_avail_ms != rev_op_time_ms {
         return Ok(None);
     }
-    Ok(Some(claim_time_ms.max(rev_avail_ms)))
+    Ok(Some((sg, rev_avail_ms)))
 }
 
 fn read_boundary_input(
@@ -761,7 +783,7 @@ fn parse_normalization_status(iri: &str) -> Option<NormalizationStatus> {
     }
 }
 
-fn read_claim_validity(
+pub(super) fn read_claim_validity(
     reads: &mut Reads<'_>,
     claim: &NamedNode,
     graph: &NamedNode,

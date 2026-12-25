@@ -155,7 +155,7 @@ pub fn unknown_matching_policy(name: &str) -> Error {
 }
 
 /// Whether `e` is the refusal of a target whose records exceed [`MAX_EVIDENCE`].
-fn beyond_record_bound(e: &Error) -> bool {
+pub(super) fn beyond_record_bound(e: &Error) -> bool {
     matches!(e, Error::Managed(m) if m.kind == ManagedErrorKind::IncompleteEvidence)
 }
 

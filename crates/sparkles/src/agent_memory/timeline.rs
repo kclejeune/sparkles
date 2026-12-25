@@ -9,39 +9,43 @@
 //! unknown valid time.
 //!
 //! The entries are the reified facts of agent memory, live and replaced, and the claim
-//! occurrences of the protected proposal graphs of the dataset's evidence settings. Every
-//! query runs over the caller's view. A claim's source, its publication time and its
-//! validity show only when the caller also reads the source revision it derives from.
+//! occurrences of the protected proposal graphs. Both come from the caller's view of one
+//! state, and the evidence settings and protection nonces are those recorded for that
+//! state, not the current ones. A claim's source, author, publication time and validity
+//! show only when the source revision it derives from authenticates in the caller's view.
+//!
+//! The newest entries are kept. The facts are ranked by one grouped query that reads every
+//! matching record, and the claims pass one at a time through a buffer of the newest ones,
+//! so that no bound applies before the order does.
 
 use super::error::{ErrorContext, ToolError};
 use super::host::{MemoryHost, Outcome};
 use super::reader::{
-    DEFAULT_GRAPH, PROV, RDF_REIFIES, RDF_TYPE, Reader, bounded, dataset_prefixes, evidence_bytes,
-    graphs_arg, iri, iri_arg, is_vector, parse, values_iris,
+    DEFAULT_GRAPH, PROV, RDF_REIFIES, Reader, bounded, dataset_prefixes, evidence_bytes,
+    graphs_arg, iri, iri_arg, is_vector, parse, selector, values_iris,
 };
 use super::recall::{Fact, STATUS_TRIPLES, fact_statuses, mark_proposed, plain, time_char};
 use super::render::{Prefixes, Terms};
-use crate::Dataset;
 use crate::access::contract::{
     TemporalVerdict, ValidTimeSelection, evaluate_validity, parse_rfc3339_ms,
 };
-use crate::error::Error;
-use crate::managed::OwnerKind;
-use oxrdf::{Literal, NamedNode, Term};
+use crate::error::{Budget, BudgetKind, Error};
+use crate::evidence::review::history::{RecordedClaim, RecordedClaims};
+use crate::task::Control;
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sparkles_core::evidence::{
-    BoundaryInput, NormalizationInput, NormalizationStatus, ValidityInput,
-};
-use std::collections::{HashMap, HashSet};
+use sparkles_core::evidence::{BoundaryInput, ClaimKind, Polarity, ValidityInput};
+use std::collections::HashMap;
 
-const EV: &str = "urn:x-sparkles:evidence:";
-const VT: &str = "urn:x-sparkles:valid-time:";
-/// Rows one query of the call reads at most. A query that fills it marks the timeline
-/// truncated.
+/// Rows that one lookup of the reifiers revising the listed facts reads at most. A lookup
+/// that fills it marks the timeline truncated.
 const ROWS: usize = 5000;
 /// Terms in one `VALUES` block.
 const CHUNK: usize = 200;
+/// Bytes of the objects that the claims kept so far may hold.
+const KEPT_BYTES: usize = 64 << 20;
+const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// Literals are cut to this many characters.
 const LITERAL_CHARS: usize = 300;
 
@@ -88,8 +92,8 @@ struct Entry {
     source: Option<Term>,
     by: Option<Term>,
     published: Option<Term>,
-    kind: Option<String>,
-    polarity: Option<String>,
+    kind: Option<&'static str>,
+    polarity: Option<&'static str>,
     validity: Option<ValidityInput>,
     verdict: Option<TemporalVerdict>,
 }
@@ -145,7 +149,7 @@ impl Entry {
         }
         for (name, value) in [("claimKind", &self.kind), ("polarity", &self.polarity)] {
             if let Some(v) = value {
-                j[name] = v.clone().into();
+                j[name] = (*v).into();
             }
         }
         if let Some(r) = self.review {
@@ -196,57 +200,94 @@ fn boundary_json(b: &BoundaryInput, terms: &mut Terms) -> Value {
     }
 }
 
-/// The graphs of one evidence role that the caller reads, each with the nonce that
-/// protects it. A record belongs to the profile only when it carries the nonce of its
-/// graph, so a triple written while a graph was unprotected is never read as a claim.
-#[derive(Default)]
-struct Roles {
-    sources: Vec<(String, String)>,
-    proposals: Vec<(String, String)>,
-    /// every configured proposal graph, whose reifiers are claims and not memory facts
-    all_proposals: Vec<String>,
-}
+/// The order the entries are listed in and cut by, the oldest first. Entries without a
+/// time in the chosen order come first, so that a cut keeps the newest ones.
+type Rank = (Option<i64>, Option<i64>, bool, [String; 4]);
 
-impl Roles {
-    fn read(main: &Dataset, r: &Reader) -> Result<Roles, Error> {
-        let settings = crate::evidence::settings(main)?.settings;
-        if !settings.enabled {
-            return Ok(Roles::default());
-        }
-        let owner = main
-            .store()
-            .managed_snapshot()?
-            .and_then(|mut s| s.graphs.owners.remove(&OwnerKind::Evidence));
-        let role = |graphs: &[String]| -> Vec<(String, String)> {
-            graphs
-                .iter()
-                .filter(|g| {
-                    r.opts
-                        .graphs
-                        .as_ref()
-                        .is_none_or(|a| a.readable(Some(&Term::NamedNode(iri(g)))))
-                })
-                .filter_map(|g| {
-                    let nonce = owner.as_ref()?.protections.get(g)?;
-                    Some((g.clone(), nonce.to_string()))
-                })
-                .collect()
-        };
-        Ok(Roles {
-            sources: role(&settings.source_records),
-            proposals: role(&settings.proposals),
-            all_proposals: settings.proposals.clone(),
-        })
+impl Entry {
+    fn rank(&self, order: Order) -> Rank {
+        (
+            self.key(order),
+            self.key(Order::Recorded),
+            self.claim,
+            [
+                self.record.to_string(),
+                self.graph.as_str().to_string(),
+                self.p.as_str().to_string(),
+                self.o.to_string(),
+            ],
+        )
     }
 }
 
-/// `VALUES (?g ?nonce) { … }` of protected graphs.
-fn protected(graphs: &[(String, String)]) -> String {
-    let rows: Vec<String> = graphs
-        .iter()
-        .map(|(g, n)| format!("({} {})", iri(g), Literal::new_simple_literal(n)))
-        .collect();
-    format!("VALUES (?g ?nonce) {{ {} }}", rows.join(" "))
+/// The newest `limit` of the entries given to it, holding twice as many at most.
+struct Newest {
+    limit: usize,
+    order: Order,
+    kept: Vec<Entry>,
+    bytes: usize,
+    /// whether an entry was left out
+    cut: bool,
+}
+
+/// The bytes of an entry's terms that a writer can make long.
+fn weight(e: &Entry) -> usize {
+    let term = |t: &Term| match t {
+        Term::NamedNode(n) => n.as_str().len(),
+        Term::BlankNode(b) => b.as_str().len(),
+        Term::Literal(l) => l.value().len(),
+        Term::Triple(_) => t.to_string().len(),
+    };
+    term(&e.s)
+        + term(&e.o)
+        + [&e.source, &e.by]
+            .into_iter()
+            .flatten()
+            .map(term)
+            .sum::<usize>()
+}
+
+impl Newest {
+    fn new(limit: usize, order: Order) -> Self {
+        Self {
+            limit,
+            order,
+            kept: Vec::new(),
+            bytes: 0,
+            cut: false,
+        }
+    }
+
+    fn push(&mut self, e: Entry) -> Result<(), Error> {
+        self.bytes += weight(&e);
+        self.kept.push(e);
+        if self.kept.len() >= 2 * self.limit || self.bytes > KEPT_BYTES {
+            self.shrink();
+        }
+        if self.bytes > KEPT_BYTES {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Memory,
+                limit: KEPT_BYTES as u64,
+                requested: self.bytes as u64,
+            }));
+        }
+        Ok(())
+    }
+
+    fn shrink(&mut self) {
+        let order = self.order;
+        self.kept.sort_by_cached_key(|e| e.rank(order));
+        let over = self.kept.len().saturating_sub(self.limit);
+        self.cut |= over > 0;
+        self.kept.drain(..over);
+        self.bytes = self.kept.iter().map(weight).sum();
+    }
+
+    /// The entries kept, oldest first, and whether any was left out.
+    fn finish(mut self) -> (Vec<Entry>, bool) {
+        self.shrink();
+        (self.kept, self.cut)
+    }
 }
 
 /// The triple terms with `e` as their subject or object, reified by `?r`.
@@ -316,46 +357,94 @@ pub fn entity_timeline<H: MemoryHost + ?Sized>(
     let names = prefixes.names();
     let ctx = host.ctx(&names, timeout.as_secs_f64());
     let deadline = host.deadline(timeout);
-    let r = host.reader(&ds, a.at_commit, a.at.as_ref(), Some(false), deadline, &ctx)?;
     let eng = |e| ctx.engine(e);
-    let mut roles = Roles::read(mds.main_dataset(), &r).map_err(eng)?;
-    if !graphs.is_empty() {
-        roles
-            .proposals
-            .retain(|(g, _)| graphs.iter().any(|x| x.as_str() == g));
-    }
+    let head = matches!(
+        selector(a.at_commit, a.at.as_ref())?,
+        None | Some(crate::history::At::Head)
+    );
+    // The state and the evidence configuration that is bound to it come together. A store
+    // that keeps no configuration history, and a state from before evidence was
+    // configured, have none to bind.
+    let view = match host.evidence_view(&ds, a.at_commit, a.at.as_ref(), deadline, &ctx) {
+        Ok(v) => Some(v),
+        Err(e) if unbound(&e) => None,
+        Err(e) => return Err(e),
+    };
+    let r = match &view {
+        Some(v) => host.reader_on_evidence(&ds, v.clone(), Some(false), deadline, &ctx)?,
+        None => host.reader(&ds, a.at_commit, a.at.as_ref(), Some(false), deadline, &ctx)?,
+    };
+    let control = Control {
+        deadline: Some(deadline),
+        ..Control::with_cancel(host.cancel())
+    };
+    let access = r.opts.graphs.clone();
+    let recorded = match &view {
+        Some(v) => Some(RecordedClaims::at_view(v, access, &control).map_err(eng)?),
+        // the current settings describe the current state and no other
+        None if head => Some(
+            RecordedClaims::at_head(mds.main_dataset(), r.snap(), access, &control).map_err(eng)?,
+        ),
+        None => None,
+    };
+    let proposals = recorded
+        .as_ref()
+        .map(|c| c.readable_proposals(&graphs))
+        .unwrap_or_default();
 
-    let mut truncated = false;
-    let mut entries =
-        facts(&r, &entity, &predicates, &graphs, &roles, &mut truncated).map_err(eng)?;
-    review(host, &ds, &r, &mut entries, &ctx)?;
-    if !roles.proposals.is_empty() {
-        entries.extend(claims(&r, &entity, &predicates, &roles, &mut truncated).map_err(eng)?);
-    }
-    if a.include_superseded == Some(false) {
-        entries.retain(|e| matches!(e.state, "asserted" | "claimed"));
-    }
-    if selection != ValidTimeSelection::Any {
-        for e in &mut entries {
-            e.verdict = evaluate_validity(e.validity.as_ref(), &selection).map_err(eng)?;
-        }
-        entries.retain(|e| e.verdict.is_some_and(|v| verdicts.contains(&v)));
-    }
-    // Entries without a time in the chosen order come first, so that the bound keeps
-    // the newest ones.
     let order = a.order.unwrap_or(Order::Recorded);
-    entries.sort_by_cached_key(|e| {
-        (
-            e.key(order),
-            e.key(Order::Recorded),
-            e.claim,
-            e.record.to_string(),
-            e.graph.as_str().to_string(),
+    let live_only = a.include_superseded == Some(false);
+    let timed = selection != ValidTimeSelection::Any;
+    let mut truncated = false;
+    // a fact has no validity record, so a selection finds its valid time unknown
+    let mut entries = if timed && !verdicts.contains(&TemporalVerdict::Unknown) {
+        Vec::new()
+    } else {
+        facts(
+            &r,
+            &Facts {
+                entity: &entity,
+                predicates: &predicates,
+                graphs: &graphs,
+                proposals: recorded.as_ref().map_or(&[], |c| c.proposals()),
+                live_only,
+                limit,
+            },
+            &mut truncated,
         )
-    });
-    let total = entries.len();
-    if total > limit {
-        entries.drain(..total - limit);
+        .map_err(eng)?
+    };
+    review(host, &ds, &r, &mut entries, &ctx)?;
+    if timed {
+        for e in &mut entries {
+            e.verdict = Some(TemporalVerdict::Unknown);
+        }
+    }
+    if let Some(c) = &recorded {
+        let mut newest = Newest::new(limit, order);
+        c.about(&entity, &predicates, &proposals, |c| {
+            let Some(mut e) = claim_entry(c) else {
+                return Ok(());
+            };
+            if live_only && e.state != "claimed" {
+                return Ok(());
+            }
+            if timed {
+                e.verdict = evaluate_validity(e.validity.as_ref(), &selection)?;
+                if !e.verdict.is_some_and(|v| verdicts.contains(&v)) {
+                    return Ok(());
+                }
+            }
+            newest.push(e)
+        })
+        .map_err(eng)?;
+        let (claims, cut) = newest.finish();
+        truncated |= cut;
+        entries.extend(claims);
+    }
+    entries.sort_by_cached_key(|e| e.rank(order));
+    if entries.len() > limit {
+        entries.drain(..entries.len() - limit);
         truncated = true;
     }
     let mut terms = Terms::new(&prefixes, LITERAL_CHARS);
@@ -363,7 +452,7 @@ pub fn entity_timeline<H: MemoryHost + ?Sized>(
         "dataset": mds.name,
         "commit": r.commit(),
         "entity": terms.iri(entity.as_str()),
-        "claims": !roles.proposals.is_empty(),
+        "claims": !proposals.is_empty(),
         "truncated": truncated,
     });
     value["entries"] = entries.iter().map(|e| e.json(&mut terms)).collect();
@@ -372,44 +461,77 @@ pub fn entity_timeline<H: MemoryHost + ?Sized>(
     Ok(Outcome::Structured(value))
 }
 
-/// The recorded facts of agent memory about `e`: the reifiers with a recorded time.
-fn facts(
-    r: &Reader,
-    e: &NamedNode,
-    predicates: &[NamedNode],
-    graphs: &[NamedNode],
-    roles: &Roles,
-    truncated: &mut bool,
-) -> Result<Vec<Entry>, Error> {
-    let not_claims = if roles.all_proposals.is_empty() {
+/// Whether the state read has no evidence configuration bound to it, as opposed to one
+/// that cannot be read.
+fn unbound(e: &ToolError) -> bool {
+    let code: &str = &e.code;
+    code == "configuration-history-inactive"
+        || (code == "evidence-unavailable" && e.message.contains("explicitly unbound"))
+}
+
+/// The facts a timeline asks for.
+struct Facts<'a> {
+    entity: &'a NamedNode,
+    predicates: &'a [NamedNode],
+    graphs: &'a [NamedNode],
+    /// the proposal graphs, whose reifiers are claims and not memory facts
+    proposals: &'a [String],
+    live_only: bool,
+    limit: usize,
+}
+
+/// The newest recorded facts of agent memory: the reifiers with a recorded time.
+///
+/// One query groups the records and ranks them, so its bound applies to the ranked
+/// records. A time without a timezone names no instant and ranks as no time.
+fn facts(r: &Reader, f: &Facts, truncated: &mut bool) -> Result<Vec<Entry>, Error> {
+    let not_claims = if f.proposals.is_empty() {
         String::new()
     } else {
-        let g: Vec<String> = roles
-            .all_proposals
-            .iter()
-            .map(|g| iri(g).to_string())
-            .collect();
+        let g: Vec<String> = f.proposals.iter().map(|g| iri(g).to_string()).collect();
         format!(" FILTER(?g NOT IN ({}))", g.join(", "))
     };
+    let live_only = if f.live_only {
+        format!(
+            " FILTER EXISTS {{ ?s ?p ?o }} \
+             FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} \
+             FILTER NOT EXISTS {{ ?r <{PROV}invalidatedAtTime> ?x }}"
+        )
+    } else {
+        String::new()
+    };
     let q = format!(
-        "SELECT ?r ?s ?p ?o ?g ?at ?inv ?x ?src ?by ?live WHERE {{ {}{not_claims} }} LIMIT {ROWS}",
+        "SELECT ?r ?s ?p ?o ?g ?live ?ended (MAX(?instant) AS ?newest) (MAX(?at) AS ?recorded) \
+         (MAX(?inv) AS ?gone) (MIN(?src) AS ?source) (MIN(?agent) AS ?by) \
+         WHERE {{ {}{not_claims} }} GROUP BY ?r ?s ?p ?o ?g ?live ?ended \
+         ORDER BY DESC(?newest) DESC(?r) DESC(?g) DESC(?p) DESC(?o) LIMIT {}",
         r.quads(
             &format!(
                 "{} \
                  OPTIONAL {{ ?r <{PROV}generatedAtTime> ?at }} \
                  OPTIONAL {{ ?r <{PROV}invalidatedAtTime> ?inv }} \
-                 OPTIONAL {{ ?r <{PROV}wasInvalidatedBy> ?x }} \
                  OPTIONAL {{ ?r <{PROV}wasDerivedFrom> ?src }} \
-                 OPTIONAL {{ ?r <{PROV}wasGeneratedBy>/<{PROV}wasAssociatedWith> ?by }} \
-                 BIND(EXISTS {{ ?s ?p ?o }} AS ?live)",
-                about(e, predicates)
+                 OPTIONAL {{ ?r <{PROV}wasGeneratedBy>/<{PROV}wasAssociatedWith> ?agent }} \
+                 FILTER(BOUND(?at) || BOUND(?inv)) \
+                 FILTER(!ISLITERAL(?o) || DATATYPE(?o) NOT IN (<{}>, <{}>)){live_only} \
+                 BIND(IF(DATATYPE(?at) = <{XSD_DATE_TIME}> && TZ(?at) != \"\", ?at, ?none) AS ?instant) \
+                 BIND(EXISTS {{ ?s ?p ?o }} AS ?live) \
+                 BIND(EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} AS ?ended)",
+                about(f.entity, f.predicates),
+                crate::vector::DATATYPE,
+                crate::vector::DATATYPE_B64,
             ),
-            graphs
-        )
+            f.graphs
+        ),
+        f.limit + 1,
     );
-    let rows = read(r, &q, truncated)?;
-    let mut out: Vec<Entry> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut rows = r.rows(&q, Vec::new())?;
+    if rows.len() > f.limit {
+        rows.truncate(f.limit);
+        *truncated = true;
+    }
+    let yes = |t: &Option<Term>| matches!(t, Some(Term::Literal(l)) if l.value() == "true");
+    let mut out: Vec<Entry> = Vec::with_capacity(rows.len());
     for row in rows {
         let [
             Some(record),
@@ -417,35 +539,17 @@ fn facts(
             Some(Term::NamedNode(p)),
             Some(o),
             Some(Term::NamedNode(g)),
-            at,
-            inv,
-            x,
-            src,
-            by,
             live,
+            ended,
+            newest,
+            recorded,
+            gone,
+            source,
+            by,
         ] = row.as_slice()
         else {
             continue;
         };
-        if is_vector(o) || (at.is_none() && inv.is_none()) {
-            continue;
-        }
-        let key = format!("{record} {g} {s} {p} {o}");
-        if let Some(&i) = index.get(&key) {
-            // A fact may have several sources. The least one stands for them, so the
-            // answer does not depend on the row order.
-            if let Some(src) = src
-                && out[i]
-                    .source
-                    .as_ref()
-                    .is_none_or(|old| src.to_string() < old.to_string())
-            {
-                out[i].source = Some(src.clone());
-            }
-            continue;
-        }
-        let live = matches!(live, Some(Term::Literal(l)) if l.value() == "true");
-        index.insert(key, out.len());
         out.push(Entry {
             claim: false,
             record: record.clone(),
@@ -453,16 +557,16 @@ fn facts(
             p: p.clone(),
             o: o.clone(),
             graph: g.clone(),
-            recorded: at.clone(),
-            ended: inv.clone(),
-            state: match (x.is_some() || inv.is_some(), live) {
+            recorded: newest.clone().or_else(|| recorded.clone()),
+            ended: gone.clone(),
+            state: match (yes(ended) || gone.is_some(), yes(live)) {
                 (true, _) => "retracted",
                 (false, true) => "asserted",
                 (false, false) => "unasserted",
             },
             review: None,
             replaced_by: Vec::new(),
-            source: src.clone(),
+            source: source.clone(),
             by: by.clone(),
             published: None,
             kind: None,
@@ -483,11 +587,13 @@ fn facts(
     let mut revised: HashMap<String, Vec<Term>> = HashMap::new();
     for chunk in ended.chunks(CHUNK) {
         let q = format!(
-            "SELECT DISTINCT ?r ?new WHERE {{ {} {} }} LIMIT {ROWS}",
+            "SELECT DISTINCT ?r ?new WHERE {{ {} {} }} ORDER BY ?r ?new LIMIT {ROWS}",
             values_iris("r", chunk),
             r.quads(&format!("?new <{PROV}wasRevisionOf> ?r"), &[]),
         );
-        for row in read(r, &q, truncated)? {
+        let rows = r.rows(&q, Vec::new())?;
+        *truncated |= rows.len() >= ROWS;
+        for row in rows {
             if let [Some(old), Some(new)] = row.as_slice() {
                 let news = revised.entry(old.to_string()).or_default();
                 if news.len() < 10 && !news.contains(new) {
@@ -541,345 +647,61 @@ fn review<H: MemoryHost + ?Sized>(
     Ok(())
 }
 
-/// A source revision the caller reads.
-#[derive(Default, Clone)]
-struct Revision {
-    source: Option<Term>,
-    published: Option<Term>,
-}
-
-/// The claim occurrences about `e` in the protected proposal graphs.
-fn claims(
-    r: &Reader,
-    e: &NamedNode,
-    predicates: &[NamedNode],
-    roles: &Roles,
-    truncated: &mut bool,
-) -> Result<Vec<Entry>, Error> {
-    let q = format!(
-        "SELECT ?r ?s ?p ?o ?g ?kind ?polarity ?by ?rev ?interval ?at WHERE {{ {} GRAPH ?g {{ {} \
-         ?r <{RDF_TYPE}> <{EV}Claim> ; <{EV}graphProtection> ?nonce . \
-         OPTIONAL {{ ?r <{EV}claimKind> ?kind }} \
-         OPTIONAL {{ ?r <{EV}polarity> ?polarity }} \
-         OPTIONAL {{ ?r <{PROV}wasAttributedTo> ?by }} \
-         OPTIONAL {{ ?r <{PROV}wasDerivedFrom> ?rev }} \
-         OPTIONAL {{ ?r <{VT}validDuring> ?interval }} \
-         OPTIONAL {{ ?r <{PROV}wasGeneratedBy>/<{PROV}endedAtTime> ?at }} \
-         }} }} LIMIT {ROWS}",
-        protected(&roles.proposals),
-        about(e, predicates),
-    );
-    let rows = read(r, &q, truncated)?;
-    let mut out: Vec<Entry> = Vec::new();
-    let mut revision_of: Vec<Option<NamedNode>> = Vec::new();
-    let mut interval_of: Vec<Option<NamedNode>> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let named = |t: &Option<Term>| match t {
-        Some(Term::NamedNode(n)) => Some(n.clone()),
-        _ => None,
-    };
-    // `Reported` is shown as `reported`, as the proposal writes it
-    let local = |t: &Option<Term>| {
-        named(t).and_then(|n| n.as_str().strip_prefix(EV).map(str::to_lowercase))
-    };
-    for row in rows {
-        let [
-            Some(record @ Term::NamedNode(_)),
-            Some(s),
-            Some(Term::NamedNode(p)),
-            Some(o),
-            Some(Term::NamedNode(g)),
-            kind,
-            polarity,
-            by,
-            revision,
-            interval,
-            at,
-        ] = row.as_slice()
-        else {
-            continue;
-        };
-        if is_vector(o) || !seen.insert(format!("{record} {g}")) {
-            continue;
-        }
-        revision_of.push(named(revision));
-        interval_of.push(named(interval));
-        out.push(Entry {
-            claim: true,
-            record: record.clone(),
-            s: s.clone(),
-            p: p.clone(),
-            o: o.clone(),
-            graph: g.clone(),
-            recorded: at.clone(),
-            ended: None,
-            state: "claimed",
-            review: None,
-            replaced_by: Vec::new(),
-            source: None,
-            by: by.clone(),
-            published: None,
-            kind: local(kind),
-            polarity: local(polarity),
-            validity: None,
-            verdict: None,
-        });
-    }
-    let distinct = |of: &[Option<NamedNode>]| -> Vec<NamedNode> {
-        let mut seen = HashSet::new();
-        of.iter()
-            .flatten()
-            .filter(|n| seen.insert(n.as_str().to_string()))
-            .cloned()
-            .collect()
-    };
-    let revisions = revisions(r, &distinct(&revision_of), roles, truncated)?;
-    let intervals = validity(r, &distinct(&interval_of), roles, truncated)?;
-    let withdrawn = withdrawals(r, &out, roles, truncated)?;
-    for (i, e) in out.iter_mut().enumerate() {
-        if let Some(t) = withdrawn.get(&e.record.to_string()) {
-            e.state = "withdrawn";
-            e.ended = t.clone();
-        }
-        // Without its source revision a claim keeps its proposition and nothing that
-        // the hidden source says about it.
-        let Some(revision) = revision_of[i]
-            .as_ref()
-            .and_then(|n| revisions.get(n.as_str()))
-        else {
-            // the author is often the source itself
-            e.by = None;
-            continue;
-        };
-        e.source = revision.source.clone();
-        e.published = revision.published.clone();
-        e.validity = interval_of[i]
-            .as_ref()
-            .and_then(|n| intervals.get(&(n.as_str().to_string(), e.graph.as_str().to_string())))
-            .cloned();
-    }
-    Ok(out)
-}
-
-/// The rows of one bounded query, noting whether it was cut.
-fn read(r: &Reader, q: &str, truncated: &mut bool) -> Result<Vec<Vec<Option<Term>>>, Error> {
-    let rows = r.rows(q, Vec::new())?;
-    *truncated |= rows.len() >= ROWS;
-    Ok(rows)
-}
-
-/// The revisions among `named` that the caller reads with their availability receipt.
-fn revisions(
-    r: &Reader,
-    named: &[NamedNode],
-    roles: &Roles,
-    truncated: &mut bool,
-) -> Result<HashMap<String, Revision>, Error> {
-    let mut out = HashMap::new();
-    if roles.sources.is_empty() {
-        return Ok(out);
-    }
-    for chunk in named.chunks(CHUNK) {
-        let q = format!(
-            "SELECT ?r ?source ?published WHERE {{ {} {} GRAPH ?g {{ \
-             ?r <{RDF_TYPE}> <{EV}SourceRevision> ; <{EV}graphProtection> ?nonce ; \
-             <{EV}availabilityReceipt> ?op ; <{EV}firstAvailableAt> ?at . ?op <{PROV}endedAtTime> ?at . \
-             OPTIONAL {{ ?r <{PROV}specializationOf> ?source }} \
-             OPTIONAL {{ ?r <{EV}publishedAt> ?published }} }} }} LIMIT {ROWS}",
-            values_iris("r", chunk),
-            protected(&roles.sources),
-        );
-        for row in read(r, &q, truncated)? {
-            if let [Some(Term::NamedNode(n)), source, published] = row.as_slice() {
-                out.entry(n.as_str().to_string()).or_insert(Revision {
-                    source: source.clone(),
-                    published: published.clone(),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The withdrawn claims of `entries` with the time of their withdrawal.
-fn withdrawals(
-    r: &Reader,
-    entries: &[Entry],
-    roles: &Roles,
-    truncated: &mut bool,
-) -> Result<HashMap<String, Option<Term>>, Error> {
-    let mut out: HashMap<String, Option<Term>> = HashMap::new();
-    // a withdrawal is recorded in the graph of its claim
-    let named: Vec<NamedNode> = entries
-        .iter()
-        .filter_map(|e| match &e.record {
-            Term::NamedNode(n) => Some(n.clone()),
-            _ => None,
-        })
-        .collect();
-    for chunk in named.chunks(CHUNK) {
-        let q = format!(
-            "SELECT ?r ?at WHERE {{ {} {} GRAPH ?g {{ \
-             ?w <{EV}withdraws> ?r ; <{RDF_TYPE}> <{EV}Withdrawal> ; <{EV}graphProtection> ?nonce . \
-             OPTIONAL {{ ?w <{PROV}invalidatedAtTime> ?at }} }} }} LIMIT {ROWS}",
-            values_iris("r", chunk),
-            protected(&roles.proposals),
-        );
-        for row in read(r, &q, truncated)? {
-            if let [Some(claim), at] = row.as_slice() {
-                let e = out.entry(claim.to_string()).or_insert_with(|| at.clone());
-                // the first withdrawal ends the claim
-                if let (Some(new), old) = (millis(at.as_ref()), millis(e.as_ref()))
-                    && old.is_none_or(|old| new < old)
-                {
-                    *e = at.clone();
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The C27 validity records named `named`, by interval and graph. An interval whose
-/// visible records are incomplete or conflict is left out, which reads as unknown.
-fn validity(
-    r: &Reader,
-    named: &[NamedNode],
-    roles: &Roles,
-    truncated: &mut bool,
-) -> Result<HashMap<(String, String), ValidityInput>, Error> {
-    let mut out: HashMap<(String, String), Option<ValidityInput>> = HashMap::new();
-    let boundary = |v: &str| {
-        format!(
-            "?{v} <{VT}kind> ?{v}k . OPTIONAL {{ ?{v} <{VT}earliest> ?{v}e }} \
-             OPTIONAL {{ ?{v} <{VT}latest> ?{v}l }} OPTIONAL {{ ?{v} <{VT}precision> ?{v}p }} \
-             OPTIONAL {{ ?{v} <{VT}sourceValue> ?{v}s }}"
-        )
-    };
-    for chunk in named.chunks(CHUNK) {
-        let q = format!(
-            "SELECT ?i ?g ?status ?method ?version ?calendar ?ak ?ae ?al ?ap ?as ?bk ?be ?bl ?bp ?bs WHERE {{ \
-             {} {} GRAPH ?g {{ ?i <{VT}start> ?a ; <{VT}end> ?b ; <{VT}normalization> ?n . \
-             ?n <{VT}status> ?status ; <{VT}method> ?method ; <{VT}methodVersion> ?version ; <{VT}calendar> ?calendar . \
-             {} {} }} }} LIMIT {ROWS}",
-            values_iris("i", chunk),
-            values_iris(
-                "g",
-                &roles
-                    .proposals
-                    .iter()
-                    .map(|(g, _)| iri(g))
-                    .collect::<Vec<_>>()
-            ),
-            boundary("a"),
-            boundary("b"),
-        );
-        for row in read(r, &q, truncated)? {
-            let [
-                Some(Term::NamedNode(i)),
-                Some(Term::NamedNode(g)),
-                Some(Term::NamedNode(status)),
-                Some(Term::NamedNode(method)),
-                Some(Term::Literal(version)),
-                Some(Term::NamedNode(calendar)),
-                bounds @ ..,
-            ] = row.as_slice()
-            else {
-                continue;
-            };
-            let read = || -> Option<ValidityInput> {
-                Some(ValidityInput {
-                    start: boundary_of(bounds.get(..5)?)?,
-                    end: boundary_of(bounds.get(5..10)?)?,
-                    normalization: NormalizationInput {
-                        status: status_of(status.as_str())?,
-                        method: method.clone(),
-                        method_version: version.value().to_string(),
-                        calendar: calendar.clone(),
-                        timezone_policy: None,
-                        tzdb_version: None,
-                        fold_choice: None,
-                    },
-                })
-            };
-            let key = (i.as_str().to_string(), g.as_str().to_string());
-            let new = read();
-            match out.get_mut(&key) {
-                None => {
-                    out.insert(key, new);
-                }
-                Some(old) if *old != new => *old = None,
-                Some(_) => {}
-            }
-        }
-    }
-    Ok(out
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| (k, v)))
-        .collect())
-}
-
-/// A boundary of the columns kind, earliest, latest, precision and source value.
-fn boundary_of(c: &[Option<Term>]) -> Option<BoundaryInput> {
-    let [
-        Some(Term::NamedNode(kind)),
-        earliest,
-        latest,
-        precision,
-        value,
-    ] = c
-    else {
+/// The entry of a claim occurrence, `None` for one that states a vector.
+fn claim_entry(c: RecordedClaim) -> Option<Entry> {
+    let Triple {
+        subject,
+        predicate,
+        object,
+    } = c.proposition;
+    if is_vector(&object) {
         return None;
-    };
-    let value = match value {
-        Some(Term::Literal(l)) => Some(l.value().to_string()),
-        _ => None,
-    };
-    match kind.as_str().strip_prefix(VT)? {
-        "Known" => match (earliest, latest, precision, value) {
-            (
-                Some(Term::Literal(earliest)),
-                Some(Term::Literal(latest)),
-                Some(Term::NamedNode(precision)),
-                Some(source_value),
-            ) => Some(BoundaryInput::Known {
-                earliest: earliest.clone(),
-                latest: latest.clone(),
-                precision: precision.clone(),
-                source_value,
-            }),
-            _ => None,
-        },
-        "Unknown" => Some(BoundaryInput::Unknown {
-            source_value: value,
-        }),
-        "Unbounded" => Some(BoundaryInput::Unbounded {
-            source_value: value,
-        }),
-        _ => None,
     }
-}
-
-fn status_of(iri: &str) -> Option<NormalizationStatus> {
-    use NormalizationStatus::*;
-    let local = iri.strip_prefix(VT)?;
-    [
-        Normalized,
-        Unresolved,
-        UnsupportedCalendar,
-        UnsupportedPrecision,
-        IndeterminateOrder,
-        NonexistentLocalTime,
-    ]
-    .into_iter()
-    .find(|s| s.local() == local)
+    let (source, published, by, validity) = match c.source {
+        Some(s) => (s.source, s.published, s.by, s.validity),
+        None => (None, None, None, None),
+    };
+    Some(Entry {
+        claim: true,
+        record: c.claim.into(),
+        s: subject.into(),
+        p: predicate,
+        o: object,
+        graph: c.graph,
+        recorded: c.recorded.map(Term::Literal),
+        state: if c.withdrawn.is_some() {
+            "withdrawn"
+        } else {
+            "claimed"
+        },
+        ended: c.withdrawn.flatten().map(Term::Literal),
+        review: None,
+        replaced_by: Vec::new(),
+        source: source.map(Term::NamedNode),
+        by: by.map(Term::NamedNode),
+        published: published.map(Term::Literal),
+        // as the proposal writes them
+        kind: Some(match c.kind {
+            ClaimKind::Reported => "reported",
+            ClaimKind::Observation => "observation",
+            ClaimKind::Hypothesis => "hypothesis",
+            ClaimKind::Preference => "preference",
+        }),
+        polarity: Some(match c.polarity {
+            Polarity::Positive => "positive",
+            Polarity::Negative => "negative",
+            Polarity::Uncertain => "uncertain",
+        }),
+        validity,
+        verdict: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Dataset;
     use crate::agent_memory::Operation;
-    use crate::task::Control;
 
     const SEED: &str = r#"
         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -1035,6 +857,128 @@ mod tests {
             ids(json!({"entity": "urn:ana", "branch": "scratch"})),
             ["<urn:r1>", "<urn:r3>", "<urn:r2>"]
         );
+    }
+
+    /// Every matching record is ranked, so the newest one is kept however many older ones
+    /// the store reads before it.
+    #[test]
+    fn the_newest_facts_are_kept_whatever_the_number_of_records() {
+        let ds = seeded();
+        let mut data = String::new();
+        for i in 0..6000 {
+            // the record read first and the one read last are both newer than the rest
+            let year = if i == 0 || i == 5999 { 2040 } else { 2030 };
+            data.push_str(&format!(
+                "<urn:many:{i:04}> <{RDF_REIFIES}> <<( <urn:ana> <urn:n> {i} )>> ; \
+                 <{PROV}generatedAtTime> \"{year}-01-01T00:{:02}:{:02}Z\"^^<{XSD_DATE_TIME}> .\n",
+                i / 60 % 60,
+                i % 60,
+            ));
+        }
+        ds.update(&format!("INSERT DATA {{ GRAPH <urn:s3> {{ {data} }} }}"))
+            .unwrap();
+        for order in ["recorded", "valid"] {
+            let out = run(
+                &ds,
+                json!({"entity": "urn:ana", "limit": 3, "order": order}),
+            )
+            .unwrap();
+            assert_eq!(
+                records(&out),
+                [
+                    ("<urn:many:3599>", "unasserted"),
+                    ("<urn:many:0000>", "unasserted"),
+                    ("<urn:many:5999>", "unasserted"),
+                ],
+                "{out:#}"
+            );
+            assert_eq!(out["truncated"], true);
+        }
+        let live = run(
+            &ds,
+            json!({"entity": "urn:ana", "limit": 3, "includeSuperseded": false}),
+        )
+        .unwrap();
+        assert_eq!(
+            records(&live),
+            [("<urn:r2>", "asserted"), ("<urn:r4>", "asserted")]
+        );
+        assert_eq!(live["truncated"], false);
+    }
+
+    #[test]
+    fn repeated_and_unusable_values_of_a_record_make_one_entry() {
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "INSERT DATA {{ GRAPH <urn:s> {{ \
+             <urn:r1> <{RDF_REIFIES}> <<( <urn:ana> <urn:p> <urn:ana> )>> ; \
+                <{PROV}generatedAtTime> \"2026-01-01T00:00:00Z\"^^<{XSD_DATE_TIME}>, \
+                    \"2026-02-01T00:00:00Z\"^^<{XSD_DATE_TIME}> ; \
+                <{PROV}wasDerivedFrom> <urn:doc:2>, <urn:doc:1> . \
+             <urn:r2> <{RDF_REIFIES}> <<( <urn:ana> <urn:p> 1 )>> ; \
+                <{PROV}generatedAtTime> \"2030-01-01T00:00:00\"^^<{XSD_DATE_TIME}> . \
+             <urn:r3> <{RDF_REIFIES}> <<( <urn:ana> <urn:p> 2 )>> . \
+             <urn:r4> <{RDF_REIFIES}> <<( <urn:ana> <urn:p> \"[1]\"^^<{}> )>> ; \
+                <{PROV}generatedAtTime> \"2030-01-01T00:00:00Z\"^^<{XSD_DATE_TIME}> }} }}",
+            crate::vector::DATATYPE,
+        ))
+        .unwrap();
+        let out = run(&ds, json!({"entity": "urn:ana"})).unwrap();
+        // a time without a timezone is shown, and it ranks as no time
+        assert_eq!(
+            records(&out),
+            [("<urn:r2>", "unasserted"), ("<urn:r1>", "unasserted")],
+            "{out:#}"
+        );
+        let entries = out["entries"].as_array().unwrap();
+        assert!(entries[0]["recordedAt"].is_string(), "{out:#}");
+        assert_eq!(entries[1]["recordedAt"], "2026-02-01T00:00:00Z");
+        assert_eq!(entries[1]["source"], "<urn:doc:1>");
+    }
+
+    #[test]
+    fn a_buffer_keeps_the_newest_whatever_order_they_come_in() {
+        let entry = |i: i64| Entry {
+            claim: true,
+            record: iri(&format!("urn:c:{i}")).into(),
+            s: iri("urn:s").into(),
+            p: iri("urn:p"),
+            o: iri("urn:o").into(),
+            graph: iri("urn:g"),
+            recorded: Some(
+                Literal::new_typed_literal(
+                    format!("2026-01-01T00:00:{:02}Z", i % 60),
+                    iri(XSD_DATE_TIME),
+                )
+                .into(),
+            ),
+            ended: None,
+            state: "claimed",
+            review: None,
+            replaced_by: Vec::new(),
+            source: None,
+            by: None,
+            published: None,
+            kind: None,
+            polarity: None,
+            validity: None,
+            verdict: None,
+        };
+        for step in [1, 7, 59] {
+            let mut newest = Newest::new(2, Order::Recorded);
+            for i in 0..60 {
+                newest.push(entry(i * step % 60)).unwrap();
+                assert!(newest.kept.len() < 4);
+            }
+            let (kept, cut) = newest.finish();
+            let kept: Vec<String> = kept.iter().map(|e| e.record.to_string()).collect();
+            assert_eq!(kept, ["<urn:c:58>", "<urn:c:59>"], "{step}");
+            assert!(cut);
+        }
+        let mut large = Newest::new(2, Order::Recorded);
+        let mut e = entry(1);
+        e.o = Literal::new_simple_literal("a".repeat(KEPT_BYTES + 1)).into();
+        assert!(matches!(large.push(e), Err(Error::BudgetExceeded(_))));
     }
 
     #[test]
