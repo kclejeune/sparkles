@@ -411,6 +411,18 @@ fn objects_of_a_predicate_are_not_counted_as_nesting() {
     // a path elsewhere does not make later objects count
     let q = |k| format!("ASK {{ ?s <urn:p>* 1 ; <urn:q> 1{} }}", rep(", 1", k));
     assert_eq!(measure(&q(5000)), measure(&q(1)));
+    // the sign of a number is not the `+` of a path, after a variable or in a list
+    for list in ["?p +1, 2", "?p +1, +2", "<urn:q> 1, +2", "?p -1, -2"] {
+        let q = |k| format!("ASK {{ ?s {list}{} }}", rep(", +3, 4", k));
+        assert_eq!(measure(&q(5000)), measure(&q(0)), "{list}");
+        assert!(measure(&q(5000)).depth < 10, "{list}");
+        spargebra::SparqlParser::new()
+            .parse_query(&q(1000))
+            .unwrap_or_else(|e| panic!("{list}: {e}"));
+    }
+    // but it is after an IRI, where the longest match reads a path
+    let q = |k| format!("ASK {{ ?s <urn:p> +1{} }}", rep(", 2", k));
+    assert!(measure(&q(5000)).depth > MAX_DEPTH);
     // nor do operators in a filter or in the data of an update
     let q = |k| {
         format!(

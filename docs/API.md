@@ -12646,10 +12646,14 @@ planner builds. The limits are fixed:
   and N3. A JSON-LD document nests at most 256 arrays and objects, and an RDF/XML
   document at most 1024 elements. Blank nodes (`[ … ]`) and collections (`( … )`) have no
   limit. The error names the limit that was passed.
-* A ShEx schema in ShExC or ShExR nests at most 128 shape expressions and parenthesized
-  triple expressions. The ShExC error reads `schema expressions nested deeper than 128
-  levels`, with the line and column. A ShExJ schema nests at most 128 JSON arrays and
-  objects.
+* A ShExC schema nests at most 128 levels, where each shape expression and each
+  parenthesized triple expression is a level. The error reads `schema expressions nested
+  deeper than 128 levels`, with the line and column.
+* A ShExR schema nests at most 128 levels too, but every shape expression node and every
+  triple expression node on the way counts, a triple constraint included. A nested schema
+  therefore reaches the limit at fewer shapes than in ShExC. The error reads `schema
+  expression nesting exceeds 128`.
+* A ShExJ schema nests at most 128 JSON arrays and objects.
 * An update cannot store a triple term nested deeper than 256 levels. Without this check,
   an update such as `INSERT { ?s ?p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }`, run again and
   again, would add a level each time.

@@ -100,6 +100,7 @@ enum Place {
     Path,
     /// after an element of a predicate, which may go on
     Predicate,
+    /// after the predicate, which a variable ends at once: a `+` here is a sign
     Object,
 }
 
@@ -266,6 +267,11 @@ impl<'a> Scanner<'a> {
             // in an expression an operator (a sign too: `?a -1` is a subtraction); in a
             // triple a step or modifier of a property path
             b'/' => self.step()?,
+            b'+' if self.triples().is_some_and(|top| top.place == Place::Object) => {
+                // the sign of a number
+                self.i += 1;
+                self.operand();
+            }
             b'+' | b'*' => {
                 self.path_operator(Place::Predicate);
                 self.operator(1, true, true)?;
@@ -279,7 +285,7 @@ impl<'a> Scanner<'a> {
                 // a variable between VALUES and its `{`
                 let values_at = self.values_at;
                 self.operand();
-                self.term();
+                self.variable();
                 self.values_at = values_at;
             }
             // the `?` modifier of a property path
@@ -425,6 +431,14 @@ impl<'a> Scanner<'a> {
                 Place::Predicate => Place::Object,
                 place => place,
             };
+        }
+    }
+
+    /// A variable. As a predicate it is all of it, since a path has none.
+    fn variable(&mut self) {
+        match self.triples() {
+            Some(top) if top.place == Place::Path && !top.in_path => top.place = Place::Object,
+            _ => self.term(),
         }
     }
 

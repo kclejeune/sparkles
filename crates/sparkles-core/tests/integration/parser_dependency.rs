@@ -115,6 +115,30 @@ fn displayed_expressions_parse_back_to_the_same_algebra() {
     }
 }
 
+/// SPARQL 1.1 takes only a `PrimaryExpression` after `!` and a sign, so an endpoint may
+/// refuse `!-?a` and `!!?a`, which this parser reads.
+#[test]
+fn displayed_unary_operands_follow_the_sparql_1_1_grammar() {
+    for (expression, written) in [
+        ("!(-?a)", "!(-?a)"),
+        ("!-?a", "!(-?a)"),
+        ("!(!?a)", "!(!?a)"),
+        ("!!?a", "!(!?a)"),
+        ("-(!?a)", "-(!?a)"),
+        ("-(-?a)", "-(-?a)"),
+        ("!?a", "!?a"),
+        ("!BOUND(?a)", "!BOUND(?a)"),
+        ("!(?a + ?b)", "!(?a + ?b)"),
+        ("!(?a = ?b)", "!(?a = ?b)"),
+    ] {
+        let (_, text) = reformatted(expression);
+        assert!(
+            text.contains(&format!("FILTER({written})")),
+            "{expression}: {text}"
+        );
+    }
+}
+
 /// A remote endpoint may refuse deep brackets, as Sparkles does, so a chain that needs no
 /// parentheses gets none.
 #[test]

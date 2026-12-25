@@ -365,7 +365,8 @@ impl fmt::Display for Expression {
             Self::UnaryMinus(e) => write!(f, "-{}", Operand(e, PRIMARY)),
             Self::Not(e) => match e.as_ref() {
                 Self::Exists(p) => write!(f, "NOT EXISTS {{ {p} }}"),
-                e => write!(f, "!{}", Operand(e, UNARY)),
+                // SPARQL 1.1 takes a PrimaryExpression here, and only 1.2 takes `!!?a`
+                e => write!(f, "!{}", Operand(e, PRIMARY)),
             },
             Self::FunctionCall(function, parameters) => {
                 write!(f, "{function}")?;
