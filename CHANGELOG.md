@@ -364,6 +364,16 @@
 - The MCP read tools check the caller's `query` endpoint grant before they resolve
   `atCommit`, `at` or a cursor, so a refused caller learns nothing about past states.
 
+### Incremental OWL 2 EL classification
+
+- Editing an axiom with `ObjectHasSelf` in an OWL 2 EL ontology keeps the classes that the
+  change cannot reach instead of saturating every class again.
+- Adding or removing assertions over a property with a range updates the kept index in
+  place.
+- Removing axioms below a common superclass updates the kept taxonomy when few classes
+  change their superclasses, however many classes the edit saturates again. The list of
+  those classes takes four bytes for each class during the edit.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

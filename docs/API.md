@@ -2934,8 +2934,9 @@ so that it saturates again only the classes those axioms can reach, and
 `stats.incremental` says so. An eligible edit that only adds OWL 2 EL axioms, including additions
 to the property hierarchy, chains, reflexivity and ranges, keeps every saturated class and
 continues the saturation from the new rules alone. A removal from the property hierarchy,
-chains, reflexivity or ranges, an added self restriction, or a change to an axiom with a data property or datatype,
-saturates everything again. The
+chains, reflexivity or ranges, or a change to an axiom with a data property or datatype,
+saturates everything again. A change to a self restriction does so only for an ontology
+with axioms outside OWL 2 EL. The
 kept state costs memory for the time the dataset is open, about 115 MB estimated and
 190 MB resident for GO, and it is dropped after a run whose estimate passes one gigabyte,
 evicting least-recently-used slots across the four slots when their combined retained

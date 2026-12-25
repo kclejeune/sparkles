@@ -1325,9 +1325,7 @@ gives those it no longer meets, which the run passes to the invalidation with th
 expressions. That read polls and admits what it allocates as the rest of the patch does.
 An assertion over a role with a range, and an `ObjectHasValue` class assertion over one,
 gives an existential restriction the individual as its successor and tells the individual
-the range, which the counts do not follow, so the build hands the last index back and the
-run compares the two indexes. So does an edit that names an individual over an index with
-negative self restrictions when the first individual comes or the last one goes. A base
+the range. The counts follow those inclusions as well, as described below. A base
 whose met individuals differ from those its axioms name keeps its state for class edits and
 normalizes every axiom for an edit that names an individual. Edits that name anonymous
 individuals, keys, data properties, datatypes or top and bottom properties normalize every
@@ -1342,7 +1340,7 @@ leaves assertions out in the same way, which a run whose scan the budget refuses
 
 Tests run fixed and seeded randomized sequences of assertion edits beside the base with
 keys and data at one and four threads, the first individual coming and the last one going,
-the handbacks over a ranged role and beside negative self restrictions, and edits beside
+assertions over a ranged role and beside negative self restrictions, and edits beside
 lone anonymous assertions, including edits of those assertions, which normalize every
 axiom. Each kept run is compared with a fresh run on its taxonomy, its consistency and
 the satisfiability and instances of every class, and with the oracle's normalization and
@@ -1362,6 +1360,61 @@ without assertions measured 0.67 to 0.89 of the base's time with one thread and 
 0.98 with four, and a fresh run 0.72 to 0.96 and 0.98 to 1.09. These are approximate Boat
 timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
 1365.
+
+An edit of a self restriction keeps the contexts of an OWL 2 EL run (item 1259). A negative
+`ObjectHasSelf(s)` gives its subsumer to every context with a loop by a subrole of `s`,
+whether the loop comes from a self restriction, a reflexive role, a chain or a link to an
+individual, and such a context may hold no expression that the edit changes. The
+invalidation therefore takes the roles whose negative self restriction came or went, marks
+their subroles, and clears each context that has a loop by a marked role, along with the
+contexts that link to it. An index with both negative self restrictions and individuals also
+passes links to individuals between contexts to close their loops. The contexts of an index
+without one of the two hold none of those links, so the edit that brings the first self
+restriction beside individuals, or the first individual beside self restrictions, also
+clears every context with a link to a context that stands for an individual. An edit that
+takes the last of either away needs no such step. Cached conditional worlds record no
+loops, so either case drops all of them. The marks take one bit for each role, which the run
+admits with the rest of the invalidation's scratch. Runs with the Horn rules or Tier D
+still start again after a change to a self restriction.
+
+The index patch covers the same edits. It registers and drops negative self restrictions as
+their counts pass between zero and one, moves the bottom class of a positive self
+restriction over an empty role, and gives the run the roles that changed. It also counts the
+inclusions that tell an individual a restriction of another individual over a role with a
+range. Once every count of an edit is final, it gives each such restriction the individual
+as its successor while an assertion tells it, and the individual in the range while only
+class axioms do, which is what a build does. An assertion over a ranged role and the first
+or last individual beside self restrictions therefore no longer hand the index back. A self
+restriction over a role that the last index does not know builds the index, and the run
+compares the two.
+
+A removal clears every context that may depend on it, and most of those contexts derive what
+they held before. The taxonomy patch had counted all of the cleared classes against its
+bound, which is the larger of 4,096 and an eighth of the classes, so a removal below a
+common superclass built the whole taxonomy again. It now compares each cleared class's
+superclasses with those that the kept taxonomy gives it and counts only the classes that
+differ. The rows of the plain EL rules are closed, so a class whose row is unchanged keeps
+its node and its direct superclasses unless one of its equivalents or direct superclasses
+changed, and the patch already recomputes the former nodes and direct subclasses of the
+classes that did. Runs with conditional worlds count every cleared class as before. The
+comparison runs on the run's threads, polls for cancellation, and stops once more classes
+have changed than the bound allows. It admits two four-byte entries for each taxonomy node
+and thread, and a budget that refuses them leaves the cleared classes as they are. The list
+of cleared classes now has room for every class, at four bytes each, while the run lasts.
+
+Tests in `retained_norm_tests.rs` compare each patched index with a counted build, the
+changes it gives with a comparison of the two indexes, and each kept run's taxonomy and
+instances with a fresh run, at one and four threads. Their sequences add and remove self
+restrictions on both sides over subroles, a chain and reflexive, empty and ranged roles,
+bring and remove the first and last individual and self restriction in either order, and mix
+assertions over ranged roles with class axioms over the same restrictions. A seeded sequence
+mixes self restrictions, assertions, class axioms and batches that remove every individual,
+every self restriction or half of the axioms. Another test checks that an edit of one self
+restriction clears the three contexts it reaches and keeps the rest. Two tests in
+`incremental_maint_tests.rs` cover the taxonomy. One removes a redundant axiom that 4,296
+classes derived through, which reuses the cached taxonomy, and the other compares random
+removal and addition batches with a fresh taxonomy. These changes have no timings, and items
+1259 and 1365 keep their confirmation on a quiet Intel host.
 
 ### Kept classification with assertions (item 590)
 
@@ -4981,20 +5034,18 @@ restriction addition, a chain
 that breaks the range restriction, a new index that lacks a rule of the last one, or a
 seeding that the memory budget refuses takes the invalidation above or starts the run
 again. Outside differential saturation, a change to the property hierarchy, chains,
-reflexivity or ranges saturates everything again, and so does a change to an axiom
-with an individual, a data property, a datatype, a key or a self restriction.
-So does any change after a run that marked the real contexts, which
-merges, worlds, keys and the facts of universal roles tie together in ways the
-invalidation does not follow, and a
-run after a run that stopped before its saturation ended. A run that stops later keeps
+reflexivity or ranges saturates everything again, and so does a run after a run that
+stopped before its saturation ended. Edits of individuals, keys, data and self restrictions
+compare or patch the index and follow the dependencies that the last run recorded
+(items 664, 1259 and 1365). A run that stops later keeps
 its saturated contexts. Property tests check that an incremental run after random
 additions and removals gives the taxonomy of a full run.
 
-A self restriction starts the run again because a context can have a loop by a role
-without holding the self restriction whose subsumer the loop gives. A loop also comes
-from a self restriction on a subrole, a reflexive role or a chain, so the invalidation
-cannot find the contexts that a changed self restriction reaches by the expressions they
-hold. Until item 1258, an added `ObjectHasSelf(s) ⊑ C` beside `r ⊑ s` and
+A context can have a loop by a role without holding the self restriction whose subsumer
+the loop gives. A loop also comes from a self restriction on a subrole, a reflexive role or
+a chain, so the invalidation cannot find the contexts that a changed self restriction
+reaches by the expressions they hold. It looks for the loops themselves after a run by the
+EL rules, and a run with the Horn rules or Tier D starts again. Until item 1258, an added `ObjectHasSelf(s) ⊑ C` beside `r ⊑ s` and
 `owl:Thing ⊑ ObjectHasSelf(r)` cleared no context and left out `owl:Thing ⊑ C`.
 
 This reuse applies to eligible EL edits. Normalization with Horn or disjunctive axioms
@@ -13216,7 +13267,8 @@ against the initial cold result.
 
 A kept OWL 2 EL run whose edit the normalized axioms cover patches them and its index in
 place (items 1254 and 1365). It patches the taxonomy of the last run for the classes whose
-subsumers changed and their former direct children, and it keeps and patches the coverage
+subsumers changed and their former direct children, leaving out the cleared classes that
+derived the same subsumers again, and it keeps and patches the coverage
 of a run that leaves axioms out (item 955). Kept Horn and disjunctive runs still normalize
 every axiom and build their index and taxonomy again, so their edits save the saturation
 of the kept contexts and not those steps. The memory tradeoff is the last index beside the
@@ -13489,9 +13541,9 @@ Isolate the following costs so an improvement in one path cannot hide a
 regression in another.
 
 - **Edit coverage.** Add and remove keys, data properties, datatypes and anonymous
-  individuals. Count the successor contributed by a range on an asserted role.
-  With a negative self restriction, test the first individual added and the
-  last one removed.
+  individuals. Time edits of self restrictions, assertions over a role with a range and
+  removals below a common superclass against the revision before items 1259 and 1365
+  covered them.
 - **Dependency tracking.** Invalidate only affected contexts. Check the resulting
   set against a full scan. Skip flattening when the patch reads no flattened
   inclusions. Reuse profile and rewrite decisions only while the edited axioms
