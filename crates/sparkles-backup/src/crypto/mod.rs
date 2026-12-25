@@ -28,13 +28,13 @@ pub use slots::{
 pub fn prepare_key_memory_for_process() -> crate::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let limits = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
+        use rustix::process::{Resource, Rlimit, setrlimit};
+        // This explicit host API deliberately lowers both limits and never raises them.
+        let limits = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
         };
-        // SAFETY: setrlimit reads a valid limit structure. This explicit host API
-        // deliberately lowers both limits and never attempts to raise them.
-        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limits) } != 0 {
+        if setrlimit(Resource::Core, limits).is_err() {
             return Err(crate::BackupError::new(
                 crate::Code::InvalidConfig,
                 "cannot disable macOS process core dumps for repository keys",
@@ -91,19 +91,10 @@ mod worker_tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn process_preparation_preserves_per_mapping_platform_core_policy() {
-        fn limits() -> libc::rlimit {
-            let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-            // SAFETY: getrlimit initializes the structure on success.
-            let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) };
-            assert_eq!(rc, 0);
-            // SAFETY: `getrlimit` returned 0 above, initializing `limits`.
-            unsafe { limits.assume_init() }
-        }
-        let before = limits();
+        use rustix::process::{Resource, getrlimit};
+        let before = getrlimit(Resource::Core);
         super::prepare_key_memory_for_process().unwrap();
-        let after = limits();
-        assert_eq!(before.rlim_cur, after.rlim_cur);
-        assert_eq!(before.rlim_max, after.rlim_max);
+        assert_eq!(before, getrlimit(Resource::Core));
     }
 
     #[tokio::test]

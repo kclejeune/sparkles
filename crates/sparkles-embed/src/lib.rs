@@ -721,19 +721,12 @@ pub unsafe fn confine_candle_threads() {
 #[cfg(target_os = "linux")]
 fn allowed_cpus() -> Option<String> {
     let limit = std::thread::available_parallelism().ok()?.get();
-    // SAFETY: the set is a plain bit array that sched_getaffinity fills for this process,
-    // and CPU_ISSET reads it within its size
-    let cpus: Vec<String> = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-            return None;
-        }
-        (0..libc::CPU_SETSIZE as usize)
-            .filter(|&c| libc::CPU_ISSET(c, &set))
-            .take(limit)
-            .map(|c| c.to_string())
-            .collect()
-    };
+    let set = rustix::thread::sched_getaffinity(None).ok()?;
+    let cpus: Vec<String> = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|&c| set.is_set(c))
+        .take(limit)
+        .map(|c| c.to_string())
+        .collect();
     (!cpus.is_empty()).then(|| cpus.join(","))
 }
 
@@ -742,56 +735,41 @@ fn allowed_cpus() -> Option<String> {
 fn lower_priority(n: i32) {
     #[cfg(target_os = "linux")]
     if n > 0 {
-        let tid = linux_thread_id();
-        // SAFETY: errno_location returns this thread's valid errno cell, and the
-        // priority functions receive only scalar arguments, without user pointers.
-        unsafe {
-            *libc::__errno_location() = 0;
-            let cur = libc::getpriority(libc::PRIO_PROCESS, tid);
-            let _ = libc::setpriority(libc::PRIO_PROCESS, tid, (cur + n).min(19));
+        use rustix::process::{getpriority_process, setpriority_process};
+        let tid = Some(rustix::thread::gettid());
+        if let Ok(cur) = getpriority_process(tid) {
+            let _ = setpriority_process(tid, (cur + n).min(19));
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = n;
 }
 
-/// The calling Linux task's ID, including on glibc before its 2.30 gettid wrapper.
-#[cfg(target_os = "linux")]
-fn linux_thread_id() -> libc::id_t {
-    // SAFETY: Linux gettid takes no arguments or user pointers. libc supplies the
-    // architecture-specific syscall number and the syscall function's C ABI.
-    unsafe { libc::syscall(libc::SYS_gettid) as libc::id_t }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod priority_tests {
-    use super::{linux_thread_id, lower_priority};
+    use super::lower_priority;
+    use rustix::process::{Pid, getpid, getpriority_process};
+    use rustix::thread::gettid;
 
-    fn nice(tid: libc::id_t) -> i32 {
-        // SAFETY: errno_location returns this thread's valid errno cell, and
-        // getpriority accepts scalar arguments. Zero denotes the calling task.
-        unsafe {
-            *libc::__errno_location() = 0;
-            let value = libc::getpriority(libc::PRIO_PROCESS, tid);
-            assert_eq!(*libc::__errno_location(), 0, "getpriority failed");
-            value
-        }
+    /// The nice value of a task, or of the calling one for `None`.
+    fn nice(tid: Option<Pid>) -> i32 {
+        getpriority_process(tid).expect("getpriority failed")
     }
 
     #[test]
     fn linux_thread_id_matches_kernel_task_identity() {
         std::thread::spawn(|| {
-            let tid = linux_thread_id();
+            let tid = gettid();
             let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-            let kernel_tid: libc::id_t = status
+            let kernel_tid: i32 = status
                 .lines()
                 .find_map(|line| line.strip_prefix("Pid:"))
                 .unwrap()
                 .trim()
                 .parse()
                 .unwrap();
-            assert_eq!(tid, kernel_tid);
-            assert_ne!(tid, std::process::id() as libc::id_t);
+            assert_eq!(tid.as_raw_pid(), kernel_tid);
+            assert_ne!(tid, getpid());
         })
         .join()
         .unwrap();
@@ -799,19 +777,19 @@ mod priority_tests {
 
     #[test]
     fn lowering_priority_changes_only_the_calling_worker() {
-        let caller_tid = linux_thread_id();
+        let caller_tid = Some(gettid());
         let caller_nice = nice(caller_tid);
-        let leader_tid = std::process::id() as libc::id_t;
+        let leader_tid = Some(getpid());
         let leader_nice = nice(leader_tid);
         std::thread::spawn(|| {
-            let tid = linux_thread_id();
+            let tid = Some(gettid());
             let before = nice(tid);
             lower_priority(0);
             assert_eq!(nice(tid), before);
             lower_priority(1);
             let expected = (before + 1).min(19);
             assert_eq!(nice(tid), expected);
-            assert_eq!(nice(0), expected);
+            assert_eq!(nice(None), expected);
         })
         .join()
         .unwrap();

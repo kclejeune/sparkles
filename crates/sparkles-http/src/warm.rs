@@ -184,8 +184,7 @@ mod tests {
     fn the_test_binary_maps_its_own_code() {
         // whether this kernel knows MADV_POPULATE_READ, asked of one page of this
         // function's own code
-        // SAFETY: sysconf only reads a system setting
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let page = rustix::param::page_size();
         let here = the_test_binary_maps_its_own_code as fn() as usize & !(page - 1);
         // SAFETY: the page holds this function's code, and populating it changes no memory
         let supported = unsafe {

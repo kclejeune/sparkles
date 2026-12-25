@@ -242,18 +242,10 @@ fn holder(server: &str) -> LockHolder {
 
 #[cfg(unix)]
 fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is valid for writes of its length; gethostname NUL-terminates the
-    // name when it fits and returns 0
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..end])
-            && !s.is_empty()
-        {
-            return s.to_string();
-        }
+    match rustix::system::uname().nodename().to_str() {
+        Ok(name) if !name.is_empty() => name.to_string(),
+        _ => "unknown".into(),
     }
-    "unknown".into()
 }
 
 #[cfg(not(unix))]
