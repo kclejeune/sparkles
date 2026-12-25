@@ -41,6 +41,10 @@ argon2 = { workspace = true, optional = true, features = ["zeroize"] }
 libc.workspace = true
 rustix.workspace = true
 
+# whether the file of a held lease is being deleted
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # The retained-snapshot restore test enables and disables a live text index.
 sparkles-core = { workspace = true, features = ["text"] }

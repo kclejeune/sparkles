@@ -550,6 +550,10 @@ async fn refresh_lock(
             _ => break,
         }
     }
+    // Close the lease before reporting it lost. On Windows this handle can keep the name of
+    // a deleted lease in place.
+    #[cfg(feature = "fs")]
+    drop(file);
     *renewed.lock().unwrap() = None;
 }
 
@@ -584,7 +588,9 @@ impl FileLease {
     /// sets times only through such a handle, and a directory listing, which acquirers
     /// judge the lease by, may show the new time only once the handle is closed. The name
     /// is opened without creating it, and a file other than the validated one is left
-    /// alone, so a lease that was removed or replaced is reported as lost.
+    /// alone, so a lease that was removed or replaced is reported as lost. Where a deleted
+    /// file keeps its name until its last handle closes, `file` would keep it there and
+    /// every opening would be refused, so a refused opening asks `file` about a deletion.
     fn touch_by_name(&self, before_open: impl FnOnce()) -> object_store::Result<()> {
         before_open();
         let lost = |source: std::io::Error| object_store::Error::NotFound {
@@ -597,6 +603,7 @@ impl FileLease {
             .open(&self.path)
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => lost(e),
+                _ if delete_pending(self.file.as_file()) => lost(e),
                 _ => lease_error(e),
             })?;
         let current = same_file::Handle::from_file(file).map_err(lease_error)?;
@@ -608,6 +615,35 @@ impl FileLease {
             .set_modified(SystemTime::now())
             .map_err(lease_error)
     }
+}
+
+/// Whether the open `file` is deleted once its last handle closes. A failed query counts as
+/// no deletion, so the caller keeps its own error.
+#[cfg(all(feature = "fs", windows))]
+fn delete_pending(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle stays open during the call, and the class FileStandardInfo writes
+    // exactly the FILE_STANDARD_INFO passed here.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    ok != 0 && info.DeletePending
+}
+
+/// Elsewhere a deleted file loses its name at once, and opening it finds nothing.
+#[cfg(all(feature = "fs", not(windows)))]
+fn delete_pending(_: &std::fs::File) -> bool {
+    false
 }
 
 #[cfg(feature = "fs")]

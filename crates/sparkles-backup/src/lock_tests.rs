@@ -288,6 +288,63 @@ fn a_renewal_by_name_touches_only_the_validated_file() {
     assert!(!path.exists());
 }
 
+/// Without POSIX deletion, as on FAT volumes and some network shares, Windows keeps the name
+/// of a deleted file until its last handle closes and refuses to open it until then.
+#[cfg(all(feature = "fs", windows))]
+#[test]
+fn a_renewal_by_name_reports_a_pending_deletion_as_lost() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lease");
+    std::fs::write(&path, b"lease").unwrap();
+    let lease = FileLease::new(std::fs::File::open(&path).unwrap(), path.clone()).unwrap();
+
+    // a refused opening alone is not a loss
+    let set_readonly = |readonly| {
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(readonly);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    };
+    set_readonly(true);
+    let refused = lease.touch_by_name(|| {});
+    set_readonly(false);
+    assert!(matches!(refused, Err(object_store::Error::Generic { .. })));
+    lease.touch_by_name(|| {}).unwrap();
+
+    // `remove_file` deletes with POSIX semantics where it can, so ask for the other kind
+    let deleted = std::fs::File::options()
+        .access_mode(DELETE)
+        .open(&path)
+        .unwrap();
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open, and the class FileDispositionInfo reads exactly the
+    // FILE_DISPOSITION_INFO passed here.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            deleted.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    drop(deleted);
+    assert_eq!(
+        std::fs::File::open(&path).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(matches!(
+        lease.touch_by_name(|| {}),
+        Err(object_store::Error::NotFound { .. })
+    ));
+    drop(lease);
+    assert!(!path.exists());
+}
+
 /// Acquirers judge a lease by the times in a directory listing, so a renewal has to show
 /// there while its holder still has the lease.
 #[cfg(feature = "fs")]
@@ -382,6 +439,8 @@ async fn filesystem_renewal_touches_only_the_original_inode() {
         })
         .await
         .expect("the removed lease was not reported as lost");
+        // the last handle, which can keep the name of the deleted file in place
+        drop(file);
     } else {
         let unlinked = file.metadata().unwrap().modified().unwrap();
         wait_for_renewal(&guard, LeaseClock::now()).await;
