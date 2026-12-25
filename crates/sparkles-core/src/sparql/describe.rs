@@ -394,25 +394,38 @@ fn call_handler(
         })
     };
     // Cancellation and the deadline win over what the callback made of them.
-    ctx.check()?;
-    let caught = ctx
-        .extension_failure
-        .as_ref()
-        .and_then(|failure| failure.lock().clone());
-    match caught {
-        Some(failure) => Err(failure.engine()),
+    let failed = ctx.check().err().or_else(|| {
+        let failure = ctx.extension_failure.as_ref()?.lock().clone();
+        failure.map(|failure| failure.engine())
+    });
+    match failed {
+        Some(failure) => {
+            if let Ok(query) = result {
+                discard(query);
+            }
+            Err(failure)
+        }
         None => result,
+    }
+}
+
+/// Drop a query that a handler returned. It may nest deeper than a recursive drop can go
+/// on the caller's stack.
+fn discard(query: Arc<spargebra::Query>) {
+    if let Some(query) = Arc::into_inner(query) {
+        super::depth::discard_query(query);
     }
 }
 
 /// The last query a handler returned, checked and charged. A handler that returns one
 /// shared query for every resource pays for this once.
 struct Prepared<'a> {
-    query: Arc<spargebra::Query>,
+    /// It is present until the drop, which takes it.
+    query: Option<Arc<spargebra::Query>>,
     depth: usize,
     /// The bytes of the algebra, which bound those of the variable names in it.
     bytes: u64,
-    _charge: Charge<'a>,
+    charge: Charge<'a>,
 }
 
 impl<'a> Prepared<'a> {
@@ -420,30 +433,43 @@ impl<'a> Prepared<'a> {
         let depth = match validate_in(ctx, &query) {
             Ok(depth) => depth,
             Err(e) => {
-                // A refused query may nest deeper than a recursive drop can go.
-                if let Some(query) = Arc::into_inner(query) {
-                    super::depth::discard_query(query);
-                }
+                discard(query);
                 return Err(e);
             }
+        };
+        // A refusal below drops this, which frees the query without recursion.
+        let mut prepared = Self {
+            query: Some(query),
+            depth,
+            bytes: 0,
+            charge: ctx.charge(0)?,
         };
         let mut layout = super::checked_layout::Layout::unchecked(false);
         layout.slots::<spargebra::Query>(1)?;
         if let spargebra::Query::Construct {
             template, pattern, ..
-        } = query.as_ref()
+        } = prepared.query().as_ref()
         {
             super::depth::with_stack(depth, || {
                 layout.triples(template)?;
                 layout.syntax(super::walk::Algebra::Pattern(pattern))
             })?;
         }
-        Ok(Self {
-            depth,
-            bytes: layout.bytes(),
-            _charge: ctx.charge(layout.bytes())?,
-            query,
-        })
+        prepared.bytes = layout.bytes();
+        prepared.charge.resize(prepared.bytes)?;
+        Ok(prepared)
+    }
+
+    fn query(&self) -> &Arc<spargebra::Query> {
+        self.query.as_ref().expect("the query lives until the drop")
+    }
+}
+
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        if let Some(query) = self.query.take() {
+            discard(query);
+        }
     }
 }
 
@@ -995,7 +1021,7 @@ impl Describer<'_> {
             };
             if prepared
                 .as_ref()
-                .is_none_or(|p| !Arc::ptr_eq(&p.query, &query))
+                .is_none_or(|p| !Arc::ptr_eq(p.query(), &query))
             {
                 // Release the previous query's charge before admitting the next.
                 drop(prepared);
@@ -1004,7 +1030,7 @@ impl Describer<'_> {
             let Some(q) = &prepared else { continue };
             let spargebra::Query::Construct {
                 template, pattern, ..
-            } = q.query.as_ref()
+            } = q.query().as_ref()
             else {
                 unreachable!()
             };

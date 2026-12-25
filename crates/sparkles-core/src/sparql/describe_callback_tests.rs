@@ -580,3 +580,52 @@ fn a_limit_keeps_the_same_resources_eagerly_and_streamed() {
         assert_eq!(streamed(&store, q, &opts).unwrap(), got, "{limit}");
     }
 }
+
+/// Parsing, keeping, replacing and freeing a deep query fit a thread whose stack holds
+/// none of them, and so does refusing one.
+#[test]
+fn deep_callback_queries_fit_a_small_stack() {
+    let nested = |open: &str, close: &str, levels: usize| {
+        format!(
+            "CONSTRUCT {{ ?resource <urn:p> ?o }} WHERE {{ {} ?resource <urn:p> ?o {} }}",
+            open.repeat(levels),
+            close.repeat(levels)
+        )
+    };
+    let levels = 200;
+    let deep = [
+        (nested("{ SELECT * {", "} }", levels / 2), None),
+        (
+            nested("OPTIONAL { ?resource <urn:p> ?o . ", "}", levels),
+            None,
+        ),
+        (
+            nested("{", "} UNION { ?o <urn:p> ?resource }", levels),
+            None,
+        ),
+        // valid SPARQL that no handler may use, and a syntax error at the bottom
+        (
+            nested("OPTIONAL { BIND(RAND() AS ?r) ", "}", levels),
+            Some("deterministic CONSTRUCT"),
+        ),
+        (nested("{", "?o }", levels), Some("syntax error")),
+    ];
+    std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(move || {
+            let store = store();
+            for (i, (text, refusal)) in deep.into_iter().enumerate() {
+                let opts = options(move |_, _| Ok(text.clone()));
+                for run in [eager, streamed] {
+                    match (run(&store, DESCRIBE, &opts), refusal) {
+                        (Ok(_), None) => {}
+                        (Err(e), Some(want)) if e.to_string().contains(want) => {}
+                        (got, _) => panic!("{i}: {got:?}"),
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
