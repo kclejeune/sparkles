@@ -5,14 +5,19 @@
 
   let { action }: { /** What needs the permission, to start a sentence. */ action: string } =
     $props();
+  // a check that ended without an error can still have named no caller
+  const failure = $derived(
+    auth.error ??
+      (auth.loaded && !auth.who && !auth.rechecking ? 'The server named no caller.' : null),
+  );
 </script>
 
 {#if auth.serverAdmin}
   <!-- the controls show instead -->
-{:else if auth.error !== null}
+{:else if failure !== null}
   <div class="error-box" role="alert">
     <strong>Could not check your permissions.</strong>
-    <span>{action} is off until they are known. {auth.error}</span>
+    <span>{action} is off until they are known. {failure}</span>
     <button class="btn sm" disabled={auth.rechecking} onclick={() => void auth.load()}>
       Check again
     </button>

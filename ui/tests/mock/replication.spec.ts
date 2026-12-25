@@ -339,6 +339,46 @@ test.describe('role changes', () => {
       await expect(confirm).toBeEnabled();
     });
 
+  test('a primary that changes and comes back during a failed action voids the typed name', async ({
+    page,
+  }) => {
+    const { s, posts, dialog, confirm } = await promotable(page, ok({}));
+    const held = await hold(page, '**/$/replication/uni/promote', refuse(409, 'expected replica'));
+    const name = dialog.getByLabel('Type the dataset name to confirm');
+    await name.fill('uni');
+    await confirm.click();
+    await held.asked;
+    s.reply = ok({
+      ...REPLICA,
+      primary: { url: 'https://other.example.org:3030', dataset: 'uni' },
+    });
+    await expect(dialog).toContainText('https://other.example.org:3030', { timeout: 15_000 });
+    s.reply = ok(REPLICA);
+    await expect(dialog).toContainText(REPLICA.primary.url, { timeout: 15_000 });
+    await held.release();
+    await expect(dialog.getByRole('alert')).toHaveText('expected replica');
+    await expect(dialog.getByRole('status')).toContainText('changed after this dialog opened');
+    await expect(name).toHaveValue('');
+    await name.fill('uni');
+    await expect(confirm).toBeDisabled();
+    expect(posts).toEqual([]);
+  });
+
+  test('an empty permission answer offers no action until a full one', async ({ page }) => {
+    await serve(page, ok(PRIMARY));
+    let empty = true;
+    await page.route('**/$/whoami', (route) =>
+      empty ? route.fulfill({ status: 200, body: '' }) : route.fallback(),
+    );
+    await open(page);
+    await expect(role(page)).toHaveText('Standalone');
+    await expect(page.getByText('Could not check your permissions.')).toBeVisible();
+    await expect(actions(page)).toHaveCount(0);
+    empty = false;
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await expect(actions(page).getByRole('button', { name: 'Demote…' })).toBeEnabled();
+  });
+
   test('a failed permission check offers no action until it succeeds', async ({ page }) => {
     await serve(page, ok(PRIMARY));
     let broken = true;

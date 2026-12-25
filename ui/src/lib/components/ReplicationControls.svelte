@@ -55,8 +55,8 @@
 
   const identity = $derived(replicationIdentity(status));
   $effect(() => {
-    // the action under way may itself change the identity
-    if (open === null || busy || identity === asked) return;
+    // also while an action runs: if it fails, the name typed for the old identity is void
+    if (open === null || identity === asked) return;
     moved = true;
     typed = '';
   });
