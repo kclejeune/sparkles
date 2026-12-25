@@ -1,3 +1,15 @@
+<script lang="ts" module>
+  import type { Branch } from '$lib/api';
+  import type { ReadHead } from '$lib/consequences';
+
+  /**
+   * The last branch list of each accepted preview and the heads it is held to, with the
+   * identities learned for them. A drawer that is closed and opened again over the same
+   * preview keeps them, so a branch replaced meanwhile is not taken for the one it read.
+   */
+  const seen = new WeakMap<object, { list: Branch[]; heads: ReadHead[] }>();
+</script>
+
 <script lang="ts">
   // The consequences of a pending write in one non-modal drawer: facts, inferences, shapes
   // and answers. The page or dialog behind it stays usable. It is a manual popover, so it
@@ -13,7 +25,6 @@
     STATE_LABELS,
     tabCounts,
     type ConsequenceInput,
-    type ReadHead,
     type Section,
     type SupportState,
   } from '$lib/consequences';
@@ -57,7 +68,7 @@
      * The accepted preview itself, compared by identity. Another one starts the checks of
      * its branches anew, also when it read the same commit numbers.
      */
-    generation: unknown;
+    generation: object | null;
     /** The branch heads the preview read. */
     heads: ReadHead[];
     prefixes: PrefixMap;
@@ -87,9 +98,9 @@
 
   // --- the target: whether its heads moved, and its results before the write ---------
 
-  let branches = $state.raw<{ of: unknown; list: api.Branch[]; heads: ReadHead[] } | null>(null);
+  let branches = $state.raw<{ of: object; list: Branch[]; heads: ReadHead[] } | null>(null);
   let guard = $state.raw<{
-    of: unknown;
+    of: object | null;
     ds: string;
     head: number;
     value: api.WriteValidation | null;
@@ -100,15 +111,18 @@
     // every list is asked for after the preview it is held against
     const [of, name] = [generation, where.name];
     const read = untrack(() => heads);
-    if (!read.length) return;
+    if (!of || !read.length) return;
     const ctl = new AbortController();
-    let known = read;
+    const before = seen.get(of);
+    if (before) branches = { of, ...before };
+    let known = before?.heads ?? read;
     const p = poll(
       async () => {
         const { branches: list } = await api.branches(name, ctl.signal);
         if (ctl.signal.aborted) return;
         // a preview that names no branch identity is held to the first one seen
         known = known.map((h) => ({ ...h, id: h.id ?? list.find((b) => b.name === h.branch)?.id }));
+        seen.set(of, { list, heads: known });
         branches = { of, list, heads: known };
       },
       { interval: 10_000 },

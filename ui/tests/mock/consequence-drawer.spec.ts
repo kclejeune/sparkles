@@ -432,6 +432,53 @@ test('a branch that is replaced at the same commit makes the drawer stale', asyn
   await expect(state(page)).toHaveCount(0);
 });
 
+test('a branch replaced while the drawer is closed is stale when it opens again', async ({
+  page,
+  request,
+}) => {
+  await kennel(request, 'cq-reopen');
+  let replaced = false;
+  await page.route('**/$/branches/cq-reopen', async (route) => {
+    const response = await route.fetch();
+    const value = await response.json();
+    if (replaced) for (const b of value.branches) if (b.name === 'dev') b.id = 'another-branch';
+    await route.fulfill({ response, json: value });
+  });
+  const listed = page.waitForResponse('**/$/branches/cq-reopen');
+  await openMerge(page, 'cq-reopen');
+  await listed;
+  await page.waitForTimeout(500);
+  await expect(state(page)).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(drawer(page)).toHaveCount(0);
+  replaced = true;
+
+  // the preview is still the one that read the first branch, however often it is opened
+  for (let i = 0; i < 2; i++) {
+    await opener(page).click();
+    await expect(state(page)).toHaveAttribute('data-state', 'stale');
+    await expect(state(page)).toContainText('The branch dev was replaced');
+    if (i) break;
+    await page.keyboard.press('Escape');
+    await expect(drawer(page)).toHaveCount(0);
+  }
+
+  const relisted = page.waitForResponse('**/$/branches/cq-reopen');
+  await drawer(page).getByRole('button', { name: 'Refresh the preview' }).click();
+  await relisted;
+  await expect(drawer(page).getByRole('region', { name: 'Added facts' })).toContainText('urn:note');
+  await expect(state(page)).toHaveCount(0);
+  // the refreshed preview keeps the new identity when the drawer opens again
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Escape');
+  await expect(drawer(page)).toHaveCount(0);
+  const reopened = page.waitForResponse('**/$/branches/cq-reopen');
+  await opener(page).click();
+  await reopened;
+  await page.waitForTimeout(500);
+  await expect(state(page)).toHaveCount(0);
+});
+
 test('a late branch list cannot replace a newer one', async ({ page, request }) => {
   await kennel(request, 'cq-retired');
   const held: { release: () => void }[] = [];
