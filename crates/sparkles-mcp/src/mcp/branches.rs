@@ -287,16 +287,23 @@ impl McpServer {
         p: &Principal,
         name: Option<&str>,
     ) -> Result<Arc<Dataset>, ToolError> {
-        let Some(b) = p.branch.as_deref().filter(|b| *b != MAIN) else {
-            return self.dataset(p, name);
+        let ds = match p.branch.as_deref().filter(|b| *b != MAIN) {
+            None => self.dataset(p, name)?,
+            Some(b) => {
+                let main = self.main_dataset(p, name)?;
+                if p.level(&main.name).is_none() {
+                    return Err(no_such_branch(b));
+                }
+                self.state
+                    .branch_dataset(&main, b)
+                    .map_err(|e| store_error(e, "branch"))?
+            }
         };
-        let main = self.main_dataset(p, name)?;
-        if p.level(&main.name).is_none() {
-            return Err(no_such_branch(b));
+        if let Some(cell) = &self.serving {
+            // a later resolution in the same call leaves the first one in place
+            let _ = cell.set(crate::http::branches::ServingSource::of(&ds));
         }
-        self.state
-            .branch_dataset(&main, b)
-            .map_err(|e| store_error(e, "branch"))
+        Ok(ds)
     }
 }
 

@@ -379,9 +379,10 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
         headers,
         body: AdminBody(body),
     } = req;
-    // the principal is already on the branch the request chose
-    let chosen = crate::http::branches::current().filter(|b| b != sparkles::branch::MAIN);
-    if chosen.is_some() && tool != "recall" {
+    // the branch the request names, which may be `main`
+    let chosen = crate::http::branches::current();
+    let other = chosen.as_deref().filter(|b| *b != sparkles::branch::MAIN);
+    if other.is_some() && tool != "recall" {
         return Err(err_code(
             StatusCode::BAD_REQUEST,
             "invalid-branch",
@@ -417,7 +418,9 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
         ));
     }
     if let Some(b) = &chosen
-        && args.get("branch").is_some_and(|x| x != b.as_str())
+        && args
+            .get("branch")
+            .is_some_and(|x| x.as_str().map(str::trim) != Some(b.as_str()))
     {
         return Err(err_code(
             StatusCode::BAD_REQUEST,
@@ -436,6 +439,12 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
         args.insert(k.into(), v.into());
     }
     args.insert("dataset".into(), ds.into());
+    // The authorization layer puts the principal on the chosen branch, and an open server
+    // has no such layer.
+    let p = match other {
+        Some(b) => p.on_branch(Some(b)),
+        None => p,
+    };
     let request_id = headers
         .get(&crate::obs::X_REQUEST_ID)
         .and_then(|v| v.to_str().ok())
@@ -453,7 +462,7 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
         preparation: None,
         stored_writes: None,
     };
-    let server = McpServer::new(st.clone(), config(&st, mode));
+    let (server, serving) = McpServer::new(st.clone(), config(&st, mode)).recording_source();
     let out = if mode == Mode::Internal {
         let name = tool.to_string();
         let request_id = call.request_id.clone();
@@ -471,21 +480,30 @@ async fn run(spec: RestToolSpec, req: RestRequest) -> ApiResult<Response> {
     } else {
         server.call(tool, args, call).await
     };
-    match out {
-        Err(_) => Err(err_code(
-            StatusCode::NOT_FOUND,
-            "unknown-tool",
-            format!("{tool} is not available"),
-        )),
-        Ok(Err(e)) => Err(tool_error(&e)),
-        Ok(Ok(Outcome::Structured(v))) => Ok(axum::Json(v).into_response()),
-        Ok(Ok(Outcome::Text(t))) => {
-            Ok(([(header::CONTENT_TYPE, "application/json")], t).into_response())
+    let mut response = match out {
+        Err(_) => {
+            return Err(err_code(
+                StatusCode::NOT_FOUND,
+                "unknown-tool",
+                format!("{tool} is not available"),
+            ));
         }
-        Ok(Ok(Outcome::Retained(p))) => Ok((
+        Ok(Err(e)) => return Err(tool_error(&e)),
+        Ok(Ok(Outcome::Structured(v))) => axum::Json(v).into_response(),
+        Ok(Ok(Outcome::Text(t))) => {
+            ([(header::CONTENT_TYPE, "application/json")], t).into_response()
+        }
+        Ok(Ok(Outcome::Retained(p))) => (
             [(header::CONTENT_TYPE, "application/json")],
             p.as_str().to_string(),
         )
-            .into_response()),
+            .into_response(),
+    };
+    // Only a success names the store it read, so a refusal discloses no branch.
+    if tool == "recall"
+        && let Some(source) = serving.get()
+    {
+        source.attach(&mut response);
     }
+    Ok(response)
 }

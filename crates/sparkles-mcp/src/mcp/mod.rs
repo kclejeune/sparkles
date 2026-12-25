@@ -85,6 +85,7 @@ mod schemas_tests;
 mod tests;
 
 use crate::auth::{Level, Principal};
+use crate::http::branches::ServingSource;
 use crate::state::{AppState, Dataset, DbType};
 use anyhow::{Context, Result, bail};
 use errors::ToolError;
@@ -93,8 +94,8 @@ use sparkles::io::Source;
 use sparkles::store::StoreOptions;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -338,6 +339,8 @@ pub struct McpServer {
     pub shared: Arc<Shared>,
     // One in-flight Ask owns this snapshot independently of LRU pin eviction.
     ask_read: Option<Arc<AskRead>>,
+    // Only a request-local server records the store its call resolved.
+    serving: Option<Arc<OnceLock<ServingSource>>>,
 }
 
 struct AskRead {
@@ -552,6 +555,7 @@ impl McpServer {
             delivery: None,
             state,
             ask_read: None,
+            serving: None,
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
                 pins,
@@ -592,6 +596,15 @@ impl McpServer {
         );
         child.ask_read = self.ask_read.clone();
         child
+    }
+
+    /// This server with a cell that receives the source of the first dataset a call
+    /// resolves. The source is taken from the store object that the call then reads, so
+    /// a later rename or replacement of the branch does not change it.
+    pub(super) fn recording_source(mut self) -> (Self, Arc<OnceLock<ServingSource>>) {
+        let cell = Arc::new(OnceLock::new());
+        self.serving = Some(cell.clone());
+        (self, cell)
     }
 
     /// Resolve a stored Ask once, retaining the selector's configuration even for

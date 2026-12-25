@@ -239,7 +239,8 @@
 - Hits in Similar, Text search and Recall show their text rank, vector rank, graph filter
   and fused rank, and name the signals that were not used or not reported.
 - `POST /{ds}/recall` reads the branch the request chose, so the web console shows memory
-  and the passages behind an answer on any branch the caller may read.
+  and the passages behind an answer on any branch the caller may read. The answer names a
+  branch other than `main` in `Sparkles-Branch` and `Sparkles-Branch-Id`.
 - The JSON form of `recall` gives each entity a search found its `textRank` and
   `vectorRank`, and `search` names the searches that ran. `community_reports` and global
   answers do the same for reports, and also give the `sourceCommit` each report was built
@@ -4907,6 +4908,9 @@ as a write, so a client built with a prebuilt `http_client` refuses it. Such a c
 
 The dataset settings routes can return the settings kind `backup`. Clients that match a
 closed set of kinds must accept it.
+
+A fact in the answer of `POST /{ds}/recall` can have the review status `proposed`, which
+the OpenAPI document now lists. Clients that match a closed set of statuses must accept it.
 
 DESCRIBE status can return `query:NAME` for a registered handler. Clients that
 match a closed set of modes must accept those names. The Rust `DescribeMode`

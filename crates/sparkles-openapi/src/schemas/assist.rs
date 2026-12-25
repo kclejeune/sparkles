@@ -500,6 +500,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         "format": string_enum(&["json"]) => "Always `json` here.",
     }};
     let status = || string_enum(&["reviewed", "unreviewed"]);
+    let fact_status = || string_enum(&["reviewed", "unreviewed", "proposed"]);
     put_obj! { put, "RecallResult", "The facts around the seeds, with a citation for each.", a => {
         *"dataset": string(),
         *"commit": int(),
@@ -514,7 +515,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
             *"hop": int(),
             "resolution": obj_schema! { *"representative": string(), *"members": strings(), *"membersComplete": boolean() }
                 => "With `matchingPolicy`, the entity's cluster when the map names it.",
-            *"facts": array(obj_schema! { *"s": string(), *"p": string(), *"o": string(), *"citation": int(), "status": status() }),
+            *"facts": array(obj_schema! { *"s": string(), *"p": string(), *"o": string(), *"citation": int(), "status": fact_status() }),
         }),
         *"citations": array(obj_schema! {
             *"id": int(), *"graph": string(), "reifier": string(), "source": string(),

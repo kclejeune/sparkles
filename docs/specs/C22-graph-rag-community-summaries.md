@@ -861,7 +861,8 @@ view reads the evidence of a report at that commit even after a later build repl
 
 The JSON form of `recall` returns the same two ranks and `search` for the entities it
 started from. `POST /{ds}/recall` reads the branch that the request or its body names, and
-refuses a request in which the two differ. The text form of `recall` is unchanged.
+refuses a request in which the two differ. The answer carries the branch headers of
+[F09](F09-branches-and-merges.md), taken from the store that the call read. The text form of `recall` is unchanged.
 
 ### Whole-graph questions in auto mode (item 262)
 

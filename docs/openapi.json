@@ -28721,7 +28721,8 @@
                       "status": {
                         "enum": [
                           "reviewed",
-                          "unreviewed"
+                          "unreviewed",
+                          "proposed"
                         ],
                         "type": "string"
                       }
@@ -84684,7 +84685,27 @@
                 }
               }
             },
-            "description": "The result."
+            "description": "The result.",
+            "headers": {
+              "Sparkles-Branch": {
+                "description": "The branch, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Branch-Id": {
+                "description": "The branch's id, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Dataset-Id": {
+                "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"

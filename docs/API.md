@@ -15451,7 +15451,9 @@ body accepts the same arguments as the tool except `dataset`. An optional
 UI. `format` may be left out or set to `json`. The answer is the JSON form described
 under [MCP server](#mcp-server). `POST /{ds}@{branch}/recall`, the `branch` parameter or
 `branch` in the body reads that branch with the caller's grants on it. A body that names
-another branch than the request is a `400` with the code `bad-argument`.
+another branch than the request, `main` included, is a `400` with the code `bad-argument`.
+An answer from a branch other than `main` carries `Sparkles-Branch` and
+`Sparkles-Branch-Id`, and an error carries neither.
 
 ### Memory settings
 

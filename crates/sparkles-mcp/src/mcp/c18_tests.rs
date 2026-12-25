@@ -495,6 +495,15 @@ async fn recall_recency() {
 }
 
 async fn post(app: &axum::Router, path: &str, body: &str) -> (u16, Value) {
+    let (status, _, v) = post_with_headers(app, path, body).await;
+    (status, v)
+}
+
+async fn post_with_headers(
+    app: &axum::Router,
+    path: &str,
+    body: &str,
+) -> (u16, axum::http::HeaderMap, Value) {
     use tower::ServiceExt;
     let req = axum::http::Request::post(path)
         .header("content-type", "application/json")
@@ -502,11 +511,13 @@ async fn post(app: &axum::Router, path: &str, body: &str) -> (u16, Value) {
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status().as_u16();
+    let headers = res.headers().clone();
     let b = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
         .unwrap();
     (
         status,
+        headers,
         serde_json::from_slice(&b)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&b).into())),
     )
@@ -581,7 +592,9 @@ async fn http_routes() {
 }
 
 /// Item 1770: `POST /{ds}/recall` reads the branch the request chose, so a fact that only
-/// the branch holds is returned there and not on `main`.
+/// the branch holds is returned there and not on `main`. This is an open server, where no
+/// authorization layer puts the principal on the branch. A result names the branch that
+/// served it in the headers.
 #[tokio::test(flavor = "multi_thread")]
 async fn recall_route_reads_the_chosen_branch() {
     let server = org(McpConfig::default());
@@ -605,23 +618,66 @@ async fn recall_route_reads_the_chosen_branch() {
             .iter()
             .any(|f| f["p"] == "ex:leads")
     };
-    let (s, v) = post(&app, "/org/recall", &body.to_string()).await;
-    assert_eq!(s, 200, "{v}");
-    assert!(!leads(&v), "{v}");
-    for path in ["/org/recall?branch=dev", "/org@dev/recall"] {
-        let (s, v) = post(&app, path, &body.to_string()).await;
+    let served = |h: &axum::http::HeaderMap| {
+        ["sparkles-branch", "sparkles-branch-id"]
+            .map(|n| h.get(n).map(|v| v.to_str().unwrap().to_string()))
+    };
+    let on_dev = [
+        Some("dev".to_string()),
+        Some(dev.store.branch_id().to_string()),
+    ];
+    let naming = |b: &str| {
+        let mut named = body.clone();
+        named["branch"] = b.into();
+        named.to_string()
+    };
+    for (path, body) in [
+        ("/org/recall", body.to_string()),
+        ("/org/recall?branch=main", body.to_string()),
+        ("/org/recall?branch=main", naming("main")),
+    ] {
+        let (s, h, v) = post_with_headers(&app, path, &body).await;
+        assert_eq!(s, 200, "{path}: {v}");
+        assert!(!leads(&v), "{path}: {v}");
+        assert_eq!(served(&h), [None, None], "{path}");
+    }
+    // the path form, the parameter and the body name a branch alike, and the body may
+    // repeat the branch of the request
+    for (path, body) in [
+        ("/org/recall?branch=dev", body.to_string()),
+        ("/org@dev/recall", body.to_string()),
+        ("/org/recall", naming("dev")),
+        ("/org/recall?branch=dev", naming("dev")),
+    ] {
+        let (s, h, v) = post_with_headers(&app, path, &body).await;
         assert_eq!(s, 200, "{path}: {v}");
         assert!(leads(&v), "{path}: {v}");
+        assert_eq!(served(&h), on_dev, "{path}");
     }
-    // the body may name the same branch and no other
-    let mut same = body.clone();
-    same["branch"] = "dev".into();
-    let (s, v) = post(&app, "/org/recall?branch=dev", &same.to_string()).await;
-    assert_eq!(s, 200, "{v}");
-    assert!(leads(&v), "{v}");
-    same["branch"] = "main".into();
-    let (s, v) = post(&app, "/org/recall?branch=dev", &same.to_string()).await;
-    assert_eq!((s, v["code"].clone()), (400, json!("bad-argument")), "{v}");
-    let (s, v) = post(&app, "/org/recall?branch=nope", &body.to_string()).await;
-    assert_eq!(s, 404, "{v}");
+    for (path, other) in [
+        ("/org/recall?branch=dev", "main"),
+        ("/org/recall?branch=main", "dev"),
+        ("/org@main/recall", "dev"),
+    ] {
+        let (s, h, v) = post_with_headers(&app, path, &naming(other)).await;
+        assert_eq!(
+            (s, v["code"].clone()),
+            (400, json!("bad-argument")),
+            "{path}: {v}"
+        );
+        assert_eq!(served(&h), [None, None], "{path}");
+    }
+    for (path, body) in [
+        ("/org/recall?branch=nope", body.to_string()),
+        ("/org@nope/recall", body.to_string()),
+        ("/org/recall", naming("nope")),
+    ] {
+        let (s, h, v) = post_with_headers(&app, path, &body).await;
+        assert_eq!(
+            (s, v["code"].clone()),
+            (404, json!("no-such-branch")),
+            "{path}: {v}"
+        );
+        assert_eq!(served(&h), [None, None], "{path}");
+    }
 }

@@ -55,6 +55,16 @@ pub(super) fn assist(p: &mut Paths) {
             "RecallRequest",
             "RecallResult",
         )
+        .json_h(
+            "200",
+            "The result.",
+            "RecallResult",
+            headers! {
+                "Sparkles-Dataset-Id" => "The dataset id.",
+                "Sparkles-Branch" => "The branch, when it is not `main`.",
+                "Sparkles-Branch-Id" => "The branch's id, when it is not `main`.",
+            },
+        )
         .param("branch")
         .errors(&[409, 503]),
     );

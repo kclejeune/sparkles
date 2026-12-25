@@ -13638,7 +13638,7 @@ export interface components {
                     p: string;
                     s: string;
                     /** @enum {string} */
-                    status?: "reviewed" | "unreviewed";
+                    status?: "reviewed" | "unreviewed" | "proposed";
                 }[];
                 hop: number;
                 iri: string;
@@ -36198,6 +36198,12 @@ export interface operations {
             /** @description The result. */
             200: {
                 headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
                     [name: string]: unknown;
                 };
                 content: {
