@@ -2433,15 +2433,21 @@
     } catch (e) {
       controller.abort();
       if (!canFinish()) return;
-      if (live?.stopping && live.progress && !keepShown) {
-        // the tree of a query that was stopped keeps its last counts
-        delete lastShown[tabId];
+      if (live?.stopping && live.progress) {
+        // The tree of a query that was stopped keeps its last counts. They can come after
+        // the response failed, so the stream stays open for them a moment.
+        await live.settled;
+        if (!canFinish()) return;
+        // the slider stays where it is, and a result it kept can come back
+        if (showingHistory()) slider?.fail();
+        if (!keepShown) delete lastShown[tabId];
         outcomes[tabId] = {
           status: 'done',
           ds: dsName,
           branch: dsBranch,
           kind: k,
           query: live.text ?? undefined,
+          selection,
           view: 'plan',
           startedAt: started,
           elapsed: performance.now() - started,

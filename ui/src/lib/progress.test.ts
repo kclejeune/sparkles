@@ -245,6 +245,7 @@ describe('followProgress', () => {
     for (const [answer, end] of [
       [refusal(404), 'unavailable'],
       [refusal(409, 'no-progress'), 'unwatched'],
+      [refusal(403, 'access-changed'), 'lost'],
       [() => Response.json({ id: 'a/b', state: 'running' }), 'unavailable'],
       [
         () =>
@@ -258,6 +259,25 @@ describe('followProgress', () => {
       expect((await follow()).end).toBe(end);
       expect(calls).toHaveLength(1);
     }
+  });
+
+  it('gives up the connection of an event it cannot read, and reconnects', async () => {
+    const cancelled = vi.fn();
+    let broken!: ReadableStream<Uint8Array>;
+    const calls = serve(
+      () => {
+        broken = new ReadableStream({
+          start: (c) => c.enqueue(new TextEncoder().encode('event: plan\ndata: {"id":\n\n')),
+          cancel: cancelled,
+        });
+        return new Response(broken, { headers: { 'Content-Type': 'text/event-stream' } });
+      },
+      () => sse(planned, ended('ok')),
+    );
+    expect(await follow()).toEqual({ seen: ['plan', 'end'], end: 'ended' });
+    expect(calls).toHaveLength(2);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(broken.locked).toBe(false);
   });
 
   it('stops with its signal', async () => {
@@ -354,6 +374,72 @@ describe('LiveRun', () => {
     expect(live.stopping).toBe('explain');
     expect(live.progress?.outcome).toBe('cancelled');
     expect(live.plan?.children[0].actualRows).toBe(20);
+  });
+
+  /** A query whose stream stays open, and whose cancellation answers with `cancelled`. */
+  async function running(cancelled: () => Promise<Response>) {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const send = (e: ProgressEvent) =>
+      controller.enqueue(
+        new TextEncoder().encode(`event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`),
+      );
+    vi.stubGlobal('fetch', async (_: string, init: RequestInit = {}) => {
+      if (init.method === 'DELETE') return cancelled();
+      const body = new ReadableStream<Uint8Array>({ start: (c) => void (controller = c) });
+      send(planned);
+      send(first);
+      return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    const live = new LiveRun('ASK {}');
+    live.follow('q');
+    await vi.advanceTimersByTimeAsync(LIVE_AFTER_MS + 10);
+    return { live, send };
+  }
+
+  it('settles with the last counts when the response fails before them', async () => {
+    const { live, send } = await running(async () => Response.json({}, { status: 202 }));
+    const stopped = live.stop('stop');
+    let settled = false;
+    // what the page does as soon as the query's own response fails
+    const failed = live.settled.then(() => {
+      settled = true;
+      live.close();
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(settled).toBe(false);
+    expect(live.progress?.outcome).toBeUndefined();
+    send(ended('cancelled'));
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([stopped, failed]);
+    expect(live.progress?.outcome).toBe('cancelled');
+    expect(live.plan?.children[0].actualRows).toBe(20);
+  });
+
+  it('still waits for the last counts when the cancellation is refused', async () => {
+    const { live, send } = await running(async () => Response.json({}, { status: 500 }));
+    // the caller gives up the request at once, which cancels the query too
+    await live.stop('stop');
+    let settled = false;
+    void live.settled.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settled).toBe(false);
+    send(ended('cancelled'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
+    expect(live.progress?.outcome).toBe('cancelled');
+    live.close();
+  });
+
+  it('settles after a second when no last counts come', async () => {
+    const { live } = await running(async () => Response.json({}, { status: 202 }));
+    void live.stop('stop');
+    let settled = false;
+    void live.settled.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(settled).toBe(true);
+    live.close();
   });
 
   it('stops within a second when the cancellation hangs', async () => {

@@ -177,7 +177,7 @@ export function spokenProgress(p: LiveProgress | null): string {
 /**
  * How a stream ended:
  * - `ended`: with the query.
- * - `lost`: the caller lost access to the dataset.
+ * - `lost`: the caller may no longer read what the query could when it was sent.
  * - `unwatched`: the query was sent without `Sparkles-Progress: true`.
  * - `unavailable`: the server knows no such query or no such stream.
  * - `stopped`: by the signal.
@@ -224,18 +224,20 @@ export async function followProgress(
         return 'unavailable';
       }
       await readEvents(res, (event, data) => {
-        if (signal.aborted || end) return;
+        if (signal.aborted) return false;
         if (event === 'error') end = 'lost';
         else if (event === 'plan' || event === 'progress' || event === 'end') {
           on({ event, data: JSON.parse(data) } as ProgressEvent);
           delay = retryMs;
           if (event === 'end') end = 'ended';
         }
+        return !end;
       });
       if (end) return end;
     } catch (e) {
       if (signal.aborted) break;
       if (e instanceof ApiError && e.code === 'no-progress') return 'unwatched';
+      if (e instanceof ApiError && e.code === 'access-changed') return 'lost';
       if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429)
         return 'unavailable';
     }

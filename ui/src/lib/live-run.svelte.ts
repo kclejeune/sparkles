@@ -12,7 +12,7 @@ import {
 
 /** A query that ends sooner shows its result without a live plan and opens no stream. */
 export const LIVE_AFTER_MS = 1000;
-/** How long a stop waits for the last counts before it gives up the request. */
+/** How long a stopped query's last counts are waited for. */
 const LAST_COUNTS_MS = 1000;
 
 export class LiveRun {
@@ -28,6 +28,8 @@ export class LiveRun {
   #closed = new AbortController();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #followed: Promise<unknown> = Promise.resolve();
+  #settled: Promise<void> = Promise.resolve();
+  #stopped: Promise<void> | undefined;
 
   constructor(text: string | null) {
     this.text = text;
@@ -45,20 +47,33 @@ export class LiveRun {
   }
 
   /**
+   * Resolves once the last counts of a stopped query are there, or a second after the stop.
+   * The query's own response can fail before the stream has told how the query ended, so
+   * whoever handles that failure waits for this before `close`.
+   */
+  get settled(): Promise<void> {
+    return this.#settled;
+  }
+
+  /**
    * Cancel the query by id and wait a moment for its last counts. The caller then gives up
    * its request, which cancels the query too when the cancellation did not arrive.
    */
-  async stop(how: 'stop' | 'explain') {
-    if (this.stopping || !this.progress) return;
+  stop(how: 'stop' | 'explain'): Promise<void> {
+    if (this.#stopped) return this.#stopped;
+    if (!this.progress) return Promise.resolve();
     this.stopping = how;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((done) => (timer = setTimeout(done, LAST_COUNTS_MS)));
+    this.#settled = Promise.race([this.#followed.then(() => {}), late]).finally(() =>
+      clearTimeout(timer),
+    );
     // a cancellation that fails leaves it to the caller, who gives up the request
-    const ended = cancelRunning(this.progress.id, this.progress.registration).then(
-      () => this.#followed,
+    const cancelled = cancelRunning(this.progress.id, this.progress.registration).then(
+      () => this.#settled,
       () => {},
     );
-    await Promise.race([ended, new Promise((done) => (timer = setTimeout(done, LAST_COUNTS_MS)))]);
-    clearTimeout(timer);
+    return (this.#stopped = Promise.race([cancelled, this.#settled]));
   }
 
   /** The run is over: nothing more is read. */

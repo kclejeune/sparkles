@@ -528,27 +528,34 @@ export class SseParser {
   }
 }
 
-/** Calls `on` for each server-sent event of a response as it arrives, until it ends. */
+/**
+ * Calls `on` for each server-sent event of a response as it arrives, until the response
+ * ends or `on` returns false. The connection is given up then, and when `on` throws.
+ */
 export async function readEvents(
   res: Response,
-  on: (event: string, data: string) => void,
+  on: (event: string, data: string) => boolean | void,
 ): Promise<void> {
   const parser = new SseParser();
-  const deliver = (text: string) => {
-    for (const { event, data } of parser.push(text)) on(event, data);
-  };
+  const deliver = (text: string) =>
+    parser.push(text).every(({ event, data }) => on(event, data) !== false);
   const reader = res.body?.getReader();
   if (!reader) {
     deliver((await res.text()) + '\n\n');
     return;
   }
   const dec = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    deliver(dec.decode(value, { stream: true }));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!deliver(dec.decode(value, { stream: true }))) return;
+    }
+    deliver(dec.decode() + '\n\n');
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  deliver(dec.decode() + '\n\n');
 }
 
 /**

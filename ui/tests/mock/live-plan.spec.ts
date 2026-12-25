@@ -62,9 +62,9 @@ const sse = (route: Route, body: string) =>
 
 /**
  * A server whose query runs until it is cancelled. The first stream drops after the counts,
- * and the next one waits for the end.
+ * and the next one waits for the end, which comes `lag` ms after the query's response.
  */
-async function serve(page: Page) {
+async function serve(page: Page, lag: number) {
   const seen = { id: '', header: '', streams: 0, cancelled: '' };
   let end = () => {};
   const ended = new Promise<void>((done) => (end = done));
@@ -90,6 +90,7 @@ async function serve(page: Page) {
     const plan = frame('plan', { id: seen.id, registration: 'r1', plan: PLAN });
     if (++seen.streams === 1) return sse(route, plan + frame('progress', COUNTS));
     await ended;
+    await new Promise((done) => setTimeout(done, lag));
     await sse(
       route,
       plan +
@@ -99,8 +100,8 @@ async function serve(page: Page) {
   return seen;
 }
 
-async function start(page: Page) {
-  const seen = await serve(page);
+async function start(page: Page, lag = 0) {
+  const seen = await serve(page, lag);
   await page.goto('/ui/query?ds=uni&at=');
   await expect(editor(page)).toBeVisible({ timeout: 30_000 });
   await runQuery(page, QUERY, { clear: true });
@@ -131,6 +132,14 @@ test('a long query shows its operators, and Stop keeps them with the last counts
   await expect(results(page).getByText(/Stopped after .*The counts are partial\./)).toBeVisible();
   expect(seen.cancelled).toBe('r1');
   await expect(results(page).locator('.tr', { hasText: 'IndexScan' })).toContainText('2,000');
+});
+
+test('Stop waits for last counts that come after the response has failed', async ({ page }) => {
+  const { seen, live } = await start(page, 400);
+  await expect.poll(() => seen.streams).toBeGreaterThan(1);
+  await live.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(results(page).getByTestId('live-figures')).toContainText('14 rows sent');
+  await expect(results(page).getByText(/Stopped after .*The counts are partial\./)).toBeVisible();
 });
 
 test('Stop and explain sends the plan with its counts to the explanation', async ({ page }) => {
