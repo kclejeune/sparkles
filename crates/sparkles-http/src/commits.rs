@@ -77,6 +77,9 @@ pub(super) fn conditional_write_response(
     receipt_response(source, status, body, receipt, members, restricted)
 }
 
+/// [`write_response`] with the receipt members already rendered, for the ontology pattern
+/// edits that bound the size of their response.
+#[cfg(feature = "ontology")]
 pub(super) fn write_response_with_receipt_map(
     ds: &Dataset,
     status: StatusCode,
