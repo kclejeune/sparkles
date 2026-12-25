@@ -74,14 +74,15 @@ use std::process::ExitCode;
 
 /// Run the `sparkles` CLI and server entrypoint.
 ///
+/// It does not write the process environment. With the `embed-local` feature, a binary
+/// calls `sparkles_embed::confine_candle_threads()` first, before it starts any thread, as
+/// the `sparkles` binary does.
+///
 /// # Safety
 ///
-/// When the `embed-local` feature is enabled, this function calls
-/// `sparkles_embed::confine_candle_threads()`, which mutates process environment variables
-/// (`CANDLE_NUM_THREADS` and, on Linux, `CANDLE_CPU_MASK`). For `serve` it also sets an
-/// option of the allocator that allocating threads read. Call it only during
-/// single-threaded process startup, before any other thread exists that could allocate or
-/// read or write the process environment.
+/// For `serve` this function sets an option of the allocator that allocating threads read
+/// without synchronization. Call it only during single-threaded process startup, before
+/// any other thread exists that could allocate.
 pub unsafe fn main() -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts
@@ -93,13 +94,6 @@ pub unsafe fn main() -> Result<ExitCode> {
         }
         ingest::isolate::enable();
     }
-    // Candle's kernels run on the embedding pools only (spec F12 §4.5)
-    #[cfg(feature = "embed-local")]
-    // SAFETY: the caller guarantees that `main` runs during single-threaded process
-    // startup, before any other thread exists to read or write the environment
-    unsafe {
-        sparkles_embed::confine_candle_threads()
-    };
     // SAFETY: the caller guarantees single-threaded startup, and nothing above starts a
     // thread
     unsafe { run() }.map_err(rejected_exit)
