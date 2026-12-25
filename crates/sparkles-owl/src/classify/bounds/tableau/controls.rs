@@ -43,6 +43,13 @@ pub(super) struct Tally {
     pub(super) elements_kept: Count,
     /// completions that the check refused
     pub(super) rejected: Count,
+    /// entries that the checks of completions read
+    pub(super) entries_checked: Count,
+    /// searches that ended at the bound on nodes, at the deepest level of new nominals, or
+    /// at a completion that no blocking condition made acceptable
+    pub(super) full_graphs: Count,
+    pub(super) deepest_nominals: Count,
+    pub(super) refused: Count,
     /// refutations that a replay in chronological order repeated, contradicted or left open
     pub(super) replays_agreed: Count,
     pub(super) replays_flipped: Count,

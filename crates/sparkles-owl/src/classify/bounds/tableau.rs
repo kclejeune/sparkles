@@ -1219,6 +1219,14 @@ impl Kb {
         Ok(at)
     }
 
+    /// The part of the conjunction `c` at `at`, and nothing for another concept.
+    fn conjunct(&self, c: u32, at: usize) -> Option<u32> {
+        match &self.cons[c as usize] {
+            Con::And(cs) => cs.get(at).copied(),
+            _ => None,
+        }
+    }
+
     /// The negation of a concept in negation normal form, or `None` when the concept
     /// is or contains an internal guard or NFA state that stays outside complement checks.
     fn try_not(&mut self, c: u32, s: &Scratch<'_>) -> Result<Option<u32>, Error> {
@@ -4735,6 +4743,9 @@ struct Ledger<'m> {
     /// the bytes of the queues, the saved states, the choices and the dependency sets
     other: usize,
     reserved: usize,
+    /// the bytes that [`Leased`] buffers were charged for, summed over their growth
+    #[cfg(test)]
+    leased: Cell<usize>,
 }
 
 impl<'m> Ledger<'m> {
@@ -4744,6 +4755,8 @@ impl<'m> Ledger<'m> {
             nodes: Rc::new(Cell::new(0)),
             other: 0,
             reserved: 0,
+            #[cfg(test)]
+            leased: Cell::new(0),
         }
     }
 
@@ -4825,6 +4838,8 @@ impl<T> Leased<T> {
         self.vec.reserve_exact(need - self.vec.len());
         self.live.set(self.live.get() - self.bytes);
         self.bytes = bytes;
+        #[cfg(test)]
+        mem.leased.set(mem.leased.get() + bytes);
         Ok(())
     }
 
@@ -4834,6 +4849,17 @@ impl<T> Leased<T> {
         }
         self.vec.push(x);
         Ok(())
+    }
+
+    /// A copy of `xs`, whose buffer is admitted first.
+    fn of(xs: &[T], mem: &mut Ledger<'_>, s: &Scratch<'_>) -> Result<Self, Error>
+    where
+        T: Copy,
+    {
+        let mut out = Self::new(mem);
+        out.reserve(xs.len(), mem, s)?;
+        out.vec.extend_from_slice(xs);
+        Ok(out)
     }
 
     /// The buffer with its debit, which passes to the caller through [`Ledger::give`].
@@ -5627,6 +5653,17 @@ impl<'m> Search<'_, '_, 'm> {
         Ok(())
     }
 
+    /// Counts one entry of a scan. Every 32 entries take a step and ask the caller, which
+    /// [`Search::tick`] alone does only once in many steps.
+    fn scan_tick(&mut self, seen: &mut usize) -> Result<(), Stop> {
+        *seen += 1;
+        if seen.is_multiple_of(32) {
+            self.tick()?;
+            poll(self.s.limits)?;
+        }
+        Ok(())
+    }
+
     /// Makes room for one more entry of a buffer of the state with `len` of `capacity`
     /// entries of `size` bytes. A full buffer doubles, and the old one is held while it
     /// moves. The value is the capacity to grow to.
@@ -6334,7 +6371,7 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// Adds a self-loop over `r` (and its superroles and inverses) on node `x`.
     fn add_self(&mut self, x: u32, r: u32, dep: u32) -> Result<(), Stop> {
-        let mut new: Vec<u32> = Vec::new();
+        let mut new = Leased::new(&self.mem);
         for base in [r, inv(r)] {
             for at in 0..self.kb.sup[base as usize].len() {
                 let t = self.kb.sup[base as usize][at];
@@ -6348,7 +6385,7 @@ impl<'m> Search<'_, '_, 'm> {
                     self.insertion(x, pos, Edit::SelfRole)?
                         .self_roles
                         .insert(pos, (t, dep));
-                    new.push(t);
+                    new.push(t, &mut self.mem, self.s)?;
                 }
             }
         }
@@ -6358,7 +6395,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.invalidate_blocking(x);
         self.tick()?;
         // Check clashes against `¬∃t.Self` and disjoint object properties on `x`
-        for &t in &new {
+        for &t in new.iter() {
             let not_self = self.kb.intern(Con::NotSelfRole(t), self.s)?;
             if let Some(other) = self.dep_of(x, not_self) {
                 let d = self.union(dep, other)?;
@@ -6384,8 +6421,9 @@ impl<'m> Search<'_, '_, 'm> {
                 self.add(x, most, 0)?;
             }
         }
-        let label = self.st.nodes[x as usize].label.clone();
-        for (c, d) in label {
+        let label = Leased::of(&self.st.nodes[x as usize].label, &mut self.mem, self.s)?;
+        for &(c, d) in label.iter() {
+            self.s.scan_step()?;
             match self.kb.cons[c as usize] {
                 Con::All(r2, f) if self.kb.nfa_start[r2 as usize] == u32::MAX => {
                     if new.contains(&r2) {
@@ -6416,7 +6454,7 @@ impl<'m> Search<'_, '_, 'm> {
             }
         }
         let mut non_counted = false;
-        for &t in &new {
+        for &t in new.iter() {
             self.fire_some_guards_for_edge(x, x, t, dep)?;
             if self.kb.counted.is_counted_role(t) {
                 self.fire_global_observers_for_edge(x, x, t, dep)?;
@@ -6584,7 +6622,12 @@ impl<'m> Search<'_, '_, 'm> {
         let Some(dep) = self.dep_of(x, c) else {
             return Ok(());
         };
-        match self.kb.cons[c as usize].clone() {
+        let mut at = 0;
+        while let Some(d) = self.kb.conjunct(c, at) {
+            self.add(x, d, dep)?;
+            at += 1;
+        }
+        match self.kb.cons[c as usize] {
             Con::Atom(a) => {
                 for at in 0..self.kb.unfold[a as usize].len() {
                     let u = self.kb.unfold[a as usize][at];
@@ -6597,11 +6640,12 @@ impl<'m> Search<'_, '_, 'm> {
                     .guards
                     .partition_point(|e| e.0 <= a);
                 if start < end {
-                    let fired: Vec<(u32, u32)> = self.st.nodes[x as usize].guards[start..end]
-                        .iter()
-                        .map(|e| (e.1, e.2))
-                        .collect();
-                    for (rest, dg) in fired {
+                    let fired = Leased::of(
+                        &self.st.nodes[x as usize].guards[start..end],
+                        &mut self.mem,
+                        self.s,
+                    )?;
+                    for &(_, rest, dg) in fired.iter() {
                         let d = self.union(dep, dg)?;
                         self.add(x, rest, d)?;
                     }
@@ -6665,11 +6709,7 @@ impl<'m> Search<'_, '_, 'm> {
                     }
                 }
             }
-            Con::And(cs) => {
-                for &d in cs.iter() {
-                    self.add(x, d, dep)?;
-                }
-            }
+            Con::And(_) => {}
             Con::Or(_) => {
                 self.push_or(x, c)?;
             }
@@ -6979,7 +7019,7 @@ impl<'m> Search<'_, '_, 'm> {
     /// Adds `r` and the properties above it to the tree edge from the parent of `y`.
     fn link(&mut self, y: u32, r: u32, dep: u32) -> Result<(), Stop> {
         let parent = self.st.nodes[y as usize].parent;
-        let mut new: Vec<u32> = Vec::new();
+        let mut new = Leased::new(&self.mem);
         for at in 0..self.kb.sup[r as usize].len() {
             let t = self.kb.sup[r as usize][at];
             if let Err(pos) = self.st.nodes[y as usize]
@@ -6987,7 +7027,7 @@ impl<'m> Search<'_, '_, 'm> {
                 .binary_search_by_key(&t, |e| e.0)
             {
                 self.insertion(y, pos, Edit::Up)?.up.insert(pos, (t, dep));
-                new.push(t);
+                new.push(t, &mut self.mem, self.s)?;
             }
         }
         if new.is_empty() {
@@ -6995,7 +7035,7 @@ impl<'m> Search<'_, '_, 'm> {
         }
         self.invalidate_blocking(y);
         self.tick()?;
-        for &t in &new {
+        for &t in new.iter() {
             if self.kb.asymmetric[t as usize]
                 && let Some(other) = self.edge_dep(y, inv(t))
             {
@@ -7029,7 +7069,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.propagate_edge_universals(parent, y, &new, false, dep)?;
         self.propagate_edge_universals(y, parent, &new, true, dep)?;
         if let Some(anchor) = self.nominal_parent(y) {
-            for &t in &new {
+            for &t in new.iter() {
                 self.s.scan_step()?;
                 let r = inv(t);
                 if self.kb.counted.is_counted_role(r) {
@@ -7047,7 +7087,7 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// Adds a non-tree graph edge `(x -> y, r)` (and its superroles) to `x.links` and `y.links`.
     fn link_graph(&mut self, x: u32, y: u32, r: u32, dep: u32) -> Result<(), Stop> {
-        let mut new: Vec<u32> = Vec::new();
+        let mut new = Leased::new(&self.mem);
         for at in 0..self.kb.sup[r as usize].len() {
             let t = self.kb.sup[r as usize][at];
             if let Err(pos) = self.st.nodes[x as usize]
@@ -7065,7 +7105,7 @@ impl<'m> Search<'_, '_, 'm> {
                     ny.links.insert(pos2, (x, inv(t), dep));
                     ny.links_sig = ny.links_sig.wrapping_add(mix_pair(x, inv(t)));
                 }
-                new.push(t);
+                new.push(t, &mut self.mem, self.s)?;
             }
         }
         if new.is_empty() {
@@ -7074,7 +7114,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.invalidate_blocking(x);
         self.invalidate_blocking(y);
         self.tick()?;
-        for &t in &new {
+        for &t in new.iter() {
             if self.kb.asymmetric[t as usize]
                 && let Some(other) = self.link_dep(x, y, inv(t))
             {
@@ -7108,7 +7148,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.propagate_edge_universals(x, y, &new, false, dep)?;
         self.propagate_edge_universals(y, x, &new, true, dep)?;
         let mut non_counted = false;
-        for &t in &new {
+        for &t in new.iter() {
             if self.kb.counted.is_counted_role(t) {
                 self.fire_global_observers_for_edge(x, y, t, dep)?;
                 let comp = self.kb.counted.role_comp_of[(t / 2) as usize];
@@ -7152,6 +7192,7 @@ impl<'m> Search<'_, '_, 'm> {
 
     fn alloc_node(&mut self, parent: u32, is_nominal: bool, nom_level: u32) -> Result<u32, Stop> {
         if self.st.nodes.len() >= NODES {
+            tally!(self.kb, full_graphs);
             return Err(Stop::Over);
         }
         self.tick()?;
@@ -7665,9 +7706,12 @@ impl<'m> Search<'_, '_, 'm> {
         }
     }
 
-    /// Takes the first of `alts` and keeps the others for a clash that depends on it.
-    fn choose(&mut self, alts: Vec<Alt>, base: u32) -> Result<(), Stop> {
-        self.choose_inner(alts, base, None, 0)
+    /// Takes the first of two alternatives and keeps the other for a clash that depends on it.
+    fn choose(&mut self, two: [Alt; 2], base: u32) -> Result<(), Stop> {
+        let mut alts = Leased::new(&self.mem);
+        alts.reserve(two.len(), &mut self.mem, self.s)?;
+        alts.vec.extend(two);
+        self.choose_leased(alts, base)
     }
 
     /// [`Search::choose`] on alternatives whose buffer is debited already.
@@ -7676,6 +7720,8 @@ impl<'m> Search<'_, '_, 'm> {
         self.choose_inner(alts, base, None, bytes)
     }
 
+    /// Takes the first of `alts`, whose buffer the caller has debited with `pre_admitted`
+    /// bytes. The debit passes to the choice, which adds its own size to it.
     fn choose_inner(
         &mut self,
         alts: Vec<Alt>,
@@ -7704,8 +7750,9 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let extra: usize = alts.iter().map(Self::alt_heap_bytes).sum();
         let total_bytes = alts
-            .len()
+            .capacity()
             .saturating_mul(size_of::<Alt>())
+            .max(pre_admitted)
             .saturating_add(2 * size_of::<Choice>())
             .saturating_add(extra);
         let need_more = total_bytes.saturating_sub(pre_admitted);
@@ -8102,10 +8149,7 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let n_ch = self.st.nodes[x as usize].children.len();
         for idx in 0..n_ch {
-            seen += 1;
-            if seen.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.scan_tick(&mut seen)?;
             let y = self.st.nodes[x as usize].children[idx];
             if let Some(e) = self.edge_dep(y, r)
                 && push_cand(self, y, e, &mut counted, &mut base)?
@@ -8115,10 +8159,7 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let n_lk = self.st.nodes[x as usize].links.len();
         for idx in 0..n_lk {
-            seen += 1;
-            if seen.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.scan_tick(&mut seen)?;
             let (y, r2, e) = self.st.nodes[x as usize].links[idx];
             if r2 == r
                 && !self.st.nodes[y as usize].pruned
@@ -8169,10 +8210,7 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let n_ch = self.st.nodes[x as usize].children.len();
         for idx in 0..n_ch {
-            seen += 1;
-            if seen.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.scan_tick(&mut seen)?;
             let y = self.st.nodes[x as usize].children[idx];
             if let Some(e) = self.edge_dep(y, r)
                 && consider(self, y, e)
@@ -8189,10 +8227,7 @@ impl<'m> Search<'_, '_, 'm> {
         let copies = copies && self.kb.controls.fault != controls::Fault::LeaveUndecided;
         let n_lk = self.st.nodes[x as usize].links.len();
         for idx in 0..n_lk {
-            seen += 1;
-            if seen.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.scan_tick(&mut seen)?;
             let (y, r2, e) = self.st.nodes[x as usize].links[idx];
             if r2 != r || self.st.nodes[y as usize].pruned {
                 continue;
@@ -8239,10 +8274,9 @@ impl<'m> Search<'_, '_, 'm> {
         }
         let n_lk = self.st.nodes[x as usize].links.len();
         let mut blockable_pred = None;
+        let mut seen = 0usize;
         for idx in 0..n_lk {
-            if idx.is_multiple_of(32) {
-                self.tick()?;
-            }
+            self.scan_tick(&mut seen)?;
             let (y, r2, ey) = self.st.nodes[x as usize].links[idx];
             if r2 == r
                 && !self.st.nodes[y as usize].pruned
@@ -8295,10 +8329,7 @@ impl<'m> Search<'_, '_, 'm> {
             let mut pairs = 0usize;
             for (i, &a) in counted.iter().enumerate() {
                 for &b in &counted[i + 1..] {
-                    pairs += 1;
-                    if pairs.is_multiple_of(32) {
-                        self.tick()?;
-                    }
+                    self.scan_tick(&mut pairs)?;
                     #[cfg(test)]
                     self.kb.controls.visit(controls::Site::Pairs);
                     if let Some(d) = self.differ(a, b)? {
@@ -8354,12 +8385,13 @@ impl<'m> Search<'_, '_, 'm> {
                         base
                     };
                     self.push_dirty(x)?;
-                    self.choose(vec![Alt::Add(y, not), Alt::Add(y, q)], base)?;
+                    self.choose([Alt::Add(y, not), Alt::Add(y, q)], base)?;
                     return Ok(true);
                 }
             }
             if is_nom && let Some((y, ey, existing)) = self.nn_applicable(x, n, r, q)? {
                 if self.st.nodes[x as usize].nom_level >= MAX_NN_LEVEL {
+                    tally!(self.kb, deepest_nominals);
                     return Err(Stop::Over);
                 }
                 let mut base = self.union(d0, ey)?;
@@ -8425,10 +8457,7 @@ impl<'m> Search<'_, '_, 'm> {
             let mut pairs = 0usize;
             for (i, &a) in counted.iter().enumerate() {
                 for &b in &counted[i + 1..] {
-                    pairs += 1;
-                    if pairs.is_multiple_of(32) {
-                        self.tick()?;
-                    }
+                    self.scan_tick(&mut pairs)?;
                     #[cfg(test)]
                     self.kb.controls.visit(controls::Site::Pairs);
                     if let Some(d) = self.differ(a, b)? {
@@ -8512,6 +8541,7 @@ impl<'m> Search<'_, '_, 'm> {
                 // A rejected candidate makes no call that would count it.
                 if i % 32 == 31 {
                     search.tick()?;
+                    poll(search.s.limits)?;
                 }
                 if !search
                     .s
@@ -9266,8 +9296,8 @@ impl<'m> Search<'_, '_, 'm> {
         };
         // Self-loops
         if !self.st.nodes[y as usize].self_roles.is_empty() {
-            let srs = self.st.nodes[y as usize].self_roles.clone();
-            for (r, e) in srs {
+            let srs = Leased::of(&self.st.nodes[y as usize].self_roles, &mut self.mem, self.s)?;
+            for &(r, e) in srs.iter() {
                 fire_on(self, y, r, e)?;
             }
         }
@@ -9278,16 +9308,16 @@ impl<'m> Search<'_, '_, 'm> {
                 .proxy
                 .as_ref()
                 .map_or(0, |pe| pe.existence_dep);
-            let up = self.st.nodes[y as usize].up.clone();
-            for (r, e) in up {
+            let up = Leased::of(&self.st.nodes[y as usize].up, &mut self.mem, self.s)?;
+            for &(r, e) in up.iter() {
                 let ed = self.union(e, ex_dep)?;
                 fire_on(self, parent, r, ed)?;
             }
         }
         // Incoming graph links `(u -> y, r)` stored on `y` as `(u, inv(r), e)`
         if !self.st.nodes[y as usize].links.is_empty() {
-            let links = self.st.nodes[y as usize].links.clone();
-            for (u, r_inv, e) in links {
+            let links = Leased::of(&self.st.nodes[y as usize].links, &mut self.mem, self.s)?;
+            for &(u, r_inv, e) in links.iter() {
                 if !self.st.nodes[u as usize].pruned {
                     let r = inv(r_inv);
                     if r.is_multiple_of(2) {
@@ -9394,26 +9424,29 @@ impl<'m> Search<'_, '_, 'm> {
             return Ok(());
         };
         let old_plan = self.change(source, 0)?.count_plans.remove(pos);
-        let mut stack: Vec<u32> = Vec::with_capacity(old_plan.children.len());
+        let mut stack = Leased::new(&self.mem);
+        stack.reserve(old_plan.children.len(), &mut self.mem, self.s)?;
         for &(_, ch) in &old_plan.children {
             self.change(source, 0)?.children.retain(|&c| c != ch);
-            stack.push(ch);
+            stack.push(ch, &mut self.mem, self.s)?;
         }
-        while let Some(w) = stack.pop() {
+        while let Some(w) = stack.vec.pop() {
             self.tick()?;
             if self.st.nodes[w as usize].pruned {
                 continue;
             }
-            let w_links = self.st.nodes[w as usize].links.clone();
-            let w_children = self.st.nodes[w as usize].children.clone();
+            let links = Leased::of(&self.st.nodes[w as usize].links, &mut self.mem, self.s)?;
+            for at in 0..self.st.nodes[w as usize].children.len() {
+                let child = self.st.nodes[w as usize].children[at];
+                stack.push(child, &mut self.mem, self.s)?;
+            }
             self.change(w, 0)?.pruned = true;
             self.invalidate_blocking(w);
-            for (u, r, _) in w_links {
+            for &(u, r, _) in links.iter() {
                 if !self.st.nodes[u as usize].pruned {
                     self.remove_link_entry(u, w, inv(r))?;
                 }
             }
-            stack.extend_from_slice(&w_children);
         }
         Ok(())
     }
@@ -11325,7 +11358,7 @@ impl<'m> Search<'_, '_, 'm> {
                     self.push_count_dirty(source, comp)?;
                     let live = self.live_choice_dep()?;
                     let bdep = self.union(base_dep, live)?;
-                    self.choose(vec![Alt::Add(*rep, nc), Alt::Add(*rep, c)], bdep)?;
+                    self.choose([Alt::Add(*rep, nc), Alt::Add(*rep, c)], bdep)?;
                     return Ok(true);
                 }
             }
@@ -11535,10 +11568,7 @@ impl<'m> Search<'_, '_, 'm> {
                     for &(b, _, _) in &req_anchors[i + 1..] {
                         if a != b && self.differ(a, b)?.is_none() {
                             self.push_count_dirty(source, comp)?;
-                            self.choose(
-                                vec![Alt::Merge(b, a), Alt::Distinct(a, b, comp)],
-                                live_dep,
-                            )?;
+                            self.choose([Alt::Merge(b, a), Alt::Distinct(a, b, comp)], live_dep)?;
                             return Ok(true);
                         }
                     }
@@ -11560,7 +11590,7 @@ impl<'m> Search<'_, '_, 'm> {
                         if self.can_add_anchor_edge(source, *rep, r)? {
                             self.push_count_dirty(source, comp)?;
                             self.choose(
-                                vec![
+                                [
                                     Alt::AddAnchorEdge(source, *rep, r, comp),
                                     Alt::ForbidAnchorEdge(source, *rep, r, comp),
                                 ],
@@ -11605,7 +11635,7 @@ impl<'m> Search<'_, '_, 'm> {
                             if self.can_add_anchor_edge(source, cand_rep, r)? {
                                 self.push_count_dirty(source, comp)?;
                                 self.choose(
-                                    vec![
+                                    [
                                         Alt::AddAnchorEdge(source, cand_rep, r, comp),
                                         Alt::ForbidAnchorEdge(source, cand_rep, r, comp),
                                     ],
@@ -12041,12 +12071,13 @@ impl<'m> Search<'_, '_, 'm> {
             let Some(mut dep) = self.dep_of(x, c) else {
                 continue;
             };
-            let Con::Or(ds) = self.kb.cons[c as usize].clone() else {
+            let Con::Or(ds) = &self.kb.cons[c as usize] else {
                 continue;
             };
-            if ds.iter().any(|&d| self.has(x, d)) {
+            if self.s.scan_any(ds.iter(), |&d| Ok(self.has(x, d)))? {
                 continue;
             }
+            let ds = Leased::of(ds, &mut self.mem, self.s)?;
             // Refute disjuncts contradicted by negation, disjoint groups, or DifferentIndividuals
             let mut open = Leased::new(&self.mem);
             for &d in ds.iter() {
@@ -12105,6 +12136,7 @@ impl<'m> Search<'_, '_, 'm> {
                     open.push((cost, d), &mut self.mem, self.s)?;
                 }
             }
+            drop(ds);
             dl_rules::sort_polled(&mut open.vec, &mut |_| self.s.scan_step())?;
             let mut alts = Leased::new(&self.mem);
             alts.reserve(open.len(), &mut self.mem, self.s)?;
@@ -12265,13 +12297,14 @@ impl<'m> Search<'_, '_, 'm> {
                 } else {
                     dep
                 };
-                let mut made = Vec::with_capacity(n as usize);
+                let mut made = Leased::new(&self.mem);
+                made.reserve(n as usize, &mut self.mem, self.s)?;
                 for _ in 0..n {
                     let y = self.alloc_node(x, false, 0)?;
                     self.apply_global_with_dep(y, dep)?;
                     self.add(y, q, dep)?;
                     self.link(y, r, dep)?;
-                    made.push(y);
+                    made.push(y, &mut self.mem, self.s)?;
                 }
                 for (a_idx, &a) in made.iter().enumerate() {
                     for &b in &made[a_idx + 1..] {
@@ -12597,7 +12630,7 @@ impl<'m> Search<'_, '_, 'm> {
                     self.st.ors.swap_remove(i);
                     continue;
                 }
-                let Con::Or(ds) = self.kb.cons[c as usize].clone() else {
+                let Con::Or(ds) = &self.kb.cons[c as usize] else {
                     self.st.ors.swap_remove(i);
                     continue;
                 };
@@ -12605,6 +12638,7 @@ impl<'m> Search<'_, '_, 'm> {
                     self.st.ors.swap_remove(i);
                     continue;
                 }
+                let ds = Leased::of(ds, &mut self.mem, self.s)?;
                 let mut only: Option<u32> = None;
                 let mut count = 0usize;
                 for &d in ds.iter() {

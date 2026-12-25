@@ -932,6 +932,7 @@ fn new_nominals_are_made_level_by_level_up_to_the_bound() {
         let (sat, level) = deepest(40, &controls);
         assert_eq!(sat, None, "the search declines past the bound");
         assert_eq!(level, MAX_NN_LEVEL);
+        assert!(controls.tally.deepest_nominals.get() > 0);
     }
 }
 
@@ -1423,4 +1424,211 @@ fn a_clique_search_ends_at_its_work_bound() {
     // The bound is on steps alone, so it stops at the same step every time.
     assert_eq!(run(steps - 1).2, taken);
     assert!(run(steps).0.unwrap().is_some());
+}
+
+/// Completes the graph of a module and gives it to `f` before the search ends.
+fn completed(body: &str, limits: &Limits, f: impl FnOnce(&mut Search<'_, '_, '_>)) {
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch_with(limits, |s| {
+        let mut kb = Kb::read_with_mode(&rows, CountedMode::ExplicitOnly, s)
+            .unwrap()
+            .unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        assert_eq!(search.run(&[], false, None).unwrap(), Some(true));
+        f(&mut search);
+        drop(search);
+        kb.free(s);
+    });
+}
+
+/// `n` neighbours of `:hub` over `:r`.
+fn star(n: usize) -> String {
+    (0..n)
+        .map(|i| format!(" ObjectPropertyAssertion(:r :hub :n{i})"))
+        .collect()
+}
+
+/// A restriction over a property that no edge has is still read against every neighbour.
+#[test]
+fn the_check_counts_neighbours_that_a_restriction_passes_over() {
+    let entries = |body: &str| {
+        let controls = Controls::default();
+        assert_eq!(satisfiable(body, None, &controls), Some(true));
+        controls.tally.entries_checked.get()
+    };
+    let (neighbours, properties) = (300, 40);
+    let star = star(neighbours);
+    let plain = entries(&star);
+    type Kind = fn(usize) -> String;
+    let kinds: [(&str, Kind); 4] = [
+        ("universal", |i| {
+            format!(" ClassAssertion(ObjectAllValuesFrom(:p{i} :F) :hub)")
+        }),
+        ("at most", |i| {
+            format!(" ClassAssertion(ObjectMaxCardinality(1 :p{i} :F) :hub)")
+        }),
+        ("guard", |i| {
+            format!(
+                " ClassAssertion(:H :hub)
+                  SubClassOf(ObjectIntersectionOf(:H ObjectSomeValuesFrom(:p{i} :F)) :G{i})"
+            )
+        }),
+        // Its one witness is the last neighbour.
+        ("at least", |i| {
+            format!(
+                " ClassAssertion(ObjectSomeValuesFrom(:p{i} :F) :hub) ClassAssertion(:F :z)
+                  ObjectPropertyAssertion(:p{i} :hub :z)"
+            )
+        }),
+    ];
+    for (name, kind) in kinds {
+        let mut body = star.clone();
+        for i in 0..properties {
+            body.push_str(&kind(i));
+        }
+        let read = entries(&body) - plain;
+        assert!(read >= neighbours * properties, "{name}: {read}");
+    }
+}
+
+#[test]
+fn a_choice_is_charged_beside_the_spare_room_of_its_alternatives() {
+    completed("ClassAssertion(:A :a)", &Limits::default(), |search| {
+        let x = search.st.nom_node[0];
+        let mut alts = Leased::new(&search.mem);
+        for _ in 0..65 {
+            alts.push(Alt::Add(x, TOP), &mut search.mem, search.s)
+                .unwrap();
+        }
+        let capacity = alts.vec.capacity();
+        // The spare room alone is more than a choice takes.
+        assert!((capacity - alts.len()) * size_of::<Alt>() > 2 * size_of::<Choice>());
+        search.choose_leased(alts, 0).unwrap();
+        let choice = search.stack.last().unwrap();
+        assert_eq!(choice.alts.capacity(), capacity);
+        assert!(choice.bytes >= capacity * size_of::<Alt>() + size_of::<Choice>());
+        let other = search.mem.other;
+        search
+            .choose([Alt::Add(x, TOP), Alt::Add(x, TOP)], 0)
+            .unwrap();
+        let added = 2 * size_of::<Alt>() + size_of::<Choice>();
+        assert!(search.stack.last().unwrap().bytes >= added);
+        assert!(search.mem.other >= other + added);
+    });
+}
+
+#[test]
+fn a_copied_buffer_is_admitted_before_it_is_made() {
+    let limits = Limits::default();
+    let open = Cell::new(true);
+    let admit = |_: usize| open.get();
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut mem = Ledger::new(&meter);
+    let entries = vec![7u32; 4 * CHUNK];
+    let copy = Leased::of(&entries, &mut mem, &s).unwrap();
+    assert_eq!(&*copy, &entries[..]);
+    assert_eq!(mem.nodes.get(), size_of_val(&entries[..]));
+    drop(copy);
+    assert_eq!(mem.nodes.get(), 0);
+    drop(mem);
+    assert_eq!(meter.live(), 0);
+    open.set(false);
+    // A meter only asks above its earlier peak, so the refusal needs a new one.
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut mem = Ledger::new(&meter);
+    let refused = Leased::of(&entries, &mut mem, &s);
+    assert!(matches!(refused, Err(Error::Memory { .. })));
+    assert_eq!(mem.nodes.get(), 0);
+}
+
+#[test]
+fn the_edge_rules_charge_their_temporary_buffers() {
+    let mut body = String::from(
+        "ObjectPropertyAssertion(:t :a :b) ClassAssertion(ObjectSomeValuesFrom(:u :B) :a)
+         ObjectPropertyAssertion(:r0 :c :d)",
+    );
+    for i in 1..200 {
+        write!(body, " SubObjectPropertyOf(:r0 :r{i})").unwrap();
+    }
+    for i in 0..300 {
+        write!(body, " ClassAssertion(:C{i} :a)").unwrap();
+    }
+    completed(&body, &Limits::default(), |search| {
+        // The assertion with the most superproperties is the one over `:r0`.
+        let r = (search.kb.obj_assertions.iter())
+            .map(|a| a.2)
+            .max_by_key(|&r| search.kb.sup[r as usize].len())
+            .unwrap();
+        let above = search.kb.sup[r as usize].len();
+        assert!(above >= 200);
+        let (a, _, _) = search.kb.obj_assertions[0];
+        let a = search.st.nom_node[a as usize];
+        let child = search.st.nodes[a as usize].children[0];
+        let b = search.st.nodes[a as usize].links[0].0;
+        let label = search.st.nodes[a as usize].label.len();
+        assert!(label >= 300);
+        let mut charged =
+            |name: &str, least: usize, run: &mut dyn FnMut(&mut Search<'_, '_, '_>)| {
+                let before = search.mem.leased.get();
+                run(search);
+                let bytes = search.mem.leased.get() - before;
+                assert!(bytes >= least, "{name}: {bytes} of {least}");
+            };
+        let new = above * size_of::<u32>();
+        charged("a tree edge", new, &mut |s| s.link(child, r, 0).unwrap());
+        charged("a nominal edge", new, &mut |s| {
+            s.link_graph(a, b, r, 0).unwrap()
+        });
+        let copy = label * size_of::<(u32, u32)>();
+        charged("a loop", new + copy, &mut |s| s.add_self(a, r, 0).unwrap());
+    });
+}
+
+#[test]
+fn the_scans_over_neighbours_ask_the_caller_every_32_entries() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&polls);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            count.fetch_add(1, Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let neighbours = 640;
+    let body = format!("{} ClassAssertion(:C :c)", star(neighbours));
+    completed(&body, &limits, |search| {
+        let (hub, _, r) = search.kb.obj_assertions[0];
+        let hub = search.st.nom_node[hub as usize];
+        let q = intern_class(search.kb, "C", search.s);
+        let not = search.kb.not(q, search.s).unwrap();
+        let mut asked = |name: &str, run: &mut dyn FnMut(&mut Search<'_, '_, '_>)| {
+            let before = polls.load(Relaxed);
+            run(search);
+            let asked = polls.load(Relaxed) - before;
+            assert!(asked >= neighbours / 32, "{name}: {asked}");
+        };
+        asked("witnesses", &mut |s| {
+            assert!(s.collect_most_witnesses(hub, r, q, 1, 0).unwrap().is_none());
+        });
+        asked("choose", &mut |s| {
+            let open = s.find_choose_neighbour(hub, r, q, not, neighbours as u64);
+            assert_eq!(open.unwrap(), None);
+        });
+        asked("new nominals", &mut |s| {
+            assert!(s.nn_applicable(hub, 1, r, q).unwrap().is_none());
+        });
+    });
 }

@@ -109,11 +109,13 @@ impl<'x, 'm> Check<'x, 'm> {
         &self.nodes[x as usize]
     }
 
-    fn rep(&self, mut x: u32) -> u32 {
+    /// The node that `x` was merged into. Each merge on the way counts as an entry.
+    fn rep(&self, mut x: u32) -> Result<u32, Stop> {
         while self.node(x).merged_into != u32::MAX {
+            self.step()?;
             x = self.node(x).merged_into;
         }
-        x
+        Ok(x)
     }
 
     fn has(&self, x: u32, c: u32) -> bool {
@@ -283,14 +285,13 @@ impl<'x, 'm> Check<'x, 'm> {
                     return Err(Halt::Defect(Some(c), "the blocker lacks a concept"));
                 }
                 ensure(
-                    node.self_roles.len() == other.self_roles.len()
-                        && node
-                            .self_roles
-                            .iter()
-                            .zip(&other.self_roles)
-                            .all(|(a, b)| a.0 == b.0),
+                    node.self_roles.len() == other.self_roles.len(),
                     "the blocker has other self-loops",
                 )?;
+                for (a, b) in node.self_roles.iter().zip(&other.self_roles) {
+                    self.step()?;
+                    ensure(a.0 == b.0, "the blocker has other self-loops")?;
+                }
                 ensure(
                     node.links.len() == other.links.len(),
                     "the blocker has other nominal edges",
@@ -298,7 +299,7 @@ impl<'x, 'm> Check<'x, 'm> {
                 for (a, b) in node.links.iter().zip(&other.links) {
                     self.step()?;
                     ensure(
-                        a.1 == b.1 && self.rep(a.0) == self.rep(b.0),
+                        a.1 == b.1 && self.rep(a.0)? == self.rep(b.0)?,
                         "the blocker has other nominal edges",
                     )?;
                 }
@@ -333,7 +334,7 @@ impl<'x, 'm> Check<'x, 'm> {
         for (p, q) in a.anchor_slots.iter().zip(&b.anchor_slots) {
             self.step()?;
             ensure(
-                self.rep(p.rep) == self.rep(q.rep)
+                self.rep(p.rep)? == self.rep(q.rep)?
                     && p.chosen_roles == q.chosen_roles
                     && p.interface_type == q.interface_type,
                 "the blocker's parent has other anchors",
@@ -347,10 +348,10 @@ impl<'x, 'm> Check<'x, 'm> {
     fn plans(&self, x: u32) -> Checked {
         let node = self.node(x);
         for (at, plan) in node.count_plans.iter().enumerate() {
-            ensure(
-                node.count_plans[..at].iter().all(|p| p.comp != plan.comp),
-                "two plans count one component",
-            )?;
+            for earlier in &node.count_plans[..at] {
+                self.step()?;
+                ensure(earlier.comp != plan.comp, "two plans count one component")?;
+            }
             for &(column, child) in &plan.children {
                 self.step()?;
                 let c = self.node(child);
@@ -360,7 +361,7 @@ impl<'x, 'm> Check<'x, 'm> {
                 };
                 ensure(
                     proxy.comp == plan.comp
-                        && self.rep(proxy.owner) == x
+                        && self.rep(proxy.owner)? == x
                         && proxy.multiplicity > 0
                         && proxy.multiplicity == plan.shared.counts[column],
                     "a proxy does not have the number of its plan",
@@ -455,9 +456,14 @@ impl<'x, 'm> Check<'x, 'm> {
             let count = match &child.proxy {
                 None => 1,
                 Some(proxy) => {
-                    let planned = self
-                        .plan(body, proxy.comp)
-                        .is_some_and(|p| p.children.iter().any(|&(_, n)| n == c));
+                    let mut planned = false;
+                    for &(_, n) in self.plan(body, proxy.comp).iter().flat_map(|p| &p.children) {
+                        self.step()?;
+                        planned |= n == c;
+                        if planned {
+                            break;
+                        }
+                    }
                     ensure(planned, "no plan counts a proxy")?;
                     proxy.multiplicity
                 }
@@ -647,7 +653,6 @@ impl<'x, 'm> Check<'x, 'm> {
             not == u32::MAX || not == NO_NEG || !self.has(body, not),
             "a label has a concept and its complement",
         )?;
-        let near = |r: u32| around.iter().filter(move |n| self.joins(at, body, n, r));
         match kb.cons[c as usize] {
             Con::Top => Ok(()),
             Con::Bot => ensure(false, "a label has the empty concept"),
@@ -673,8 +678,9 @@ impl<'x, 'm> Check<'x, 'm> {
                 "a label has a class and its complement",
             ),
             Con::Nom(i) => {
+                let own = self.nom_node.get(i as usize);
                 ensure(
-                    self.nom_node.get(i as usize).map(|&x| self.rep(x)) == Some(body),
+                    own.map(|&x| self.rep(x)).transpose()? == Some(body),
                     "a nominal is true away from its node",
                 )?;
                 ensure(
@@ -711,8 +717,11 @@ impl<'x, 'm> Check<'x, 'm> {
                         "a universal restriction did not enter its automaton",
                     );
                 }
-                for n in near(r) {
+                for n in around {
                     self.step()?;
+                    if !self.joins(at, body, n, r) {
+                        continue;
+                    }
                     ensure(
                         self.has(n.label, f),
                         "a neighbour lacks a universal's value",
@@ -763,8 +772,11 @@ impl<'x, 'm> Check<'x, 'm> {
                 if self.has(body, rest) {
                     return Ok(());
                 }
-                for n in near(r) {
+                for n in around {
                     self.step()?;
+                    if !self.joins(at, body, n, r) {
+                        continue;
+                    }
                     ensure(
                         !self.has(n.label, target),
                         "a guard on a neighbour did not fire",
@@ -774,8 +786,11 @@ impl<'x, 'm> Check<'x, 'm> {
             }
             Con::Least(n, r, q) => {
                 let mut total = 0u128;
-                for w in near(r) {
+                for w in around {
                     self.step()?;
+                    if !self.joins(at, body, w, r) {
+                        continue;
+                    }
                     if self.forces(w.label, q)? {
                         total = total.saturating_add(w.count);
                         if total >= u128::from(n) {
@@ -790,8 +805,11 @@ impl<'x, 'm> Check<'x, 'm> {
             }
             Con::Most(n, r, q) => {
                 let (mut holding, mut possible) = (0u128, 0u128);
-                for w in near(r) {
+                for w in around {
                     self.step()?;
+                    if !self.joins(at, body, w, r) {
+                        continue;
+                    }
                     if self.excludes(w.label, q)? {
                         continue;
                     }
@@ -867,7 +885,8 @@ impl<'x, 'm> Check<'x, 'm> {
     fn assertions(&self) -> Result<(), (u32, Halt)> {
         let kb = self.kb;
         for (i, &x) in self.nom_node.iter().enumerate() {
-            let x = self.rep(x);
+            self.step().map_err(|e| (x, e.into()))?;
+            let x = self.rep(x).map_err(|e| (x, e.into()))?;
             let node = self.node(x);
             let holds = || -> Checked {
                 ensure(
@@ -893,10 +912,11 @@ impl<'x, 'm> Check<'x, 'm> {
             return Ok(());
         }
         for &(a, b, r) in &kb.obj_assertions {
-            let x = self.rep(self.nom_node[a as usize]);
-            let y = self.rep(self.nom_node[b as usize]);
+            let (x, y) = (self.nom_node[a as usize], self.nom_node[b as usize]);
+            self.step().map_err(|e| (x, e.into()))?;
+            let x = self.rep(x).map_err(|e| (x, e.into()))?;
+            let y = self.rep(y).map_err(|e| (y, e.into()))?;
             let holds = || -> Checked {
-                self.step()?;
                 if self.kept(x) && self.kept(y) {
                     return Ok(());
                 }
@@ -916,11 +936,12 @@ impl<'x, 'm> Check<'x, 'm> {
             holds().map_err(|e| (x, e))?;
         }
         for &(a, b) in &kb.same_ind {
-            let x = self.rep(self.nom_node[a as usize]);
-            if x != self.rep(self.nom_node[b as usize]) {
+            let (x, y) = (self.nom_node[a as usize], self.nom_node[b as usize]);
+            self.step().map_err(|e| (x, e.into()))?;
+            let x = self.rep(x).map_err(|e| (x, e.into()))?;
+            if x != self.rep(y).map_err(|e| (y, e.into()))? {
                 return Err((x, Halt::Defect(None, "equal individuals have two nodes")));
             }
-            self.step().map_err(|e| (x, e.into()))?;
         }
         Ok(())
     }
@@ -1004,6 +1025,8 @@ impl<'m> Search<'_, '_, 'm> {
         };
         let result = all();
         drop((around, held));
+        #[cfg(test)]
+        self.kb.controls.tally.entries_checked.add(check.read.get());
         let left = check.work.get();
         *self.work = left;
         match result {
@@ -1050,7 +1073,10 @@ impl<'m> Search<'_, '_, 'm> {
         }
         match self.blocking.narrower() {
             Some(narrower) if blocked => self.narrow_blocking(narrower, map)?,
-            _ => return Err(Stop::Over),
+            _ => {
+                tally!(self.kb, refused);
+                return Err(Stop::Over);
+            }
         }
         Ok(false)
     }
@@ -1138,5 +1164,69 @@ impl<'m> Search<'_, '_, 'm> {
             label(d.node),
             label(d.body),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `f` on a check with no steps left, over `n` individuals that no axiom but their
+    /// declaration mentions. The thirty-second entry read then ends the check.
+    fn without_work(n: usize, chained: bool, f: impl FnOnce(&Check<'_, '_>) -> bool) {
+        let mut body = String::from("Prefix(:=<urn:t:>) Ontology(");
+        for i in 0..n {
+            body.push_str(&format!("Declaration(NamedIndividual(:i{i})) "));
+        }
+        body.push(')');
+        let axioms = crate::ofn_read::parse(&body).unwrap().axioms;
+        let axioms: Vec<Axiom> = axioms.into_iter().collect();
+        let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let admit = |n: usize| n <= 1 << 28;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, &s, &mut work);
+        assert_eq!(search.run(&[], false, None).unwrap(), Some(true));
+        assert_eq!(search.st.nom_node.len(), n);
+        if chained {
+            for x in 0..n as u32 - 1 {
+                Rc::make_mut(&mut search.st.nodes[x as usize]).merged_into = x + 1;
+            }
+        }
+        let map = vec![BlockState::Unblocked; search.st.nodes.len()];
+        let check = Check {
+            kb: search.kb,
+            nodes: &search.st.nodes,
+            nom_node: &search.st.nom_node,
+            map: &map,
+            checked: (&[], &[]),
+            s: &s,
+            work: Cell::new(0),
+            read: Cell::new(0),
+        };
+        assert!(f(&check));
+        drop(search);
+        kb.free(&s);
+    }
+
+    #[test]
+    fn individuals_without_assertions_count_as_entries() {
+        without_work(31, false, |check| check.assertions().is_ok());
+        without_work(32, false, |check| {
+            matches!(check.assertions(), Err((_, Halt::Stop(Stop::Over))))
+        });
+    }
+
+    #[test]
+    fn each_merge_on_the_way_to_a_node_counts_as_an_entry() {
+        without_work(32, true, |check| matches!(check.rep(0), Ok(31)));
+        without_work(33, true, |check| matches!(check.rep(0), Err(Stop::Over)));
     }
 }

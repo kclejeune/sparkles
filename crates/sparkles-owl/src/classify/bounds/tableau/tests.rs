@@ -2963,7 +2963,7 @@ fn lazy_blocking_preserves_a_dirty_suffix_and_removes_stale_blockers() {
         // A choice unblocks a node, and its undo blocks the node again. The other alternative
         // then changes the blocker, which the prefix must read again.
         search
-            .choose(vec![Alt::Add(third, c), Alt::Add(second, c)], 0)
+            .choose([Alt::Add(third, c), Alt::Add(second, c)], 0)
             .unwrap();
         assert!(!search.is_blocked(third).unwrap());
         assert!(!search.is_blocked(child).unwrap());
@@ -4000,7 +4000,7 @@ fn private_label_undo_interleaves_with_whole_node_snapshots() {
             before.bytes,
         );
         search
-            .choose(vec![Alt::Add(root, a), Alt::Add(root, c)], 0)
+            .choose([Alt::Add(root, a), Alt::Add(root, c)], 0)
             .unwrap();
         assert_eq!(search.node_trail.len(), 1);
         assert!(search.snapshots.is_empty());
@@ -4037,7 +4037,7 @@ fn structural_trail_restores_links_and_children_across_a_snapshot() {
         old.links_sig = mix_pair(child, 7);
         let bytes = old.bytes;
         search
-            .choose(vec![Alt::Add(root, a), Alt::Add(root, c)], 0)
+            .choose([Alt::Add(root, a), Alt::Add(root, c)], 0)
             .unwrap();
         search.node(root).unwrap();
         let n = search.insertion(root, 0, Edit::Link).unwrap();
