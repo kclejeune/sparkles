@@ -1,5 +1,6 @@
 //! The ZIP container of a document, read with bounds on every size.
 
+use crate::xml::{self, Node};
 use crate::{Error, Image, Limits};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -101,14 +102,25 @@ impl<'a> Package<'a> {
             .ok_or_else(|| Error::Corrupt(format!("the document has no {name}")))
     }
 
+    /// The tree of an optional XML entry, or `None` when the container has none of that
+    /// name. An entry that is there but cannot be read, is not XML or passes a limit is an
+    /// error, so that its content does not vanish from the rendition without a word.
+    pub fn optional(&mut self, name: &str) -> Result<Option<Node>, Error> {
+        match self.read(name)? {
+            Some(bytes) => xml::parse(&bytes, &self.limits).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The text of a small entry, when it exists and is UTF-8.
     pub fn small_text(&mut self, name: &str, max: usize) -> Option<String> {
         let b = self.read_max(name, max).ok()??;
         String::from_utf8(b).ok()
     }
 
-    /// The relationships of `part` (from `dir/_rels/file.rels`), by id.
-    pub fn rels(&mut self, part: &str) -> HashMap<String, Rel> {
+    /// The relationships of `part` (from `dir/_rels/file.rels`), by id. A part without
+    /// that entry has none.
+    pub fn rels(&mut self, part: &str) -> Result<HashMap<String, Rel>, Error> {
         let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
         let path = if dir.is_empty() {
             format!("_rels/{file}.rels")
@@ -116,11 +128,8 @@ impl<'a> Package<'a> {
             format!("{dir}/_rels/{file}.rels")
         };
         let mut out = HashMap::new();
-        let Ok(Some(bytes)) = self.read(&path) else {
-            return out;
-        };
-        let Ok(root) = crate::xml::parse(&bytes, &self.limits) else {
-            return out;
+        let Some(root) = self.optional(&path)? else {
+            return Ok(out);
         };
         for r in root.descendants("Relationship") {
             let (Some(id), Some(target)) = (r.attr("Id"), r.attr("Target")) else {
@@ -150,7 +159,7 @@ impl<'a> Package<'a> {
                 },
             );
         }
-        out
+        Ok(out)
     }
 
     /// An embedded picture as the caller may hand it to a model, when the limits and the

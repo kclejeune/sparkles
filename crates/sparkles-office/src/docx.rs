@@ -49,18 +49,12 @@ pub fn convert(pkg: &mut Package, limits: &Limits) -> Result<Document, Error> {
     let bytes = pkg.need("word/document.xml")?;
     let root = xml::parse(&bytes, limits)?;
     drop(bytes);
-    let rels = pkg.rels("word/document.xml");
-    let styles = styles(pkg, limits);
-    let numbering = numbering(pkg, limits);
+    let rels = pkg.rels("word/document.xml")?;
+    let styles = styles(pkg)?;
+    let numbering = numbering(pkg)?;
     let mut doc = Doc::new(limits);
-    let footnotes = notes(
-        pkg,
-        limits,
-        "word/footnotes.xml",
-        "footnote",
-        &mut doc.budget,
-    )?;
-    let endnotes = notes(pkg, limits, "word/endnotes.xml", "endnote", &mut doc.budget)?;
+    let footnotes = notes(pkg, "word/footnotes.xml", "footnote", &mut doc.budget)?;
+    let endnotes = notes(pkg, "word/endnotes.xml", "endnote", &mut doc.budget)?;
     let title = title(pkg, limits);
     let mut cx = Cx {
         pkg,
@@ -106,13 +100,10 @@ fn val(n: &Node, child: &str) -> Option<String> {
     n.first(child)?.attr("val").map(str::to_string)
 }
 
-fn styles(pkg: &mut Package, limits: &Limits) -> HashMap<String, Style> {
+fn styles(pkg: &mut Package) -> Result<HashMap<String, Style>, Error> {
     let mut out = HashMap::new();
-    let Ok(Some(b)) = pkg.read("word/styles.xml") else {
-        return out;
-    };
-    let Ok(root) = xml::parse(&b, limits) else {
-        return out;
+    let Some(root) = pkg.optional("word/styles.xml")? else {
+        return Ok(out);
     };
     for s in root.elements().filter(|n| n.name == "style") {
         // a style is looked up and its base followed for every paragraph, so a long id
@@ -133,7 +124,7 @@ fn styles(pkg: &mut Package, limits: &Limits) -> HashMap<String, Style> {
             },
         );
     }
-    out
+    Ok(out)
 }
 
 fn num_pr(n: &Node) -> Option<(u64, usize)> {
@@ -146,13 +137,10 @@ fn num_pr(n: &Node) -> Option<(u64, usize)> {
     Some((id, lvl))
 }
 
-fn numbering(pkg: &mut Package, limits: &Limits) -> Numbering {
+fn numbering(pkg: &mut Package) -> Result<Numbering, Error> {
     let mut out = Numbering::default();
-    let Ok(Some(b)) = pkg.read("word/numbering.xml") else {
-        return out;
-    };
-    let Ok(root) = xml::parse(&b, limits) else {
-        return out;
+    let Some(root) = pkg.optional("word/numbering.xml")? else {
+        return Ok(out);
     };
     for a in root.elements().filter(|n| n.name == "abstractNum") {
         let Some(id) = a.attr("abstractNumId").and_then(|v| v.parse().ok()) else {
@@ -173,26 +161,20 @@ fn numbering(pkg: &mut Package, limits: &Limits) -> Numbering {
             out.nums.insert(id, a);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The text of each footnote or endnote, by id. Each paragraph is read once and charged
 /// to the budget before it is kept.
 fn notes(
     pkg: &mut Package,
-    limits: &Limits,
     part: &str,
     tag: &str,
     budget: &mut Budget,
 ) -> Result<HashMap<String, String>, Error> {
     let mut out = HashMap::new();
-    let Ok(Some(b)) = pkg.read(part) else {
+    let Some(root) = pkg.optional(part)? else {
         return Ok(out);
-    };
-    let root = match xml::parse(&b, limits) {
-        Ok(r) => r,
-        Err(Error::Timeout) => return Err(Error::Timeout),
-        Err(_) => return Ok(out),
     };
     for n in root.elements().filter(|n| n.name == tag) {
         budget.tick()?;

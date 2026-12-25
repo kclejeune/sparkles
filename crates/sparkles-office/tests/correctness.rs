@@ -80,3 +80,86 @@ fn f14_an_empty_shared_string_keeps_its_index() {
     let s = sheets(&f, Format::Xlsx, &Limits::default()).unwrap();
     assert_eq!(s[0].csv, "one\n");
 }
+
+const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// An optional part that is there but cannot be read is an error, since the rendition
+/// would otherwise leave its content out without a word. A document without the part
+/// converts.
+#[test]
+fn a_damaged_optional_part_is_an_error() {
+    let document = format!(
+        "<w:document {W}><w:body><w:p><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"
+    );
+    let docx = [("word/document.xml", document.as_str())];
+    let presentation = format!(
+        r#"<p:presentation xmlns:p="urn:p" xmlns:r="{REL}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#
+    );
+    let slides = format!(
+        r#"<Relationships {RELS}><Relationship Id="rId1" Type="{REL}/slide" Target="slides/slide1.xml"/></Relationships>"#
+    );
+    let notes = format!(
+        r#"<Relationships {RELS}><Relationship Id="rId1" Type="{REL}/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#
+    );
+    let slide = r#"<p:sld xmlns:p="urn:p"><p:cSld><p:spTree/></p:cSld></p:sld>"#;
+    let pptx = [
+        ("ppt/presentation.xml", presentation.as_str()),
+        ("ppt/_rels/presentation.xml.rels", slides.as_str()),
+        ("ppt/slides/slide1.xml", slide),
+        ("ppt/slides/_rels/slide1.xml.rels", notes.as_str()),
+    ];
+    let render = |parts: &[(&str, &str)], format| {
+        to_markdown(&zip(parts), format, &Limits::default()).map(|d| d.markdown)
+    };
+    type Parts<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Parts, Format, &str); 6] = [
+        (&docx, Format::Docx, "word/styles.xml"),
+        (&docx, Format::Docx, "word/numbering.xml"),
+        (&docx, Format::Docx, "word/footnotes.xml"),
+        (&docx, Format::Docx, "word/endnotes.xml"),
+        (&docx, Format::Docx, "word/_rels/document.xml.rels"),
+        (&pptx, Format::Pptx, "ppt/notesSlides/notesSlide1.xml"),
+    ];
+    for (parts, format, damaged) in cases {
+        render(parts, format).unwrap_or_else(|e| panic!("without {damaged}: {e}"));
+        let mut with = parts.to_vec();
+        with.push((damaged, "<a><b></a>"));
+        assert!(render(&with, format).is_err(), "{damaged}");
+    }
+}
+
+/// Without its styles a date cell reads as a day number, so styles that cannot be read
+/// or pass a limit are an error, and so are the workbook's relationships.
+#[test]
+fn damaged_workbook_parts_are_an_error() {
+    let wb = format!(
+        r#"<workbook {X}><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships {RELS}><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    );
+    let sheet = format!(
+        r#"<worksheet {X}><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#
+    );
+    let csv = |rels: &str, styles: Option<&str>, limits: &Limits| {
+        let mut parts = vec![
+            ("xl/workbook.xml", wb.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ];
+        parts.extend(styles.map(|s| ("xl/styles.xml", s)));
+        sheets(&zip(&parts), Format::Xlsx, limits).map(|s| s[0].csv.clone())
+    };
+    let limits = Limits::default();
+    assert_eq!(csv(&rels, None, &limits).unwrap(), "1\n");
+    assert!(csv(&rels, Some("<styleSheet><xf></styleSheet>"), &limits).is_err());
+    assert!(csv("<Relationships><a></Relationships>", None, &limits).is_err());
+    let few = Limits {
+        max_nodes: 50,
+        ..Limits::default()
+    };
+    let many = format!("<styleSheet {X}>{}</styleSheet>", "<xf/>".repeat(100));
+    assert_eq!(csv(&rels, None, &few).unwrap(), "1\n");
+    assert!(csv(&rels, Some(&many), &few).is_err());
+}

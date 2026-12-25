@@ -18,13 +18,13 @@ use std::collections::HashMap;
 pub fn sheets(pkg: &mut Package, limits: &Limits) -> Result<Vec<Sheet>, Error> {
     let wb = pkg.need("xl/workbook.xml")?;
     let wb = xml::parse(&wb, limits)?;
-    let rels = pkg.rels("xl/workbook.xml");
+    let rels = pkg.rels("xl/workbook.xml")?;
     let date1904 = wb
         .find("workbookPr")
         .and_then(|n| n.attr("date1904"))
         .is_some_and(|v| v == "1" || v == "true");
     let mut budget = Budget::new(limits);
-    let dates = date_styles(pkg, limits, &mut budget)?;
+    let dates = date_styles(pkg, &mut budget)?;
     let shared = shared_strings(pkg, limits, &mut budget)?;
     let mut out = Vec::new();
     for (i, s) in wb.descendants("sheet").into_iter().enumerate() {
@@ -121,20 +121,10 @@ const MAX_FORMAT_CODE: usize = 512;
 
 /// For each cell format (`xf`) of `styles.xml`, whether it shows a date or a time. Each
 /// custom code is read once, however many cell formats name it.
-fn date_styles(
-    pkg: &mut Package,
-    limits: &Limits,
-    budget: &mut Budget,
-) -> Result<Vec<bool>, Error> {
-    let Ok(Some(b)) = pkg.read("xl/styles.xml") else {
+fn date_styles(pkg: &mut Package, budget: &mut Budget) -> Result<Vec<bool>, Error> {
+    let Some(root) = pkg.optional("xl/styles.xml")? else {
         return Ok(Vec::new());
     };
-    let root = match xml::parse(&b, limits) {
-        Ok(r) => r,
-        Err(Error::Timeout) => return Err(Error::Timeout),
-        Err(_) => return Ok(Vec::new()),
-    };
-    drop(b);
     let mut custom: HashMap<u32, bool> = HashMap::new();
     for f in root.descendants("numFmt") {
         budget.tick()?;

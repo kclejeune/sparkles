@@ -18,7 +18,7 @@ pub fn convert(pkg: &mut Package, limits: &Limits) -> Result<Document, Error> {
     let bytes = pkg.need("ppt/presentation.xml")?;
     let pres = xml::parse(&bytes, limits)?;
     drop(bytes);
-    let rels = pkg.rels("ppt/presentation.xml");
+    let rels = pkg.rels("ppt/presentation.xml")?;
     // the paths are borrowed from the relationships, because many slide ids may name one
     let mut slides: Vec<&str> = Vec::new();
     for s in pres.descendants("sldId") {
@@ -50,7 +50,7 @@ pub fn convert(pkg: &mut Package, limits: &Limits) -> Result<Document, Error> {
         if root.attr("show") == Some("0") {
             continue;
         }
-        let srels = pkg.rels(path);
+        let srels = pkg.rels(path)?;
         let mut s = Slide {
             pkg: &mut *pkg,
             rels: &srels,
@@ -63,7 +63,7 @@ pub fn convert(pkg: &mut Package, limits: &Limits) -> Result<Document, Error> {
         }
         drop(root);
         let Slide { title, blocks, .. } = s;
-        let notes_text = notes_of(pkg, limits, &srels, &mut doc.budget)?;
+        let notes_text = notes_of(pkg, &srels, &mut doc.budget)?;
         doc.push(Block::Page(n))?;
         let heading = match title.as_deref().map(md::cell).filter(|t| !t.is_empty()) {
             Some(t) => format!("Slide {n}: {t}"),
@@ -108,7 +108,6 @@ pub fn convert(pkg: &mut Package, limits: &Limits) -> Result<Document, Error> {
 /// The paragraphs of a slide's speaker notes.
 fn notes_of(
     pkg: &mut Package,
-    limits: &Limits,
     rels: &HashMap<String, Rel>,
     budget: &mut Budget,
 ) -> Result<Vec<String>, Error> {
@@ -118,13 +117,8 @@ fn notes_of(
     else {
         return Ok(Vec::new());
     };
-    let Ok(Some(b)) = pkg.read(&r.target) else {
+    let Some(root) = pkg.optional(&r.target)? else {
         return Ok(Vec::new());
-    };
-    let root = match xml::parse(&b, limits) {
-        Ok(r) => r,
-        Err(Error::Timeout) => return Err(Error::Timeout),
-        Err(_) => return Ok(Vec::new()),
     };
     let mut out = Vec::new();
     // one walk over the tree: a body placeholder's paragraphs are read and the walk does

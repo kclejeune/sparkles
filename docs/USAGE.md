@@ -5753,7 +5753,8 @@ overruns hold worker slots until completion. OCR in a child process has not been
 Word, PowerPoint and OpenDocument files (`.docx`, `.pptx`, `.odt`, `.odp`) require the
 `office` feature (on by default) and convert to Markdown with headings, lists, tables and
 footnotes; slides add `<!-- Page N -->` markers, `# Slide N: Title` headings and speaker
-notes. Encrypted or legacy binary formats (`.doc`, `.ppt`, `.xls`) are refused. Excel and
+notes. A file whose styles, numbering, notes or relationships are present but cannot be
+read is refused. Encrypted or legacy binary formats (`.doc`, `.ppt`, `.xls`) are refused. Excel and
 OpenDocument spreadsheets (`.xlsx`, `.ods`) generate per-sheet CSVW mapping drafts for up
 to 20 visible sheets, each with a distinct default namespace. Hidden sheets, slides and
 Word text are omitted while hidden rows/columns of visible sheets are preserved; hyperlinks
