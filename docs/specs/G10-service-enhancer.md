@@ -536,9 +536,17 @@ cross-dataset SERVICE.
   loop over an in-process endpoint sends one request at a time. The eager loop now
   holds its answers on a memory charge until it has joined them, where it used to admit
   only the joined rows.
-- A cancelled query sends no later wave. SERVICE can interrupt an in-flight
-  request. The document reader used by `imports=fetch` still checks between
-  reads. Item 1341 covers interruption during a stalled download.
+- A cancelled query sends no later wave and interrupts every request in flight, whether
+  its response has not started or has stalled in the middle of its body. A transfer polls
+  its controls every 20 ms. There is no separate idle timeout, because the time that one
+  request may take bounds a stall as well. That time is the least of the outbound timeout,
+  the request's share of the wave and the query's deadline. A request that ends early
+  closes its connection, frees its slot and gives its unspent time back to the budget.
+- The first request of a wave that fails the query interrupts the others, so a stalled
+  response does not delay an error that is already known. The query ends with that first
+  error. A failure that SILENT suppresses interrupts nothing.
+- A request that the query's deadline or cancellation cuts short fails the query with that
+  error under SILENT too. It never becomes an empty solution.
 - The time to live changes the behaviour of the memory tier, whose entries used to live
   until they were evicted. `--service-cache-ttl 0` keeps that behaviour.
 - A lookup admits a slice copied out of an entry, with its variable names, before it
@@ -554,7 +562,7 @@ cross-dataset SERVICE.
 - Clones and backups carry neither the directory nor `service-cache.json`, so a clone
   starts with an empty cache and the default setting.
 
-**Tests.** `crates/sparkles-core/tests/integration/service_enhancer.rs` adds thirty-five tests against the
+**Tests.** `crates/sparkles-core/tests/integration/service_enhancer.rs` adds thirty-nine tests against the
 in-process endpoint. They cover slices answered inside an entry and sent past it, an
 endpoint that caps its responses without saying so, a LIMIT pushed into a plain SERVICE
 in both execution modes with request-count assertions, `se:cacheLs` and `se:cacheRm` across two scopes with and
@@ -568,7 +576,11 @@ across two callers, a wave out of time under SILENT, removal in an update, a rem
 an EXISTS refused when the query is planned, a guarded view whose exemptions change,
 a disk tier read back after the store is opened again, empty LATERAL groups that release
 their plan leases, a truncated bulk response that falls back to individual retries, and
-a stalled response tail that does not block a non-SILENT limited fill.
+a stalled response tail that does not block a non-SILENT limited fill. Four of them use an
+endpoint that stalls before its headers or inside its body. They run one request at a time,
+bulk requests and parallel waves in both execution modes, and check that cancellation, the
+deadline, the outbound timeout and a failed request of the same wave each end every stalled
+request, close its connection and return its time.
 `crates/sparkles-core/tests/caller_allocations/service_cache_alloc.rs` counts the reading thread's
 allocations to show that a disk entry is refused before it is decoded. Unit tests in `svccache.rs`, `svcdisk.rs`, `store/service_cache.rs`,
 `outbound.rs`, `enhancer.rs`, the server's `auth/api.rs` and the Fuseki converter cover
@@ -605,8 +617,8 @@ acceptance of at least 3 times in the sketch below.
 **Wave F2 Part 2 and pre-v1 simplification S2.** Wave F2 Part 2 (`513dc1c37`, items
 `1340`, `1342`, `1349`) added the `SERVICE` cache admin route, cache metrics and
 `imports=fetch` cancellation. Direct dispatch budget reservation is implemented in
-`crates/sparkles-core/src/outbound.rs`, while item `1341` retains loop and
-parallel-wave stalled-download qualification. Pre-v1 simplification S2 unified eager
+`crates/sparkles-core/src/outbound.rs`. Item `1341` later qualified stalled downloads in
+loops and parallel waves, as the decisions above describe. Pre-v1 simplification S2 unified eager
 `SERVICE` decoding onto the streaming cursor reader and tightened default
 `OutboundPolicy` response and query byte caps from `256 MiB` / `1024 MiB` to `32 MiB`
 / `128 MiB`.

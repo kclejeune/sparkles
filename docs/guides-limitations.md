@@ -10,7 +10,7 @@ This page consolidates the current technical and operational boundaries across a
 
 - Sparkles omits `js:`, `afn:context`, `lfn:`, `JSON` queries, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` syntax.
 - `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order.
-- `SERVICE` cache administration, host-scoped Prometheus metrics, and direct dispatch budget reservation are available, while out-of-order streaming JSON and loop or parallel-wave stalled-download qualification remain open.
+- `SERVICE` cache administration, host-scoped Prometheus metrics, and direct dispatch budget reservation are available. A JSON response with its results before its head streams in cursors, while `SERVICE SILENT`, eager runs and `loop:` requests read it whole first.
 - Exact integer and decimal arithmetic caps at 4,096 digits, non-terminating division keeps 18 digits, and `AVG` rounds repeating quotients to 24 fractional digits.
 - Unprofiled joins use distinct-value estimates.
 - Adaptive replanning and general factorized results remain unavailable.

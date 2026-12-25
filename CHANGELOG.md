@@ -204,8 +204,17 @@
   A malformed identifier returns `400` even when the query pool is busy.
 - Native Graphalytics tests compare BFS, WCC, PageRank, CDLP, LCC and SSSP
   against the pinned directed and undirected examples.
-- Permissive SERVICE reads replay late-head JSON in place. Fuseki assembler
-  requests and startup configuration share endpoint aliases and write checks.
+- **`SERVICE` responses with a late head (`1125`).** Streaming queries emit the rows of a
+  SPARQL JSON response whose results come before its head as they arrive, holding one
+  solution at a time. A response that is cut short, or whose head does not declare a bound
+  variable, fails the query after those rows. `SERVICE SILENT` still buffers its answer.
+- **Stalled `SERVICE` and import downloads (`1341`).** A request that fails a parallel
+  `loop:` wave interrupts the stalled requests beside it. A deadline or cancellation under
+  `SERVICE SILENT` loops now fails the query instead of giving empty rows. Import fetches,
+  refreshes and `LOAD` observe the write's own cancellation and deadline during a stalled
+  transfer, and report a stopped transfer as a cancellation or a timeout.
+- Fuseki assembler requests and startup configuration share endpoint aliases and write
+  checks.
 - Mapping sources keep JSON numeric spellings and compare numbers exactly in
   JSONPath filters. Function maps gain 25 SPARQL names, bringing the total to
   45 SPARQL names and 73 names overall. `ISURI` is an alias of `ISIRI`.

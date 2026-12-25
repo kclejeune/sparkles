@@ -1132,11 +1132,19 @@ Every request of the read draws on one outbound request budget, which bounds the
 and time of all its fetches together, and the earlier of the read's and the write's
 deadlines and the client's cancellation bound everything from the wait for the
 import-map lock to the dispatch, the reads of each body, each parse and each write. The
-outbound client checks a cancellation between these steps, so a server that stalls holds
-the download under way until the policy's time for one request or the deadline, and the
-read then fetches nothing more. The outbound regression test cancels after a partial
-body and checks that the reader discards the document when the peer resumes.
-Interrupting the stalled read itself remains under item 1341.
+outbound client polls these controls while it waits for the headers and for each part of
+the body, so they also interrupt a server that stalls, and the read then fetches nothing
+more. The policy's time for one request bounds a stall without them. The outbound
+regression test cancels after a partial body and checks that the reader discards the
+document when the peer resumes.
+
+The import fetch of a reasoning run (`imports: fetch`) follows the same rule for a first
+fetch and for a refresh. It observes the cancellation and deadline of the request and those
+of its write, and reports a stopped transfer as a cancellation or a timeout and not as a
+warning about the document. A test in `crates/sparkles-reasoner/tests/integration/inputs.rs`
+stalls the headers and the body under each control. It checks that the connection closes,
+the dataset is unchanged and the next fetch succeeds.
+
 A document that cannot be retrieved, because its location is not an http or https URL,
 its server answers an error, its connection fails or its own request times out, or
 that does not parse, is a warning and leaves its import unresolved. A refused

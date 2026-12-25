@@ -1580,9 +1580,33 @@ slower at 12 threads, which is the stage's acceptance gate. The
 
 ### Streamed SERVICE, text and history readers
 
-Strict cursors accept JSON with results before the head by retaining the charged
-wire body and moving the head in front of the results for row-by-row decoding.
-This still delays the first solution until the response is complete.
+Cursors under both policies stream a JSON response whose results come before its head.
+`LateRows` in `sparql/svcread.rs` puts a head of the operator's own variables in front of
+the response and hands each solution to the results parser once its closing brace has
+arrived, so no solution waits for the one after it. It holds the raw bytes of one solution,
+or of the head, on the query's memory charge, and polls cancellation and the deadline
+before each read. A response of 70,000 empty solutions that exceeds a budget of 4 MiB when it is
+buffered streams within it.
+
+The reader closes the parser's document only after it has read the whole response. The
+response must end as JSON, have one head with variables, and declare every variable that a
+solution bound, and only the head may follow the bindings. A cursor without SILENT that
+meets a truncated response or a head that does not fit fails after the rows it has already
+emitted, as it does for a response whose head comes first. A solution may bind a variable
+that the operator does not read, which only the late head can declare. The reader checks
+that variable's term and leaves it out of the solution, and the service cache does not
+store that answer, since the copy would lack the variable.
+
+SILENT still holds the complete answer before its first row, because a later failure must
+turn it into one empty solution. An eager `SERVICE`, including each request of a
+`loop:`, still validates a late-head response to its end and moves the head in front of the
+bindings.
+
+The unit tests in `svcread.rs` count the reads of a scripted response to show that a
+solution leaves before the next read. They compare the solutions with an eager run at read
+sizes from one byte, and cover truncation, misplaced members and undeclared variables.
+`tests/integration/cursor_service.rs` takes two batches while the endpoint still holds the
+end of the bindings and the head back, under both policies.
 
 The second part of item 829 gives three of the refused kinds resumable readers that hold
 one page of their answer between pulls. They serve explicit streaming, and automatic
@@ -1604,13 +1628,10 @@ holds beside the answer. The outbound timeout counts from the start of the reque
 the query's deadline leaves out the time a consumer keeps the cursor waiting, so a slow
 consumer can expire a transfer that an eager run would finish. In part 2, the strict policy
 refused a SILENT SERVICE, which needed its whole answer before its first row, and a JSON
-response whose results come before its head, which [item 1125](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) decodes in
-either order; part 3 below moves SILENT SERVICE onto a native budget-buffered cursor. Under
-the permissive policy, the reader validates the charged late-head JSON through
-EOF, moves the head before the bindings in the same allocation and lets the parser
-decode one solution at a time. The runtime plan reports and retains `fullInputBeforeOutput` on that SERVICE
-node after the response is released. Its refusal inside an EXISTS fails the query, as it
-does outside one.
+response whose results come before its head. Item 1125 later made both policies stream
+that response, as described above, and part 3 below moves SILENT SERVICE onto a native
+budget-buffered cursor. The runtime plan reports `fullInputBeforeOutput` only on a SILENT
+SERVICE node.
 
 A text search with a constant query and no limit, in `cursor/text.rs`, collects its
 scored hits in one pass over each index segment, charging the hit list before each growth,
@@ -1684,13 +1705,11 @@ first pull. `cursor/service.rs` runs `SILENT SERVICE` lazily by draining remote 
 in-process responses into a memory-charged buffer before the first row so open-time and
 mid-stream endpoint failures become one empty solution while cancellation, query
 deadlines, policy refusals, budget limits and strict callee refusals still propagate;
-cache hits stream directly and late-head JSON is accepted under byte metering because the
-operator already reports `fullInputBeforeOutput`. Every built-in form in
+cache hits stream directly. Every built-in form in
 `cursor_inventory.rs` runs natively, and the ARQ property-function and CDT streaming
 suites record zero eager fallbacks. Strict cursors still refuse only unprefixed
-user-registered property functions, legacy eager-only `ViewSource` implementations,
-late-head JSON responses on non-`SILENT` `SERVICE` (tracked in
-[item 1125](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456)) and operators whose `EXISTS` embeds one of those shapes.
+user-registered property functions, legacy eager-only `ViewSource` implementations and
+operators whose `EXISTS` embeds one of those shapes.
 
 Tests compare each reader with eager answers at batch sizes down to one row, refuse the
 budget and row limits where eager execution refuses, measure each reader's heap against
