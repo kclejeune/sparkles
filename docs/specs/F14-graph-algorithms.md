@@ -1047,19 +1047,32 @@ without a new dependency.
   definition are in the schema metadata of both tables, with a version for the layout.
   Parallel edges stay separate rows without an aggregation, and an undirected projection
   has a row for each direction.
+* **Numbering.** The nodes are numbered in the order of their store identifiers. A
+  compaction moves the terms of the delta into the sorted vocabulary and keeps the commit
+  number, so two exports of one commit can number the nodes differently. A numbering that
+  survives a compaction would need a sort of all names for each export. The index is
+  therefore defined within one export only. Every surface gives both tables from one
+  export, and both schemas have the same random UUID in `sparkles.export`. HTTP has no
+  request for a single table. A batch cursor in Rust is bound to the export that made it.
 * **Access and commit.** The export plans an algorithm call on the projection and does not
   run it. The edges therefore come from the same collector, graph view, triple masks and
   projection cache as those of an algorithm, on one snapshot. A graph that the caller may
   not read gives the same empty tables as a graph that does not exist.
 * **Memory and control.** The projection is charged to the query and stays charged until
   the export is dropped. Each record batch of at most 65,536 rows is charged before it is
-  allocated and released after it is written, so no table is ever held whole. Cancellation
-  and the deadline are checked before each batch and within it, and the time spent waiting
-  for the reader is left out of the deadline.
+  allocated and released after it is written, so no table is ever held whole. A schema
+  message is charged with the metadata it is made from, and sizes that the signed fields of
+  the format cannot hold are refused before encoding. Cancellation and the deadline are
+  checked before each batch and for every 4,096 rows of a column, and the time spent waiting
+  for the reader is left out of the deadline. An export of a past state resolves it with
+  `Store::snapshot_for_read`, which charges the replay to the budget of the export and
+  takes its time from the same timeout.
 * **Surfaces.** `Algorithms::export` and `export_of` return the export in Rust.
-  `POST /$/algo/{ds}/export` streams one table or both, under Read through Query, the Query
-  limits, the memory pool and `--max-export-mb`. `sparkles algo export` replaces two files
-  atomically. Python's `export_projection` gives tables with the Arrow PyCapsule interface,
+  `POST /$/algo/{ds}/export` streams both tables, under Read through Query, the Query
+  limits, the memory pool and `--max-export-mb`. `sparkles algo export` writes and syncs two
+  files under exclusively created names, replaces the earlier ones together and puts them
+  back after a failure. A crash between the two renames can still leave files of different
+  exports, which their UUIDs show. Python's `export_projection` gives tables with the Arrow PyCapsule interface,
   whose buffers point into the engine's messages.
 * **Bridge.** Of the bridges that the roadmap named, the DuckDB one was built, as
   `register_duckdb` in the Python module `sparkles.projections`. `write_parquet` in the same
@@ -1068,8 +1081,9 @@ without a new dependency.
   because each can be made from the Arrow tables and would add a dependency to the server.
 * **Tests.** The unit tests decode the streams with a reader of their own and compare fixed
   messages byte for byte. They cover directions, self-loops, multiplicity, weights, isolated
-  and blank nodes, graph grants, batch boundaries, a memory budget smaller than the tables,
-  cancellation and commits. The HTTP, CLI, Rust library and Python surfaces have tests of
+  and blank nodes, graph grants, triple masks, batch boundaries, a memory budget smaller than
+  the tables, the charges of messages and of a replay, size limits, cancellation within a
+  batch, commits and a compaction between two exports. The HTTP, CLI, Rust library and Python surfaces have tests of
   their own, and the Python tests read the tables with pyarrow and DuckDB when those are
   installed. No measurement of the export has been made.
 

@@ -57,7 +57,8 @@
 - Added `POST /$/algo/{ds}/export` and `sparkles algo export`, which write the nodes and
   edges of a graph projection as Arrow IPC streams. The export reads one commit through the
   caller's grants, and the schema metadata names the commit, direction, aggregation,
-  weights and definition.
+  weights and definition. The node numbers hold within one export, whose two tables share
+  the UUID `sparkles.export` and are always written together.
 - Added `Algorithms::export` in Rust and `ds.algorithms.export_projection` in Python, whose
   tables any library that reads the Arrow PyCapsule interface can open. The module
   `sparkles.projections` registers them in a DuckDB connection or writes Parquet files.

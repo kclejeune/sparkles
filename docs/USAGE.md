@@ -4350,8 +4350,16 @@ sparkles algo export --loc ./db --out ./people --projection people --at 42
 
 The command writes `people/nodes.arrows` and `people/edges.arrows` and prints the commit,
 the counts and the definition as JSON. It takes the options `--direction`, `--node-class`,
-`--weight`, `--default-weight`, `--aggregate`, `--graph` and `--timeout`. A server streams
-the same tables from `POST /$/algo/{ds}/export`.
+`--weight`, `--default-weight`, `--aggregate`, `--graph` and `--timeout`, which also covers
+the reading of a past state. A server streams both tables, one after the other, from
+`POST /$/algo/{ds}/export`.
+
+The numbers in the tables are valid only within one export, so the two files belong
+together. The command writes and syncs both under temporary names of its own before it
+replaces the files of an earlier export. When it fails, it puts back the earlier files and
+leaves the other files of the directory alone. A crash of the machine or the process between
+the two renames can leave files of different exports. The schema metadata `sparkles.export`
+is a UUID that is the same in both files of one export, so a reader can check it.
 
 In Python the tables are read in the process, without a file:
 
@@ -4379,8 +4387,10 @@ reader starts at the first row, and DuckDB reads a view again for each query. Th
 holds the projection's memory until it is closed, and batches that were already read stay
 valid after that. The time between two reads does not count against the timeout.
 
-`write_parquet` writes `nodes.parquet` and `edges.parquet` through pyarrow and keeps the
-schema metadata. Sparkles itself writes only the Arrow stream format. Other layouts, such as
+`register_duckdb` refuses two names that differ only in the case of ASCII letters, because
+DuckDB takes them for one view. `write_parquet` writes `nodes.parquet` and `edges.parquet`
+through pyarrow, keeps the schema metadata and replaces the two files together, as the
+command does. Sparkles itself writes only the Arrow stream format. Other layouts, such as
 GraphAr or a PostgreSQL table, are made from these tables with the tools of that format.
 
 The async API has the same call, and the export it returns is read synchronously. The Rust
