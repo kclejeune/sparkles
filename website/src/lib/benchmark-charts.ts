@@ -3679,7 +3679,7 @@ export function buildOwlReasoningImpactChart(
   );
   const elRedesignBench = parseBeforeAfterPair(
     benchmarksMd,
-    /ORE 1559 \(([\d,]+) to ([\d,]+) ms, 8 threads, Atlas\)/i,
+    /ORE 1559\s+\(([\d,]+)\s+to\s+([\d,]+)\s*ms,\s*(?:8 threads|8T),\s*Atlas\)/i,
     "ORE 1559 pair in BENCHMARKS.md",
   );
   if (elRedesignOpt.before !== elRedesignBench.before || elRedesignOpt.after !== elRedesignBench.after) {
@@ -3710,7 +3710,7 @@ export function buildOwlReasoningImpactChart(
   const chebiAfterMs = parseLeadingNumber(cell(chebi8Row, colIndex(elkTable, /^Classifier$/)));
   const parallelElPair = parseBeforeAfterPair(
     benchmarksMd,
-    /ChEBI lite\s+\(([\d,]+) to ([\d,]+) ms, 8 threads, Forge\)/i,
+    /ChEBI lite\s+\(([\d,]+)\s+to\s+([\d,]+)\s*ms,\s*(?:8 threads|8T),\s*Forge\)/i,
     "ChEBI lite parallel EL pair in BENCHMARKS.md",
   );
   if (Math.abs(parallelElPair.after - chebiAfterMs) > 1e-6) {

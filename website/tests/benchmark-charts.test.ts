@@ -1139,10 +1139,13 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       // Updating el-classification/RESULTS.md refreshes the inline OWL reasoning impact chart on internals/reasoning.
       const elFile = path.join(tmpDocs, "benchmarks/el-classification/RESULTS.md");
       assert.ok(entries.get("internals/reasoning")!.body!.includes("75.3% (3,088 → 762 ms)"));
-      fs.writeFileSync(
-        elFile,
-        fs.readFileSync(elFile, "utf8").replace("| 9654 | 3,088 → 762 ms |", "| 9654 | 3,088 → 618 ms |"),
+      const originalEl = fs.readFileSync(elFile, "utf8");
+      const updatedEl = originalEl.replace(
+        /(?<pre>\| 9654 \| 3,088 → )(?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/,
+        "$<pre>618 ms$<post>",
       );
+      assert.notEqual(updatedEl, originalEl, "expected to mutate ORE 9654 cell");
+      fs.writeFileSync(elFile, updatedEl);
       for (const fn of listeners) await fn(elFile);
       assert.ok(entries.get("internals/reasoning")!.body!.includes("80.0% (3,088 → 618 ms)"));
     } finally {
