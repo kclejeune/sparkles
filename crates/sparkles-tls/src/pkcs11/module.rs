@@ -200,8 +200,8 @@ impl Module {
         check(unsafe { f(TRUE, null_mut(), &mut n) }, "C_GetSlotList")?;
         let mut slots = vec![0; size(n, MAX_ITEMS)?];
         n = slots.len() as Ulong;
-        // SAFETY: `slots` has room for `n` slots.
         check(
+            // SAFETY: `slots` has room for `n` slots.
             unsafe { f(TRUE, slots.as_mut_ptr(), &mut n) },
             "C_GetSlotList",
         )?;
@@ -211,8 +211,8 @@ impl Module {
 
     fn token(self, slot: Slot) -> io::Result<TokenInfo> {
         let mut info = TokenInfo::default();
-        // SAFETY: `info` is a valid CK_TOKEN_INFO to write.
         check(
+            // SAFETY: `info` is a valid CK_TOKEN_INFO to write.
             unsafe { function(self.0.get_token_info)?(slot, &mut info) },
             "C_GetTokenInfo",
         )?;
@@ -221,8 +221,8 @@ impl Module {
 
     fn session(self, slot: Slot) -> io::Result<OpenSession> {
         let mut handle = 0;
-        // SAFETY: no callback is given, and `handle` is valid for the write.
         check(
+            // SAFETY: no callback is given, and `handle` is valid for the write.
             unsafe {
                 function(self.0.open_session)?(
                     slot,
@@ -318,8 +318,8 @@ impl OpenSession {
     fn find(&self, template: &mut [sys::Attribute]) -> io::Result<Vec<Object>> {
         let next = function(self.module.0.find_objects)?;
         let end = function(self.module.0.find_objects_final)?;
-        // SAFETY: the template's values are borrowed by the caller for the whole call.
         check(
+            // SAFETY: the template's values are borrowed by the caller for the whole call.
             unsafe {
                 function(self.module.0.find_objects_init)?(
                     self.handle,
@@ -356,15 +356,15 @@ impl OpenSession {
             value: null_mut(),
             len: 0,
         };
-        // SAFETY: a null value asks for the length alone.
         check(
+            // SAFETY: a null value asks for the length alone.
             unsafe { f(self.handle, object, &mut a, 1) },
             "C_GetAttributeValue",
         )?;
         let mut value = vec![0u8; size(a.len, MAX_VALUE)?];
         a.value = value.as_mut_ptr().cast();
-        // SAFETY: `value` has room for the length that `a` gives.
         check(
+            // SAFETY: `value` has room for the length that `a` gives.
             unsafe { f(self.handle, object, &mut a, 1) },
             "C_GetAttributeValue",
         )?;
@@ -429,8 +429,8 @@ impl OpenSession {
     }
 
     fn sign(&self, key: &Token, mechanism: &mut Mechanism, data: &[u8]) -> io::Result<Vec<u8>> {
-        // SAFETY: the mechanism and its parameter live through the call.
         check(
+            // SAFETY: the mechanism and its parameter live through the call.
             unsafe { function(self.module.0.sign_init)?(self.handle, mechanism, key.key) },
             "C_SignInit",
         )?;
@@ -440,8 +440,8 @@ impl OpenSession {
         // enough for RSA keys of 8192 bits
         let mut signature = vec![0u8; 1024];
         let mut len = signature.len() as Ulong;
-        // SAFETY: `data` is valid for its length and `signature` for `len` bytes.
         check(
+            // SAFETY: `data` is valid for its length and `signature` for `len` bytes.
             unsafe {
                 function(self.module.0.sign)?(
                     self.handle,

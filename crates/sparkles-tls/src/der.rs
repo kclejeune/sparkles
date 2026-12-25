@@ -166,11 +166,13 @@ pub(crate) fn text(t: Tlv<'_>) -> Option<String> {
         // GeneralString: only their ASCII part is unambiguous
         0x12 | 0x13 | 0x14 | 0x16 | 0x1a | 0x1b => ascii(t.value),
         // BMPString
-        0x1e if t.value.len() % 2 == 0 => {
+        0x1e if t.value.len().is_multiple_of(2) => {
             let units: Vec<u16> = t
                 .value
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16(&units).ok()
         }
