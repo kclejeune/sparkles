@@ -2834,11 +2834,20 @@ impl Encoder<'_> {
             .inspect_err(|e| self.b.record_failure(e))
     }
 
-    fn encode_iris(&mut self, [s, p, o]: [&str; 3], graph: Option<&str>) -> Result<()> {
-        if let Some(g) = graph
-            && (crate::managed::builtin(g) || self.b.fence.as_ref().is_some_and(|f| f.contains(g)))
-        {
+    /// Refuse a quad of the built-in or managed graph `g`.
+    fn check_graph(&self, g: &str) -> Result<()> {
+        if crate::managed::builtin(g) {
             return Err(crate::managed::protected(g));
+        }
+        match self.b.fence.as_ref().and_then(|f| f.get(g)) {
+            Some(owner) => Err(crate::managed::protected_by(*owner, g)),
+            None => Ok(()),
+        }
+    }
+
+    fn encode_iris(&mut self, [s, p, o]: [&str; 3], graph: Option<&str>) -> Result<()> {
+        if let Some(g) = graph {
+            self.check_graph(g)?;
         }
         self.prepare(s.len() + p.len() + o.len() + 3 + graph.map_or(0, |g| g.len() + 1))?;
         let s = self.iri_cached(s, 0);
@@ -2881,15 +2890,7 @@ impl Encoder<'_> {
         let graph = match &q.graph_name {
             GraphName::DefaultGraph => Resource::Encoded(Id::DEFAULT_GRAPH.0),
             GraphName::NamedNode(n) => {
-                if crate::managed::builtin(n.as_str())
-                    || self
-                        .b
-                        .fence
-                        .as_ref()
-                        .is_some_and(|f| f.contains(n.as_str()))
-                {
-                    return Err(crate::managed::protected(n.as_str()));
-                }
+                self.check_graph(n.as_str())?;
                 Resource::Iri(n.as_str())
             }
             GraphName::BlankNode(b) => {

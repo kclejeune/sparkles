@@ -400,7 +400,10 @@ impl Store {
         }
         // the managed graphs stay protected: the registry needs its reader first
         if !cap.managed.is_empty() {
-            commit::require_reader(dir, crate::managed::READER)?;
+            commit::require_reader(
+                dir,
+                crate::view_contract::graphs::capture_reader(cap.managed.iter().map(|(n, _)| *n)),
+            )?;
             if let Some((_, bytes)) = cap
                 .managed
                 .iter()

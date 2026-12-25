@@ -35,6 +35,10 @@
 //! makes the registry unavailable. Reads continue, and every write of the dataset and
 //! its branches fails closed with `managed-unavailable` until the files are repaired.
 //!
+//! The output graphs of `graph` views have the owner `views`, whose settings are
+//! `view-graphs.json` (see [`crate::view_contract::graphs`]). A refused write to one of
+//! them has the code `view-graph`.
+//!
 //! The registry is shared by the dataset's main store and all its branches, including
 //! branches created before the registry was enabled. Branch directories do not copy
 //! `managed.json`. Backups and clones carry it.
@@ -106,6 +110,8 @@ pub enum OwnerKind {
     Evidence,
     /// The durable job ledger (spec C26), whose settings are `jobs.json`.
     Jobs,
+    /// The `graph` views (spec F13 §2.3), whose settings are `view-graphs.json`.
+    Views,
     /// A further owner for the engine's own tests.
     #[cfg(test)]
     Test,
@@ -114,15 +120,21 @@ pub enum OwnerKind {
 impl OwnerKind {
     /// Every owner this build knows.
     #[cfg(not(test))]
-    pub const ALL: [OwnerKind; 2] = [OwnerKind::Evidence, OwnerKind::Jobs];
+    pub const ALL: [OwnerKind; 3] = [OwnerKind::Evidence, OwnerKind::Jobs, OwnerKind::Views];
     #[cfg(test)]
-    pub const ALL: [OwnerKind; 3] = [OwnerKind::Evidence, OwnerKind::Jobs, OwnerKind::Test];
+    pub const ALL: [OwnerKind; 4] = [
+        OwnerKind::Evidence,
+        OwnerKind::Jobs,
+        OwnerKind::Views,
+        OwnerKind::Test,
+    ];
 
     /// The owner's name in `managed.json`.
     pub fn as_str(self) -> &'static str {
         match self {
             OwnerKind::Evidence => "evidence",
             OwnerKind::Jobs => "jobs",
+            OwnerKind::Views => "views",
             #[cfg(test)]
             OwnerKind::Test => "test",
         }
@@ -138,6 +150,7 @@ impl OwnerKind {
         match self {
             OwnerKind::Evidence => "evidence.json",
             OwnerKind::Jobs => crate::jobs::FILE,
+            OwnerKind::Views => crate::view_contract::graphs::FILE,
             #[cfg(test)]
             OwnerKind::Test => "managed-test.json",
         }
@@ -168,6 +181,7 @@ impl OwnerKind {
                 }
             }
             OwnerKind::Jobs => crate::jobs::check_settings(bytes, profile),
+            OwnerKind::Views => crate::view_contract::graphs::check_settings(bytes, profile),
             #[cfg(test)]
             OwnerKind::Test => None,
         }
@@ -178,6 +192,7 @@ impl OwnerKind {
         match self {
             OwnerKind::Evidence => profile == 1,
             OwnerKind::Jobs => crate::jobs::supports_profile(profile),
+            OwnerKind::Views => profile == crate::view_contract::graphs::PROFILE,
             #[cfg(test)]
             OwnerKind::Test => profile == 1,
         }
@@ -448,11 +463,14 @@ pub enum ManagedErrorKind {
     /// The server's declared evidence settings differ from the settings recorded on the
     /// dataset, so typed evidence operations are refused until reconciled (spec C25, C19).
     EvidenceSettingsDrift,
+    /// A write other than the view's own would change the output graph of a `graph` view
+    /// (spec F13 §2.3).
+    ViewGraph,
 }
 
 impl ManagedErrorKind {
     /// Every kind, in declaration order.
-    pub const ALL: [ManagedErrorKind; 28] = [
+    pub const ALL: [ManagedErrorKind; 29] = [
         ManagedErrorKind::Protected,
         ManagedErrorKind::Unavailable,
         ManagedErrorKind::UnsupportedProfile,
@@ -481,6 +499,7 @@ impl ManagedErrorKind {
         ManagedErrorKind::JobsOverloaded,
         ManagedErrorKind::JobsRecovering,
         ManagedErrorKind::EvidenceSettingsDrift,
+        ManagedErrorKind::ViewGraph,
     ];
 
     /// The stable code of the kind.
@@ -514,6 +533,7 @@ impl ManagedErrorKind {
             ManagedErrorKind::JobsOverloaded => "jobs-overloaded",
             ManagedErrorKind::JobsRecovering => "jobs-recovering",
             ManagedErrorKind::EvidenceSettingsDrift => "evidence-settings-drift",
+            ManagedErrorKind::ViewGraph => "view-graph",
         }
     }
 
@@ -547,7 +567,8 @@ pub struct ManagedError {
     /// `evidence-conflict`, `projection-unavailable` and `identity-conflict`,
     /// `configuration-history-inactive` for a historical evidence read of a store
     /// without activated configuration history, and the job codes `lease-lost`,
-    /// `publication-conflict`, `jobs-overloaded` and `jobs-recovering`
+    /// `publication-conflict`, `jobs-overloaded` and `jobs-recovering`, and `view-graph`
+    /// for a write to the output graph of a view
     pub code: &'static str,
     pub message: String,
 }
@@ -590,7 +611,8 @@ impl ManagedError {
             | ManagedErrorKind::LeaseLost
             | ManagedErrorKind::PublicationConflict
             | ManagedErrorKind::JobsRecovering
-            | ManagedErrorKind::EvidenceSettingsDrift => 409,
+            | ManagedErrorKind::EvidenceSettingsDrift
+            | ManagedErrorKind::ViewGraph => 409,
             ManagedErrorKind::JobsOverloaded => 429,
             ManagedErrorKind::AuthorityChanged | ManagedErrorKind::ProjectionUnavailable => 503,
         }
@@ -621,6 +643,19 @@ pub(crate) fn protected(iri: &str) -> Error {
             "graph <{iri}> is managed by a profile; change it through the profile's operations, or detach it first"
         ),
     )
+}
+
+/// The refusal of an ordinary write to the graph `iri` of `owner`.
+pub(crate) fn protected_by(owner: OwnerKind, iri: &str) -> Error {
+    if owner == OwnerKind::Views {
+        return ManagedError::error(
+            ManagedErrorKind::ViewGraph,
+            format!(
+                "graph <{iri}> is the output of a view, and only the view writes it; delete the view first"
+            ),
+        );
+    }
+    protected(iri)
 }
 
 fn unavailable(reason: &str) -> Error {
@@ -657,6 +692,9 @@ pub(crate) struct Installed {
     /// Review-policy configuration for support-aware projection visibility
     /// (spec C25 §5, item 582), computed once when this registry revision is installed.
     evidence_visibility: crate::access::triples::evidence::EvidenceConfig,
+    /// The graphs that a view wrote and nobody declassified, resolved once like
+    /// `evidence_visibility` since every request of a restricted caller asks for them.
+    view_marks: Arc<[Box<str>]>,
 }
 
 impl Installed {
@@ -700,7 +738,9 @@ impl Installed {
             crate::access::triples::evidence::ProjectionConfig::from_installed_parts(
                 &graphs, &settings,
             );
+        let view_marks = crate::view_contract::graphs::marks(&settings);
         Ok(Installed {
+            view_marks,
             graphs,
             by_key,
             settings,
@@ -741,6 +781,11 @@ impl Installed {
         self.evidence_visibility.clone()
     }
 
+    /// The marked output graphs of views (see [`crate::view_contract::graphs`]).
+    pub(crate) fn view_marks(&self) -> Arc<[Box<str>]> {
+        self.view_marks.clone()
+    }
+
     /// The owner of the graph whose vocabulary key is `key`.
     pub(crate) fn owner_of_key(&self, key: &[u8]) -> Option<OwnerKind> {
         self.by_key.get(key).copied()
@@ -750,13 +795,13 @@ impl Installed {
         !self.by_key.is_empty()
     }
 
-    /// The managed graph IRIs, for a builder that sees parsed quads.
-    pub(crate) fn iris(&self) -> Arc<rustc_hash::FxHashSet<Box<str>>> {
+    /// The managed graph IRIs and their owners, for a builder that sees parsed quads.
+    pub(crate) fn iris(&self) -> GraphFence {
         Arc::new(
             self.graphs
                 .owners
-                .values()
-                .flat_map(|e| e.graphs.iter().map(|g| g.as_str().into()))
+                .iter()
+                .flat_map(|(owner, e)| e.graphs.iter().map(move |g| (g.as_str().into(), *owner)))
                 .collect(),
         )
     }
@@ -983,12 +1028,12 @@ impl<'a> Admission<'a> {
             return Ok(());
         }
         let iri = String::from_utf8_lossy(key.strip_prefix(b"<").unwrap_or(key));
-        Err(protected(&iri))
+        Err(protected_by(owner, &iri))
     }
 }
 
 /// A builder-side check of parsed quads: a quad in a managed graph refuses the build.
-pub(crate) type GraphFence = Arc<rustc_hash::FxHashSet<Box<str>>>;
+pub(crate) type GraphFence = Arc<FxHashMap<Box<str>, OwnerKind>>;
 
 // ------------------------------------------------------------------ the file ------
 
@@ -1156,6 +1201,7 @@ fn decode_inner(
             &installed.graphs,
             &installed.settings,
         );
+    installed.view_marks = crate::view_contract::graphs::marks(&installed.settings);
     Ok(installed)
 }
 

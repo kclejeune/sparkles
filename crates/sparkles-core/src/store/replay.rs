@@ -88,8 +88,16 @@ impl Store {
             deadline: o.deadline,
             ..Default::default()
         };
+        // run records stay on the branch whose gated merge wrote them (C31), and views
+        // write their output graphs on each branch themselves
+        let local = tgt.branch_local_graphs();
         // the target must hold the base's state: nothing of its own to merge with
-        if base != tc && !self.toggles(set, base, tc, &dopts)?.is_empty() {
+        if base != tc
+            && self
+                .toggles(set, base, tc, &dopts)?
+                .keys()
+                .any(|k| !local.contains(&*k[0]))
+        {
             return Err(branch::conflict(
                 "not-fast-forward",
                 format!(
@@ -103,8 +111,6 @@ impl Store {
             commits.extend((lo + 1..=through).map(|s| (bid, s)));
         }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
-        // run records stay on the branch whose gated merge wrote them (C31)
-        let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
         // Preflight source visibility across the entire chosen replay range before the
         // first write so a later hidden commit never fails after publishing earlier ones
         // (r2 P2.6).
@@ -128,7 +134,9 @@ impl Store {
                     .map_err(super::merge::gone)?;
                 let toggles: super::merge::Toggles = d
                     .keys()
-                    .filter(|(_, k)| k[0] != runs && (o.include_inferences || k[0] != inferred))
+                    .filter(|(_, k)| {
+                        !local.contains(&*k[0]) && (o.include_inferences || k[0] != inferred)
+                    })
                     .map(|(op, k)| (k.clone(), op == DiffOp::Add))
                     .collect();
                 if !toggles.is_empty() {
@@ -174,7 +182,7 @@ impl Store {
                 .map_err(super::merge::gone)?;
             let mut changes: Vec<(QuadKey, bool)> = Vec::new();
             for (op, k) in d.keys() {
-                if k[0] == runs {
+                if local.contains(&*k[0]) {
                     continue;
                 }
                 if !o.include_inferences && k[0] == inferred {
@@ -330,7 +338,7 @@ impl Store {
             return Err(branch::change_request_required(name));
         }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
-        let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
+        let local = target.branch_local_graphs();
         let mut terms_from = txn.mark.unreserved_from;
         let mut wal_file = FileProjection {
             end: txn.guard.wal_len,
@@ -365,7 +373,7 @@ impl Store {
                 let toggles: super::merge::Toggles = changes
                     .keys()
                     .filter(|(_, k)| {
-                        k[0] != runs && (options.include_inferences || k[0] != inferred)
+                        !local.contains(&*k[0]) && (options.include_inferences || k[0] != inferred)
                     })
                     .map(|(op, k)| (k.clone(), op == DiffOp::Add))
                     .collect();
@@ -412,7 +420,7 @@ impl Store {
             };
             let start = txn.log.len();
             for (operation, key) in changes.keys() {
-                if key[0] == runs || (!options.include_inferences && key[0] == inferred) {
+                if local.contains(&*key[0]) || (!options.include_inferences && key[0] == inferred) {
                     continue;
                 }
                 let added = operation == DiffOp::Add;

@@ -122,7 +122,8 @@ fn managed_category(kind: ManagedErrorKind) -> ErrorCategory {
         | ManagedErrorKind::PublicationConflict
         | ManagedErrorKind::JobsOverloaded
         | ManagedErrorKind::JobsRecovering
-        | ManagedErrorKind::EvidenceSettingsDrift => ErrorCategory::Conflict,
+        | ManagedErrorKind::EvidenceSettingsDrift
+        | ManagedErrorKind::ViewGraph => ErrorCategory::Conflict,
     }
 }
 

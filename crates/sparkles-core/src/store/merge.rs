@@ -842,12 +842,13 @@ impl Store {
         } else {
             changes_to(theirs)?
         };
-        // Run records stay on the branch whose gated merge wrote them (C31): neither
-        // side's changes to the runs graph are merged.
-        let runs = crate::id::iri_key(crate::guard::RUNS_GRAPH);
+        // Run records stay on the branch whose gated merge wrote them (C31), and a view's
+        // output graph is derived again on each branch: neither side's changes to them
+        // are merged.
+        let local = tgt.branch_local_graphs();
         let (mut t_o, mut t_t) = (t_o, t_t);
-        t_o.retain(|k, _| *k[0] != *runs.as_slice());
-        t_t.retain(|k, _| *k[0] != *runs.as_slice());
+        t_o.retain(|k, _| !local.contains(&*k[0]));
+        t_t.retain(|k, _| !local.contains(&*k[0]));
         self.check_source_visibility(theirs, base, virtual_base.is_some(), &t_t, o)?;
         let snap = tgt.snapshot();
         o.progress.report(0.5, "finding conflicts");
@@ -1478,7 +1479,9 @@ fn unchanged_target_toggles(
         .branch
         .as_deref()
         .unwrap_or(crate::branch::MAIN);
-    let t = store.toggles(set, base, tc, dopts)?;
+    let mut t = store.toggles(set, base, tc, dopts)?;
+    let local = store.branch_local_graphs();
+    t.retain(|k, _| !local.contains(&*k[0]));
     if t.is_empty() {
         return Ok(t);
     }

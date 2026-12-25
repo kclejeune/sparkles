@@ -1453,6 +1453,7 @@ impl BackupCapture {
     /// materialized checkpoint, never remote range receipts. The read-only
     /// recovery check also validates the reader of the recovered control records.
     pub(crate) fn staged_reader(root: &Path) -> Result<u32> {
+        use crate::view_contract::graphs;
         use crate::{commit, jobs, managed};
         crate::formats::check_configuration_versions(root)?;
         let mut reader = commit::OLDEST_DATASET_READER;
@@ -1479,6 +1480,9 @@ impl BackupCapture {
             if root.join(owner.settings_file()).try_exists()? {
                 reader = reader.max(managed::READER);
             }
+        }
+        if root.join(graphs::FILE).try_exists()? {
+            reader = reader.max(graphs::READER);
         }
         if root.join(jobs::FILE).try_exists()? {
             let settings = crate::formats::read_bounded(
@@ -1782,6 +1786,12 @@ fn protect_capture_reader(
         .any(|f| f.path == super::source_manifests::CURRENT)
     {
         reader = reader.max(super::source_manifests::READER);
+    }
+    if files
+        .iter()
+        .any(|f| f.path == crate::view_contract::graphs::FILE)
+    {
+        reader = reader.max(crate::view_contract::graphs::READER);
     }
     if reader == crate::commit::OLDEST_DATASET_READER {
         return Ok(());

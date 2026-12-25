@@ -2533,11 +2533,17 @@ impl Store {
         Ok(())
     }
 
-    /// `BranchProtected` for a commit of `kind` on a protected branch: merges and the
-    /// embedding worker's commits pass, unless the branch has been deleted or retired.
+    /// `BranchProtected` for a commit of `kind` on a protected branch: merges, the
+    /// embedding worker's commits and the views' commits pass, unless the branch has been deleted or
+    /// retired.
     pub(crate) fn check_protected(&self, kind: CommitKind) -> Result<()> {
         self.check_branch_writable()?;
-        if self.branch_protected() && !matches!(kind, CommitKind::Merge | CommitKind::Embed) {
+        if self.branch_protected()
+            && !matches!(
+                kind,
+                CommitKind::Merge | CommitKind::Embed | CommitKind::View
+            )
+        {
             return Err(branch::protected(&self.branch_name()));
         }
         Ok(())

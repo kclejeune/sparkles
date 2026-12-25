@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod budget;
+pub mod graphs;
 pub mod inference;
 pub mod operation;
 pub mod persist;

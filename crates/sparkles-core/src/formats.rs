@@ -206,6 +206,7 @@ pub const DATASET: FileKind = FileKind {
         crate::format6::BP128_READER,
         crate::format6::DEFAULT_GSPO_READER,
         crate::format6::runs::READER,
+        crate::view_contract::graphs::READER,
     ],
 };
 
@@ -1094,6 +1095,11 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("managed.json", crate::managed::FORMAT),
     ds("evidence.json", 1),
     ds("jobs.json", crate::jobs::FORMAT),
+    // the output graphs of `graph` views (see `crate::view_contract::graphs`)
+    ds(
+        crate::view_contract::graphs::FILE,
+        crate::view_contract::graphs::FORMAT,
+    ),
     // durable source holds (see `crate::holds`): format 2 adds cross-dataset `forDatasetId`
     ds(crate::holds::FILE, crate::holds::FORMAT),
     // replication role, followers, holds and crash-safe promotion marker (spec F10):
@@ -1147,7 +1153,12 @@ pub fn informational(name: &str) -> bool {
 /// managed-graph registry and its owners' settings. A registry this build cannot
 /// enforce keeps the dataset readable and refuses every write instead (see
 /// [`crate::managed`]).
-pub const WRITE_FENCED_SETTINGS: &[&str] = &["managed.json", "evidence.json", "jobs.json"];
+pub const WRITE_FENCED_SETTINGS: &[&str] = &[
+    "managed.json",
+    "evidence.json",
+    "jobs.json",
+    crate::view_contract::graphs::FILE,
+];
 
 /// Dataset settings files that refuse the open only when they are of a newer version.
 /// Any other damage keeps the dataset open and makes the file's owner fail closed:

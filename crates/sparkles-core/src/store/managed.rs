@@ -352,6 +352,48 @@ impl Store {
         }
     }
 
+    /// The graphs that a view without `declassify` wrote and nobody declassified since,
+    /// for this store's dataset (see [`crate::view_contract::graphs`]). It reads one
+    /// in-memory snapshot. A registry that cannot be enforced answers from the file on
+    /// disk, and an unreadable file is an error, so that a caller can refuse the read.
+    pub fn undeclassified_view_graphs(&self) -> Result<Arc<[Box<str>]>> {
+        use crate::view_contract::graphs;
+        match self.managed_state().as_deref() {
+            None => Ok(Arc::default()),
+            Some(ManagedState::Installed(i)) => Ok(i.view_marks()),
+            Some(ManagedState::Unavailable { reason, .. }) => {
+                let Some(root) = self.managed_root() else {
+                    return Err(ManagedError::error(
+                        ManagedErrorKind::Unavailable,
+                        reason.clone(),
+                    ));
+                };
+                match std::fs::read(root.join(graphs::FILE)) {
+                    Ok(b) => Ok(graphs::ViewGraphs::parse(&b)?
+                        .undeclassified()
+                        .map(Box::from)
+                        .collect()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Arc::default()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    /// The vocabulary keys of the graphs whose content belongs to one branch: the run
+    /// records of gated merges (spec C31) and the output graphs of views, which each
+    /// branch's own view maintains. Merges and replays leave them out on both sides.
+    pub(super) fn branch_local_graphs(&self) -> rustc_hash::FxHashSet<Box<[u8]>> {
+        let mut out = rustc_hash::FxHashSet::default();
+        out.insert(crate::id::iri_key(crate::guard::RUNS_GRAPH).into());
+        if let Some(ManagedState::Installed(i)) = self.managed_state().as_deref()
+            && let Some(views) = i.graphs.owners.get(&OwnerKind::Views)
+        {
+            out.extend(views.graphs.iter().map(|g| crate::id::iri_key(g).into()));
+        }
+        out
+    }
+
     /// The bytes of `owner`'s settings file as the installed registry records them,
     /// `None` when the owner is not enabled. Fails with `managed-unavailable` when the
     /// registry cannot be enforced.

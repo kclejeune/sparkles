@@ -74,12 +74,15 @@ pub enum CommitKind {
     /// community reports written by a GraphRAG build (spec C22 §4). An older release
     /// reads the code as [`Unknown`](CommitKind::Unknown).
     Graphrag,
+    /// the changes of the `graph` views' output graphs (spec F13 §2.3). An older release
+    /// reads the code as [`Unknown`](CommitKind::Unknown).
+    View,
     /// a WAL commit written by an older version after this one had upgraded the database
     Unknown,
 }
 
 impl CommitKind {
-    const ALL: [CommitKind; 18] = [
+    const ALL: [CommitKind; 19] = [
         CommitKind::Create,
         CommitKind::Baseline,
         CommitKind::Update,
@@ -97,6 +100,7 @@ impl CommitKind {
         CommitKind::Revert,
         CommitKind::CherryPick,
         CommitKind::Graphrag,
+        CommitKind::View,
         CommitKind::Unknown,
     ];
 
@@ -120,6 +124,7 @@ impl CommitKind {
             CommitKind::Revert => 14,
             CommitKind::CherryPick => 15,
             CommitKind::Graphrag => 16,
+            CommitKind::View => 17,
             CommitKind::Unknown => 255,
         }
     }
@@ -151,6 +156,7 @@ impl CommitKind {
             CommitKind::Revert => "revert",
             CommitKind::CherryPick => "cherry-pick",
             CommitKind::Graphrag => "graphrag",
+            CommitKind::View => "view",
             CommitKind::Unknown => "unknown",
         }
     }
@@ -524,11 +530,13 @@ pub const DATASET_FORMAT: u32 = 2;
 /// origins, see [`crate::store::configuration_history`], and 12: the C26 outbox and recurring
 /// jobs, 13: private analysis records, and 14: source checkpoints, see
 /// [`crate::store::source_manifests`], 15: shared `partitioned` ownership, 16: cold segment
-/// references, 17: binary characteristic sets, 18: BP01 column frames and 19: virtual default GSPO). Readers 1 to 4 named the pre-release
+/// references, 17: binary characteristic sets, 18: BP01 column frames, 19: virtual default
+/// GSPO, 20: immutable runs, and 21: the output graphs of views and their marks, see
+/// [`crate::view_contract::graphs`]). Readers 1 to 4 named the pre-release
 /// forms, a dataset without branches, relinked generations, framed delta vocabularies or
 /// log headers, and [`OLDEST_DATASET_READER`] is the first one this build reads.
 /// [`crate::formats::DATASET`] lists them.
-pub const DATASET_READER: u32 = crate::format6::runs::READER;
+pub const DATASET_READER: u32 = crate::view_contract::graphs::READER;
 
 /// The reader an imported destination (clones and new-identity restores of stores with
 /// activated configuration history) requires: reader 11, so releases before format 2
