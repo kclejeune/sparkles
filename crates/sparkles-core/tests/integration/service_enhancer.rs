@@ -732,6 +732,140 @@ fn a_streamed_loop_sends_the_requests_of_an_eager_run() {
     assert_eq!(streamed(&silent, 1).0, rows(&data, &silent));
 }
 
+/// A streamed loop hands out the rows of one wave of requests before it sends the next
+/// wave, also when one input batch holds the inputs of many requests, so a consumer that
+/// stops early sends no more (roadmap item 1777).
+#[test]
+fn a_streamed_loop_answers_before_it_sends_the_next_wave() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let data = store(&departments(9));
+    let ep = Endpoint::start(data.clone(), Duration::ZERO);
+    let o = CursorOptions {
+        batch_rows: 64,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    let text = |service: &str, limit: &str| {
+        format!(
+            "SELECT ?d ?p {{ ?d a <urn:Department> {service}{}> {{ ?d <urn:hasEmployee> ?p }} }} {limit}",
+            ep.url()
+        )
+    };
+    // the requests of the first wave, and those of the whole run
+    for (service, first, all) in [
+        ("SERVICE <loop:", 1, 9),
+        ("SERVICE <loop:bulk+4:", 1, 3),
+        ("SERVICE <loop:parallel+3:", 3, 9),
+        ("SERVICE <loop:bulk+2:parallel+2:", 2, 5),
+    ] {
+        let q = text(service, "");
+        let expected = rows(&data, &q);
+        assert_eq!(ep.take().len(), all, "{q}");
+        let mut c = select_cursor(data.snapshot(), &q, &opts(), &o).unwrap();
+        let batch = c.next_batch().unwrap().expect("a first batch");
+        assert!(batch.len() < expected.len(), "{q}");
+        assert_eq!(ep.queries.lock().unwrap().len(), first, "{q}");
+        let mut n = batch.len();
+        drop(batch);
+        while let Some(b) = c.next_batch().unwrap() {
+            n += b.len();
+        }
+        assert_eq!(n, expected.len(), "{q}");
+        assert_eq!(ep.take().len(), all, "{q}");
+        // a LIMIT that the first wave fills, and a cursor closed after one batch
+        let mut c = select_cursor(data.snapshot(), &text(service, "LIMIT 1"), &opts(), &o).unwrap();
+        assert_eq!(c.next_batch().unwrap().unwrap().len(), 1);
+        assert!(c.next_batch().unwrap().is_none());
+        assert_eq!(ep.take().len(), first, "{q} LIMIT 1");
+        let mut c = select_cursor(data.snapshot(), &q, &opts(), &o).unwrap();
+        assert!(c.next_batch().unwrap().is_some());
+        c.close();
+        drop(c);
+        assert_eq!(ep.take().len(), first, "{q} closed");
+    }
+}
+
+/// An endpoint that starts to fail in the middle of a streamed loop: with SILENT the rows
+/// of the answered inputs stay and each input after them has one empty solution, and
+/// without it the cursor fails after those rows.
+#[test]
+fn a_streamed_silent_loop_keeps_the_rows_before_a_failure() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let data = store(&departments(9));
+    let ep = Endpoint::start(data.clone(), Duration::ZERO);
+    let o = CursorOptions {
+        batch_rows: 64,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    for silent in ["SILENT ", ""] {
+        let q = format!(
+            "SELECT ?d ?p {{ ?d a <urn:Department> SERVICE {silent}<loop:{}> {{ ?d <urn:hasEmployee> ?p }} }}",
+            ep.url()
+        );
+        ep.failing.store(false, Ordering::SeqCst);
+        let mut c = select_cursor(data.snapshot(), &q, &opts(), &o).unwrap();
+        let first = c.next_batch().unwrap().expect("a first batch");
+        assert!((0..first.len()).all(|r| first.row(r).unwrap().values()[1].is_some()));
+        drop(first);
+        ep.failing.store(true, Ordering::SeqCst);
+        if silent.is_empty() {
+            assert!(matches!(c.next_batch(), Err(Error::Service(_))));
+            continue;
+        }
+        let mut unbound = 0;
+        while let Some(b) = c.next_batch().unwrap() {
+            for r in 0..b.len() {
+                assert!(b.row(r).unwrap().values()[1].is_none());
+                unbound += 1;
+            }
+        }
+        assert_eq!(unbound, 8);
+    }
+}
+
+/// The rows of one input that come out after different waves name the same blank nodes,
+/// as the rows of an eager run do.
+#[test]
+fn a_streamed_loop_keeps_the_blank_nodes_of_an_input() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let data = store(
+        "<urn:d1> <urn:is> <urn:D> .
+<urn:d2> <urn:is> <urn:D> .
+<urn:d1> <urn:q> _:x .
+<urn:d2> <urn:q> _:y .
+",
+    );
+    let ep = Endpoint::start(data.clone(), Duration::ZERO);
+    let q = format!(
+        "SELECT ?d ?b {{ VALUES ?x {{ 1 2 3 }} ?d <urn:is> <urn:D> SERVICE <loop:{}> {{ ?d <urn:q> ?b }} }}",
+        ep.url()
+    );
+    let distinct = |rows: Vec<String>| {
+        assert_eq!(rows.len(), 6);
+        rows.into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(distinct(rows(&data, &q)), 2);
+    for batch_rows in [1, 2, 64] {
+        let o = CursorOptions {
+            batch_rows,
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        };
+        let mut c = select_cursor(data.snapshot(), &q, &opts(), &o).unwrap();
+        let mut out = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            for r in 0..b.len() {
+                let row = b.row(r).unwrap();
+                out.push(row.values().iter().map(short).collect::<Vec<_>>().join(" "));
+            }
+        }
+        assert_eq!(distinct(out), 2, "{batch_rows}");
+    }
+}
+
 /// A streamed loop counts the rows it joins against the work limit as an eager run
 /// does: both count the same rows, and a limit one row short of that count stops both
 /// (item 829).

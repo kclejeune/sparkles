@@ -625,6 +625,15 @@ loops and parallel waves, as the decisions above describe. Pre-v1 simplification
 `OutboundPolicy` response and query byte caps from `256 MiB` / `1024 MiB` to `32 MiB`
 / `128 MiB`.
 
+**Streamed loops.** Item 1777 made the cursor's loop send one wave of requests at a time,
+`n` requests with `parallel+n` and one without it. It used to send every request that an
+input batch filled before it returned a row. Rows whose inputs are answered, by a request or
+the cache, come out before the next wave goes out. The requests of a drained cursor are
+those of an eager run. The loop also keeps the blank nodes of an input's labels, so rows
+of one input that come out after different waves name the same nodes. Each request's answer
+is still read whole, because a bulk answer counts only once its end marker has arrived.
+The change has not been timed.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Cache, parallel requests and metrics** (item 38, Tier 4, [ROADMAP](../ROADMAP.md)).

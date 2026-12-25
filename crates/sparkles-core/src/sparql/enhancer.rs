@@ -1312,8 +1312,15 @@ fn ends_query(e: &Error, silent: bool) -> bool {
 }
 
 /// The rows of one input, as a table of `vars`, leaving out the variables in `skip`
-/// (substituted ones, whose value the input has).
-fn to_table(ctx: &Ctx, rows: &Rows, vars: &[VarId], skip: &FxHashSet<VarId>) -> Table {
+/// (substituted ones, whose value the input has). `bnodes` holds the blank node of this
+/// query for each label of the rows.
+fn to_table(
+    ctx: &Ctx,
+    rows: &Rows,
+    vars: &[VarId],
+    skip: &FxHashSet<VarId>,
+    bnodes: &mut FxHashMap<String, Id>,
+) -> Table {
     let tvars: Vec<VarId> = vars.iter().copied().filter(|v| !skip.contains(v)).collect();
     let cols: Vec<Option<usize>> = tvars
         .iter()
@@ -1323,13 +1330,12 @@ fn to_table(ctx: &Ctx, rows: &Rows, vars: &[VarId], skip: &FxHashSet<VarId>) -> 
         })
         .collect();
     let mut t = Table::new(tvars);
-    let mut bnodes = FxHashMap::default();
     let mut row = vec![Id::UNDEF; cols.len()];
     for r in &rows.rows {
         for (o, c) in row.iter_mut().zip(&cols) {
             *o = c
                 .and_then(|c| r[c].as_ref())
-                .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, &mut bnodes));
+                .map_or(Id::UNDEF, |term| ctx.intern_remote_term(term, bnodes));
         }
         t.push_row(&row);
     }
@@ -1358,7 +1364,9 @@ pub(super) fn run_remote(
     // The eager loop admits its answers as they arrive and holds them on one charge
     // until it has joined them.
     let held = ctx.charge(0)?;
-    run.send(ctx, spec, rl, true, &mut |bytes| held.resize(bytes))?;
+    run.send(ctx, spec, rl, true, usize::MAX, &mut |bytes| {
+        held.resize(bytes)
+    })?;
     let t = run.join(ctx, spec, l, vars)?;
     drop(held);
     Ok((t, run.stats))
@@ -1388,6 +1396,9 @@ pub(super) struct RemoteRun {
     /// the inputs that the cache did not have and no request has answered, in the order
     /// they first appeared
     missing: Vec<usize>,
+    /// the blank nodes that the labels of a key's solutions became, for the keys whose
+    /// solutions have any, so that a later join of the same key gives the same nodes
+    bnodes: FxHashMap<Vec<Id>, FxHashMap<String, Id>>,
     /// the bytes of the answers the inputs hold, summed as they arrive
     held: u64,
     pub stats: LoopStats,
@@ -1465,6 +1476,7 @@ impl RemoteRun {
             by_values: FxHashMap::default(),
             by_key: FxHashMap::default(),
             missing: Vec::new(),
+            bnodes: FxHashMap::default(),
             held: 0,
             stats: LoopStats::default(),
             _outer_lease,
@@ -1610,8 +1622,15 @@ impl RemoteRun {
         Ok(())
     }
 
+    /// Whether the unanswered inputs fill a request.
+    pub(super) fn fills_request(&self, rl: &RemoteLoop) -> bool {
+        self.missing.len() >= rl.bulk.max(1)
+    }
+
     /// Send the requests for the unanswered inputs: the full bulk requests among them,
-    /// and with `all` the last partial one too. After each request it passes `admit` the
+    /// and with `all` the last partial one too, in at most `waves` waves of parallel
+    /// requests. The inputs that remain keep their order, so the requests of several
+    /// calls are the ones that one call sends. After each request it passes `admit` the
     /// answer bytes the loop then holds ([`RemoteRun::answer_bytes`]), so a caller that
     /// charges them refuses the loop before it sends the next request. Keys and inputs
     /// are already covered by `self.kept_lease`.
@@ -1621,6 +1640,7 @@ impl RemoteRun {
         spec: &LateralSpec,
         rl: &RemoteLoop,
         all: bool,
+        waves: usize,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let bulk = rl.bulk.max(1);
@@ -1631,6 +1651,19 @@ impl RemoteRun {
         if ready == 0 {
             return Ok(());
         }
+        // an in-process endpoint answers one request at a time
+        let width = if super::exec::is_local(ctx, rl.endpoint.as_str()) {
+            1
+        } else {
+            // A cursor may still hold its input SERVICE open. Size the
+            // wave here, after pulling the inputs, when its slot is visible.
+            // With no slot, a single open reports the local admission error.
+            let slots = ctx
+                .outbound_budget
+                .service_slots(ctx.outbound.service_parallel_max);
+            rl.parallel.min(slots).max(1)
+        };
+        let ready = ready.min(waves.saturating_mul(width).saturating_mul(bulk));
         let missing: Vec<usize> = self.missing.drain(..ready).collect();
         let mut held = self.held;
         let (names, outer, pattern) = (&self.names, &self.outer, &self.pattern);
@@ -1692,18 +1725,6 @@ impl RemoteRun {
         };
         let cache = &ctx.snap.results.service;
         let chunks: Vec<&[usize]> = missing.chunks(bulk).collect();
-        // an in-process endpoint answers one request at a time
-        let width = if super::exec::is_local(ctx, rl.endpoint.as_str()) {
-            1
-        } else {
-            // A cursor may still hold its input SERVICE open. Size the
-            // wave here, after pulling the inputs, when its slot is visible.
-            // With no slot, a single open reports the local admission error.
-            let slots = ctx
-                .outbound_budget
-                .service_slots(ctx.outbound.service_parallel_max);
-            rl.parallel.min(slots).max(1)
-        };
         // Up to `width` requests go out at once. Their answers are taken in the order of
         // the inputs, so neither the answer nor the requests that follow depend on
         // which response came first, and no wave starts after a failure.
@@ -1817,10 +1838,11 @@ impl RemoteRun {
         Ok(())
     }
 
-    /// How many of the first rows of `l` have answered inputs. The unanswered inputs are
-    /// the last to appear, so every row before the first unanswered one is answered.
-    pub(super) fn answered(&self, spec: &LateralSpec, l: &Table) -> usize {
-        (0..l.len())
+    /// The first row of `l` at or after `from` whose input has no answer, or the number of
+    /// rows. The unanswered inputs are the last to appear, so the rows before it are all
+    /// answered.
+    pub(super) fn answered(&self, spec: &LateralSpec, l: &Table, from: usize) -> usize {
+        (from..l.len())
             .find(|&i| {
                 self.by_key
                     .get(&Self::key(spec, l, i))
@@ -1881,7 +1903,17 @@ impl RemoteRun {
                 .filter(|(_, v)| v.is_some())
                 .map(|(k, _)| *k)
                 .collect();
-            let r = to_table(ctx, rows, &rvars, &skip);
+            let mut fresh = FxHashMap::default();
+            let bnodes = self.bnodes.get_mut(key).unwrap_or(&mut fresh);
+            let r = to_table(ctx, rows, &rvars, &skip, bnodes);
+            if !fresh.is_empty() {
+                // the labels are charged as they are interned
+                let slot = key_bytes(key.len()) + size_of::<FxHashMap<String, Id>>() as u64;
+                if !ctx.retain_bytes(slot) {
+                    ctx.check()?;
+                }
+                self.bnodes.insert(key.clone(), fresh);
+            }
             // one eager call counts the solutions of each key once
             if !std::mem::replace(counted, true) {
                 self.stats.solutions += r.len();

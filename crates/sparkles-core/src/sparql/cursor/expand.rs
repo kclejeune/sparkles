@@ -112,11 +112,22 @@ pub(super) struct Expand {
 /// A remote LATERAL across its input's batches.
 struct Remote {
     run: crate::sparql::enhancer::RemoteRun,
-    /// The input rows whose inputs a request has still to answer.
+    /// Input rows, of which those from `at` on have still to be joined.
     held: Option<Buffer>,
+    at: usize,
     /// The charge of the answers the loop keeps for inputs that later rows repeat;
     /// distinct keys and inputs are charged continuously on `run`.
     answers: OwnedCharge,
+}
+
+impl Remote {
+    /// The end of the held rows that can be joined, which start at `at`.
+    fn answered(&self, spec: &crate::sparql::lateral::LateralSpec) -> usize {
+        match &self.held {
+            Some(held) => self.run.answered(spec, &held.table, self.at),
+            None => self.at,
+        }
+    }
 }
 
 /// The distinct argument values of a search over its group across all of its batches.
@@ -311,10 +322,12 @@ impl Expand {
             && self.remote.as_ref().is_none_or(|r| r.held.is_none())
     }
 
-    /// Read one input batch into a remote LATERAL, send the requests its unanswered
-    /// inputs fill, and join the rows whose inputs have answers. A request carries
-    /// `bulk` inputs, so the loop holds the rows of a partial request until the input
-    /// brings more inputs or ends.
+    /// Join the next held rows of a remote LATERAL whose inputs have answers. When the
+    /// next row's input has none, first send one wave of requests, after reading another
+    /// input batch if the unanswered inputs do not fill a request. The rows of a wave
+    /// therefore come out before the next wave is sent, and a consumer that stops early
+    /// sends no further request. A request carries `bulk` inputs, so the loop holds the
+    /// rows of a partial request until the input brings more inputs or ends.
     fn remote(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -330,46 +343,65 @@ impl Expand {
             None => self.remote.insert(Box::new(Remote {
                 run: crate::sparql::enhancer::RemoteRun::new(ctx, spec, rl)?,
                 held: None,
+                at: 0,
                 answers: OwnedCharge::new(ctx, 0)?,
             })),
         };
-        if !child.done
-            && let Some(batch) = child.next(ctx, options, options.batch_rows.max(1))?
-        {
-            remote.run.add(ctx, spec, rl, &batch.table)?;
-            // Keys and inputs are already charged on `remote.run`; admit any cached answers
-            // read during `add` before any request is sent.
-            remote.answers.resize(remote.run.answer_bytes())?;
-            match &mut remote.held {
-                Some(held) => {
-                    super::merge::append(ctx, held, &batch.table, 0..batch.table.len)?;
+        let mut end = remote.answered(spec);
+        if end == remote.at {
+            if !child.done
+                && !remote.run.fills_request(rl)
+                && let Some(batch) = child.next(ctx, options, options.batch_rows.max(1))?
+            {
+                remote.run.add(ctx, spec, rl, &batch.table)?;
+                // Keys and inputs are already charged on `remote.run`; admit any cached
+                // answers read during `add` before any request is sent.
+                remote.answers.resize(remote.run.answer_bytes())?;
+                match remote.held.take() {
+                    Some(held) => {
+                        // the joined rows leave before the new ones come
+                        let mut rest = match remote.at {
+                            0 => held,
+                            at => copy_rows(ctx, &held.table, at, held.table.len - at)?
+                                .expect("rows without an answer"),
+                        };
+                        super::merge::append(ctx, &mut rest, &batch.table, 0..batch.table.len)?;
+                        remote.held = Some(rest);
+                    }
+                    None => remote.held = Some(batch),
                 }
-                None => remote.held = Some(batch),
+                remote.at = 0;
+                end = remote.answered(spec);
+            }
+            if end == remote.at {
+                let Remote { run, answers, .. } = &mut **remote;
+                run.send(ctx, spec, rl, child.done, 1, &mut |bytes| {
+                    answers.resize(bytes)
+                })?;
+                end = remote.answered(spec);
             }
         }
-        let Remote { run, answers, .. } = &mut **remote;
-        run.send(ctx, spec, rl, child.done, &mut |bytes| {
-            answers.resize(bytes)
-        })?;
         self.counters = Some(remote.run.stats.counters());
         self.note = Some(remote.run.stats.note());
-        let Some(held) = remote.held.take() else {
-            return Ok(None);
-        };
-        let n = remote.run.answered(spec, &held.table);
-        if n == 0 {
-            remote.held = Some(held);
+        if end == remote.at {
             return Ok(None);
         }
+        let held = remote.held.take().expect("answered rows");
+        let from = std::mem::replace(&mut remote.at, end);
         let len = held.table.len;
-        let prefix = match n == len {
-            true => held,
-            false => {
-                let prefix = copy_rows(ctx, &held.table, 0, n)?.expect("answered rows");
-                remote.held = copy_rows(ctx, &held.table, n, len - n)?;
+        let prefix = match (from, end == len) {
+            (0, true) => held,
+            (_, last) => {
+                let prefix = copy_rows(ctx, &held.table, from, end - from)?.expect("answered rows");
+                if !last {
+                    remote.held = Some(held);
+                }
                 prefix
             }
         };
+        if remote.held.is_none() {
+            remote.at = 0;
+        }
         let table = remote.run.join(ctx, spec, &prefix.table, &self.node.vars)?;
         drop(prefix);
         // The loop's kernel runs outside the eager executor, which counts its rows.
