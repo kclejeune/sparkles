@@ -22,6 +22,7 @@ mod backup;
 mod branch_ops;
 mod branches;
 mod clone;
+mod clone_transfer;
 mod cost;
 mod embeddings;
 #[cfg(feature = "fmt")]

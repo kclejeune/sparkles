@@ -2619,7 +2619,10 @@ impl AppState {
         );
         let (kind, dataset) = (kind.as_str(), dataset.as_str());
         let mut q = self.task_queue.inner.lock();
-        let counted = !kind.starts_with("backup-");
+        // An export serves a request that is waiting for its bytes. It runs under the
+        // request limits, since a clone between two servers whose slots are taken by each
+        // other's clones could otherwise never start.
+        let counted = !kind.starts_with("backup-") && kind != EXPORT_TASK;
         let permit = self
             .workers
             .enter()
@@ -2828,6 +2831,10 @@ fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
         }
     }
 }
+
+/// The kind of the task that lists an archive export while its response is sent. It takes
+/// no task slot.
+pub const EXPORT_TASK: &str = "export";
 
 /// Finished tasks kept in the task list (`/$/tasks`); queued and running tasks are
 /// never dropped from it.

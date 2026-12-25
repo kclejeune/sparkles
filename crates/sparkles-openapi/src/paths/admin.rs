@@ -257,10 +257,11 @@ pub(super) fn datasets(p: &mut Paths) {
             .errors(&[400, 409]);
 
         GET "/$/export/{ds}" => "exportArchive", "Export one dataset snapshot"
+            .doc("The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.")
             .see("clone")
-            .params(&["branch", "at"])
+            .params(&["branch", "at", "timeout"])
             .resp("200", "A Sparkles archive with a checked trailer.", Some(media_content([("application/vnd.sparkles.export", binary())])))
-            .errors(&[400, 403, 410]);
+            .errors(&[400, 403, 408, 410]);
 
         POST "/$/datasets/{ds}/clone" => "cloneDataset", "Clone a dataset"
             .doc("Copies one consistent snapshot into a new persistent dataset. Parameters come from the query string, a form or a JSON body.")

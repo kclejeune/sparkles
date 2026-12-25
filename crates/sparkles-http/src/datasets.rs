@@ -1060,6 +1060,10 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
 }
 
+/// `GET /$/export/{ds}[?branch=&at=&timeout=]`: stream one snapshot as an archive. The
+/// export is listed as a task until its last byte is sent, so that cancelling the task,
+/// closing the connection or passing the deadline each stop it. A remote clone sends the
+/// time it has left as `timeout`, so both servers give up at the same moment.
 pub(super) async fn export(
     State(st): St,
     Path(name): Path<String>,
@@ -1075,25 +1079,74 @@ pub(super) async fn export(
         ));
     }
     let ds = dataset(&st, &name)?;
-    let at = history::at_param(&Params::from_query(&uri))?;
+    let params = Params::from_query(&uri);
+    let at = history::at_param(&params)?;
+    let timeout = timeout_param(&st, &params);
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let (done, ended) = std::sync::mpsc::channel::<stream::StreamEnd>();
+    let task = st.start_task_opts(
+        st.next_task_id(),
+        sparkles_runtime::state::EXPORT_TASK,
+        &name,
+        None,
+        true,
+        move |h| {
+            // A producer that never ran drops its sender.
+            let end = ended.recv().map_err(|_| sparkles::Error::Cancelled)?;
+            match end.error {
+                None => {
+                    h.set_detail(json!({ "bytes": end.bytes, "millis": end.serialize_ms as u64 }));
+                    Ok(format!("exported {} bytes", end.bytes))
+                }
+                // The body timer also sets the cancel flag, so its own reason comes first.
+                Some(e @ (sparkles::Error::Timeout | sparkles::Error::BudgetExceeded(_))) => {
+                    Err(e.into())
+                }
+                Some(_) if end.disconnected || h.is_cancelled() => {
+                    Err(sparkles::Error::Cancelled.into())
+                }
+                Some(e) => Err(e.into()),
+            }
+        },
+    );
+    if !task.active() {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
+    }
+    // Dropped with this future or with the response body, whichever the client leaves.
+    let guard = sparkles_runtime::obs::CancelOnDrop(task.cancel.clone());
     let opts = sparkles::store::CloneOptions {
         at,
-        deadline: std::time::Instant::now().checked_add(st.default_timeout),
+        deadline,
+        cancel: Some(task.cancel.clone()),
         label: "export".into(),
         ..Default::default()
     };
-    let stream = stream::serialize_timed(
+    let control = stream::StreamControl::new(task.cancel, deadline, Default::default(), None);
+    // The body timer ends a transfer whose producer waits for the reader or has finished.
+    let mut timeouts = stream_timeouts(&st);
+    timeouts.transfer = Some(timeouts.transfer.map_or(timeout, |t| t.min(timeout)));
+    let stream = stream::serialize_controlled(
         st.limits.max_export_bytes,
-        stream_timeouts(&st),
+        control,
+        false,
+        timeouts,
         move |w| ds.store.export_archive(w, &opts),
-        |end| stream_end_log("archive export", &end),
+        move |end| {
+            stream_end_log("archive export", &end);
+            let _ = done.send(end);
+        },
     )
-    .await?;
+    .await
+    .map_err(|e| params::with_timeout(e, Some(timeout)))?;
     let abort = stream.abort_handle();
     let body = match stream {
         stream::Serialized::Whole { body, .. } => axum::body::Body::from(body),
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => body,
     };
+    let body = axum::body::Body::new(params::CancelBody {
+        inner: body,
+        _cancel: guard,
+    });
     let mut response = (
         [(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)],
         body,
@@ -1114,7 +1167,12 @@ struct RemoteArchive {
     credential: Option<String>,
 }
 
-async fn remote_archive(st: &AppState, remote: RemoteArchive) -> ApiResult<axum::body::Body> {
+/// Open the export of a remote dataset, which both servers end at `deadline`.
+async fn remote_archive(
+    st: &AppState,
+    remote: RemoteArchive,
+    deadline: std::time::Instant,
+) -> ApiResult<axum::body::Body> {
     let invalid = || err(StatusCode::BAD_REQUEST, "expected a remote dataset URL");
     let mut url = url::Url::parse(&remote.url).map_err(|_| invalid())?;
     if url.query().is_some()
@@ -1147,11 +1205,15 @@ async fn remote_archive(st: &AppState, remote: RemoteArchive) -> ApiResult<axum:
     if let Some(at) = remote.at {
         url.query_pairs_mut().append_pair("at", &at);
     }
+    // The source runs the export as its own task. A source that cannot see this server
+    // disconnect still stops on time.
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(sparkles::Error::Timeout.into());
+    }
+    url.query_pairs_mut()
+        .append_pair("timeout", &format!("{:.3}", left.as_secs_f64().max(0.001)));
     let policy = &st.outbound;
-    let deadline = std::time::Instant::now()
-        + st.default_timeout
-            .min(policy.timeout)
-            .min(policy.request_timeout);
     let download = policy
         .open_source_download(url.as_str(), deadline, 0, token.as_deref())
         .await?;
@@ -1178,6 +1240,42 @@ async fn remote_archive(st: &AppState, remote: RemoteArchive) -> ApiResult<axum:
     Ok(axum::body::Body::from_stream(chunks))
 }
 
+/// Where a clone task gets its archive from.
+enum ArchiveSource {
+    /// The request's handler receives the upload and hands it over whole.
+    Upload(tokio::sync::oneshot::Receiver<sparkles::Result<Spooled>>),
+    Remote(RemoteArchive),
+}
+
+/// What a clone task reports for a transfer that failed with `e`.
+fn transfer_error(what: &str, e: &ApiError) -> sparkles::Error {
+    match e.status() {
+        StatusCode::REQUEST_TIMEOUT => sparkles::Error::Timeout,
+        status => sparkles::Error::invalid(format!("{what} failed ({status})")),
+    }
+}
+
+/// Wait for `work` on a task's thread until the task is cancelled or its deadline passes.
+/// Dropping `work` then closes its connection and removes its temporary file.
+fn wait_transfer<T>(
+    runtime: &tokio::runtime::Handle,
+    ctl: &sparkles::task::Control,
+    work: impl Future<Output = sparkles::Result<T>>,
+) -> sparkles::Result<T> {
+    runtime.block_on(async {
+        tokio::pin!(work);
+        loop {
+            ctl.check()?;
+            tokio::select! {
+                answer = &mut work => break answer,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+    })
+}
+
+/// Import an uploaded or remote archive as a clone task. The task is listed, and can be
+/// cancelled, before the first byte of the archive arrives.
 async fn transfer(
     st: Arc<AppState>,
     source: String,
@@ -1198,13 +1296,17 @@ async fn transfer(
     let reservation = st
         .reserve(&name, &id)
         .map_err(sparkles_runtime::http::errors::conflict)?;
-    // The upload must finish before the HTTP response. Remote downloads
-    // run inside the cancellable task and use the server's async reactor.
-    let data = match (body, remote) {
-        (Some(b), None) => Ok(spool(b, &mut BodyBudget::new(&st.limits)).await?),
-        (None, Some(r)) => Err((tokio::runtime::Handle::current(), r)),
+    // The handler reads an upload while the task waits for it, so a task that is still
+    // queued does not stall the client. Remote downloads run inside the task.
+    let (upload, data) = match (body, remote) {
+        (Some(body), None) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some((body, tx)), ArchiveSource::Upload(rx))
+        }
+        (None, Some(r)) => (None, ArchiveSource::Remote(r)),
         _ => return Err(err(StatusCode::BAD_REQUEST, "choose one archive source")),
     };
+    let runtime = tokio::runtime::Handle::current();
     let server = st.clone();
     let mut audit = sparkles_runtime::audit::PendingClone::new(
         sparkles_runtime::audit::Actor::request(&p),
@@ -1213,29 +1315,48 @@ async fn transfer(
     let from = source.clone();
     let task = st.start_task_opts(id, "clone", &source, Some(&name), true, move |handle| {
         let ctl = handle.control();
-        let data = match data {
-            Ok(upload) => upload,
-            Err((runtime,remote)) => {
-                ctl.progress.report(0.01,"downloading remote archive");
-                let download = async {
-                    let body = remote_archive(&server,remote).await?;
-                    spool(body, &mut BodyBudget::new(&server.limits)).await
-                };
-                let result = runtime.block_on(async {
-                    tokio::pin!(download);
-                    loop {
-                        ctl.check()?;
-                        tokio::select! {
-                            answer = &mut download => break answer.map_err(|e| sparkles::Error::invalid(
-                                format!("remote archive failed ({})",e.status()))),
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-                        }
-                    }
+        let (code, data) = match data {
+            ArchiveSource::Upload(upload) => {
+                ctl.progress.report(0.01, "receiving archive");
+                let received = wait_transfer(&runtime, &ctl, async {
+                    // The handler goes away with its client.
+                    upload.await.unwrap_or_else(|_| {
+                        Err(sparkles::Error::invalid("the archive upload was interrupted"))
+                    })
                 });
-                if result.is_err() { audit.failed("archive-download"); }
-                result?
+                ("archive-upload", received)
+            }
+            ArchiveSource::Remote(remote) => {
+                ctl.progress.report(0.01, "downloading remote archive");
+                let policy = &server.outbound;
+                let deadline = std::time::Instant::now()
+                    + server
+                        .default_timeout
+                        .min(policy.timeout)
+                        .min(policy.request_timeout);
+                let mut limited = ctl.clone();
+                limited.deadline = Some(deadline);
+                let received = wait_transfer(&runtime, &limited, async {
+                    let download = async {
+                        let body = remote_archive(&server, remote, deadline).await?;
+                        spool(body, &mut BodyBudget::new(&server.limits)).await
+                    };
+                    download.await.map_err(|e| {
+                        // Whichever side noticed first, the shared deadline is the reason.
+                        if std::time::Instant::now() >= deadline {
+                            sparkles::Error::Timeout
+                        } else {
+                            transfer_error("remote archive", &e)
+                        }
+                    })
+                });
+                ("archive-download", received)
             }
         };
+        if data.is_err() {
+            audit.failed(code);
+        }
+        let data = data?;
         ctl.progress.report(0.3,"building archive");
         let mut reader: Box<dyn std::io::Read + '_> = match &data {
             Spooled::Memory(bytes, _) => Box::new(bytes.as_slice()),
@@ -1251,6 +1372,34 @@ async fn transfer(
             "graphs":report.graphs,"bytes":report.bytes,"millis":report.millis,"forkedFrom":report.forked_from}));
         Ok(format!("imported {} quads", report.quads))
     });
+    if let Some((body, mut tx)) = upload {
+        let mut budget = BodyBudget::new(&st.limits);
+        let received = tokio::select! {
+            received = spool(body, &mut budget) => received,
+            // The task drops its receiver when it is cancelled, queued or running.
+            () = tx.closed() => Err(sparkles::Error::Cancelled.into()),
+        };
+        let failure = match received {
+            Ok(data) => tx
+                .send(Ok(data))
+                .err()
+                .map(|_| ApiError::from(sparkles::Error::Cancelled)),
+            Err(e) => {
+                let _ = tx.send(Err(transfer_error("archive upload", &e)));
+                Some(e)
+            }
+        };
+        if let Some(e) = failure {
+            // The client may retry at once, so answer after the task releases the name.
+            for _ in 0..200 {
+                if st.reserved_by(&name).as_deref() != Some(&task.id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            return Err(e);
+        }
+    }
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/$/tasks/{}", task.id))],

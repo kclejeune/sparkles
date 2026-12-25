@@ -228,7 +228,9 @@
   Added the `SERVICE` cache admin route, host-scoped Prometheus metrics and
   `imports=fetch` cancellation, preserved paused views in in-memory clones, added local
   `load`/`patch`/`infer` previews and general `If-Match` commit preconditions for SPARQL
-  Update, added remote branch relinking and archive clone transfers, restored snapshot
+  Update, added remote branch relinking and archive clone transfers, ran
+  `GET /$/export/{ds}` as a cancellable `export` task that takes a `timeout` and shares a
+  remote clone's deadline, made archive uploads cancellable, restored snapshot
   text indexes from history-enabled backups, and added CSVW `strict` and `warn` error
   modes.
 - **Graphalytics reference harness and `algo:` completion (`8`).** Extended the

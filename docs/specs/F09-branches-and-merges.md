@@ -16,7 +16,7 @@
 > cherry-picks and automatic recursive virtual merge bases from Phase 3. Explicit
 > relinking of persistent linked branches is available in Rust, the offline CLI, the
 > HTTP API (`POST /$/branches/{ds}/{name}/relink`) and the Python, Node and JVM
-> bindings. Cross-server clones are not built.
+> bindings. Clones from another server and through archive files have shipped as well.
 >
 > **User docs:** [API: Branches and merges](../API.md#branches-and-merges) ·
 > [Usage: Branches and merges](../USAGE.md#branches-and-merges) ·
@@ -1525,6 +1525,25 @@ The branch relink command can submit the server's cancellable relink task
 and follow its result. Archive transfers preserve the selected source commit in the
 clone's lineage.
 
+Cross-server clones ship as designed in §2.11. The source runs
+`GET /$/export/{ds}` as a cancellable `export` task. The receiving server sends the
+time left before its transfer deadline as the export's `timeout`, so both tasks stop
+at one deadline, and closing the connection cancels the source's task. The export
+takes no task slot, because two servers cloning from each other with every slot in use
+could otherwise wait for each other. It runs under the request limits instead. An
+uploaded archive is received while its clone task is listed, queued or running, and
+cancelling the task ends the upload, deletes its temporary file and releases the
+reserved name. The [archive transfer reference](../API.md#archive-transfer) gives the
+limits that apply.
+
+The router and command-line tests clone a chosen branch and commit between two servers
+and compare the result with an uploaded archive and with an archive imported offline.
+The copies agree on quads, stored blank-node labels, prefixes, settings, `forkedFrom`
+and the origin record. The tests also cover a source that times out, disconnects,
+cancels its export or refuses the credential, cancellation during the export and the
+upload, and truncated or altered archives. No failure publishes a dataset or keeps its
+name reserved.
+
 Merge, revert and cherry-pick requests accept `expect.targetId` alongside the existing
 head expectations. The UUID pins the resolved target branch incarnation and returns
 412 if it changed. The head check retains its existing `409 head-moved` behavior.
@@ -1944,7 +1963,7 @@ Tier 5, [ROADMAP](../ROADMAP.md)).
   passed) using `SPARKLES_TOKEN` or saved credentials, dispatches
   `POST /$/branches/{ds}/{name}/relink` with `Prefer: respond-async`, follows the
   `relink` task with progress and prints the `RelinkResult` in text and JSON forms.
-* **Cross-server clones and archive transfer (partially landed).**
+* **Cross-server clones and archive transfer (landed).**
   `GET /$/export/{ds}?branch=&at=` streams the version-one archive (JSON header,
   length-delimited RDF Thrift blocks with stored blank-node labels, quad count and SHA-256
   trailer), `sparkles export` writes archives from `--server` or `--loc`,
@@ -1952,18 +1971,9 @@ Tier 5, [ROADMAP](../ROADMAP.md)).
   and `POST /$/datasets/{ds}/clone` accepts both `remote` sources and archive request
   bodies (`store/clone/archive.rs`, `datasets.rs`). Trailers, hash digests and unknown
   required versions are checked before destination publication so interrupted, corrupt or
-  cancelled transfers publish no dataset.
-
-Remaining work under item 45:
-
-* Run `GET /$/export/{ds}` as a source-side export task sharing the clone's deadline
-  rather than streaming under the server's default request timeout (`datasets.rs`).
-* Make archive upload streaming cancellable under the destination task instead of
-  staging the upload to completion before the cancellable destination import task starts.
-* Qualify a clone of a chosen branch and commit from server A to server B through
-  `remote` and through an archive file against offline operations, verifying quads,
-  stored blank-node labels, prefixes, configuration, `forkedFrom` lineage and failure
-  handling across servers.
+  cancelled transfers publish no dataset. The [Outcome](#outcome) describes the shared
+  deadline and cancellation of both sides. Item 1766 adds dedicated timeout and size
+  controls for long transfers.
 
 #### Git sync and remotes workstream
 

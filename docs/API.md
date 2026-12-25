@@ -942,7 +942,7 @@ type RunningQuery = {
 
 type Task = {
   id: string;
-  kind: "compact" | "backup" | "reason" | "load" | "clone" | "text-rebuild" | "geo-index"
+  kind: "compact" | "backup" | "reason" | "load" | "clone" | "export" | "text-rebuild" | "geo-index"
       | "backup-create" | "backup-restore" | "backup-verify" | "backup-gc" | "backup-policy"
       | "algo-run" | "algo-view" | …;
   dataset: string;          // "" for a server-wide task (listed for server admins only)
@@ -1898,13 +1898,30 @@ hex SHA-256 of `archive:`, the name, a newline and the normalized source dataset
 URL, followed by `.bearer`. Authenticated downloads use verified HTTPS or
 loopback and refuse redirects. The outbound policy and upload size limits apply.
 
-Export uses the source server's default timeout and export byte limit. A
-`timeout` query parameter does not extend the deadline. For a remote clone,
-the receiving server applies the shortest of its default timeout,
-`--outbound-timeout` and `--outbound-request-timeout` to the download.
+An export is listed on the source server as an `export` task until its last byte
+is sent. Cancelling that task, closing the connection or passing the deadline
+stops it, and the response then ends without the archive's trailer. Exports do
+not take a `--max-tasks` slot. The deadline is the server's default timeout, or
+the `timeout` query parameter in seconds, capped at `--max-timeout`. The export
+byte limit applies as well.
+
+For a remote clone, the receiving server applies the shortest of its default
+timeout, `--outbound-timeout` and `--outbound-request-timeout` to the download,
+and sends the time that is left as the `timeout` of the source's export. Both
+servers therefore stop at the same deadline, within the source's
+`--max-timeout`. The deadline covers the transfer, and the import that follows
+it runs until it ends or is cancelled. A source that ignores `timeout` keeps
+its own default.
 The smaller of `--outbound-max-mb` and `--outbound-request-max-mb` caps the
 archive response. The per-response default is 32 MiB and 60 seconds. The
 aggregate defaults are four times those limits (128 MiB and 240 seconds).
+
+The clone task of an uploaded archive is listed before its first byte arrives,
+and the response follows once the upload is complete. Cancelling the task ends
+the upload with `503` and `code: "cancelled"`, and removes what was received. An
+upload that breaks off fails its task and releases the name of the new dataset.
+`--stream-idle-timeout` and `--stream-transfer-timeout` bound an upload that
+stalls, which is answered with `408`. A server shutdown cancels both transfers.
 
 Archive imports require admin access to the destination's main branch. They
 verify the version, digest and counts before publishing a new persistent

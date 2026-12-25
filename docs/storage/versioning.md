@@ -119,8 +119,10 @@ renames and deletions and records merge intents for crash recovery.
 
 ![Merge preview showing two conflicts](../images/merge.png)
 
-Local clones pause views with reason `cloned`. For cross-host
-[archive transfer](../API.md#archive-transfer), export and clone from an `.spkx` archive:
+Local clones carry their views paused with reason `cloned`, including clones in
+memory. For [archive transfer](../API.md#archive-transfer), the source and
+destination can be on separate hosts. Both servers list a transfer as a task, share
+its deadline and stop it when either side cancels or disconnects.
 
 ```sh
 sparkles export --loc db --at snapshot:first -o first.spkx

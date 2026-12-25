@@ -76,7 +76,7 @@ including large predicates and short WatDiv `F`/`C` queries).
 
 Remaining Wave F work closes narrow F1 and F2 follow-ups (worker and CLI
 analysis handles, CLI and C gate controls, sorted batch probe timing, Phase 1
-mapping gaps, cross-server clone cancellation and qualification, Node.js
+mapping gaps, Node.js
 `DESCRIBE` callbacks and parallel `LATERAL` measurements, remaining write
 previews and in-memory clone validation and stored queries), verifies hosted
 package and server publications including the `windows-storage` CI job (58,

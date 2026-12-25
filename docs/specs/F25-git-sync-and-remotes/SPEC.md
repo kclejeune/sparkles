@@ -113,4 +113,4 @@ Phases 1 through 3 are implemented in `sparkles::git`, `sparkles git` (`export`,
   schedules no run. If the last push in a burst is refused, a prior run
   might already have fetched an older tip. Retry the delivery when the
   window allows it or start a manual sync.
-* **Remaining work.** Phase 4 (server remotes with fetch, push, and pull over RDF Patch change feeds, which depends on items 45, 66, and 74) remains tracked under [item 460](../../ROADMAP-DETAILS.md#tier-3-big-bets).
+* **Remaining work.** Phase 4 (server remotes with fetch, push, and pull over RDF Patch change feeds, which depends on items 66 and 74) remains tracked under [item 460](../../ROADMAP-DETAILS.md#tier-3-big-bets).

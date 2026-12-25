@@ -934,7 +934,10 @@ export interface paths {
     };
     "/$/export/{ds}": {
         parameters: EmptyParameters;
-        /** Export one dataset snapshot */
+        /**
+         * Export one dataset snapshot
+         * @description The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.
+         */
         get: operations["exportArchive"];
         put?: never;
         post?: never;
@@ -15328,6 +15331,7 @@ export interface components {
              * @example reason
              * @example load
              * @example clone
+             * @example export
              * @example text-rebuild
              * @example geo-index
              * @example backup-create
@@ -19591,6 +19595,8 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
             };
             header?: never;
             path: {
@@ -19614,6 +19620,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             410: components["responses"]["Gone"];
             default: components["responses"]["Error"];
         };

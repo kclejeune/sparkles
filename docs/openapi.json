@@ -34874,6 +34874,7 @@
               "reason",
               "load",
               "clone",
+              "export",
               "text-rebuild",
               "geo-index",
               "backup-create",
@@ -44761,6 +44762,7 @@
     },
     "/$/export/{ds}": {
       "get": {
+        "description": "The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#clone"
         },
@@ -44774,6 +44776,9 @@
           },
           {
             "$ref": "#/components/parameters/at"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
           }
         ],
         "responses": {
@@ -44801,6 +44806,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
           },
           "410": {
             "$ref": "#/components/responses/Gone"

@@ -344,6 +344,7 @@ export type TaskKind =
   | 'reason'
   | 'load'
   | 'clone'
+  | 'export'
   | 'text-rebuild'
   | 'geo-index'
   | 'vector-index'

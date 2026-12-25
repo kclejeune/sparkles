@@ -8,7 +8,7 @@
 > guard, the fast path that shares the source's index files, in-memory destinations, a
 > limit on concurrent clones and partial clones by graph. From Phase 3, cloning at a past
 > commit shipped with point-in-time reads, and branches and merges shipped as
-> [F09](F09-branches-and-merges.md). Cloning across servers is not built.
+> [F09](F09-branches-and-merges.md), as did cloning across servers and through archives.
 >
 > **User docs:** [API: Clone](../API.md#clone) · [Features](../storage/README.md#storage-and-indexes)
 >
@@ -548,13 +548,23 @@ paused with reason `cloned`. A second clone retains the definitions. The version
 archive transfers metadata and length-delimited RDF Thrift blocks, followed by the
 quad count and SHA-256 integrity check. Import builds into a sibling directory and
 verifies it before publication. Unsupported managed state, source manifests and
-merge proposals prevent export. The receiver stages a remote download before
-starting the import task.
+merge proposals prevent export.
+
+A clone from another server or from an uploaded archive is one cancellable task from
+its first byte to its publication. The task receives the whole archive into memory or a
+temporary file before the import opens it. The source lists its side as an `export`
+task that shares the clone's transfer deadline and ends when the clone's server
+disconnects. Cancelling the clone during an upload answers the uploading client,
+deletes the temporary file and releases the reserved name. The deadline covers the
+transfer only, so an import may take longer than the download that preceded it. An
+upload has no overall deadline by default and is bounded by the server's body timeouts.
+Tests between two servers cover these failures and compare the lineage, stored blank
+identities, prefixes and settings with an offline archive import.
 
 Local clones preserve the committed quad snapshot, stored identity and source
 lineage under the scope below. The [completion path](#completion-path) assigns
-remote or archive transfer to item 45 and remaining in-memory managed definitions
-to item 401. Git ref imports and planned server remotes have their own contracts.
+the remaining in-memory managed definitions to item 401. Git ref imports and planned
+server remotes have their own contracts.
 
 **Delivered.** Phase 1 landed on 2026-09-30, after durable commit identity. The clone
 was therefore a new lineage from the start, with a new dataset id and root commit `0`.
@@ -674,10 +684,9 @@ copy's and the link's were 35 MB.
 orphaned directories are reported with `409` rather than adopted, and `POST /$/datasets`
 has no `cloneFrom` alias. Question 3 is answered by `--max-clones`, which defaults to 2.
 
-**Related work.** Version-one archive transfer and remote relinking have landed;
-source-side export task deadline sharing, cancellable pre-import archive upload
-streaming and cross-server failure and lineage qualification remain tracked under item
-45. Branching and merging shipped separately as [F09](F09-branches-and-merges.md).
+**Related work.** Version-one archive transfer, clones between servers and remote
+relinking have landed. Item 1766 adds dedicated limits for long transfers. Branching and
+merging shipped separately as [F09](F09-branches-and-merges.md).
 
 **UI.** The dataset page's Clone dialog offers the type (persistent by default), all
 graphs or a chosen few (the source's graphs as checkboxes, plus typed IRIs and patterns),
@@ -688,12 +697,12 @@ detail. The clone's own page shows the selection and the method from `origin.jso
 
 ### Completion path
 
-Roadmap item 45 owns the remaining cross-server and archive cloning through
+Cross-server and archive cloning follow
 [F09's transfer contract](F09-branches-and-merges.md#roadmap-follow-ups-2026-10-12).
-Its acceptance compares a chosen source branch and commit with the remote and archive
-copies, including quads, stored blank identities, prefixes, configuration and
-`forkedFrom` lineage. Cancellation, truncation and digest mismatches must publish no
-destination. A persistent clone carries the source's view definitions paused, as
+A copy of a chosen source branch and commit keeps its quads, stored blank identities,
+prefixes, configuration and `forkedFrom` lineage, and cancellation, truncation and
+digest mismatches publish no destination. A persistent clone carries the source's view
+definitions paused, as
 [F05](F05-snapshot-repositories/OUTCOME.md#recovery-of-managed-definitions) records, and
 item 401 tracks them for in-memory clones.
 

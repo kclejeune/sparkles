@@ -265,7 +265,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     }};
     put_obj! { put, "Task" => {
         *"id": string(),
-        *"kind": string().examples(json!(["compact", "backup", "reason", "load", "clone", "text-rebuild", "geo-index", "backup-create", "backup-restore", "backup-verify", "backup-gc", "backup-policy", "graphrag"])),
+        *"kind": string().examples(json!(["compact", "backup", "reason", "load", "clone", "export", "text-rebuild", "geo-index", "backup-create", "backup-restore", "backup-verify", "backup-gc", "backup-policy", "graphrag"])),
         *"dataset": string() => "Empty for a server-wide task.",
         "target": string(),
         *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),

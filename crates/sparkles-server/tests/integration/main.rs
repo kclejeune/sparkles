@@ -12,6 +12,7 @@ mod cli_backup;
 mod cli_branch;
 mod cli_branch_ops;
 mod cli_branch_relink;
+mod cli_clone_transfer;
 mod cli_config;
 mod cli_dataset;
 #[cfg(feature = "reasoning")]
