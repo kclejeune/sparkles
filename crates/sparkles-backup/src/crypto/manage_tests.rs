@@ -877,9 +877,12 @@ async fn interrupted_retirement_before_and_after_marker_keeps_repository_readabl
 /// adding a slot does not change the marker.
 #[tokio::test]
 async fn an_open_handle_applies_its_policy_to_slots_added_by_another_handle() {
-    use super::super::tests::{open, options, recovery_pair};
+    use super::super::tests::{backup, open, options, recovery_pair};
     use super::super::{KeyPolicy, RecipientSuite};
     let ctl = Ctl::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    crate::fixture::make_db(&db);
     for policy in [KeyPolicy::PostQuantum, KeyPolicy::Cnsa2] {
         let store = Arc::new(InMemory::new());
         let mut strict_options = options(66);
@@ -915,13 +918,101 @@ async fn an_open_handle_applies_its_policy_to_slots_added_by_another_handle() {
             2 + 2 + added.len()
         );
 
+        // Neither garbage collection without manifests nor a deletion needs a key, and
+        // both must still be refused.
+        let orphan = put_orphan(&standard).await;
+        for dry_run in [true, false] {
+            let error = strict.gc(&gc_now(dry_run)).await.unwrap_err();
+            assert!(error.to_string().contains(policy.as_str()), "{error}");
+        }
+        assert!(strict.store.head(&orphan).await.is_ok());
+        assert!(strict.last_gc().await.unwrap().is_none());
+        backup(&standard, &db, "kept").await;
+        let error = strict.delete("kept").await.unwrap_err();
+        assert!(error.to_string().contains(policy.as_str()), "{error}");
+        assert!(standard.manifest("kept").await.is_ok());
+        assert!(strict.locks().await.unwrap().is_empty());
+
         // Neither handle is blocked once the slots are gone.
         for slot in &added {
             assert!(standard.key_remove(slot.id, &ctl).await.unwrap());
         }
+        assert!(strict.delete("kept").await.unwrap());
+        assert_eq!(strict.gc(&gc_now(false)).await.unwrap().manifests, 0);
+        assert!(strict.store.head(&orphan).await.is_err());
         assert_eq!(strict.key_rotate(&ctl).await.unwrap(), 3);
         assert_eq!(standard.security().await.unwrap().epoch(), Some(3));
     }
+}
+
+fn gc_now(dry_run: bool) -> crate::GcOptions {
+    crate::GcOptions {
+        dry_run,
+        grace: std::time::Duration::ZERO,
+        ..Default::default()
+    }
+}
+
+/// Store a blob that no manifest references.
+async fn put_orphan(repo: &Repository) -> Key {
+    let key = layout::blob_key(&"ab".repeat(32));
+    repo.store
+        .put(&key, object_store::PutPayload::from_static(b"orphan"))
+        .await
+        .unwrap();
+    key
+}
+
+/// Garbage collection reads the slots once under each of its two locks, whatever the
+/// number of manifests, and the second check refuses a slot added between the phases.
+#[tokio::test]
+async fn garbage_collection_checks_slots_once_under_each_lock() {
+    use super::super::tests::{backup, open, options, recovery_pair};
+    use super::super::{KeyPolicy, RecipientSuite};
+    use crate::gc::{BETWEEN_MARK_AND_SWEEP, Hook};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    crate::fixture::make_db(&db);
+    let store = Arc::new(InMemory::new());
+    let mut strict_options = options(69);
+    strict_options.policy = KeyPolicy::PostQuantum;
+    let strict = open(store.clone(), None, &strict_options).await;
+    let standard = Arc::new(open(store, None, &options(69)).await);
+
+    let mut costs = Vec::new();
+    for name in ["one", "two"] {
+        backup(&standard, &db, name).await;
+        let before = strict.requests();
+        let report = strict.gc(&gc_now(true)).await.unwrap();
+        let after = strict.requests();
+        costs.push((
+            after.list.ok - before.list.ok,
+            after.get.ok - before.get.ok - report.requests.get,
+        ));
+    }
+    assert_eq!(costs[0], costs[1], "slots are not read per manifest");
+
+    let orphan = put_orphan(&standard).await;
+    let (classical, _) = recovery_pair(RecipientSuite::P384, "classical");
+    let other = standard.clone();
+    let hook: Hook = Box::new(move || {
+        Box::pin(async move {
+            other
+                .key_add_recipient(&classical, &Ctl::default())
+                .await
+                .unwrap();
+        })
+    });
+    BETWEEN_MARK_AND_SWEEP
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(strict.id(), hook);
+    let error = strict.gc(&gc_now(false)).await.unwrap_err();
+    assert!(error.to_string().contains("post-quantum"), "{error}");
+    assert!(strict.store.head(&orphan).await.is_ok());
+    assert!(strict.last_gc().await.unwrap().is_none());
+    assert!(strict.locks().await.unwrap().is_empty());
 }
 
 /// The standard policy does not read slots again for a cached handle, so rotation itself

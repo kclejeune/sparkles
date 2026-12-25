@@ -37,7 +37,7 @@ pub(super) async fn open(
     .await
     .unwrap()
 }
-async fn backup(repo: &Repository, path: &std::path::Path, name: &str) {
+pub(super) async fn backup(repo: &Repository, path: &std::path::Path, name: &str) {
     repo.create(
         Source::from_closed_dir(path).unwrap(),
         &CreateOptions {

@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::layout::{BACKUPS, BLOBS, PROBE, backup_name_of, blob_id_of, gc_last_key, lock_id_of};
 use crate::lock::{self, LockGuard, STALE};
 use crate::manifest;
+use crate::security::Security;
 use crate::{
     BackupError, Code, GcOptions, GcReport, GcRequests, LastGc, LockKind, LockOperation, Manifest,
     Repository,
@@ -99,6 +100,10 @@ impl Repository {
     /// lock is taken, and `gc/last.json` is not written. `409 repository-read-only` on
     /// a read-only repository. A manifest that does not parse stops the collection (its
     /// blobs are unknown): `422 invalid-backup` naming it.
+    ///
+    /// The keys and key policy of an encrypted repository are checked once under each
+    /// lock, before anything is read or deleted, because key slots can change between the
+    /// two phases. These requests are not part of [`GcReport::requests`].
     pub async fn gc(&self, o: &GcOptions) -> Result<GcReport> {
         if self.readonly() {
             return Err(BackupError::new(
@@ -114,16 +119,21 @@ impl Repository {
         let shared = lock::acquire(self, LockKind::Shared, LockOperation::Gc, &o.ctl).await?;
         wait += tl.elapsed();
         let now = shared.server_time().unwrap_or_else(Utc::now);
-        let marked = self.mark(o, now, &mut req).await;
-        let mut mark = match marked {
-            Ok(m) => m,
+        let marked = async {
+            let security = self.security().await?;
+            let mark = self.mark(o, now, &mut req, &security).await?;
+            Ok::<_, BackupError>((security, mark))
+        }
+        .await;
+        let (security, mut mark) = match marked {
+            Ok(marked) => marked,
             Err(e) => {
                 let _ = shared.release().await;
                 return Err(e);
             }
         };
         if o.dry_run {
-            let r = self.preview_gc(o, &mut mark, &mut req).await;
+            let r = self.preview_gc(o, &mut mark, &mut req, &security).await;
             let _ = shared.release().await;
             let (deleted, bytes) = r?;
             return Ok(report(o, &mark, &req, bytes, deleted, t0, wait));
@@ -158,8 +168,9 @@ impl Repository {
         o: &GcOptions,
         mark: &mut Mark,
         req: &mut GcRequests,
+        security: &Security,
     ) -> Result<(u64, u64)> {
-        self.relist(mark, req).await?;
+        self.relist(mark, req, security).await?;
         #[cfg(feature = "s3")]
         if self.has_object_lock() {
             let (deleted, bytes, failure) = self.sweep_object_lock(o, mark, req, None).await?;
@@ -217,10 +228,16 @@ impl Repository {
 
     /// The mark: every manifest's blobs, and the unreferenced blobs older than the
     /// grace period at the storage server's `now`.
-    async fn mark(&self, o: &GcOptions, now: DateTime<Utc>, req: &mut GcRequests) -> Result<Mark> {
+    async fn mark(
+        &self,
+        o: &GcOptions,
+        now: DateTime<Utc>,
+        req: &mut GcRequests,
+        security: &Security,
+    ) -> Result<Mark> {
         let mut mark = Mark::default();
         o.ctl.report(0.05, "reading manifests");
-        self.read_new_manifests(&mut mark, req).await?;
+        self.read_new_manifests(&mut mark, req, security).await?;
         o.ctl.check()?;
         o.ctl.report(0.4, "listing blobs");
         let blobs = list_all(self.store.as_ref(), BLOBS).await?;
@@ -249,6 +266,7 @@ impl Repository {
         &self,
         mark: &mut Mark,
         req: &mut GcRequests,
+        security: &Security,
     ) -> Result<Vec<String>> {
         let listed = list_all(self.store.as_ref(), BACKUPS).await?;
         req.list += list_requests(listed.len());
@@ -261,7 +279,7 @@ impl Repository {
             .collect();
         let read: Vec<Option<(String, String, Manifest, bool)>> = futures::stream::iter(todo)
             .map(|(name, meta)| async move {
-                match manifest::fetch(self, &name, Some(&meta)).await {
+                match manifest::fetch_with_security(self, &name, Some(&meta), security).await {
                     Ok((m, meta, fetched)) => Ok(Some((name, version_of(&meta), m, fetched))),
                     // deleted since the listing
                     Err(e) if e.code() == Code::NoSuchBackup => Ok(None),
@@ -293,8 +311,13 @@ impl Repository {
     }
 
     /// Re-list the manifests and keep the blobs of those created since the mark.
-    async fn relist(&self, mark: &mut Mark, req: &mut GcRequests) -> Result<()> {
-        let new = self.read_new_manifests(mark, req).await?;
+    async fn relist(
+        &self,
+        mark: &mut Mark,
+        req: &mut GcRequests,
+        security: &Security,
+    ) -> Result<()> {
+        let new = self.read_new_manifests(mark, req, security).await?;
         if !new.is_empty() {
             tracing::info!(
                 target: "sparkles::backup",
@@ -319,7 +342,8 @@ impl Repository {
         wait: Duration,
     ) -> Result<GcReport> {
         o.ctl.report(0.6, "re-reading manifests");
-        self.relist(mark, req).await?;
+        let security = self.security().await?;
+        self.relist(mark, req, &security).await?;
         #[cfg(feature = "s3")]
         let versioned = self.has_object_lock();
         #[cfg(not(feature = "s3"))]

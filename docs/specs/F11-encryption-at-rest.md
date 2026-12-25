@@ -427,8 +427,14 @@ its key inputs and to every slot of the repository. `standard` accepts everythin
 `post-quantum` refuses the suite `p384`. `cnsa-2.0` accepts only scheme 2, 32-byte
 symmetric keys and `ml-kem-1024`, so it refuses passphrases, hybrid and classical
 recipients. Adding a slot does not change the marker, so a handle under `post-quantum` or
-`cnsa-2.0` lists and reads the slots again for every operation, which costs one listing and
-one read per slot. A `standard` handle skips this. Rotation checks its complete outcome,
+`cnsa-2.0` lists and reads the slots again whenever an operation checks its keys, which
+costs one listing and one read per slot. Most operations check once, and an operation that
+opens several backups by name can check once for each. Deleting a backup needs no key but
+makes the same check under its lock, so retention pays it for each backup it deletes. GC
+checks once under the shared lock of its mark and once under the exclusive lock of its
+sweep, and a dry run checks once. The number of manifests does not change that cost, and
+the `requests` of the GC report do not include it. A `standard` handle reads only the
+marker at each check. Rotation checks its complete outcome,
 with the existing and the new slots, before it stores its intent, so a refused rotation
 leaves nothing to recover. It derives each passphrase of an older epoch once more for that.
 
@@ -439,7 +445,8 @@ derivation, so planted slots cannot multiply the cost of an unlock.
 Opening a repository tries the configured key against the slots, and keeps the master
 key of every epoch it opens in memory for the repository's lifetime. Each operation
 reads the marker. When the descriptor is unchanged, the operation reuses the unlocked
-keys without listing slots, running Argon2 or locking new pages. A changed descriptor is
+keys without running Argon2 or locking new pages. Under `standard` it does not list the
+slots either, while the stricter policies read them again as described above. A changed descriptor is
 verified again in full, and keys of epochs that were already unlocked are reused. `repo key add`
 creates a slot and needs an open slot first. `repo key remove` refuses to remove the
 last slot of an epoch that still holds backups (`409 last-key-slot`). `repo key list`
@@ -557,8 +564,9 @@ server decrypts them in memory.
   file's `sha256` from the manifest as before.
 * **Verify** at the `exists` level needs the key only to open manifests. At the `data`
   level it decrypts every blob. A blob that fails its tag is reported in `corrupt`.
-* **GC** needs the key to read manifests during the mark. Orphans are counted and swept by
-  id, as in F05.
+* **GC** needs the key to read manifests during the mark, and it checks the key and the
+  policy under each of its locks even when there are no manifests. Orphans are counted
+  and swept by id, as in F05.
 
 Every operation on an encrypted repository needs an open key slot. Without one, the API
 answers `409 repository-key-required` and the CLI exits 1 with the same message. With a

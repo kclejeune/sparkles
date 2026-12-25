@@ -1530,7 +1530,8 @@ impl Repository {
 
     /// Delete backup `name`'s manifest under a shared lock; its blobs stay until GC.
     /// `Ok(false)` if it did not exist; `409 repository-read-only` on a read-only
-    /// repository.
+    /// repository. An encrypted repository whose key slots the handle's policy refuses is
+    /// left unchanged.
     pub async fn delete(&self, name: &str) -> Result<bool> {
         if self.config.readonly {
             return Err(read_only(&self.config.name));
@@ -1547,6 +1548,9 @@ impl Repository {
         .await?;
         let key = layout::manifest_key(name);
         let r = async {
+            // Nothing below needs a key, so check here that the handle still accepts the
+            // repository's key slots.
+            self.security().await?;
             #[cfg(feature = "s3")]
             if self.has_object_lock() {
                 return match self
