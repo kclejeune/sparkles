@@ -281,6 +281,8 @@ export type Overlay = {
   edges: Map<string, EdgeStat>;
   /** by the key of a `?x a C` triple drawn as a class under its node: the node id */
   classes: Map<string, EdgeStat[]>;
+  /** the triples of the text that operators read, each with the operator nearest the root first */
+  triples: { triple: Triple; ops: Op[] }[];
   /** by filter key (`f:hash:n`) */
   filters: Map<string, FilterStat>;
   joins: JoinBadge[];
@@ -479,6 +481,10 @@ export function overlay(
     executed,
     edges,
     classes,
+    triples: triplesOf(a).flatMap(({ triple }) => {
+      const list = opsOfTriple.get(placeOf(triple));
+      return list ? [{ triple, ops: stat(list).ops }] : [];
+    }),
     filters,
     joins,
     locked,
