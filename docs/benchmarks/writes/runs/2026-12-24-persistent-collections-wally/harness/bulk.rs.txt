@@ -1,0 +1,21 @@
+#[allow(dead_code)]
+#[path = "../../../../crates/sparkles-core/src/store/pmap.rs"]
+mod pmap;
+use pmap::PMap;
+use std::{hint::black_box, sync::Arc, time::Instant};
+fn med(mut f: impl FnMut() -> f64) -> f64 { let mut v: Vec<f64> = (0..11).map(|_| f()).collect(); v.sort_by(f64::total_cmp); v[5] }
+fn main() {
+    for n in [1u64, 20, 100, 10_000, 1_000_000] {
+        let e: Vec<(u64, [u64; 3])> = (0..n).map(|k| (k * 2, [k; 3])).collect();
+        let r = (1_000_000 / n).max(1);
+        let t = |f: &mut dyn FnMut()| { let t = Instant::now(); for _ in 0..r { f() } t.elapsed().as_nanos() as f64 / (r * n) as f64 };
+        let a = med(|| t(&mut || { let mut m: PMap<u64, [u64; 3]> = PMap::new(); for (k, v) in &e { *m.get_or_insert_with(*k, Default::default) = *v; } black_box(m); }));
+        let b = med(|| t(&mut || { black_box(PMap::<u64, [u64; 3]>::from_sorted_iter(e.iter().copied())); }));
+        let v: Arc<[u8]> = vec![7u8; 48].into();
+        let ks: Vec<Box<[u8]>> = (0..n).map(|i| format!("branch/main/meta/{i:010}").into_bytes().into()).collect();
+        // as decode_checkpoint did and does: a key clone and an insert, or a vector and a build
+        let c = med(|| t(&mut || { let mut m: PMap<Box<[u8]>, Arc<[u8]>, 16> = PMap::new(); for k in &ks { let k = k.clone(); let _l = k.clone(); m.insert(k, v.clone()); } black_box(m); }));
+        let d = med(|| t(&mut || { let mut x = Vec::new(); for k in &ks { x.push((k.clone(), v.clone())); } black_box(PMap::<_, _, 16>::from_sorted_iter(x)); }));
+        println!("{n}\tpredicates insert {a:.1} build {b:.1} ({:.2}x)\tcontrol insert {c:.1} build {d:.1} ({:.2}x)", b / a, d / c);
+    }
+}

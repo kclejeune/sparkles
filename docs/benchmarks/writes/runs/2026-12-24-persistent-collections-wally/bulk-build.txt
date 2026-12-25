@@ -1,0 +1,5 @@
+1	predicates insert 68.1 build 81.3 (1.19x)	control insert 69.6 build 117.1 (1.68x)
+20	predicates insert 20.7 build 7.5 (0.36x)	control insert 78.9 build 68.1 (0.86x)
+100	predicates insert 43.0 build 7.2 (0.17x)	control insert 127.5 build 73.2 (0.57x)
+10000	predicates insert 103.1 build 12.3 (0.12x)	control insert 251.3 build 66.0 (0.26x)
+1000000	predicates insert 203.9 build 29.8 (0.15x)	control insert 396.8 build 75.9 (0.19x)

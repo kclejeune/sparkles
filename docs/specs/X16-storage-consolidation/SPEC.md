@@ -1117,6 +1117,53 @@ predicates by random inserts took 322 ns an insert against 202 ns. Integer maps 
 nodes were measured as well and were not kept, as
 [PERFORMANCE-EXPERIMENTS](../../PERFORMANCE-EXPERIMENTS.md#writes) records.
 
+### Item 1246 outcome
+
+Each node of a `PMap` is now one allocation that holds its arrays in place, where it was an
+allocation for the node and one or two more for its vectors. A copy allocates once, and a
+descent follows one pointer for each level. The map no longer uses the node-copy helpers of
+`KeySet`. These changes came with it.
+
+* `insert` and `get_or_insert_with` find an entry's place and copy the shared nodes on its
+  path in one descent. An insert that splits a node, or that takes the map's largest key,
+  walks the same path again without comparing keys.
+* A descent for a write checks that a node is unshared by reading its reference count, in
+  place of the two atomic writes that `Arc::make_mut` makes for each level. This rests on no
+  weak reference to a node ever being made.
+* Integer keys are searched by counting the lesser keys of a node, and a branch is searched
+  without the bound of its last child.
+* `from_sorted_iter` builds a map from strictly ascending entries, filling each node, and
+  panics at a key that does not ascend. Shared overlays and the decoder of `control.bin`
+  use it.
+* The leaf capacity is a parameter of the type. Maps of plain entries keep 32-entry leaves
+  and the control keyspace keeps 16. Every branch holds at most 16 children, since the copy
+  of a branch counts a reference to each child.
+
+The memory bounds follow the new layout. `node_bound` is the exact size of a node's
+allocation, where it was twice the room of a node to cover the growth of its vectors.
+`mutation_cow_bound` therefore charges two nodes for each level and one for a new root, where
+it charged two nodes beyond the path. A unit test compares it with the nodes that inserts and
+removals allocate. A branch takes as much room as a leaf, which leaves about half of a
+branch of the predicate statistics unused.
+
+On a busy laptop, in [two runs of each build](../../benchmarks/writes/runs/2026-12-24-persistent-collections-wally/README.md),
+the cases that item 1246 named came to these ratios over `imbl` 7.0.2.
+
+| Case | Before | After |
+|---|---|---|
+| Update of one predicate among 10,000 | 1.09, 1.04 | 0.79, 0.84 |
+| New predicate among 10,000 | 1.13, 1.11 | 0.77, 0.74 |
+| Inserts into one unshared map, 10,000 | 1.24, 1.38 | 0.78, 0.81 |
+| Inserts into one unshared map, 1,000,000 | 1.34, 1.31 | 0.77, 0.88 |
+| Control lookup among 10,000 keys | 1.06, 1.02 | 1.08, 0.95 |
+
+Control lookups stay near parity. A profile gives 45% of their time to `memcmp` and nearly
+all of the rest to the search that calls it, in both crates, with 7 to 8 mispredicted
+branches a lookup. Dropping the last bound cut the instructions of a lookup from 903 to 826.
+Quiet Intel timing stays open under item 1246, and
+[PERFORMANCE-EXPERIMENTS](../../PERFORMANCE-EXPERIMENTS.md#writes) records the node sizes
+that were not kept.
+
 ### Phase 6 outcome
 
 Persistent WAL transactions use one commit path. Each transaction enqueues its WAL

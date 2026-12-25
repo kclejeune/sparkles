@@ -849,7 +849,8 @@ impl Delta {
     /// An upper bound on the bytes of every node of the predicate statistics: each
     /// node holds at least one entry, and a node takes at most 8 KiB.
     pub(crate) fn predicate_bytes_bound(&self) -> u64 {
-        const _: () = assert!(pmap::node_bound::<u64, DeltaPredicate>() <= 8 << 10);
+        const _: () =
+            assert!(pmap::node_bound::<u64, DeltaPredicate, { pmap::LEAF_CAP }>() <= 8 << 10);
         (self.predicates.len() as u64)
             .saturating_mul(2)
             .saturating_add(2)
@@ -1323,13 +1324,16 @@ impl SharedOverlay {
         ins[Perm::Ops.index()] = ks;
         delta_bytes = delta_bytes.saturating_add(b);
 
-        let mut predicates = pmap::PMap::default();
-        for (i, (p, dp)) in preds.iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                check()?;
-            }
-            *predicates.get_or_insert_with(*p, Default::default) = *dp;
-        }
+        // `preds` ascends strictly, as `facts` is ordered by predicate first
+        let mut checked = Ok(());
+        let predicates =
+            pmap::PMap::from_sorted_iter(preds.iter().enumerate().map_while(|(i, entry)| {
+                if i.is_multiple_of(4096) {
+                    checked = check();
+                }
+                checked.is_ok().then_some(*entry)
+            }));
+        checked?;
         delta_bytes = delta_bytes.saturating_add(predicates.retained_bytes());
 
         Ok(Some(SharedOverlay {

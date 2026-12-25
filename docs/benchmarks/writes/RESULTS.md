@@ -301,16 +301,19 @@ On the native store, a one-triple commit without geometry takes 0.025 ms with th
 
 ### Persistent collections of the commit path
 
-Delta predicate statistics, the control keyspace and the spatial tail clone persistent collections (`PMap` and `AppendVec`) on write. Isolated single-core Boat microbenchmarks (eight alternating rounds, approximate timings, no whole-store commit) compare them against `imbl` 7.0.2. The table precedes a removal and tail-append fix whose rerun measured 454 vs 417 ns on 10,000-predicate updates and 1.68 vs 1.54 µs on 1M control removals. Spatial tails take about half of `imbl`'s time (full ratios in [the storage study](../../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome) and [Run environment](#run-environment)).
+Delta predicate statistics, the control keyspace and the spatial tail clone persistent collections (`PMap` and `AppendVec`) on write. The [collection runs](runs/2026-12-24-persistent-collections-wally/README.md) time single operations against `imbl` 7.0.2 on one core of a busy development laptop. Timings are approximate, and no whole-store commit is measured. Each cell gives the ratio of medians in two runs, where a value below 1 is faster than `imbl`.
 
-| Case at 10,000 and at 1,000,000 entries | `imbl` | `PMap` or `AppendVec` |
-|---|---:|---:|
-| Clone and update one existing predicate, 10,000 | **409 ns** | 465 ns |
-| Clone and add one new predicate, 10,000 | **475 ns** | 553 ns |
-| Clone and update one existing predicate, 1,000,000 | **1.34 µs** | 1.44 µs |
-| Insert into one unshared map, 1,000,000 | **202 ns** | 322 ns |
-| Clone and set one control key, 1,000,000 | 2.51 µs | **2.41 µs** |
-| Clone and remove one control key, 1,000,000 | **1.90 µs** | 2.36 µs |
+| `PMap` or `AppendVec` over `imbl` | 100 entries | 10,000 entries | 1,000,000 entries |
+|---|---:|---:|---:|
+| Clone and update one existing predicate | 0.80, 0.72 | 0.79, 0.84 | 0.77, 0.74 |
+| Clone and add one new predicate | 0.69, 0.65 | 0.77, 0.74 | 0.67, 0.67 |
+| Insert into one unshared map | 0.86, 0.64 | 0.78, 0.81 | 0.77, 0.88 |
+| Look up one predicate | 0.38, 0.39 | 0.43, 0.44 | 0.76, 0.74 |
+| Clone and set one control key | 0.92, 0.91 | 0.85, 0.75 | 0.86, 0.96 |
+| Clone and remove one control key | 1.12, 1.04 | 1.01, 1.10 | 0.99, 1.01 |
+| Look up one control key | 0.96, 0.96 | 1.08, 0.95 | 1.06, 0.88 |
+
+A commit of one row to a spatial tail takes about half of `imbl`'s time. Building a map of 10,000 predicates from sorted entries takes 12 ns an entry against 103 ns for inserts in key order.
 
 ### Branches and merges, 10.5M triples
 
@@ -504,7 +507,7 @@ Inferred-view rounds matched one-off queries (17.5 ms RDFS team sizes, 6.3 ms RD
 | Write-through fences and drive-state probes | `forge` (heavy-job lock) | Write-through `3da475a9` (2026-10-31); fence probes (2026-11-01) | [write-through fences](runs/2026-10-31-write-through-fences-forge/README.md), [fence probes](runs/2026-11-01-fence-probe-forge/README.md) |
 | Reader tail of group commit (10.5M) | `forge` | 2026-10-16 | Inline A/B output |
 | Hybrid CPU placement under mixed load | `atlas` (Intel Core i5-13500) | 2026-11-02 | [changed-reads-and-placement](runs/2026-11-02-changed-reads-and-placement-atlas/README.md), [hybrid-mixed](runs/2026-11-02-hybrid-mixed-atlas/README.md) |
-| Persistent collections microbenchmarks (`PMap` / `AppendVec` vs. `imbl` 7.0.2) | Boat worker `bx_4xarzecx` (1 pinned core) | Unhashed working tree and repaired `6e6405bf`; Rust 1.99.1, `mbx 1.29.1`, release + thin LTO, 2026-11-27 | [2026-11-27-persistent-collections-boat](runs/2026-11-27-persistent-collections-boat/README.md) |
+| Persistent collections microbenchmarks (`PMap` / `AppendVec` vs. `imbl` 7.0.2) | `wally`, a busy laptop (Intel Core i7-12800H, 1 pinned core) | Rust 1.99.1, `mbx 1.29.1`, release + thin LTO, 2026-12-24 | [2026-12-24-persistent-collections-wally](runs/2026-12-24-persistent-collections-wally/README.md) |
 | Incremental and inferred views | `atlas` (Intel Core i5-13500, 20 threads) and `forge` (Intel Core i5-13500, Nix dev shell, CPUs 0–11) | Release builds | `crates/sparkles-incremental/tests/incr_bench.rs` |
 | Provenance annotations (200k people) | Ephemeral Namespace instance (8 AMD EPYC vCPUs) | Sparkles `5368bd97`, 2026-11-01 | [2026-11-01-provenance-annotations-nsc](runs/2026-11-01-provenance-annotations-nsc/README.md) |
 | Property path views (200k people) | Namespace instance (8 vCPU, 6 CPUs pinned) | Fixed-point operator, 2026-11-01 | [2026-11-01-property-paths-nsc](runs/2026-11-01-property-paths-nsc/README.md) |

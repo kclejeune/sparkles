@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# gen.sh: variants from the live pmap.rs. args: name:LEAF:BRANCH ...
+set -euo pipefail
+cd "$(dirname "$0")"
+live=../../../crates/sparkles-core/src/store/pmap.rs
+cp ../base/pmap.rs src/base.rs; echo "pub type Ctl<K, V> = PMap<K, V>;" >> src/base.rs
+mods="base"
+for a in "$@"; do IFS=: read -r n l b f <<<"$a"
+ sed -E "s/^const LEAF_CAP: usize = .*/const LEAF_CAP: usize = $l;/; s/^const BRANCH_CAP: usize = .*/const BRANCH_CAP: usize = $b;/" "${f:-$live}" > src/$n.rs
+ if grep -q "const L: usize" src/$n.rs; then sed -i -E "s/const LEAF_CAP: usize = [0-9]+/const LEAF_CAP: usize = $l/" src/$n.rs; echo "pub type Ctl<K, V> = PMap<K, V, ${c:-16}>;" >> src/$n.rs; else echo "pub type Ctl<K, V> = PMap<K, V>;" >> src/$n.rs; fi
+ mods="$mods $n"; done
+{ echo "pub mod keyset { pub(crate) fn with_room<T: Clone>(v: &[T], cap: usize) -> Vec<T> { let mut o = Vec::with_capacity(cap + 1); o.extend_from_slice(v); o }
+ pub(crate) fn split_with_room<T>(v: &mut Vec<T>, at: usize, cap: usize) -> Vec<T> { let mut r = Vec::with_capacity(cap + 1); r.extend(v.drain(at..)); v.shrink_to(cap + 1); r } }"
+for m in $mods; do echo "#[allow(dead_code)] pub mod $m;"; done; } > src/store.rs
+mkdir -p src/store; rm -f src/store/*; for m in $mods; do mv src/$m.rs src/store/; done
+{ echo "macro_rules! arms { (\$m:ident) => { \$m!{${mods// /, }} } }"; } > src/arms.rs

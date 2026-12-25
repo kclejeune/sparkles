@@ -312,7 +312,8 @@ pub struct ControlState {
     pub seq: u64,
     /// the business commit the last frame follows
     pub follows: u64,
-    entries: crate::store::pmap::PMap<Box<[u8]>, Arc<[u8]>>,
+    /// with small leaves, since the copy of a leaf allocates each of its keys
+    entries: crate::store::pmap::PMap<Box<[u8]>, Arc<[u8]>, 16>,
     bytes: u64,
     // A hint for derived indexes only. Checkpoints and synthetic states have no
     // predecessor. Never retain the frame's values or a chain of old snapshots.
@@ -464,19 +465,20 @@ pub fn decode_checkpoint(bytes: &[u8]) -> Result<ControlState> {
         ..Default::default()
     };
     let count = r.u64()?;
-    let mut last: Option<Box<[u8]>> = None;
+    let mut entries: Vec<(Box<[u8]>, _)> = Vec::new();
     for _ in 0..count {
         let klen = r.u16()? as usize;
         let key: Box<[u8]> = r.take(klen)?.into();
         let vlen = r.u32()? as usize;
         let value: Arc<[u8]> = r.take(vlen)?.into();
         check_entry(&key, Some(&value)).map_err(corrupt)?;
-        if last.as_ref().is_some_and(|l| *l >= key) {
+        if entries.last().is_some_and(|(last, _)| *last >= key) {
             return Err(corrupt(format!("{CHECKPOINT_FILE} keys are out of order")));
         }
-        last = Some(key.clone());
-        state.put(key, value);
+        state.bytes += (klen + vlen) as u64;
+        entries.push((key, value));
     }
+    state.entries = crate::store::pmap::PMap::from_sorted_iter(entries);
     if r.at != body.len() {
         return Err(corrupt(format!(
             "{CHECKPOINT_FILE} has bytes after its entries"

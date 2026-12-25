@@ -172,6 +172,9 @@
 
 ### Performance recovery
 
+- **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an
+  entry in one descent, checks sharing without atomic writes and builds from sorted entries
+  bottom-up. Predicate commits and random inserts now measure faster than `imbl` 7.0.2.
 - **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`
   expression evaluation, derived direct probe bounds from fixed star and key prefixes,
   added single-ID group probes and per-chunk integer tag extrema, covered vocabulary

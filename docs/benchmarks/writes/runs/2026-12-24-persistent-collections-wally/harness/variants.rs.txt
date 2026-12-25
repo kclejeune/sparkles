@@ -1,0 +1,60 @@
+mod store;
+include!("arms.rs");
+use std::{hint::black_box, sync::Arc, time::Instant};
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Stat { count: u64, s: u64, o: u64 }
+type Key = Box<[u8]>; type Val = Arc<[u8]>;
+struct Rng(u64);
+impl Rng { fn next(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15); let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb); z ^ (z >> 31) } }
+fn ckey(i: u64) -> Key { format!("branch/main/meta/{i:010}").into_bytes().into() }
+fn time(iters: u64, mut f: impl FnMut(u64)) -> f64 {
+    let t = Instant::now(); for i in 0..iters { f(i); } t.elapsed().as_nanos() as f64 / iters as f64 }
+type Case = (&'static str, Box<dyn Fn(u64) -> f64>);
+macro_rules! arm { ($map:ty, $cmap:ty, $entry:expr, $n:expr) => {{
+    let n = $n as u64; let mut v: Vec<Case> = vec![];
+    let mut m = <$map>::new(); for i in 0..n { m.insert(i * 2, Stat::default()); }
+    let m = std::rc::Rc::new(m);
+    let it = if n >= 1_000_000 { 50_000 } else { 100_000 };
+    for (name, new) in [("p-upd", 0u64), ("p-ins", 1)] { let m = m.clone();
+        v.push((name, Box::new(move |r| { let mut g = Rng(r); time(it, |_| { let mut c = (*m).clone(); $entry(&mut c, g.next() % n * 2 + new).count += 1; black_box(&c); }) }))); }
+    { let m = m.clone(); v.push(("p-get", Box::new(move |r| { let mut g = Rng(r + 100); time(it * 4, |_| { black_box(m.get(&(g.next() % n * 2))); }) }))); }
+    { let m = m.clone(); let s = (1_000_000 / n).max(1); v.push(("p-iter", Box::new(move |_| time(s, |_| { black_box(m.iter().map(|(k, v)| k + v.count).sum::<u64>()); }) / n as f64))); }
+    { let s = (1_000_000 / n).max(1); v.push(("p-build", Box::new(move |_| time(s, |_| { let mut m = <$map>::new(); for i in 0..n { m.insert(i.wrapping_mul(0x9e37_79b9) % (4 * n), Stat::default()); } black_box(m); }) / n as f64))); }
+    { let s = (1_000_000 / n).max(1); v.push(("p-asc", Box::new(move |_| time(s, |_| { let mut m = <$map>::new(); for i in 0..n { $entry(&mut m, i).count += 1; } black_box(m); }) / n as f64))); }
+    let value: Val = vec![7u8; 48].into();
+    let mut c = <$cmap>::new(); for i in 0..n { c.insert(ckey(i * 2), value.clone()); }
+    let c = std::rc::Rc::new(c);
+    let keys: std::rc::Rc<Vec<Key>> = std::rc::Rc::new((0..4096u64).map(|i| ckey(Rng(i).next() % n * 2)).collect());
+    let fresh: std::rc::Rc<Vec<Key>> = std::rc::Rc::new((0..4096u64).map(|i| ckey(Rng(i).next() % n * 2 + 1)).collect());
+    let it = it / 2;
+    for (name, set) in [("c-put", keys.clone()), ("c-new", fresh)] { let (c, value) = (c.clone(), value.clone());
+        v.push((name, Box::new(move |_| time(it, |i| { let mut m = (*c).clone(); m.insert(set[i as usize & 4095].clone(), value.clone()); black_box(&m); })))); }
+    { let (c, keys) = (c.clone(), keys.clone()); v.push(("c-del", Box::new(move |_| time(it, |i| { let mut m = (*c).clone(); m.remove(&*keys[i as usize & 4095]); black_box(&m); })))); }
+    { let (c, keys) = (c.clone(), keys.clone()); v.push(("c-get", Box::new(move |_| time(it * 4, |i| { black_box(c.get(&*keys[i as usize & 4095])); })))); }
+    { let (c, keys) = (c.clone(), keys.clone()); v.push(("c-pre16", Box::new(move |_| time(it, |i| { let k = &keys[i as usize & 4095][..24]; let s: Key = k.into(); black_box(c.range(s..).take_while(|(x, _)| x.starts_with(k)).take(16).count()); })))); }
+    v
+}}}
+fn main() {
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+    let rounds: usize = env("ROUNDS", "9").parse().unwrap(); let only = env("ONLY", "");
+    for n in env("SIZES", "100,10000,1000000").split(',') { let n: usize = n.parse().unwrap();
+        let mut arms: Vec<(&str, Vec<Case>)> = vec![("imbl", arm!(imbl::OrdMap<u64, Stat>, imbl::OrdMap<Key, Val>, entry_im, n))];
+        macro_rules! all { ($($a:ident),*) => {{ $( arms.push((stringify!($a), arm!(store::$a::PMap<u64, Stat>, store::$a::Ctl<Key, Val>, get_mut_or, n))); )* }} }
+        arms!(all);
+        print!("{n:>8}"); for a in &arms { print!("{:>16}", a.0); } println!("   (median ns, ratio to imbl)");
+        for c in 0..arms[0].1.len() { let name = arms[0].1[c].0; if !name.contains(&only) { continue; }
+            let mut t = vec![vec![]; arms.len()];
+            for r in 0..rounds { for j in 0..arms.len() { let j = (j + r) % arms.len(); t[j].push(arms[j].1[c].1(r as u64)); } }
+            let med: Vec<f64> = t.iter_mut().map(|v| { v.sort_by(f64::total_cmp); v[v.len() / 2] }).collect();
+            print!("{name:>8}"); for m in &med { print!("{:>9.1} {:>5.2}x", m, m / med[0]); } println!();
+        }
+    }
+}
+fn entry_im(m: &mut imbl::OrdMap<u64, Stat>, k: u64) -> &mut Stat { m.entry(k).or_default() }
+trait Goi { fn goi(&mut self, k: u64) -> &mut Stat; }
+fn get_mut_or<M: Goi>(m: &mut M, k: u64) -> &mut Stat { m.goi(k) }
+macro_rules! goi { ($($a:ident),*) => { $( impl Goi for store::$a::PMap<u64, Stat> { #[inline(always)] fn goi(&mut self, k: u64) -> &mut Stat { self.get_or_insert_with(k, Default::default) } } )* } }
+arms!(goi);

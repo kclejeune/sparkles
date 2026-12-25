@@ -6,12 +6,11 @@
 //! that changes one entry of a map of a million entries therefore copies four or five
 //! nodes, where a `BTreeMap` behind an `Arc` would copy the whole map. Leaves hold their
 //! entries in one sorted array, and each branch keeps the largest key under each of its
-//! children to route a descent.
+//! children to route a descent. A node holds its arrays in place, so it is one allocation,
+//! a copy allocates once and a descent follows one pointer for each level.
 //!
-//! Keys and values that own heap memory, such as the byte strings of the control
-//! keyspace, make a node's copy allocate once for each of them, so their maps get nodes
-//! of half the size. Their keys also compare through a pointer, and a binary search over
-//! them stops at an equal key.
+//! Keys that own heap memory, such as the byte strings of the control keyspace, compare
+//! through a pointer, and a binary search over them stops at an equal key.
 //!
 //! A write copies every shared node it changes before it changes any, so a key or value
 //! whose `Clone` panics during those copies leaves the map as it was. The largest keys
@@ -22,84 +21,236 @@
 //!
 //! [`KeySet`]: super::keyset::KeySet
 
-use super::keyset::{split_with_room, with_room};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::mem::{needs_drop, size_of};
-use std::ops::{Bound, RangeBounds};
+use std::mem::{MaybeUninit, needs_drop, size_of};
+use std::ops::{Bound, Deref, DerefMut, RangeBounds};
+use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering as AtomicOrdering, fence};
 
-/// Whether the keys or the values of a map own heap memory.
-const fn heavy<K, V>() -> bool {
-    needs_drop::<K>() || needs_drop::<V>()
-}
+/// Most entries in a leaf of a map that does not name its own capacity. It suits entries
+/// that own no heap memory, whose copies are cheap.
+pub(crate) const LEAF_CAP: usize = 32;
 
-/// Most entries in a leaf.
-const fn leaf_cap<K, V>() -> usize {
-    if heavy::<K, V>() { 16 } else { 32 }
-}
-
-/// Most children of a branch.
-const fn branch_cap<K, V>() -> usize {
-    if heavy::<K, V>() { 16 } else { 32 }
-}
+/// Most children of a branch. A copy of a branch counts a new reference to each child, an
+/// atomic write that touches the child, so branches stay narrow.
+const BRANCH_CAP: usize = 16;
 
 /// The most levels of a tree. A node below the root holds at least a quarter of its
 /// capacity, so a deeper tree would hold more than 4^31 entries.
 const MAX_DEPTH: usize = 32;
 
-enum Node<K, V> {
-    Leaf(Vec<(K, V)>),
-    Branch(Branch<K, V>),
+/// Up to `N` values stored in place, so that a node is one allocation and a descent
+/// follows one pointer for each level.
+struct Slots<T, const N: usize> {
+    /// the first `len` items are initialized
+    len: usize,
+    items: [MaybeUninit<T>; N],
 }
 
-struct Branch<K, V> {
-    children: Vec<Arc<Node<K, V>>>,
-    /// the largest key under each child
-    lasts: Vec<K>,
-}
+impl<T, const N: usize> Slots<T, N> {
+    #[inline]
+    fn new() -> Self {
+        Slots {
+            len: 0,
+            items: [const { MaybeUninit::uninit() }; N],
+        }
+    }
 
-impl<K: Clone, V: Clone> Clone for Node<K, V> {
-    /// A copy of a node for a write, with room for the write's insert.
-    fn clone(&self) -> Self {
-        match self {
-            Node::Leaf(v) => Node::Leaf(with_room(v, leaf_cap::<K, V>())),
-            Node::Branch(b) => Node::Branch(Branch {
-                children: with_room(&b.children, branch_cap::<K, V>()),
-                lasts: with_room(&b.lasts, branch_cap::<K, V>()),
-            }),
+    #[inline]
+    fn push(&mut self, value: T) {
+        self.items[self.len].write(value);
+        self.len += 1;
+    }
+
+    /// Insert `value` at `at`, moving the items from there on up by one.
+    #[inline]
+    fn insert(&mut self, at: usize, value: T) {
+        let len = self.len;
+        assert!(at <= len && len < N, "an insert into a node with room");
+        // SAFETY: `at <= len < N`, so the initialized items `at..len` move to
+        // `at + 1..len + 1`, which lies in the array, and the write fills the gap.
+        unsafe {
+            let p = self.items.as_mut_ptr().add(at);
+            ptr::copy(p, p.add(1), len - at);
+            (*p).write(value);
+        }
+        self.len = len + 1;
+    }
+
+    /// Append clones of the items of `from`.
+    #[inline]
+    fn extend_from(&mut self, from: &[T])
+    where
+        T: Clone,
+    {
+        assert!(self.len + from.len() <= N, "a copy that fits");
+        for item in from.iter() {
+            // the length grows with each clone, so a panicking one drops those before it
+            self.push(item.clone());
+        }
+    }
+
+    /// Take out the item at `at`, moving the items after it down by one.
+    fn remove(&mut self, at: usize) -> T {
+        let len = self.len;
+        assert!(at < len, "a removal of an item in the node");
+        self.len = len - 1;
+        // SAFETY: `at < len`, so the item is initialized and is read once: the items
+        // after it move over it, and the length no longer covers the last of them.
+        unsafe {
+            let p = self.items.as_mut_ptr().add(at);
+            let value = (*p).assume_init_read();
+            ptr::copy(p.add(1), p, len - at - 1);
+            value
+        }
+    }
+
+    /// Move the last `n` items to the front of `right`.
+    fn give(&mut self, right: &mut Self, n: usize) {
+        assert!(n <= self.len && right.len + n <= N, "a move that fits");
+        // SAFETY: the items of `right` move up within its array by `n`, and the last `n`
+        // initialized items of `self`, a separate array, fill the gap. The lengths then
+        // cover each moved item once.
+        unsafe {
+            let r = right.items.as_mut_ptr();
+            ptr::copy(r, r.add(n), right.len);
+            ptr::copy_nonoverlapping(self.items.as_ptr().add(self.len - n), r, n);
+        }
+        self.len -= n;
+        right.len += n;
+    }
+
+    /// Move the first `n` items of `right` to the end of this.
+    fn take(&mut self, right: &mut Self, n: usize) {
+        assert!(n <= right.len && self.len + n <= N, "a move that fits");
+        // SAFETY: the first `n` initialized items of `right`, a separate array, move to
+        // the free slots after the items of `self`, and the rest move down over them. The
+        // lengths then cover each moved item once.
+        unsafe {
+            let r = right.items.as_mut_ptr();
+            ptr::copy_nonoverlapping(r, self.items.as_mut_ptr().add(self.len), n);
+            ptr::copy(r.add(n), r, right.len - n);
+        }
+        self.len += n;
+        right.len -= n;
+    }
+
+    /// Move items between this and its right neighbour until this holds `n`.
+    fn balance(&mut self, right: &mut Self, n: usize) {
+        if n < self.len {
+            self.give(right, self.len - n);
+        } else {
+            self.take(right, n - self.len);
         }
     }
 }
 
-/// The shared allocation that holds a node, with its reference counts.
-const fn node_header<K, V>() -> usize {
-    2 * size_of::<usize>() + size_of::<Node<K, V>>()
+impl<T, const N: usize> Deref for Slots<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: the first `len` items are initialized, and `len <= N`.
+        unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast(), self.len) }
+    }
 }
 
-/// The most bytes one node of a `PMap<K, V>` allocates, not counting what its keys and
-/// values own on the heap. A merge can extend a node's vectors to twice the room a copy
-/// gives before it splits again.
-pub(crate) const fn node_bound<K, V>() -> usize {
-    let leaf = 2 * (leaf_cap::<K, V>() + 1) * size_of::<(K, V)>();
-    let branch = 2 * (branch_cap::<K, V>() + 1) * (size_of::<Arc<Node<K, V>>>() + size_of::<K>());
-    node_header::<K, V>() + if leaf > branch { leaf } else { branch }
+impl<T, const N: usize> DerefMut for Slots<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: the first `len` items are initialized, and `len <= N`.
+        unsafe { std::slice::from_raw_parts_mut(self.items.as_mut_ptr().cast(), self.len) }
+    }
 }
 
-/// What an insert into a node did.
-enum Inserted<K, V> {
-    /// the key was there, and this was its value
-    Replaced(V),
-    /// the key is new: `grew` when it is now the node's largest key, and `split` the
-    /// right half the node split off when it overflowed
-    New {
-        split: Option<Node<K, V>>,
-        grew: bool,
-    },
+impl<T, const N: usize> Drop for Slots<T, N> {
+    #[inline]
+    fn drop(&mut self) {
+        if needs_drop::<T>() {
+            // SAFETY: the slice covers the initialized items, which nothing reads after.
+            unsafe { ptr::drop_in_place(&mut **self) }
+        }
+    }
 }
 
-/// Whether keys of type `K` compare cheaply, as integers do, so that the standard
-/// library's branchless search suits them.
+type Leaf<K, V, const L: usize> = Slots<(K, V), L>;
+
+enum Node<K, V, const L: usize> {
+    Leaf(Leaf<K, V, L>),
+    Branch(Branch<K, V, L>),
+}
+
+struct Branch<K, V, const L: usize> {
+    /// the largest key under each child
+    lasts: Slots<K, BRANCH_CAP>,
+    children: Slots<Arc<Node<K, V, L>>, BRANCH_CAP>,
+}
+
+/// The bytes of the one allocation that holds a node of a `PMap<K, V, L>` with its reference
+/// counts, not counting what its keys and values own on the heap.
+pub(crate) const fn node_bound<K, V, const L: usize>() -> usize {
+    2 * size_of::<usize>() + size_of::<Node<K, V, L>>()
+}
+
+/// The node behind `node`, copied first when another map shares it.
+#[inline]
+fn own<K: Clone, V: Clone, const L: usize>(node: &mut Arc<Node<K, V, L>>) -> &mut Node<K, V, L> {
+    if Arc::strong_count(node) != 1 {
+        *node = copy(node);
+    }
+    // This pairs with the release of a clone that another thread dropped last, as
+    // `Arc::get_mut` does. That function also locks the weak count, with two atomic
+    // writes for each level of a descent, which cost a write to an unshared map more than
+    // the rest of its descent.
+    fence(AtomicOrdering::Acquire);
+    // SAFETY: the count was one or the node is new, and no weak reference to a node is
+    // ever made. The one reference is thus `node`, which is borrowed mutably for as long
+    // as the result lives, so no other reference to the node can exist or appear.
+    unsafe { &mut *Arc::as_ptr(node).cast_mut() }
+}
+
+/// A copy of `node` that shares its children.
+#[inline(never)]
+fn copy<K: Clone, V: Clone, const L: usize>(node: &Node<K, V, L>) -> Arc<Node<K, V, L>> {
+    match node {
+        Node::Leaf(from) => new_leaf(|to| to.extend_from(from)),
+        Node::Branch(from) => new_node(Node::Branch(Branch::new()), |to| {
+            if let Node::Branch(to) = to {
+                to.lasts.extend_from(&from.lasts);
+                to.children.extend_from(&from.children);
+            }
+        }),
+    }
+}
+
+/// A new leaf with the entries that `fill` appends to it.
+#[inline]
+fn new_leaf<K, V, const L: usize>(fill: impl FnOnce(&mut Leaf<K, V, L>)) -> Arc<Node<K, V, L>> {
+    new_node(Node::Leaf(Slots::new()), |to| {
+        if let Node::Leaf(to) = to {
+            fill(to);
+        }
+    })
+}
+
+/// A node that starts as the empty node `empty` and that `fill` completes in its
+/// allocation, since a node filled on the stack would be copied twice. The entries of a
+/// node leak when `fill` panics.
+#[inline(always)]
+fn new_node<K, V, const L: usize>(
+    empty: Node<K, V, L>,
+    fill: impl FnOnce(&mut Node<K, V, L>),
+) -> Arc<Node<K, V, L>> {
+    let mut new = Arc::new_uninit();
+    let slot = Arc::get_mut(&mut new).expect("the node is new");
+    fill(slot.write(empty));
+    // SAFETY: `write` initialized the node, and `fill` changed it through a reference.
+    unsafe { new.assume_init() }
+}
+
+/// Whether keys of type `K` compare cheaply, as integers do. Counting the lesser keys of a
+/// node, which takes no branch, then suits them better than a binary search.
 const fn plain<K>() -> bool {
     !needs_drop::<K>() && size_of::<K>() <= 16
 }
@@ -109,7 +260,11 @@ const fn plain<K>() -> bool {
 #[inline]
 fn find<K, T>(s: &[T], cmp: impl Fn(&T) -> Ordering) -> Result<usize, usize> {
     if plain::<K>() {
-        return s.binary_search_by(cmp);
+        let at = lower::<K, _>(s, |x| cmp(x) == Ordering::Less);
+        return match s.get(at) {
+            Some(x) if cmp(x) == Ordering::Equal => Ok(at),
+            _ => Err(at),
+        };
     }
     let (mut lo, mut hi) = (0, s.len());
     while lo < hi {
@@ -128,7 +283,7 @@ fn find<K, T>(s: &[T], cmp: impl Fn(&T) -> Ordering) -> Result<usize, usize> {
 #[inline]
 fn lower<K, T>(s: &[T], before: impl Fn(&T) -> bool) -> usize {
     if plain::<K>() {
-        return s.partition_point(before);
+        return s.iter().map(|x| before(x) as usize).sum();
     }
     let (mut lo, mut hi) = (0, s.len());
     while lo < hi {
@@ -157,12 +312,29 @@ struct Path {
 }
 
 impl Path {
+    #[inline]
+    fn new() -> Self {
+        Path {
+            steps: [0; MAX_DEPTH],
+            depth: 0,
+            pos: 0,
+        }
+    }
+
     fn steps(&self) -> &[u8] {
         &self.steps[..self.depth]
     }
 }
 
-impl<K, V> Branch<K, V> {
+impl<K, V, const L: usize> Branch<K, V, L> {
+    #[inline]
+    fn new() -> Self {
+        Branch {
+            lasts: Slots::new(),
+            children: Slots::new(),
+        }
+    }
+
     /// The child whose range holds `k`: the first whose largest key is not less than
     /// `k`, or the last child.
     #[inline]
@@ -170,30 +342,16 @@ impl<K, V> Branch<K, V> {
     where
         K: Borrow<Q>,
     {
-        let i = if plain::<K>() {
-            self.lasts.partition_point(|l| l.borrow() < k)
-        } else {
-            match find::<K, _>(&self.lasts, |l| l.borrow().cmp(k)) {
-                Ok(i) => i,
-                Err(i) => i,
-            }
-        };
-        i.min(self.children.len() - 1)
-    }
-}
-
-impl<K: Ord + Clone, V: Clone> Branch<K, V> {
-    /// The right half of a branch that holds more than its capacity.
-    fn split(&mut self) -> Branch<K, V> {
-        let at = self.children.len() / 2;
-        Branch {
-            children: split_with_room(&mut self.children, at, branch_cap::<K, V>()),
-            lasts: split_with_room(&mut self.lasts, at, branch_cap::<K, V>()),
+        // the last child takes every key above the others' bounds, so its own is not compared
+        let bounds = &self.lasts[..self.children.len() - 1];
+        if plain::<K>() {
+            return lower::<K, _>(bounds, |l| l.borrow() < k);
         }
+        find::<K, _>(bounds, |l| l.borrow().cmp(k)).unwrap_or_else(|i| i)
     }
 }
 
-impl<K, V> Node<K, V> {
+impl<K, V, const L: usize> Node<K, V, L> {
     fn last(&self) -> &K {
         match self {
             Node::Leaf(v) => &v.last().expect("a leaf in a tree is not empty").0,
@@ -214,11 +372,7 @@ impl<K, V> Node<K, V> {
     where
         K: Borrow<Q>,
     {
-        let mut path = Path {
-            steps: [0; MAX_DEPTH],
-            depth: 0,
-            pos: 0,
-        };
+        let mut path = Path::new();
         let mut n = self;
         loop {
             match n {
@@ -250,147 +404,221 @@ impl<K, V> Node<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V: Clone> Node<K, V> {
-    /// The value at the end of `steps`, in the leaf's place `pos`, copying the nodes on
-    /// its path that another map shares.
-    fn value_at(&mut self, steps: &[u8], pos: usize) -> &mut V {
-        match self {
-            Node::Leaf(v) => &mut v[pos].1,
-            Node::Branch(b) => {
-                Arc::make_mut(&mut b.children[steps[0] as usize]).value_at(&steps[1..], pos)
-            }
+/// What an insert into a node did: the right half it split off when it was full, and the
+/// new entry's place in its leaf.
+struct Inserted<K, V, const L: usize> {
+    split: Option<Arc<Node<K, V, L>>>,
+    /// the new entry's leaf is in the right half
+    right: bool,
+}
+
+/// Move the upper half of `v`, which is full, to a new node's slots, and return them.
+fn halve<T, const N: usize>(v: &mut Slots<T, N>) -> Slots<T, N> {
+    let mut right = Slots::new();
+    v.give(&mut right, N - N / 2);
+    right
+}
+
+impl<K: Ord + Clone, V: Clone, const L: usize> Node<K, V, L> {
+    /// The value at `path`, copying the nodes on it that another map shares.
+    fn value_at(&mut self, path: &Path) -> &mut V {
+        let mut n = self;
+        for &i in path.steps() {
+            let Node::Branch(b) = n else {
+                unreachable!("a path steps through branches")
+            };
+            n = own(&mut b.children[i as usize]);
         }
+        let Node::Leaf(v) = n else {
+            unreachable!("a path ends at a leaf")
+        };
+        &mut v[path.pos].1
     }
 
-    /// Insert `k` with `value`.
-    fn insert(&mut self, k: K, value: V) -> Inserted<K, V> {
-        match self {
-            Node::Leaf(v) => match search(v, &k) {
-                Ok(at) => Inserted::Replaced(std::mem::replace(&mut v[at].1, value)),
-                Err(at) => {
-                    v.insert(at, (k, value));
-                    let grew = at + 1 == v.len();
-                    let split = (v.len() > leaf_cap::<K, V>()).then(|| {
-                        let at = v.len() / 2;
-                        Node::Leaf(split_with_room(v, at, leaf_cap::<K, V>()))
-                    });
-                    Inserted::New { split, grew }
-                }
-            },
-            Node::Branch(b) => {
-                let i = b.route(&k);
-                let was_last = i + 1 == b.children.len();
-                let (split, grew) = match Arc::make_mut(&mut b.children[i]).insert(k, value) {
-                    Inserted::Replaced(old) => return Inserted::Replaced(old),
-                    Inserted::New { split, grew } => (split, grew),
-                };
-                match split {
-                    None => {
-                        if grew {
-                            b.lasts[i] = b.children[i].last().clone();
-                        }
-                    }
-                    Some(right) => {
-                        b.lasts[i] = b.children[i].last().clone();
-                        b.lasts.insert(i + 1, right.last().clone());
-                        b.children.insert(i + 1, Arc::new(right));
-                    }
-                }
-                let split =
-                    (b.children.len() > branch_cap::<K, V>()).then(|| Node::Branch(b.split()));
-                Inserted::New {
-                    split,
-                    grew: grew && was_last,
-                }
-            }
-        }
-    }
-
-    /// Remove the entry at the end of `steps`, in the leaf's place `pos`, and return its
-    /// value and whether the node's largest key changed. A child left with fewer than a
-    /// quarter of its capacity is merged with a neighbour, or the two share their entries
-    /// evenly when together they are more than one node holds.
-    fn remove_at(&mut self, steps: &[u8], pos: usize) -> (V, bool) {
+    /// Insert an entry at `path`, whose nodes no other map shares, below `depth` of its
+    /// steps. `path` comes to lead to the entry from this node, or from the right half
+    /// when the node splits and `right` is set.
+    fn insert_at(&mut self, path: &mut Path, depth: usize, k: K, value: V) -> Inserted<K, V, L> {
+        let (mut split, mut right) = (None, false);
         match self {
             Node::Leaf(v) => {
-                let value = v.remove(pos).1;
-                (value, pos == v.len())
+                if v.len() < L {
+                    v.insert(path.pos, (k, value));
+                } else {
+                    let mut r = halve(v);
+                    if path.pos > v.len() {
+                        path.pos -= v.len();
+                        right = true;
+                        r.insert(path.pos, (k, value));
+                    } else {
+                        v.insert(path.pos, (k, value));
+                    }
+                    split = Some(Arc::new(Node::Leaf(r)));
+                }
             }
             Node::Branch(b) => {
-                let i = steps[0] as usize;
-                let last = i + 1 == b.children.len();
-                let cap = match &*b.children[i] {
-                    Node::Leaf(_) => leaf_cap::<K, V>(),
-                    Node::Branch(_) => branch_cap::<K, V>(),
-                };
-                // A child at a quarter of its capacity can fall below it and merge with a
-                // neighbour. Copying that neighbour now, before the leaf changes, keeps a
-                // panicking copy from leaving the tree half changed.
-                if b.children[i].width() <= cap / 4 && b.children.len() > 1 {
-                    Arc::make_mut(&mut b.children[if last { i - 1 } else { i + 1 }]);
-                }
-                let child = Arc::make_mut(&mut b.children[i]);
-                let (value, moved) = child.remove_at(&steps[1..], pos);
-                let width = child.width();
-                if width == 0 {
-                    b.children.remove(i);
-                    b.lasts.remove(i);
-                    return (value, i == b.children.len());
-                }
-                if moved {
+                let i = path.steps[depth] as usize;
+                let child = Arc::get_mut(&mut b.children[i]).expect("the path is unshared");
+                let below = child.insert_at(path, depth + 1, k, value);
+                // the child's largest key changed if it split or took a new largest key
+                if child.last() != &b.lasts[i] {
                     b.lasts[i] = child.last().clone();
                 }
-                if width < cap / 4 && b.children.len() > 1 {
-                    let j = if last { i - 1 } else { i };
-                    // a merge keeps the larger bound of the pair, so the branch's
-                    // largest key stays
-                    rebalance(b, j, cap);
+                if let Some(new) = below.split {
+                    let last = new.last().clone();
+                    let (mut at, mut step) = (i + 1, i + below.right as usize);
+                    if b.children.len() < BRANCH_CAP {
+                        b.lasts.insert(at, last);
+                        b.children.insert(at, new);
+                    } else {
+                        let mut r = Branch {
+                            lasts: halve(&mut b.lasts),
+                            children: halve(&mut b.children),
+                        };
+                        let half = b.children.len();
+                        right = at > half;
+                        let to = if right { &mut r } else { &mut *b };
+                        if right {
+                            (at, step) = (at - half, step - half);
+                        }
+                        to.lasts.insert(at, last);
+                        to.children.insert(at, new);
+                        split = Some(Arc::new(Node::Branch(r)));
+                    }
+                    path.steps[depth] = step as u8;
                 }
-                (value, moved && last)
             }
         }
+        Inserted { split, right }
+    }
+}
+
+/// Remove the entry at the end of `steps` below `node`, in the leaf's place `pos`, and
+/// return its value and whether the node's largest key changed. The nodes that another
+/// map shares are copied. A child left with fewer than a quarter of its capacity is merged
+/// with a neighbour, or the two share their entries evenly when together they are more
+/// than one node holds.
+fn remove_at<K: Ord + Clone, V: Clone, const L: usize>(
+    node: &mut Arc<Node<K, V, L>>,
+    steps: &[u8],
+    pos: usize,
+) -> (V, bool) {
+    if let Node::Leaf(v) = &**node
+        && Arc::strong_count(node) != 1
+    {
+        // a copy without the entry, whose key would be cloned only to be dropped
+        let last = pos + 1 == v.len();
+        let value = v[pos].1.clone();
+        *node = new_leaf(|to| {
+            to.extend_from(&v[..pos]);
+            to.extend_from(&v[pos + 1..]);
+        });
+        return (value, last);
+    }
+    match own(node) {
+        Node::Leaf(v) => {
+            let value = v.remove(pos).1;
+            (value, pos == v.len())
+        }
+        Node::Branch(b) => {
+            let i = steps[0] as usize;
+            let last = i + 1 == b.children.len();
+            let cap = match &*b.children[i] {
+                Node::Leaf(_) => L,
+                Node::Branch(_) => BRANCH_CAP,
+            };
+            // A child at a quarter of its capacity can fall below it and merge with a
+            // neighbour. Copying that neighbour now, before the leaf changes, keeps a
+            // panicking copy from leaving the tree half changed.
+            if b.children[i].width() <= cap / 4 && b.children.len() > 1 {
+                own(&mut b.children[if last { i - 1 } else { i + 1 }]);
+            }
+            let child = &mut b.children[i];
+            let (value, moved) = remove_at(child, &steps[1..], pos);
+            let width = child.width();
+            if width == 0 {
+                b.children.remove(i);
+                b.lasts.remove(i);
+                return (value, i == b.children.len());
+            }
+            if moved {
+                b.lasts[i] = child.last().clone();
+            }
+            if width < cap / 4 && b.children.len() > 1 {
+                let j = if last { i - 1 } else { i };
+                // a merge keeps the larger bound of the pair, so the branch's largest
+                // key stays
+                rebalance(b, j, cap);
+            }
+            (value, moved && last)
+        }
+    }
+}
+
+/// Whether an entry goes at `pos` of `leaf` without a change to any other node: the leaf
+/// has room and keeps its largest key.
+fn fits<K, V, const L: usize>(leaf: &Leaf<K, V, L>, pos: usize) -> bool {
+    pos < leaf.len() && leaf.len() < L
+}
+
+/// Share the entries of the last two nodes of a new level evenly when the last one is
+/// less than half full.
+fn even_tail<K: Ord + Clone, V: Clone, const L: usize>(
+    level: &mut [Arc<Node<K, V, L>>],
+    cap: usize,
+) {
+    if let [.., left, right] = level
+        && right.width() < cap / 2
+    {
+        let (left, right) = (own(left), own(right));
+        let keep = (left.width() + right.width()) / 2;
+        balance(left, right, keep);
+    }
+}
+
+/// Move entries between two siblings until the left one holds `keep`.
+fn balance<K, V, const L: usize>(left: &mut Node<K, V, L>, right: &mut Node<K, V, L>, keep: usize) {
+    match (left, right) {
+        (Node::Leaf(l), Node::Leaf(r)) => l.balance(r, keep),
+        (Node::Branch(l), Node::Branch(r)) => {
+            l.children.balance(&mut r.children, keep);
+            l.lasts.balance(&mut r.lasts, keep);
+        }
+        _ => unreachable!("siblings are at the same level"),
     }
 }
 
 /// Merge children `j` and `j + 1` of `b`, or share their entries evenly when together
 /// they are more than `cap`.
-fn rebalance<K: Ord + Clone, V: Clone>(b: &mut Branch<K, V>, j: usize, cap: usize) {
-    // copy both siblings before either changes, so that a panicking copy leaves `b` whole
-    Arc::make_mut(&mut b.children[j]);
-    Arc::make_mut(&mut b.children[j + 1]);
-    let right = Arc::unwrap_or_clone(b.children.remove(j + 1));
-    let right_last = b.lasts.remove(j + 1);
-    let left = Arc::make_mut(&mut b.children[j]);
-    let split = match (left, right) {
-        (Node::Leaf(l), Node::Leaf(r)) => {
-            l.extend(r);
-            let at = l.len() / 2;
-            (l.len() > cap).then(|| Node::Leaf(split_with_room(l, at, cap)))
-        }
-        (Node::Branch(l), Node::Branch(r)) => {
-            l.children.extend(r.children);
-            l.lasts.extend(r.lasts);
-            (l.children.len() > cap).then(|| Node::Branch(l.split()))
-        }
-        _ => unreachable!("siblings are at the same level"),
+fn rebalance<K: Ord + Clone, V: Clone, const L: usize>(
+    b: &mut Branch<K, V, L>,
+    j: usize,
+    cap: usize,
+) {
+    let [left, right] = &mut b.children[j..j + 2] else {
+        unreachable!("a pair of siblings")
     };
-    match split {
-        None => b.lasts[j] = right_last,
-        Some(r) => {
-            b.lasts[j] = b.children[j].last().clone();
-            b.lasts.insert(j + 1, right_last);
-            b.children.insert(j + 1, Arc::new(r));
-        }
+    // copy both siblings before either changes, so that a panicking copy leaves `b` whole
+    let (left, right) = (own(left), own(right));
+    let total = left.width() + right.width();
+    let keep = if total > cap { total / 2 } else { total };
+    balance(left, right, keep);
+    if keep == total {
+        b.children.remove(j + 1);
+        // the merged node keeps the larger bound of the pair
+        b.lasts.remove(j);
+    } else {
+        b.lasts[j] = left.last().clone();
     }
 }
 
-/// A persistent ordered map (see the module docs).
-pub struct PMap<K, V> {
-    root: Option<Arc<Node<K, V>>>,
+/// A persistent ordered map (see the module docs), whose leaves hold at most `L` entries.
+pub struct PMap<K, V, const L: usize = LEAF_CAP> {
+    root: Option<Arc<Node<K, V, L>>>,
     len: usize,
 }
 
-impl<K, V> Clone for PMap<K, V> {
+impl<K, V, const L: usize> Clone for PMap<K, V, L> {
     /// A clone shares every node with this map.
     fn clone(&self) -> Self {
         PMap {
@@ -400,13 +628,13 @@ impl<K, V> Clone for PMap<K, V> {
     }
 }
 
-impl<K, V> Default for PMap<K, V> {
+impl<K, V, const L: usize> Default for PMap<K, V, L> {
     fn default() -> Self {
         PMap { root: None, len: 0 }
     }
 }
 
-impl<K, V> PMap<K, V> {
+impl<K, V, const L: usize> PMap<K, V, L> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -421,49 +649,24 @@ impl<K, V> PMap<K, V> {
         self.len == 0
     }
 
-    /// Estimated retained heap bytes of every node and backing vector in this map
-    /// (including spare capacity and 16 bytes of allocator metadata per non-empty
-    /// heap allocation).
+    /// Estimated retained heap bytes of every node in this map (including free slots and
+    /// 16 bytes of allocator metadata per node).
     pub(crate) fn retained_bytes(&self) -> u64 {
         const ALLOC_META: u64 = 16;
-        let Some(root) = &self.root else {
-            return 0;
-        };
-        let mut total = 0u64;
-        let mut stack = vec![root.as_ref()];
+        let mut nodes = 0u64;
+        let mut stack: Vec<&Node<K, V, L>> = self.root.iter().map(|r| &**r).collect();
         while let Some(node) = stack.pop() {
-            total = total.saturating_add(node_header::<K, V>() as u64 + ALLOC_META);
-            match node {
-                Node::Leaf(v) => {
-                    if v.capacity() > 0 {
-                        total = total.saturating_add(
-                            (v.capacity() * size_of::<(K, V)>()) as u64 + ALLOC_META,
-                        );
-                    }
-                }
-                Node::Branch(b) => {
-                    if b.children.capacity() > 0 {
-                        total = total.saturating_add(
-                            (b.children.capacity() * size_of::<Arc<Node<K, V>>>()) as u64
-                                + ALLOC_META,
-                        );
-                    }
-                    if b.lasts.capacity() > 0 {
-                        total = total.saturating_add(
-                            (b.lasts.capacity() * size_of::<K>()) as u64 + ALLOC_META,
-                        );
-                    }
-                    for child in &b.children {
-                        stack.push(child.as_ref());
-                    }
-                }
+            nodes += 1;
+            if let Node::Branch(b) = node {
+                stack.extend(b.children.iter().map(|c| &**c));
             }
         }
-        total
+        nodes.saturating_mul(node_bound::<K, V, L>() as u64 + ALLOC_META)
     }
 
     /// O(log P) upper bound on the bytes mutating `k` (insert or remove) can allocate
-    /// or copy (every node along the root-to-leaf path plus a split or rebalance sibling).
+    /// or copy: every node along the root-to-leaf path, a split or rebalance sibling at
+    /// each level and a new root.
     /// Returns 0 when `k` is already present, cannot be removed, and every node on its
     /// path is exclusively owned (in-place update with no CoW copy, split, or rebalance).
     pub(crate) fn mutation_cow_bound(&self, k: &K, may_remove: bool) -> u64
@@ -471,7 +674,7 @@ impl<K, V> PMap<K, V> {
         K: Ord,
     {
         let Some(mut node) = self.root.as_ref() else {
-            return node_bound::<K, V>() as u64;
+            return node_bound::<K, V, L>() as u64;
         };
         let mut depth = 0u64;
         let mut any_shared = false;
@@ -489,7 +692,7 @@ impl<K, V> PMap<K, V> {
         if present && !any_shared && !may_remove {
             return 0;
         }
-        (depth + 2).saturating_mul(node_bound::<K, V>() as u64)
+        (2 * depth + 1).saturating_mul(node_bound::<K, V, L>() as u64)
     }
 
     /// Whether `other` is this map or an unchanged clone of it: both are empty, or both
@@ -524,7 +727,7 @@ impl<K, V> PMap<K, V> {
         self.root.as_ref()?.locate(k)
     }
 
-    fn empty_iter(&self) -> Iter<'_, K, V> {
+    fn empty_iter(&self) -> Iter<'_, K, V, L> {
         Iter {
             stack: Vec::new(),
             leaf: &[],
@@ -534,7 +737,7 @@ impl<K, V> PMap<K, V> {
     }
 
     /// The entries in key order.
-    pub fn iter(&self) -> Iter<'_, K, V> {
+    pub fn iter(&self) -> Iter<'_, K, V, L> {
         let mut it = self.empty_iter();
         if let Some(r) = &self.root {
             it.descend(r, |_| false);
@@ -544,7 +747,7 @@ impl<K, V> PMap<K, V> {
 
     /// The entries whose keys lie in `range`, in key order. A range whose start comes
     /// after its end is empty.
-    pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> Iter<'_, K, V>
+    pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> Iter<'_, K, V, L>
     where
         K: Borrow<Q>,
     {
@@ -573,38 +776,132 @@ impl<K, V> PMap<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V: Clone> PMap<K, V> {
+/// The leaf where `k` belongs under `root`, and whether it is there. `path` comes to lead
+/// to it, or to where it would go. The descent copies the nodes that another map shares.
+#[inline]
+fn unshare_to<'a, K: Ord + Clone, V: Clone, const L: usize>(
+    root: &'a mut Arc<Node<K, V, L>>,
+    k: &K,
+    path: &mut Path,
+) -> (&'a mut Leaf<K, V, L>, bool) {
+    let mut n = own(root);
+    loop {
+        match n {
+            Node::Leaf(v) => {
+                let found = search(v, k);
+                path.pos = found.unwrap_or_else(|at| at);
+                return (v, found.is_ok());
+            }
+            Node::Branch(b) => {
+                let i = b.route(k);
+                path.steps[path.depth] = i as u8;
+                path.depth += 1;
+                n = own(&mut b.children[i]);
+            }
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone, const L: usize> PMap<K, V, L> {
+    /// A map of the entries of `iter`, whose keys must ascend strictly. It fills each
+    /// node from the left, which compares each key once and copies no node.
+    ///
+    /// # Panics
+    ///
+    /// When a key is not greater than the one before it.
+    pub fn from_sorted_iter(iter: impl IntoIterator<Item = (K, V)>) -> Self {
+        let mut len = 0;
+        let mut level: Vec<Arc<Node<K, V, L>>> = Vec::new();
+        let mut leaf = Leaf::new();
+        for (k, v) in iter {
+            if leaf.len() == L {
+                level.push(Arc::new(Node::Leaf(std::mem::replace(
+                    &mut leaf,
+                    Slots::new(),
+                ))));
+            }
+            let prev = leaf
+                .last()
+                .map(|e| &e.0)
+                .or_else(|| Some(level.last()?.last()));
+            assert!(prev.is_none_or(|p| *p < k), "the keys ascend");
+            leaf.push((k, v));
+            len += 1;
+        }
+        if leaf.is_empty() {
+            return PMap::new();
+        }
+        level.push(Arc::new(Node::Leaf(leaf)));
+        even_tail(&mut level, L);
+        while level.len() > 1 {
+            let mut above = Vec::with_capacity(level.len().div_ceil(BRANCH_CAP));
+            let mut below = level.into_iter().peekable();
+            while below.peek().is_some() {
+                let mut b = Branch::new();
+                for child in below.by_ref().take(BRANCH_CAP) {
+                    b.lasts.push(child.last().clone());
+                    b.children.push(child);
+                }
+                above.push(Arc::new(Node::Branch(b)));
+            }
+            even_tail(&mut above, BRANCH_CAP);
+            level = above;
+        }
+        PMap {
+            root: level.pop(),
+            len,
+        }
+    }
+
     /// Set `k` to `value`, and return the value it had. The descent copies the nodes on
     /// its path that a clone shares.
     pub fn insert(&mut self, k: K, value: V) -> Option<V> {
-        let Some(root) = self.root.as_mut() else {
-            let mut leaf = Vec::with_capacity(leaf_cap::<K, V>() + 1);
+        let mut path = Path::new();
+        if let Some(root) = &mut self.root {
+            let (leaf, found) = unshare_to(root, &k, &mut path);
+            if found {
+                return Some(std::mem::replace(&mut leaf[path.pos].1, value));
+            }
+            if fits(leaf, path.pos) {
+                leaf.insert(path.pos, (k, value));
+                self.len += 1;
+                return None;
+            }
+        }
+        self.insert_at(&mut path, k, value);
+        None
+    }
+
+    /// Insert a new entry at `path`, whose nodes no other map shares. `path` comes to
+    /// lead to the entry.
+    fn insert_at(&mut self, path: &mut Path, k: K, value: V) {
+        let Some(root) = &mut self.root else {
+            let mut leaf = Leaf::new();
             leaf.push((k, value));
             self.root = Some(Arc::new(Node::Leaf(leaf)));
             self.len = 1;
-            return None;
+            return;
         };
-        let split = match Arc::make_mut(root).insert(k, value) {
-            Inserted::Replaced(old) => return Some(old),
-            Inserted::New { split, .. } => split,
-        };
-        if let Some(right) = split {
+        let node = Arc::get_mut(root).expect("the path is unshared");
+        let Inserted { split, right } = node.insert_at(path, 0, k, value);
+        if let Some(new) = split {
+            let mut b = Branch::new();
             // the new root's bounds are cloned before the old root leaves `self`
-            let mut lasts = Vec::with_capacity(branch_cap::<K, V>() + 1);
-            lasts.extend([root.last().clone(), right.last().clone()]);
-            let left = self.root.take().expect("the root is set");
-            let mut children = Vec::with_capacity(branch_cap::<K, V>() + 1);
-            children.extend([left, Arc::new(right)]);
-            self.root = Some(Arc::new(Node::Branch(Branch { children, lasts })));
+            b.lasts.push(root.last().clone());
+            b.lasts.push(new.last().clone());
+            b.children.push(root.clone());
+            b.children.push(new);
+            *root = Arc::new(Node::Branch(b));
+            path.steps.copy_within(..path.depth, 1);
+            path.steps[0] = right as u8;
+            path.depth += 1;
         }
         self.len += 1;
-        None
     }
 
     /// The value at `path`, copying the nodes on it that another map shares.
     fn value_at(&mut self, path: &Path) -> &mut V {
-        Arc::make_mut(self.root.as_mut().expect("a map with a path has a root"))
-            .value_at(path.steps(), path.pos)
+        own(self.root.as_mut().expect("a map with a path has a root")).value_at(path)
     }
 
     /// The value of `k`, for a change. A key that is not in the map copies no node, and
@@ -617,15 +914,26 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
         Some(self.value_at(&path))
     }
 
-    /// The value of `k`, inserted with `make` when the map does not hold `k`.
+    /// The value of `k`, inserted with `make` when the map does not hold `k`. One descent
+    /// compares keys. An insert that splits a node, or that takes the map's largest key,
+    /// walks its path again without comparing.
     pub fn get_or_insert_with(&mut self, k: K, make: impl FnOnce() -> V) -> &mut V {
-        let path = match self.locate(&k) {
-            Some(path) => path,
-            None => {
-                self.insert(k.clone(), make());
-                self.locate(&k).expect("the key was inserted")
+        let mut path = Path::new();
+        if let Some(root) = &mut self.root {
+            let (leaf, found) = unshare_to(root, &k, &mut path);
+            if found || fits(leaf, path.pos) {
+                // SAFETY: `leaf` borrows from `self` for as long as the result does, and
+                // this branch uses `self` no more. The borrow checker extends a borrow
+                // that one branch returns over the other branch as well, hence the detour.
+                let leaf = unsafe { &mut *ptr::from_mut(leaf) };
+                if !found {
+                    leaf.insert(path.pos, (k, make()));
+                    self.len += 1;
+                }
+                return &mut leaf[path.pos].1;
             }
-        };
+        }
+        self.insert_at(&mut path, k, make());
         self.value_at(&path)
     }
 
@@ -636,7 +944,7 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     {
         let path = self.locate(k)?;
         let root = self.root.as_mut().expect("a map with a key has a root");
-        let (value, _) = Arc::make_mut(root).remove_at(path.steps(), path.pos);
+        let (value, _) = remove_at(root, path.steps(), path.pos);
         // only now, since a panicking copy of a node leaves the entry in place
         self.len -= 1;
         // a branch left with one child gives way to it
@@ -656,7 +964,10 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
 /// The leaf of the first entry under `n` whose key `before` is false for, and the
 /// entry's position in it (`before` holds for a prefix of the keys in order). `None` when
 /// it holds for every key.
-fn seek<K, V>(mut n: &Node<K, V>, before: impl Fn(&K) -> bool) -> Option<(&[(K, V)], usize)> {
+fn seek<K, V, const L: usize>(
+    mut n: &Node<K, V, L>,
+    before: impl Fn(&K) -> bool,
+) -> Option<(&[(K, V)], usize)> {
     loop {
         match n {
             Node::Leaf(v) => {
@@ -669,14 +980,14 @@ fn seek<K, V>(mut n: &Node<K, V>, before: impl Fn(&K) -> bool) -> Option<(&[(K, 
 }
 
 /// The children of a branch, as an iterator holds them.
-type Children<'a, K, V> = &'a [Arc<Node<K, V>>];
+type Children<'a, K, V, const L: usize> = &'a [Arc<Node<K, V, L>>];
 
 /// The entries of a [`PMap`] range, in order. It keeps the path from the root to its
 /// leaf, so stepping to the next leaf compares no keys.
-pub struct Iter<'a, K, V> {
+pub struct Iter<'a, K, V, const L: usize> {
     /// for each branch above the leaf, its children and the position of the child the
     /// walk is in
-    stack: Vec<(Children<'a, K, V>, usize)>,
+    stack: Vec<(Children<'a, K, V, L>, usize)>,
     leaf: &'a [(K, V)],
     pos: usize,
     /// the leaf and position of the first entry past the range, `None` for the end of
@@ -684,10 +995,10 @@ pub struct Iter<'a, K, V> {
     end: Option<(&'a [(K, V)], usize)>,
 }
 
-impl<'a, K, V> Iter<'a, K, V> {
+impl<'a, K, V, const L: usize> Iter<'a, K, V, L> {
     /// Descend from `n` to the first entry whose key `before` is false for, keeping the
     /// path. The walk ends at once when there is none.
-    fn descend(&mut self, mut n: &'a Node<K, V>, before: impl Fn(&K) -> bool) {
+    fn descend(&mut self, mut n: &'a Node<K, V, L>, before: impl Fn(&K) -> bool) {
         loop {
             match n {
                 Node::Leaf(v) => {
@@ -723,7 +1034,7 @@ impl<'a, K, V> Iter<'a, K, V> {
         while let Some((children, i)) = self.stack.last_mut() {
             *i += 1;
             if *i < children.len() {
-                let mut n: &'a Node<K, V> = &children[*i];
+                let mut n: &'a Node<K, V, L> = &children[*i];
                 loop {
                     match n {
                         Node::Leaf(v) => {
@@ -744,7 +1055,7 @@ impl<'a, K, V> Iter<'a, K, V> {
     }
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
+impl<'a, K, V, const L: usize> Iterator for Iter<'a, K, V, L> {
     type Item = (&'a K, &'a V);
 
     #[inline]
@@ -765,29 +1076,29 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
-impl<'a, K, V> IntoIterator for &'a PMap<K, V> {
+impl<'a, K, V, const L: usize> IntoIterator for &'a PMap<K, V, L> {
     type Item = (&'a K, &'a V);
-    type IntoIter = Iter<'a, K, V>;
-    fn into_iter(self) -> Iter<'a, K, V> {
+    type IntoIter = Iter<'a, K, V, L>;
+    fn into_iter(self) -> Iter<'a, K, V, L> {
         self.iter()
     }
 }
 
-impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for PMap<K, V> {
+impl<K: std::fmt::Debug, V: std::fmt::Debug, const L: usize> std::fmt::Debug for PMap<K, V, L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
-impl<K: PartialEq, V: PartialEq> PartialEq for PMap<K, V> {
+impl<K: PartialEq, V: PartialEq, const L: usize> PartialEq for PMap<K, V, L> {
     fn eq(&self, other: &Self) -> bool {
         self.same(other) || (self.len == other.len && self.iter().eq(other.iter()))
     }
 }
 
-impl<K: Eq, V: Eq> Eq for PMap<K, V> {}
+impl<K: Eq, V: Eq, const L: usize> Eq for PMap<K, V, L> {}
 
-impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for PMap<K, V> {
+impl<K: Ord + Clone, V: Clone, const L: usize> FromIterator<(K, V)> for PMap<K, V, L> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         let mut m = PMap::new();
         for (k, v) in iter {
@@ -820,27 +1131,27 @@ mod tests {
     /// Check the tree's invariants under `n` and return its number of entries: sorted
     /// keys, bounds that are each child's largest key, nodes within their capacity and,
     /// below the root, never empty, and leaves all at one depth.
-    fn sane<K: Ord + Clone + std::fmt::Debug, V>(
-        n: &Node<K, V>,
+    fn sane<K: Ord + Clone + std::fmt::Debug, V, const L: usize>(
+        n: &Node<K, V, L>,
         root: bool,
         depth: usize,
         leaf_depth: &mut Option<usize>,
     ) -> usize {
         match n {
             Node::Leaf(v) => {
-                assert!(v.len() <= leaf_cap::<K, V>());
+                assert!(v.len() <= L);
                 assert!(root || !v.is_empty());
                 assert!(v.windows(2).all(|w| w[0].0 < w[1].0));
                 assert_eq!(*leaf_depth.get_or_insert(depth), depth);
                 v.len()
             }
             Node::Branch(b) => {
-                assert!(b.children.len() <= branch_cap::<K, V>());
+                assert!(b.children.len() <= BRANCH_CAP);
                 assert!(b.children.len() >= if root { 2 } else { 1 });
                 assert_eq!(b.children.len(), b.lasts.len());
                 assert!(b.lasts.windows(2).all(|w| w[0] < w[1]));
                 let mut total = 0;
-                for (c, l) in b.children.iter().zip(&b.lasts) {
+                for (c, l) in b.children.iter().zip(&*b.lasts) {
                     assert_eq!(c.last(), l);
                     total += sane(c, false, depth + 1, leaf_depth);
                 }
@@ -849,7 +1160,7 @@ mod tests {
         }
     }
 
-    fn check<K, V>(m: &PMap<K, V>, model: &BTreeMap<K, V>)
+    fn check<K, V, const L: usize>(m: &PMap<K, V, L>, model: &BTreeMap<K, V>)
     where
         K: Ord + Clone + std::fmt::Debug,
         V: PartialEq + std::fmt::Debug,
@@ -937,9 +1248,9 @@ mod tests {
     #[test]
     fn maps_with_heap_keys_match_an_ordered_map() {
         // smaller nodes, and the search that stops at an equal key
-        assert!(heavy::<String, Box<u64>>() && leaf_cap::<String, Box<u64>>() == 16);
+
         let mut rng = Rng(11);
-        let mut m: PMap<String, Box<u64>> = PMap::new();
+        let mut m: PMap<String, Box<u64>, 16> = PMap::new();
         let mut model: BTreeMap<String, Box<u64>> = BTreeMap::new();
         let mut versions = Vec::new();
         for step in 0..30_000u64 {
@@ -976,7 +1287,7 @@ mod tests {
 
     #[test]
     fn byte_keys_look_up_by_slice() {
-        let mut m: PMap<Box<[u8]>, Arc<[u8]>> = PMap::new();
+        let mut m: PMap<Box<[u8]>, Arc<[u8]>, 16> = PMap::new();
         let mut model: BTreeMap<Box<[u8]>, Arc<[u8]>> = BTreeMap::new();
         let mut rng = Rng(9);
         for i in 0..5_000u64 {
@@ -1025,22 +1336,22 @@ mod tests {
     }
 
     /// The nodes of `m` that no other map shares.
-    fn unshared<K, V>(m: &PMap<K, V>) -> usize {
+    fn unshared<K, V, const L: usize>(m: &PMap<K, V, L>) -> usize {
         let mut n = 0;
-        let mut stack: Vec<&Arc<Node<K, V>>> = m.root.iter().collect();
+        let mut stack: Vec<&Arc<Node<K, V, L>>> = m.root.iter().collect();
         while let Some(node) = stack.pop() {
             if Arc::strong_count(node) != 1 {
                 continue;
             }
             n += 1;
             if let Node::Branch(b) = &**node {
-                stack.extend(&b.children);
+                stack.extend(&*b.children);
             }
         }
         n
     }
 
-    fn depth<K, V>(m: &PMap<K, V>) -> usize {
+    fn depth<K, V, const L: usize>(m: &PMap<K, V, L>) -> usize {
         let mut d = 0;
         let mut n = m.root.as_deref();
         while let Some(node) = n {
@@ -1146,6 +1457,120 @@ mod tests {
         }
     }
 
+    /// Sizes around the capacities of a leaf and of one and two levels of branches.
+    fn level_sizes(l: usize) -> impl Iterator<Item = usize> {
+        let b = BRANCH_CAP;
+        [0, 1, 2]
+            .into_iter()
+            .chain([l / 2, l, 2 * l, l * b, l * b + l / 2, l * b * b].map(|n| n - 1))
+            .chain([l / 2, l, 2 * l, l * b, l * b + l / 2, l * b * b])
+            .chain([l / 2, l, 2 * l, l * b, l * b + l / 2, l * b * b].map(|n| n + 1))
+    }
+
+    #[test]
+    fn a_map_built_from_sorted_entries_takes_writes() {
+        for n in level_sizes(16) {
+            let mut m: PMap<String, u64, 16> =
+                PMap::from_sorted_iter((0..n as u64).map(|k| (format!("{k:06}"), k)));
+            let mut model: BTreeMap<String, u64> =
+                (0..n as u64).map(|k| (format!("{k:06}"), k)).collect();
+            check(&m, &model);
+            assert!(n == 0 || nodes(&m) <= 2 + 2 * n.div_ceil(16));
+            let base = m.clone();
+            let kept = model.clone();
+            let mut rng = Rng(n as u64);
+            for step in 0..500 {
+                // half of the keys are new
+                let k = format!("{:06}{}", rng.below(n as u64 + 2), ["", "x"][step % 2]);
+                if rng.below(3) == 0 {
+                    assert_eq!(m.remove(&k), model.remove(&k));
+                } else {
+                    *m.get_or_insert_with(k.clone(), || 9) += 1;
+                    *model.entry(k).or_insert(9) += 1;
+                }
+            }
+            check(&m, &model);
+            check(&base, &kept);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the keys ascend")]
+    fn a_sorted_build_refuses_an_equal_key() {
+        PMap::<_, _, 16>::from_sorted_iter([(1u64, ()), (2, ()), (2, ())]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the keys ascend")]
+    fn a_sorted_build_refuses_a_lower_key_at_the_start_of_a_leaf() {
+        PMap::<_, _, 16>::from_sorted_iter((0..16u64).chain([3]).map(|k| (k, ())));
+    }
+
+    fn nodes<K, V, const L: usize>(m: &PMap<K, V, L>) -> usize {
+        let mut n = 0;
+        let mut stack: Vec<&Arc<Node<K, V, L>>> = m.root.iter().collect();
+        while let Some(node) = stack.pop() {
+            n += 1;
+            if let Node::Branch(b) = &**node {
+                stack.extend(&*b.children);
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn the_bounds_cover_the_nodes_a_write_allocates() {
+        let node = node_bound::<u64, [u64; 3], LEAF_CAP>() as u64;
+        for n in level_sizes(LEAF_CAP) {
+            let base: PMap<u64, [u64; 3]> =
+                PMap::from_sorted_iter((0..n as u64).map(|k| (k * 2, [k; 3])));
+            assert_eq!(base.retained_bytes(), nodes(&base) as u64 * (node + 16));
+            let mut rng = Rng(n as u64);
+            let mut m = base.clone();
+            for _ in 0..200 {
+                let k = rng.below(2 * n as u64 + 2);
+                // every node the write leaves unshared is one it allocated
+                let mut w = m.clone();
+                let bound = w.mutation_cow_bound(&k, false);
+                w.get_or_insert_with(k, Default::default)[0] += 1;
+                assert!(unshared(&w) as u64 * node <= bound);
+                // an update of a map that owns its path allocates nothing
+                assert_eq!(w.mutation_cow_bound(&k, false), 0);
+                let mut w = m.clone();
+                let bound = w.mutation_cow_bound(&k, true);
+                w.remove(&k);
+                assert!(unshared(&w) as u64 * node <= bound);
+                if rng.below(2) == 0 {
+                    m = w;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_entry_is_dropped_once() {
+        let value = Arc::new(());
+        let mut rng = Rng(21);
+        let mut m: PMap<u64, Arc<()>> =
+            PMap::from_sorted_iter((0..1_000).map(|k| (k, value.clone())));
+        let mut versions = Vec::new();
+        for step in 0..5_000 {
+            let k = rng.below(2_000);
+            match rng.below(3) {
+                0 => drop(m.insert(k, value.clone())),
+                1 => drop(m.get_or_insert_with(k, || value.clone())),
+                _ => drop(m.remove(&k)),
+            }
+            if step % 500 == 0 {
+                versions.push(m.clone());
+            }
+        }
+        drop(versions);
+        assert_eq!(Arc::strong_count(&value), m.len() + 1);
+        drop(m);
+        assert_eq!(Arc::strong_count(&value), 1);
+    }
+
     thread_local! {
         /// The clone of a [`Bomb`] that panics, counting down from one, or 0 for none.
         static FUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1173,10 +1598,10 @@ mod tests {
     /// Run `op` on a copy of `m` that shares every node with `m`, with the `n`th clone of
     /// a value panicking, and return the copy and whether `op` finished.
     fn with_fuse(
-        m: &PMap<u64, Bomb>,
+        m: &PMap<u64, Bomb, 16>,
         n: usize,
-        op: &dyn Fn(&mut PMap<u64, Bomb>),
-    ) -> (PMap<u64, Bomb>, bool) {
+        op: &dyn Fn(&mut PMap<u64, Bomb, 16>),
+    ) -> (PMap<u64, Bomb, 16>, bool) {
         let mut w = m.clone();
         FUSE.with(|f| f.set(n));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut w))).is_ok();
@@ -1197,7 +1622,7 @@ mod tests {
             }));
         });
         let mut rng = Rng(7);
-        let mut m: PMap<u64, Bomb> = PMap::new();
+        let mut m: PMap<u64, Bomb, 16> = PMap::new();
         let mut model: BTreeMap<u64, Bomb> = BTreeMap::new();
         let (mut panics, mut deepest, mut peak) = (0, 0, 0);
         for step in 0..1_500u64 {
@@ -1217,7 +1642,7 @@ mod tests {
                 }
                 _ => rng.below(1_000),
             };
-            let op = move |w: &mut PMap<u64, Bomb>| match kind {
+            let op = move |w: &mut PMap<u64, Bomb, 16>| match kind {
                 0 => {
                     w.insert(k, Bomb(Box::new(step)));
                 }
