@@ -1223,8 +1223,8 @@ async fn ordinary_with(app: &Router, i: usize, query: &str, headers: &[(&str, &s
 
 #[tokio::test]
 async fn ordinary_representations_check_the_head_and_report_the_branch() {
-    for i in 0..ORDINARY.len() {
-        let what = format!("{:?}", ORDINARY[i]);
+    for (i, write) in ORDINARY.iter().enumerate() {
+        let what = format!("{write:?}");
         let s = server();
         let ds = create_review(&s).await;
         let review = Review::of(&ds);
@@ -1272,7 +1272,7 @@ async fn ordinary_representations_check_the_head_and_report_the_branch() {
             "{what}"
         );
         assert_eq!(r.header("sparkles-branch").as_deref(), Some("review"));
-        if ORDINARY[i].0 == "DELETE" {
+        if write.0 == "DELETE" {
             // a graph that is gone answers 404 before any precondition
             let r = call(
                 &s.app,
@@ -1326,10 +1326,10 @@ async fn reviewed_writes_recheck_after_waiting_for_the_writer() {
         (Raced::Apply, true),
         (Raced::Upload, true),
     ];
-    for i in 0..ORDINARY.len() {
+    for (i, write) in ORDINARY.iter().enumerate() {
         cases.push((Raced::Ordinary(i, Condition::IfMatch), true));
         cases.push((Raced::Ordinary(i, Condition::IfNoneMatch), true));
-        if ORDINARY[i].2 == "application/rdf-patch" {
+        if write.2 == "application/rdf-patch" {
             cases.push((Raced::Ordinary(i, Condition::Expect), true));
         }
     }
@@ -1576,8 +1576,8 @@ async fn protected_prefix_changes_are_previewed_as_they_are_published() {
 #[tokio::test]
 async fn conditional_writes_keep_the_published_branch_and_prefixes() {
     for change in [Change::Rename, Change::Delete] {
-        for i in 0..ORDINARY.len() {
-            let what = format!("{change:?} {:?}", ORDINARY[i]);
+        for (i, write) in ORDINARY.iter().enumerate() {
+            let what = format!("{change:?} {write:?}");
             let s = server();
             let ds = create_review(&s).await;
             let review = Review::of(&ds);
@@ -1636,7 +1636,7 @@ async fn conditional_writes_keep_the_published_branch_and_prefixes() {
                 Some((review.head + 1).to_string()),
                 "{what}"
             );
-            if matches!(change, Change::Rename) && ORDINARY[i].3.contains("reviewed") {
+            if matches!(change, Change::Rename) && write.3.contains("reviewed") {
                 assert_eq!(ds.store.prefixes()["reviewed"], "urn:reviewed:", "{what}");
             }
         }
