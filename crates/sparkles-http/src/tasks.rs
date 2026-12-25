@@ -282,8 +282,7 @@ pub(super) async fn cancel_task(
         return Err(err(StatusCode::NOT_FOUND, "no such task"));
     };
     // These act on a single branch, whose administrators manage them.
-    let on_one_branch = t.kind == sparkles_runtime::state::EXPORT_TASK
-        || t.kind == "backfill";
+    let on_one_branch = t.kind == sparkles_runtime::state::EXPORT_TASK || t.kind == "backfill";
     let allowed = if t.dataset.is_empty() {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
     } else if t.kind == "introduced" && t.branches.len() == 1 {
