@@ -14,6 +14,7 @@ pub mod keys;
 pub mod policy;
 pub mod registry;
 mod repositories;
+pub mod segments;
 pub use repositories::Repositories;
 
 use crate::error::{ComponentError, Error};
