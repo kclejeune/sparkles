@@ -402,7 +402,7 @@ async fn post_and_upload_distinguish_input_from_net_insertions() {
 /// that shows it.
 #[tokio::test]
 async fn upload_errors_name_the_file_as_the_client_may_see_it() {
-    let s = server();
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
     let spool = std::env::temp_dir().display().to_string();
     let format = "cannot determine RDF format of";
     for (file, body, start) in [
@@ -415,7 +415,7 @@ async fn upload_errors_name_the_file_as_the_client_may_see_it() {
             "<urn:s> .\n",
             "bad?.nt: ".into(),
         ),
-        ("bad\u{202e}.csv", "", "bad?.csv: ".into()),
+        ("bad\u{202e}.csv", "a,b\n1\n", "bad?.csv: row 2 ".into()),
     ] {
         let parts = [
             ("file", Some("good.nt"), "<urn:s> <urn:p> <urn:o> .\n"),
