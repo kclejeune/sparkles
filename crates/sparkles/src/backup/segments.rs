@@ -86,6 +86,8 @@ pub enum BackendKind {
 }
 
 impl SegmentTierConfig {
+    /// Read the settings and check them as far as that needs neither the credentials nor
+    /// the cache directory, so that a dry run refuses what a start would refuse.
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)?;
         ensure!(
@@ -101,6 +103,7 @@ impl SegmentTierConfig {
         if let Some(CredentialsToml::Named { .. }) = config.backend.credentials {
             bail!("credentials: this file defines no named credential sources");
         }
+        S3SegmentBackend::validate(config.backend.id, &config.s3()).context("backend")?;
         Ok(config)
     }
 
@@ -169,7 +172,7 @@ id = "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10"
 bucket = "segments"
 prefix = "prod"
 region = "eu-west-1"
-credentials = { source = "file", path = "KEYS" }
+credentials = { source = "file", path = "/absent/keys.json" }
 "#;
 
     #[test]
@@ -206,9 +209,18 @@ credentials = { source = "file", path = "KEYS" }
             ("type = \"s3\"", "type = \"gcs\""),
             ("bucket = \"segments\"\n", ""),
             (
-                "{ source = \"file\", path = \"KEYS\" }",
+                "{ source = \"file\", path = \"/absent/keys.json\" }",
                 "{ source = \"named\", name = \"minio\" }",
             ),
+            (
+                "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10",
+                "00000000-0000-0000-0000-000000000000",
+            ),
+            ("bucket = \"segments\"", "bucket = \"a/b\""),
+            ("/absent/keys.json", "keys.json"),
+            ("prefix = \"prod\"", "prefix = \"a/../b\""),
+            ("region = \"eu-west-1\"", "region = \"eu.west\""),
+            ("region = \"eu-west-1\"", "endpoint = \"minio:9000\""),
         ] {
             let text = FILE.replacen(from, to, 1);
             assert_ne!(text, FILE);

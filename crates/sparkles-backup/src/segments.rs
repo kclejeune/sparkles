@@ -113,10 +113,8 @@ fn build(config: &RepoConfig) -> crate::Result<Arc<dyn ObjectStore>> {
 }
 
 impl S3SegmentBackend {
-    /// Check the settings and read the credentials without contacting the service. `id`
-    /// names the namespace and is recorded in every receipt, so it must stay the same for
-    /// as long as a dataset refers to the prefix.
-    pub fn open(id: Uuid, config: &RepoConfig) -> crate::Result<Self> {
+    /// Check the settings without reading credentials or contacting the service.
+    pub fn validate(id: Uuid, config: &RepoConfig) -> crate::Result<()> {
         let invalid = |message: &str| {
             Err(crate::BackupError::new(
                 crate::Code::InvalidConfig,
@@ -132,7 +130,14 @@ impl S3SegmentBackend {
         if !config.conditional_writes || config.readonly {
             return invalid("a segment tier needs conditional writes and a writable prefix");
         }
-        config.validate(&[])?;
+        config.validate(&[])
+    }
+
+    /// [`validate`](Self::validate) the settings and read the credentials without contacting
+    /// the service. `id` names the namespace and is recorded in every receipt, so it must
+    /// stay the same for as long as a dataset refers to the prefix.
+    pub fn open(id: Uuid, config: &RepoConfig) -> crate::Result<Self> {
+        Self::validate(id, config)?;
         let client = build(config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

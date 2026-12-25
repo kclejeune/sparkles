@@ -901,6 +901,26 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
+    /// The files that a SIGHUP reads again and `--watch-config` reloads on change. The
+    /// segment tier file is not one of them, since the server keeps its backend and its
+    /// cache open for as long as it runs.
+    fn reloadable_files(&self) -> Vec<PathBuf> {
+        [
+            &self.settings,
+            &self.models.model_config,
+            &self.auth_config,
+            &self.rate_limit_config,
+            &self.replication_config,
+            &self.peer_roster_file,
+            #[cfg(feature = "backup")]
+            &self.backup_config,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+    }
+
     pub fn otel_settings(&self) -> otel::Settings {
         otel::Settings {
             enabled: self.otel,
@@ -939,6 +959,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         otel_guard,
         ..
     } = ctx;
+    let reloadable = args.reloadable_files();
     let ServeArgs {
         data,
         host,
@@ -1167,22 +1188,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         }
         None => None,
     };
-    // the files `--watch-config` reloads on change, taken before they move: every file
-    // that a SIGHUP reads again
-    let reloadable: Vec<PathBuf> = [
-        &settings,
-        &models.model_config,
-        &auth_config,
-        &rate_limit_config,
-        &replication_config,
-        &peer_roster_file,
-        #[cfg(feature = "backup")]
-        &backup_config,
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .collect();
     let watch_config = watch_config_enabled(watch_config, !reloadable.is_empty());
     let watched = if watch_config { reloadable } else { Vec::new() };
     let caches = cli_cache_sizes;

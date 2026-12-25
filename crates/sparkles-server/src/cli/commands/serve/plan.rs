@@ -804,7 +804,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     // every later settings reload, including when a deployment overrides it.
     settings::prefixes::set_max(store.max_prefixes);
     let files = validate_files(a, generated_auth)?;
-    let watch = watch_config_enabled(a.watch_config, !files.is_empty());
+    let watch = watch_config_enabled(a.watch_config, !a.reloadable_files().is_empty());
     let caches = server_memory::cache_sizes(&flags);
     let derived_tables = server_memory::derived_table_cache_bytes(&flags);
     let pool = server_memory::pool_capacity(
@@ -1076,6 +1076,57 @@ mod tests {
         assert!(plan(&["--deployment", path, "--ready-ignore-failed"]).is_err());
         assert!(plan(&["--deployment", path, "--mem", "dataset"]).is_err());
         assert!(!data.exists());
+    }
+
+    #[cfg(feature = "backup")]
+    #[test]
+    fn a_segment_tier_is_checked_like_a_start_and_not_watched() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("tier.toml");
+        let data = root.path().join("absent");
+        let id = "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10";
+        let write = |id: &str, more: &str| {
+            let text = format!(
+                "version = 1\ncache_mb = 64\n[backend]\ntype = \"s3\"\nid = \"{id}\"\n\
+                 bucket = \"segments\"\n{more}\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        let tier = file.to_str().unwrap();
+        let args = [
+            "--data",
+            data.to_str().unwrap(),
+            "--segment-tier-config",
+            tier,
+        ];
+        // Credentials are read at the start, so a dry run does not need them.
+        write(
+            id,
+            "credentials = { source = \"file\", path = \"/absent/keys.json\" }",
+        );
+        let p = plan(&args).unwrap();
+        assert_eq!(p["references"]["segmentTierConfig"], tier);
+        assert_eq!(p["files"], json!([tier]));
+        assert_eq!(p["server"]["watchConfig"], false);
+        assert!(!data.exists());
+        let settings = root.path().join("rate.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let with_limits = [
+            &args[..],
+            &["--rate-limit-config", settings.to_str().unwrap()],
+        ];
+        let p = plan(&with_limits.concat()).unwrap();
+        assert_eq!(p["server"]["watchConfig"], cfg!(unix));
+        for (id, more) in [
+            ("00000000-0000-0000-0000-000000000000", ""),
+            (id, "prefix = \"a/../b\""),
+            (id, "endpoint = \"minio:9000\""),
+            (id, "endpoint = \"http://minio:9000\""),
+        ] {
+            write(id, more);
+            let error = plan(&args).unwrap_err().to_string();
+            assert!(error.contains("segment tier"), "{more}: {error}");
+        }
     }
 
     #[cfg(all(feature = "text", feature = "geo", feature = "shacl"))]
