@@ -1382,6 +1382,9 @@ pub struct Ctx {
     pub(crate) strict_cursor: AtomicBool,
     pub cancel: Arc<AtomicBool>,
     pub cancellation: Option<crate::task::Cancellation>,
+    /// the query's live progress, for a list of running queries (see
+    /// [`super::telemetry`])
+    pub(crate) telemetry: Option<Arc<super::telemetry::QueryTelemetry>>,
     pub dataset: DatasetSpec,
     /// A validation selector has only its selected default data, even for ARQ graph aliases.
     pub(super) selector_default_only: bool,
@@ -2089,6 +2092,7 @@ impl Ctx {
             strict_cursor: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
             cancellation: None,
+            telemetry: None,
             dataset: DatasetSpec::default(),
             selector_default_only: false,
             graphs: None,
@@ -2496,7 +2500,19 @@ impl Ctx {
         if self.past_deadline() {
             return Err(Error::Timeout);
         }
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.set_memory_bytes(self.live_bytes());
+        }
         Ok(())
+    }
+
+    /// Report `phase` in the query's live progress until the guard drops.
+    #[inline]
+    pub(super) fn enter_phase(
+        &self,
+        phase: super::QueryPhase,
+    ) -> Option<super::telemetry::PhaseGuard<'_>> {
+        self.telemetry.as_ref().map(|t| t.enter(phase))
     }
 
     /// Whether the deadline has passed, not counting the time the query spent waiting

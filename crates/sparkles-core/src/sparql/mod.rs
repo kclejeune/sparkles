@@ -74,6 +74,7 @@ pub mod svcdisk;
 mod svcfn;
 mod svcread;
 pub mod table;
+pub mod telemetry;
 pub mod textpf;
 mod unionpush;
 pub mod update;
@@ -101,6 +102,7 @@ pub use cursor::{
 };
 pub use exec::{PlanFidelity, PlanInfo};
 pub use policy::{Consumer, PolicyError, choose_execution};
+pub use telemetry::{QueryPhase, QueryTelemetry};
 
 /// `s` in Unicode Normalization Form C, as `fn:normalize-unicode` gives it.
 pub fn nfc(s: &str) -> String {
@@ -279,6 +281,9 @@ pub struct QueryOptions {
     /// query). A call deeper than [`MAX_SERVICE_DEPTH`] fails.
     #[doc(hidden)]
     pub service_depth: u32,
+    /// Where the query keeps its live progress for another thread to read (see
+    /// [`telemetry`]). `None` keeps none.
+    pub telemetry: Option<Arc<QueryTelemetry>>,
 }
 
 /// The most in-process SERVICE calls that nest inside one another.
@@ -1322,6 +1327,11 @@ fn make_ctx_input_policy(
     // the store's limit on one geometry operation
     #[cfg(feature = "geo")]
     ctx.geo.set_op_vertices(op_vertices);
+    // The rebuild of a view and an in-process SERVICE call are parts of the query that
+    // needs them, whose own context reports its progress.
+    if inherited.is_none() && opts.service_depth == 0 {
+        ctx.telemetry = opts.telemetry.clone();
+    }
     if let Some(inherited) = inherited {
         ctx.view_source_controls = inherited.preparation.clone();
         ctx.check()?;

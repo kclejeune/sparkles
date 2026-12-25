@@ -1737,6 +1737,9 @@ pub struct QueryCursor {
     status: CursorStatus,
     failure: Option<String>,
     emitted: u64,
+    /// Whether the cursor's rows are the query's answer, which its live progress counts.
+    /// A graph query counts its triples instead.
+    reports_rows: bool,
     started: Instant,
     ended: Option<Instant>,
     timing: Timing,
@@ -2043,6 +2046,9 @@ fn from_prepared(
             }
         };
     ctx.check()?;
+    if let Some(telemetry) = &ctx.telemetry {
+        telemetry.set_phase(super::QueryPhase::Executing);
+    }
     let shared = kind == QueryKind::Select && prepared.bound.is_empty();
     Ok((
         QueryCursor {
@@ -2055,6 +2061,7 @@ fn from_prepared(
             status: CursorStatus::Open,
             failure: None,
             emitted: 0,
+            reports_rows: matches!(kind, QueryKind::Select | QueryKind::Ask),
             started,
             ended: None,
             timing: Timing {
@@ -2956,7 +2963,15 @@ impl QueryCursor {
 
     fn publish_batch(&mut self, buffer: BatchBuffer, previous_emitted: u64) -> Result<QueryBatch> {
         match QueryBatch::new(buffer, self.variables.clone(), &self.ctx) {
-            Ok(batch) => Ok(batch),
+            Ok(batch) => {
+                if self.reports_rows
+                    && let Some(telemetry) = &self.ctx.telemetry
+                {
+                    telemetry.set_rows_emitted(self.emitted);
+                    telemetry.set_phase(super::QueryPhase::Streaming);
+                }
+                Ok(batch)
+            }
             Err(error) => {
                 // Produced private rows are not emitted when required publication
                 // storage refuses, even if the producer had just completed.
@@ -3758,6 +3773,25 @@ enum State {
     SpatialKnn(Box<spatial::SpatialKnn>),
     /// A `SERVICE view:read` leaf, streamed from an immutable shared view version.
     View(Box<view::View>),
+}
+
+impl State {
+    /// The phase of the query's live progress while this operator is pulled, for an
+    /// operator that reads its whole input before its first row.
+    fn phase(&self) -> Option<super::QueryPhase> {
+        match self {
+            Self::Group(_) | Self::RunGroup(_) => Some(super::QueryPhase::Aggregating),
+            Self::TopK(_) | Self::IndexTopK(_) | Self::VectorOrder(_) => {
+                Some(super::QueryPhase::Sorting)
+            }
+            Self::Blocking { node, .. }
+                if matches!(node.kind, Kind::Sort(_) | Kind::OrderBy { .. }) =>
+            {
+                Some(super::QueryPhase::Sorting)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// An eager kernel's node, its answer once it has run, and how far its consumer has
@@ -5782,6 +5816,10 @@ impl Operator {
         if !self.skip_row_accounting {
             cap = row_budget_cap(ctx, self.rows, cap);
         }
+        let _phase = ctx
+            .telemetry
+            .as_ref()
+            .and_then(|t| self.state.phase().map(|phase| t.enter(phase)));
         let result = (|| {
             let result = self.next_inner(ctx, options, cap);
             self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;

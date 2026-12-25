@@ -1693,6 +1693,7 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::Sort(vars) => {
             let mut t = child(0, infos)?;
+            let _phase = ctx.enter_phase(super::QueryPhase::Sorting);
             // sorting copies the rows
             ctx.check_output(t.len(), t.width())?;
             t.sort_by_vars(vars);
@@ -1727,6 +1728,7 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::OrderBy { keys, limit } => {
             let t = child(0, infos)?;
+            let _phase = ctx.enter_phase(super::QueryPhase::Sorting);
             let (t, pre) = order_by(ctx, t, keys, *limit, &mut expr_report)?;
             note = pre;
             let exprs: Vec<Expr> = keys
@@ -1973,6 +1975,7 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::Group { keys, aggs } => {
             let t = child(0, infos)?;
+            let _phase = ctx.enter_phase(super::QueryPhase::Aggregating);
             let out = group_or_spill(ctx, n, t, keys, aggs, &mut expr_report, &mut note)?;
             let exprs: Vec<Expr> = aggs
                 .iter()
@@ -1995,6 +1998,7 @@ pub(super) fn apply_kernel<'ctx>(
             weight_vars,
         } => {
             let t = child(0, infos)?;
+            let _phase = ctx.enter_phase(super::QueryPhase::Aggregating);
             super::factorize::exec_weighted_group(ctx, &t, keys, aggs, weight_vars, true)?
         }
         Kind::Path {

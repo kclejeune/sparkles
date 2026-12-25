@@ -1759,6 +1759,7 @@ fn seed_values(
         graphs: None,
         initial_bindings: Vec::new(),
         no_cache: true,
+        telemetry: None,
         ..opts.clone()
     };
     let mut sub = make_ctx(ctx.snap.clone(), &sub_opts, dataset, base)?;
