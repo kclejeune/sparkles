@@ -3146,6 +3146,12 @@ pub(crate) fn scan_plan(
         GraphSel::Any => (None, false),
     };
     bound[G] = graph_eq;
+    Some(plan_ids(bound, named_only, graph_last))
+}
+
+/// The scan of a pattern whose bound terms are ids already, in the order subject,
+/// predicate, object and graph.
+pub(crate) fn plan_ids(bound: [Option<u64>; 4], named_only: bool, graph_last: bool) -> ScanPlan {
     // permutation with the longest prefix of bound components
     let (perm, plen) = Perm::ALL
         .iter()
@@ -3163,12 +3169,12 @@ pub(crate) fn scan_plan(
         .unwrap();
     let order = perm.order();
     let prefix: Vec<u64> = order[..plen].iter().map(|c| bound[*c].unwrap()).collect();
-    Some(ScanPlan {
+    ScanPlan {
         perm,
         prefix,
         bound,
         named_only,
-    })
+    }
 }
 
 // Graph-last permutations place all named occurrences together, including

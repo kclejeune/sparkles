@@ -7,7 +7,7 @@
 
 use crate::Dataset;
 use crate::commit::Receipt;
-use crate::dataset::{GraphSel, QuadIter, ScanPlan, Transaction, scan_plan};
+use crate::dataset::{GraphSel, QuadIter, ScanPlan, Transaction, plan_ids, scan_plan};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{G, O, P, S};
@@ -91,6 +91,69 @@ pub fn quads_in(snap: Arc<Snapshot>, pattern: &QuadPattern) -> QuadIter {
     QuadIter::new(snap, plan)
 }
 
+/// Which graphs an [`IdPattern`] matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdGraph {
+    /// every graph, the default graph included
+    Any,
+    /// the default graph, or the union of the named graphs when the snapshot reads the
+    /// default graph as that union
+    Default,
+    /// one named graph
+    Named(Id),
+}
+
+/// A quad pattern whose terms are ids of one snapshot, from [`term_id_in`], where `None`
+/// is a wildcard. A binding that borrows its caller's terms, or that keeps the ids of
+/// terms it has seen, matches with it without owning a copy of any term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdPattern {
+    pub graph: IdGraph,
+    pub subject: Option<Id>,
+    pub predicate: Option<Id>,
+    pub object: Option<Id>,
+}
+
+impl IdPattern {
+    fn plan(&self, snap: &Snapshot) -> ScanPlan {
+        let (graph, named_only) = match self.graph {
+            IdGraph::Any => (None, false),
+            IdGraph::Default if snap.union_default_graph => (None, true),
+            IdGraph::Default => (Some(Id::DEFAULT_GRAPH.0), false),
+            IdGraph::Named(id) => (Some(id.0), false),
+        };
+        let mut bound = [None; 4];
+        bound[S] = self.subject.map(|id| id.0);
+        bound[P] = self.predicate.map(|id| id.0);
+        bound[O] = self.object.map(|id| id.0);
+        bound[G] = graph;
+        plan_ids(bound, named_only, false)
+    }
+}
+
+/// [`quads_in`] for a pattern of ids. `None` stands for a pattern with a term that the
+/// snapshot does not know, which matches nothing.
+pub fn quads_by_ids(snap: Arc<Snapshot>, pattern: Option<&IdPattern>) -> QuadIter {
+    let plan = pattern.map(|p| p.plan(&snap));
+    QuadIter::new(snap, plan)
+}
+
+/// [`contains_in`] for a pattern of ids.
+pub fn contains_by_ids(snap: &Snapshot, pattern: &IdPattern) -> Result<bool> {
+    let graph = match pattern.graph {
+        IdGraph::Named(id) => Some(id),
+        IdGraph::Default if !snap.union_default_graph => Some(Id::DEFAULT_GRAPH),
+        _ => None,
+    };
+    // one quad needs no scan plan
+    if let (Some(s), Some(p), Some(o), Some(g)) =
+        (pattern.subject, pattern.predicate, pattern.object, graph)
+    {
+        return snap.contains(&[s, p, o, g]);
+    }
+    contains_plan(snap, pattern.plan(snap))
+}
+
 /// The number of quads that match a pattern on `snap`. A pattern whose bound terms form
 /// a prefix of an index is counted from the index without reading its quads.
 pub fn count_in(snap: &Arc<Snapshot>, pattern: &QuadPattern) -> Result<u64> {
@@ -137,9 +200,13 @@ pub fn term_id_in(snap: &Snapshot, term: oxrdf::TermRef<'_>) -> Option<Id> {
 /// Whether a pattern matches any quad on `snap`. Stops at the first match without
 /// decoding terms or counting the remaining matches, including in a union graph.
 pub fn contains_in(snap: &Arc<Snapshot>, pattern: &QuadPattern) -> Result<bool> {
-    let Some(plan) = pattern.plan(snap) else {
-        return Ok(false);
-    };
+    match pattern.plan(snap) {
+        Some(plan) => contains_plan(snap, plan),
+        None => Ok(false),
+    }
+}
+
+fn contains_plan(snap: &Snapshot, plan: ScanPlan) -> Result<bool> {
     if !plan.named_only && plan.bound.iter().all(Option::is_none) {
         return Ok(!snap.is_empty());
     }
@@ -874,6 +941,60 @@ mod tests {
                 ids += 1;
             }
             assert_eq!(ids, want);
+        }
+    }
+
+    /// A pattern of ids reads what the same pattern of terms reads, for every choice of
+    /// bound terms, on a plain dataset and on one whose default graph is the union.
+    #[test]
+    fn patterns_of_ids_answer_as_patterns_of_terms_do() {
+        for ds in [data(), {
+            let ds = union_default();
+            for q in data().quads(None, None, None, None) {
+                ds.insert(q.unwrap().as_ref()).unwrap();
+            }
+            ds
+        }] {
+            let snap = ds.snapshot();
+            let id = |t: &Term| term_id_in(&snap, t.as_ref());
+            let three: Term = Literal::new_simple_literal("3").into();
+            for graph in [
+                GraphMatch::Any,
+                GraphMatch::Default,
+                GraphMatch::Named(n("g2").into()),
+            ] {
+                for mask in 0..8 {
+                    let terms = QuadPattern {
+                        graph: graph.clone(),
+                        subject: (mask & 1 != 0).then(|| n("b").into()),
+                        predicate: (mask & 2 != 0).then(|| n("p")),
+                        object: (mask & 4 != 0).then(|| three.clone()),
+                    };
+                    let ids = IdPattern {
+                        graph: match &graph {
+                            GraphMatch::Default => IdGraph::Default,
+                            GraphMatch::Named(_) => IdGraph::Named(id(&n("g2").into()).unwrap()),
+                            _ => IdGraph::Any,
+                        },
+                        subject: terms.subject.as_ref().and_then(|_| id(&n("b").into())),
+                        predicate: terms.predicate.as_ref().and_then(|_| id(&n("p").into())),
+                        object: terms.object.as_ref().and_then(&id),
+                    };
+                    let want: Vec<Quad> = quads_in(snap.clone(), &terms)
+                        .collect::<Result<_>>()
+                        .unwrap();
+                    let got: Vec<Quad> = quads_by_ids(snap.clone(), Some(&ids))
+                        .collect::<Result<_>>()
+                        .unwrap();
+                    assert_eq!(got, want, "{terms:?}");
+                    assert_eq!(
+                        contains_by_ids(&snap, &ids).unwrap(),
+                        contains_in(&snap, &terms).unwrap(),
+                        "{terms:?}"
+                    );
+                }
+            }
+            assert!(quads_by_ids(snap.clone(), None).next().is_none());
         }
     }
 
