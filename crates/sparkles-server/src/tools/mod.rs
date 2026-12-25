@@ -24,7 +24,7 @@ pub enum ToolCmd {
     /// Parse, validate, count and convert RDF files and directories between syntaxes,
     /// streaming (Jena's riot); exits with status 1 when any input had errors
     #[command(visible_alias = "riot")]
-    Convert(convert::ConvertArgs),
+    Convert(Box<convert::ConvertArgs>),
     /// Print a SPARQL query parsed: as SPARQL, as SPARQL algebra (SSE) or as the
     /// physical plan; exits with status 1 on a syntax error
     Qparse(sparql::QparseArgs),
@@ -86,7 +86,7 @@ pub struct LangtagArgs {
 
 pub fn run(cmd: ToolCmd, opts: StoreOptions) -> Result<()> {
     match cmd {
-        ToolCmd::Convert(a) => convert::run(a),
+        ToolCmd::Convert(a) => convert::run(*a),
         ToolCmd::Qparse(a) => sparql::qparse(a, opts),
         ToolCmd::Uparse(a) => sparql::uparse(a),
         ToolCmd::Compare(a) => compare::run(a),
