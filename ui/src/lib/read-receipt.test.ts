@@ -1,0 +1,120 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { ApiError } from './api';
+import {
+  answeredRead,
+  COMPLETION_STATUSES,
+  EVIDENCE_SOURCES,
+  failedRead,
+  parseReadReceipt,
+  readScope,
+  REASONING_FRESHNESS,
+  ReceiptVersionError,
+  type ReadReceiptV1,
+} from './read-receipt';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (path: string) => JSON.parse(readFileSync(resolve(here, '../../..', path), 'utf8'));
+type Case = { name: string; receipt: unknown };
+const fixtures: { accepted: Case[]; refused: Case[] } = read('testsuite/read-receipt/v1.json');
+
+const receipt = (over: Partial<ReadReceiptV1> = {}): ReadReceiptV1 => ({
+  version: 1,
+  dataset: 'uni',
+  branch: 'main',
+  commit: 42,
+  evidenceSource: 'asserted',
+  effectiveReasoning: { profile: 'none', freshness: 'notApplicable' },
+  completionStatus: 'complete',
+  caps: {},
+  ...over,
+});
+const inferred = (freshness: 'fresh' | 'stale' | 'unknown') =>
+  receipt({ evidenceSource: 'materialized', effectiveReasoning: { profile: 'rdfs', freshness } });
+
+describe('the shared contract', () => {
+  it.each(fixtures.accepted)('accepts $name', (c) => {
+    expect(parseReadReceipt(c.receipt)).toEqual(c.receipt);
+  });
+
+  it.each(fixtures.refused)('refuses $name', (c) => {
+    expect(() => parseReadReceipt(c.receipt)).toThrow();
+  });
+
+  it('names the values of the OpenAPI description', () => {
+    const { ReadReceiptV1: r, EffectiveReasoning: e } =
+      read('docs/openapi.json').components.schemas;
+    expect(r.properties.completionStatus.enum).toEqual(COMPLETION_STATUSES);
+    expect(r.properties.evidenceSource.examples).toEqual(EVIDENCE_SOURCES);
+    expect(e.properties.freshness.enum).toEqual(REASONING_FRESHNESS);
+  });
+
+  it('ignores a member of a later release', () => {
+    expect(answeredRead({ ...receipt(), added: 1 }, readScope('uni')).state).toBe('ready');
+  });
+
+  it('tells another version from a malformed receipt', () => {
+    expect(() => parseReadReceipt({ version: 2 })).toThrow(ReceiptVersionError);
+    expect(answeredRead({ version: 2 }, readScope('uni')).state).toBe('unsupported');
+    expect(answeredRead({ version: 1 }, readScope('uni')).state).toBe('unavailable');
+    expect(answeredRead(null, readScope('uni')).state).toBe('unavailable');
+  });
+});
+
+describe('answeredRead', () => {
+  const state = (r: ReadReceiptV1, target = 'uni', at: number | null = null, head?: number) =>
+    answeredRead(r, readScope(target, at), head).state;
+
+  it('is ready when the answer is whole and current', () => {
+    expect(state(receipt())).toBe('ready');
+    expect(state(inferred('fresh'), 'uni', null, 42)).toBe('ready');
+  });
+
+  it('is stale when the inferences are not known to be current', () => {
+    expect(state(inferred('stale'))).toBe('stale');
+    expect(state(inferred('unknown'))).toBe('stale');
+  });
+
+  it('is stale behind the head only when the scope follows it', () => {
+    expect(state(receipt(), 'uni', null, 43)).toBe('stale');
+    expect(state(receipt(), 'uni', 42, 43)).toBe('ready');
+  });
+
+  it.each(['truncated', 'partial', 'timedOut'] as const)('is incomplete when %s', (s) => {
+    expect(state(receipt({ completionStatus: s }))).toBe('incomplete');
+    expect(state({ ...inferred('stale'), completionStatus: s })).toBe('incomplete');
+  });
+
+  it('refuses the answer of another scope', () => {
+    expect(state(receipt(), 'other')).toBe('unavailable');
+    expect(state(receipt(), 'uni@dev')).toBe('unavailable');
+    expect(state(receipt(), 'uni', 41)).toBe('unavailable');
+    expect(state(receipt({ branch: 'dev' }), 'uni@dev')).toBe('ready');
+  });
+});
+
+describe('failedRead', () => {
+  it.each([
+    [401, 'unauthorized'],
+    [403, 'unauthorized'],
+    [405, 'unsupported'],
+    [406, 'unsupported'],
+    [501, 'unsupported'],
+    [404, 'unavailable'],
+    [408, 'unavailable'],
+    [410, 'unavailable'],
+    [503, 'unavailable'],
+    [507, 'unavailable'],
+  ])('maps %i to %s', (status, state) => {
+    expect(failedRead(new ApiError(status, 'why'))).toEqual({ state, reason: 'why' });
+  });
+
+  it('is unavailable when the server could not be reached', () => {
+    expect(failedRead(new TypeError('Failed to fetch'))).toEqual({
+      state: 'unavailable',
+      reason: 'Failed to fetch',
+    });
+  });
+});
