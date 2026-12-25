@@ -729,8 +729,9 @@ impl TxnWorker {
     /// Abort, and wait until the writer lock is released. In a query callback of the
     /// dataset, which the worker may be running, it does not wait, and the query fails.
     pub fn abort(mut self) {
-        let refused = self.requests.on_worker()
-            || sparkles_core::sparql::extensions::check_dispatch(self.dataset).is_err();
+        // Checked first on every thread, since the check also fails the enclosing query.
+        let in_callback = sparkles_core::sparql::extensions::check_dispatch(self.dataset).is_err();
+        let refused = in_callback || self.requests.on_worker();
         *self.jobs.get_mut() = None;
         if !refused {
             self.join();
