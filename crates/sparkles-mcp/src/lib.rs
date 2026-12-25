@@ -1,6 +1,10 @@
 //! MCP server (`/$/mcp`, `sparkles mcp`), MCP REST/review routes, tool adapters and wire
 //! schemas, and agent memory import CLI (`sparkles memory`).
 
+// The proof that a request extension holding the server's state is `Send` descends through
+// a store's snapshot into the text index, past the default limit of 128.
+#![recursion_limit = "256"]
+
 pub mod assist_hooks;
 pub mod mcp;
 #[cfg(feature = "memory")]
