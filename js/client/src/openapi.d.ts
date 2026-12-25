@@ -936,7 +936,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Export one dataset snapshot
-         * @description The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.
+         * @description The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes. A server that is already sending as many exports as it admits answers `503` with `Retry-After`.
          */
         get: operations["exportArchive"];
         put?: never;
@@ -19172,7 +19172,9 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -19622,6 +19624,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

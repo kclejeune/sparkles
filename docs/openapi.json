@@ -43822,8 +43822,14 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -44762,7 +44768,7 @@
     },
     "/$/export/{ds}": {
       "get": {
-        "description": "The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.",
+        "description": "The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes. A server that is already sending as many exports as it admits answers `503` with `Retry-After`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#clone"
         },
@@ -44812,6 +44818,9 @@
           },
           "410": {
             "$ref": "#/components/responses/Gone"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "default": {
             "$ref": "#/components/responses/Error"

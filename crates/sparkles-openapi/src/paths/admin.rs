@@ -257,11 +257,11 @@ pub(super) fn datasets(p: &mut Paths) {
             .errors(&[400, 409]);
 
         GET "/$/export/{ds}" => "exportArchive", "Export one dataset snapshot"
-            .doc("The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes.")
+            .doc("The export is listed as an `export` task while it runs, and it stops when that task is cancelled, the client disconnects or the timeout passes. A server that is already sending as many exports as it admits answers `503` with `Retry-After`.")
             .see("clone")
             .params(&["branch", "at", "timeout"])
             .resp("200", "A Sparkles archive with a checked trailer.", Some(media_content([("application/vnd.sparkles.export", binary())])))
-            .errors(&[400, 403, 408, 410]);
+            .errors(&[400, 403, 408, 410, 503]);
 
         POST "/$/datasets/{ds}/clone" => "cloneDataset", "Clone a dataset"
             .doc("Copies one consistent snapshot into a new persistent dataset. Parameters come from the query string, a form or a JSON body.")
@@ -275,7 +275,7 @@ pub(super) fn datasets(p: &mut Paths) {
                 ("application/x-www-form-urlencoded", sref("CloneRequest")),
             ]))
             .task()
-            .errors(&[400, 409]);
+            .errors(&[400, 408, 409, 503]);
     }}
 
     for (m, id) in [(GET, "getDatasetStats"), (POST, "getDatasetStatsPost")] {

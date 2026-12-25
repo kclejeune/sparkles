@@ -180,11 +180,22 @@ pub(super) struct StreamControl {
     wait_ns: Arc<AtomicU64>,
     /// The longest the producer may wait for room in one stretch.
     stall: Option<Duration>,
+    /// Whether `cancel` and `deadline` end the whole transfer, read or unread, and not
+    /// only its producer.
+    whole_body: bool,
     #[cfg(test)]
     clock_advance_ns: Option<Arc<AtomicU64>>,
 }
 
 impl StreamControl {
+    /// The control of a body that belongs to a task. It ends once `cancel` is set and at
+    /// `deadline`, although its reader has stopped or its last byte is already queued.
+    pub(super) fn of_task(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
+        Self {
+            whole_body: true,
+            ..Self::new(cancel, deadline, Default::default(), None)
+        }
+    }
     pub(super) fn new(
         cancel: Arc<AtomicBool>,
         deadline: Option<Instant>,
@@ -196,6 +207,7 @@ impl StreamControl {
             deadline,
             wait_ns: pause,
             stall,
+            whole_body: false,
             #[cfg(test)]
             clock_advance_ns: None,
         }
@@ -304,6 +316,9 @@ impl SwitchWriter {
             let pause = self.control.as_ref().map(|c| c.wait_ns.clone());
             let (producer, receiver) =
                 lifetime::Producer::new(rx, timeouts, cancel, self.held.take(), pause);
+            if let Some(control) = self.control.as_ref().filter(|c| c.whole_body) {
+                producer.bind_task(control.cancel.clone(), control.deadline);
+            }
             self.timed = Some(producer);
             signal.send(Outcome::Timed(receiver)).map_err(|_| gone())?;
         } else {

@@ -197,6 +197,40 @@ mod unit_tests {
     }
 
     #[test]
+    fn exports_have_slots_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.exports.set_max(2);
+        let id = uuid::Uuid::new_v4();
+        let start = || st.start_export("ds", id, ("main".into(), id));
+        let (first, second) = (start().unwrap(), start().unwrap());
+        assert_eq!(start().err(), Some(ExportRefused::Busy));
+        assert_eq!(st.tasks.lock().len(), 2, "a refused export is not listed");
+        assert_eq!(st.task_queue.counts(), (0, 0));
+        second.finish(Ok(("sent".into(), serde_json::json!({ "bytes": 1 }))));
+        assert_eq!(st.exports.running(), 1);
+        let third = start().unwrap();
+        st.stop_tasks();
+        assert_eq!(start().err(), Some(ExportRefused::Draining));
+        for export in [first, third] {
+            assert!(export.cancel_flag().load(Ordering::Relaxed));
+            drop(export);
+        }
+        assert_eq!(st.exports.running(), 0);
+        let states: Vec<_> = st.tasks.lock().iter().map(|t| t.state.clone()).collect();
+        assert_eq!(
+            states,
+            [
+                task_state::CANCELLED,
+                task_state::DONE,
+                task_state::CANCELLED
+            ]
+        );
+    }
+
+    #[test]
     fn delete_and_rename_wait_for_a_short_lived_holder() {
         let dir = tempfile::tempdir().unwrap();
         let st =

@@ -10,6 +10,7 @@ fn shared(timeouts: Timeouts) -> (Arc<Shared>, mpsc::Sender<Chunk>) {
                 receiver: Some(rx),
                 idle_at: None,
                 transfer_at: timeouts.transfer.map(|d| now + d),
+                task_cancel: None,
                 producer_finished: false,
                 terminal_requested: false,
                 quiescent: false,
@@ -474,6 +475,41 @@ async fn unrepresentable_idle_deadline_refuses_without_wrapping() {
         Some(sparkles::Error::Io(_))
     ));
     assert!(tx.is_closed());
+}
+
+/// The producer has finished and nobody reads its queued chunk. The body still ends when
+/// its task is cancelled, and at the task's deadline rather than after a whole transfer
+/// timeout from the first byte.
+#[tokio::test(start_paused = true)]
+async fn a_body_ends_with_the_task_it_belongs_to() {
+    for cancelled in [true, false] {
+        let (tx, rx) = mpsc::channel(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let limits = Timeouts {
+            idle: Duration::from_secs(60),
+            transfer: Some(Duration::from_secs(30)),
+        };
+        let (mut producer, receiver) = Producer::new(rx, limits, cancel.clone(), None, None);
+        let began = Instant::now();
+        let deadline = began.into_std() + Duration::from_secs(2);
+        producer.bind_task(cancel.clone(), Some(deadline));
+        let chunk = Ok(axum::body::Bytes::from_static(b"queued"));
+        producer.try_send(&tx, chunk).unwrap().unwrap();
+        drop(tx);
+        let ended = producer.finish_async(Ok(()));
+        cancel.store(cancelled, Ordering::Relaxed);
+        let error = ended.await.unwrap_err();
+        if cancelled {
+            assert!(matches!(error, sparkles::Error::Cancelled), "{error}");
+            assert!(began.elapsed() < Duration::from_secs(1));
+        } else {
+            assert!(matches!(error, sparkles::Error::Timeout), "{error}");
+            assert!(began.elapsed() < Duration::from_secs(3));
+        }
+        assert!(receiver.shared.state.lock().receiver.is_none());
+        producer.release_permit();
+        producer.publish();
+    }
 }
 
 #[test]

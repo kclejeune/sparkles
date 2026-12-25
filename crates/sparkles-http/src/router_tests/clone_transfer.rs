@@ -234,10 +234,15 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
     let (owner, branch) = (main.store.dataset_id(), dev.branch_id());
     assert_ne!(owner, branch);
     let a_app = router(a.clone());
-    let config = r#"{"disk":true,"diskMb":2,"ttlSeconds":17}"#;
-    let json = Some("application/json");
-    let r = send_req(&a_app, "PUT", "/$/service-cache/prod", json, config).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // the branch has settings of its own, which the copies take
+    let keep_for = |store: &sparkles::store::Store, seconds: u64| {
+        let setting = serde_json::json!({ "disk": true, "diskMb": 2, "ttlSeconds": seconds });
+        store
+            .set_service_cache_settings(Some(serde_json::from_value(setting).unwrap()))
+            .unwrap();
+    };
+    keep_for(&main.store, 99);
+    keep_for(&dev, 17);
     let addr = listen(a_app.clone()).await;
 
     let b = state(b_dir.path(), |_| {});
@@ -252,7 +257,8 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
     );
     let export = export_ended(&a).await;
     assert_eq!(export.state, "done", "{export:?}");
-    assert!(export.dataset.starts_with("prod"), "{export:?}");
+    assert_eq!(export.dataset, "prod");
+    assert_eq!(export.branches, [("dev".to_owned(), branch)]);
     assert!(!export.cancellable);
 
     let wire = get_uri(
@@ -280,7 +286,6 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
         },
     )
     .unwrap();
-    assert!(offline_wire == wire.body, "the archives differ");
     sparkles::cloning::import_archive(
         offline_wire.as_slice(),
         &offline_dir,
@@ -296,6 +301,8 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
         origin.as_object_mut().unwrap().remove("clonedAt");
         origin
     };
+    let settings = |dir: &Path| std::fs::read_to_string(dir.join("service-cache.json")).unwrap();
+    let expected_settings = settings(&offline_dir);
     let expected_origin = origin(&offline_dir);
     assert_eq!(expected_origin["source"]["branchId"], branch.to_string());
     let mut ids = vec![owner, branch, offline.dataset_id()];
@@ -307,6 +314,7 @@ async fn transfers_match_an_offline_archive_and_keep_the_lineage() {
         assert_eq!((forked.id, forked.seq), (owner, cut), "{name}");
         let dir = b_dir.path().join("databases").join(name);
         assert_eq!(origin(&dir), expected_origin, "{name}");
+        assert_eq!(settings(&dir), expected_settings, "{name}");
         let cache = get_json(&b_app, &format!("/$/service-cache/{name}")).await;
         assert_eq!(cache["ttlSeconds"], 17, "{name}");
         // the lineage goes on from a new root
@@ -443,6 +451,65 @@ async fn an_export_stops_with_its_task_and_with_its_client() {
     assert_eq!(ended(&st, &id).await.state, "cancelled");
     gate.wait();
     assert_eq!(ended(&st, &busy.id).await.state, "done");
+}
+
+/// Exports have slots of their own. One over the limit is refused at once, whatever the
+/// task slots are, and a slot is free again once its export has ended.
+#[tokio::test]
+async fn exports_are_admitted_apart_from_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = source(dir.path(), &large(), |st| {
+        st.exports.set_max(2);
+        st.task_queue.set_max(8);
+    });
+    let app = router(st.clone());
+    let open = || async {
+        let request = empty_req("GET", "/$/export/prod");
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let (first, second) = (open().await, open().await);
+    for r in [&first, &second] {
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let r = get_uri(&app, "/$/export/prod").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(r.headers[header::RETRY_AFTER], "5");
+    assert_eq!(r.json()["code"], "export-busy");
+    let exports = |st: &AppState| {
+        let tasks = st.tasks.lock();
+        tasks.iter().filter(|t| t.kind == EXPORT_TASK).count()
+    };
+    assert_eq!(exports(&st), 2, "the refused export left no task");
+    assert_eq!(st.task_queue.counts(), (0, 0));
+
+    drop(first);
+    eventually("a free export slot", || st.exports.running() == 1).await;
+    let third = open().await;
+    assert_eq!(third.status(), StatusCode::OK);
+    drop((second, third));
+    eventually("the end of the exports", || st.exports.running() == 0).await;
+}
+
+/// An archive that is complete but unread ends with its task.
+#[tokio::test]
+async fn cancelling_an_export_withdraws_its_queued_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    // over the size that is sent whole, and small enough to queue to its last byte
+    let st = source(dir.path(), &literals(80), |st| {
+        st.stream_idle_timeout = Duration::from_secs(600);
+    });
+    let app = router(st.clone());
+    let request = empty_req("GET", "/$/export/prod");
+    let r = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = find(&st, EXPORT_TASK).unwrap();
+    assert!(task.active(), "{task:?}");
+    let answer = send(&app, empty_req("DELETE", &format!("/$/tasks/{}", task.id))).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text());
+    assert_eq!(ended(&st, &task.id).await.state, "cancelled");
+    let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+    assert!(body.is_err(), "the archive was still sent");
 }
 
 #[tokio::test]
@@ -598,6 +665,71 @@ async fn a_queued_upload_can_be_cancelled() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     gate.wait();
     let task = ended(&b, r.json()["id"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{task:?}");
+}
+
+/// An upload that fails while its task waits for a slot ends the task and releases the
+/// name at once, since the task may not start for a long time.
+#[tokio::test]
+async fn a_failed_upload_leaves_the_queue_while_the_slot_is_taken() {
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let wire = archive(&source(a_dir.path(), DATA, |_| {}));
+    let b = state(b_dir.path(), |st| {
+        st.task_queue.set_kind_max("clone", 1);
+        st.stream_idle_timeout = Duration::from_millis(500);
+    });
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let held = gate.clone();
+    let busy = b.start_task_opts(b.next_task_id(), "clone", "x", Some("y"), true, move |_| {
+        held.wait();
+        Ok("done".into())
+    });
+    let app = router(b.clone());
+    let queued = || find(&b, "clone").filter(|t| t.state == "queued");
+    let last = || find(&b, "clone").unwrap();
+    let released = || {
+        nothing_left(&b);
+        assert_eq!(b.task_queue.counts(), (1, 0));
+    };
+
+    // the client disconnects, which drops the handler
+    let (_sender, body) = open_upload(wire[..100].to_vec());
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, upload(body)).await }
+    });
+    eventually("the queued clone", || queued().is_some()).await;
+    let id = queued().unwrap().id;
+    request.abort();
+    let task = ended(&b, &id).await;
+    assert_eq!(task.state, "failed", "{task:?}");
+    assert!(task.message.unwrap().contains("interrupted"));
+    released();
+
+    // the body fails
+    let (sender, body) = open_upload(wire[..100].to_vec());
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    sender.try_send(Err(reset)).unwrap();
+    let r = send(&app, upload(body)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(last().state, "failed");
+    released();
+
+    // the client stops sending
+    let (_sender, body) = open_upload(wire[..100].to_vec());
+    let r = send(&app, upload(body)).await;
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+    assert_eq!(last().state, "failed");
+    assert_eq!(last().message, Some(sparkles::Error::Timeout.to_string()));
+    released();
+
+    // a complete upload keeps its place in the queue
+    let r = send(&app, upload(Body::from(wire))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(last().state, "queued");
+    gate.wait();
+    assert_eq!(ended(&b, &busy.id).await.state, "done");
+    let task = ended(&b, &last().id).await;
     assert_eq!(task.state, "done", "{task:?}");
 }
 

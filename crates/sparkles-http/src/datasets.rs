@@ -1,6 +1,7 @@
 //! Server status, dataset lifecycle, statistics, prefixes, cache, and compaction handlers.
 
 use super::*;
+use sparkles_runtime::state::ExportRefused;
 
 pub(super) async fn ping() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/plain")], now())
@@ -1062,7 +1063,8 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
 
 /// `GET /$/export/{ds}[?branch=&at=&timeout=]`: stream one snapshot as an archive. The
 /// export is listed as a task until its last byte is sent, so that cancelling the task,
-/// closing the connection or passing the deadline each stop it. A remote clone sends the
+/// closing the connection or passing the deadline each stop it. It takes one of the
+/// server's export slots, and is refused with `503` when none is free. A remote clone sends the
 /// time it has left as `timeout`, so both servers give up at the same moment.
 pub(super) async fn export(
     State(st): St,
@@ -1083,57 +1085,63 @@ pub(super) async fn export(
     let at = history::at_param(&params)?;
     let timeout = timeout_param(&st, &params);
     let deadline = std::time::Instant::now().checked_add(timeout);
-    let (done, ended) = std::sync::mpsc::channel::<stream::StreamEnd>();
-    let task = st.start_task_opts(
-        st.next_task_id(),
-        sparkles_runtime::state::EXPORT_TASK,
-        &name,
-        None,
-        true,
-        move |h| {
-            // A producer that never ran drops its sender.
-            let end = ended.recv().map_err(|_| sparkles::Error::Cancelled)?;
-            match end.error {
-                None => {
-                    h.set_detail(json!({ "bytes": end.bytes, "millis": end.serialize_ms as u64 }));
-                    Ok(format!("exported {} bytes", end.bytes))
-                }
-                // The body timer also sets the cancel flag, so its own reason comes first.
-                Some(e @ (sparkles::Error::Timeout | sparkles::Error::BudgetExceeded(_))) => {
-                    Err(e.into())
-                }
-                Some(_) if end.disconnected || h.is_cancelled() => {
-                    Err(sparkles::Error::Cancelled.into())
-                }
-                Some(e) => Err(e.into()),
-            }
-        },
-    );
-    if !task.active() {
-        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
-    }
+    let branch = (ds.branch_name(), ds.store.branch_id());
+    let task = match st.start_export(
+        sparkles_runtime::auth::split_branch(&name).0,
+        ds.store.owner_dataset_id(),
+        branch,
+    ) {
+        Ok(task) => task,
+        Err(ExportRefused::Draining) => {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
+        }
+        Err(ExportRefused::Busy) => {
+            let body = json!({
+                "error": "too many archive exports are running; try again later",
+                "code": "export-busy",
+            });
+            let mut refused = ApiError(StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            let after = header::HeaderValue::from_static("5");
+            refused.headers_mut().insert(header::RETRY_AFTER, after);
+            return Ok(refused);
+        }
+    };
+    let cancel = task.cancel_flag();
     // Dropped with this future or with the response body, whichever the client leaves.
-    let guard = sparkles_runtime::obs::CancelOnDrop(task.cancel.clone());
+    let guard = sparkles_runtime::obs::CancelOnDrop(cancel.clone());
     let opts = sparkles::store::CloneOptions {
         at,
         deadline,
-        cancel: Some(task.cancel.clone()),
+        cancel: Some(cancel.clone()),
         label: "export".into(),
         ..Default::default()
     };
-    let control = stream::StreamControl::new(task.cancel, deadline, Default::default(), None);
-    // The body timer ends a transfer whose producer waits for the reader or has finished.
-    let mut timeouts = stream_timeouts(&st);
-    timeouts.transfer = Some(timeouts.transfer.map_or(timeout, |t| t.min(timeout)));
+    // The body ends with the task and at the deadline, although its producer waits for
+    // the reader or has finished.
+    let control = stream::StreamControl::of_task(cancel.clone(), deadline);
     let stream = stream::serialize_controlled(
         st.limits.max_export_bytes,
         control,
         false,
-        timeouts,
+        stream_timeouts(&st),
         move |w| ds.store.export_archive(w, &opts),
+        // A producer that never runs drops the task, which ends it as cancelled.
         move |end| {
             stream_end_log("archive export", &end);
-            let _ = done.send(end);
+            task.finish(match end.error {
+                None => Ok((
+                    format!("exported {} bytes", end.bytes),
+                    json!({ "bytes": end.bytes, "millis": end.serialize_ms as u64 }),
+                )),
+                // The body timer also sets the cancel flag, so its own reason comes first.
+                Some(e @ (sparkles::Error::Timeout | sparkles::Error::BudgetExceeded(_))) => Err(e),
+                Some(_)
+                    if end.disconnected || cancel.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    Err(sparkles::Error::Cancelled)
+                }
+                Some(e) => Err(e),
+            });
         },
     )
     .await
@@ -1274,6 +1282,41 @@ fn wait_transfer<T>(
     })
 }
 
+/// The clone task that a request uploads an archive for. While the task waits for a slot
+/// nothing else would end it when the upload fails, so dropping this before the upload is
+/// complete, as a client that disconnects does, takes the task out of the queue and
+/// releases the name of the new dataset. A task that has started sees the end of the
+/// upload itself.
+struct PendingUpload<'a> {
+    st: &'a AppState,
+    task: Option<&'a str>,
+}
+
+impl PendingUpload<'_> {
+    /// The task has the whole archive.
+    fn delivered(mut self) {
+        self.task = None;
+    }
+
+    fn failed(mut self, error: sparkles::Error) {
+        if let Some(id) = self.task.take() {
+            self.st.fail_queued(id, error);
+        }
+    }
+}
+
+impl Drop for PendingUpload<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.task {
+            self.st.fail_queued(id, upload_interrupted());
+        }
+    }
+}
+
+fn upload_interrupted() -> sparkles::Error {
+    sparkles::Error::invalid("the archive upload was interrupted")
+}
+
 /// Import an uploaded or remote archive as a clone task. The task is listed, and can be
 /// cancelled, before the first byte of the archive arrives.
 async fn transfer(
@@ -1320,9 +1363,7 @@ async fn transfer(
                 ctl.progress.report(0.01, "receiving archive");
                 let received = wait_transfer(&runtime, &ctl, async {
                     // The handler goes away with its client.
-                    upload.await.unwrap_or_else(|_| {
-                        Err(sparkles::Error::invalid("the archive upload was interrupted"))
-                    })
+                    upload.await.unwrap_or_else(|_| Err(upload_interrupted()))
                 });
                 ("archive-upload", received)
             }
@@ -1373,6 +1414,10 @@ async fn transfer(
         Ok(format!("imported {} quads", report.quads))
     });
     if let Some((body, mut tx)) = upload {
+        let pending = PendingUpload {
+            st: &st,
+            task: Some(&task.id),
+        };
         let mut budget = BodyBudget::new(&st.limits);
         let received = tokio::select! {
             received = spool(body, &mut budget) => received,
@@ -1380,17 +1425,22 @@ async fn transfer(
             () = tx.closed() => Err(sparkles::Error::Cancelled.into()),
         };
         let failure = match received {
-            Ok(data) => tx
-                .send(Ok(data))
-                .err()
-                .map(|_| ApiError::from(sparkles::Error::Cancelled)),
+            Ok(data) => {
+                pending.delivered();
+                tx.send(Ok(data))
+                    .err()
+                    .map(|_| ApiError::from(sparkles::Error::Cancelled))
+            }
             Err(e) => {
+                // A queued task may start meanwhile, and then takes the error from here.
                 let _ = tx.send(Err(transfer_error("archive upload", &e)));
+                pending.failed(transfer_error("archive upload", &e));
                 Some(e)
             }
         };
         if let Some(e) = failure {
-            // The client may retry at once, so answer after the task releases the name.
+            // The client may retry at once, so answer after a running task releases the
+            // name.
             for _ in 0..200 {
                 if st.reserved_by(&name).as_deref() != Some(&task.id) {
                     break;

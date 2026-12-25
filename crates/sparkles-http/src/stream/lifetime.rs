@@ -30,10 +30,16 @@ impl Default for Timeouts {
 
 pub use sparkles_runtime::http::stream_abort::Abort;
 
+/// How often the timer of a body that belongs to a task looks at the task's cancel flag,
+/// which nothing announces.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
 struct State {
     receiver: Option<mpsc::Receiver<Chunk>>,
     idle_at: Option<Instant>,
     transfer_at: Option<Instant>,
+    /// the cancel flag of the task that the body belongs to
+    task_cancel: Option<Arc<AtomicBool>>,
     producer_finished: bool,
     terminal_requested: bool,
     quiescent: bool,
@@ -90,7 +96,14 @@ impl Shared {
         state.idle_at.is_some_and(|at| now >= at) || state.transfer_at.is_some_and(|at| now >= at)
     }
     fn expire_locked(state: &mut State, now: Instant) -> Option<AbortAction> {
-        if !state.aborted && !state.terminal_requested && Self::due(state, now) {
+        if state.aborted || state.terminal_requested {
+            return None;
+        }
+        let cancel = state.task_cancel.as_ref();
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Self::abort_locked(state, &sparkles::Error::Cancelled);
+        }
+        if Self::due(state, now) {
             let limit = if state.transfer_at.is_some_and(|at| now >= at) {
                 "transfer"
             } else {
@@ -163,9 +176,11 @@ impl Shared {
                 } else {
                     Self::expire_locked(&mut state, Instant::now())
                 };
+                let poll = state.task_cancel.is_some();
+                let poll_at = poll.then(|| Instant::now() + CANCEL_POLL);
                 (
                     end || state.aborted,
-                    [state.idle_at, state.transfer_at]
+                    [state.idle_at, state.transfer_at, poll_at]
                         .into_iter()
                         .flatten()
                         .min(),
@@ -209,6 +224,7 @@ impl Producer {
             receiver: Some(receiver),
             idle_at: None,
             transfer_at,
+            task_cancel: None,
             producer_finished: false,
             terminal_requested: false,
             quiescent: false,
@@ -251,6 +267,20 @@ impl Producer {
                 done: false,
             },
         )
+    }
+    /// End the body with the task it belongs to: when `cancel` is set, and at `deadline`,
+    /// which also counts the time before the first byte. Both hold while the producer
+    /// waits for the reader and after it has finished.
+    pub(super) fn bind_task(&self, cancel: Arc<AtomicBool>, deadline: Option<std::time::Instant>) {
+        {
+            let mut state = self.shared.state.lock();
+            state.task_cancel = Some(cancel);
+            state.transfer_at = [state.transfer_at, deadline.map(Instant::from_std)]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+        self.shared.changed.notify_one();
     }
     pub(super) fn check(&self) -> io::Result<()> {
         if !self.shared.aborted.load(Ordering::Acquire) {

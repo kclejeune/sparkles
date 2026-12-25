@@ -629,6 +629,8 @@ pub struct AppState {
     pub backup: Option<Arc<crate::backup::BackupState>>,
     /// background task slots (`serve --max-tasks`)
     pub task_queue: TaskQueue,
+    /// the admission of archive exports, apart from the task slots
+    pub exports: ExportSlots,
     /// `POST /$/format` (`serve --format-*`)
     #[cfg(feature = "fmt")]
     pub format: FormatConf,
@@ -1476,6 +1478,7 @@ impl AppState {
             #[cfg(feature = "backup")]
             backup: None,
             task_queue: TaskQueue::new(default_max_tasks()),
+            exports: Default::default(),
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
@@ -1563,6 +1566,7 @@ impl AppState {
             #[cfg(feature = "backup")]
             backup: None,
             task_queue: TaskQueue::new(default_max_tasks()),
+            exports: Default::default(),
             #[cfg(feature = "fmt")]
             format: FormatConf::default(),
             #[cfg(feature = "mcp")]
@@ -2619,10 +2623,7 @@ impl AppState {
         );
         let (kind, dataset) = (kind.as_str(), dataset.as_str());
         let mut q = self.task_queue.inner.lock();
-        // An export serves a request that is waiting for its bytes. It runs under the
-        // request limits, since a clone between two servers whose slots are taken by each
-        // other's clones could otherwise never start.
-        let counted = !kind.starts_with("backup-") && kind != EXPORT_TASK;
+        let counted = !kind.starts_with("backup-");
         let permit = self
             .workers
             .enter()
@@ -2722,6 +2723,50 @@ impl AppState {
         task
     }
 
+    /// List an archive export of `branch` of `dataset`, given with their ids, as a running
+    /// task of the request that serves it. It has no thread: the caller ends it with
+    /// [`ExportTask::finish`]. It is counted against [`ExportSlots`] and not against
+    /// `--max-tasks`, since two servers that clone from each other with every task slot
+    /// in use would otherwise wait for each other. An export never waits for a slot.
+    pub fn start_export(
+        &self,
+        dataset: &str,
+        dataset_id: uuid::Uuid,
+        branch: (String, uuid::Uuid),
+    ) -> std::result::Result<ExportTask, ExportRefused> {
+        // Under the queue's lock, as every start is, so that a shutdown either refuses
+        // the export or finds it in the list and cancels it.
+        let _q = self.task_queue.inner.lock();
+        let permit = self.workers.enter().ok_or(ExportRefused::Draining)?;
+        let slot = self.exports.enter().ok_or(ExportRefused::Busy)?;
+        let id = self.next_task_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.push_task(Task {
+            id: id.clone(),
+            kind: EXPORT_TASK.into(),
+            dataset: dataset.to_string(),
+            target: None,
+            state: task_state::RUNNING.into(),
+            started_at: now(),
+            finished_at: None,
+            message: None,
+            progress: Some(0.0),
+            cancellable: true,
+            detail: None,
+            cancel: cancel.clone(),
+            branches: vec![branch],
+            dataset_id: Some(dataset_id),
+        });
+        Ok(ExportTask {
+            tasks: self.tasks.clone(),
+            id,
+            cancel,
+            ended: false,
+            _slot: slot,
+            _permit: permit,
+        })
+    }
+
     /// List a new task, dropping the oldest finished ones past [`FINISHED_TASKS_KEPT`]
     /// (queued and running tasks always stay listed).
     fn push_task(&self, task: Task) {
@@ -2785,6 +2830,17 @@ impl AppState {
             .map(|t| t.id.clone())
     }
 
+    /// End task `id` with `error` if it still waits for a slot, and drop its work with
+    /// what that holds, such as a name reservation. `false` when it is not queued: it has
+    /// started, or has ended.
+    pub fn fail_queued(&self, id: &str, error: sparkles::Error) -> bool {
+        let queued = self.task_queue.remove(id);
+        if queued {
+            finish(&self.tasks, id, Err(error.into()));
+        }
+        queued
+    }
+
     /// Ask task `id` to stop: `Ok` with the task when it accepted (the work stops at
     /// its next check), `Err` with it when it is finished or not cancellable, `None`
     /// when there is no such task.
@@ -2833,8 +2889,111 @@ fn finish(tasks: &Mutex<Vec<Task>>, id: &str, r: Result<String>) {
 }
 
 /// The kind of the task that lists an archive export while its response is sent. It takes
-/// no task slot.
+/// one of the [`ExportSlots`] and no task slot.
 pub const EXPORT_TASK: &str = "export";
+
+/// Archive exports that one server sends at once.
+pub const MAX_EXPORTS: usize = 8;
+
+/// The admission of archive exports, which is apart from the task slots.
+pub struct ExportSlots {
+    max: std::sync::atomic::AtomicUsize,
+    running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for ExportSlots {
+    fn default() -> Self {
+        Self {
+            max: MAX_EXPORTS.into(),
+            running: Default::default(),
+        }
+    }
+}
+
+impl ExportSlots {
+    /// Exports that may run at once. A lower limit does not end the running ones.
+    pub fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
+
+    /// Exports running now.
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+
+    fn enter(&self) -> Option<ExportSlot> {
+        let max = self.max.load(Ordering::Relaxed);
+        self.running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| ExportSlot(self.running.clone()))
+    }
+}
+
+struct ExportSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Why an export did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportRefused {
+    /// The server is shutting down.
+    Draining,
+    /// Every one of the [`ExportSlots`] is taken.
+    Busy,
+}
+
+/// A running archive export, from [`AppState::start_export`]. Dropping it unfinished, as
+/// when the response fails before its first byte, ends the task `cancelled`.
+pub struct ExportTask {
+    tasks: Arc<Mutex<Vec<Task>>>,
+    id: String,
+    cancel: Arc<AtomicBool>,
+    ended: bool,
+    _slot: ExportSlot,
+    _permit: crate::lifecycle::Permit,
+}
+
+impl ExportTask {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Set by a cancel request or a shutdown.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    /// Record how the export ended, with its `detail` when it succeeded.
+    pub fn finish(mut self, result: sparkles::Result<(String, serde_json::Value)>) {
+        self.end(result);
+    }
+
+    fn end(&mut self, result: sparkles::Result<(String, serde_json::Value)>) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        let result = result.map(|(message, detail)| {
+            if let Some(t) = self.tasks.lock().iter_mut().find(|t| t.id == self.id) {
+                t.detail = Some(detail);
+            }
+            message
+        });
+        finish(&self.tasks, &self.id, result.map_err(Into::into));
+    }
+}
+
+impl Drop for ExportTask {
+    fn drop(&mut self) {
+        self.end(Err(sparkles::Error::Cancelled));
+    }
+}
 
 /// Finished tasks kept in the task list (`/$/tasks`); queued and running tasks are
 /// never dropped from it.

@@ -1530,11 +1530,12 @@ Cross-server clones ship as designed in §2.11. The source runs
 time left before its transfer deadline as the export's `timeout`, so both tasks stop
 at one deadline, and closing the connection cancels the source's task. The export
 takes no task slot, because two servers cloning from each other with every slot in use
-could otherwise wait for each other. It runs under the request limits instead. An
-uploaded archive is received while its clone task is listed, queued or running, and
-cancelling the task ends the upload, deletes its temporary file and releases the
-reserved name. The [archive transfer reference](../API.md#archive-transfer) gives the
-limits that apply.
+could otherwise wait for each other. A server instead admits eight exports at once and
+refuses more with `503`. The export's task belongs to the exported branch, whose
+administrators can cancel it. An uploaded archive is received while its clone task is
+listed, queued or running, and cancelling the task ends the upload, deletes its temporary
+file and releases the reserved name. The
+[archive transfer reference](../API.md#archive-transfer) gives the limits that apply.
 
 The router and command-line tests clone a chosen branch and commit between two servers
 and compare the result with an uploaded archive and with an archive imported offline.

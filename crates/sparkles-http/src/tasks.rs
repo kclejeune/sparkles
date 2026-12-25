@@ -255,10 +255,11 @@ pub(super) async fn get_task(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such task"))
 }
 
-/// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset
-/// (`server-admin` for a server-scoped task), or for a background view-only algorithm
-/// run, to be the caller that started it. `202` with the task when it accepted,
-/// `409 not-cancellable` when it does not accept cancellation or has finished.
+/// `DELETE /$/tasks/{id}`: cancel a task. Needs `admin` on the task's dataset, or on its
+/// branch for a mapping run or an archive export (`server-admin` for a server-scoped
+/// task), or for a background view-only algorithm run, to be the caller that started it.
+/// `202` with the task when it accepted, `409 not-cancellable` when it does not accept
+/// cancellation or has finished.
 pub(super) async fn cancel_task(
     State(st): St,
     Path(id): Path<String>,
@@ -273,11 +274,13 @@ pub(super) async fn cancel_task(
     else {
         return Err(err(StatusCode::NOT_FOUND, "no such task"));
     };
+    // These act on a single branch, whose administrators manage them.
+    let on_one_branch = t.kind == "mapping" || t.kind == sparkles_runtime::state::EXPORT_TASK;
     let allowed = if t.dataset.is_empty() {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
-    } else if t.kind == "mapping" {
+    } else if on_one_branch {
         // Visibility already checked that this is the same branch incarnation.
-        // Fail closed if a mapping task does not identify exactly one branch.
+        // Fail closed if such a task does not identify exactly one branch.
         matches!(t.branches.as_slice(), [(branch, _)]
             if p.can(&sparkles_runtime::auth::on_branch(&t.dataset, branch), Level::Admin))
     } else {
@@ -294,7 +297,12 @@ pub(super) async fn cancel_task(
         let msg = if t.dataset.is_empty() {
             "server-admin permission required".to_string()
         } else {
-            format!("admin access to /{} required", t.dataset)
+            match t.branches.as_slice() {
+                [(branch, _)] if on_one_branch => {
+                    format!("admin access to branch {branch} of /{} required", t.dataset)
+                }
+                _ => format!("admin access to /{} required", t.dataset),
+            }
         };
         return Ok(sparkles_runtime::auth::forbidden(&p, &msg));
     }

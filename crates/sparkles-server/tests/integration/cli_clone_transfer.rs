@@ -150,8 +150,6 @@ fn a_clone_between_servers_matches_the_exported_archives() {
         ],
     );
     let wire = std::fs::read(dir.join("files.spkx")).unwrap();
-    #[cfg(feature = "auth")]
-    assert!(wire == std::fs::read(dir.join("server.spkx")).unwrap());
     ok(
         dir,
         &["clone", "--from-archive", "files.spkx", "--to", "offline"],
@@ -160,6 +158,15 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     assert_eq!(offline.0, quads);
     assert_eq!(offline.1["forkedFrom"], json!([owner, cut]));
     assert_eq!(contents(&open(&dir.join("b/databases/copy"))), offline);
+    // archives carry the time of their export, so their imports are compared
+    #[cfg(feature = "auth")]
+    {
+        ok(
+            dir,
+            &["clone", "--from-archive", "server.spkx", "--to", "served"],
+        );
+        assert_eq!(contents(&open(&dir.join("served"))), offline);
+    }
 
     // a cut archive makes no database
     std::fs::write(dir.join("cut.spkx"), &wire[..wire.len() - 1]).unwrap();

@@ -856,7 +856,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run or an archive export, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -1900,10 +1900,16 @@ loopback and refuse redirects. The outbound policy and upload size limits apply.
 
 An export is listed on the source server as an `export` task until its last byte
 is sent. Cancelling that task, closing the connection or passing the deadline
-stops it, and the response then ends without the archive's trailer. Exports do
-not take a `--max-tasks` slot. The deadline is the server's default timeout, or
-the `timeout` query parameter in seconds, capped at `--max-timeout`. The export
-byte limit applies as well.
+stops it, and the response then ends without the archive's trailer, even if the
+reader has fallen behind. The task belongs to the exported branch, and cancelling
+it needs `admin` on that branch. The deadline is the server's default timeout, or
+the `timeout` query parameter in seconds, capped at `--max-timeout`. It counts from
+the request. The export byte limit applies as well.
+
+A server sends at most eight exports at once. This limit is separate from
+`--max-tasks`, so servers that clone from each other do not wait for each other's
+task slots. A further export is refused at once with `503`,
+`code: "export-busy"` and `Retry-After`, and a clone task that asked for it fails.
 
 For a remote clone, the receiving server applies the shortest of its default
 timeout, `--outbound-timeout` and `--outbound-request-timeout` to the download,
@@ -1919,7 +1925,8 @@ aggregate defaults are four times those limits (128 MiB and 240 seconds).
 The clone task of an uploaded archive is listed before its first byte arrives,
 and the response follows once the upload is complete. Cancelling the task ends
 the upload with `503` and `code: "cancelled"`, and removes what was received. An
-upload that breaks off fails its task and releases the name of the new dataset.
+upload that breaks off fails its task and releases the name of the new dataset,
+also while the task still waits for a slot.
 `--stream-idle-timeout` and `--stream-transfer-timeout` bound an upload that
 stalls, which is answered with `408`. A server shutdown cancels both transfers.
 

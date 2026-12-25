@@ -1612,6 +1612,76 @@ branches = ["dev"]
     assert!(done.await.unwrap());
 }
 
+/// An export belongs to the branch it reads: that branch's admins see and cancel it, and
+/// an admin of `main` alone does not.
+#[tokio::test]
+async fn export_cancellation_checks_the_exported_branch() {
+    let user = |name: &str, grants: &[(&str, &str)]| {
+        let mut user = format!(
+            "[[users]]\nname = \"{name}\"\npassword = \"{}\"\n",
+            user_pw(name)
+        );
+        for (branch, level) in grants {
+            user += &format!(
+                "[[users.grants]]\ndataset = \"br\"\nlevel = \"{level}\"\nbranches = [\"{branch}\"]\n"
+            );
+        }
+        user
+    };
+    let s = br_server(&format!(
+        "{}{}{}",
+        user("mainadmin", &[("main", "admin")]),
+        user("reader", &[("main", "admin"), ("dev", "read")]),
+        user("devadmin", &[("dev", "admin")]),
+    ));
+    // larger than what a response queues while nobody reads it
+    let text = "x".repeat(16 << 10);
+    let data: String = (0..400)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"{i}{text}\" .\n"))
+        .collect();
+    let main = s.state.get("br").unwrap();
+    crate::auth_test_support::load_rdf(&main.store, &data, oxrdfio::RdfFormat::Turtle);
+    create_branches(&s.app, &["dev"]).await;
+    let request = |user: &str, uri: &str| {
+        Request::get(uri)
+            .header("authorization", b(user))
+            .extension(ConnectInfo(crate::auth_test_support::default_peer()))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let uri = "/$/export/br?branch=dev";
+    let refused = s.app.clone().oneshot(request("reader", uri)).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let export = request("devadmin", uri);
+    let export = s.app.clone().oneshot(export).await.unwrap();
+    assert_eq!(export.status(), StatusCode::OK);
+    let task = {
+        let tasks = s.state.tasks.lock();
+        tasks.iter().find(|t| t.kind == "export").unwrap().clone()
+    };
+    assert!(task.active(), "{task:?}");
+    let uri = format!("/$/tasks/{}", task.id);
+    for (user, seen, cancelled) in [
+        ("mainadmin", StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+        ("reader", StatusCode::OK, StatusCode::FORBIDDEN),
+        ("devadmin", StatusCode::OK, StatusCode::ACCEPTED),
+    ] {
+        let user_auth = b(user);
+        let r = get_as(&s.app, &uri, Some(&user_auth)).await;
+        assert_eq!(r.status, seen, "{user}: {}", r.text());
+        assert!(!task.cancel.load(Ordering::Acquire), "{user}");
+        let auth = [("authorization", user_auth.as_str())];
+        let r = call(&s.app, "DELETE", &uri, &auth, "").await;
+        assert_eq!(r.status, cancelled, "{user}: {}", r.text());
+    }
+    assert!(task.cancel.load(Ordering::Acquire));
+    assert!(
+        axum::body::to_bytes(export.into_body(), usize::MAX)
+            .await
+            .is_err()
+    );
+}
+
 #[cfg(feature = "ontology")]
 #[tokio::test]
 async fn semantic_diff_requires_branch_and_graph_access_on_both_sides() {
