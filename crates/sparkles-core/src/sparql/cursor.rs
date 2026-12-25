@@ -8510,8 +8510,6 @@ mod tests {
         evicted_skipped_read_ahead_column("count");
     }
 
-    /// A cursor over a few dozen distinct IRIs and literals, and its first batch of
-    /// eight rows, for the tests of the decoded batch's reservation.
     /// The scans under a merge join charge no decoded block, which the block cache keeps
     /// between their reads, so nothing of theirs stays charged once the join ends while
     /// the grouping above it still outputs its groups (items 93 and 1039).
@@ -8676,6 +8674,8 @@ mod tests {
         );
     }
 
+    /// A cursor over a few dozen distinct IRIs and literals, and its first batch of
+    /// eight rows, for the tests of the decoded batch's reservation.
     fn first_batch(memory: u64) -> QueryBatch {
         use crate::io::Source;
         use crate::store::{Store, StoreOptions};

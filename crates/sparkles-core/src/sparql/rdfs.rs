@@ -929,9 +929,8 @@ pub(super) fn initial_bindings<'a>(
     })
 }
 
-/// Repeated links use the bound-subject MatchRDFS shape, even when the
-/// traversal runs backwards. Build the relation inside the active graph so
-/// the ordinary path operator can walk it in either direction.
+/// Whether `n` is `rdf:type` with its inferred types read through the RDFS schema, and
+/// no extension gives a property of that name.
 pub(super) fn virtual_type(ctx: &Ctx, n: &NamedNode) -> bool {
     n.as_ref() == TYPE
         && ctx.rdfs.as_ref().is_some_and(|s| !s.only_properties())
@@ -941,6 +940,9 @@ pub(super) fn virtual_type(ctx: &Ctx, n: &NamedNode) -> bool {
             .is_none_or(|r| r.property(n.as_str()).is_none())
 }
 
+/// Repeated links use the bound-subject MatchRDFS shape, even when the
+/// traversal runs backwards. Build the relation inside the active graph so
+/// the ordinary path operator can walk it in either direction.
 pub(super) fn virtual_link<'a>(
     ctx: &'a Ctx,
     path: &PropertyPathExpression,

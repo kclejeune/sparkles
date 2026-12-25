@@ -3084,11 +3084,6 @@ fn can_name_graph(graphs: &[GraphTemplate]) -> bool {
     })
 }
 
-/// Instantiate a CONSTRUCT template per solution: the default graph's triples, and the
-/// quads of Jena ARQ's `GRAPH` blocks. A block whose name is unbound, or not an IRI or a
-/// blank node, gives nothing for that solution; `urn:x-arq:DefaultGraph` and
-/// `urn:x-arq:DefaultGraphNode` name the default graph. Blank nodes, the graph names'
-/// included, are fresh per solution.
 /// Compact 64-bit same-term identifier used by CONSTRUCT deduplication before decoding.
 ///
 /// Top 4 bits use `crate::id::Tag` values `0..=11` verbatim for store/inline/bnode/local
@@ -3370,6 +3365,11 @@ fn graph_set_charge_is_its_table_allocation() {
     }
 }
 
+/// Instantiate a CONSTRUCT template per solution: the default graph's triples, and the
+/// quads of Jena ARQ's `GRAPH` blocks. A block whose name is unbound, or not an IRI or a
+/// blank node, gives nothing for that solution; `urn:x-arq:DefaultGraph` and
+/// `urn:x-arq:DefaultGraphNode` name the default graph. Blank nodes, the graph names'
+/// included, are fresh per solution.
 fn construct(
     ctx: &Arc<Ctx>,
     t: &Table,

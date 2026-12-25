@@ -6632,8 +6632,6 @@ mod tests {
         assert!(matches!(s.backup_capture("b"), Err(Error::Unsupported(_))));
     }
 
-    /// An in-memory capture is a database with the store's id, head and content; its
-    /// temporary directory goes with the lease.
     /// In-memory activation can race a memory capture's build. The capture writes
     /// the versions of the registry it captured, so it stays consistent and opens.
     #[test]
@@ -6684,6 +6682,8 @@ mod tests {
         drop(Store::open(&out, StoreOptions::default()).unwrap());
     }
 
+    /// An in-memory capture is a database with the store's id, head and content; its
+    /// temporary directory goes with the lease.
     #[test]
     fn in_memory_captures_build_a_database() {
         let tmp = tempfile::tempdir().unwrap();

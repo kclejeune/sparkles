@@ -133,7 +133,6 @@ impl Table {
         self.len * self.width() * 8
     }
 
-    /// Estimated memory for the query memory budget: the ids plus a fixed overhead.
     /// The bytes the table's vectors have allocated, which can exceed
     /// [`Table::mem_bytes`] after a filter compacted its columns in place.
     pub fn capacity_bytes(&self) -> u64 {
@@ -150,6 +149,7 @@ impl Table {
             .saturating_add(64)
     }
 
+    /// Estimated memory for the query memory budget: the ids plus a fixed overhead.
     pub fn mem_bytes(&self) -> u64 {
         super::ctx::table_bytes(self.len, self.width()) + 64
     }

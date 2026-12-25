@@ -1279,8 +1279,8 @@ mod tests {
         assert!(!ServiceCache::new(0).enabled());
     }
 
-    /// The largest entry `put` accepts is kept, whatever number of shards the host asks
-    /// for. The default asks for four per CPU, so 128 on a host with 32 CPUs.
+    /// The datasets of a store share one cap on the hosts counted apart, and the hosts
+    /// past it are counted together as `$other`.
     #[test]
     fn request_series_share_the_host_cap_across_datasets() {
         let store = Arc::new(ServiceStore::new(0));
@@ -1296,6 +1296,8 @@ mod tests {
         assert_eq!(requests["$other"], (10, 5.0));
     }
 
+    /// The largest entry `put` accepts is kept, whatever number of shards the host asks
+    /// for. The default asks for four per CPU, so 128 on a host with 32 CPUs.
     #[test]
     fn entries_up_to_an_eighth_fit_their_shard_on_any_host() {
         let budget = 64u64 << 10;

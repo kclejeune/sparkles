@@ -1006,7 +1006,6 @@ fn json_string(out: &mut impl Write, s: &str) -> Result<()> {
     out.write_all(b"\"")
 }
 
-/// The length of `s` escaped and quoted by [`json_escaped`].
 /// The key of a JSON binding, the escaped and quoted name and a colon, at its exact size.
 pub(in crate::sparql) fn json_key(name: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(json_escaped_len(name) + 1);
@@ -1035,6 +1034,7 @@ pub(in crate::sparql) fn xml_binding_tag(name: &str) -> Vec<u8> {
     tag
 }
 
+/// The length of `s` escaped and quoted by [`json_escaped`].
 fn json_escaped_len(s: &str) -> usize {
     2 + s.bytes().map(json_escape_len).sum::<usize>()
 }

@@ -1103,13 +1103,13 @@ impl Store {
         Ok(())
     }
 
-    /// What the compaction policy looks at, measured without the writer lock.
     /// The rebuilds this store published since it was opened, with their durations:
     /// compactions and bulk commits. They are counted in memory only.
     pub fn rebuilds(&self, reason: RebuildReason) -> RebuildHistogram {
         self.compaction.rebuilds.get(reason)
     }
 
+    /// What the compaction policy looks at, measured without the writer lock.
     pub fn compaction_measures(&self) -> CompactionMeasures {
         let snap = self.snapshot();
         let now = self.now_ms();

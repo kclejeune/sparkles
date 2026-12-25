@@ -31,7 +31,6 @@ pub(super) fn run(s: &Store, text: &str, opt: Optimizations) -> QueryResult {
     query(s.snapshot(), &text, &opts).unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
-/// Solutions as exact RDF terms, sorted (a multiset).
 /// Sorted rows of dictionary ids, read without decoding application copies.
 fn id_solutions(r: &QueryResult) -> Vec<Vec<crate::id::Id>> {
     let table = r.test_table();
@@ -42,6 +41,7 @@ fn id_solutions(r: &QueryResult) -> Vec<Vec<crate::id::Id>> {
     rows
 }
 
+/// Solutions as exact RDF terms, sorted (a multiset).
 pub(super) fn solutions(r: &QueryResult) -> Vec<String> {
     let mut v: Vec<String> = r
         .test_application_rows()

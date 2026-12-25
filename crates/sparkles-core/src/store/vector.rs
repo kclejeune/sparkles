@@ -325,9 +325,6 @@ impl Store {
         Ok(())
     }
 
-    /// Measure index `name`'s recall@k against the exact search: `samples` stored
-    /// vectors, spread evenly over the base rows, are the queries. `ef` overrides the
-    /// index's `efSearch`.
     /// A two-dimensional projection of index `name` at the head (spec U11 §3.3). `check`
     /// is called now and then and its error stops the work, and `progress` hears the share
     /// done.
@@ -408,6 +405,9 @@ impl Store {
         )
     }
 
+    /// Measure index `name`'s recall@k against the exact search: `samples` stored
+    /// vectors, spread evenly over the base rows, are the queries. `ef` overrides the
+    /// index's `efSearch`.
     pub fn vector_recall(
         &self,
         name: &str,

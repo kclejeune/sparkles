@@ -235,13 +235,12 @@ fn text(v: &Option<Value>) -> &str {
     }
 }
 
-/// The composite order of several keys, each ascending or descending.
-#[inline]
 /// Whether a value belongs to the kinds on which [`order_cmp`] is a total order: unbound,
 /// blank nodes, IRIs, strings, language-tagged strings, integers, decimals, booleans and
 /// floats and doubles other than NaN. Dates, times and durations are only partially
 /// ordered, and the remaining kinds are left out to be safe. A sort or selection that
 /// needs a total order checks its values with this first.
+#[inline]
 pub fn totally_ordered(v: Option<&Value>) -> bool {
     match v {
         None => true,
@@ -262,6 +261,7 @@ pub fn totally_ordered(v: Option<&Value>) -> bool {
     }
 }
 
+/// The composite order of several keys, each ascending or descending.
 pub fn cmp_keys(a: &[SortKey], b: &[SortKey], asc: &[bool]) -> Ordering {
     for ((x, y), up) in a.iter().zip(b).zip(asc) {
         let o = x.cmp(y);

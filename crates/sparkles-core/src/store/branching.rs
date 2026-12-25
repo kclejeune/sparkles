@@ -129,13 +129,13 @@ fn check_required_suites(suites: &[RequiredSuite]) -> Result<()> {
     Ok(())
 }
 
+/// The most gate suites one branch requires.
+pub const MAX_REQUIRED_SUITES: usize = 32;
+
 /// A gate suite required on a protected branch's merges: the suite's IRI and the
 /// SHA-256 revision of its canonical N-Triples at configuration time. A merge into the
 /// branch refuses unless the suite's graph matches the pinned revision, the suite
 /// passes on the merge candidate, or an authorized override is recorded.
-/// The most gate suites one branch requires.
-pub const MAX_REQUIRED_SUITES: usize = 32;
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RequiredSuite {

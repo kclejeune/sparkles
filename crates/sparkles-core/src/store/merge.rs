@@ -1509,8 +1509,6 @@ pub(crate) enum Step {
     Moved,
 }
 
-/// Group the toggles, find conflicts, apply resolutions and the rule, and keep blank
-/// nodes whole.
 /// The keys of the predicates exempt from conflicts: the dataset's and the merge's.
 fn exempt_keys(set: &BranchSet, o: &MergeOptions) -> FxHashSet<Arc<[u8]>> {
     set.exempt()
@@ -1521,6 +1519,8 @@ fn exempt_keys(set: &BranchSet, o: &MergeOptions) -> FxHashSet<Arc<[u8]>> {
         .collect()
 }
 
+/// Group the toggles, find conflicts, apply resolutions and the rule, and keep blank
+/// nodes whole.
 fn plan_merge(
     snap: &Snapshot,
     mut t_o: Toggles,

@@ -12702,7 +12702,6 @@ fn directory_bytes(p: &Path, skip: &impl Fn(&Path) -> bool, writes_only: bool) -
     walk(p, skip, &mut Default::default(), writes_only)
 }
 
-/// [`crate::fsutil::write_atomic`] with the store's error type.
 /// Write the header record of a log at version 3 in place, and synchronize it, before
 /// the log is opened for writing (spec C26 §7).
 fn upgrade_wal_header_at(path: &Path) -> Result<()> {
@@ -12716,6 +12715,7 @@ fn upgrade_wal_header_at(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`crate::fsutil::write_atomic`] with the store's error type.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(crate::fsutil::write_atomic(path, bytes)?)
 }
@@ -15737,8 +15737,6 @@ fn delta_bytes(d: &Delta) -> u64 {
         .saturating_add((d.reifiers_ins.len() as u64).saturating_mul(DELTA_REIFIER_KEY_BYTES))
 }
 
-/// The control of one historical read, which narrows to the history cache once the
-/// read holds it and grows by the metadata it keeps beside replay.
 /// The reconstruction of a past state that one reader leads: its flight, which other
 /// readers of the state wait on, and its hold on the generation whose log it replays,
 /// which keeps collection from removing the generation's files during the replay. A
@@ -15815,6 +15813,8 @@ impl Drop for LeadFlight {
     }
 }
 
+/// The control of one historical read, which narrows to the history cache once the
+/// read holds it and grows by the metadata it keeps beside replay.
 trait HistoryRead: crate::budgeted::Control + Copy {
     /// The control once the history cache of `capacity` bytes is known.
     fn narrowed(self, capacity: u64) -> Self;

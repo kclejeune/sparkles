@@ -683,7 +683,6 @@ mod text_probe_tests {
     }
 }
 
-/// What the WAL holds, as replay would see it.
 impl Checker<'_> {
     /// The control keyspace (spec C26 §7.2): the checkpoint, the control log and the
     /// frames the write-ahead log's kept commits carry recover as an open would.
@@ -715,6 +714,7 @@ impl Checker<'_> {
     }
 }
 
+/// What the WAL holds, as replay would see it.
 struct WalInfo {
     /// the last commit replay would keep
     head: u64,

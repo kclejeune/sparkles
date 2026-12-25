@@ -3952,7 +3952,6 @@ mod tests {
         assert!(matches!(op.state, State::Binary(_)));
     }
 
-    /// Debug builds check that output batches keep the order their operator claims.
     /// A run of equal keys larger than a quarter of the room spools to disk, on either
     /// side or both, and the join still gives the eager bag, with an OPTIONAL's
     /// unmatched rows and the order the merge claims.
@@ -4952,6 +4951,7 @@ mod tests {
         }
     }
 
+    /// Debug builds check that output batches keep the order their operator claims.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "out of order")]
