@@ -21,7 +21,7 @@ struct Inline<'a>(&'a AtomicUsize);
 impl<'a> Inline<'a> {
     fn enter(running: &'a AtomicUsize, most: usize) -> Option<Self> {
         running
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < most).then_some(n + 1)
             })
             .ok()
