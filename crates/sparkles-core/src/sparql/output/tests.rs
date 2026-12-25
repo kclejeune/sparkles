@@ -1118,3 +1118,51 @@ fn stored_literal_cancel_and_injected_failure_return_real_reconstruction_credit(
         assert_eq!(result.inner.ctx.live_bytes(), before);
     }
 }
+
+/// The queries of a request and what is built between them charge one account.
+#[test]
+fn a_request_account_is_shared_by_its_cursors() {
+    use crate::sparql::{CursorOptions, QueryOptions, request_cursor};
+    let store = Store::in_memory(StoreOptions::default());
+    let opts = QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    let budget = OutputBudget::for_request(store.snapshot(), &opts).unwrap();
+    assert!(budget.check_rows(100).is_ok() && budget.check_rows(101).is_err());
+    let base = budget.live_bytes();
+    let query = spargebra::SparqlParser::new()
+        .parse_query("SELECT ?x { VALUES ?x { 1 2 3 4 5 } }")
+        .unwrap();
+    let open = || {
+        request_cursor(
+            store.snapshot(),
+            &query,
+            &opts,
+            &CursorOptions::default(),
+            &budget,
+            0.0,
+        )
+    };
+    let mut cursor = open().unwrap();
+    // a pull goes on where the last one ended
+    let mut rows = 0;
+    while let Some(batch) = cursor.next_batch_at_most(2).unwrap() {
+        assert!((1..=2).contains(&batch.len()));
+        rows += batch.len();
+    }
+    assert_eq!(rows, 5);
+    assert!(budget.live_bytes() >= base);
+    drop(cursor);
+
+    let held = budget.reserve(budget.room()).unwrap();
+    assert!(matches!(
+        open().and_then(|mut c| c.next_batch_at_most(2).map(|_| ())),
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+    ));
+    drop(held);
+    // what the cursors held has returned, and a parent handle may stay with the account
+    assert!(budget.live_bytes() <= base + (16 << 10));
+    assert!(open().is_ok());
+}

@@ -223,6 +223,38 @@ fn rank(v: &Value) -> i64 {
     }
 }
 
+/// The `nth` key under which a number joins with the numbers equal to it, if it has one.
+///
+/// SPARQL compares two integers or decimals exactly, a number with an `xsd:float` as
+/// floats, and any other pair as doubles. That relation is not transitive, so no single
+/// key serves both sides of a join. One side therefore takes key 0 alone, and the stored
+/// side takes all its keys, of which at most one matches. A pair that shares a key can
+/// still differ, so `=` is tested after the join.
+///
+/// Fine keys are doubles and tell large integers apart. They are complete while the
+/// stored side has no `xsd:float`: key 1 of a stored integer or decimal is the double of
+/// its float, for a float on the other side.
+///
+/// Coarse keys are floats, for a stored side that has `xsd:float` values. Rounding by way
+/// of a double can miss the direct float of an integer or decimal by one step, so a
+/// stored float also takes both of its neighbours, and a stored integer or decimal its
+/// direct float.
+fn join_key(n: Num<'_>, coarse: bool, nth: i64) -> Option<f64> {
+    let wide = f64::from(n.to_double());
+    let direct = f32::from(n.to_float());
+    let exact = !matches!(n, Num::Float(_) | Num::Double(_));
+    let base = if coarse { f64::from(wide as f32) } else { wide };
+    let key = match (nth, n) {
+        (0, _) => base,
+        (1, _) if exact && f64::from(direct) != base => f64::from(direct),
+        (1, Num::Float(_)) if coarse => f64::from(direct.next_up()),
+        (2, Num::Float(_)) if coarse => f64::from(direct.next_down()),
+        _ => return None,
+    };
+    // NaN equals nothing, and the zeros are equal
+    (!key.is_nan()).then_some(key + 0.0)
+}
+
 /// A float as Cypher writes it: `1.0`, `0.001`, `1.0E21`.
 fn write_float(out: &mut String, x: f64) {
     let _ = if x.is_nan() {
@@ -332,12 +364,21 @@ pub(super) fn call<'c>(
             _ => Err(TypeError),
         },
         "cypherRank" => integer(rank(&arg(0)?.0)),
-        // a key that values equal under `=` share, for joins on equality
+        // a key for joins on equality, see `join_key`
         "cypherKey" => {
             let (v, c) = arg(0)?;
-            match rank(&v) {
-                8 => double(f64::from(Num::of(&v)?.to_double())),
-                5 => integer(5),
+            let coarse = n > 1 && matches!(arg(1)?.0, Value::Bool(true));
+            let nth = if n > 2 { small_integer(&arg(2)?.0)? } else { 0 };
+            if v.is_numeric() {
+                return double(join_key(Num::of(&v)?, coarse, nth).ok_or(TypeError)?);
+            }
+            if nth != 0 {
+                return Err(TypeError);
+            }
+            match &v {
+                // values of these types are equal in more ways than one term shows
+                Value::Other { dt, .. } if super::cdt::is_cdt(dt) => integer(6),
+                v if rank(v) == 5 => integer(5),
                 _ => Ok(ChargedVal {
                     val: Val::V(v),
                     charge: c,
@@ -805,6 +846,85 @@ mod tests {
         assert_eq!(cell("spk:cypherIn(1, 'a', 1.0)"), t(true));
         assert_eq!(cell("spk:cypherIn(1, 'a', ?unbound)"), None);
         assert_eq!(cell("spk:cypherIn(1, 'a')"), t(false));
+    }
+
+    /// The keys of the stored side and key 0 of the other side meet for every pair that
+    /// `=` calls equal, and in at most one key.
+    #[test]
+    fn numeric_join_keys_cover_equality() {
+        let typed = |lex: &str, t: &str| {
+            let dt =
+                oxrdf::NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{t}"));
+            Value::from_term(&oxrdf::Literal::new_typed_literal(lex, dt).into())
+        };
+        let mut values = Vec::new();
+        for n in [
+            "0",
+            "-0",
+            "1",
+            "34",
+            "16777216",
+            "16777217",
+            "16777219",
+            "-16777217",
+            "9007199254740993",
+            // halfway between two floats once it has been rounded to a double
+            "1152921573326323713",
+            "1152921573326323712",
+            "340282366920938463463374607431768211456",
+        ] {
+            for t in ["integer", "decimal", "float", "double"] {
+                values.push(typed(n, t));
+            }
+        }
+        for n in ["0.1", "0.5", "16777216.5", "0.100000001490116119"] {
+            for t in ["decimal", "float", "double"] {
+                values.push(typed(n, t));
+            }
+        }
+        for t in ["float", "double"] {
+            for n in ["INF", "-INF", "NaN", "3.4028235E38"] {
+                values.push(typed(n, t));
+            }
+        }
+        for stored in &values {
+            for coarse in [false, true] {
+                if !coarse && matches!(stored, Value::Float(_)) {
+                    continue;
+                }
+                let n = Num::of(stored).unwrap();
+                let mut keys: Vec<u64> = (0..3)
+                    .filter_map(|i| join_key(n, coarse, i))
+                    .map(f64::to_bits)
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                for other in &values {
+                    let key = join_key(Num::of(other).unwrap(), coarse, 0).map(f64::to_bits);
+                    let hits = keys.iter().filter(|k| Some(**k) == key).count();
+                    assert!(hits <= 1);
+                    if equals(other, stored).unwrap() {
+                        assert_eq!(
+                            hits,
+                            1,
+                            "{} = {} with coarse {coarse}",
+                            other.to_term(),
+                            stored.to_term()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn join_keys_are_null_where_a_value_has_no_further_key() {
+        assert!(cell("spk:cypherKey(5)").unwrap().starts_with("\"5"));
+        assert_eq!(cell("spk:cypherKey(5, false, 1)"), None);
+        assert!(cell("spk:cypherKey(16777217, false, 1)").is_some());
+        assert_eq!(cell("spk:cypherKey('a', true, 1)"), None);
+        assert_eq!(cell("spk:cypherKey('a', true, 0)"), Some("\"a\"".into()));
+        assert_eq!(cell("spk:cypherKey('NaN'^^xsd:double)"), None);
     }
 
     #[test]

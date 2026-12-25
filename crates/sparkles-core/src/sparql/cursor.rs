@@ -1981,6 +1981,34 @@ fn open_pattern_cursor_input(
     })
 }
 
+/// Open a cursor over a SELECT that a frontend compiled to the algebra, charging the
+/// request account `budget` through its parent handle. The cursor stays readable until it
+/// is closed, and a pull after a pause goes on where the last one ended.
+pub fn request_cursor(
+    snapshot: Arc<Snapshot>,
+    parsed: &spargebra::Query,
+    options: &QueryOptions,
+    cursor: &CursorOptions,
+    budget: &super::output::OutputBudget,
+    parse_ms: f64,
+) -> Result<QueryCursor> {
+    open_parsed_cursor_input(
+        snapshot,
+        parsed,
+        "",
+        options,
+        cursor,
+        Some(QueryKind::Select),
+        None,
+        Some(budget.memory_parent()?),
+        Instant::now(),
+        parse_ms,
+        None,
+        None,
+    )
+    .map(|(cursor, _, _)| cursor)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_parsed_cursor_input(
     snapshot: Arc<Snapshot>,
@@ -3083,10 +3111,8 @@ impl QueryCursor {
         (group, None)
     }
 
-    pub(in crate::sparql) fn next_batch_at_most(
-        &mut self,
-        rows: usize,
-    ) -> Result<Option<QueryBatch>> {
+    /// The next batch, of at most `rows` rows. The rows left over come with the next pull.
+    pub fn next_batch_at_most(&mut self, rows: usize) -> Result<Option<QueryBatch>> {
         let previous_emitted = self.emitted;
         if self.shared && self.status == CursorStatus::Open {
             let began = Instant::now();
@@ -3319,6 +3345,24 @@ impl QueryCursor {
         }
         .freeze()
         .map(QueryResult::published)
+    }
+
+    /// Close the cursor and take the plan it ran in the shape of an eager result's. The
+    /// counts of an operator that a closed cursor stopped early say so.
+    pub fn finish_plan(&mut self) -> Result<PlanInfo> {
+        let stopped = self.status != CursorStatus::Complete;
+        self.close();
+        let failed = self.status == CursorStatus::Failed;
+        let plan = std::mem::take(&mut self.plan);
+        depth::with_stack(self.depth, || {
+            consuming_plan_info(&self.ctx, plan, stopped, failed)
+        })
+    }
+
+    /// What this cursor's caller sees of the materialized inferences.
+    #[doc(hidden)]
+    pub fn reading(&self) -> super::evidence::Reading<'_> {
+        super::evidence::Reading(&self.ctx)
     }
 
     fn take_plan_info(&mut self) -> Result<PlanInfo> {

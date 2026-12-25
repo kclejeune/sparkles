@@ -43,6 +43,60 @@ impl OutputBudget {
         self.ctx.check()
     }
 
+    /// The account of one request that runs several queries on `snapshot`, for a frontend
+    /// that compiles to the algebra. It reads no data. The queries charge it through
+    /// [`OutputBudget::memory_parent`], and what the frontend builds between them is
+    /// reserved here, so that one memory limit covers the sum of both. Its deadline is
+    /// absolute, and `opts.grant` must be the grant of those queries.
+    pub fn for_request(
+        snapshot: Arc<crate::store::Snapshot>,
+        opts: &super::QueryOptions,
+    ) -> Result<Self> {
+        let mut opts = opts.clone();
+        // the view of the data is bound by each query, not by the account
+        opts.graphs = None;
+        opts.rdfs = None;
+        opts.reasoning = None;
+        opts.default_graph_uris.clear();
+        opts.named_graph_uris.clear();
+        opts.default_graph_extra.clear();
+        opts.union_default_graph = None;
+        opts.exclude_inferred_from_search = false;
+        opts.initial_bindings.clear();
+        opts.list_bindings.clear();
+        let ctx = Arc::new(super::make_ctx_input_policy(
+            snapshot, &opts, None, None, None, None, None, None, None,
+        )?);
+        ctx.attach_owner();
+        ctx.check()?;
+        Ok(Self { ctx })
+    }
+
+    /// The parent that a query of the request charges.
+    pub fn memory_parent(&self) -> Result<sparkles_budget::ParentHandle> {
+        self.ctx.memory_parent()
+    }
+
+    /// Refuse an intermediate table of `rows` rows over the row limit.
+    pub fn check_rows(&self, rows: usize) -> Result<()> {
+        self.ctx.check_rows(rows)
+    }
+
+    /// The bytes that the account could still admit now.
+    pub fn room(&self) -> u64 {
+        self.ctx.memory_room()
+    }
+
+    /// The bytes that the account and everything charging it hold now.
+    pub fn live_bytes(&self) -> u64 {
+        self.ctx.live_bytes()
+    }
+
+    /// The most bytes that were held at once.
+    pub fn peak_bytes(&self) -> u64 {
+        self.ctx.mem_peak()
+    }
+
     /// Reserve before a concrete receiver allocates or grows its physical storage.
     /// Keep its payload before this final non-Clone guard in the owning structure.
     pub fn reserve(&self, bytes: u64) -> Result<OutputReservation> {

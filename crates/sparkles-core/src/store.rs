@@ -6243,7 +6243,10 @@ impl Store {
         Ok(read)
     }
 
-    fn resolve_controlled(
+    /// Like [`Self::snapshot_at_controlled`], also returning what `at` resolved to. `main`
+    /// is the family's owning store when this store is a branch, as for
+    /// [`Self::snapshot_for_read`].
+    pub fn resolve_controlled(
         &self,
         main: Option<&Store>,
         at: &crate::history::At,

@@ -104,7 +104,7 @@ pub use cursor::{
     GraphBatch, GraphCursor, MaterializedResult, MemoryMeter, QueryBatch, QueryCursor,
     QueryExecution, ask_streaming, graph_cursor, query_cursor, query_execution,
     query_execution_parsed, query_execution_parsed_with_plan, query_execution_with_plan,
-    select_cursor, select_source_cursor,
+    request_cursor, select_cursor, select_source_cursor,
 };
 pub use exec::{PlanFidelity, PlanInfo};
 pub use policy::{Consumer, PolicyError, choose_execution};
@@ -385,6 +385,13 @@ impl QueryOptions {
 
     fn has_preparation_budget(&self) -> bool {
         self.max_memory_bytes.is_some() || self.pool.is_some() || self.grant.is_some()
+    }
+
+    /// Replace a pool by one grant from it, so that every query of a request shares the
+    /// grant. Without this each query would open its own.
+    pub fn pin_grant(&mut self) {
+        self.grant = self.query_grant();
+        self.pool = None;
     }
 
     /// The grant a query under these options holds: the one given, else an empty one from
