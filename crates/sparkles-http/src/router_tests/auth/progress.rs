@@ -214,6 +214,11 @@ async fn a_query_that_did_not_ask_has_no_progress() {
         .map(|k| k.as_str())
         .collect();
     fields.sort_unstable();
+    // The whole query's figures and timeout are always there. The default memory limit
+    // follows the host's memory.
+    let limited = s.state.limits.query_memory_bytes;
+    assert_eq!(entry["memoryLimitBytes"].as_u64(), limited);
+    fields.retain(|field| *field != "memoryLimitBytes");
     assert_eq!(
         fields,
         [
@@ -221,10 +226,14 @@ async fn a_query_that_did_not_ask_has_no_progress() {
             "dataset",
             "elapsedMs",
             "id",
+            "memoryBytes",
+            "phase",
             "principal",
             "registration",
+            "rowsEmitted",
             "startedAt",
-            "state"
+            "state",
+            "timeoutMs"
         ]
     );
     let auth = b("bob");
