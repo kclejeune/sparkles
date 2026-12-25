@@ -1367,7 +1367,14 @@ export async function queryWithReplay(
   ds: string,
   input:
     | string
-    | { name: string; version?: number; digest?: string; values: Record<string, string> },
+    | {
+        name: string;
+        version?: number;
+        digest?: string;
+        /** Whose private query to run. Only an admin names another owner. */
+        owner?: string;
+        values: Record<string, string>;
+      },
   opts: QueryOptions = {},
 ): Promise<{ result: SparklesResult; replay?: QueryReplay; identityConflict?: boolean }> {
   const stored = typeof input !== 'string';
@@ -1402,6 +1409,7 @@ export async function queryWithReplay(
             ? { 'X-Request-Id': crypto.randomUUID() }
             : {}),
           ...(definition ? { 'Sparkles-Query-Digest': definition } : {}),
+          ...(stored && input.owner ? { 'Sparkles-Query-Owner': input.owner } : {}),
         },
         body: payload,
         signal,
@@ -1647,7 +1655,11 @@ export async function select(
   sparql: string,
   opts: QueryOptions = {},
 ): Promise<Record<string, Term | undefined>[]> {
-  const r = await query(ds, sparql, opts);
+  return bindings(await query(ds, sparql, opts));
+}
+
+/** The rows of a table by variable name. */
+export function bindings(r: SparklesResult): Record<string, Term | undefined>[] {
   const vars = r.vars ?? [];
   return (r.rows ?? []).map((row) =>
     Object.fromEntries(vars.map((v, i) => [v, row[i] ?? undefined])),
@@ -4194,18 +4206,36 @@ export type StoredQuery = Omit<StoredDefinition, 'query'> & {
   owner?: string;
 };
 
-export async function storedQueries(ds: string, signal?: AbortSignal): Promise<StoredQuery[]> {
-  const body = await json<{ queries: StoredQuery[] }>(`/$/queries/${enc(ds)}`, {
+export type StoredQueryCatalog = {
+  queries: StoredQuery[];
+  /** Why the server could not read its catalog. It then lists no queries. */
+  warning?: string;
+};
+
+export async function storedQueryCatalog(
+  ds: string,
+  signal?: AbortSignal,
+): Promise<StoredQueryCatalog> {
+  const body = await json<StoredQueryCatalog>(`/$/queries/${enc(ds)}`, {
     signal,
     cache: 'no-store',
   });
-  return body?.queries ?? [];
+  return { queries: body?.queries ?? [], warning: body?.warning };
 }
 
-export const storedQuery = (ds: string, name: string) =>
-  json<StoredQuery>(`/$/queries/${enc(ds)}/${enc(name)}`, {
-    cache: 'no-store',
-  });
+export const storedQueries = async (ds: string, signal?: AbortSignal) =>
+  (await storedQueryCatalog(ds, signal)).queries;
+
+/** A definition with its text: the latest version, or an older one while it is kept. */
+export const storedQuery = (
+  ds: string,
+  name: string,
+  opts: { version?: number; signal?: AbortSignal } = {},
+) =>
+  json<StoredQuery>(
+    `/$/queries/${enc(ds)}/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
+    { signal: opts.signal, cache: 'no-store' },
+  );
 
 export const putStoredQuery = (ds: string, name: string, def: StoredDefinition) =>
   json<StoredQuery & { changed: boolean }>(`/$/queries/${enc(ds)}/${enc(name)}`, {

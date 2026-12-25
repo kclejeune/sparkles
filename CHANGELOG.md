@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Release board
+
+- Added a **Release board** to the web console, opened from the merge page. It shows which
+  stored answers a merge changes or a gate blocks, lists the changed rows with related
+  statements, and compares the old and new locks of vocabulary upgrade proposals.
+
 ### Console replication and storage pages
 
 - Added **Admin > Replication** to the web console, with a dataset's role, lag, last

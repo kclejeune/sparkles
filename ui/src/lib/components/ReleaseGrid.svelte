@@ -13,7 +13,7 @@
     groups: Group[];
     selected: string | null;
     onopen: (key: string) => void;
-    /** The required suites were read, so an answer outside them is known to be ungated. */
+    /** Every check of the required suites was read, so the other answers are known to be ungated. */
     gatesKnown: boolean;
   } = $props();
 

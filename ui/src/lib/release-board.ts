@@ -4,8 +4,10 @@
 // `release-board.svelte.ts` reads the data and runs the comparisons.
 //
 // The server judges a gate on the merged candidate, but it runs a stored query only at a
-// commit. The two agree for a fast-forward, where the candidate holds the source's data. In
-// any other case the board does not state whether an answer changed.
+// commit. For a fast-forward the candidate holds the source's data except the graph of gate
+// run records, which a merge leaves on its own branch. When that graph differs between the
+// heads, or cannot be compared, the board calls its result a difference of the branch heads.
+// Without a fast-forward it does not state whether an answer changed.
 
 import {
   ApiError,
@@ -21,6 +23,7 @@ import type { GateCheckResult, GateSuiteVerdict } from './merge-gate';
 import { completeResult, graphRows } from './query-result';
 import { sparqlIri, toSparql } from './rdf';
 import { diffRows, ROW_DIFF_LIMIT, rowKey, type Mark, type Row } from './rowdiff';
+import { sha256 } from './sha256';
 import { isRequired } from './stored-queries';
 
 // --- states -----------------------------------------------------------------------------
@@ -86,8 +89,8 @@ export type SuiteCheck = {
   check: string;
   type: string;
   label?: string;
-  /** The stored query a check pins, by name and version. */
-  query?: { name: string; version: number };
+  /** The stored query a check pins: its name, its version and the digest of its text. */
+  query?: { name: string; version: number; digest?: string };
 };
 
 const CHK = 'urn:x-sparkles:checks#';
@@ -99,12 +102,15 @@ export const CHECK_LIMIT = 2000;
 export function checksQuery(suites: string[]): string {
   return `PREFIX chk: <${CHK}>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-SELECT ?suite ?check ?type ?label ?name ?version WHERE {
+SELECT ?suite ?check ?type ?label ?name ?version ?digest WHERE {
   VALUES ?suite { ${suites.map(sparqlIri).join(' ')} }
   GRAPH ?suite {
     ?suite chk:check ?check . ?check a ?type .
     OPTIONAL { ?check rdfs:label ?label }
-    OPTIONAL { ?check chk:storedQuery ?name ; chk:storedQueryVersion ?version }
+    OPTIONAL {
+      ?check chk:storedQuery ?name ; chk:storedQueryVersion ?version
+      OPTIONAL { ?check chk:storedQueryDigest ?digest }
+    }
   }
 } ORDER BY ?suite ?check LIMIT ${CHECK_LIMIT + 1}`;
 }
@@ -127,10 +133,36 @@ export function parseChecks(rows: Record<string, Term | undefined>[]): SuiteChec
       check,
       type: type.startsWith(CHK) ? type.slice(CHK.length) : type,
       label: text(r.label),
-      query: name && Number.isSafeInteger(version) ? { name, version } : undefined,
+      query:
+        name && Number.isSafeInteger(version)
+          ? { name, version, digest: text(r.digest) }
+          : undefined,
     });
   }
   return [...out.values()];
+}
+
+/**
+ * Whether every check of every required suite was read, so that an answer none of them pins
+ * is known to have no gate. `checks` is null when the read failed or was cut short. A suite
+ * graph that the caller may not read lists no checks, or fewer than the verdict names.
+ */
+export function gatesComplete(
+  required: RequiredSuite[] | null,
+  checks: SuiteCheck[] | null,
+  verdicts: GateSuiteVerdict[],
+): boolean {
+  if (!required || !checks) return false;
+  const listed = new Set(checks.map((c) => `${c.suite}\u0000${c.check}`));
+  const suites = new Set(checks.map((c) => c.suite));
+  return (
+    [...required, ...verdicts].every((s) => suites.has(s.suite)) &&
+    verdicts.every((v) =>
+      [...(v.blocked ?? []), ...(v.report?.results ?? []).map((r) => r.check)].every((c) =>
+        listed.has(`${v.suite}\u0000${c}`),
+      ),
+    )
+  );
 }
 
 // --- the grid ---------------------------------------------------------------------------
@@ -139,8 +171,15 @@ export function parseChecks(rows: Record<string, Term | undefined>[]): SuiteChec
 export type AnswerRead = {
   name: string;
   version: number;
-  /** The definition's digest, when the catalog gave it. */
+  /** The catalog's digest of the definition, which binds both reads to it. */
   digest?: string;
+  /** The owner of a private query, whose name another owner may use too. */
+  owner?: string;
+  /**
+   * A gate's pin, with the digest of the text it names. The definition is looked up and
+   * checked against it before the answer is read.
+   */
+  pin?: { textDigest?: string };
 };
 
 export type RowChanges = {
@@ -178,6 +217,8 @@ export type Cell = {
   /** The check that pins the answer, or that blocks without pinning one. */
   check?: string;
   result?: GateCheckResult;
+  /** A comparison of this answer is running, which no other may join or replace. */
+  running?: boolean;
   /** The gate settled the state, so no comparison changes it. */
   judged?: boolean;
   /** The comparison, also of an answer whose gate blocks. */
@@ -219,6 +260,38 @@ export function definitionProblem(q: Pick<StoredQuery, 'kind' | 'parameters'>): 
   return missing.length
     ? `The query needs a value for ${missing.join(', ')}, and the board runs only queries that have defaults.`
     : null;
+}
+
+/**
+ * Why the answer a gate pins cannot be read with the definition `d` that the catalog holds
+ * under the pinned name and version, or null. The rules are those of the gate: a version
+ * number alone does not name a definition, since a query that is deleted and stored again
+ * starts from version 1.
+ */
+export function pinProblem(read: AnswerRead, d: StoredQuery): Comparison | null {
+  const what = `version ${read.version} of the stored query ${read.name}`;
+  const digest = read.pin?.textDigest;
+  if (!digest)
+    return {
+      status: 'unavailable',
+      reason: `The suite does not pin the text of ${what}, so the text could change under the same version.`,
+    };
+  if (d.version.version !== read.version || typeof d.query !== 'string')
+    return { status: 'unavailable', reason: `The server did not return ${what}.` };
+  if (`sha256:${sha256(d.query)}` !== digest)
+    return {
+      status: 'unavailable',
+      reason: `In the catalog, ${what} is not the query the suite pinned.`,
+    };
+  if (d.kind === 'UPDATE' || Object.keys(d.parameters ?? {}).length)
+    return {
+      status: 'unsupported',
+      reason:
+        d.kind === 'UPDATE'
+          ? 'A stored update has no answer to compare.'
+          : 'The query takes parameters, which a gate check cannot give.',
+    };
+  return null;
 }
 
 export type BoardInput = {
@@ -266,6 +339,8 @@ function judged(
     : null;
 }
 
+export const upToDateReason = (p: MergeOutcome) => `${p.target.branch} already has every change.`;
+
 /**
  * The board's groups: one for each required suite in the gate's order, then the answers that
  * no suite pins. A check that blocks without pinning an answer gets a row of its own, so that
@@ -284,17 +359,19 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
   const settle = (cell: Cell, q: StoredQuery | undefined): Cell => {
     if (cell.status !== 'pending') {
       // the gate's word stands; the comparison still runs for the evidence
-      if (problem || preview.upToDate || !q || definitionProblem(q)) cell.read = undefined;
+      if (problem || preview.upToDate || !q) cell.read = undefined;
       return cell;
     }
-    const unsupported = q && definitionProblem(q);
     const refuse = (status: CellStatus, reason: string) =>
       Object.assign(cell, { status, reason, read: undefined });
-    if (unsupported) return refuse('unsupported', unsupported);
-    if (preview.upToDate)
-      return refuse('unchanged', `${preview.target.branch} already has every change.`);
-    if (problem) return refuse('unavailable', problem);
+    if (!queries) return refuse('unavailable', 'The stored query catalog could not be read.');
     if (!q) return refuse('unavailable', 'The stored query is not in the catalog you can read.');
+    // the catalog lists the latest version, which says nothing of the one a gate pins
+    const unsupported = cell.read?.pin ? null : definitionProblem(q);
+    if (unsupported) return refuse('unsupported', unsupported);
+    if (problem) return refuse('unavailable', problem);
+    // a pinned definition is still looked up, since it may be gone
+    if (preview.upToDate && !cell.read?.pin) return refuse('unchanged', upToDateReason(preview));
     return cell;
   };
 
@@ -337,7 +414,11 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
             status: j?.status ?? 'pending',
             reason: j?.reason ?? '',
             judged: !!j,
-            read: { name: answer.name, version: answer.version },
+            read: {
+              name: answer.name,
+              version: answer.version,
+              pin: { textDigest: answer.digest },
+            },
             currentVersion:
               q && q.version.version !== answer.version ? q.version.version : undefined,
             check: c.check,
@@ -392,6 +473,7 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
             name: q.name,
             version: q.version.version,
             digest: q.version.digest,
+            owner: q.visibility === 'private' ? q.owner : undefined,
           },
         },
         q,
@@ -399,6 +481,13 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
     );
   if (free.length) groups.push({ suite: null, otherChecks: 0, cells: free });
   return groups;
+}
+
+/** A statement about the branch heads, for when they do not stand for the candidate. */
+export function ofHeads(c: Comparison): Comparison {
+  return c.status === 'changed' || c.status === 'unchanged'
+    ? { ...c, reason: `${c.reason} This compares the branch heads, not the merge candidate.` }
+    : c;
 }
 
 /** Put a comparison's outcome in its cell. A gate's own word on the answer stands. */
@@ -482,6 +571,13 @@ export function compareAnswers(before: Answer, after: Answer): Comparison {
     return { status: 'changed', reason: 'The answer has different columns.' };
   const [l, r] = table ? [before.rows!, after.rows!] : [graphRows(before), graphRows(after)];
   if (!completeResult(before) || !completeResult(after)) {
+    // the total of a cut DESCRIBE or a stopped query counts only what was listed
+    const partial = (x: Answer) => x.meta.describeTruncated || x.meta.status === 'stopped';
+    if (partial(before) || partial(after))
+      return {
+        status: 'unavailable',
+        reason: 'The server listed only part of the answer, so the difference is unknown.',
+      };
     const [a, b] = [before.meta.totalRows, after.meta.totalRows];
     if (a != null && b != null && a !== b)
       return {
@@ -626,7 +722,7 @@ export type LockProposals = {
   unreadable: number;
   /** Proposals the target has too, so they are not part of this release. */
   onTarget: number;
-  /** More were recorded than were read. */
+  /** The source records more than were read, so what is listed is not all there is. */
   truncated: boolean;
 };
 
@@ -636,6 +732,22 @@ export const PROPOSALS_QUERY = `SELECT ?id ?doc WHERE {
   GRAPH ?g { ?id <urn:sparkles:vocabularyLockProposal> ?doc }
   FILTER(STRSTARTS(STR(?g), "urn:sparkles-vocabulary-locks:"))
 } ORDER BY ?id LIMIT ${PROPOSAL_LIMIT + 1}`;
+
+/** Which of the proposals `ids` a branch has. */
+export function membershipQuery(ids: string[]): string {
+  return `SELECT DISTINCT ?id WHERE {
+  VALUES ?id { ${ids.map(sparqlIri).join(' ')} }
+  GRAPH ?g { ?id <urn:sparkles:vocabularyLockProposal> ?doc }
+  FILTER(STRSTARTS(STR(?g), "urn:sparkles-vocabulary-locks:"))
+}`;
+}
+
+/** The proposals a read of the source lists, to ask the target for. */
+export const proposalIds = (source: Rows): string[] => [
+  ...new Set(
+    source.slice(0, PROPOSAL_LIMIT).flatMap((r) => (r.id?.type === 'uri' ? [r.id.value] : [])),
+  ),
+];
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -694,17 +806,20 @@ export function parseProposal(id: string, doc: string): LockProposal | null {
 
 type Rows = Record<string, Term | undefined>[];
 
-/** The proposals on the source that the target lacks. */
+/** The proposals on the source that the target lacks. `target` answers `membershipQuery`. */
 export function readProposals(source: Rows, target: Rows): LockProposals {
   const known = new Set(target.flatMap((r) => (r.id?.type === 'uri' ? [r.id.value] : [])));
   const out: LockProposals = {
     proposals: [],
     unreadable: 0,
     onTarget: 0,
-    truncated: source.length > PROPOSAL_LIMIT || target.length > PROPOSAL_LIMIT,
+    truncated: source.length > PROPOSAL_LIMIT,
   };
   for (const r of source.slice(0, PROPOSAL_LIMIT)) {
-    if (r.id?.type !== 'uri' || r.doc?.type !== 'literal') continue;
+    if (r.id?.type !== 'uri' || r.doc?.type !== 'literal') {
+      out.unreadable++;
+      continue;
+    }
     if (known.has(r.id.value)) {
       out.onTarget++;
       continue;

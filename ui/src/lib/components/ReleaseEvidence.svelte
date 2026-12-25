@@ -92,7 +92,7 @@
           {#if cell.read.digest}<code class="digest">{cell.read.digest}</code>{/if}
         </dd>
       </dl>
-      {#if cell.status === 'comparing'}
+      {#if cell.running}
         <p class="faint row"><span class="spinner"></span> Comparing the answers…</p>
       {:else if !cell.comparison}
         <p class="faint">These answers have not been compared.</p>

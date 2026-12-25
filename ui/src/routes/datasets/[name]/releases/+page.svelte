@@ -47,7 +47,6 @@
 
   const branchNames = $derived(board.branchList?.map((b) => b.name) ?? []);
   const counts = $derived(countCells(board.groups));
-  const gatesKnown = $derived(!board.problems.some((p) => p.part === 'The required gate suites'));
   const verdict = $derived(board.preview?.gate);
 
   function setParam(key: string, value: string | null) {
@@ -216,7 +215,7 @@
           <span class="badge {verdict.passed ? 'ok' : 'danger'}"
             >{verdict.passed ? 'Every gate passes' : 'The gates refuse the merge'}</span
           >
-        {:else if gatesKnown}
+        {:else if board.gatesKnown}
           <span class="badge">No gate verdict</span>
         {/if}
       </div>
@@ -234,6 +233,11 @@
       <p class="faint note">
         Answers are compared row by row over asserted data, without regard to row order.
       </p>
+      {#if board.headsOnly}
+        <p class="note" role="note" data-heads-only>
+          These states compare the branch heads, not the merge candidate. {board.headsOnly}
+        </p>
+      {/if}
     </section>
 
     <SubTabs
@@ -244,7 +248,9 @@
           id: 'dependencies',
           label: 'Vocabulary upgrades',
           count:
-            board.proposals?.state === 'ready' ? board.proposals.value.proposals.length : undefined,
+            board.proposals?.state === 'ready' && !board.proposals.value.truncated
+              ? board.proposals.value.proposals.length
+              : undefined,
         },
       ]}
       value={tab}
@@ -266,7 +272,7 @@
               groups={board.groups}
               selected={board.selectedKey}
               onopen={open}
-              {gatesKnown}
+              gatesKnown={board.gatesKnown}
             />
             {#if board.waiting}
               <p class="row">
@@ -298,6 +304,7 @@
           groups={board.groups}
           source={p.source.branch}
           target={p.target.branch}
+          gatesKnown={board.gatesKnown}
           onopen={open}
         />
       </div>

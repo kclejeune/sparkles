@@ -5,6 +5,7 @@
   import {
     comparePins,
     countCells,
+    PROPOSAL_LIMIT,
     STATUS_LABEL,
     type Group,
     type Loaded,
@@ -17,12 +18,15 @@
     groups,
     source,
     target,
+    gatesKnown,
     onopen,
   }: {
     proposals: Loaded<LockProposals> | null;
     groups: Group[];
     source: string;
     target: string;
+    /** Every check of the required suites was read. */
+    gatesKnown: boolean;
     onopen: (key: string) => void;
   } = $props();
 
@@ -60,7 +64,10 @@
 {:else}
   {@const v = proposals.value}
   {#if v.truncated}
-    <p class="note" role="status">More proposals are recorded than are listed here.</p>
+    <p class="note" role="status">
+      {source} records more proposals than the {PROPOSAL_LIMIT} read here, so others may be new to
+      {target}.{#if !v.proposals.length && !v.unreadable}{' '}{target} has all of those read.{/if}
+    </p>
   {/if}
   {#if v.unreadable}
     <p class="note" role="status">
@@ -124,7 +131,7 @@
       {/if}
     </section>
   {:else}
-    {#if !v.unreadable}
+    {#if !v.unreadable && !v.truncated}
       <p class="empty">
         {source} records no vocabulary lock proposal that {target} lacks, among the graphs you can read.
       </p>
@@ -156,7 +163,9 @@
             {#each groups as g (g.suite ?? '')}
               {@const n = countCells([g])}
               <tr>
-                <th scope="row" class:mono={g.suite != null}>{g.suite ?? 'No gate'}</th>
+                <th scope="row" class:mono={g.suite != null}
+                  >{g.suite ?? (gatesKnown ? 'No gate' : 'No known gate')}</th
+                >
                 <td
                   >{g.suite == null
                     ? '—'

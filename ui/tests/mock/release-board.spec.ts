@@ -3,6 +3,7 @@
 // late, refused, missing or out of date. The mock has no gates, stored query runs or lock
 // proposals, so the tests answer those requests themselves.
 
+import { createHash } from 'node:crypto';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { follow, hold, offline } from '../helpers/held';
 
@@ -12,11 +13,18 @@ const SUITE = 'urn:suite:release';
 const uri = (value: string) => ({ type: 'uri', value });
 const lit = (value: string) => ({ type: 'literal', value });
 
+const textOf = (name: string) => `SELECT * { ?s <urn:${name}> ?o }`;
+const textDigest = (name: string) =>
+  `sha256:${createHash('sha256').update(textOf(name)).digest('hex')}`;
+
 type World = {
   dev: number;
   merge: (source: string) => Record<string, unknown>;
   gate: (route: Route) => Promise<void>;
   proposals: unknown[];
+  /** The changes of the gate run records between the two heads. */
+  runRecords: number;
+  catalog: Record<string, unknown>;
   /** The stored query runs, as `dataset name`. */
   runs: string[];
 };
@@ -151,6 +159,8 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
         },
       }),
     proposals: [PROPOSAL],
+    runRecords: 0,
+    catalog: { queries: QUERIES },
     runs: [],
     ...over,
   };
@@ -174,8 +184,12 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
   );
   await page.route(/\/\$\/gate\/rel2?\/main$/, (route) => w.gate(route));
   await page.route(/\/\$\/queries\/rel2?$/, (route) =>
-    route.fulfill({ json: { dataset: 'rel', queries: QUERIES } }),
+    route.fulfill({ json: { dataset: 'rel', ...w.catalog } }),
   );
+  await page.route(/\/\$\/queries\/rel2?\/[\w-]+\?version=1$/, (route) => {
+    const name = new URL(route.request().url()).pathname.split('/').pop()!;
+    return route.fulfill({ json: { ...query(name), query: textOf(name) } });
+  });
   await page.route(/\/rel2?(@\w+)?\/sparql(\?|$)/, async (route) => {
     const text = route.request().postData() ?? '';
     const source = /@/.test(new URL(route.request().url()).pathname);
@@ -187,6 +201,7 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
         null,
         name ? lit(name) : null,
         name ? lit('1') : null,
+        name ? lit(textDigest(name)) : null,
       ];
       return route.fulfill({
         json: table(
@@ -195,14 +210,18 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
             row('orphans', 'QueryCheck', 'no-orphans'),
             row('shapes', 'ShaclCheck'),
           ],
-          ['suite', 'check', 'type', 'label', 'name', 'version'],
+          ['suite', 'check', 'type', 'label', 'name', 'version', 'digest'],
         ),
       });
     }
     if (text.includes('vocabularyLockProposal'))
       return route.fulfill({
         json: table(
-          source ? w.proposals.map((p, i) => [uri(`urn:uuid:${i}`), lit(JSON.stringify(p))]) : [],
+          source
+            ? w.proposals.slice(0, 51).map((p, i) => [uri(`urn:uuid:${i}`), lit(JSON.stringify(p))])
+            : w.proposals.length > 50
+              ? w.proposals.slice(0, 50).map((_, i) => [uri(`urn:uuid:${i}`), null])
+              : [],
           ['id', 'doc'],
         ),
       });
@@ -223,8 +242,10 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
       ),
     });
   });
-  await page.route(/\/rel\/diff\?/, (route) =>
-    route.fulfill({
+  await page.route(/\/rel2?\/diff\?/, (route) => {
+    if (new URL(route.request().url()).searchParams.get('graph') === 'urn:x-sparkles:checks:runs')
+      return route.fulfill({ json: { added: w.runRecords, removed: 0 } });
+    return route.fulfill({
       json: {
         added: 1,
         removed: 1,
@@ -245,8 +266,8 @@ async function world(page: Page, over: Partial<World> = {}): Promise<World> {
           },
         ],
       },
-    }),
-  );
+    });
+  });
   return w;
 }
 
@@ -392,6 +413,40 @@ test('a source without proposals says so, and an unknown format is named', async
   w.proposals = [{ ...PROPOSAL, format: 2 }];
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(page.getByText('1 proposal has a format this page cannot read.')).toBeVisible();
+});
+
+test('a source with proposals past the limit is not called free of them', async ({ page }) => {
+  await world(page, { proposals: Array.from({ length: 60 }, () => PROPOSAL) });
+  await page.goto(`${URL_DEV}&tab=dependencies`);
+  await expect(page.getByText(/dev records more proposals than the 50 read here/)).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(page.getByText(/records no vocabulary lock proposal/)).toHaveCount(0);
+});
+
+test('heads with other gate run records are compared as heads', async ({ page }) => {
+  await world(page, { runRecords: 4 });
+  await page.goto(URL_DEV);
+  await expect(page.locator('[data-heads-only]')).toContainText('not the merge candidate', {
+    timeout: 30_000,
+  });
+  await expect(page.getByRole('row', { name: /headcount/ })).toContainText(
+    'This compares the branch heads',
+  );
+});
+
+test('a catalog the server could not read leaves no answer unchanged', async ({ page }) => {
+  await world(page, {
+    catalog: { queries: [], warning: 'queries.json is malformed' },
+    merge: (s) => preview(s, 7, { upToDate: true, gate: undefined }),
+  });
+  await page.goto(URL_DEV);
+  await expect(page.locator('[data-state=unavailable]')).toContainText(
+    'queries.json is malformed',
+    { timeout: 30_000 },
+  );
+  await expect(state(page, 'open-items')).toHaveText('Unavailable');
+  await expect(page.locator('[data-count=unchanged]')).toContainText('0');
 });
 
 test('a diverged source claims nothing about its answers', async ({ page }) => {

@@ -6,6 +6,7 @@ import {
   type StoredQuery,
   type Term,
 } from './api';
+import { sha256 } from './sha256';
 import type { GateCheckResult, GateSuiteVerdict } from './merge-gate';
 import {
   audienceOf,
@@ -19,8 +20,13 @@ import {
   definitionProblem,
   evidenceTerms,
   failureOf,
+  gatesComplete,
+  membershipQuery,
+  ofHeads,
   parseChecks,
   parseProposal,
+  pinProblem,
+  proposalIds,
   readProposals,
   staleReasons,
   type RequiredSuite,
@@ -114,6 +120,17 @@ describe('the checks of the suites', () => {
   it('escapes the suite IRIs it puts in the query', () => {
     expect(checksQuery(['urn:a> } DROP'])).not.toContain('urn:a> }');
   });
+  it('knows an answer is ungated only when every check was read', () => {
+    const checks = [check('urn:c1', 'q1')];
+    const judged = (...ids: string[]) => verdict(ids.map((id) => result(id)))!.suites;
+    expect(gatesComplete(required, checks, judged('urn:c1'))).toBe(true);
+    expect(gatesComplete([], [], [])).toBe(true);
+    // refused or cut reads, a hidden suite graph and a hidden check
+    expect(gatesComplete(null, checks, [])).toBe(false);
+    expect(gatesComplete(required, null, [])).toBe(false);
+    expect(gatesComplete(required, [], [])).toBe(false);
+    expect(gatesComplete(required, checks, judged('urn:c1', 'urn:c2'))).toBe(false);
+  });
   it('keeps one row per check and the version a check pins', () => {
     const row = {
       suite: u('urn:s'),
@@ -121,6 +138,7 @@ describe('the checks of the suites', () => {
       type: u('urn:x-sparkles:checks#QueryCheck'),
       name: lit('q'),
       version: lit('3'),
+      digest: lit('sha256:x'),
     };
     expect(parseChecks([row, { ...row, label: lit('again') }, { suite: u('urn:s') }])).toEqual([
       {
@@ -128,7 +146,7 @@ describe('the checks of the suites', () => {
         check: 'urn:c',
         type: 'QueryCheck',
         label: undefined,
-        query: { name: 'q', version: 3 },
+        query: { name: 'q', version: 3, digest: 'sha256:x' },
       },
     ]);
   });
@@ -243,7 +261,41 @@ describe('buildGroups', () => {
 
   it('reads an up-to-date target as unchanged, without a verdict', () => {
     const cells = build({ preview: preview({ upToDate: true }) }).flatMap((g) => g.cells);
-    expect(cells.map((c) => c.status)).toEqual(['unchanged', 'unchanged']);
+    // the pinned definition is looked up first, since it may be gone
+    expect(cells.map((c) => c.status)).toEqual(['pending', 'unchanged']);
+  });
+
+  it('never shows a pinned answer without its definition as unchanged', () => {
+    const upToDate = preview({ upToDate: true });
+    for (const queries of [null, [], [stored('q1', { visibility: 'private', owner: 'user:b' })]]) {
+      const [gate] = build({ preview: upToDate, queries });
+      expect(gate.cells[0]).toMatchObject({ status: 'unavailable', read: undefined });
+    }
+  });
+
+  it('does not judge a pinned version by the latest one', () => {
+    const [gate] = build({
+      queries: [stored('q1', { kind: 'UPDATE', parameters: { a: { type: 'iri' } } })],
+    });
+    expect(gate.cells[0]).toMatchObject({ status: 'pending', read: { name: 'q1' } });
+  });
+
+  it('checks a pinned definition by the digest of its text', () => {
+    const text = 'SELECT * { ?s ?p ?o }';
+    const read = { name: 'q1', version: 1, pin: { textDigest: `sha256:${sha256(text)}` } };
+    expect(pinProblem(read, stored('q1', { query: text }))).toBeNull();
+    // the query was deleted and another one stored under its name
+    expect(pinProblem(read, stored('q1', { query: 'ASK {}' }))?.reason).toContain(
+      'not the query the suite pinned',
+    );
+    expect(pinProblem({ ...read, version: 2 }, stored('q1', { query: text }))?.status).toBe(
+      'unavailable',
+    );
+    expect(pinProblem({ ...read, pin: {} }, stored('q1', { query: text }))?.reason).toContain(
+      'does not pin the text',
+    );
+    const parameters = { a: { type: 'integer', default: 1 } } as StoredQuery['parameters'];
+    expect(pinProblem(read, stored('q1', { query: text, parameters }))?.status).toBe('unsupported');
   });
 
   it('marks updates and queries that need values as unsupported', () => {
@@ -283,7 +335,9 @@ describe('buildGroups', () => {
       queries: [stored('q1'), stored('q1', { visibility: 'private', owner: 'user:bob' })],
     });
     expect(groups[0].cells[0].audience).toBe('Dataset readers');
+    expect(groups[0].cells[0].read?.owner).toBeUndefined();
     expect(groups[1].cells[0].audience).toBe('Private to user:bob');
+    expect(groups[1].cells[0].read?.owner).toBe('user:bob');
     expect(audienceOf(undefined)).toBe('Unknown');
   });
 
@@ -327,6 +381,25 @@ describe('compareAnswers', () => {
     const c = compareAnswers(cut(9), cut(8));
     expect(c.status).toBe('changed');
     expect(c.changes).toBeUndefined();
+  });
+});
+
+describe('partial answers', () => {
+  it('takes no total from a DESCRIBE that the server cut', () => {
+    const describe = (n: number, cut: boolean) =>
+      ({
+        queryType: 'DESCRIBE',
+        triples: Array.from({ length: n }, (_, i) => [u(`urn:${i}`), u('urn:p'), u('urn:o')]),
+        meta: { totalRows: n, sentRows: n, describeTruncated: cut },
+      }) as unknown as SparklesResult;
+    expect(compareAnswers(describe(3, false), describe(2, true)).status).toBe('unavailable');
+    expect(compareAnswers(describe(3, true), describe(2, true)).status).toBe('unavailable');
+    expect(compareAnswers(describe(3, false), describe(2, false)).status).toBe('changed');
+  });
+
+  it('says when a result is of the branch heads', () => {
+    expect(ofHeads({ status: 'unchanged', reason: 'Same.' }).reason).toContain('branch heads');
+    expect(ofHeads({ status: 'unavailable', reason: 'No.' }).reason).toBe('No.');
   });
 });
 
@@ -430,5 +503,21 @@ describe('lock proposals', () => {
       unreadable: 1,
       truncated: false,
     });
+  });
+
+  it('asks the target for the listed proposals and says when more are recorded', () => {
+    const rows = Array.from({ length: 51 }, (_, i) => ({ id: u(`urn:${i}`), doc: lit('{}') }));
+    const ids = proposalIds(rows);
+    expect(ids).toHaveLength(50);
+    expect(membershipQuery(ids)).toContain('<urn:49>');
+    expect(membershipQuery(ids)).not.toContain('<urn:50>');
+    // all that were read are on the target, but the last was not read
+    expect(readProposals(rows, rows.slice(0, 50))).toMatchObject({
+      proposals: [],
+      onTarget: 50,
+      truncated: true,
+    });
+    expect(readProposals(rows.slice(0, 2), []).truncated).toBe(false);
+    expect(readProposals([{ id: bn('b'), doc: lit('{}') }], []).unreadable).toBe(1);
   });
 });

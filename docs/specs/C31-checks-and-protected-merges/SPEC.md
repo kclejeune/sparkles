@@ -79,8 +79,11 @@ The web UI has a release board at `/ui/datasets/NAME/releases`. It groups the st
 by the suite whose `chk:QueryCheck` pins them and shows the preview's verdict, the rows
 that differ between the two heads and the vocabulary lock proposals of the source. It
 compares answers only for a fast-forward, where the source head holds the candidate's
-asserted data. [Item 1767](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers named audiences
-and answers read from the merged candidate.
+asserted data except the run records in `urn:x-sparkles:checks:runs`, which a merge leaves on
+their own branch. When that graph differs between the heads or cannot be compared, the board
+states its result as a difference of the branch heads. A pinned answer is read only after the
+catalog's definition matches `chk:storedQueryDigest`.
+[Item 1767](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers named audiences and answers read from the merged candidate.
 
 Items 1236 and 1238 extend checked planning admission to the outer group that
 collects simple GRAPH patterns and to OPTIONAL joins. The source allowance

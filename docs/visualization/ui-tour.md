@@ -230,7 +230,8 @@ anyone merges it. It opens from **Release board** on the merge page, at
 Each required gate suite has a table of the answers that its checks pin, and the remaining
 stored queries follow in a table of their own. Every answer has one state.
 
-- **Unchanged:** the query returns the same rows on both branches.
+- **Unchanged:** the query returns the same rows on both branches, or the target already has
+  every change.
 - **Changed:** the rows differ. Opening the state lists the added and removed rows, and
   **Statements** lists the changed statements that name a term of one row.
 - **Blocked:** a check of the suite refuses the merge. Opening the state shows its report.
@@ -239,9 +240,16 @@ stored queries follow in a table of their own. Every answer has one state.
   parameter without a default or a query whose answer changes on every run.
 
 The gate judges the merged candidate, while the answers are read from the two branch heads
-over asserted data. The two agree only when the target has no commits that the source lacks.
-In any other case the board reports the gate verdict and leaves the other answers
-unavailable until the target is merged into the source. The audience column shows the
+over asserted data. When the target has commits that the source lacks, the board reports the
+gate verdict and leaves the other answers unavailable until the target is merged into the
+source. Otherwise the source head holds the candidate's data except the gate run records,
+which a merge leaves on their own branch. If the heads hold different run records, or the
+board cannot compare them, it says that its states compare the branch heads and not the merge
+candidate. The run records that the merge itself writes are never part of the comparison.
+
+An answer that a gate pins is read with the exact query text that the suite names. It is
+unavailable when the catalog no longer holds that version or holds another query under the
+same version number. The audience column shows the
 visibility of the stored query.
 
 **Vocabulary upgrades** compares the old and new locks of each

@@ -5,7 +5,8 @@
 // The rules are in `release-board.ts`.
 
 import * as api from './api';
-import { onBranch } from './branches';
+import { onBranch, remainingConflicts } from './branches';
+import { completeResult } from './query-result';
 import {
   applyComparison,
   basisOf,
@@ -15,10 +16,17 @@ import {
   compareAnswers,
   evidenceTerms,
   failureOf,
+  gatesComplete,
+  membershipQuery,
+  ofHeads,
   parseChecks,
+  pinProblem,
+  PROPOSAL_LIMIT,
+  proposalIds,
   PROPOSALS_QUERY,
   readProposals,
   staleReasons,
+  upToDateReason,
   type AnswerRead,
   type Basis,
   type Cell,
@@ -40,13 +48,16 @@ export const COMPARE_BATCH = 50;
 const PARALLEL = 3;
 /** The most bytes one answer may take. */
 const ANSWER_BYTES = 16 * 1024 * 1024;
+/** The graph of gate run records. A merge leaves the source's records out. */
+const RUNS_GRAPH = 'urn:x-sparkles:checks:runs';
 /** The changed statements listed for a row. */
 const EVIDENCE_LIMIT = 50;
 
 export type BoardDeps = {
   mergePreview: typeof api.mergePreview;
   branches: typeof api.branches;
-  storedQueries: typeof api.storedQueries;
+  catalog: typeof api.storedQueryCatalog;
+  definition: typeof api.storedQuery;
   requiredSuites: (ds: string, branch: string, signal?: AbortSignal) => Promise<RequiredSuite[]>;
   select: typeof api.select;
   answer: (
@@ -61,7 +72,8 @@ export type BoardDeps = {
 const defaultDeps: BoardDeps = {
   mergePreview: api.mergePreview,
   branches: api.branches,
-  storedQueries: api.storedQueries,
+  catalog: api.storedQueryCatalog,
+  definition: api.storedQuery,
   requiredSuites: async (ds, branch, signal) =>
     (
       await api.json<{ suites: RequiredSuite[] }>(
@@ -69,7 +81,12 @@ const defaultDeps: BoardDeps = {
         { signal, cache: 'no-store' },
       )
     ).suites,
-  select: api.select,
+  // a list the server cut short must not pass for the whole
+  select: async (ds, sparql, opts) => {
+    const r = await api.query(ds, sparql, opts);
+    if (!completeResult(r)) throw new Error('The server listed only part of the answer.');
+    return api.bindings(r);
+  },
   answer: async (target, read, at, { signal, nocache }) => {
     const r = await api.queryWithReplay(
       target,
@@ -77,6 +94,7 @@ const defaultDeps: BoardDeps = {
         name: read.name,
         version: read.version,
         digest: read.digest,
+        owner: read.owner,
         values: {},
       },
       {
@@ -108,6 +126,10 @@ export class ReleaseBoardState {
   groups = $state<Group[]>([]);
   /** The parts of the board that could not be read, each with its reason. */
   problems = $state<{ part: string; state: Failure; message: string }[]>([]);
+  /** Every check of the required suites was read, so the other answers are known to be ungated. */
+  gatesKnown = $state(false);
+  /** Why the source head may differ from the merge candidate, or null when it holds its data. */
+  headsOnly = $state<string | null>(null);
   /** Why the board no longer describes the branches. Empty while it does. */
   stale = $state<string[]>([]);
   /** The last freshness check failed. */
@@ -138,7 +160,7 @@ export class ReleaseBoardState {
   );
   /** The answers left out of the batches run so far. */
   readonly waiting: number = $derived(this.cells.filter((c) => c.status === 'pending').length);
-  readonly comparing: boolean = $derived(this.cells.some((c) => c.status === 'comparing'));
+  readonly comparing: boolean = $derived(this.cells.some((c) => c.running));
 
   /** Show other branches: every reply for the ones before is dropped. */
   setContext(ds: string, source: string, target: string): Promise<void> {
@@ -157,6 +179,8 @@ export class ReleaseBoardState {
     this.problems = [];
     this.stale = [];
     this.unchecked = null;
+    this.gatesKnown = false;
+    this.headsOnly = null;
     this.proposals = null;
     this.close();
     if (!ds) return Promise.resolve();
@@ -204,7 +228,7 @@ export class ReleaseBoardState {
       ),
       read(this.#deps.mergePreview(ds, source, target, signal, 1)),
       read(this.#deps.requiredSuites(ds, target, signal)),
-      read(this.#deps.storedQueries(ds, signal)),
+      read(this.#deps.catalog(ds, signal)),
     ]);
     if (!owns()) return;
     if ('error' in preview) {
@@ -237,13 +261,24 @@ export class ReleaseBoardState {
     };
     const required = part('The required gate suites', suites);
     const catalog = part('The stored queries', queries);
+    if (catalog?.warning)
+      problems.push({
+        part: 'The stored queries',
+        state: 'unavailable',
+        message: catalog.warning,
+      });
+    // the server lists nothing when it could not read its catalog
+    const listed = catalog && (catalog.queries.length || !catalog.warning) ? catalog.queries : null;
     const iris = [
       ...new Set([
         ...(required ?? []).map((s) => s.suite),
         ...(p.gate?.suites ?? []).map((s) => s.suite),
       ]),
     ];
+    // it runs beside the checks, and it never rejects
+    const equivalence = this.#headsOnly(p, signal);
     let checks: SuiteCheck[] = [];
+    let allChecks = true;
     if (iris.length) {
       const rows = part(
         'The checks of the gate suites',
@@ -258,7 +293,8 @@ export class ReleaseBoardState {
         ),
       );
       if (!owns()) return;
-      if (rows && rows.length > CHECK_LIMIT)
+      allChecks = !!rows && rows.length <= CHECK_LIMIT;
+      if (rows && !allChecks)
         problems.push({
           part: 'The checks of the gate suites',
           state: 'unavailable',
@@ -267,16 +303,21 @@ export class ReleaseBoardState {
       checks = parseChecks((rows ?? []).slice(0, CHECK_LIMIT));
     }
 
+    const headsOnly = await equivalence;
+    if (!owns()) return;
+
     this.#runs.claim('compare');
     this.preview = p;
+    this.headsOnly = headsOnly;
+    this.gatesKnown = gatesComplete(required, allChecks ? checks : null, p.gate?.suites ?? []);
     this.problems = problems;
     this.groups = buildGroups({
       preview: p,
       required: required ?? [],
       checks,
-      queries: catalog,
+      queries: listed,
     });
-    this.#basis = basisOf(p, this.branchList, required, catalog);
+    this.#basis = basisOf(p, this.branchList, required, listed);
     this.stale = [];
     this.unchecked = null;
     this.phase = 'ready';
@@ -286,6 +327,30 @@ export class ReleaseBoardState {
     if (!this.cells.some((c) => c.key === this.selectedKey)) this.close();
     void this.#loadProposals();
     void this.#compare();
+  }
+
+  /**
+   * Why the source head cannot stand for the merge candidate, or null. A fast-forward merge
+   * takes every asserted change of the source but those of the run records, so the heads must
+   * agree on that graph.
+   */
+  async #headsOnly(p: api.MergeOutcome, signal?: AbortSignal): Promise<string | null> {
+    if (p.upToDate || !p.fastForward || remainingConflicts(p) > 0) return null;
+    try {
+      const d = await this.#deps.diff(this.ds, {
+        fromBranch: p.target.branch,
+        from: `commit:${p.target.seq}`,
+        toBranch: p.source.branch,
+        to: `commit:${p.source.seq}`,
+        graph: RUNS_GRAPH,
+        signal,
+      });
+      return d.added + d.removed === 0
+        ? null
+        : `The branches hold different gate run records in ${RUNS_GRAPH}, which a merge leaves on their own branch.`;
+    } catch (e) {
+      return `The gate run records of the branches could not be compared: ${failureOf(e).message}`;
+    }
   }
 
   // --- the comparisons ------------------------------------------------------------------
@@ -301,7 +366,7 @@ export class ReleaseBoardState {
   async compareCell(key: string): Promise<void> {
     const cell = this.cells.find((c) => c.key === key);
     const p = this.preview;
-    if (!cell?.read || !p || cell.status === 'comparing') return;
+    if (!cell?.read || !p || cell.running) return;
     if (!cell.judged) cell.status = 'pending';
     cell.comparison = undefined;
     // it belongs to the board in view, so a new board drops it
@@ -312,29 +377,54 @@ export class ReleaseBoardState {
   async #compare(): Promise<void> {
     const p = this.preview;
     if (!p) return;
-    this.#runs.claim('compare');
-    const signal = this.#runs.signal('compare')!;
+    // `load` claims the run, and every comparison of its board shares it
+    const signal = this.#runs.signal('compare');
+    if (!signal) return;
     const runnable = this.cells.filter((c) => c.read);
     const queue = runnable.slice(0, this.#allowed).filter((c) => !c.comparison);
     const worker = async () => {
       for (let c = queue.shift(); c && !signal.aborted; c = queue.shift())
-        await this.#compareOne(c, p, signal);
+        // it may have been compared on its own while it waited here
+        if (!c.comparison) await this.#compareOne(c, p, signal);
     };
     await Promise.all(Array.from({ length: PARALLEL }, worker));
   }
 
+  /** Compare one answer, unless a comparison of it is running already. */
   async #compareOne(cell: Cell, p: api.MergeOutcome, signal: AbortSignal) {
+    if (cell.running) return;
+    cell.running = true;
     if (!cell.judged) cell.status = 'comparing';
+    const outcome = await this.#outcome(cell, p, signal);
+    cell.running = false;
+    if (signal.aborted) {
+      if (cell.status === 'comparing') cell.status = 'pending';
+      return;
+    }
+    applyComparison(cell, this.headsOnly == null ? outcome : ofHeads(outcome));
+  }
+
+  async #outcome(cell: Cell, p: api.MergeOutcome, signal: AbortSignal): Promise<Comparison> {
     const before = onBranch(this.ds, p.target.branch);
     const after = onBranch(this.ds, p.source.branch);
-    const read = cell.read!;
-    let outcome: Comparison;
+    let read = $state.snapshot(cell.read!) as AnswerRead;
     try {
+      if (read.pin) {
+        const d = await this.#deps.definition(this.ds, read.name, {
+          version: read.version,
+          signal,
+        });
+        const problem = pinProblem(read, d);
+        if (problem) return problem;
+        read = { ...read, digest: d.version.digest };
+        if (!signal.aborted) cell.read = read;
+        if (p.upToDate) return { status: 'unchanged', reason: upToDateReason(p) };
+      }
       const [a, b] = await Promise.all([
         this.#deps.answer(before, read, `commit:${p.target.seq}`, { signal }),
         this.#deps.answer(after, read, `commit:${p.source.seq}`, { signal }),
       ]);
-      outcome = compareAnswers(a, b);
+      const outcome = compareAnswers(a, b);
       if (outcome.status === 'changed') {
         // NOW, RAND or UUID give another answer at the same commit too
         const again = await this.#deps.answer(before, read, `commit:${p.target.seq}`, {
@@ -342,19 +432,16 @@ export class ReleaseBoardState {
           nocache: true,
         });
         if (compareAnswers(a, again).status === 'changed')
-          outcome = {
+          return {
             status: 'unsupported',
             reason:
               'The query gives another answer each time it runs at one commit, so a difference says nothing about the merge.',
           };
       }
+      return outcome;
     } catch (e) {
-      if (signal.aborted) {
-        if (cell.status === 'comparing') cell.status = 'pending';
-        return;
-      }
       const f = failureOf(e);
-      outcome = {
+      return {
         status: 'unavailable',
         reason:
           f.state === 'unauthorized'
@@ -362,11 +449,6 @@ export class ReleaseBoardState {
             : `The answer could not be read: ${f.message}`,
       };
     }
-    if (signal.aborted) {
-      if (cell.status === 'comparing') cell.status = 'pending';
-      return;
-    }
-    applyComparison(cell, outcome);
   }
 
   // --- the opened answer ------------------------------------------------------------------
@@ -438,14 +520,17 @@ export class ReleaseBoardState {
     const owns = this.#runs.claim('proposals');
     const signal = this.#runs.signal('proposals');
     this.proposals = { state: 'loading' };
-    const read = (side: { branch: string; seq: number }) =>
-      this.#deps.select(onBranch(this.ds, side.branch), PROPOSALS_QUERY, {
+    const read = (side: { branch: string; seq: number }, sparql: string) =>
+      this.#deps.select(onBranch(this.ds, side.branch), sparql, {
         at: `commit:${side.seq}`,
         reasoning: false,
+        send: PROPOSAL_LIMIT + 1,
         signal,
       });
     try {
-      const [source, target] = await Promise.all([read(p.source), read(p.target)]);
+      const source = await read(p.source, PROPOSALS_QUERY);
+      const ids = proposalIds(source);
+      const target = ids.length ? await read(p.target, membershipQuery(ids)) : [];
       if (owns())
         this.proposals = {
           state: 'ready',
@@ -468,7 +553,7 @@ export class ReleaseBoardState {
       const [branches, suites, queries] = await Promise.all([
         this.#deps.branches(this.ds, signal),
         basis.suites == null ? null : this.#deps.requiredSuites(this.ds, this.target, signal),
-        basis.queries == null ? null : this.#deps.storedQueries(this.ds, signal),
+        basis.queries == null ? null : this.#deps.catalog(this.ds, signal),
       ]);
       if (!owns()) return;
       this.branchList = branches.branches;
@@ -476,7 +561,7 @@ export class ReleaseBoardState {
       this.stale = staleReasons(basis, {
         branches: branches.branches,
         suites,
-        queries,
+        queries: queries && queries.queries,
       });
     } catch (e) {
       if (owns()) this.unchecked = failureOf(e).message;

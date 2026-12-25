@@ -1,7 +1,15 @@
 // Interleavings of the release board's reads: a branch or dataset switch, a refresh and the
 // comparisons, each against replies that arrive late.
 import { describe, expect, it, vi, type Mock } from 'vitest';
-import { ApiError, type MergeOutcome, type SparklesResult, type StoredQuery } from './api';
+import {
+  ApiError,
+  queryWithReplay,
+  type MergeOutcome,
+  type SparklesResult,
+  type StoredQuery,
+  type Term,
+} from './api';
+import { sha256 } from './sha256';
 import { ReleaseBoardState, type BoardDeps } from './release-board.svelte';
 
 function deferred<T>() {
@@ -37,6 +45,39 @@ const stored = (name: string): StoredQuery => ({
   version: { version: 1, created: '', digest: `d-${name}` },
 });
 
+const TEXT = 'SELECT ?v { ?v ?p ?o }';
+const suite = { suite: 'urn:s', revision: 'r', state: 'current' };
+const iri = (value: string): Term => ({ type: 'uri', value });
+const lit = (value: string): Term => ({ type: 'literal', value });
+/** A check that pins version 1 of `q` with the digest of `text`. */
+const pinned = (text = TEXT) => ({
+  suite: iri('urn:s'),
+  check: iri('urn:c'),
+  type: iri('urn:x-sparkles:checks#QueryCheck'),
+  name: lit('q'),
+  version: lit('1'),
+  digest: lit(`sha256:${sha256(text)}`),
+});
+/** `select` answering the checks, and nothing for the lock proposals. */
+const checks = (...rows: Record<string, Term>[]) =>
+  vi.fn(async (_ds: string, sparql: string) => (sparql.includes('storedQueryDigest') ? rows : []));
+const passed = (o: MergeOutcome): MergeOutcome => ({
+  ...o,
+  gate: {
+    passed: true,
+    source: { branch: 'dev', branchId: 'b', seq: 7 },
+    target: { branch: 'main', branchId: 'a', seq: 4 },
+    suites: [
+      {
+        suite: 'urn:s',
+        passed: true,
+        blocked: [],
+        report: { results: [{ check: 'urn:c', status: 'passed', blocks: false }] },
+      },
+    ],
+  },
+});
+
 const branch = (name: string, head: number) => ({
   name,
   head,
@@ -53,7 +94,8 @@ function board(over: { [K in keyof BoardDeps]?: Mock<(...args: never[]) => unkno
     mergePreview: vi.fn(async (_ds: string, source: string) =>
       outcome(source, source === 'dev' ? 7 : 9),
     ),
-    storedQueries: vi.fn(async () => [stored('q')]),
+    catalog: vi.fn(async () => ({ queries: [stored('q')] })),
+    definition: vi.fn(async (_ds: string, name: string) => ({ ...stored(name), query: TEXT })),
     requiredSuites: vi.fn(async () => []),
     select: vi.fn(async () => []),
     answer: vi.fn(async (target: string) => (target.includes('@') ? rows('urn:b') : rows('urn:a'))),
@@ -194,6 +236,7 @@ describe('ReleaseBoardState', () => {
     const late = deferred<{ added: number; removed: number; quads: [] }>();
     const diff = vi
       .fn()
+      .mockResolvedValueOnce({ added: 0, removed: 0 })
       .mockReturnValueOnce(late.promise)
       .mockResolvedValue({ added: 2, removed: 0, quads: [] });
     const { state } = board({ diff });
@@ -209,7 +252,8 @@ describe('ReleaseBoardState', () => {
       state: 'ready',
       value: { total: 2 },
     });
-    expect(diff.mock.calls[0][1]).toMatchObject({
+    // the first diff compares the run records of the heads
+    expect(diff.mock.calls[1][1]).toMatchObject({
       fromBranch: 'main',
       from: 'commit:4',
       toBranch: 'dev',
@@ -219,12 +263,183 @@ describe('ReleaseBoardState', () => {
 
   it('runs a batch and leaves the rest until asked', async () => {
     const { state } = board({
-      storedQueries: vi.fn(async () => Array.from({ length: 60 }, (_, i) => stored(`q${i}`))),
+      catalog: vi.fn(async () => ({
+        queries: Array.from({ length: 60 }, (_, i) => stored(`q${i}`)),
+      })),
     });
     await state.setContext('ds', 'dev', 'main');
     await vi.waitFor(() => expect(state.waiting).toBe(10));
     await vi.waitFor(() => expect(state.comparing).toBe(false));
     await state.compareMore();
     expect(state.waiting).toBe(0);
+  });
+
+  it('states a head difference when the run records differ or cannot be compared', async () => {
+    const { state, deps } = board();
+    await state.setContext('ds', 'dev', 'main');
+    await settled(state);
+    expect(deps.diff.mock.calls[0]).toMatchObject([
+      'ds',
+      { graph: 'urn:x-sparkles:checks:runs', from: 'commit:4', to: 'commit:7' },
+    ]);
+    expect(state.headsOnly).toBeNull();
+    expect(state.cells[0].reason).not.toContain('branch heads');
+
+    deps.diff.mockResolvedValueOnce({ added: 3, removed: 0 });
+    await state.load();
+    await settled(state);
+    expect(state.headsOnly).toContain('different gate run records');
+    expect(state.cells[0].reason).toContain('branch heads, not the merge candidate');
+
+    deps.diff.mockRejectedValueOnce(new ApiError(403, 'no'));
+    await state.load();
+    await settled(state);
+    expect(state.headsOnly).toContain('could not be compared');
+    expect(state.cells[0].reason).toContain('branch heads');
+  });
+
+  it('binds both reads of a pinned answer to the definition the suite names', async () => {
+    const { state, deps } = board({
+      requiredSuites: vi.fn(async () => [suite]),
+      select: checks(pinned()),
+      mergePreview: vi.fn(async () => passed(outcome())),
+      // the latest version is an update, and the pinned one is not
+      catalog: vi.fn(async () => ({
+        queries: [
+          { ...stored('q'), kind: 'UPDATE', version: { version: 5, created: '', digest: 'd5' } },
+        ],
+      })),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    await settled(state);
+    expect(state.cells[0].status).toBe('changed');
+    expect(state.gatesKnown).toBe(true);
+    expect(deps.definition.mock.calls[0]).toMatchObject(['ds', 'q', { version: 1 }]);
+    const reads = (deps.answer.mock.calls as unknown as [string, unknown][]).map((c) => c[1]);
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    for (const r of reads) expect(r).toMatchObject({ version: 1, digest: 'd-q' });
+  });
+
+  it('reads no answer of a definition that took over a pinned version', async () => {
+    const { state, deps } = board({
+      requiredSuites: vi.fn(async () => [suite]),
+      select: checks(pinned('SELECT * {}')),
+      mergePreview: vi.fn(async () => passed(outcome())),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    await settled(state);
+    expect(state.cells[0]).toMatchObject({ status: 'unavailable' });
+    expect(state.cells[0].reason).toContain('not the query the suite pinned');
+    expect(deps.answer).not.toHaveBeenCalled();
+  });
+
+  it('looks a pinned definition up before it calls an up-to-date answer unchanged', async () => {
+    const definition = vi.fn().mockRejectedValueOnce(new ApiError(404, 'no stored query'));
+    definition.mockResolvedValue({ ...stored('q'), query: TEXT });
+    const { state, deps } = board({
+      requiredSuites: vi.fn(async () => [suite]),
+      select: checks(pinned()),
+      mergePreview: vi.fn(async () => ({ ...outcome(), upToDate: true })),
+      definition,
+    });
+    await state.setContext('ds', 'dev', 'main');
+    await settled(state);
+    expect(state.cells[0].status).toBe('unavailable');
+    await state.compareCell(state.cells[0].key);
+    expect(state.cells[0].status).toBe('unchanged');
+    expect(deps.answer).not.toHaveBeenCalled();
+  });
+
+  it('reports a catalog that the server could not read', async () => {
+    const { state } = board({
+      requiredSuites: vi.fn(async () => [suite]),
+      select: checks(pinned()),
+      mergePreview: vi.fn(async () => ({ ...outcome(), upToDate: true })),
+      catalog: vi.fn(async () => ({ queries: [], warning: 'queries.json is malformed' })),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    expect(state.problems).toMatchObject([
+      { part: 'The stored queries', message: 'queries.json is malformed' },
+    ]);
+    expect(state.cells.map((c) => c.status)).toEqual(['unavailable']);
+  });
+
+  it('does not call answers ungated when the checks could not be read', async () => {
+    const { state } = board({
+      requiredSuites: vi.fn(async () => [suite]),
+      select: vi.fn(async () => {
+        throw new ApiError(500, 'no');
+      }),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    expect(state.gatesKnown).toBe(false);
+    const many = Array.from({ length: 2001 }, (_, i) => ({ ...pinned(), check: iri(`urn:${i}`) }));
+    const cut = board({ requiredSuites: vi.fn(async () => [suite]), select: checks(...many) });
+    await cut.state.setContext('ds', 'dev', 'main');
+    expect(cut.state.gatesKnown).toBe(false);
+    cut.state.destroy();
+  });
+
+  it('runs one comparison of an answer at a time', async () => {
+    const slow = deferred<SparklesResult>();
+    const runs: string[] = [];
+    const { state } = board({
+      catalog: vi.fn(async () => ({
+        queries: Array.from({ length: 6 }, (_, i) => stored(`q${i}`)),
+      })),
+      answer: vi.fn((_target: string, read: { name: string }) => {
+        runs.push(read.name);
+        return Number(read.name.slice(1)) < 3 ? slow.promise : Promise.resolve(rows('urn:a'));
+      }),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    await vi.waitFor(() => expect(runs).toHaveLength(6));
+    const [first, last] = [state.cells[0], state.cells[5]];
+    // a running answer is not started again, and one ahead of its turn is not repeated
+    await state.compareCell(first.key);
+    await state.compareCell(last.key);
+    expect(last.status).toBe('unchanged');
+    slow.resolve(rows('urn:a'));
+    await settled(state);
+    for (const c of state.cells)
+      expect([c.title, runs.filter((r) => r === c.title).length]).toEqual([c.title, 2]);
+  });
+
+  it('asks the target only for the proposals the source lists', async () => {
+    const select = vi.fn(async (ds: string, sparql: string) =>
+      ds === 'ds@dev' || sparql.includes('<urn:p1>') ? [{ id: iri('urn:p1'), doc: lit('{}') }] : [],
+    );
+    const { state } = board({ select });
+    await state.setContext('ds', 'dev', 'main');
+    await vi.waitFor(() =>
+      expect(state.proposals).toMatchObject({ state: 'ready', value: { onTarget: 1 } }),
+    );
+    expect(select.mock.calls.map((c) => c[0])).toEqual(['ds@dev', 'ds']);
+  });
+
+  it('names the owner of each private query it runs', async () => {
+    const mine = (owner: string): StoredQuery => ({ ...stored('q'), visibility: 'private', owner });
+    const { state, deps } = board({
+      catalog: vi.fn(async () => ({ queries: [mine('user:ana'), mine('user:bob')] })),
+      answer: vi.fn(async (_target: string, read: { owner?: string }) => rows(`urn:${read.owner}`)),
+    });
+    await state.setContext('ds', 'dev', 'main');
+    await settled(state);
+    expect(new Set(state.cells.map((c) => c.key)).size).toBe(2);
+    const owners = (deps.answer.mock.calls as unknown as [string, { owner?: string }][]).map(
+      (c) => c[1].owner,
+    );
+    expect(owners.sort()).toEqual(['user:ana', 'user:ana', 'user:bob', 'user:bob']);
+
+    const fetched = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => Response.json(rows('urn:a')));
+    try {
+      await queryWithReplay('ds', { name: 'q', owner: 'user:bob', values: {} });
+      const headers = new Headers(fetched.mock.calls[0][1]?.headers);
+      expect(headers.get('Sparkles-Query-Owner')).toBe('user:bob');
+    } finally {
+      fetched.mockRestore();
+    }
   });
 });
