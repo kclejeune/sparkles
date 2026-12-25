@@ -362,6 +362,26 @@ the samples. The charged and DISTINCT unit tests ran on x86-64 only, together wi
 8-byte group rule run through its parameter, and a native ARM64 run waits for the ARM64
 jobs of the GitHub workflow.
 
+### Recovery of the DISTINCT costs
+
+`26c671fd2` changes how the row set of DISTINCT and grouping works inside the same
+admissions. A growth of its table allocates the new table and reinserts the rows in the
+arena's order, where hashbrown's own growth reads the arena in the table's order. Both
+tables are live during the move, as the growth rule admits. Keys of several columns fold
+each ID before hashing, so Format 6 grid labels no longer give every row one table tag. Rows
+of two columns use an insert with a fixed key and one probe. An ordered run of at most 16
+rows that starts and ends in one batch is compared row by row and uses no set, unless the
+set is large enough that the next run may free it. The budget and spill tests pass with
+their expected sizes unchanged.
+
+On `forge`, `distinct-two-wide` executes 0.962 times the instructions of `2f5906169` and
+takes 0.916 times the CPU time. `distinct-two` now plans as a semi-join ordered on both
+output columns and keeps no set, so the cost measured in November no longer applies to its
+plan. The first elapsed-time run was invalid for its spread, and
+[item 1237](../../ROADMAP-DETAILS.md#performance-follow-ups) stays open for a valid one. The
+[run record](../../benchmarks/memory/records/distinct-hotpath-2026-12-25/README.md) holds the
+counts and the samples.
+
 ### Grouping, sort-key decode and remaining cursor operators
 
 Wave D5 (`ccf486be6`: `abe90e8db`, `e389a111c`, `31c6cf15c`, `5c8ba0a43`, `4b06923f9`,
