@@ -1026,6 +1026,20 @@
 - The text output of `sparkles query --live` prints triple terms, base directions and
   escaped control characters in N-Triples form.
 
+### Round trips of printed mappings, schemas and updates
+
+- **`map convert`** keeps CSV dialects, the JSON Lines and Parquet formulations and each
+  `rml:baseIRI`, and refuses a mapping that the target language cannot say.
+- **ShEx numeric bounds** keep their exact value in ShExC and ShExR. ShExJ output, and with
+  it `Schema::to_shexj`, now fails for a bound that no JSON number holds. The write guard
+  stores such a schema as ShExC.
+- **CSV templates** make the row's variables visible to `LET`, `UNFOLD`, `LATERAL`,
+  `SEMIJOIN` and `ANTIJOIN`, and refuse `SERVICE` inside `LATERAL` and `EXISTS`. A `BIND`
+  or `FILTER` inside a nested group at the start of the WHERE clause no longer sees the
+  row, as SPARQL's scoping of a leading `VALUES` block requires.
+- **Reasoning** covers the patterns of an `EXISTS` in `ORDER BY`, aggregate and `FOLD`
+  expressions.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an
