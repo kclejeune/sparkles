@@ -111,6 +111,9 @@ pub fn set(ds: &Dataset, new: Option<NewSchema>) -> Result<()> {
                         Err(e) => return Err(e.into()),
                     }
                 }
+                // also when neither file was there, since an earlier call may have removed
+                // them and failed to flush
+                super::sync_dir(root)?;
             }
             None
         }
@@ -152,4 +155,26 @@ pub fn set(ds: &Dataset, new: Option<NewSchema>) -> Result<()> {
     // views and live queries switch to the new setting
     state.views.mode_changed();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reasoning::SYNCED;
+
+    #[test]
+    fn turning_it_off_flushes_the_directory_after_the_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path().join("db")).unwrap();
+        let root = ds.state().store.root().unwrap().to_path_buf();
+        set(&ds, Some(NewSchema::Triples(Vec::new()))).unwrap();
+        assert!(root.join(SETTING_FILE).exists() && root.join(SCHEMA_FILE).exists());
+        SYNCED.take();
+        set(&ds, None).unwrap();
+        assert!(!root.join(SETTING_FILE).exists() && !root.join(SCHEMA_FILE).exists());
+        assert_eq!(SYNCED.take(), [root.as_path()]);
+        // again, since an earlier attempt may have removed the files and not flushed
+        set(&ds, None).unwrap();
+        assert_eq!(SYNCED.take(), [root]);
+    }
 }

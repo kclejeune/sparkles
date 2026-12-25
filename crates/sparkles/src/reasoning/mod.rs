@@ -349,9 +349,18 @@ pub fn write_record(root: &Path, record: Option<&ReasoningRecord>) -> Result<()>
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The directories `sync_dir` was asked to flush on this thread.
+    pub(crate) static SYNCED: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Flush a directory's entries to stable storage (a no-op where directories cannot be
 /// opened for syncing).
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    SYNCED.with_borrow_mut(|s| s.push(dir.to_path_buf()));
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
