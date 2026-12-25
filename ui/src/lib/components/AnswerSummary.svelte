@@ -2,8 +2,10 @@
   // The summary of an answer (C18 §6.2). Each [n] marker links to the row it cites, a row
   // under the pointer lights the markers that cite it, and the summary is labelled as
   // generated with the number of rows it cites. It is only shown above its rows.
+  import type { Snippet } from 'svelte';
   import type { AskSummary } from '$lib/ask-api';
-  import { summaryLabel, summaryParts } from '$lib/ask';
+  import { summaryLabel } from '$lib/ask';
+  import CitedText from './CitedText.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -12,6 +14,8 @@
     collapsed = $bindable(false),
     hoverRow,
     oncite,
+    ontrace,
+    badge,
   }: {
     summary: AskSummary;
     /** The rows of the result on screen. */
@@ -21,9 +25,12 @@
     hoverRow: number | null;
     /** A marker was chosen: scroll to this row (1-based). */
     oncite: (row: number) => void;
+    /** A cited sentence was chosen: show its provenance chain. */
+    ontrace: (sentence: string, cites: number[], opener: HTMLElement) => void;
+    /** Marks the answer, such as when it is stale. */
+    badge?: Snippet;
   } = $props();
 
-  const parts = $derived(summaryParts(summary.text, summary.citations));
   const label = $derived(summaryLabel(summary, rows));
   const model = $derived(summary.model ? `${summary.provider ?? ''} · ${summary.model}` : '');
 </script>
@@ -31,14 +38,17 @@
 <section class="answer" aria-label="Answer">
   <div class="head">
     <span class="key">Answer</span>
+    {@render badge?.()}
     {#if !collapsed}
       <p class="text">
-        {#each parts as p, i (i)}{#if p.rows}<button
+        <CitedText text={summary.text} citations={summary.citations} {ontrace}
+          >{#snippet marker(p)}<button
               class="cite"
               class:lit={hoverRow != null && p.rows.includes(hoverRow + 1)}
               title="Row {p.rows.join(', ')}"
-              onclick={() => oncite(p.rows![0])}>{p.text}</button
-            >{:else}{p.text}{/if}{/each}
+              onclick={() => oncite(p.rows[0])}>{p.text}</button
+            >{/snippet}</CitedText
+        >
       </p>
     {:else}
       <span class="faint small text">The summary is collapsed.</span>

@@ -92,7 +92,11 @@
   import { SchemaSource, type SchemaApi } from '$lib/pattern-schema';
   import QuestionHeader from '$components/QuestionHeader.svelte';
   import AnswerSummary from '$components/AnswerSummary.svelte';
+  import CitationDrillDown from '$components/CitationDrillDown.svelte';
+  import StaleBadge from '$components/StaleBadge.svelte';
   import GlobalAnswer from '$components/GlobalAnswer.svelte';
+  import { commitOf, rowCitation, type CitationRequest } from '$lib/citations';
+  import { recallReasoning, turnKey } from '$lib/ask-thread';
   import {
     buildDefinition,
     formDefaults,
@@ -211,6 +215,8 @@
     elapsed?: number;
     controller?: AbortController;
     diagnosis?: EmptyDiagnosis;
+    /** The answer (`TabQuestion.answered`) that brought this result. A run has none. */
+    answerKey?: string;
     /** The text that ran, for the explanation of its plan (none for a stored query). */
     query?: string;
     /** The `at=` selector the query ran with, for revision-pinned reasoning comparisons. */
@@ -1439,7 +1445,10 @@
           if (r.results && owns()) {
             const res = r.results;
             const cols = graphColumns(r.graph, res.vars ?? []);
+            const answerKey = turnKey();
+            a.answered = { key: answerKey, commit: r.commit ?? res.meta?.commit, reasoning };
             outcomes[id] = {
+              answerKey,
               status: 'done',
               ds: name,
               branch: submittedBranch,
@@ -1606,6 +1615,7 @@
       const cols = graphColumns(o.question.graph, o.result.vars ?? []);
       outcomes[activeId] = {
         status: 'done',
+        answerKey: o.question.answered?.key,
         ds: name,
         branch,
         at: app.queryAt || undefined,
@@ -1666,27 +1676,54 @@
     }
   }
 
+  /** The cited sentence whose provenance chain shows. */
+  let traced = $state.raw<CitationRequest | null>(null);
+
   // an edit clears the summary, which described the old query
   $effect(() => {
     const a = active.ask;
     if (a?.summary && active.query !== a.original) a.summary = undefined;
   });
-  // a new result forgets the chosen row
+  // a new result forgets the chosen row and the sentence traced in the old one
   $effect(() => {
     void outcome?.result;
     highlight = null;
     hoverRow = null;
+    traced = null;
   });
 
   const answer = $derived(active.ask?.askId ? active.ask : undefined);
   const askedAnswer = $derived(answeredBy(answer?.usage));
+  /** The result on screen is the one the answer was written from, not a later run's. */
+  const answersResult = $derived(!!answer?.answered && outcome?.answerKey === answer.answered.key);
   const showSummary = $derived(
     !!answer?.summary &&
+      answersResult &&
       !!outcome?.result &&
       outcome.view !== 'explain' &&
       outcome.status === 'done',
   );
   const citedRows = $derived(new Set((answer?.summary?.citations ?? []).map((n) => n - 1)));
+
+  /** The commit the answer on screen read. */
+  const answerCommit = $derived(
+    answer?.answered?.commit ?? outcome?.result?.meta?.commit ?? commitOf(outcome?.at),
+  );
+  function trace(sentence: string, cites: number[], opener: HTMLElement) {
+    if (!outcome) return;
+    const commit = answerCommit;
+    traced = rowCitation({
+      sentence,
+      cites,
+      result: outcome.result,
+      ds: outcome.ds,
+      branch: outcome.branch,
+      at: commit != null ? `commit:${commit}` : outcome.at || undefined,
+      reasoning: recallReasoning({ reasoning: answer?.answered?.reasoning }),
+      query: outcome.query,
+      opener,
+    });
+  }
 
   function cite(row: number) {
     setView('table');
@@ -4350,11 +4387,21 @@
         bind:collapsed={askPrefs.summaryCollapsed}
         {hoverRow}
         oncite={cite}
-      />
+        ontrace={trace}
+      >
+        {#snippet badge()}<StaleBadge
+            ds={outcome.ds}
+            branch={outcome.branch}
+            built={answerCommit}
+            what="answer"
+          />{/snippet}
+      </AnswerSummary>
+      <CitationDrillDown request={traced} {prefixes} onclose={() => (traced = null)} />
     {/if}
     {#if answer?.global && !outcome && ds}
       <GlobalAnswer
         {ds}
+        {prefixes}
         answer={answer.global}
         summary={answer.summary}
         busy={!!asking}
@@ -5488,11 +5535,11 @@
             ><Icon name="zap" size={12} /> Try harder</button
           >
         {/if}
-        {#if assistant?.summary && active.query !== answer.original && active.query.trim()}
+        {#if assistant?.summary && active.query.trim() && (active.query !== answer.original || (answer.summary && !answer.global && outcome?.status === 'done' && outcome.result && !answersResult))}
           <button
             class="btn sm"
             onclick={summarizeAgain}
-            title="Run the edited query and summarize its rows"
+            title="Run the query again and summarize its rows"
             ><Icon name="sparkle" size={12} /> Summarize again</button
           >
         {/if}

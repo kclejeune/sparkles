@@ -9,7 +9,10 @@
   import { fmtInt } from '$lib/format';
   import { displayIri } from '$lib/rdf';
   import * as gr from '$lib/graphrag';
+  import { findingCitation, type CitationRequest } from '$lib/citations';
+  import CitationDrillDown from './CitationDrillDown.svelte';
   import Icon from './Icon.svelte';
+  import StaleBadge from './StaleBadge.svelte';
 
   let {
     ds,
@@ -44,6 +47,8 @@
 
   const short = (iri: string) => displayIri(iri, prefixes);
   const r = $derived(detail.report);
+  /** The finding whose provenance chain shows. */
+  let traced = $state.raw<CitationRequest | null>(null);
 </script>
 
 <div class="community-report">
@@ -64,6 +69,9 @@
   {#if r}
     <div class="row status-line">
       <span class="badge {gr.statusClass(r.status)}">{r.status}</span>
+      {#if r.status !== 'stale' && r.status !== 'failed'}
+        <StaleBadge {ds} built={r.sourceCommit} what="report" describe />
+      {/if}
       {#if r.rating != null}<span class="faint">importance {r.rating}/10</span>{/if}
       {#if r.revisionOf}<span class="faint">edited revision</span>{/if}
       {#if r.reviewPolicy}<span class="faint"
@@ -112,6 +120,14 @@
                 )}
               </p>
             {/if}
+            <button
+              type="button"
+              class="link small"
+              aria-haspopup="dialog"
+              aria-label="Trace the sources of finding {i + 1}"
+              onclick={(e) => (traced = findingCitation(ds, r, detail.iri, i, e.currentTarget))}
+              >Trace sources</button
+            >
             {#if f.cites.length}
               <details>
                 <summary class="small faint"
@@ -187,6 +203,8 @@
     </p>
   {/if}
 </div>
+
+<CitationDrillDown request={traced} {prefixes} onclose={() => (traced = null)} />
 
 <style>
   .community-report {

@@ -6,19 +6,25 @@
   // query.
   import { resolve } from '$app/paths';
   import type { AskGlobal, AskSummary } from '$lib/ask-api';
-  import { summaryParts } from '$lib/ask';
+  import { answerReports, pointCitation, type CitationRequest } from '$lib/citations';
+  import type { PrefixMap } from '$lib/rdf';
+  import CitationDrillDown from './CitationDrillDown.svelte';
+  import CitedText from './CitedText.svelte';
+  import StaleBadge from './StaleBadge.svelte';
   import { fmtInt } from '$lib/format';
   import { citeText } from '$lib/graphrag';
   import Icon from './Icon.svelte';
 
   let {
     ds,
+    prefixes = {},
     answer,
     summary,
     busy = false,
     onlocal,
   }: {
     ds: string;
+    prefixes?: PrefixMap;
     answer: AskGlobal;
     summary?: AskSummary;
     busy?: boolean;
@@ -27,7 +33,7 @@
   } = $props();
 
   let lit = $state<number | null>(null);
-  const parts = $derived(summary ? summaryParts(summary.text, summary.citations) : []);
+  let traced = $state.raw<CitationRequest | null>(null);
   const cited = $derived(new Set(summary?.citations ?? []));
   const model = $derived(summary?.model ? `${summary.provider ?? ''} · ${summary.model}` : '');
   const titleOf = $derived(new Map(answer.reports.map((r) => [r.iri, r.title])));
@@ -44,18 +50,25 @@
     <span class="key">Answer</span>
     <p class="text">
       {#if summary}
-        {#each parts as p, i (i)}{#if p.rows}<button
+        <CitedText
+          text={summary.text}
+          citations={summary.citations}
+          ontrace={(sentence, cites, opener) =>
+            (traced = pointCitation({ sentence, cites, global: answer, ds, opener }))}
+          >{#snippet marker(p)}<button
               class="cite"
               class:lit={lit != null && p.rows.includes(lit)}
               title="Point {p.rows.join(', ')}"
-              onclick={() => show(p.rows![0])}>{p.text}</button
-            >{:else}{p.text}{/if}{/each}
+              onclick={() => show(p.rows[0])}>{p.text}</button
+            >{/snippet}</CitedText
+        >
       {:else}
         <span class="faint">Writing the answer…</span>
       {/if}
     </p>
   </div>
   <div class="meta faint small">
+    <StaleBadge {ds} reports={answerReports(answer, summary?.citations ?? [])} what="answer" />
     <span
       >generated from community summaries · {fmtInt(answer.reports.length)} report{answer.reports
         .length === 1
@@ -132,6 +145,8 @@
     </ul>
   {/if}
 </section>
+
+<CitationDrillDown request={traced} {prefixes} onclose={() => (traced = null)} />
 
 <style>
   .global {

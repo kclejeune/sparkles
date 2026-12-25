@@ -5,7 +5,8 @@
   // Rows, Sources and Steps, each with a one-line summary. The actions act on the answer.
   import type { PrefixMap } from '$lib/rdf';
   import type { Feedback } from '$lib/ask-api';
-  import { routingLines, summaryParts, graphColumns } from '$lib/ask';
+  import { routingLines, graphColumns } from '$lib/ask';
+  import { answerReports, commitOf, turnCitation, type CitationRequest } from '$lib/citations';
   import { chipText, turnRevision, foldLines, type ThreadTurn } from '$lib/ask-thread';
   import { triplesToGraph } from '$lib/graph';
   import { coverage, coverageLabel, graphRows } from '$lib/query-result';
@@ -13,6 +14,9 @@
   import Icon from '../Icon.svelte';
   import ResultTable from '../ResultTable.svelte';
   import GraphView from '../GraphView.svelte';
+  import CitationDrillDown from '../CitationDrillDown.svelte';
+  import CitedText from '../CitedText.svelte';
+  import StaleBadge from '../StaleBadge.svelte';
   import AskSources from './AskSources.svelte';
 
   let {
@@ -62,13 +66,12 @@
   let rerunNote = $state<string | null>(null);
   let rerunError = $state<string | null>(null);
   let moreOpen = $state(false);
+  /** The cited sentence whose provenance chain shows. */
+  let traced = $state.raw<CitationRequest | null>(null);
 
   const running = $derived(turn.status === 'running');
   const lines = $derived(foldLines(turn));
   const res = $derived(turn.result?.results);
-  const parts = $derived(
-    turn.summary ? summaryParts(turn.summary.text, turn.summary.citations) : [],
-  );
   const cols = $derived(graphColumns(turn.result?.graph, res?.vars ?? []));
   const uid = $derived(`turn-${turn.key}`);
 
@@ -145,6 +148,15 @@
       {#if turn.chip}<span class="tag ctx" title={chipText(turn.chip)}>{chipText(turn.chip)}</span
         >{/if}
       {#if turn.mode === 'global'}<span class="tag">Summaries</span>{/if}
+      {#if turn.summary && !running}
+        <StaleBadge
+          {ds}
+          branch={turn.branch}
+          built={isGlobal ? null : commitOf(turnRevision(turn))}
+          reports={turn.global && answerReports(turn.global, turn.summary.citations)}
+          what="answer"
+        />
+      {/if}
       {#if turn.feedback === 'accepted'}<span class="tag ok">Right</span>
       {:else if turn.feedback === 'edited'}<span class="tag">Edited</span>
       {:else if turn.feedback === 'rejected'}<span class="tag bad">Wrong</span>{/if}
@@ -153,14 +165,20 @@
 
   {#if turn.summary}
     <p class="answer">
-      {#each parts as p, i (i)}{#if p.rows}<button
+      <CitedText
+        text={turn.summary.text}
+        citations={turn.summary.citations}
+        ontrace={(sentence, cites, opener) =>
+          (traced = turnCitation(turn, ds, sentence, cites, opener))}
+        >{#snippet marker(p)}<button
             type="button"
             class="cite"
             class:hot={(isGlobal ? chosenPoint : chosen) != null &&
               p.rows.includes((isGlobal ? chosenPoint : chosen)!)}
             aria-label="Citation {p.text}"
-            onclick={() => cite(p.rows!)}>{p.text.replace(/^\[|\]$/g, '')}</button
-          >{:else}{p.text}{/if}{/each}
+            onclick={() => cite(p.rows)}>{p.text.replace(/^\[|\]$/g, '')}</button
+          >{/snippet}</CitedText
+      >
     </p>
   {/if}
   {#if turn.global?.points.length}
@@ -513,6 +531,8 @@
     {/if}
   {/if}
 </article>
+
+<CitationDrillDown request={traced} {prefixes} onclose={() => (traced = null)} />
 
 <style>
   .turn {

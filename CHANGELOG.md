@@ -15,6 +15,16 @@
   unknown, and withdraws a source or graph after consent while the previewed commit is
   still the head of the branch. Claims are previewed only.
 
+### Citation and retrieval drill-down
+
+- A cited sentence in Ask, the Query page's answers and GraphRAG global answers opens its
+  provenance in the web console, from the sentence through the fact, passage and source to
+  the commit. Each finding of a community report has the same view.
+- Answers and community reports carry a **Stale** badge once the graph has changed after
+  the commit they were read or built from.
+- Hits in Similar, Text search and Recall show their text rank, vector rank, graph filter
+  and fused rank, and name the signals that were not used or not reported.
+
 ### Console replication and storage pages
 
 - Added **Admin > Replication** to the web console, with a dataset's role, lag, last

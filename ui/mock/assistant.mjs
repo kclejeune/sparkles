@@ -100,18 +100,17 @@ const drafted = {};
 
 const who = (req) => mockPrincipal(req) ?? 'local';
 
-/** The community reports of a global answer (C22 §7.2). */
-const REPORT = 'urn:x-sparkles:graphrag:report:';
+/** The community reports of a global answer (C22 §7.2), which mock/graphrag.mjs also lists. */
 const REPORTS = [
   {
-    iri: `${REPORT}pay`,
+    iri: 'urn:uuid:r1',
     title: 'The payments team',
     level: 1,
     status: 'reviewed',
     rating: 7,
   },
   {
-    iri: `${REPORT}plat`,
+    iri: 'urn:uuid:r2',
     title: 'The platform team',
     level: 1,
     status: 'unreviewed',

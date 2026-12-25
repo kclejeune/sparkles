@@ -15,6 +15,8 @@
     type ThreadTurn,
   } from '$lib/ask-thread';
   import { questionTitle, type TabQuestion } from '$lib/ask';
+  import { commitOf } from '$lib/citations';
+  import { turnKey } from '$lib/ask-thread';
   import type { Feedback } from '$lib/ask-api';
   import { tick, flushSync } from 'svelte';
   import Icon from '../Icon.svelte';
@@ -54,6 +56,11 @@
       original: t.result?.query ?? '',
       ...(t.id ? { askId: t.id } : {}),
       ...(t.summary ? { summary: t.summary } : {}),
+      answered: {
+        key: turnKey(),
+        commit: commitOf(turnRevision(t)) ?? undefined,
+        reasoning: t.reasoning,
+      },
       ...(t.usage ? { usage: t.usage } : {}),
       ...(t.mode ? { mode: t.mode } : {}),
       ...(t.global ? { global: t.global } : {}),

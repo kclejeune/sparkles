@@ -33,7 +33,7 @@ Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: au
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
 
-Global Ask runs map-reduce over reports (falling back to local SPARQL Ask without report access); local Ask grounds in SPARQL with optional community context. Reports also surface in MCP `community_reports`, `recall` (`communities`), memory briefs, `sparkles graphrag`, and UI Communities.
+Global Ask runs map-reduce over reports (falling back to local SPARQL Ask without report access); local Ask grounds in SPARQL with optional community context. Reports also surface in MCP `community_reports`, `recall` (`communities`), memory briefs, `sparkles graphrag`, and UI Communities. The UI traces each cited sentence and finding to its facts, passages and commit, and marks reports the graph has moved past ([provenance and staleness](../visualization/explore-and-query.md#ask-graphrag-and-agent-memory)).
 
 ![Explore overview showing seven GraphRAG communities with the selected report](../images/explore-communities.png)
 

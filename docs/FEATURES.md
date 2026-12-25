@@ -155,6 +155,7 @@ without calling a model.
 |---|---|
 | Connect an agent | The [MCP server](ai/README.md#mcp-server) groups tools into profiles. Writes need a separate opt-in and permission. |
 | Ask in plain language | [Ask](ai/README.md#questions-in-plain-language) uses a configured model to propose SPARQL. Review the query and sources, as in the [payments team example](visualization/ui-tour.md#ask-graphrag-and-agent-memory). |
+| Trace an answer | The console leads from a [cited sentence](visualization/explore-and-query.md#ask-graphrag-and-agent-memory) to its facts, passages and commit, and marks answers and reports the graph has moved past. |
 | Diagnose a slow or wrong answer | [Stage diagnostics](ai/README.md#ask-stage-diagnostics) separate model calls from query execution. |
 | Review claims | [Evidence records](ai/graphrag-and-ingestion.md#evidence-profile) tie each claim to a source at a fixed commit and track review decisions. |
 | Record when a claim held | [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile) are separate from commit time. A [temporal query](API.md#temporal-select) selects the claims valid in a period. |

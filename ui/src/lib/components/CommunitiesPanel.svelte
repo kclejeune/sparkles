@@ -17,6 +17,7 @@
   import CommunityTreemap from './CommunityTreemap.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import StaleBadge from './StaleBadge.svelte';
 
   let {
     ds,
@@ -420,6 +421,7 @@
               st.lastBuild.pending,
             )} pending{/if}</span
         >
+        <StaleBadge {ds} built={st.lastBuild.sourceCommit} what="build" />
       {/if}
       {#if st.budget}
         <span

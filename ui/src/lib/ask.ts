@@ -16,6 +16,7 @@ import type {
   Diagnosis,
   Feedback,
 } from './ask-api';
+import type { Reasoning } from './api';
 import { compactIri, localName, type Prefixes } from './compact';
 import { fmtInt } from './format';
 import { load, save } from './storage';
@@ -37,6 +38,8 @@ export type TabQuestion = {
   /** The earlier turns this question was asked with. */
   context?: Turn[];
   summary?: AskSummary;
+  /** The result `summary` was written from. An outcome with this key holds its rows. */
+  answered?: { key: string; commit?: number; reasoning?: Reasoning };
   usage?: AskUsage;
   clarify?: AskClarify;
   /** Why the ask ended without an answer, in words. */
