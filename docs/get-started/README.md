@@ -1,33 +1,32 @@
 ---
-description: What Sparkles is, the idea behind it, and where to begin.
+description: What Sparkles is, the idea behind it, and starting paths for engineers, AI builders, and curators.
 ---
 
 # Sparkles overview
 
-Teams that share knowledge need software to agree on what the facts mean. Sparkles keeps a
-graph of facts, the model that defines their terms and the history of both in one
-database. People and agents can ask a question, see which facts support the answer and
-preview what a change would imply.
+Teams and AI agents that share knowledge need software to agree on what facts mean across
+sources. Sparkles stores a graph of facts, the ontology and shapes that constrain their
+terms, and the version history of both in one database. Callers can query the graph, trace
+which facts and rules support an answer, and preview what a change implies before merging.
 
-One binary contains the RDF database, the OWL 2 reasoner, the validators, the search
-indexes and a browser workbench. It speaks SPARQL and the HTTP protocols of Apache Jena
-Fuseki. The same engine also runs inside Rust, Python, JVM and Node.js applications.
+One Rust binary contains the billion-triple RDF database, the OWL 2 reasoner, SHACL and
+ShEx validators, full-text and vector search indexes, an MCP server, and a browser
+workbench. It speaks SPARQL and Apache Jena Fuseki HTTP protocols, and embeds directly in
+Rust, Python, JVM, and Node.js applications.
 
-Sparkles is experimental and is built from source. Keep the original data and the steps
-that load it, since formats and APIs can change without a migration path.
+Sparkles is experimental and built from source. Keep source data and rebuild steps, since
+on-disk formats and APIs can change without a migration path.
 
-## Starting points
+## Starting paths
 
-- [Follow the quick start](../GETTING-STARTED.md) to load and query a first dataset.
-- [Install a server or library](install.md) with Docker, Kubernetes, Nix or a source build.
-- [See how it works](how-it-works.md) in one page.
-- [Tour the workbench](../visualization/ui-tour.md) in screenshots.
-- [Learn the Semantic Web](../learn/README.md) if RDF is new.
-- [Compare Sparkles](../COMPARISON.md) with the system already in use.
+- **Application and data engineers:** follow the [quick start](../GETTING-STARTED.md), pick a package in [installation](install.md), and read [storage and loading](../storage/README.md) or the [architecture overview](how-it-works.md).
+- **AI and agent builders:** work through [Learn the Semantic Web](../learn/README.md), connect cited memory and scoped tools in [MCP, Ask and memory](../ai/README.md), and inspect [use cases](../use-cases/README.md).
+- **Ontologists and curators:** tour the [ontology workbench](../visualization/ontology-workbench.md), review [reasoning and rules](../reasoning/README.md), and enforce shapes in [SHACL and ShEx](../reasoning/validation.md).
 
 ## Engineering philosophy
 
-A shared model is useful when people can change it without guessing at the consequences.
-Sparkles therefore versions the model with the data and aims to answer checks while an edit
-is still open. The [design principles](../FEATURES.md#design-principles) explain the choices
-behind the engine and its tools.
+A shared model stays accurate when people and agents can test changes without guessing at
+downstream effects. Sparkles versions schemas with data and keeps reasoning and validation
+fast enough to run while an edit is open. See the
+[design principles](../FEATURES.md#design-principles) and
+[engine comparison](../COMPARISON.md) for the tradeoffs behind the engine.
