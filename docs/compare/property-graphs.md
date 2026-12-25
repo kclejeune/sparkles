@@ -72,11 +72,11 @@ SELECT ?personName ?orgName WHERE {
 LIMIT 20
 ```
 
-- **Variable-length paths:** rewrite bounded `-[:KNOWS*1..4]->` to
-  `ex:knows/ex:knows?/ex:knows?/ex:knows?` or use [path search](../search/README.md#path-search)
-  with `path:maxLength 4` when the query needs the edge sequence or shortest weighted walk.
-  Cypher returns one row per matching path, whereas SPARQL property paths deduplicate endpoints
-  unless rewritten as explicit path-search or fixed-hop joins.
+- **Variable-length paths:** rewrite `-[:KNOWS*1..4]->` to the ARQ path range
+  `ex:knows{1,4}`, which returns one row per walk. Cypher never reuses a relationship within
+  one path, so counts can differ on cyclic graphs. Add `DISTINCT` when only the endpoints
+  matter, or use [path search](../search/README.md#path-search) when the query needs the edge
+  sequence.
 - **Graph algorithms:** map PageRank, connected components, BFS, label propagation, triangle
   count, k-core and FastRP to [Sparkles graph algorithms](../guides/analyze.md).
 - **Hybrid search:** combine graph patterns with embedded

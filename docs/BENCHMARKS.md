@@ -89,9 +89,9 @@ identical hardware?
   ([methodology](benchmarks/memory/README.md),
   [results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
 - **Durable writes (Forge and Atlas):** synced 10.5M churn reaches 684 commits/s (unsynced
-  Oxigraph 715, synced Fuseki 26), and 16-writer group commit reaches 18,304 tx/s while keeping
-  16 snapshot readers unblocked ([methodology](benchmarks/writes/README.md),
-  [results](benchmarks/writes/RESULTS.md)).
+  Oxigraph 715, synced Fuseki 26) and 16-writer group commit reaches 18,304 tx/s; beside one
+  writer, 16 readers hold 2,198 reads/s at 1.05M versus 15.7 for Oxigraph
+  ([methodology](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
 
 ### Reasoning and ontology classification
 
