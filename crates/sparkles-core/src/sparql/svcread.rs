@@ -20,6 +20,7 @@
 //! between two solutions. The JSON parser's buffer grows only while a token is
 //! incomplete, by doubling, and the XML parser's event buffer holds one event, so both
 //! stay within a small multiple of that window and a fixed read-ahead.
+use crate::sparql::arqpf::{hashtable_bytes, hashtable_next_bytes};
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::query_memory::QueryMemoryLease;
 use json_event_parser::{JsonEvent, LowLevelJsonParser};
@@ -1461,10 +1462,6 @@ fn read_late_json_inner(
     }
 }
 
-/// Bytes charged for a name in [`LateRows`]'s maps beside its text: the string and its
-/// flag, at twice their size for the map's spare room and again while it grows.
-const NAME_BYTES: u64 = 4 * (size_of::<(String, bool)>() as u64 + 1);
-
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -1581,7 +1578,8 @@ pub(super) struct LateRows<R> {
     names: HashMap<String, bool>,
     /// the other variables that solutions bound
     others: HashSet<String>,
-    /// what `names` and `others` are charged
+    /// the allocated bytes of `names`, `others` and the head in front: the tables, and
+    /// the capacity of each string
     retained: u64,
     /// whether the late head has variables
     head_vars: bool,
@@ -1615,22 +1613,28 @@ impl<R: Read> LateRows<R> {
                 "the SPARQL JSON head before the results has no variables, and another would be a duplicate SPARQL JSON head",
             ));
         }
-        let text: u64 = names.iter().map(|n| n.len() as u64).sum();
-        let retained = text
-            .saturating_mul(2)
-            .saturating_add((names.len() as u64).saturating_mul(NAME_BYTES + 3))
-            .saturating_add(64);
-        charge
-            .resize(
-                (bytes.capacity() as u64)
-                    .saturating_add(grammar.live_stack_bytes())
-                    .saturating_add(retained),
-            )
-            .map_err(io::Error::other)?;
+        const HEAD: &str = r#"{"head":{"vars":["#;
+        const RESULTS: &str = r#"]},"results":{"bindings":["#;
+        let text: usize = names.iter().map(String::len).sum();
+        // each name with its quotes and a comma
+        let lead_len = HEAD.len() + text + 3 * names.len() + RESULTS.len();
+        let held = (bytes.capacity() as u64).saturating_add(grammar.live_stack_bytes());
+        let mut admit = |retained: u64| {
+            let target = held.saturating_add(retained);
+            if target > charge.bytes() {
+                charge.resize(target).map_err(io::Error::other)?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        admit(
+            hashtable_bytes::<(String, bool)>(names.len())
+                .saturating_add(text as u64)
+                .saturating_add(lead_len as u64),
+        )?;
         // A name that is no SPARQL variable cannot be bound by a response.
         let mut bound = HashMap::with_capacity(names.len());
-        let mut lead = String::with_capacity(retained as usize);
-        lead.push_str(r#"{"head":{"vars":["#);
+        let mut lead = String::with_capacity(lead_len);
+        lead.push_str(HEAD);
         for name in names.iter().filter(|n| Variable::new(n.as_str()).is_ok()) {
             // a variable's name holds no character that JSON escapes
             lead.push_str(if bound.is_empty() { "\"" } else { ",\"" });
@@ -1638,7 +1642,13 @@ impl<R: Read> LateRows<R> {
             lead.push('"');
             bound.insert(name.clone(), false);
         }
-        lead.push_str(r#"]},"results":{"bindings":["#);
+        lead.push_str(RESULTS);
+        // what was allocated, should it be more than was asked for
+        let strings: u64 = bound.keys().map(|n| n.capacity() as u64).sum();
+        let retained = hashtable_bytes::<(String, bool)>(bound.capacity())
+            .saturating_add(strings)
+            .saturating_add(lead.capacity() as u64);
+        admit(retained)?;
         Ok(Self {
             body,
             bytes,
@@ -1791,18 +1801,31 @@ impl<R: Read> LateRows<R> {
                         return Ok(LateStep::Key(true));
                     }
                     if !self.others.contains(&*key) {
-                        self.retained = self
-                            .retained
-                            .saturating_add(NAME_BYTES)
-                            .saturating_add(key.len() as u64);
+                        // An unescaped name keeps the spare room it was decoded with.
+                        let name = match &key {
+                            Cow::Borrowed(name) => name.len(),
+                            Cow::Owned(name) => name.capacity(),
+                        } as u64;
+                        self.retained = self.retained.saturating_add(name);
+                        // a full set holds its table and the next one while it grows
+                        let table = self.others.capacity();
+                        let growth = if self.others.len() == table {
+                            hashtable_next_bytes::<String>(table)
+                        } else {
+                            0
+                        };
                         let target = (self.bytes.capacity() as u64)
                             .saturating_add(self.grammar.live_stack_bytes())
                             .saturating_add(self.retained)
-                            .saturating_add(key.len() as u64);
+                            .saturating_add(growth);
                         if target > self.charge.bytes() {
                             self.charge.resize(target).map_err(io::Error::other)?;
                         }
                         self.others.insert(key.into_owned());
+                        self.retained = self
+                            .retained
+                            .saturating_sub(hashtable_bytes::<String>(table))
+                            .saturating_add(hashtable_bytes::<String>(self.others.capacity()));
                         self.window.left_out.store(true, Ordering::Relaxed);
                     }
                     return Ok(LateStep::Key(false));
@@ -2217,7 +2240,24 @@ mod tests {
         ctx
     }
 
-    type LateSolutions = sparesults::ReaderSolutionsParser<Metered<LateRows<Pieces>>>;
+    /// The solutions of a late-head response, which tell the window of each solution as
+    /// `RemoteAnswer::next_solution` does.
+    struct LateSolutions {
+        solutions: sparesults::ReaderSolutionsParser<Metered<LateRows<Pieces>>>,
+        window: Arc<Window>,
+    }
+
+    impl Iterator for LateSolutions {
+        type Item = Result<sparesults::QuerySolution, sparesults::QueryResultsParseError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let next = self.solutions.next();
+            if let Some(Ok(_)) = &next {
+                self.window.solution();
+            }
+            next
+        }
+    }
 
     /// Read a late-head response as a cursor that names `names` does.
     fn late_rows(
@@ -2242,7 +2282,13 @@ mod tests {
         let parser =
             sparesults::QueryResultsParser::from_format(sparesults::QueryResultsFormat::Json);
         match parser.for_reader(reader).map_err(io::Error::from)? {
-            sparesults::ReaderQueryResultsParserOutput::Solutions(rows) => Ok((rows, window)),
+            sparesults::ReaderQueryResultsParserOutput::Solutions(solutions) => {
+                let rows = LateSolutions {
+                    solutions,
+                    window: window.clone(),
+                };
+                Ok((rows, window))
+            }
             sparesults::ReaderQueryResultsParserOutput::Boolean(_) => panic!("expected solutions"),
         }
     }
@@ -2468,6 +2514,53 @@ mod tests {
             crate::codec::io_error(err.into()),
             Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory
         ));
+    }
+
+    /// The names of variables that the query does not read are charged at what their
+    /// strings and their table hold. An escape at the end of a long name makes the parser
+    /// double its string, so the spare room is about as large as the text.
+    #[test]
+    fn late_rows_charge_the_spare_room_of_escaped_names() {
+        const NAMES: usize = 256;
+        let body = || {
+            let rows: Vec<String> = (0..NAMES)
+                .map(|i| {
+                    let name = format!("n{i:04}{}", "v".repeat(4091));
+                    format!(r#"{{"{name}\u0061":{{"type":"uri","value":"urn:x"}}}}"#)
+                })
+                .collect();
+            let text = format!(r#"{{"results":{{"bindings":[{}"#, rows.join(","));
+            Pieces::new(text.as_bytes().chunks(READ_STEP).map(<[u8]>::to_vec)).0
+        };
+        // read the solutions, whose response then ends too early
+        let read = |ctx: &Arc<Ctx>| {
+            let mut body = body();
+            let mut staging = StagingCharge::from_cursor(charge(ctx).unwrap());
+            let start = json_start(&mut body, &mut staging, ctx).unwrap();
+            let names = ["s".to_string()];
+            let window = Arc::new(Window::default());
+            let mut rows =
+                LateRows::new(start, body, staging, ctx.clone(), &names, window).unwrap();
+            let err = io::copy(&mut rows, &mut io::sink()).unwrap_err();
+            (rows, crate::codec::io_error(err))
+        };
+        let ctx = cursor_ctx(64 << 20);
+        let (rows, err) = read(&ctx);
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert_eq!(rows.others.len(), NAMES);
+        let text: usize = rows.others.iter().map(String::len).sum();
+        let strings: usize = rows.others.iter().map(String::capacity).sum();
+        assert!(strings > text + text / 2, "{strings} for {text}");
+        let held = strings as u64 + hashtable_bytes::<String>(rows.others.capacity());
+        assert!(rows.retained >= held, "{} for {held}", rows.retained);
+        assert!(rows.charge.bytes() >= rows.retained + rows.bytes.capacity() as u64);
+        drop(rows);
+        // A budget for the text and the buffers does not hold the spare room.
+        let (_, err) = read(&cursor_ctx(held));
+        assert!(
+            matches!(&err, Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory),
+            "{err:?}"
+        );
     }
 
     #[test]

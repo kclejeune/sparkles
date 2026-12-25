@@ -1360,11 +1360,13 @@ fn hashtable_bytes_for_buckets<T>(buckets: usize) -> u64 {
         .saturating_add(HASH_GROUP_WIDTH as u64)
 }
 
-fn hashtable_bytes<T>(cap: usize) -> u64 {
+/// Bytes of a hash table of `T` whose capacity is `cap`.
+pub(super) fn hashtable_bytes<T>(cap: usize) -> u64 {
     hashtable_bytes_for_buckets::<T>(hashtable_buckets(cap))
 }
 
-fn hashtable_next_bytes<T>(cap: usize) -> u64 {
+/// Bytes of the table that one of capacity `cap` grows to.
+pub(super) fn hashtable_next_bytes<T>(cap: usize) -> u64 {
     let next_buckets = if cap == 0 {
         8
     } else {

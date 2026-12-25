@@ -691,6 +691,7 @@ fn imports_fetched_over_http() {
 #[test]
 fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
     use sparkles_core::Error;
+    use sparkles_core::outbound::RequestBudget;
     use std::io::{Read, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -699,13 +700,30 @@ fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Stop {
         Request,
+        RequestDeadline,
         Write,
         WriteDeadline,
+    }
+    // read a GET to the end of its headers
+    fn request(c: &mut std::net::TcpStream) {
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut buf).unwrap();
+            assert!(n > 0, "the request ended in its headers");
+            bytes.extend_from_slice(&buf[..n]);
+        }
     }
     let body = format!("<{EX}Cat> <{RDFS}subClassOf> <{EX}Animal> .\n");
     for headers in [false, true] {
         for refresh in [false, true] {
-            for stop in [Stop::Request, Stop::Write, Stop::WriteDeadline] {
+            for stop in [
+                Stop::Request,
+                Stop::RequestDeadline,
+                Stop::Write,
+                Stop::WriteDeadline,
+            ] {
                 let case = format!("headers={headers} refresh={refresh} {stop:?}");
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
@@ -715,10 +733,8 @@ fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
                 // the first connection stalls until its peer closes it, and the second
                 // gets the document
                 let server = std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
                     let (mut c, _) = listener.accept().unwrap();
-                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                    assert!(c.read(&mut buf).unwrap() > 0);
+                    request(&mut c);
                     if !headers {
                         write!(
                             c,
@@ -728,14 +744,13 @@ fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
                         .unwrap();
                     }
                     arrived.send(()).unwrap();
-                    let gone = match c.read(&mut buf) {
+                    let gone = match c.read(&mut [0u8; 64]) {
                         Ok(n) => n == 0,
                         Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
                     };
                     closed.send(gone).unwrap();
                     let (mut c, _) = listener.accept().unwrap();
-                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                    assert!(c.read(&mut buf).unwrap() > 0);
+                    request(&mut c);
                     write!(
                         c,
                         "HTTP/1.1 200 OK\r\nContent-Type: application/n-triples\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -771,23 +786,38 @@ fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
                 };
                 let flag = Arc::new(AtomicBool::new(false));
                 let mut o = plain.clone();
+                let deadline = Some(Instant::now() + Duration::from_secs(1));
                 match stop {
                     Stop::Request => o.cancel = Some(flag.clone()),
+                    Stop::RequestDeadline => o.deadline = deadline,
                     Stop::Write => o.write.cancel = Some(flag.clone()),
-                    Stop::WriteDeadline => {
-                        o.write.deadline = Some(Instant::now() + Duration::from_millis(700));
-                    }
+                    Stop::WriteDeadline => o.write.deadline = deadline,
                 }
                 let (done, result) = channel();
+                let (load, loading) = channel::<Arc<RequestBudget>>();
                 std::thread::scope(|scope| {
                     let (s, inputs, names, o) = (&s, &inputs, &names, &o);
                     scope.spawn(move || {
-                        done.send(fetch_imports(s, inputs, names, o)).unwrap();
+                        // `fetch_imports`, with the budget that counts the bytes it reads
+                        let fetched = sparkles_reasoner::inputs::fetch_imports_classified(
+                            s,
+                            inputs,
+                            names.iter(),
+                            o,
+                            |_, update, opts| {
+                                let _ = load.send(opts.outbound_budget.clone().unwrap());
+                                sparkles_core::sparql::update::load_import(s, update, opts, None)
+                                    .map(|_| ())
+                            },
+                        );
+                        done.send(fetched.map(|(fetched, _)| fetched)).unwrap();
                     });
                     stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-                    if !headers {
-                        // let the client read into the body
-                        std::thread::sleep(Duration::from_millis(50));
+                    let budget = loading.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !headers && budget.bytes() == 0 {
+                        assert!(Instant::now() < until, "{case}: no body byte was read");
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     flag.store(true, Ordering::Release);
                     let e = result
@@ -797,8 +827,10 @@ fn a_stalled_import_ends_with_the_controls_of_the_request_and_its_write() {
                     let e = e.downcast_ref::<Error>();
                     assert!(
                         match stop {
-                            Stop::WriteDeadline => matches!(e, Some(Error::Timeout)),
-                            _ => matches!(e, Some(Error::Cancelled)),
+                            Stop::RequestDeadline | Stop::WriteDeadline => {
+                                matches!(e, Some(Error::Timeout))
+                            }
+                            Stop::Request | Stop::Write => matches!(e, Some(Error::Cancelled)),
                         },
                         "{case}: {e:?}"
                     );

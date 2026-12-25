@@ -1605,8 +1605,8 @@ bindings.
 The unit tests in `svcread.rs` count the reads of a scripted response to show that a
 solution leaves before the next read. They compare the solutions with an eager run at read
 sizes from one byte, and cover truncation, misplaced members and undeclared variables.
-`tests/integration/cursor_service.rs` takes two batches while the endpoint still holds the
-end of the bindings and the head back, under both policies.
+`tests/integration/cursor_service.rs` takes one batch under the strict policy and two under
+the permissive one while the endpoint still holds the end of the bindings and the head back.
 
 The second part of item 829 gives three of the refused kinds resumable readers that hold
 one page of their answer between pulls. They serve explicit streaming, and automatic

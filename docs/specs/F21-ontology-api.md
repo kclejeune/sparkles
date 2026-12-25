@@ -1142,8 +1142,9 @@ The import fetch of a reasoning run (`imports: fetch`) follows the same rule for
 fetch and for a refresh. It observes the cancellation and deadline of the request and those
 of its write, and reports a stopped transfer as a cancellation or a timeout and not as a
 warning about the document. A test in `crates/sparkles-reasoner/tests/integration/inputs.rs`
-stalls the headers and the body under each control. It checks that the connection closes,
-the dataset is unchanged and the next fetch succeeds.
+stalls the headers and the body under the cancellation flag and the deadline of the request
+and of its write. It checks that the connection closes, the dataset is unchanged and the
+next fetch succeeds.
 
 A document that cannot be retrieved, because its location is not an http or https URL,
 its server answers an error, its connection fails or its own request times out, or

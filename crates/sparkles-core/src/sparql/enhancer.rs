@@ -1230,8 +1230,8 @@ type Fetched<'c> = Result<(Rows, Charge<'c>)>;
 ///
 /// The first failure that ends the query ([`ends_query`]) interrupts the other requests
 /// of the wave, so a stalled response does not hold back an error that is already known.
-/// The answers then stop at the first input the failure left without one, where that
-/// failure stands.
+/// `fetch_all` then fails as a whole with that error, so that no answer of the wave leads
+/// to another request.
 fn fetch_all<'c>(
     ctx: &'c Ctx,
     url: &NamedNode,
@@ -1292,20 +1292,13 @@ fn fetch_all<'c>(
     let Some(at) = answers.iter().position(|(_, _, first)| *first) else {
         return Ok(answers.into_iter().map(|(answer, _, _)| answer).collect());
     };
-    let spent_share = answers[at].1;
-    let cause = std::mem::replace(&mut answers[at].0, Err(Error::Cancelled))
-        .err()
-        .unwrap_or(Error::Cancelled);
-    if spent_share {
-        return Err(cause);
+    let (answer, spent_share, _) = answers.swap_remove(at);
+    let cause = answer.err().unwrap_or(Error::Timeout);
+    if !spent_share && !ends_query(&cause, true) {
+        // the query's own end cut the request short
+        ctx.check()?;
     }
-    let mut out: Vec<Fetched<'c>> = answers
-        .into_iter()
-        .map(|(answer, _, _)| answer)
-        .take_while(|answer| !answer.as_ref().is_err_and(|e| ends_query(e, silent)))
-        .collect();
-    out.push(Err(cause));
-    Ok(out)
+    Err(cause)
 }
 
 /// Whether a failed request fails the query: always without SILENT, and with it when the

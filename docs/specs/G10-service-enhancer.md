@@ -544,7 +544,8 @@ cross-dataset SERVICE.
   closes its connection, frees its slot and gives its unspent time back to the budget.
 - The first request of a wave that fails the query interrupts the others, so a stalled
   response does not delay an error that is already known. The query ends with that first
-  error. A failure that SILENT suppresses interrupts nothing.
+  error, before any input of a cut-off bulk answer in the wave is sent again. A failure
+  that SILENT suppresses interrupts nothing.
 - A request that the query's deadline or cancellation cuts short fails the query with that
   error under SILENT too. It never becomes an empty solution.
 - The time to live changes the behaviour of the memory tier, whose entries used to live
@@ -562,7 +563,7 @@ cross-dataset SERVICE.
 - Clones and backups carry neither the directory nor `service-cache.json`, so a clone
   starts with an empty cache and the default setting.
 
-**Tests.** `crates/sparkles-core/tests/integration/service_enhancer.rs` adds thirty-nine tests against the
+**Tests.** `crates/sparkles-core/tests/integration/service_enhancer.rs` adds forty tests against the
 in-process endpoint. They cover slices answered inside an entry and sent past it, an
 endpoint that caps its responses without saying so, a LIMIT pushed into a plain SERVICE
 in both execution modes with request-count assertions, `se:cacheLs` and `se:cacheRm` across two scopes with and
@@ -576,11 +577,12 @@ across two callers, a wave out of time under SILENT, removal in an update, a rem
 an EXISTS refused when the query is planned, a guarded view whose exemptions change,
 a disk tier read back after the store is opened again, empty LATERAL groups that release
 their plan leases, a truncated bulk response that falls back to individual retries, and
-a stalled response tail that does not block a non-SILENT limited fill. Four of them use an
+a stalled response tail that does not block a non-SILENT limited fill. Five of them use an
 endpoint that stalls before its headers or inside its body. They run one request at a time,
 bulk requests and parallel waves in both execution modes, and check that cancellation, the
 deadline, the outbound timeout and a failed request of the same wave each end every stalled
-request, close its connection and return its time.
+request, close its connection and return its time. One of them checks that a failed request
+stops the retries of an earlier bulk answer.
 `crates/sparkles-core/tests/caller_allocations/service_cache_alloc.rs` counts the reading thread's
 allocations to show that a disk entry is refused before it is decoded. Unit tests in `svccache.rs`, `svcdisk.rs`, `store/service_cache.rs`,
 `outbound.rs`, `enhancer.rs`, the server's `auth/api.rs` and the Fuseki converter cover

@@ -1391,7 +1391,7 @@ fn parallel_requests_stop_when_cancelled() {
     assert!(took < delay / 2, "{took:?}");
 }
 
-/// Where a [`Stalling`] endpoint stops in its responses.
+/// Where a stalled response stops.
 #[derive(Clone, Copy, Debug)]
 enum Stall {
     /// before the status line
@@ -1400,75 +1400,165 @@ enum Stall {
     Body,
 }
 
-/// An endpoint whose responses stall until their client closes the connection. The first
-/// `held` requests are reported once all of them have arrived, and the one that arrived at
-/// place `fails`, if any, is then answered with an error.
+/// What a [`Stalling`] endpoint does with one request.
+#[derive(Clone, Copy)]
+enum Reply {
+    /// stall until the client closes the connection
+    Stall(Stall),
+    /// answer with no solutions, and so without the end marker of a bulk request
+    NoRows,
+    /// answer with an error, once the client has read this many [`Reply::NoRows`]
+    Fail { after: usize },
+}
+
+/// The counters that the threads of a [`Stalling`] endpoint share.
+#[derive(Default)]
+struct StallState {
+    stop: AtomicBool,
+    requests: AtomicUsize,
+    /// requests read whole
+    ready: AtomicUsize,
+    /// answers without solutions that the client has read to their end
+    answered: AtomicUsize,
+}
+
+impl StallState {
+    /// Read more of a connection: the bytes read, zero once the client has closed it, or
+    /// `None` when the endpoint shuts down or `until` passes first.
+    fn read(&self, c: &mut TcpStream, buf: &mut [u8], until: Instant) -> Option<usize> {
+        use std::io::ErrorKind;
+        while !self.stop.load(Ordering::SeqCst) && Instant::now() < until {
+            match c.read(buf) {
+                Ok(n) => return Some(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Some(0),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether the client closes the connection in time.
+    fn closed(&self, c: &mut TcpStream, until: Instant) -> bool {
+        let mut buf = [0u8; 1024];
+        loop {
+            match self.read(c, &mut buf, until) {
+                Some(0) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    }
+
+    /// The whole request of a connection, or `None` when it does not arrive in time.
+    fn request(&self, c: &mut TcpStream, until: Instant) -> Option<String> {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.read(c, &mut buf, until)? {
+                0 => return None,
+                n => bytes.extend_from_slice(&buf[..n]),
+            }
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + len {
+                return Some(String::from_utf8_lossy(&bytes[end + 4..]).into_owned());
+            }
+        }
+    }
+}
+
+/// An endpoint that stalls, fails or answers as `reply` says for each request, which it
+/// gets with the place at which the request arrived. Dropping the endpoint ends and joins
+/// its threads.
 struct Stalling {
     port: u16,
-    /// one message once all `held` requests have arrived
+    /// one message once `held` requests have arrived
     arrived: std::sync::mpsc::Receiver<()>,
     /// whether each stalled connection was closed by its client
     closed: std::sync::mpsc::Receiver<bool>,
-    requests: Arc<AtomicUsize>,
+    state: Arc<StallState>,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Stalling {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        // ends the wait for the next connection
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let joined = self.listener.take().map(|l| l.join());
+        if !std::thread::panicking() {
+            assert!(matches!(joined, Some(Ok(()))), "the endpoint panicked");
+        }
+    }
 }
 
 impl Stalling {
+    /// An endpoint that stalls every request but the one that arrives at place `fails`.
     fn start(stall: Stall, held: usize, fails: Option<usize>) -> Stalling {
+        Self::serve(held, move |place, _| {
+            if fails == Some(place) {
+                Reply::Fail { after: 0 }
+            } else {
+                Reply::Stall(stall)
+            }
+        })
+    }
+
+    fn serve(
+        held: usize,
+        reply: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+    ) -> Stalling {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let ready = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(StallState::default());
         let (all, arrived) = std::sync::mpsc::channel();
         let (gone, closed) = std::sync::mpsc::channel();
-        let seen = requests.clone();
-        std::thread::spawn(move || {
+        let shared = state.clone();
+        let reply = Arc::new(reply);
+        let listener = std::thread::spawn(move || {
+            let mut workers = Vec::new();
             for c in l.incoming() {
-                let Ok(mut c) = c else { continue };
-                let place = seen.fetch_add(1, Ordering::SeqCst);
-                let (ready, all, gone) = (ready.clone(), all.clone(), gone.clone());
-                std::thread::spawn(move || {
-                    let _ = c.set_read_timeout(Some(Duration::from_secs(20)));
-                    let mut buf = [0u8; 8192];
-                    if !matches!(c.read(&mut buf), Ok(n) if n > 0) {
-                        return;
-                    }
-                    if let Stall::Body = stall
-                        && fails != Some(place)
-                    {
-                        let _ = c.write_all(
-                            b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/sparql-results+json\r\n\r\n{\"results\":{\"bindings\":[{\"p\":{\"type\":",
-                        );
-                    }
-                    if ready.fetch_add(1, Ordering::SeqCst) + 1 == held {
-                        let _ = all.send(());
-                    }
-                    if fails == Some(place) {
-                        while ready.load(Ordering::SeqCst) < held {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        let _ = c.write_all(
-                            b"HTTP/1.1 500 X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                        );
-                    }
-                    // the rest of the request, then the end of the connection
-                    let ended = loop {
-                        match c.read(&mut buf) {
-                            Ok(0) => break true,
-                            Ok(_) => {}
-                            Err(e) => break e.kind() == std::io::ErrorKind::ConnectionReset,
+                if shared.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(c) = c else { continue };
+                let place = shared.requests.fetch_add(1, Ordering::SeqCst);
+                let (state, reply) = (shared.clone(), reply.clone());
+                let (all, gone) = (all.clone(), gone.clone());
+                workers.push(std::thread::spawn(move || {
+                    let arrived = || {
+                        if state.ready.fetch_add(1, Ordering::SeqCst) + 1 == held {
+                            let _ = all.send(());
                         }
                     };
-                    if fails != Some(place) {
-                        let _ = gone.send(ended);
+                    if let Some(closed) = serve_stalling(c, place, held, &state, &*reply, &arrived)
+                    {
+                        let _ = gone.send(closed);
                     }
-                });
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         Stalling {
             port,
             arrived,
             closed,
-            requests,
+            state,
+            listener: Some(listener),
         }
     }
 
@@ -1490,11 +1580,67 @@ impl Stalling {
                 "{case}: a stalled connection stayed open"
             );
         }
-        assert_eq!(self.requests.load(Ordering::SeqCst), requests, "{case}");
+        let sent = self.state.requests.load(Ordering::SeqCst);
+        assert_eq!(sent, requests, "{case}");
     }
 }
 
-/// The number of rows of a run, eager or by a cursor.
+/// Serve one connection of a [`Stalling`] endpoint. For a stalled response, whether the
+/// client closed the connection.
+fn serve_stalling(
+    mut c: TcpStream,
+    place: usize,
+    held: usize,
+    state: &StallState,
+    reply: &(dyn Fn(usize, &str) -> Reply + Send + Sync),
+    arrived: &dyn Fn(),
+) -> Option<bool> {
+    let until = Instant::now() + Duration::from_secs(20);
+    c.set_read_timeout(Some(Duration::from_millis(10))).ok()?;
+    let request = state.request(&mut c, until)?;
+    match reply(place, &request) {
+        Reply::Stall(stall) => {
+            if let Stall::Body = stall {
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/sparql-results+json\r\n\r\n{\"results\":{\"bindings\":[{\"p\":{\"type\":",
+                );
+            }
+            arrived();
+            Some(state.closed(&mut c, until))
+        }
+        Reply::NoRows => {
+            arrived();
+            let body = r#"{"head":{"vars":["d","p"]},"results":{"bindings":[]}}"#;
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/sparql-results+json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if state.closed(&mut c, until) {
+                state.answered.fetch_add(1, Ordering::SeqCst);
+            }
+            None
+        }
+        Reply::Fail { after } => {
+            arrived();
+            while state.ready.load(Ordering::SeqCst) < held
+                || state.answered.load(Ordering::SeqCst) < after
+            {
+                if state.stop.load(Ordering::SeqCst) || Instant::now() >= until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ =
+                c.write_all(b"HTTP/1.1 500 X\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+            state.closed(&mut c, until);
+            None
+        }
+    }
+}
+
+/// The number of rows of a run, eager or by a cursor. The cursor's batches hold every
+/// department, since a loop sends the requests that one batch of its input fills.
 fn count_rows(
     data: &Store,
     q: &str,
@@ -1506,7 +1652,7 @@ fn count_rows(
         return run(data, q, o).map(|rows| rows.len());
     }
     let options = CursorOptions {
-        batch_rows: 1,
+        batch_rows: 64,
         fallback: FallbackPolicy::RejectMaterialization,
         ..Default::default()
     };
@@ -1662,6 +1808,49 @@ fn a_failed_request_interrupts_the_stalled_ones_of_its_wave() {
                 );
             }
         }
+    }
+}
+
+/// A wave with a failed request ends the query before the inputs of an earlier bulk
+/// answer without its end marker are sent again one at a time. Those requests would stall
+/// here and hide the error that is already known.
+#[test]
+fn a_failed_wave_sends_no_retries_of_an_earlier_bulk_answer() {
+    let data = store(&departments(4));
+    for cursor in [false, true] {
+        let marker = sparkles_core::sparql::enhancer::END_MARKER.to_string();
+        let ep = Stalling::serve(2, move |_, request| {
+            if !request.contains(&marker) {
+                // the request of one input alone
+                Reply::Stall(Stall::Headers)
+            } else if request.contains("dept1") {
+                Reply::NoRows
+            } else {
+                Reply::Fail { after: 1 }
+            }
+        });
+        let (o, budget) = stall_opts(Duration::from_secs(3));
+        let q = format!(
+            "SELECT ?d ?p {{ VALUES ?d {{ <urn:dept1> <urn:dept2> <urn:dept3> <urn:dept4> }} \
+             SERVICE <loop:parallel+2:bulk+2:http://127.0.0.1:{}/sparql> {{ ?d <urn:hasEmployee> ?p }} }}",
+            ep.port
+        );
+        let r = count_rows(&data, &q, &o, cursor);
+        assert!(
+            matches!(&r, Err(Error::Service(m)) if m.contains("returned 500")),
+            "cursor={cursor}: {r:?}"
+        );
+        assert_eq!(
+            ep.state.answered.load(Ordering::SeqCst),
+            1,
+            "cursor={cursor}: the answer without a marker was read"
+        );
+        ep.assert_closed(0, 2, &format!("cursor={cursor}"));
+        assert_eq!(
+            budget.remaining_time() + budget.time(),
+            o.outbound.request_timeout,
+            "cursor={cursor}"
+        );
     }
 }
 
