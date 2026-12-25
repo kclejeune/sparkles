@@ -25,6 +25,7 @@ use crate::neigh::{self, FetchOutcome, Neigh, SnapPlan};
 use crate::semact::{ActCtx, Registry};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::sparql::output::{OutputBudget, OutputReservation};
 use sparkles_core::store::Snapshot;
@@ -170,122 +171,100 @@ struct CachedNeigh {
 
 static NEXT_NEIGH_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Intrusive stack-frame node recording one borrowed `Arc<CachedNeigh>` on the current
-/// thread. Never moved once linked into `LOCAL_PIN_HEAD`, immutable after creation, and
-/// unlinked via `with_local_pin`'s drop guard before the stack frame exits.
-struct LocalPinNode {
-    cache_id: u64,
-    prev: *const LocalPinNode,
-}
-
 thread_local! {
-    /// Head of the current thread's intrusive stack of active `LocalPinNode`s
-    /// (zero heap allocations, exact per-`cache_id` identity at arbitrary nesting depth).
-    static LOCAL_PIN_HEAD: Cell<*const LocalPinNode> = const { Cell::new(std::ptr::null()) };
+    /// The id of the cache behind each `Arc<CachedNeigh>` that the current thread has
+    /// borrowed, innermost last. A nested borrow of the same cache repeats its id.
+    static LOCAL_PINS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-fn pin_list_contains(mut head: *const LocalPinNode, cache_id: u64) -> bool {
-    while !head.is_null() {
-        // SAFETY: Every `LocalPinNode` reachable from `LOCAL_PIN_HEAD` (or from a live
-        // `WaitNode::pin_head` while `WAIT_GRAPH` is locked) lives on an active stack
-        // frame and is immutable until after its drop guard unlinks it.
-        let node = unsafe { &*head };
-        if node.cache_id == cache_id {
-            return true;
+/// The distinct caches a thread holds pins on.
+type PinSet = SmallVec<[u64; 4]>;
+
+/// Copies the current thread's pins, each cache once.
+fn local_pins() -> PinSet {
+    LOCAL_PINS.with_borrow(|pins| {
+        let mut distinct = PinSet::new();
+        for id in pins {
+            if !distinct.contains(id) {
+                distinct.push(*id);
+            }
         }
-        head = node.prev;
-    }
-    false
+        distinct
+    })
 }
 
 #[cfg(test)]
 fn has_local_pin(cache_id: u64) -> bool {
-    pin_list_contains(LOCAL_PIN_HEAD.with(Cell::get), cache_id)
+    local_pins().contains(&cache_id)
 }
 
 #[cfg(test)]
 fn local_pin_depth() -> usize {
-    let mut head = LOCAL_PIN_HEAD.with(Cell::get);
-    let mut depth = 0usize;
-    while !head.is_null() {
-        // SAFETY: `LOCAL_PIN_HEAD` only points to live stack-allocated `LocalPinNode`s.
-        let node = unsafe { &*head };
-        depth += 1;
-        head = node.prev;
-    }
-    depth
+    LOCAL_PINS.with_borrow(Vec::len)
 }
 
-/// Run `f` with `cache_id` linked onto the current thread's stack-allocated pin list.
-/// Guarantees zero heap allocation, no moves after linking, and panic-safe unlinking
-/// before the stack node goes out of scope.
+/// Run `f` with `cache_id` on the current thread's pin stack, and take it off when `f`
+/// returns or unwinds. The stack keeps its buffer, so only a thread's deepest nesting
+/// allocates.
 fn with_local_pin<R>(cache_id: u64, f: impl FnOnce() -> R) -> R {
-    struct UnlinkGuard {
-        prev: *const LocalPinNode,
-    }
-    impl Drop for UnlinkGuard {
+    struct Unpin;
+    impl Drop for Unpin {
         fn drop(&mut self) {
-            LOCAL_PIN_HEAD.with(|head| head.set(self.prev));
+            LOCAL_PINS.with_borrow_mut(Vec::pop);
         }
     }
-    let prev = LOCAL_PIN_HEAD.with(Cell::get);
-    let node = LocalPinNode { cache_id, prev };
-    let node_ptr: *const LocalPinNode = &node;
-    LOCAL_PIN_HEAD.with(|head| head.set(node_ptr));
-    // Declared AFTER `node` so `_unlink` always restores `LOCAL_PIN_HEAD` before `node` drops.
-    let _unlink = UnlinkGuard { prev };
+    LOCAL_PINS.with_borrow_mut(|pins| pins.push(cache_id));
+    let _unpin = Unpin;
     f()
 }
 
-/// Stack-allocated node representing one thread blocked in `wait_for_reader_release`
-/// waiting for `waiting_for` while holding the `LocalPinNode` chain rooted at `pin_head`.
-/// Linked into `WAIT_GRAPH` only on the cold memory-pressure wait path and unlinked before
-/// the stack frame exits.
-struct WaitNode {
+/// One thread blocked in `wait_for_reader_release`, waiting for `waiting_for` while it
+/// holds `pins`. The pins are a copy, which stays exact because the thread neither takes
+/// nor releases a pin while it waits.
+struct WaitEntry {
+    id: u64,
     waiting_for: u64,
-    /// Pointer to the target cache's `ReaderDrain::reclaim_gen` atomic. Valid for the
-    /// entire duration this `WaitNode` is linked in `WAIT_GRAPH`, because the waiting
-    /// thread keeps `self.drain: Arc<ReaderDrain>` live across `wait_for_reader_release`.
-    target_gen: *const AtomicU64,
+    /// The target cache's drain, whose generation tells whether the wait is over.
+    drain: Arc<ReaderDrain>,
     /// Target cache's `reclaim_gen` snapshot when this wait started.
     observed_gen: u64,
-    pin_head: *const LocalPinNode,
-    next: Cell<*const WaitNode>,
-    visit_epoch: Cell<u64>,
-    bfs_next: Cell<*const WaitNode>,
-    bfs_parent: Cell<*const WaitNode>,
+    pins: PinSet,
 }
 
-impl WaitNode {
+impl WaitEntry {
     /// Returns `true` when the target cache has already advanced its reclamation
     /// generation since this wait started, meaning this waiter is already satisfied
-    /// (merely awaiting wakeup and unlink) and its stale edge cannot block a cycle.
+    /// (merely awaiting wakeup and removal) and its stale edge cannot block a cycle.
     #[inline]
     fn is_satisfied(&self) -> bool {
-        // SAFETY: `self.target_gen` points to `ReaderDrain::reclaim_gen` inside the
-        // waiting thread's live `Arc<ReaderDrain>`, which outlives `WaitNode`'s presence
-        // in `WAIT_GRAPH`.
-        unsafe { (*self.target_gen).load(Ordering::Acquire) != self.observed_gen }
+        self.drain.generation() != self.observed_gen
     }
 }
 
-/// Process-global intrusive wait-for graph protected by `WAIT_GRAPH` mutex (touched only
-/// on the cold memory-pressure wait path, zero heap allocation). Detects both same-cache
-/// self-cycles and arbitrary N-thread cross-cache wait cycles.
+/// Process-global wait-for graph protected by the `WAIT_GRAPH` mutex, touched only on the
+/// cold memory-pressure wait path. Detects both same-cache self-cycles and arbitrary
+/// N-thread cross-cache wait cycles.
 struct WaitGraph {
-    head: *const WaitNode,
-    epoch: u64,
+    /// The blocked threads, in the order they started to wait.
+    entries: Vec<WaitEntry>,
+    next_id: u64,
 }
 
-// SAFETY: `WaitGraph` is only ever accessed while holding `WAIT_GRAPH`, and every
-// `WaitNode` plus its thread's immutable `LocalPinNode` chain and target `ReaderDrain`
-// remain live until the owner removes the node under `WAIT_GRAPH`.
-unsafe impl Send for WaitGraph {}
-
 static WAIT_GRAPH: Mutex<WaitGraph> = Mutex::new(WaitGraph {
-    head: std::ptr::null(),
-    epoch: 0,
+    entries: Vec::new(),
+    next_id: 0,
 });
+
+/// Removes a registered wait when the waiting thread returns or unwinds.
+struct WaitRegistration(u64);
+
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        let entry = WAIT_GRAPH.lock().remove(self.0);
+        // The graph is unlocked before the entry releases its drain.
+        drop(entry);
+    }
+}
 
 #[cfg(test)]
 type AfterHopHook = (
@@ -299,104 +278,84 @@ type AfterHopHook = (
 static AFTER_HOP_HOOK: Mutex<Option<AfterHopHook>> = Mutex::new(None);
 
 impl WaitGraph {
-    fn unlink(&mut self, target: *const WaitNode) {
-        if std::ptr::eq(self.head, target) {
-            // SAFETY: `target` is live on the caller's stack while `WAIT_GRAPH` is locked.
-            self.head = unsafe { (*target).next.get() };
-            return;
+    /// Adds a wait for the cache `waiting_for` by a thread that holds `pins`, and returns
+    /// its id for [`Self::remove`], or `None` when the wait would close a cycle.
+    fn register(
+        &mut self,
+        waiting_for: u64,
+        drain: &Arc<ReaderDrain>,
+        observed_gen: u64,
+        pins: PinSet,
+    ) -> Option<u64> {
+        if self.would_deadlock(waiting_for, &pins) {
+            return None;
         }
-        let mut cur = self.head;
-        while !cur.is_null() {
-            // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
-            let next = unsafe { (*cur).next.get() };
-            if std::ptr::eq(next, target) {
-                // SAFETY: `target` and `cur` are both live linked `WaitNode`s while `WAIT_GRAPH` is locked.
-                let after = unsafe { (*target).next.get() };
-                // SAFETY: `cur` is a live linked `WaitNode` under `WAIT_GRAPH` and `next` is a `Cell`.
-                unsafe { (*cur).next.set(after) };
-                return;
-            }
-            cur = next;
-        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.push(WaitEntry {
+            id,
+            waiting_for,
+            drain: Arc::clone(drain),
+            observed_gen,
+            pins,
+        });
+        Some(id)
+    }
+
+    fn remove(&mut self, id: u64) -> Option<WaitEntry> {
+        let at = self.entries.iter().position(|entry| entry.id == id)?;
+        Some(self.entries.remove(at))
     }
 
     /// Would adding a wait edge from a thread holding `caller_pins` to `target_cache`
     /// form a directed wait-for cycle with currently blocked threads?
-    fn would_deadlock(&mut self, target_cache: u64, caller_pins: *const LocalPinNode) -> bool {
-        if pin_list_contains(caller_pins, target_cache) {
+    fn would_deadlock(&self, target_cache: u64, caller_pins: &[u64]) -> bool {
+        if caller_pins.contains(&target_cache) {
             return true;
         }
-        if caller_pins.is_null() {
+        if caller_pins.is_empty() {
             // A thread holding no pins cannot close any cycle in the wait-for graph.
             return false;
         }
-        // Each restart occurs only when a linked `WaitNode` transitions monotonically from
+        // Each restart occurs only when an entry transitions monotonically from
         // unsatisfied to satisfied while `WAIT_GRAPH` is locked, so restarts are strictly
-        // bounded by the finite number of currently linked wait nodes.
+        // bounded by the finite number of current entries.
         'search: loop {
-            self.epoch = self.epoch.wrapping_add(1);
-            if self.epoch == 0 {
-                self.epoch = 1;
-            }
-            let epoch = self.epoch;
-            let mut stack_head: *const WaitNode = std::ptr::null();
+            let mut visited: SmallVec<[bool; 16]> = SmallVec::from_elem(false, self.entries.len());
+            // The entry that led to each visited entry, `None` where the search started.
+            let mut parent: SmallVec<[Option<usize>; 16]> =
+                SmallVec::from_elem(None, self.entries.len());
+            let mut stack: SmallVec<[usize; 16]> = SmallVec::new();
 
-            let mut cur = self.head;
-            while !cur.is_null() {
-                // SAFETY: Every linked `WaitNode` and its `pin_head` are live under `WAIT_GRAPH`.
-                let node = unsafe { &*cur };
-                if !node.is_satisfied() && pin_list_contains(node.pin_head, target_cache) {
-                    node.visit_epoch.set(epoch);
-                    node.bfs_parent.set(std::ptr::null());
-                    node.bfs_next.set(stack_head);
-                    stack_head = cur;
+            for (at, entry) in self.entries.iter().enumerate().rev() {
+                if !entry.is_satisfied() && entry.pins.contains(&target_cache) {
+                    visited[at] = true;
+                    stack.push(at);
                 }
-                cur = node.next.get();
             }
 
-            while !stack_head.is_null() {
-                let popped_ptr = stack_head;
-                // SAFETY: `popped_ptr` is a live `WaitNode` protected by `WAIT_GRAPH`.
-                let popped = unsafe { &*popped_ptr };
-                stack_head = popped.bfs_next.get();
-                if popped.is_satisfied() {
+            while let Some(popped) = stack.pop() {
+                if self.entries[popped].is_satisfied() {
                     continue;
                 }
-                let next_cache = popped.waiting_for;
-                if pin_list_contains(caller_pins, next_cache) {
-                    // Revalidate every `WaitNode` along the discovered cycle path before
+                let next_cache = self.entries[popped].waiting_for;
+                if caller_pins.contains(&next_cache) {
+                    // Revalidate every entry along the discovered cycle path before
                     // rejecting so a concurrent credit release on an intermediate hop
                     // cannot cause a false deadlock refusal.
-                    let mut path_live = true;
-                    let mut back = popped_ptr;
-                    while !back.is_null() {
-                        // SAFETY: Every node on the `bfs_parent` chain is live under `WAIT_GRAPH`.
-                        let step = unsafe { &*back };
-                        if step.is_satisfied() {
-                            path_live = false;
-                            break;
-                        }
-                        back = step.bfs_parent.get();
-                    }
+                    let path_live = std::iter::successors(Some(popped), |&at| parent[at])
+                        .all(|at| !self.entries[at].is_satisfied());
                     if path_live {
                         return true;
                     }
                     continue 'search;
                 }
-                let mut scan = self.head;
-                while !scan.is_null() {
-                    // SAFETY: Every linked `WaitNode` in `self.head` is live while `WAIT_GRAPH` is locked.
-                    let candidate = unsafe { &*scan };
-                    if candidate.visit_epoch.get() != epoch
-                        && !candidate.is_satisfied()
-                        && pin_list_contains(candidate.pin_head, next_cache)
-                    {
-                        candidate.visit_epoch.set(epoch);
-                        candidate.bfs_parent.set(popped_ptr);
-                        candidate.bfs_next.set(stack_head);
-                        stack_head = scan;
+                for (at, entry) in self.entries.iter().enumerate().rev() {
+                    if !visited[at] && !entry.is_satisfied() && entry.pins.contains(&next_cache) {
+                        visited[at] = true;
+                        parent[at] = Some(popped);
+                        stack.push(at);
                     }
-                    scan = candidate.next.get();
                 }
                 #[cfg(test)]
                 {
@@ -422,30 +381,16 @@ impl WaitGraph {
 
     #[cfg(test)]
     fn contains_cache(&self, cache_id: u64) -> bool {
-        let mut cur = self.head;
-        while !cur.is_null() {
-            // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
-            let node = unsafe { &*cur };
-            if node.waiting_for == cache_id || pin_list_contains(node.pin_head, cache_id) {
-                return true;
-            }
-            cur = node.next.get();
-        }
-        false
+        self.entries
+            .iter()
+            .any(|entry| entry.waiting_for == cache_id || entry.pins.contains(&cache_id))
     }
 
     #[cfg(test)]
     fn has_waiter_for(&self, waiting_for: u64) -> bool {
-        let mut cur = self.head;
-        while !cur.is_null() {
-            // SAFETY: Every linked `WaitNode` is live on its owner's stack under `WAIT_GRAPH`.
-            let node = unsafe { &*cur };
-            if node.waiting_for == waiting_for {
-                return true;
-            }
-            cur = node.next.get();
-        }
-        false
+        self.entries
+            .iter()
+            .any(|entry| entry.waiting_for == waiting_for)
     }
 }
 
@@ -1000,45 +945,19 @@ impl NeighCache {
                 return Ok(false);
             }
         }
-        let caller_pins = LOCAL_PIN_HEAD.with(Cell::get);
-        let wait_node = WaitNode {
-            waiting_for: self.id,
-            target_gen: &self.drain.reclaim_gen,
-            observed_gen: gen_before,
-            pin_head: caller_pins,
-            next: Cell::new(std::ptr::null()),
-            visit_epoch: Cell::new(0),
-            bfs_next: Cell::new(std::ptr::null()),
-            bfs_parent: Cell::new(std::ptr::null()),
+        let pins = local_pins();
+        let registered = WAIT_GRAPH
+            .lock()
+            .register(self.id, &self.drain, gen_before, pins);
+        let Some(wait) = registered else {
+            // Waiting on `self.id` with this thread's pins would form a self-cycle or
+            // cross-cache wait cycle with currently blocked threads. Recheck our own
+            // target drain predicate before refusing: an independent reader on `self` may
+            // have already released credit concurrently. Otherwise return immediately so
+            // this call unwinds and releases its pins.
+            return Ok(self.drain.generation() != gen_before);
         };
-        let wait_ptr: *const WaitNode = &wait_node;
-        {
-            let mut graph = WAIT_GRAPH.lock();
-            if graph.would_deadlock(self.id, caller_pins) {
-                drop(graph);
-                // Recheck our own target drain predicate before refusing: an independent
-                // reader on `self` may have already released credit concurrently.
-                if self.drain.generation() != gen_before {
-                    return Ok(true);
-                }
-                // Waiting on `self.id` while holding `caller_pins` would form a self-cycle
-                // or cross-cache wait cycle with currently blocked threads. Return
-                // immediately so this call unwinds and releases its pins.
-                return Ok(false);
-            }
-            wait_node.next.set(graph.head);
-            graph.head = wait_ptr;
-        }
-        struct WaitUnlinkGuard {
-            node: *const WaitNode,
-        }
-        impl Drop for WaitUnlinkGuard {
-            fn drop(&mut self) {
-                WAIT_GRAPH.lock().unlink(self.node);
-            }
-        }
-        // Declared AFTER `wait_node` so it always unlinks before `wait_node` leaves the stack.
-        let _unlink = WaitUnlinkGuard { node: wait_ptr };
+        let _registration = WaitRegistration(wait);
 
         loop {
             limits.check()?;
@@ -2529,6 +2448,103 @@ mod tests {
         )])
         .unwrap();
         s.snapshot()
+    }
+
+    #[test]
+    fn local_pins_nest_repeat_and_unwind() {
+        let (a, b) = (u64::MAX, u64::MAX - 1);
+        with_local_pin(a, || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_local_pin(b, || {
+                    with_local_pin(a, || {
+                        assert_eq!(local_pin_depth(), 3);
+                        assert_eq!(local_pins().as_slice(), [a, b]);
+                        panic!("pinned evaluation");
+                    });
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(local_pin_depth(), 1);
+            // The outer pin of `a` outlives the nested one.
+            assert!(has_local_pin(a));
+            assert!(!has_local_pin(b));
+            // Another thread has a stack of its own.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| assert_eq!(local_pin_depth(), 0))
+                    .join()
+                    .unwrap();
+            });
+        });
+        assert_eq!(local_pin_depth(), 0);
+    }
+
+    #[test]
+    fn wait_graph_refuses_cycles_and_skips_satisfied_and_removed_waits() {
+        let pins = |ids: &[u64]| PinSet::from_slice(ids);
+        let drain = || Arc::new(ReaderDrain::new());
+        // Ids that no cache of a test running beside this one has.
+        let [a, b, c, d] = [1, 2, 3, 4].map(|id| (1 << 40) + id);
+        let (drain_a, drain_b, drain_c) = (drain(), drain(), drain());
+        let mut graph = WaitGraph {
+            entries: Vec::new(),
+            next_id: 0,
+        };
+
+        // A thread that holds a pin on its own target would wait for itself.
+        assert_eq!(graph.register(a, &drain_a, 0, pins(&[b, a])), None);
+        assert!(graph.entries.is_empty());
+
+        // B's holder waits for C, and C's holder waits for A.
+        let b_to_c = graph.register(c, &drain_c, 0, pins(&[b])).unwrap();
+        let c_to_a = graph.register(a, &drain_a, 0, pins(&[d, c])).unwrap();
+        // A's holder closes the cycle by waiting for B, directly for C, or for D.
+        assert!(graph.would_deadlock(b, &[a]));
+        assert!(graph.would_deadlock(c, &[a]));
+        assert!(graph.would_deadlock(d, &[a]));
+        // A thread with no pins, or with unrelated ones, closes none.
+        assert!(!graph.would_deadlock(b, &[]));
+        assert!(!graph.would_deadlock(b, &[d + 1]));
+
+        // A release on the middle hop satisfies that wait and breaks the cycle.
+        drain_c.notify_reclaimed();
+        assert!(!graph.would_deadlock(b, &[a]));
+        assert!(graph.would_deadlock(c, &[a]));
+
+        // Removing the first wait leaves the ids of the later ones valid.
+        let b_to_a = graph.register(a, &drain_a, 0, pins(&[b])).unwrap();
+        assert!(graph.would_deadlock(b, &[a]));
+        assert_eq!(graph.remove(b_to_c).map(|entry| entry.id), Some(b_to_c));
+        assert!(graph.remove(b_to_c).is_none());
+        assert_eq!(graph.remove(b_to_a).map(|entry| entry.id), Some(b_to_a));
+        assert!(!graph.would_deadlock(b, &[a]));
+        assert!(graph.would_deadlock(c, &[a]));
+
+        // An entry owns its drain, so the graph can read it after the cache has gone.
+        let gone = Arc::downgrade(&drain_b);
+        let on_b = graph.register(b, &drain_b, 0, pins(&[])).unwrap();
+        drop(drain_b);
+        assert!(gone.upgrade().is_some());
+        assert!(!graph.entries.last().unwrap().is_satisfied());
+        drop(graph.remove(on_b));
+        assert!(gone.upgrade().is_none());
+        drop(graph.remove(c_to_a));
+        assert!(graph.entries.is_empty());
+    }
+
+    #[test]
+    fn a_wait_leaves_the_graph_when_the_waiting_thread_unwinds() {
+        let cache = NEXT_NEIGH_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+        let drain = Arc::new(ReaderDrain::new());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let wait = WAIT_GRAPH.lock().register(cache, &drain, 0, PinSet::new());
+            let _registration = WaitRegistration(wait.unwrap());
+            assert!(WAIT_GRAPH.lock().has_waiter_for(cache));
+            panic!("waiting thread");
+        }));
+        assert!(unwound.is_err());
+        assert!(!WAIT_GRAPH.lock().contains_cache(cache));
+        assert_eq!(Arc::strong_count(&drain), 1);
     }
 
     fn make_schema(body: &str) -> crate::CompiledSchema {
@@ -5818,9 +5834,9 @@ mod tests {
         // Round 10 P2: Thread B (holding pin on B) waits on Cache A (`B -> A`). An
         // independent third reader (Thread C) drops its distinct pinned entry on Cache A,
         // advancing A's reclamation generation and satisfying B's wait. While B's
-        // `WaitNode` is STILL linked in `WAIT_GRAPH` (paused at the post-wake hook before
+        // `WaitEntry` is STILL linked in `WAIT_GRAPH` (paused at the post-wake hook before
         // unlink), Thread A (holding pin on A) calls `B.term()`. Cycle detection must
-        // skip B's already-satisfied `WaitNode` instead of falsely refusing A, so A waits
+        // skip B's already-satisfied `WaitEntry` instead of falsely refusing A, so A waits
         // on B, B finishes and releases B's pin, and BOTH decodes succeed.
         const BOUND: Duration = Duration::from_secs(5);
         let mut ttl = String::new();
@@ -5999,7 +6015,7 @@ mod tests {
             }
 
             // Hold Thread B inside `wait_for_reader_release` AFTER Cache A's generation
-            // advances (via Thread C releasing `nodeC`) while Thread B's `WaitNode` is
+            // advances (via Thread C releasing `nodeC`) while Thread B's `WaitEntry` is
             // STILL linked in `WAIT_GRAPH`.
             let b_hook_released_cleanly = Arc::new(AtomicBool::new(false));
             env_a.neigh_cache.install_post_wake_hook(
@@ -6008,7 +6024,7 @@ mod tests {
                 Arc::clone(&b_hook_released_cleanly),
             );
 
-            // Step 1: let Thread B call `env_a.term(v)` and register `WaitNode(B -> A)`.
+            // Step 1: let Thread B call `env_a.term(v)` and register `WaitEntry(B -> A)`.
             let _ = go_b_tx.send(());
             drop(go_b_tx);
             let wait_deadline = std::time::Instant::now() + BOUND;
@@ -6028,7 +6044,7 @@ mod tests {
 
             // Step 2: release independent third reader Thread C so it drops `nodeC` on
             // Cache A, freeing ~1.7 KiB and advancing Cache A's generation -> waking B
-            // into the post-wake hook BEFORE B unlinks its `WaitNode`.
+            // into the post-wake hook BEFORE B unlinks its `WaitEntry`.
             let _ = release_c_tx.send(());
             drop(release_c_tx);
             let b_paused_with_stale_node = b_woken_rx.recv_timeout(BOUND).is_ok();
@@ -6041,14 +6057,14 @@ mod tests {
                 let _ = h_c.join();
                 panic!("thread B did not reach post-wake hook within {BOUND:?}");
             }
-            // Confirm B's already-satisfied `WaitNode(B -> A)` is still linked!
+            // Confirm B's already-satisfied `WaitEntry(B -> A)` is still linked!
             assert!(
                 WAIT_GRAPH.lock().has_waiter_for(env_a.neigh_cache.id()),
-                "thread B's WaitNode must still be linked while paused at post-wake hook"
+                "thread B's WaitEntry must still be linked while paused at post-wake hook"
             );
 
             // Step 3: release Thread A so it calls `env_b.term(v)` while B's stale
-            // `WaitNode(B -> A)` is linked. Thread A must skip B's satisfied edge and
+            // `WaitEntry(B -> A)` is linked. Thread A must skip B's satisfied edge and
             // enter `env_b.neigh_cache.wait_for_reader_release` instead of refusing!
             let _ = go_a_tx.send(());
             drop(go_a_tx);
@@ -6067,7 +6083,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             // Positive overlap proof BEFORE releasing B: both Thread B's stale `B -> A`
-            // WaitNode and Thread A's newly linked `A -> B` WaitNode must coexist in
+            // WaitEntry and Thread A's newly linked `A -> B` WaitEntry must coexist in
             // `WAIT_GRAPH` while B is still held at its post-wake hook.
             let overlap_confirmed = !a_refused_early
                 && !a_wait_poll_timed_out
@@ -6097,11 +6113,11 @@ mod tests {
             drop(drain_b);
             assert!(
                 !timed_out,
-                "stale-WaitNode fixture did not finish within {BOUND:?}"
+                "stale-WaitEntry fixture did not finish within {BOUND:?}"
             );
             assert!(
                 !a_refused_early,
-                "thread A should have waited on Cache B instead of refusing early on B's stale WaitNode: A={:?}",
+                "thread A should have waited on Cache B instead of refusing early on B's stale WaitEntry: A={:?}",
                 res_a.1
             );
             assert!(
@@ -6110,7 +6126,7 @@ mod tests {
             );
             assert!(
                 overlap_confirmed,
-                "thread A must enter Cache B wait while thread B's stale WaitNode(B -> A) is still linked"
+                "thread A must enter Cache B wait while thread B's stale WaitEntry(B -> A) is still linked"
             );
             assert!(
                 b_hook_released_cleanly.load(Ordering::Acquire),
@@ -6134,7 +6150,7 @@ mod tests {
         assert_eq!(depth_c, 0);
         assert!(
             term_a.expect("thread A must invoke B.term()").is_ok(),
-            "thread A's B.term() must succeed after skipping B's stale satisfied WaitNode"
+            "thread A's B.term() must succeed after skipping B's stale satisfied WaitEntry"
         );
         assert!(
             term_b.expect("thread B must invoke A.term()").is_ok(),
