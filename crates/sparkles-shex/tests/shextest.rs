@@ -664,7 +664,8 @@ fn resolve_imports(v: &mut Value, base: &str) {
 /// The ShExJ of a schema, catching the writer's panics.
 fn shexj_of(s: &Schema) -> Result<Value, Outcome> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.to_shexj())) {
-        Ok(v) => Ok(v),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(failed(format!("ShExJ writer: {e}"))),
         Err(p) => {
             let msg = p
                 .downcast_ref::<String>()

@@ -2,11 +2,11 @@
 //! `serde_json::Value` (string-or-object value expressions, `max: -1`, literals as
 //! objects and IRIs as strings, `shapes` with `id`s, 2.next `ShapeDecl` wrappers).
 
-use crate::ParseError;
 use crate::ast::*;
 use crate::check::check_facets;
+use crate::{ParseError, SchemaError};
 use oxiri::Iri;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 /// The JSON-LD context of ShExJ.
 pub const CONTEXT: &str = "http://www.w3.org/ns/shex.jsonld";
@@ -188,7 +188,18 @@ impl Rebase<'_> {
 /// Write ShExJ: the ShEx 2.1 form (`shapes` with `id`s), with a `ShapeDecl` wrapper
 /// only for a declaration that is a bare reference (a string cannot carry an `id`) or
 /// abstract. Lists that are empty and `Option`s that are `None` are left out.
-pub fn to_shexj(schema: &Schema) -> Value {
+///
+/// A numeric bound is a JSON number, which is a 64-bit integer or a double here. A bound
+/// of another value is an error.
+pub fn to_shexj(schema: &Schema) -> Result<Value, SchemaError> {
+    for (name, bound) in schema.numeric_bounds() {
+        if json_number(bound).is_none() {
+            return Err(SchemaError::new(format!(
+                "the {name} bound {} has no exact ShExJ number; write the schema as ShExC or ShExR",
+                bound.lexical()
+            )));
+        }
+    }
     let mut o = Map::new();
     o.insert("@context".into(), CONTEXT.into());
     o.insert("type".into(), "Schema".into());
@@ -200,7 +211,17 @@ pub fn to_shexj(schema: &Schema) -> Value {
         o.insert("start".into(), w_shape_expr(s));
     }
     put_list(&mut o, "shapes", &schema.shapes, w_shape_decl);
-    Value::Object(o)
+    Ok(Value::Object(o))
+}
+
+/// Whether the bounds of the ShExJ of `schema` read back as the same bounds. JSON numbers
+/// have no datatype, so a double such as `1.5e3` can read back as a decimal of its value,
+/// which compares differently with a node of more digits than a double holds.
+pub(crate) fn keeps_bounds(schema: &Schema) -> bool {
+    schema
+        .numeric_bounds()
+        .iter()
+        .all(|(_, bound)| json_number(bound).is_some_and(|n| read_number(&n).same_bound(bound)))
 }
 
 fn put_list<T>(o: &mut Map<String, Value>, key: &str, v: &[T], f: impl Fn(&T) -> Value) {
@@ -281,22 +302,29 @@ fn w_shape_expr(e: &ShapeExpr) -> Value {
     Value::Object(o)
 }
 
-/// A numeric facet bound as a JSON number (a string if it is not a finite number).
-fn w_numeric(n: &NumericLiteral) -> Value {
-    let (NumericLiteral::Integer(s) | NumericLiteral::Decimal(s) | NumericLiteral::Double(s)) = n;
-    let t = s.strip_prefix('+').unwrap_or(s);
+/// The JSON number of a bound's exact value, if serde_json holds it: a double has the value
+/// of its double, and an integer or a decimal has the value of its digits.
+fn json_number(n: &NumericLiteral) -> Option<Number> {
+    let t = n.lexical().strip_prefix('+').unwrap_or(n.lexical());
     if matches!(n, NumericLiteral::Integer(_)) {
         if let Ok(i) = t.parse::<i64>() {
-            return i.into();
+            return Some(i.into());
         }
         if let Ok(u) = t.parse::<u64>() {
-            return u.into();
+            return Some(u.into());
         }
     }
-    match t.parse::<f64>() {
-        Ok(f) if f.is_finite() => f.into(),
-        _ => s.clone().into(),
-    }
+    // `from_f64` takes finite numbers only
+    let number = Number::from_f64(t.parse().ok()?)?;
+    let exact = matches!(n, NumericLiteral::Double(_)) || {
+        let value = ExactDecimal::parse(t);
+        value.is_some() && value == ExactDecimal::parse(&number.to_string())
+    };
+    exact.then_some(number)
+}
+
+fn w_numeric(n: &NumericLiteral) -> Value {
+    Value::Number(json_number(n).expect("checked by to_shexj"))
 }
 
 fn w_node_constraint(nc: &NodeConstraint) -> Map<String, Value> {
@@ -699,14 +727,18 @@ fn numeric(v: &Value, path: &str) -> R<NumericLiteral> {
     let Value::Number(n) = v else {
         return fail(path, "expected a number");
     };
+    Ok(read_number(n))
+}
+
+fn read_number(n: &Number) -> NumericLiteral {
     let s = n.to_string();
-    Ok(if n.is_i64() || n.is_u64() {
+    if n.is_i64() || n.is_u64() {
         NumericLiteral::Integer(s)
     } else if s.contains(['e', 'E']) {
         NumericLiteral::Double(s)
     } else {
         NumericLiteral::Decimal(s)
-    })
+    }
 }
 
 fn node_constraint(o: &Map<String, Value>, path: &str) -> R<NodeConstraint> {
@@ -1198,7 +1230,7 @@ mod tests {
         )
         .unwrap();
         let s = from_shexj(&doc.to_string()).unwrap();
-        assert_eq!(to_shexj(&s), doc);
+        assert_eq!(to_shexj(&s).unwrap(), doc);
         // and the ShExC of it reads back to the same schema
         let c = crate::shexc::writer::write(&s);
         let again = crate::shexc::parser::parse(&c, None).unwrap_or_else(|e| panic!("{e}\n{c}"));
@@ -1208,6 +1240,92 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("closed");
-        assert_eq!(to_shexj(&again), expected, "\n{c}");
+        assert_eq!(to_shexj(&again).unwrap(), expected, "\n{c}");
+    }
+
+    fn bounded(n: NumericLiteral) -> Schema {
+        Schema {
+            shapes: vec![ShapeDecl {
+                is_abstract: false,
+                label: Label::Iri("http://ex.org/S".into()),
+                expr: ShapeExpr::Nc(Box::new(NodeConstraint {
+                    min_inclusive: Some(n),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A bound is written with its exact value or refused.
+    #[test]
+    fn numeric_bounds_are_exact_or_refused() {
+        use NumericLiteral::{Decimal as D, Double as F, Integer as I};
+        for (bound, json) in [
+            (I("0".into()), "0"),
+            (I("+007".into()), "7"),
+            (I("-9223372036854775808".into()), "-9223372036854775808"),
+            (I("18446744073709551615".into()), "18446744073709551615"),
+            (D("4.50".into()), "4.5"),
+            (D("-0.1".into()), "-0.1"),
+            (D("5.0".into()), "5.0"),
+            (D(".5".into()), "0.5"),
+            (F("1.5E3".into()), "1500.0"),
+            (F("0.1e0".into()), "0.1"),
+        ] {
+            let s = bounded(bound.clone());
+            let v = to_shexj(&s).unwrap();
+            assert_eq!(
+                v["shapes"][0]["mininclusive"].to_string(),
+                json,
+                "{bound:?}"
+            );
+            let again = from_shexj(&v.to_string()).unwrap();
+            assert_eq!(to_shexj(&again).unwrap(), v);
+            let back = again.numeric_bounds()[0].1;
+            assert_eq!(keeps_bounds(&s), back.same_bound(&bound), "{bound:?}");
+            assert_eq!(keeps_bounds(&s), !matches!(bound, F(_)), "{bound:?}");
+        }
+        // a whole double and a small decimal have a number, whose type is the other one
+        for bound in [I("100000000000000000000".into()), D("0.00000001".into())] {
+            let s = bounded(bound);
+            assert!(to_shexj(&s).is_ok() && !keeps_bounds(&s));
+        }
+        assert!(keeps_bounds(&bounded(F("1e300".into()))));
+        for bound in [
+            I("100000000000000000001".into()),
+            I("-9223372036854775809".into()),
+            I("18446744073709551617".into()),
+            D("0.1000000000000000000000001".into()),
+            D("9007199254740993.5".into()),
+            D("4.00000000000000000001".into()),
+            F("INF".into()),
+        ] {
+            let s = bounded(bound.clone());
+            let e = to_shexj(&s).unwrap_err().to_string();
+            assert!(
+                e.contains("mininclusive") && e.contains(bound.lexical()),
+                "{e}"
+            );
+            assert!(!keeps_bounds(&s));
+        }
+    }
+
+    /// The bounds of every place a node constraint can stand are checked.
+    #[test]
+    fn nested_bounds_are_checked() {
+        for text in [
+            "start = MININCLUSIVE $n",
+            "<http://e/S> NOT (IRI OR (BNODE AND MAXINCLUSIVE $n))",
+            "<http://e/S> { <http://e/p> MINEXCLUSIVE $n }",
+            "<http://e/S> { <http://e/p> . ; (<http://e/q> . | <http://e/r> { <http://e/p> MAXEXCLUSIVE $n }) }",
+        ] {
+            let parse = |n: &str| {
+                crate::shexc::parser::parse(&text.replace("$n", n), None)
+                    .unwrap_or_else(|e| panic!("{e}: {text}"))
+            };
+            assert!(to_shexj(&parse("1")).is_ok(), "{text}");
+            assert!(to_shexj(&parse("100000000000000000001")).is_err(), "{text}");
+        }
     }
 }

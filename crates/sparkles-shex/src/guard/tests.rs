@@ -797,8 +797,11 @@ fn shexr_schemas_are_copied_as_shexj() {
     assert_ne!(j["schema"]["copySha256"], j["schema"]["sha256"]);
     let from_c = crate::Schema::parse_shexc(SCHEMA, None).unwrap();
     assert_eq!(
-        crate::Schema::from_shexj(&copy).unwrap().to_shexj(),
-        from_c.to_shexj()
+        crate::Schema::from_shexj(&copy)
+            .unwrap()
+            .to_shexj()
+            .unwrap(),
+        from_c.to_shexj().unwrap()
     );
     drop(s);
 
@@ -3198,4 +3201,61 @@ fn rehash_and_pair_spills_admit_the_replacement_before_retirement() {
     drop(block);
     assert_eq!(memory.used(), before);
     assert_eq!(t.by_node[&n].len(), 4);
+}
+
+/// A bound that no JSON number holds is the same after a restart, when the guard reads its
+/// own copy of a schema with imports or of a ShExR schema.
+#[test]
+fn copies_keep_exact_numeric_bounds() {
+    let common = "PREFIX ex: <http://ex.org/> ex:Big { ex:n MININCLUSIVE 100000000000000000001 }
+        ex:Fine { ex:f MAXINCLUSIVE 0.1000000000000000000000001 }
+        ex:Rounded { ex:r MAXINCLUSIVE 1.5e3 }";
+    let resolver = FileResolver {
+        inline: [(
+            "http://ex.org/common".to_string(),
+            crate::Schema::parse_shexc(common, None).unwrap(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let importing =
+        "PREFIX ex: <http://ex.org/> IMPORT <http://ex.org/common> ex:Top { ex:t . }".to_string();
+    let shexr = crate::Schema::parse_shexc(common, None)
+        .unwrap()
+        .to_shexr_turtle();
+    for (inline, format) in [(importing, "shexc"), (shexr, "shexr")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let s = loaded(&root);
+        let c = config(serde_json::json!({"language": "shex", "mode": "reject",
+            "schema": {"inline": inline, "format": format},
+            "shapeMap": "{FOCUS ex:n _}@ex:Big,{FOCUS ex:f _}@ex:Fine,{FOCUS ex:r _}@ex:Rounded"}))
+        .unwrap();
+        installed(set_config(&s, Some(c), &resolver).unwrap());
+        assert!(exists(&root, SHEX_SCHEMA_SHEXC_FILE) && !exists(&root, SHEX_SCHEMA_SHEXJ_FILE));
+        assert_eq!(stored_config(&root)["schema"]["format"], "shexc");
+        let check = |s: &Store| {
+            for (triple, conforms) in [
+                ("ex:x ex:n 100000000000000000000", false),
+                ("ex:x ex:n 100000000000000000001", true),
+                ("ex:y ex:f 0.1000000000000000000000002", false),
+                ("ex:y ex:f 0.1000000000000000000000001", true),
+                ("ex:z ex:r 1501.0", false),
+                // a double bound compares as doubles; ShExR writes a whole double as an
+                // integer, which compares exactly
+                ("ex:z ex:r 1500.00000000000000000001", format == "shexc"),
+            ] {
+                let r = upd(s, &format!("INSERT DATA {{ {triple} }}"));
+                assert_eq!(r.is_ok(), conforms, "{format}: {triple}: {r:?}");
+                if conforms {
+                    upd(s, &format!("DELETE DATA {{ {triple} }}")).unwrap();
+                }
+            }
+        };
+        check(&s);
+        drop(s);
+        let s = open(&root);
+        install(&s).unwrap().unwrap();
+        check(&s);
+    }
 }

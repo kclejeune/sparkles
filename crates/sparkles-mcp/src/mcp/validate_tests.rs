@@ -115,6 +115,7 @@ async fn shex_report() {
     let shexj = sparkles_shex::Schema::parse_shexc(SCHEMA, None)
         .unwrap()
         .to_shexj()
+        .unwrap()
         .to_string();
     let r = c
         .structured(

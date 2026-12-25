@@ -178,3 +178,35 @@ fn awkward_iris_round_trip() {
     ];
     assert_eq!(write(&schema), plain);
 }
+
+/// Bounds that only the RDF syntax writes this way keep their type.
+#[test]
+fn numeric_bounds_keep_their_type() {
+    use NumericLiteral::{Decimal, Double, Integer};
+    for (bound, text) in [
+        (Integer("5".into()), "5"),
+        (Decimal("5".into()), "5.0"),
+        (Decimal("5.".into()), "5.0"),
+        (Decimal(".5".into()), ".5"),
+        (Double("5".into()), "5e0"),
+        (Double("5.".into()), "5e0"),
+        (Double("5.5".into()), "5.5e0"),
+        (Double("5E1".into()), "5E1"),
+    ] {
+        let s = Schema {
+            shapes: vec![ShapeDecl {
+                is_abstract: false,
+                label: Label::Iri("http://ex.org/S".into()),
+                expr: ShapeExpr::Nc(Box::new(NodeConstraint {
+                    min_inclusive: Some(bound.clone()),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        let w = write(&s);
+        assert!(w.contains(&format!("MININCLUSIVE {text}\n")), "{w}");
+        let again = parse(&w, None).unwrap();
+        assert!(again.numeric_bounds()[0].1.same_bound(&bound), "{w}");
+    }
+}

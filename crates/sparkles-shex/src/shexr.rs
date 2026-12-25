@@ -17,7 +17,7 @@
 //! of a triple expression that nothing includes is not kept.
 //!
 //! Writing gives numeric facet bounds with a whole value as canonical `xsd:integer`s,
-//! as ShExJ's JSON numbers become in RDF.
+//! as ShExJ's JSON numbers become in RDF. The value is always the exact one.
 
 mod turtle;
 
@@ -479,7 +479,7 @@ impl Reader<'_> {
             NumericLiteral::Decimal(v)
         } else if dt == xsd::DOUBLE || dt == xsd::FLOAT {
             NumericLiteral::Double(v)
-        } else if integer(&t).is_some() {
+        } else if integer(&t).is_some() || (dt == xsd::INTEGER && is_integer(&v)) {
             NumericLiteral::Integer(v)
         } else {
             return Err(bad());
@@ -839,6 +839,12 @@ fn integer(t: &Term) -> Option<i128> {
     v.strip_prefix('+').unwrap_or(v).parse().ok()
 }
 
+/// An `xsd:integer` lexical form, of any length.
+fn is_integer(v: &str) -> bool {
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn boolean(t: &Term, p: &str) -> R<bool> {
     match t {
         Term::Literal(l) if matches!(l.value(), "true" | "1") => Ok(true),
@@ -863,18 +869,29 @@ fn object_literal(l: &Literal) -> ObjectLiteral {
 /// A numeric facet bound as ShExJ's JSON number becomes in RDF: a whole value is a
 /// canonical `xsd:integer` (`05.0` is `5`); others keep their lexical form and type.
 fn numeric_literal(v: &NumericLiteral) -> Literal {
-    let (lex, dt) = match v {
-        NumericLiteral::Integer(s) => (s, xsd::INTEGER),
-        NumericLiteral::Decimal(s) => (s, xsd::DECIMAL),
-        NumericLiteral::Double(s) => (s, xsd::DOUBLE),
-    };
-    let t = lex.strip_prefix('+').unwrap_or(lex);
-    match t.parse::<f64>() {
-        // exactly representable whole numbers
-        Ok(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
-            Literal::new_typed_literal((f as i64).to_string(), xsd::INTEGER)
+    let lex = v.lexical();
+    let (whole, dt) = match v {
+        NumericLiteral::Integer(_) => (
+            ExactDecimal::parse(lex).and_then(|d| d.whole()),
+            xsd::INTEGER,
+        ),
+        NumericLiteral::Decimal(_) => (
+            ExactDecimal::parse(lex).and_then(|d| d.whole()),
+            xsd::DECIMAL,
+        ),
+        NumericLiteral::Double(_) => {
+            let whole = lex
+                .parse::<f64>()
+                .ok()
+                // exactly representable whole numbers
+                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                .map(|f| (f as i64).to_string());
+            (whole, xsd::DOUBLE)
         }
-        _ => Literal::new_typed_literal(lex, dt),
+    };
+    match whole {
+        Some(whole) => Literal::new_typed_literal(whole, xsd::INTEGER),
+        None => Literal::new_typed_literal(lex, dt),
     }
 }
 
@@ -1055,7 +1072,12 @@ impl Writer {
         ];
         for (p, v) in ints {
             if let Some(v) = v {
-                self.add(n, p, Literal::from(v as i64));
+                // the whole range of the parsers, which is wider than an i64
+                self.add(
+                    n,
+                    p,
+                    Literal::new_typed_literal(v.to_string(), xsd::INTEGER),
+                );
             }
         }
         for (p, v) in [("pattern", &nc.pattern), ("flags", &nc.flags)] {

@@ -81,7 +81,7 @@ fn graph_round_trip() {
     let s = kitchen();
     let g = to_graph(&s);
     let again = from_graph(&g, None).unwrap();
-    assert_eq!(again.to_shexj(), s.to_shexj());
+    assert_eq!(again.to_shexj().unwrap(), s.to_shexj().unwrap());
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn turtle_round_trip() {
         "{text}"
     );
     let again = from_text(&text, RdfFormat::Turtle, None).unwrap();
-    assert_eq!(again.to_shexj(), s.to_shexj(), "{text}");
+    assert_eq!(again.to_shexj().unwrap(), s.to_shexj().unwrap(), "{text}");
     assert_eq!(again.prefixes, s.prefixes);
     // and through the ShExC writer
     let c = again.to_shexc();
@@ -119,7 +119,7 @@ fn other_syntaxes() {
     for f in [RdfFormat::NTriples, RdfFormat::RdfXml, RdfFormat::TriG] {
         let text = to_text(&s, f);
         let again = from_text(&text, f, None).unwrap_or_else(|e| panic!("{f}: {e}\n{text}"));
-        assert_eq!(again.to_shexj(), s.to_shexj(), "{f}");
+        assert_eq!(again.to_shexj().unwrap(), s.to_shexj().unwrap(), "{f}");
     }
 }
 
@@ -335,4 +335,66 @@ fn rdf_graph_expression_depth_is_bounded() {
             .to_string()
             .contains("schema expression nesting exceeds 128")
     );
+}
+
+/// Integer facets keep the whole range of a `u64`, and numeric bounds their exact value.
+#[test]
+fn facet_numbers_round_trip() {
+    let facets = [
+        "LENGTH",
+        "MINLENGTH",
+        "MAXLENGTH",
+        "TOTALDIGITS",
+        "FRACTIONDIGITS",
+    ];
+    for facet in facets {
+        for v in [0, 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let text = format!("<http://e/S> {{ <http://e/p> LITERAL {facet} {v} }}");
+            let s = Schema::parse_shexc(&text, None).unwrap();
+            let ttl = s.to_shexr_turtle();
+            assert!(ttl.contains(&v.to_string()) && !ttl.contains('-'), "{ttl}");
+            let again = from_text(&ttl, RdfFormat::Turtle, None).unwrap();
+            assert_eq!(again.shapes, s.shapes, "{ttl}");
+            // and through the other two syntaxes
+            let j = s.to_shexj().unwrap().to_string();
+            assert_eq!(Schema::from_shexj(&j).unwrap().shapes, s.shapes, "{j}");
+            let c = s.to_shexc();
+            assert_eq!(
+                Schema::parse_shexc(&c, None).unwrap().shapes,
+                s.shapes,
+                "{c}"
+            );
+        }
+    }
+    for v in [
+        "18446744073709551615",
+        "100000000000000000001",
+        "-123456789012345678901234567890123456789012345678901234567890",
+        "0.1000000000000000000000001",
+        "4.00000000000000000001",
+        "05.0",
+        "+7",
+        "1e300",
+        "1.5e-3",
+    ] {
+        for facet in [
+            "MININCLUSIVE",
+            "MINEXCLUSIVE",
+            "MAXINCLUSIVE",
+            "MAXEXCLUSIVE",
+        ] {
+            let text = format!("<http://e/S> {{ <http://e/p> {facet} {v} }}");
+            let s = Schema::parse_shexc(&text, None).unwrap();
+            let ttl = s.to_shexr_turtle();
+            let again =
+                from_text(&ttl, RdfFormat::Turtle, None).unwrap_or_else(|e| panic!("{e}\n{ttl}"));
+            let c = Schema::parse_shexc(&again.to_shexc(), None).unwrap();
+            for back in [&again, &c] {
+                let (a, b) = (s.numeric_bounds(), back.numeric_bounds());
+                assert_eq!((a.len(), b.len()), (1, 1));
+                assert_eq!(a[0].0, b[0].0);
+                assert!(a[0].1.same_bound(b[0].1), "{a:?} {b:?}\n{ttl}");
+            }
+        }
+    }
 }

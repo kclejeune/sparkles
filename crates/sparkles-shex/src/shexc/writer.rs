@@ -121,6 +121,22 @@ fn regexp(pattern: &str, flags: Option<&str>) -> String {
     s
 }
 
+/// A numeric bound in the token form of its type, which the other syntaxes do not need:
+/// a decimal has digits after its point, and a double has an exponent.
+fn number(n: &NumericLiteral) -> String {
+    let s = n.lexical();
+    match n {
+        NumericLiteral::Decimal(_) if s.ends_with('.') => format!("{s}0"),
+        NumericLiteral::Decimal(_) if !s.contains('.') => format!("{s}.0"),
+        NumericLiteral::Double(_)
+            if s.ends_with(|c: char| c.is_ascii_digit() || c == '.') && !s.contains(['e', 'E']) =>
+        {
+            format!("{}e0", s.trim_end_matches('.'))
+        }
+        _ => s.to_string(),
+    }
+}
+
 /// The code of a semantic action, with `%` and `\` escaped.
 fn code(c: &str) -> String {
     c.replace('\\', "\\\\").replace('%', "\\%")
@@ -309,11 +325,8 @@ impl W<'_> {
             ("MAXINCLUSIVE", &nc.max_inclusive),
             ("MAXEXCLUSIVE", &nc.max_exclusive),
         ] {
-            if let Some(
-                NumericLiteral::Integer(s) | NumericLiteral::Decimal(s) | NumericLiteral::Double(s),
-            ) = v
-            {
-                numbers.push(format!("{kw} {s}"));
+            if let Some(v) = v {
+                numbers.push(format!("{kw} {}", number(v)));
             }
         }
         for (kw, v) in [

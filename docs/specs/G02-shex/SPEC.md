@@ -300,7 +300,7 @@ pub struct Schema { /* ShExJ-shaped AST: prefixes, base, imports, start, start_a
 impl Schema {
     pub fn parse_shexc(text: &str, base: Option<&str>) -> Result<Schema, ParseError>; // line/col
     pub fn from_shexj(json: &str) -> Result<Schema, ParseError>;
-    pub fn to_shexj(&self) -> serde_json::Value;
+    pub fn to_shexj(&self) -> Result<serde_json::Value, SchemaError>; // a bound no JSON number holds
     pub fn to_shexc(&self) -> String;
 }
 pub trait Resolver: Send + Sync {          // imports and EXTERNAL shapes (§4.2, §4.6)

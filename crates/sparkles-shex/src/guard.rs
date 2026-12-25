@@ -1910,18 +1910,39 @@ fn source(text: String, cfg: &SchemaSource, resolver: &dyn Resolver) -> Result<S
     let (file, format, text) = match format {
         SchemaFormat::ShExC if verbatim => (SHEX_SCHEMA_SHEXC_FILE, "shexc", text),
         SchemaFormat::ShExJ if verbatim => (SHEX_SCHEMA_SHEXJ_FILE, "shexj", text),
-        _ => {
-            let text = serde_json::to_string(&schema.to_shexj())?;
-            check_schema_size(text.len())?;
+        _ if crate::shexj::keeps_bounds(&schema) => {
+            let text = serde_json::to_string(&schema.to_shexj()?)?;
             (SHEX_SCHEMA_SHEXJ_FILE, "shexj", text)
         }
+        _ => (SHEX_SCHEMA_SHEXC_FILE, "shexc", exact_shexc(&schema)?),
     };
+    check_schema_size(text.len())?;
     Ok(SchemaCopy {
         schema,
         file,
         format,
         text,
     })
+}
+
+/// The ShExC of a schema with a numeric bound that ShExJ would change. The next open of the
+/// store reads this copy instead of the original, so it must have the same bounds.
+fn exact_shexc(schema: &Schema) -> Result<String> {
+    let text = schema.to_shexc();
+    let back = Schema::parse_shexc(&text, None);
+    let same = back.is_ok_and(|back| {
+        let (a, b) = (schema.numeric_bounds(), back.numeric_bounds());
+        a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|((facet, x), (other, y))| facet == other && x.same_bound(y))
+            && back.to_shexc() == text
+    });
+    anyhow::ensure!(
+        same,
+        "schema: a numeric facet bound does not survive the copy of the schema in the database; give the schema as ShExC or ShExJ without imports"
+    );
+    Ok(text)
 }
 
 /// Combine the published declarations before structural checks so references can run

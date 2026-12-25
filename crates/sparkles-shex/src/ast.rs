@@ -130,6 +130,138 @@ pub enum NumericLiteral {
     Double(String),
 }
 
+impl NumericLiteral {
+    /// The lexical form as written.
+    pub fn lexical(&self) -> &str {
+        match self {
+            NumericLiteral::Integer(s) | NumericLiteral::Decimal(s) | NumericLiteral::Double(s) => {
+                s
+            }
+        }
+    }
+
+    /// Whether the two bounds compare alike with every node. An integer and a decimal of
+    /// one value do, since the promotion of an integer is exact. A double does with an
+    /// equal double only, because a comparison with one rounds the node to a double.
+    pub(crate) fn same_bound(&self, other: &NumericLiteral) -> bool {
+        use NumericLiteral::Double;
+        match (self, other) {
+            (Double(a), Double(b)) => {
+                matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+            }
+            (Double(_), _) | (_, Double(_)) => false,
+            (a, b) => {
+                let a = ExactDecimal::parse(a.lexical());
+                a.is_some() && a == ExactDecimal::parse(b.lexical())
+            }
+        }
+    }
+}
+
+/// The exact value of a decimal numeral with an optional exponent:
+/// `digits × 10^exponent`, without leading or trailing zeros in `digits`. Zero has no
+/// digits.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExactDecimal {
+    negative: bool,
+    digits: String,
+    exponent: i64,
+}
+
+impl ExactDecimal {
+    pub(crate) fn parse(lexical: &str) -> Option<ExactDecimal> {
+        let (negative, s) = match lexical.as_bytes().first()? {
+            b'-' => (true, &lexical[1..]),
+            b'+' => (false, &lexical[1..]),
+            _ => (false, lexical),
+        };
+        let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i64>().ok()?),
+            None => (s, 0),
+        };
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut digits = format!("{int}{frac}");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let kept = digits.trim_end_matches('0').len();
+        let zeros = digits.len() - kept;
+        digits.truncate(kept);
+        let digits = digits.trim_start_matches('0').to_string();
+        if digits.is_empty() {
+            return Some(ExactDecimal {
+                negative: false,
+                digits,
+                exponent: 0,
+            });
+        }
+        Some(ExactDecimal {
+            negative,
+            digits,
+            exponent: exponent
+                .checked_sub(i64::try_from(frac.len()).ok()?)?
+                .checked_add(i64::try_from(zeros).ok()?)?,
+        })
+    }
+
+    /// The canonical `xsd:integer` of a whole value.
+    pub(crate) fn whole(&self) -> Option<String> {
+        if self.digits.is_empty() {
+            return Some("0".into());
+        }
+        let zeros = usize::try_from(self.exponent).ok()?;
+        let sign = if self.negative { "-" } else { "" };
+        Some(format!("{sign}{}{}", self.digits, "0".repeat(zeros)))
+    }
+}
+
+impl Schema {
+    /// The numeric facet bounds of every node constraint, in schema order, each with its
+    /// ShExJ member name.
+    pub(crate) fn numeric_bounds(&self) -> Vec<(&'static str, &NumericLiteral)> {
+        fn shape_expr<'a>(e: &'a ShapeExpr, out: &mut Vec<(&'static str, &'a NumericLiteral)>) {
+            match e {
+                ShapeExpr::Or(v) | ShapeExpr::And(v) => v.iter().for_each(|x| shape_expr(x, out)),
+                ShapeExpr::Not(x) => shape_expr(x, out),
+                ShapeExpr::Nc(nc) => out.extend(
+                    [
+                        ("mininclusive", &nc.min_inclusive),
+                        ("minexclusive", &nc.min_exclusive),
+                        ("maxinclusive", &nc.max_inclusive),
+                        ("maxexclusive", &nc.max_exclusive),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, bound)| Some((name, bound.as_ref()?))),
+                ),
+                ShapeExpr::Shape(s) => {
+                    if let Some(t) = &s.expression {
+                        triple_expr(t, out);
+                    }
+                }
+                ShapeExpr::Ref(_) | ShapeExpr::External => {}
+            }
+        }
+        fn triple_expr<'a>(t: &'a TripleExpr, out: &mut Vec<(&'static str, &'a NumericLiteral)>) {
+            match t {
+                TripleExpr::EachOf(g) | TripleExpr::OneOf(g) => {
+                    g.exprs.iter().for_each(|x| triple_expr(x, out));
+                }
+                TripleExpr::Tc(tc) => {
+                    if let Some(v) = &tc.value_expr {
+                        shape_expr(v, out);
+                    }
+                }
+                TripleExpr::Include(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        for e in self.start.iter().chain(self.shapes.iter().map(|d| &d.expr)) {
+            shape_expr(e, &mut out);
+        }
+        out
+    }
+}
+
 /// A node constraint (ShExJ `NodeConstraint`): kind, datatype, facets and value set.
 /// Every part that is present must hold.
 #[derive(Clone, Debug, Default, PartialEq)]

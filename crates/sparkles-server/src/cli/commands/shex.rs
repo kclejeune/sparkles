@@ -332,7 +332,8 @@ mod enabled {
             }
             match a.out.as_str() {
                 "shexj" => {
-                    serde_json::to_writer_pretty(&mut out, &schema.to_shexj())?;
+                    let json = schema.to_shexj().with_context(|| f.display().to_string())?;
+                    serde_json::to_writer_pretty(&mut out, &json)?;
                     writeln!(out)?;
                 }
                 "shexr" => out.write_all(schema.to_shexr_turtle().as_bytes())?,

@@ -107,14 +107,17 @@ fn suite_schemas() {
             .and_then(|t| Schema::parse_shexc(&t, Some(&url(&shexc))).ok());
         if let Some(c) = &from_c {
             let erratum = ERRATA.iter().any(|(n, _)| *n == name);
-            match (canon(&c.to_shexj()) == canon(&schema.to_shexj()), erratum) {
+            match (
+                canon(&c.to_shexj().unwrap()) == canon(&schema.to_shexj().unwrap()),
+                erratum,
+            ) {
                 (true, false) => same += 1,
                 (false, true) => {}
                 (true, true) => failures.push(format!("{name}: listed as an erratum, but agrees")),
                 (false, false) => failures.push(format!(
                     "{name}: the ShExC and the ShExJ differ\n{}\n{}",
-                    serde_json::to_string_pretty(&c.to_shexj()).unwrap(),
-                    serde_json::to_string_pretty(&schema.to_shexj()).unwrap()
+                    serde_json::to_string_pretty(&c.to_shexj().unwrap()).unwrap(),
+                    serde_json::to_string_pretty(&schema.to_shexj().unwrap()).unwrap()
                 )),
             }
         }
