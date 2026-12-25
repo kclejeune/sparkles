@@ -113,6 +113,13 @@
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.
 
+### Reasoning in Ask and Explore's facets
+
+- The Ask page, the Ask drawer and Explore's facets have a **Reasoning** selector. They share
+  its mode and rule profile with the query page's options, so choosing a mode in one place
+  now changes the others.
+- Ask answers and facets name the mode they read with when it is not the dataset's default.
+
 ### Embedding map
 
 - The embedding map can colour its points by Leiden communities, with a choice of relations,

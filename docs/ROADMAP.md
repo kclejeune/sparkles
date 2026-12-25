@@ -125,8 +125,8 @@ combining newly scoped operational work with items promoted from later tiers.
   compiled briefs (1332), semantic conservativity gates (1730), syntactic
   locality modules (1731), zero-copy projection export (1334) and watch
   extensions (806, 807, 808, 821). Close Web Workbench gaps covering the
-  GraphQL Playground UI, reasoning-aware Ask and facets and the on-disk
-  format decision for embedding-map projections (1778, 142).
+  GraphQL Playground UI and the on-disk format decision for embedding-map
+  projections (1778, 142).
 - **Security, authentication and tiered operations:** finish the
   client-certificate work with a PKCS#11 fixture in CI and acceptance on CAC, PIV
   and YubiKey hardware (63). Finish the encryption phases beyond repository key

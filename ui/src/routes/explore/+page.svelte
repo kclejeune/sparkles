@@ -62,6 +62,8 @@
   import { hasWebGL2, seed } from '$lib/overview';
   import SelectionBar from '$components/SelectionBar.svelte';
   import FacetPanel from '$components/FacetPanel.svelte';
+  import ReasoningSelect from '$components/ReasoningSelect.svelte';
+  import { reasoningPref } from '$lib/reasoning-pref.svelte';
   import { selectionQuery, setQuery, VALUES_CAP, type Brush } from '$lib/facets';
   import type { FacetSetSpec } from '$lib/api';
   import { selection } from '$lib/selection.svelte';
@@ -3367,6 +3369,8 @@
             at={timeActive ? exAt : ''}
             {prefixes}
             drawn={drawnIds}
+            reasoning={reasoningPref.reasoning}
+            reasoningProfile={reasoningPref.reasoningProfile}
             onmatch={facetMatch}
             onapply={applyFacets}
             onclose={toggleFacets}
@@ -3388,6 +3392,7 @@
               {:else if facetSet}
                 <span class="faint">{facetSet.label}</span>
               {/if}
+              <ReasoningSelect what="facets" />
             {/snippet}
           </FacetPanel>
         </aside>

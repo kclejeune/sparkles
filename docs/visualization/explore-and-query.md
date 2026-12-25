@@ -39,8 +39,10 @@ Read queries offer **Off**, **Demand**, **Materialized**, **Auto** and **Dataset
 beside **Explain** (updates hide the selector). **Auto** reads compatible fresh inferences
 (or stale inferences when `stale: "allow"` is set) and derives the rest on demand;
 **Explain** prints plans without executing, and **QL Rewrite Inspector** lists axioms
-outside OWL 2 QL. Ask checks, empty-result diagnosis, facets and lenses follow the chosen
-mode. Rows whose bindings identify a derived triple offer **Why?**.
+outside OWL 2 QL. Ask, empty-result diagnosis, facets and lenses follow the chosen mode.
+The Ask field and Explore's facets show the same selector, and a badge names the mode of
+each answer or count that does not use the dataset's default. Rows whose bindings identify
+a derived triple offer **Why?**.
 
 ## Explore
 

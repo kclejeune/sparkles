@@ -4485,6 +4485,12 @@ a list to add it to the brush or take it out. Every other facet then counts only
 entities in the brush. The brushed facet keeps its own counts, showing what a wider brush
 would add, and faint bars show the counts before any other facet was brushed.
 
+The **Reasoning** selector above Explore's facets sets the mode they count with, and
+**Demand** and **Auto** also take a rule profile. The page shares the mode with the query
+page's **Options** and with Ask, so **Apply to query** opens a query that reads the same
+facts. A badge beside the title names a mode other than the dataset's default. Changing the
+mode counts again and clears the brushes.
+
 The line at the bottom says how many of the set every brush keeps. Drawn entities outside
 the brushes are dimmed through the selection, which then reads "selected by the facets".
 **Apply to query** opens a new query for the set with a triple and a `FILTER` per brush.
@@ -7035,6 +7041,12 @@ until **New question** starts over. The server keeps each person's questions for
 `historyDays`, 30 by default, and the **Asked** list in the Saved menu shows them.
 Explore's search box offers **Ask a question…**, which takes the search text to the Ask
 bar.
+
+The Ask page and the Ask drawer have a **Reasoning** selector under the question. It holds
+the same mode and rule profile as the query page's **Options**, and the browser keeps them.
+The mode decides which facts the check and the query of an answer read. Each answer names
+the mode it asked for, unless that was the dataset's default. **Try harder** and **Show
+rows** use the mode of their answer and not the selector's current one.
 
 ### Measuring models
 

@@ -32,6 +32,7 @@
   import { fmtInt } from '$lib/format';
   import { shortLabel } from '$lib/graph';
   import { displayTerm, toSparql, type PrefixMap } from '$lib/rdf';
+  import { reasoningBadge } from '$lib/reasoning-choice';
   import { isAbort } from '$lib/supersede';
   import Icon from './Icon.svelte';
 
@@ -89,6 +90,7 @@
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const brushList = $derived(Object.values(brushes));
+  const mode = $derived(reasoningBadge(reasoning, reasoningProfile));
   const fresh = $derived(answered === JSON.stringify(brushList));
   const short = (iri: string) => shortLabel(iri, prefixes);
   const termLabel = (t: Term, label?: string) => label ?? displayTerm(t, prefixes);
@@ -469,6 +471,9 @@
       Facets
       {#if answer}<span class="faint">· {fmtInt(answer.size)} {setLabel}</span>{/if}
     </h2>
+    {#if mode}<span class="badge" title={mode.title}
+        ><span class="sr-only">Counted with reasoning: </span>{mode.text}</span
+      >{/if}
     <span class="spacer"></span>
     {#if addable.length && specs.length < MAX_FACETS}
       <label class="add">
@@ -720,6 +725,10 @@
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     font-size: var(--fs-sm);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
   }
   .add select {
     font-size: var(--fs-sm);

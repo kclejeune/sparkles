@@ -11,6 +11,7 @@
   import { triplesToGraph } from '$lib/graph';
   import { coverage, coverageLabel, graphRows } from '$lib/query-result';
   import { fmtInt } from '$lib/format';
+  import { reasoningBadge } from '$lib/reasoning-choice';
   import Icon from '../Icon.svelte';
   import ResultTable from '../ResultTable.svelte';
   import GraphView from '../GraphView.svelte';
@@ -70,6 +71,8 @@
   let traced = $state.raw<CitationRequest | null>(null);
 
   const running = $derived(turn.status === 'running');
+  /** The reasoning the turn asked for; none when it left the dataset's default. */
+  const reasoning = $derived(reasoningBadge(turn.reasoning, turn.reasoningProfile));
   const lines = $derived(foldLines(turn));
   const res = $derived(turn.result?.results);
   const cols = $derived(graphColumns(turn.result?.graph, res?.vars ?? []));
@@ -146,6 +149,9 @@
       <span class="tag">{ds} · {turn.branch ?? 'main'} · {turnRevision(turn) ?? 'head'}</span>
       {#if turn.run != null}<span class="tag">{turn.run ? 'Run requested' : 'Preview'}</span>{/if}
       {#if turn.chip}<span class="tag ctx" title={chipText(turn.chip)}>{chipText(turn.chip)}</span
+        >{/if}
+      {#if reasoning}<span class="tag" title={reasoning.title}
+          ><span class="sr-only">Reasoning: </span>{reasoning.text}</span
         >{/if}
       {#if turn.mode === 'global'}<span class="tag">Summaries</span>{/if}
       {#if turn.summary && !running}

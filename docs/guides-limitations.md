@@ -106,7 +106,7 @@ This page consolidates the current technical and operational boundaries across a
 - Queries, Ask and Explore's facets share one reasoning mode and profile, while tracing a citation's sources follows materialized inferences only.
 - The validation overlay revalidates up to 1,500 drawn nodes, requires unrestricted access, and omits quality timelines.
 - The schema diagram compares counts and datatypes with the direct instances of a class, and leaves other constraints uncompared. Its validation results need a SHACL guard, and results on blank nodes are counted without a class. The ShEx schema diagram reads ShExC and not ShExJ.
-- Query helpers honor the selected reasoning mode and profile, while Ask checks and facets continue to read materialized inferences.
+- Queries, Ask and Explore's facets share one reasoning mode and profile, while tracing a citation's sources follows materialized inferences only.
 
 ## Roadmap
 

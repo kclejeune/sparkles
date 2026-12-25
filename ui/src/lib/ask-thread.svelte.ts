@@ -7,6 +7,7 @@
 import { onMount } from 'svelte';
 import * as api from './api';
 import { RESULT_BYTES } from './query-stream';
+import { reasoningPref } from './reasoning-pref.svelte';
 import * as askApi from './ask-api';
 import { MAIN, onBranch } from './branches';
 import {
@@ -307,7 +308,8 @@ class AskThreadState {
       (o.retry && !this.thread.turns.includes(o.retry))
     )
       return;
-    // the Query page's state, or the branch and state of the page on screen; a state the
+    // the Query page's state, or the branch and state of the page on screen with the shared
+    // reasoning mode; a retry keeps the mode of its turn; a state the
     // Query page cannot read asks nothing
     const chip = o.retry ? o.retry.chip : (this.chip ?? undefined);
     const extras: Partial<askApi.AskRequest> | null = o.retry
@@ -319,7 +321,7 @@ class AskThreadState {
         }
       : this.#sink
         ? this.#sink.extras()
-        : targetBody(this.pageTarget);
+        : { ...targetBody(this.pageTarget), ...reasoningPref.body() };
     if (!extras) return;
     if (chip?.kind === 'commit') extras.at = `commit:${chip.commit}`;
     this.#selection++;

@@ -7,6 +7,7 @@ import * as api from './api';
 import * as askApi from './ask-api';
 import { askThread } from './ask-thread.svelte';
 import type { ThreadTurn } from './ask-thread';
+import { reasoningPref } from './reasoning-pref.svelte';
 
 class MemoryStorage {
   #m = new Map<string, string>();
@@ -108,6 +109,40 @@ describe('the live thread', () => {
     expect(stream.mock.calls[0][1]).toMatchObject({ branch: 'dev', at: 'commit:3' });
     expect(askThread.thread.turns[0]).toMatchObject({ branch: 'dev', readAt: 'commit:3' });
     askThread.pageTarget = null;
+  });
+
+  it('asks with the shared reasoning mode, and a retry keeps the mode of its turn', async () => {
+    await askThread.setDataset('org', 'alice');
+    askThread.newThread();
+    askThread.pageTarget = null;
+    const stream = vi.spyOn(askApi, 'askStream').mockResolvedValue(undefined as never);
+    try {
+      await askThread.ask('Who is here?');
+      expect(stream.mock.calls[0][1]).not.toHaveProperty('reasoning');
+      reasoningPref.mode = 'demand';
+      reasoningPref.profile = 'owl-rl';
+      await askThread.ask('Who is a person?');
+      expect(stream.mock.calls[1][1]).toMatchObject({
+        reasoning: 'demand',
+        reasoningProfile: 'owl-rl',
+      });
+      expect(askThread.thread.turns[1]).toMatchObject({
+        reasoning: 'demand',
+        reasoningProfile: 'owl-rl',
+      });
+      reasoningPref.mode = 'false';
+      await askThread.ask('Who is a person?', { retry: askThread.thread.turns[1] });
+      expect(stream.mock.calls[2][1]).toMatchObject({
+        reasoning: 'demand',
+        reasoningProfile: 'owl-rl',
+      });
+      await askThread.ask('Who is asserted?');
+      expect(stream.mock.calls[3][1]).toMatchObject({ reasoning: false });
+      expect(stream.mock.calls[3][1]).not.toHaveProperty('reasoningProfile');
+    } finally {
+      reasoningPref.mode = '';
+      reasoningPref.profile = '';
+    }
   });
 
   it('reruns on the branch the turn read, and falls back only when the state is gone', async () => {

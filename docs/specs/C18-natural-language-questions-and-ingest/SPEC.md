@@ -3987,6 +3987,11 @@ reordered thread responses, interrupted streams, partial deletions and handoffs
 (`470cfda2c`, `9e39a8f51`), and memory review filters claims by citation while flagging
 uncertain history differences (`b59479a18`).
 
+The Ask field has a reasoning selector on `/ui/ask` and in the drawer. It holds the mode
+and profile that the Query page's options and Explore's facets also use, and each question
+sends them as `reasoning` and `reasoningProfile`. A turn shows the mode it asked for as a
+tag, and a retry or **Show rows** keeps that mode after the selector changes.
+
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)
 owns the current delivery status.

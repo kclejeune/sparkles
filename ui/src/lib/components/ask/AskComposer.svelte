@@ -1,10 +1,12 @@
 <script lang="ts">
   // The field of an Ask thread: the question, Ask or Stop, the run mode, where an answer
-  // comes from, and the model that drafts first, as the Ask bar showed them (C18 §6.2).
+  // comes from, the reasoning its query reads with, and the model that drafts first
+  // (C18 §6.2).
   import { askThread } from '$lib/ask-thread.svelte';
   import { chipText } from '$lib/ask-thread';
   import { routingLines } from '$lib/ask';
   import Icon from '../Icon.svelte';
+  import ReasoningSelect from '../ReasoningSelect.svelte';
 
   let { compact = false, placeholder }: { compact?: boolean; placeholder: string } = $props();
 
@@ -98,6 +100,7 @@
           >
         {/each}
       </span>
+      <ReasoningSelect what="Ask" />
       {#if askThread.model}
         <span
           class="model"

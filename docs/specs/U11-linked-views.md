@@ -644,7 +644,10 @@ Query result facets retain year bins. At a phone's width Explore's facets sit be
 them, rather than in a full-screen tab of their own. A query set runs again inside each of
 the route's counts, which costs one run of the query per count until the answer is cached,
 and the route was not measured on a set near its 1,000,000 cap. The candidates are an
-estimate from 1,000 entities. Explore's facets and map share the selected branch. Brushes on several values of one property use `IN`, which compares literals by
+estimate from 1,000 entities. Explore's facets and map share the selected branch. Explore's
+facets count with the reasoning mode that the Query page and Ask share, their header has its
+selector, and a badge names a mode other than the dataset's default. A change of mode clears
+the brushes. Brushes on several values of one property use `IN`, which compares literals by
 value where the bar list counts terms, so two spellings of one number would count apart
 but filter together. Open question 3, facets of IRI values by the class of the value, is
 still open. The panel keeps its brushes while it stays open on one set. In Explore a new

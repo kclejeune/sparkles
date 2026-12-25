@@ -66,6 +66,8 @@
   import { lintRunner } from '$lib/lint-runner';
   import { LatestRun } from '$lib/supersede';
   import { closeDraft, draftKey, readDrafts, type QTab } from '$lib/query-drafts';
+  import { PROFILE_CHOICES, profileOf, REASONING_CHOICES } from '$lib/reasoning-choice';
+  import { reasoningPref } from '$lib/reasoning-pref.svelte';
   import { load, save } from '$lib/storage';
   import { rejectionReport } from '$lib/write-validation';
   import {
@@ -250,36 +252,6 @@
     whyOpen?: boolean;
   };
 
-  type ReasoningChoice = '' | 'false' | api.ReasoningMode;
-  type ProfileChoice = '' | api.QueryTimeProfile;
-  /** The reasoning selector's choices, with the `reasoning=` value each sends. */
-  const REASONING_CHOICES: { value: ReasoningChoice; label: string; title: string }[] = [
-    { value: '', label: 'Dataset default', title: "The dataset's query-time default" },
-    { value: 'false', label: 'Off', title: 'The asserted data alone (reasoning=false)' },
-    {
-      value: 'materialized',
-      label: 'Materialized',
-      title: 'The materialized inferences (reasoning=materialized)',
-    },
-    {
-      value: 'demand',
-      label: 'Demand',
-      title: 'Derive the facts the query needs while it runs (reasoning=demand)',
-    },
-    {
-      value: 'auto',
-      label: 'Auto',
-      title: 'Read a fresh materialization, else derive on demand (reasoning=auto)',
-    },
-  ];
-  const PROFILE_CHOICES: { value: ProfileChoice; label: string }[] = [
-    { value: '', label: 'Dataset profile' },
-    { value: 'rdfs', label: 'RDFS' },
-    { value: 'rdfs-simple', label: 'RDFS simple' },
-    { value: 'owl-rl', label: 'OWL 2 RL' },
-    { value: 'owl-ql', label: 'OWL 2 QL' },
-  ];
-
   const DEFAULT_QUERY = EXAMPLES[0].query;
   const previousDataset = app.current;
   const urlParams = page.url.searchParams;
@@ -297,9 +269,6 @@
   type QuerySettings = {
     limit?: number;
     editorH?: number;
-    inferences?: boolean;
-    reasoningMode?: ReasoningChoice;
-    reasoningProfile?: ProfileChoice;
   };
   const legacyOptions = load<QuerySettings>('sparkles.queryTabs', {});
   const initial = untrack(() => readDrafts(scopeKey, previousDataset === app.current));
@@ -317,22 +286,12 @@
   let limit = $state(LIMITS.includes(saved.limit ?? 0) ? saved.limit! : 10_000);
   let editorH = $state(Math.min(Math.max(saved.editorH ?? 260, 120), 900));
   /**
-   * The server's `reasoning=` parameter: empty for the dataset's default, `false` for the
-   * asserted data, or a mode (spec F17 §2.1). A page saved before the selector kept only
-   * whether to use inferences, and a cleared box reads as `false`.
+   * The mode and profile of the reasoning selector (spec F17 §2.1), which Ask and Explore's
+   * facets read with too.
    */
-  let reasoningMode = $state<ReasoningChoice>(
-    REASONING_CHOICES.some((c) => c.value === saved.reasoningMode)
-      ? saved.reasoningMode!
-      : saved.inferences === false
-        ? 'false'
-        : '',
-  );
-  /** `reasoningProfile=` of a demand or auto query; empty for the dataset's profile. */
-  let reasoningProfile = $state<ProfileChoice>(
-    PROFILE_CHOICES.some((c) => c.value === saved.reasoningProfile) ? saved.reasoningProfile! : '',
-  );
-  const queryTime = $derived(reasoningMode === 'demand' || reasoningMode === 'auto');
+  const reasoningMode = $derived(reasoningPref.mode);
+  const reasoningProfile = $derived(reasoningPref.profile);
+  const queryTime = $derived(reasoningPref.queryTime);
   let outcomes = $state<Record<string, Outcome>>({});
   /**
    * The last result of each tab that reached the screen. While the slider moves, a read that
@@ -796,10 +755,10 @@
    * which also leaves out RDFS on read and the dataset's query-time default.
    */
   const reasoningFor = (_name?: string | null): api.Reasoning | undefined =>
-    reasoningMode === '' ? undefined : reasoningMode === 'false' ? false : reasoningMode;
+    reasoningPref.reasoning;
   /** `reasoningProfile=` of the selector's demand or auto mode. */
   const profileFor = (r: api.Reasoning | null | undefined): api.QueryTimeProfile | undefined =>
-    (r === 'demand' || r === 'auto') && reasoningProfile ? reasoningProfile : undefined;
+    profileOf(r, reasoningProfile);
   function helperSettings() {
     const reasoning = reasoningFor();
     return { reasoning, reasoningProfile: profileFor(reasoning) };
@@ -858,8 +817,6 @@
     save(STORE_KEY, {
       limit,
       editorH,
-      reasoningMode,
-      reasoningProfile,
     });
   });
 
@@ -4086,7 +4043,7 @@
                   : (REASONING_CHOICES.find((c) => c.value === reasoningMode)?.title ?? '')}
               >
                 <span>Reasoning</span>
-                <select class="select sm" bind:value={reasoningMode} aria-label="Reasoning">
+                <select class="select sm" bind:value={reasoningPref.mode} aria-label="Reasoning">
                   {#each REASONING_CHOICES as c (c.value)}
                     <option value={c.value} title={c.title}>{c.label}</option>
                   {/each}
@@ -4100,7 +4057,7 @@
                   <span>Profile</span>
                   <select
                     class="select sm"
-                    bind:value={reasoningProfile}
+                    bind:value={reasoningPref.profile}
                     aria-label="Reasoning profile"
                   >
                     {#each PROFILE_CHOICES as c (c.value)}
