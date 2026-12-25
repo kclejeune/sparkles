@@ -6,8 +6,7 @@ description: Capability index for SPARQL querying, OWL 2 reasoning, SHACL and Sh
 
 Sparkles is an RDF database that keeps querying, reasoning, validation, search and
 version history in one engine. This page summarizes each area and links to the guide
-that covers it. The [capability matrix](CAPABILITIES.md#capability-status) gives the
-status of each feature, and [getting started](GETTING-STARTED.md) walks through a first dataset.
+that covers it. Each guide records its own status and limits, and [getting started](GETTING-STARTED.md) walks through a first dataset.
 
 | Task | Section |
 |---|---|
@@ -44,9 +43,9 @@ same live graph.
 ## Status, compatibility and gaps
 
 Sparkles is an experimental source build. Before migrating a workload, check the
-[capability matrix](CAPABILITIES.md#capability-status), the
-[compatibility boundaries](CAPABILITIES.md#compatibility-boundaries) and the
-[known gaps](CAPABILITIES.md#known-gaps).
+[feature limitations](guides-limitations.md), the
+[storage limitations](architecture-limitations.md) and the status section of the
+relevant guide.
 
 The [build report](USAGE.md#inspect-a-build) lists the enabled features and readable file
 versions of an installed binary. The [compatibility checks](DEVELOPMENT.md#implemented-compatibility-checks)
@@ -122,7 +121,7 @@ the derived facts, or run while a query is answered.
 | Classify an ontology | [OWL 2 classification](reasoning/owl-classification.md#owl-2-ontologies) finds class, property and individual relationships within configurable size and memory limits. |
 | Resolve imports | [Import policies](API.md#input-graphs-and-imports) map ontology locations, skip imports and limit traversal. The ontology reader also accepts [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models). |
 | Enforce constraints | [SHACL](reasoning/validation.md#shacl) and [ShEx](reasoning/validation.md#shex) guards check a write before it commits. |
-| Start from existing data | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) drafts shapes from observed data. Review the [limits](CAPABILITIES.md#compatibility-boundaries) before enforcing them. |
+| Start from existing data | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) drafts shapes from observed data. Review the [limits](guides-limitations.md#reasoning-and-validation) before enforcing them. |
 | Maintain rules | [SHACL rules](reasoning/validation.md#shacl-rules) and SPIN rules derive triples and update them as data changes. |
 
 OWL 2 DL support is partial. The [classification report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)

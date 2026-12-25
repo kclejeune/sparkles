@@ -88,8 +88,7 @@ The section is complete, and its landing page only routes.
   `docs/guides-limitations.md` and `docs/architecture-limitations.md`.
 - Owns the architecture pages, which are `docs/ARCHITECTURE.md`, `docs/internals/` and
   `docs/reasoning/optimizations.md`.
-- Owns the status pages, which are `docs/FEATURES.md`, `docs/CAPABILITIES.md` and
-  `docs/ROADMAP.md`. The site links to the roadmap in the repository and does not publish it.
+- Owns the status pages, which are `docs/FEATURES.md` and `docs/ROADMAP.md`. The site links to the roadmap in the repository and does not publish it.
 - Needs `cli/` with a page per command, `http-api/` with a page per route group,
   `libraries/` with a page per language, `vocabulary.md`, `conformance.md` and `limits.md`.
 - Generates command pages from the command definitions and endpoint pages from
@@ -136,27 +135,9 @@ become indexes one section at a time, by the same steps.
 An old heading can go once nothing in the repository links to it and one release has
 carried the pointer.
 
-## Capability matrix retirement
+## Retired capability matrix
 
-`docs/CAPABILITIES.md` rates about 50 capabilities in tables, apart from the guides that
-explain them. A reader has to visit two pages to learn whether a feature fits. The status
-of a capability moves into its guide in four steps, and the page keeps its route and
-headings throughout.
-
-1. **Keep it as the status index:** the Reference section links to it under Status and
-   roadmap. New detail goes into the guides, and a rating changes in the same commit as
-   the feature.
-2. **Move the detail:** each guide gains a "Status and limits" section with the rating and
-   the main limit of its capabilities. Rows under "Querying and storage" move to Query and
-   profile, Model and load, and Version and review. "Search and graph analysis" moves to
-   Search and Analyze. "Reasoning and validation" moves to Reason and explain, Validate
-   and Workbench. "Server and security" moves to Deploy. "Agents and interfaces" moves to
-   Agents and AI, Workbench & Console and the library reference. "Evidence and planned
-   extensions" moves to Agents and AI, with planned items left to the roadmap.
-3. **Replace each table with links:** a heading whose rows have all moved keeps a short
-   bulleted list of links to the guide sections.
-4. **Move the boundaries:** "Compatibility boundaries" goes to `deploy/upgrading.md` and
-   the guides, and "Known gaps" goes to `reference/limits.md` with the two existing
-   limitation pages. The old headings stay as pointers.
-
-`docs/FEATURES.md` remains the summary that links to every guide.
+Capability ratings and limits live in each feature guide, so a reader sees whether a
+feature fits beside its instructions. Consolidated limits live in
+`docs/guides-limitations.md` and `docs/architecture-limitations.md`. `docs/FEATURES.md`
+remains the concise index linking to every guide.

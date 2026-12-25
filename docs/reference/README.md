@@ -66,5 +66,4 @@ notes cover [queries](../internals/OPTIMIZATIONS.md) and
 ### Status and roadmap
 
 - [Features](../FEATURES.md) by area, with guide links
-- [Status of each capability](../CAPABILITIES.md)
 - [Roadmap](../ROADMAP.md)

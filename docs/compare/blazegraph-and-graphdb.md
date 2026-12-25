@@ -68,7 +68,7 @@ your own queries before cutting over.
    - **SHACL validation:** load existing SHACL shapes as
      [write-time validation guards](../reasoning/validation.md#write-time-validation) and
      verify any custom constraints against
-     [compatibility boundaries](../CAPABILITIES.md#compatibility-boundaries).
+     [reasoning and validation limits](../guides-limitations.md#reasoning-and-validation).
    - **Lucene, Elasticsearch and Similarity connectors:** replace external search connectors
      with embedded [BM25 full-text](../search/README.md#full-text-search),
      [entity typeahead](../search/README.md#entity-search) and

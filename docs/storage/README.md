@@ -11,7 +11,7 @@ Durable commits are complete. Storage, loading, and compaction are core complete
 is the default, Format 6 and Unix-only Format 7 are opt-in, and server tiering remains
 open. NFS and read-only mounts are unsupported. FSST is off by default, and live indexes,
 vocabulary, and WAL stay unencrypted on disk
-([capability matrix](../CAPABILITIES.md#capability-status),
+([feature index](../FEATURES.md#storage-and-history),
 [limits](../architecture-limitations.md#storage-and-durability)).
 
 One process holds `sparkles.lock` across a dataset and its branches; other processes access

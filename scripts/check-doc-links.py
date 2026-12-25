@@ -21,7 +21,6 @@ PAGES = (
     'docs/learn/sparql.md',
     'docs/learn/ontologies-and-reasoning.md',
     'docs/FEATURES.md',
-    'docs/CAPABILITIES.md',
     'docs/BENCHMARKS.md',
     'docs/ROADMAP.md',
     'docs/ROADMAP-DETAILS.md',

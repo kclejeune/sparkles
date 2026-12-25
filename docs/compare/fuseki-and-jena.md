@@ -94,7 +94,7 @@ stops if the conversion report contains any unsupported item.
 - **Inference and validation:** pick
   [rule materialization or rewriting](../reasoning/README.md#choosing-a-reasoning-mode)
   separately from [OWL 2 classification](../reasoning/owl-classification.md), and test shapes
-  against [compatibility boundaries](../CAPABILITIES.md#compatibility-boundaries).
+  against [reasoning and validation limits](../guides-limitations.md#reasoning-and-validation).
 - **Backups and patches:** pick gzip for Fuseki-style `.nq.gz` dumps or adopt
   [incremental backup repositories](../operations/README.md#backups). Multi-transaction RDF
   Patch uploads apply as one commit.

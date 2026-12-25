@@ -15,7 +15,7 @@ Apache Jena Fuseki HTTP protocols and embeds in Rust, Python, JVM, and Node.js.
 
 Sparkles is experimental and built from source. On-disk formats and APIs can change without
 a migration path, so keep source data and rebuild steps. See the
-[capability matrix](../CAPABILITIES.md) and [known limitations](../guides-limitations.md)
+[feature index](../FEATURES.md) and [known limitations](../guides-limitations.md)
 for scope and gaps.
 
 ## Starting paths

@@ -278,6 +278,6 @@ Each dataset uses local files and a single writer. Key deployment boundaries:
 | Encryption | [Backups](specs/F11-encryption-at-rest.md), spills (`--spill encrypted`), and secrets (`--secrets-key`) encrypt separately; live files need host encryption; opt-in FastCDC, no KMS. |
 | Execution | Automatic reads use streaming cursors (including queries with initial bindings); write txns and collected results default to eager. |
 | Query languages | Read-only GraphQL caps nested cost; no [Cypher frontend](specs/F01-cypher.md). |
-| Reasoning / shapes | JVM binding exposes `SparklesOnt.model` (`OntModel`) while the native server has no Java `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](CAPABILITIES.md#compatibility-boundaries). |
+| Reasoning / shapes | JVM binding exposes `SparklesOnt.model` (`OntModel`) while the native server has no Java `OntModel`; see [classification coverage](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks) and [SHACL/ShEx limits](guides-limitations.md#reasoning-and-validation). |
 | Agents / models | [Ask](specs/C18-natural-language-questions-and-ingest/README.md) validates against caller schema; [accuracy and latency](benchmarks/natural-language/RESULTS.md) vary by model. |
 | Packaging / scale | Build [bindings](integrations/README.md) from source; no database WASM build; [DBpedia](benchmarks/dbpedia/RESULTS.md) measured 1.24B triples on one host. |

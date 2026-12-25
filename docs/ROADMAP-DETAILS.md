@@ -45,7 +45,7 @@ acceptance. Parent rows index their numbered phases. Extensions use the
 spec Outcome's roadmap follow-ups. Shared fixtures, comparisons and
 implementations count once, with their distinct acceptance cases preserved.
 
-The [capability matrix](CAPABILITIES.md#capability-status) records status.
+Each feature guide records current status and limits; the [feature index](FEATURES.md) routes to every guide.
 Complete scope is available in full. Partial scope has a usable subset and
 named gaps. In-progress work has started but remains pending on main. Planned
 work includes designs awaiting implementation. Size estimates run from S for
@@ -834,7 +834,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 
 ### Scope decisions for partially complete capabilities
 
-These decisions fix what completes the adopted v1 capabilities and boundary areas in the [capability matrix](CAPABILITIES.md#capability-status).
+These decisions fix what completes the adopted v1 capabilities and boundary areas summarized in the [feature index](FEATURES.md) and each feature guide.
 
 * Formatting, linting and command-line tools are complete. Item 55 is a Wave G follow-up outside that capability.
 * Paths and graph algorithms are complete for v1. OpenCypher procedures belong to item 20 under additional query languages, and the C23 writer belongs to item 36 under batched updates and triggers. Weighted-betweenness extensions (79, 80) and confirmed micro-cost checks (276) stay in Wave G.

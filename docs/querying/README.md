@@ -9,7 +9,7 @@ use. Sparkles compiles SPARQL 1.0–1.2 and Jena ARQ queries through one planner
 streaming execution over compressed quad indexes. The listed W3C SPARQL suites pass.
 Streaming and disk spill are partial (eligible operators only), and Sparkles omits
 selected ARQ JavaScript and legacy extensions, JSON queries, and `shortest(…)` syntax
-([capability matrix](../CAPABILITIES.md#capability-status),
+([feature index](../FEATURES.md#querying),
 [limits](../guides-limitations.md#querying)).
 
 See [incremental views and live queries](incremental-views.md) for Z-set views, SSE, and

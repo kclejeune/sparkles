@@ -24,7 +24,7 @@ clustering.
 | Property graphs / Neo4j | Directed labeled graphs with edge properties. | SPARQL replaces openCypher and GQL, and RDF 1.2 triple terms model edge properties. Multi-node clusters have no equivalent. | [Property graphs](compare/property-graphs.md) |
 
 See [Benchmarks](BENCHMARKS.md) for numbers, [known tradeoffs](BENCHMARKS.md#known-tradeoffs)
-where peers lead, [capability status](CAPABILITIES.md#capability-status) for scope and
+where peers lead, [feature index](FEATURES.md) for scope and
 [Migration to Sparkles](compare/migration.md) for the shared transfer workflow.
 
 ## Feature comparison by engine
@@ -74,7 +74,7 @@ unsupported queries immediately. Inspect `dsg.stats()` and
   ([full-text](search/README.md#full-text-search)), [GeoSPARQL defaults](#geosparql),
   [reasoning](reasoning/README.md#reasoning) versus
   [OWL 2 classification](reasoning/owl-classification.md#owl-2-ontologies) and
-  [SHACL/ShEx limits](CAPABILITIES.md#compatibility-boundaries).
+  [SHACL/ShEx limits](guides-limitations.md#reasoning-and-validation).
 - **Formats, CLI and UI:** check
   [RDF 1.2 formats](querying/formats-and-tooling.md#rdf-12-and-result-formats),
   [CLI exit codes](querying/formats-and-tooling.md#command-line) and the
@@ -242,5 +242,5 @@ No published benchmarks compare Sparkles against Neo4j
   definitions or datum grids, and GeoSPARQL vocabulary inference derives geometry classes.
 
 See [Architecture](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays),
-[optimizations](internals/OPTIMIZATIONS.md) and [known gaps](CAPABILITIES.md#known-gaps)
+[optimizations](internals/OPTIMIZATIONS.md) and [known limitations](guides-limitations.md)
 for storage internals and remaining operational limits.

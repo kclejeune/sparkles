@@ -65,4 +65,4 @@ Restart the server after an interrupted delete or in-place restore; startup reco
 from `delete.json` and `config.json`. Keep unclear `.kept-*` or `.replaced-*` directories
 and stop all processes before manual recovery. Pin a build whenever scripts rely on exact
 JSON fields or exit codes ([API compatibility](../DEVELOPMENT.md#api-compatibility),
-[compatibility boundaries](../CAPABILITIES.md#compatibility-boundaries)).
+[storage limitations](../architecture-limitations.md#storage-and-durability)).

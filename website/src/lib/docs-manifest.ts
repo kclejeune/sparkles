@@ -236,6 +236,7 @@ const REFERENCE: TopSection = {
     page("reference/cli", "CLI reference", "reference/cli.md"),
     page("reference/http-api", "HTTP API", "reference/http-api.md"),
     page("environment", "Environment variables", "ENVIRONMENT.md"),
+    page("features", "Feature index", "FEATURES.md"),
   ],
   groups: [
     {
@@ -253,13 +254,6 @@ const REFERENCE: TopSection = {
       ],
     },
     ARCHITECTURE,
-    {
-      label: "Status",
-      pages: [
-        page("features", "Feature index", "FEATURES.md"),
-        page("capabilities", "Standards and compatibility", "CAPABILITIES.md"),
-      ],
-    },
     {
       label: "Full specifications",
       collapsed: true,

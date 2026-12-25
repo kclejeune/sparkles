@@ -20,7 +20,7 @@ The bindings depend on these parts of Sparkles:
 * the Python bindings of [P01](../P01-python-bindings.md), whose surface, error mapping and
   transaction worker this spec follows.
 
-It closes the known gap "Embedding" in [FEATURES.md](../../CAPABILITIES.md#known-gaps) for the
+It closes the known gap "Embedding" in [known limitations](../../guides-limitations.md#libraries-server-and-operations) for the
 JVM, where the database has Rust and Python APIs only.
 
 ## 1. Summary, goals, non-goals

@@ -99,7 +99,7 @@ hosts.
 
 Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs);
 review [engine comparisons](docs/COMPARISON.md) and
-[compatibility boundaries](docs/CAPABILITIES.md#compatibility-boundaries) before
+[known limitations](docs/guides-limitations.md) before
 migrating an existing Fuseki deployment.
 
 ## Web UI
@@ -185,7 +185,7 @@ consequences with proofs, or browse [visual use cases](docs/use-cases/README.md)
 | [Learn](docs/learn/README.md) | Semantic Web guide covering RDF 1.2, SPARQL, OWL reasoning, and [use cases](docs/use-cases/README.md). |
 | [Guides](docs/guides/README.md) | Querying, reasoning, validation, search, versioning, AI, and the [web workbench](docs/guides/workbench.md). |
 | [Deploy](docs/deploy/README.md) | Server setup, access control, backups, replication, sizing, and monitoring. |
-| [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [bindings](docs/reference/bindings.md), [environment](docs/ENVIRONMENT.md), and [capabilities](docs/CAPABILITIES.md). |
+| [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [bindings](docs/reference/bindings.md), [environment](docs/ENVIRONMENT.md), and [features](docs/FEATURES.md). |
 | [Benchmarks](docs/BENCHMARKS.md) | Methodology, published results, charts, raw records, and [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs). |
 | [Compare](docs/COMPARISON.md) | Engine tradeoffs against Jena, QLever, Fluree, and Oxigraph, plus [migration](docs/compare/migration.md). |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, storage layout, execution engine, and [feature index](docs/FEATURES.md). |

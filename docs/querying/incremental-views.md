@@ -14,7 +14,7 @@ MCP, language bindings, and the web UI. Graph views, `onFailure: reject`, and
 `declassify: true` return `unsupported-option`. Commit-time triggers and window witnesses
 remain open. The shared worker pool serializes independent datasets across rounds, and
 backups or clones restore views suspended
-([capability matrix](../CAPABILITIES.md#capability-status),
+([feature index](../FEATURES.md#querying),
 [limits](../guides-limitations.md#querying)).
 
 ```mermaid

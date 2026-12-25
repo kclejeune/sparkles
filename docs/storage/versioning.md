@@ -11,7 +11,7 @@ and branches are core complete. Git export and import are partial without server
 sync. Expired commit metadata can remain in the catalog, and historical text search needs
 `text: true` pins. Clones omit snapshot text indexes and `git-sync.json`. Direct Rust
 branch mutations check conflicts only on the calling thread, and change requests cover
-governed vocabularies only ([capability matrix](../CAPABILITIES.md#capability-status),
+governed vocabularies only ([feature index](../FEATURES.md#storage-and-history),
 [limits](../architecture-limitations.md#versioning-and-branches)).
 
 See [storage](README.md) for WAL durability and compaction.
