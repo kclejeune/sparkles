@@ -2019,3 +2019,111 @@ async fn mid_stream_timeout_after_handoff_aborts_and_releases_resources() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+/// A watched `SELECT` of the dataset `name` under the request ID `id`.
+fn watched_request(name: &str, id: &str, execution: &str) -> Request<Body> {
+    Request::post(format!("/{name}/sparql?execution={execution}"))
+        .header(header::CONTENT_TYPE, "application/sparql-query")
+        .header(header::ACCEPT, "application/sparql-results+json")
+        .header("x-request-id", id)
+        .header("sparkles-progress", "true")
+        .body(Body::from("SELECT ?s ?o WHERE { ?s <urn:live:p> ?o }"))
+        .unwrap()
+}
+
+async fn running_query(app: &Router, id: &str) -> serde_json::Value {
+    let req = Request::get(format!("/$/running/{id}"))
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{id}");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn live_data(state: &AppState, name: &str) {
+    let data = (0..500)
+        .map(|i| format!("<urn:live:s{i}> <urn:live:p> {i} .\n"))
+        .collect();
+    load_turtle(state, name, data);
+}
+
+/// The progress of a query whose producer has finished stays charged to the pool while its
+/// answer is unread, and is among the ended queries once the charge is gone (U04).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_progress_of_an_unread_answer_stays_charged() {
+    let s = pool_server(None, None);
+    live_data(&s.state, "live_unread");
+    let pool = s.state.catalog.pool().unwrap().clone();
+    for (id, read, outcome) in [("read", true, "ok"), ("left", false, "cancelled")] {
+        let resp = s
+            .app
+            .clone()
+            .oneshot(watched_request("live_unread", id, "streaming"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // the producer ends and gives back the query's grant, and the progress stays
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while running_query(&s.app, id).await["outcome"] != "ok" || pool.granted() >= 1 << 20 {
+            assert!(std::time::Instant::now() < deadline, "{}", pool.granted());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let live = running_query(&s.app, id).await;
+        assert_eq!(live["state"], "running");
+        // the numbers of a parsed plan can be written shorter
+        let plan = live["plan"].to_string().len() as u64;
+        assert!(pool.granted() >= plan / 2, "{} {plan}", pool.granted());
+
+        if read {
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+        } else {
+            drop(resp);
+        }
+        assert!(wait_pool_zero(&s.state, Duration::from_secs(5)).await);
+        let ended = running_query(&s.app, id).await;
+        assert_eq!(ended["state"], "ended");
+        assert_eq!(ended["outcome"], outcome, "{id}");
+        assert_eq!(ended["plan"], live["plan"]);
+    }
+}
+
+/// A client that disconnects before its query has a cursor cancelled it, whatever the
+/// producer finds later (U04).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_before_the_cursor_opens_is_a_cancelled_end() {
+    use crate::algo::probe::{CURRENT, Gate, Probe, Release};
+
+    let s = pool_server(None, None);
+    live_data(&s.state, "live_early");
+    for execution in ["auto", "streaming"] {
+        let id = format!("early-{execution}");
+        let gate = Arc::new(Gate::default());
+        let probe = Probe {
+            blocking: Some(gate.clone()),
+            ..Default::default()
+        };
+        let request = watched_request("live_early", &id, execution);
+        let request = tokio::spawn(CURRENT.scope(probe, s.app.clone().oneshot(request)));
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the producer starts");
+        let release = Release(gate.clone());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        let end = running_query(&s.app, &id).await;
+        assert_eq!(end["state"], "ended");
+        assert_eq!(end["outcome"], "cancelled");
+        assert!(end.get("plan").is_none(), "{end:#}");
+        // the producer runs now, and changes nothing
+        drop(release);
+        assert_eq!(running_query(&s.app, &id).await, end);
+        assert!(wait_pool_zero(&s.state, Duration::from_secs(5)).await);
+    }
+}

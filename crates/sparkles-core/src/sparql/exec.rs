@@ -622,6 +622,15 @@ impl Serialize for PlanWithId<'_> {
     }
 }
 
+/// The patterns of a node, written without the pointers that share them.
+struct Patterns<'a>(&'a [std::sync::Arc<PlanPattern>]);
+
+impl Serialize for Patterns<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|pattern| &**pattern))
+    }
+}
+
 /// The stack a level of a recursion over a [`PlanInfo`] wants left before it runs.
 pub(super) const PLAN_RED_ZONE: usize = 64 << 10;
 
@@ -641,9 +650,12 @@ impl PlanInfo {
     /// Write `id`, when the plan is written with ids, and every member except `children`,
     /// for a caller that writes the children in its own form (the operator of a
     /// [`CursorPlan`](super::CursorPlan)).
-    pub(super) fn serialize_members<M: serde::ser::SerializeMap>(
+    ///
+    /// Nothing here allocates, since a cursor's plan is measured before the query's budget
+    /// has admitted anything for it.
+    pub(super) fn serialize_members<M: serde::ser::SerializeMap, I: Serialize + ?Sized>(
         &self,
-        id: Option<&str>,
+        id: Option<&I>,
         m: &mut M,
     ) -> std::result::Result<(), M::Error> {
         if let Some(id) = id {
@@ -701,8 +713,7 @@ impl PlanInfo {
         }
         if let Some(r) = &self.refs {
             if !r.patterns.is_empty() {
-                let patterns: Vec<&PlanPattern> = r.patterns.iter().map(|p| &**p).collect();
-                m.serialize_entry("patterns", &patterns)?;
+                m.serialize_entry("patterns", &Patterns(&r.patterns))?;
             }
             if !r.filter_vars.is_empty() {
                 m.serialize_entry("filterVars", &r.filter_vars)?;

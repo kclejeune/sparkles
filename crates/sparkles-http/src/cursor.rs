@@ -428,19 +428,13 @@ fn finish_serialized_response(
         }
         stream::Serialized::Whole { body, .. } => {
             describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
-            Body::from_stream(CancelBody {
-                inner: Body::from(body).into_data_stream(),
-                _guard: guard,
-            })
+            Body::from_stream(CancelBody::new(guard, Body::from(body).into_data_stream()))
         }
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
             if let Some((key, _)) = quick {
                 QUICK.record(key, f64::INFINITY);
             }
-            Body::from_stream(CancelBody {
-                inner: body.into_data_stream(),
-                _guard: guard,
-            })
+            Body::from_stream(CancelBody::new(guard, body.into_data_stream()))
         }
     };
     let mut response = build_cursor_headers(
@@ -500,7 +494,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
         options,
         params,
         uri,
-        guard,
+        mut guard,
         limit,
         prefixes: prefix_map,
         io,
@@ -535,7 +529,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
     // `Sparkles-Describe-Truncated` as the eager answer does.
     let early = !(options.describe.max_triples.is_some() && names_describe(&query));
     let open_ds = ds.clone();
-    let opened = stream::open_and_serialize_controlled::<OpenMeta, OpenState, _, _, _>(
+    let opening = stream::open_and_serialize_controlled::<OpenMeta, OpenState, _, _, _>(
         limit,
         early,
         timeouts,
@@ -655,9 +649,11 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 &shared,
             );
         },
-    )
-    .await
-    .map_err(|e| with_timeout(e, timeout))?;
+    );
+    let opened = guard
+        .waiting(opening)
+        .await
+        .map_err(|e| with_timeout(e, timeout))?;
 
     let stream::OpenedSerialized { meta, serialized } = opened;
     finish_serialized_response(
@@ -690,7 +686,7 @@ pub(super) async fn run_auto_pool(
         at,
         params,
         uri,
-        guard,
+        mut guard,
         limit,
         format,
         thrift: _,
@@ -725,7 +721,7 @@ pub(super) async fn run_auto_pool(
     let final_report = deferred.clone();
 
     let open_ds = ds.clone();
-    let opened = stream::open_and_serialize_controlled(
+    let opening = stream::open_and_serialize_controlled(
         limit,
         /* early */ false,
         timeouts,
@@ -852,8 +848,8 @@ pub(super) async fn run_auto_pool(
                 &shared,
             );
         },
-    )
-    .await;
+    );
+    let opened = guard.waiting(opening).await;
 
     let opened = match opened {
         Ok(opened) => opened,
@@ -1670,15 +1666,50 @@ pub(super) async fn serve(
     )
 }
 
+/// A body that keeps its query registered until the client has read it or gone away.
 struct CancelBody {
+    /// Dropped before the body, so that the query is cancelled and its end is settled
+    /// before the producer finds that nobody reads.
+    guard: Registration,
     inner: BodyDataStream,
-    _guard: Registration,
 }
+
+impl CancelBody {
+    fn new(mut guard: Registration, inner: BodyDataStream) -> Self {
+        guard.answering();
+        Self { guard, inner }
+    }
+}
+
 impl Stream for CancelBody {
     type Item = Result<Bytes, axum::Error>;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().inner).poll_next(cx)
+        let this = self.get_mut();
+        let next = Pin::new(&mut this.inner).poll_next(cx);
+        match &next {
+            Poll::Ready(None) => this.guard.answered(None),
+            Poll::Ready(Some(Err(error))) => this.guard.answered(transport_failure(error)),
+            _ => {}
+        }
+        next
     }
+}
+
+/// The outcome of a body whose own timers or cancellation ended it, which its producer
+/// reports only later. Any other failure was the producer's to tell.
+fn transport_failure(error: &axum::Error) -> Option<progress::Outcome> {
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::TimedOut => Some(progress::Outcome::Timeout),
+                std::io::ErrorKind::ConnectionAborted => Some(progress::Outcome::Cancelled),
+                _ => None,
+            };
+        }
+        cause = error.source();
+    }
+    None
 }
 
 /// Test-only counters of which cursor route handled a request (keyed by quick-query key

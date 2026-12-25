@@ -18,19 +18,23 @@
 //! What a watched query keeps for its readers, the plan as JSON and one node per operator,
 //! is admitted to the query's memory budget before it is allocated. A query whose budget
 //! has no room for its plan is refused like any other. What it would only add while it
-//! runs or when it ends is left out instead.
+//! runs or when it ends is left out instead. The bytes stay admitted until the progress is
+//! [released](Progress::release) or dropped, since a response that nobody reads can keep a
+//! progress long after its cursor and the query's context are gone.
 //!
 //! [`QueryOptions::progress`]: super::QueryOptions::progress
 
-use super::ctx::{Ctx, RetainedCharge};
+use super::ctx::Ctx;
 use super::cursor::{CursorPlan, CursorStatus};
 use super::exec::{MAX_ID_DEPTH, PlanInfo};
+use super::pool::PoolGrant;
+use super::query_memory::QueryMemoryLease;
 use crate::Error;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -193,23 +197,27 @@ pub struct Progress {
 #[derive(Debug, Default)]
 struct Live {
     plan: Option<Arc<RawValue>>,
-    plan_charge: Option<RetainedCharge>,
+    plan_lease: Option<QueryMemoryLease>,
     /// The caller's view hides data, so the counters the plan leaves out stay out.
     redacted: bool,
     nodes: Vec<Node>,
     /// The bytes of `nodes`, and what of them the query's budget admitted. A ledger without
-    /// a charge, as unit tests build it, has no bound of its own.
+    /// a query, as unit tests build it, has no bound of its own.
     node_bytes: u64,
     admitted: u64,
-    node_charges: Vec<RetainedCharge>,
+    node_leases: Vec<QueryMemoryLease>,
+    /// The query that admits more nodes, without keeping it.
+    ctx: Option<Weak<Ctx>>,
+    /// What the leases held, once the query has ended (see [`Progress::settle`]).
+    idle: Option<PoolGrant>,
     /// The operators being pulled, each below the one before it.
     active: Vec<u32>,
     last: Option<Reading>,
     rows_sent: u64,
     outcome: Option<Outcome>,
     ended: Option<Instant>,
-    /// The query was abandoned, and nothing more is kept for its readers.
-    closed: bool,
+    /// The end was published, and nothing changes any more.
+    sealed: bool,
 }
 
 #[derive(Debug)]
@@ -338,42 +346,46 @@ impl Progress {
         let Some(bytes) = written_bytes(plan) else {
             return Ok(None);
         };
-        if self.live.lock().closed {
+        if self.live.lock().sealed {
             return Ok(None);
         }
         let mut count = 0;
         let node_bytes = tree_bytes(plan, 1, 1, &mut count);
-        let node_charge = ctx.charge(node_bytes)?.into_retained(node_bytes)?;
-        let writing = ctx.charge(bytes.saturating_mul(WRITING))?;
+        let node_lease = ctx.output_lease(node_bytes)?;
+        let mut plan_lease = ctx.output_lease(bytes.saturating_mul(WRITING))?;
         let Some(json) = raw(plan) else {
             return Ok(None);
         };
-        let plan_charge = writing.into_retained(bytes)?;
+        plan_lease.resize(ctx.mem_limit, bytes)?;
         let mut live = self.live.lock();
-        if live.closed {
+        if live.sealed {
             return Ok(None);
         }
         live.redacted = ctx.should_redact_plan();
         live.nodes = Vec::with_capacity(count);
         live.node_bytes = 0;
         live.admitted = node_bytes;
-        live.node_charges = node_charge.into_iter().collect();
+        live.node_leases = vec![node_lease];
+        live.ctx = Some(Arc::downgrade(ctx));
         live.add(None, 0, plan);
         live.plan = Some(json);
-        live.plan_charge = plan_charge;
+        live.plan_lease = Some(plan_lease);
         drop(live);
         Ok(Some(Handle::new(self, ctx, 0)))
     }
 
     pub(super) fn sent(&self, rows: u64) {
-        self.live.lock().rows_sent = rows;
+        let mut live = self.live.lock();
+        if !live.sealed {
+            live.rows_sent = rows;
+        }
     }
 
     /// The query failed, before or while it ran. A failure after its last row, such as a
     /// result over its size limit, replaces the outcome `ok`.
     pub(super) fn fail(&self, error: &Error) {
         let mut live = self.live.lock();
-        if matches!(live.outcome, None | Some(Outcome::Ok)) {
+        if !live.sealed && matches!(live.outcome, None | Some(Outcome::Ok)) {
             live.end(Outcome::of(error));
         }
     }
@@ -382,7 +394,7 @@ impl Progress {
     /// as the first row of an ASK. A cursor that is closed without this was abandoned.
     pub(super) fn satisfied(&self) {
         let mut live = self.live.lock();
-        if live.outcome.is_none() {
+        if !live.sealed && live.outcome.is_none() {
             live.end(Outcome::Ok);
         }
     }
@@ -391,12 +403,19 @@ impl Progress {
     /// stack that fits the plan's depth. The planned tree stays when the budget has no room
     /// to write the executed one.
     pub(super) fn finish(&self, ctx: &Ctx, plan: &CursorPlan, status: CursorStatus) {
+        if self.live.lock().sealed {
+            return;
+        }
         let executed = written_bytes(plan).and_then(|bytes| {
-            let writing = ctx.try_charge_optional(bytes.saturating_mul(WRITING))?;
+            let mut lease = ctx.optional_lease(bytes.saturating_mul(WRITING))?;
             let json = raw(plan)?;
-            Some((json, writing.into_retained(bytes).ok()?))
+            lease.resize(ctx.mem_limit, bytes).ok()?;
+            Some((json, lease))
         });
         let mut live = self.live.lock();
+        if live.sealed {
+            return;
+        }
         if live.outcome.is_none() {
             live.end(match status {
                 CursorStatus::Failed => Outcome::Error,
@@ -416,43 +435,99 @@ impl Progress {
         }
         live.active.clear();
         live.last = None;
-        if let Some((json, charge)) = executed.filter(|_| !live.closed) {
+        let planned = executed.map(|(json, lease)| {
             live.plan = Some(json);
-            live.plan_charge = charge;
+            live.plan_lease.replace(lease)
+        });
+        drop(live);
+        drop(planned);
+        self.settle(ctx);
+    }
+
+    /// Hold what this keeps by a grant of its own, now that the query of `ctx` is over. The
+    /// query's grant and ledger can then go with its context, however long the progress
+    /// stays. When the pool has no room for both at once, the query's are kept instead.
+    /// Without a pool the leases stay as they are.
+    fn settle(&self, ctx: &Ctx) {
+        let Some(pool) = ctx.grant().map(|grant| grant.pool()) else {
+            return;
+        };
+        let held = self.live.lock().leased();
+        if held == 0 {
+            return;
         }
+        let idle = pool.empty_grant();
+        if idle.charge(held).is_err() {
+            return;
+        }
+        idle.trim_to_used();
+        let mut live = self.live.lock();
+        // a release in the meantime left nothing to hold
+        if live.leased() != held {
+            drop(live);
+            return;
+        }
+        live.idle = Some(idle);
+        let leases = live.take_leases();
+        drop(live);
+        drop(leases);
     }
 
     /// Record the `outcome` that the query's caller settled on. It replaces the one that the
     /// cursor saw, as the caller knows more: a response can fail after its last row, and a
-    /// preview has enough rows when its cursor is closed.
+    /// preview has enough rows when its cursor is closed. Once the progress is
+    /// [sealed](Self::seal) it changes nothing.
     pub fn conclude(&self, outcome: Outcome) {
         let mut live = self.live.lock();
+        if live.sealed {
+            return;
+        }
         live.end(outcome);
         if outcome == Outcome::Ok {
             live.satisfy();
         }
     }
 
-    /// Nobody waits for the query any more. One that has not ended, because its consumer
-    /// went away or cancelled it, ends as cancelled, and one that was never planned as an
-    /// error unless it was `cancelled`.
-    pub fn abandon(&self, cancelled: bool) {
+    /// The cursor is gone. A query that has not ended was given up by its consumer.
+    fn dropped(&self, ctx: &Ctx) {
         let mut live = self.live.lock();
-        if live.outcome.is_none() {
-            let outcome = if cancelled || live.plan.is_some() {
-                Outcome::Cancelled
-            } else {
-                Outcome::Error
-            };
-            live.end(outcome);
+        if !live.sealed && live.outcome.is_none() {
+            live.end(Outcome::Cancelled);
         }
-        // what stays readable now is its keeper's to bound (see `retained_bytes`), so it
-        // does not grow any more
-        live.closed = true;
-        let plan_charge = live.plan_charge.take();
-        let node_charges = std::mem::take(&mut live.node_charges);
         drop(live);
-        drop((plan_charge, node_charges));
+        self.settle(ctx);
+    }
+
+    /// Settle the outcome for good, before the end is published. Nothing that the query
+    /// still does changes a later snapshot.
+    ///
+    /// `gone` says that the reader went away before it had the whole answer, which makes a
+    /// query `cancelled` that had no failure of its own. Of the others, one without an
+    /// outcome ends as cancelled when it was `cancelled` or was planned, and as an error
+    /// when it never came to a plan.
+    pub fn seal(&self, gone: bool, cancelled: bool) {
+        let mut live = self.live.lock();
+        if live.sealed {
+            return;
+        }
+        let outcome = match live.outcome {
+            None if gone || cancelled || live.plan.is_some() => Outcome::Cancelled,
+            None => Outcome::Error,
+            Some(Outcome::Ok) if gone => Outcome::Cancelled,
+            Some(outcome) => outcome,
+        };
+        live.end(outcome);
+        live.sealed = true;
+    }
+
+    /// Give back the memory that the query was charged for this progress, once its keeper
+    /// accounts for its [`retained_bytes`](Self::retained_bytes) or drops it. Seal it
+    /// first, so that it does not grow any more.
+    pub fn release(&self) {
+        let mut live = self.live.lock();
+        let held = (live.take_leases(), live.idle.take());
+        drop(live);
+        drop(held);
     }
 
     /// The bytes that this progress holds, for a caller that keeps it after the query.
@@ -525,6 +600,9 @@ impl Handle {
     pub(super) fn enter(&self) {
         let now = Reading::take(&self.ctx);
         let mut live = self.progress.live.lock();
+        if live.sealed {
+            return;
+        }
         live.charge(now);
         live.active.push(self.node);
         let node = &mut live.nodes[self.node as usize];
@@ -538,6 +616,9 @@ impl Handle {
     pub(super) fn exit(&self, pulled: Pulled<'_>) {
         let now = Reading::take(&self.ctx);
         let mut live = self.progress.live.lock();
+        if live.sealed {
+            return;
+        }
         live.leave(self.node, now, pulled.batch);
         live.nodes[self.node as usize].fraction = pulled.fraction;
         live.counts(self.node, pulled.rows as u64, pulled.done);
@@ -547,29 +628,36 @@ impl Handle {
     /// The operator let go of what it held, without producing anything.
     pub(super) fn released(&self) {
         let now = Reading::take(&self.ctx);
-        self.progress.live.lock().leave(self.node, now, None);
+        let mut live = self.progress.live.lock();
+        if !live.sealed {
+            live.leave(self.node, now, None);
+        }
     }
 
     /// A parent read the operator's input itself.
     pub(super) fn counted(&self, rows: usize, done: bool) {
-        self.progress
-            .live
-            .lock()
-            .counts(self.node, rows as u64, done);
+        let mut live = self.progress.live.lock();
+        if !live.sealed {
+            live.counts(self.node, rows as u64, done);
+        }
     }
 
     /// The operator will not run.
     pub(super) fn skipped(&self) {
-        self.progress.live.lock().nodes[self.node as usize].state = NodeState::Skipped;
+        let mut live = self.progress.live.lock();
+        if !live.sealed {
+            live.nodes[self.node as usize].state = NodeState::Skipped;
+        }
     }
 }
 
-/// The progress of a cursor whose drop ends the query, if nothing ended it before.
+/// The progress of a cursor whose drop ends the query, if nothing ended it before. The
+/// memory stays charged for whoever still holds the progress.
 pub(super) struct Owner(pub Handle);
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.0.progress.abandon(false);
+        self.0.progress.dropped(&self.0.ctx);
     }
 }
 
@@ -640,27 +728,38 @@ impl Planned for PlanInfo {
 }
 
 impl Live {
+    /// The bytes that the query's ledger holds for this.
+    fn leased(&self) -> u64 {
+        self.plan_lease
+            .iter()
+            .chain(&self.node_leases)
+            .map(|lease| lease.bytes)
+            .sum()
+    }
+
+    /// Take the leases out, for the caller to drop without the lock.
+    fn take_leases(&mut self) -> (Option<QueryMemoryLease>, Vec<QueryMemoryLease>) {
+        (
+            self.plan_lease.take(),
+            std::mem::take(&mut self.node_leases),
+        )
+    }
+
     /// Admit `bytes` more of nodes, unless the query's budget has no room for them.
     fn admit(&mut self, bytes: u64) -> bool {
-        if self.closed {
+        if self.sealed || self.idle.is_some() {
             return false;
         }
         let used = self.node_bytes + bytes;
-        if let Some(first) = self.node_charges.first()
+        if let Some(ctx) = &self.ctx
             && used > self.admitted
         {
-            let Some(ctx) = first.owner() else {
-                return false;
-            };
             let step = (used - self.admitted).max(GROWTH);
             // optional, so that a refusal leaves no trace in the query that it watches
-            let Some(held) = ctx.try_charge_optional(step) else {
+            let Some(lease) = ctx.upgrade().and_then(|ctx| ctx.optional_lease(step)) else {
                 return false;
             };
-            let Ok(Some(charge)) = held.into_retained(step) else {
-                return false;
-            };
-            self.node_charges.push(charge);
+            self.node_leases.push(lease);
             self.admitted += step;
             if let Some(last) = &mut self.last {
                 // it is no operator's

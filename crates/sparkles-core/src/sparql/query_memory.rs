@@ -2482,6 +2482,13 @@ pub(crate) struct QueryMemoryLease {
     pub(crate) bytes: u64,
     pub(crate) service: Option<Arc<crate::algo::ServiceMemory>>,
 }
+impl std::fmt::Debug for QueryMemoryLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryLease")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 impl QueryMemoryLease {
     pub(crate) fn retire_service(&mut self) -> Result<()> {
         let ledger = self.ledger.clone();

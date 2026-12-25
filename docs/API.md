@@ -1099,13 +1099,18 @@ the code `no-progress`.
 
 `outcome` is that of the response. It is `ok` when the whole answer was written, also for
 an `ASK` or a `send` limit that needed only some of the rows, and `budget` when the
-response went over its size limit. A query that was cancelled, or whose client went away
-before the end, is `cancelled`.
+response went over its size limit. A query that was cancelled is `cancelled`, and so is one
+whose client went away before it had read the whole answer, also when the query itself had
+finished. An answer that the server sends whole, with a `Content-Length`, counts as
+written once it is handed to the connection. The outcome and the counts of an ended query
+do not change.
 
 The planned tree and the counts of the operators are charged to the query's memory budget,
 so a query that has no room for them fails with `budget-exceeded`. Operators that the
 query adds while it runs are left out when the budget has no room for them, and the `end`
-event then has the planned tree when there is no room for the executed one.
+event then has the planned tree when there is no room for the executed one. They stay
+charged to the server's query memory while the answer of a finished query waits for its
+reader, and count toward the 32 MiB of the ended queries from the end on.
 
 The operators have the IDs of the executed plan, and at the end their rows are the
 plan's `actualRows`. The time of a query is divided among its operators, so the `selfMs`

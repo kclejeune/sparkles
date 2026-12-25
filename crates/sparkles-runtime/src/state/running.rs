@@ -5,7 +5,7 @@
 use super::*;
 use crate::auth::{Endpoint, Level, Principal, ServerPerm, on_branch};
 use crate::obs::CancelOnDrop;
-use sparkles::sparql::progress::Progress;
+use sparkles::sparql::progress::{Outcome, Progress};
 use sparkles::sparql::{QueryOptions, QueryTelemetry};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -134,27 +134,97 @@ pub struct Registration {
     key: (String, String),
     /// The query, when it was asked for its progress.
     watched: Option<Arc<Query>>,
-    _disconnect: CancelOnDrop,
+    /// Whether the client still waits for something, so that a drop means that it went
+    /// away.
+    waiting: bool,
+    disconnect: CancelOnDrop,
+}
+
+/// Cancels a query whose request is dropped while its handler waits. It is dropped before
+/// the work that it waits for, so a producer that finds its reader gone finds the query
+/// cancelled and its outcome settled.
+struct Gone<'a>(Option<&'a Registration>);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        if let Some(registration) = self.0 {
+            registration.gone();
+        }
+    }
 }
 
 impl Registration {
     pub fn id(&self) -> &str {
         &self.key.1
     }
+
+    /// Wait for `work`, whose result the client waits for. When the request is dropped
+    /// meanwhile, the query ends as cancelled.
+    pub async fn waiting<T>(&mut self, work: impl Future<Output = T>) -> T {
+        self.waiting = true;
+        let result = {
+            let mut work = std::pin::pin!(work);
+            let mut gone = Gone(Some(&*self));
+            let result = work.as_mut().await;
+            gone.0 = None;
+            result
+        };
+        self.waiting = false;
+        result
+    }
+
+    /// The client now reads the answer, and went away if this drops before
+    /// [`answered`](Self::answered).
+    pub fn answering(&mut self) {
+        self.waiting = true;
+    }
+
+    /// The client has the whole answer, or the failure that ends it. `failure` is the
+    /// outcome of an answer that its transport gave up, which the query itself does not
+    /// know.
+    pub fn answered(&mut self, failure: Option<Outcome>) {
+        self.waiting = false;
+        if let Some(outcome) = failure
+            && let Some(progress) = self.progress()
+        {
+            progress.conclude(outcome);
+        }
+    }
+
+    fn progress(&self) -> Option<&Progress> {
+        let watch = self.watched.as_ref()?.watch.as_ref()?;
+        Some(&watch.progress)
+    }
+
+    /// The client went away before it had the whole answer.
+    fn gone(&self) {
+        self.disconnect.0.store(true, Ordering::Relaxed);
+        if let Some(progress) = self.progress() {
+            progress.seal(true, true);
+        }
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        if self.waiting {
+            self.gone();
+        }
         let watched = self.watched.take();
         if let Some(query) = &watched
             && let Some(watch) = &query.watch
         {
-            watch.progress.abandon(query.cancel.load(Ordering::Relaxed));
+            // the outcome is final before a reader can see the end
+            watch
+                .progress
+                .seal(false, query.cancel.load(Ordering::Relaxed));
             // It is among the ended queries before it leaves the active ones, so a reader
             // that looks at the active ones first always finds it.
             let bytes = watch.progress.retained_bytes();
             let gone = self.registry.ended.lock().keep(query.clone(), bytes);
             drop(gone);
+            // the ended queries account for it now
+            watch.progress.release();
         }
         self.registry.entries.lock().remove(&self.key);
         if let Some(watch) = watched.as_ref().and_then(|query| query.watch.as_ref()) {
@@ -217,7 +287,8 @@ impl RunningQueries {
             registry: self.clone(),
             key,
             watched,
-            _disconnect: disconnect,
+            waiting: false,
+            disconnect,
         }
     }
 
@@ -307,6 +378,113 @@ mod tests {
             telemetry: Default::default(),
             watch: None,
         })
+    }
+
+    /// A registered query that reports to the progress it returns.
+    fn registered(registry: &Arc<RunningQueries>, id: &str) -> (Registration, Arc<Progress>) {
+        let progress = Progress::new();
+        let watch = Watch::new(&Principal::local(), "wiki", progress.clone());
+        let mut query = query(id);
+        let entry = Arc::get_mut(&mut query).unwrap();
+        entry.watch = Some(watch);
+        let cancel = entry.cancel.clone();
+        let key = (query.access_id.clone(), query.id.clone());
+        registry.entries.lock().insert(key.clone(), query.clone());
+        let registration = Registration {
+            registry: registry.clone(),
+            key,
+            watched: Some(query),
+            waiting: false,
+            disconnect: CancelOnDrop(cancel),
+        };
+        (registration, progress)
+    }
+
+    /// What a producer that finds its reader gone sees and reports.
+    struct Producer {
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Progress>,
+    }
+
+    impl Drop for Producer {
+        fn drop(&mut self) {
+            assert!(self.cancel.load(Ordering::Relaxed));
+            assert_eq!(self.progress.snapshot().outcome, Some(Outcome::Cancelled));
+            self.progress.conclude(Outcome::Error);
+        }
+    }
+
+    #[test]
+    fn a_client_that_leaves_before_the_answer_cancels_its_query_first() {
+        let registry = Arc::new(RunningQueries::default());
+        let (mut registration, progress) = registered(&registry, "early");
+        let producer = Producer {
+            cancel: registration.disconnect.0.clone(),
+            progress: progress.clone(),
+        };
+        let mut request = Box::pin(registration.waiting(async move {
+            let _producer = producer;
+            std::future::pending::<()>().await;
+        }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        assert_eq!(progress.snapshot().outcome, None);
+        drop(request);
+        drop(registration);
+        // neither the producer nor anything after it changed the published end
+        progress.conclude(Outcome::Ok);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+        assert!(registry.entries.lock().is_empty());
+        assert_eq!(ids(&registry.ended.lock()), ["early"]);
+    }
+
+    #[test]
+    fn a_client_that_leaves_an_unread_answer_cancels_its_query_first() {
+        let registry = Arc::new(RunningQueries::default());
+        let (mut registration, progress) = registered(&registry, "unread");
+        let producer = Producer {
+            cancel: registration.disconnect.0.clone(),
+            progress: progress.clone(),
+        };
+        // the cursor has ended, and its answer waits for the client
+        progress.conclude(Outcome::Ok);
+        registration.answering();
+        drop(registration);
+        drop(producer);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+        assert_eq!(ids(&registry.ended.lock()), ["unread"]);
+
+        // a failure that came first stays the outcome
+        let (mut registration, progress) = registered(&registry, "late");
+        progress.conclude(Outcome::Budget);
+        registration.answering();
+        drop(registration);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Budget));
+    }
+
+    #[test]
+    fn an_answer_that_was_read_keeps_the_outcome_of_its_query() {
+        let registry = Arc::new(RunningQueries::default());
+        for (id, failure, outcome) in [
+            ("read", None, Outcome::Ok),
+            ("stalled", Some(Outcome::Timeout), Outcome::Timeout),
+        ] {
+            let (mut registration, progress) = registered(&registry, id);
+            progress.conclude(Outcome::Ok);
+            registration.answering();
+            registration.answered(failure);
+            drop(registration);
+            progress.conclude(Outcome::Error);
+            assert_eq!(progress.snapshot().outcome, Some(outcome), "{id}");
+        }
+        // one that never came to a plan failed, unless it was cancelled
+        let (registration, progress) = registered(&registry, "broken");
+        drop(registration);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Error));
+        let (registration, progress) = registered(&registry, "stopped");
+        registration.disconnect.0.store(true, Ordering::Relaxed);
+        drop(registration);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
     }
 
     fn ids(ended: &Ended) -> Vec<&str> {

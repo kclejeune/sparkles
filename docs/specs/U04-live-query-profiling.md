@@ -584,11 +584,15 @@ a timing measurement. A6 and the 1% goal of §1 have not been measured.
   under the same epoch, or a view of every quad, so narrowed grants do not leave an older
   plan readable.
 - The planned tree and the operator ledger are charged to the query's memory budget before
-  they are allocated. The registry holds at most 32 MiB of ended queries, since their
-  queries have returned what they were charged.
+  they are allocated. Measuring the plan for that charge allocates nothing. When the cursor
+  ends, the bytes move to a grant of their own in the query pool, which lasts until the
+  registration ends, so an unread response stays accounted for without the grant of its
+  query. The registry then holds at most 32 MiB of ended queries.
 - A cursor that is closed or dropped before its end is `cancelled`. One whose consumer had
   enough rows, such as an `ASK`, a `send` limit or a preview of the CLI, is `ok`. The
-  failure of a response replaces the outcome of its cursor.
+  failure of a response replaces the outcome of its cursor, and a client that leaves before
+  it has read the whole answer makes it `cancelled`. The registration settles the outcome
+  before it publishes the end, and what the producer reports later changes nothing.
 - A query with `provenance=why` refuses the header, because the provenance runs over
   several queries of its own.
 - The snapshot of a caller with a limited view also leaves out the memory, spill and
@@ -635,10 +639,14 @@ progress code, which has no model or rewrite in it.
 for scans, filters, joins, sorts, groups, optional parts, unions, paths, `LIMIT` and
 `CONSTRUCT`. It also covers the fraction of a scan, the ledger's arithmetic, the hotspot of
 a slow filter, a reader on another thread, a spilling sort, each outcome, abandoned
-cursors, the memory charge, limited views and cached results. The router tests in `router_tests/auth/progress.rs` cover the event stream,
-the JSON snapshot, other callers, narrowed grants, cancellation, ended queries, failed
-responses and refused requests. The tests of `state/running.rs` cover the bounds of the
-ended queries. `progress.test.ts` covers the merging of events, reconnection, the marks and
+cursors, the memory charge and how long it lasts, the measuring of a plan without
+allocation, an end that does not change, limited views and cached results. The router tests
+in `router_tests/auth/progress.rs` cover the event stream, the JSON snapshot, other
+callers, narrowed grants, cancellation, ended queries, failed responses and refused
+requests. Those in `router_tests/handoff.rs` cover a client that leaves before the cursor
+opens or before it reads the answer, and the memory of an unread answer. The tests of
+`state/running.rs` cover the bounds of the ended queries and the order in which a
+disconnect is settled. `progress.test.ts` covers the merging of events, reconnection, the marks and
 the stop.
 `ui/tests/mock/live-plan.spec.ts` drives the query page, A18 and the server page with a
 scripted stream, and `ui/tests/e2e/live-plan.spec.ts` runs A1 and A7 against a

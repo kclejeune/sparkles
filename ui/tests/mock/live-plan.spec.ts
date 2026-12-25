@@ -62,7 +62,8 @@ const sse = (route: Route, body: string) =>
 
 /**
  * A server whose query runs until it is cancelled. The first stream drops after the counts,
- * and the next one waits for the end, which comes `lag` ms after the query's response.
+ * and the next one waits for the end, which comes `lag` ms after the query's response. The
+ * end of a query with a lag has rows of the scan that no event before it had.
  */
 async function serve(page: Page, lag: number) {
   const seen = { id: '', header: '', streams: 0, cancelled: '' };
@@ -91,11 +92,9 @@ async function serve(page: Page, lag: number) {
     if (++seen.streams === 1) return sse(route, plan + frame('progress', COUNTS));
     await ended;
     await new Promise((done) => setTimeout(done, lag));
-    await sse(
-      route,
-      plan +
-        frame('end', { ...COUNTS, id: seen.id, outcome: 'cancelled', rowsSent: 14, plan: PLAN }),
-    ).catch(() => {});
+    const nodes = COUNTS.nodes.map((n) => (lag && n.id === '0.0.0' ? { ...n, rows: 3456 } : n));
+    const last = { ...COUNTS, nodes, id: seen.id, outcome: 'cancelled', rowsSent: 14, plan: PLAN };
+    await sse(route, plan + frame('end', last)).catch(() => {});
   });
   return seen;
 }
@@ -138,8 +137,9 @@ test('Stop waits for last counts that come after the response has failed', async
   const { seen, live } = await start(page, 400);
   await expect.poll(() => seen.streams).toBeGreaterThan(1);
   await live.getByRole('button', { name: 'Stop', exact: true }).click();
-  await expect(results(page).getByTestId('live-figures')).toContainText('14 rows sent');
   await expect(results(page).getByText(/Stopped after .*The counts are partial\./)).toBeVisible();
+  // the tree that stays has the counts of the end and not those from before it
+  await expect(results(page).locator('.tr', { hasText: 'IndexScan' })).toContainText('3,456');
 });
 
 test('Stop and explain sends the plan with its counts to the explanation', async ({ page }) => {

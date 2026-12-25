@@ -170,11 +170,55 @@ pub struct CursorPlan {
 
 impl Serialize for CursorPlan {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        if self.depth() <= super::exec::MAX_ID_DEPTH {
-            self.write(Some("0"), false, s)
-        } else {
+        // one stack for the test of at most `MAX_ID_DEPTH` levels, each a small frame
+        let deep = stacker::maybe_grow(
+            super::exec::PLAN_RED_ZONE,
+            super::exec::PLAN_STACK_SEGMENT,
+            || self.deeper_than(super::exec::MAX_ID_DEPTH),
+        );
+        if deep {
             self.write(None, true, s)
+        } else {
+            let root = PlanId {
+                parent: None,
+                index: 0,
+            };
+            self.write(Some(&root), false, s)
         }
+    }
+}
+
+/// The id of a plan node, the path of child indexes from the root. It is written from the
+/// nodes above, so that writing or measuring a plan allocates nothing for its ids.
+struct PlanId<'a> {
+    parent: Option<&'a PlanId<'a>>,
+    index: usize,
+}
+
+impl std::fmt::Display for PlanId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // a plan that is written with ids has no more levels
+        let mut path = [0; super::exec::MAX_ID_DEPTH];
+        let mut levels = 0;
+        let mut next = Some(self);
+        while let Some(id) = next {
+            path[levels] = id.index;
+            levels += 1;
+            next = id.parent;
+        }
+        for (level, index) in path[..levels].iter().rev().enumerate() {
+            if level > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{index}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for PlanId<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 
@@ -190,15 +234,29 @@ impl CursorPlan {
         deepest
     }
 
+    /// Whether the plan has more than `levels` levels, without allocating. The recursion
+    /// goes no deeper than `levels`.
+    fn deeper_than(&self, levels: usize) -> bool {
+        if levels == 0 {
+            return true;
+        }
+        for child in &self.children {
+            if child.deeper_than(levels - 1) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Write the node `id` and its children, or the plan without ids from its `root`.
     fn write<S: serde::Serializer>(
         &self,
-        id: Option<&str>,
+        id: Option<&PlanId<'_>>,
         root: bool,
         s: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        struct Operator<'a>(&'a PlanInfo, Option<&'a str>);
+        struct Operator<'a>(&'a PlanInfo, Option<&'a PlanId<'a>>);
         impl Serialize for Operator<'_> {
             fn serialize<S: serde::Serializer>(
                 &self,
@@ -210,13 +268,28 @@ impl CursorPlan {
                 m.end()
             }
         }
-        struct Child<'a>(&'a CursorPlan, Option<String>);
+        struct Child<'a>(&'a CursorPlan, Option<PlanId<'a>>);
         impl Serialize for Child<'_> {
             fn serialize<S: serde::Serializer>(
                 &self,
                 s: S,
             ) -> std::result::Result<S::Ok, S::Error> {
-                self.0.write(self.1.as_deref(), false, s)
+                self.0.write(self.1.as_ref(), false, s)
+            }
+        }
+        struct Children<'a>(&'a [CursorPlan], Option<&'a PlanId<'a>>);
+        impl Serialize for Children<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                s.collect_seq(self.0.iter().enumerate().map(|(index, child)| {
+                    let id = self.1.map(|parent| PlanId {
+                        parent: Some(parent),
+                        index,
+                    });
+                    Child(child, id)
+                }))
             }
         }
         // a plan nests up to `MAX_PLAN_DEPTH` levels, as in `PlanWithId`
@@ -237,13 +310,7 @@ impl CursorPlan {
                 m.serialize_entry("growingState", &self.growing_state)?;
                 m.serialize_entry("complete", &self.complete)?;
                 m.serialize_entry("reason", &self.reason)?;
-                let children: Vec<Child<'_>> = self
-                    .children
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| Child(c, id.map(|id| format!("{id}.{i}"))))
-                    .collect();
-                m.serialize_entry("children", &children)?;
+                m.serialize_entry("children", &Children(&self.children, id))?;
                 m.end()
             },
         )

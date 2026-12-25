@@ -387,7 +387,7 @@ fn failures_have_their_own_outcomes() {
         // no query ran, so nothing took the progress
         None
     );
-    progress.abandon(false);
+    progress.seal(false, false);
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Error));
 }
 
@@ -451,7 +451,7 @@ fn only_a_consumer_that_got_what_it_asked_for_ends_ok() {
     // what its caller settles on is final
     progress.conclude(Outcome::Budget);
     drop(ask);
-    progress.abandon(true);
+    progress.seal(true, true);
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Budget));
 }
 
@@ -524,19 +524,153 @@ fn operators_found_while_the_query_runs_are_admitted_too() {
         assert!(live.add(Some(0), 1000 + index, &Bare(&info)).is_some());
     }
     assert!(live.admitted >= live.node_bytes);
-    let charged: u64 = live.node_charges.iter().map(RetainedCharge::bytes).sum();
+    let charged: u64 = live.node_leases.iter().map(|lease| lease.bytes).sum();
     assert_eq!(charged, live.admitted);
     drop(live);
     assert!(progress.retained_bytes() > before + 100_000);
-    // once nobody waits for the query, its progress does not grow
-    progress.abandon(false);
+    // once the end is published, the progress does not grow, and its keeper releases it
+    progress.seal(false, false);
+    assert!(progress.live.lock().leased() >= charged);
+    progress.release();
     let mut live = progress.live.lock();
-    assert!(live.node_charges.is_empty() && live.plan_charge.is_none());
+    assert!(live.node_leases.is_empty() && live.plan_lease.is_none());
     assert!(live.add(Some(0), 2000, &Bare(&info)).is_none());
     assert_eq!(live.nodes.len(), known + 100);
     drop(live);
     drop(execution);
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn the_memory_stays_charged_until_the_progress_is_released() {
+    use super::super::pool::{GRANULE, QueryPool};
+    let store = people(500);
+    for q in [
+        "SELECT * { ?p ex:age ?a ; ex:name ?n }",
+        "CONSTRUCT { ?p ex:old ?a } { ?p ex:age ?a }",
+    ] {
+        // the pool has room for a grant of the progress alone, or not
+        for room in [true, false] {
+            for complete in [true, false] {
+                let case = format!("{q} {room} {complete}");
+                let pool = QueryPool::new(16 * GRANULE);
+                let (progress, mut options) = watched();
+                options.pool = Some(pool.clone());
+                let mut execution = open(&store, q, &options).unwrap();
+                match &mut execution {
+                    QueryExecution::Select(c) => drop(c.next_batch().unwrap().unwrap()),
+                    QueryExecution::Graph(c) => drop(c.next_batch().unwrap().unwrap()),
+                    _ => panic!("a cursor"),
+                }
+                if complete {
+                    drain(&mut execution).unwrap();
+                }
+                let rest = (!room && !complete)
+                    .then(|| pool.try_grant(pool.capacity() - pool.granted()).unwrap());
+                drop(execution);
+                drop(options);
+                drop(rest);
+
+                // the cursor and its context are gone, and a response may still be unread
+                let kept = progress.retained_bytes() - size_of::<Progress>() as u64;
+                assert!(kept > 0);
+                assert!(pool.granted() >= kept, "{case}: {}", pool.granted());
+                if room {
+                    // no more than that is held, so a slow reader costs others little
+                    assert!(pool.granted() < GRANULE, "{case}: {}", pool.granted());
+                }
+                progress.seal(!complete, false);
+                assert!(pool.granted() >= kept, "{case}");
+                progress.release();
+                assert_eq!(pool.granted(), 0, "{case}");
+                assert!(progress.snapshot().plan.is_some());
+            }
+        }
+    }
+    // without a keeper it goes with the progress
+    let pool = QueryPool::new(16 * GRANULE);
+    let (progress, mut options) = watched();
+    options.pool = Some(pool.clone());
+    drain(&mut open(&store, "SELECT * { ?p ex:age ?a }", &options).unwrap()).unwrap();
+    drop(options);
+    assert!(pool.granted() > 0);
+    drop(progress);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn a_published_end_does_not_change() {
+    let store = people(3000);
+    let written = |progress: &Progress| serde_json::to_value(progress.snapshot()).unwrap();
+    for q in [
+        "SELECT * { ?p ex:age ?a FILTER(?a > 3) }",
+        "CONSTRUCT { ?p ex:old ?a } { ?p ex:age ?a }",
+    ] {
+        let (progress, options) = watched();
+        let mut execution = open(&store, q, &options).unwrap();
+        match &mut execution {
+            QueryExecution::Select(c) => drop(c.next_batch().unwrap().unwrap()),
+            QueryExecution::Graph(c) => drop(c.next_batch().unwrap().unwrap()),
+            _ => panic!("a cursor"),
+        }
+        // the reader goes away while the producer works
+        progress.seal(true, false);
+        let end = written(&progress);
+        assert_eq!(end["outcome"], "cancelled");
+        drain(&mut execution).unwrap();
+        progress.fail(&Error::Timeout);
+        progress.conclude(Outcome::Error);
+        drop(execution);
+        assert_eq!(written(&progress), end, "{q}");
+    }
+    // it goes away when the cursor has ended, and before it read the answer
+    let (progress, options) = watched();
+    drain(&mut open(&store, "SELECT * { ?p ex:age ?a }", &options).unwrap()).unwrap();
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Ok));
+    progress.seal(true, false);
+    progress.conclude(Outcome::Ok);
+    assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+}
+
+#[test]
+fn a_plan_is_measured_without_allocating() {
+    let store = people(500);
+    let (_, options) = watched();
+    let q = "SELECT * { ?p ex:age ?a ; ex:name ?n OPTIONAL { ?p ex:team ?t } FILTER(?a > 3) }";
+    let execution = open(&store, q, &options).unwrap();
+    let QueryExecution::Select(cursor) = &execution else {
+        panic!("a SELECT")
+    };
+    let planned = cursor.plan().clone();
+    let text = serde_json::to_string(&planned).unwrap();
+    assert!(text.contains(r#""patterns":[{"#), "{text}");
+    // the last child has an index of two digits
+    let mut wide = planned.clone();
+    wide.children = vec![planned.clone(); 11];
+    // too deep for ids
+    let mut deep = CursorPlan::default();
+    for _ in 0..MAX_ID_DEPTH {
+        deep = CursorPlan {
+            children: vec![deep],
+            ..Default::default()
+        };
+    }
+    for plan in [&planned, &wide, &deep] {
+        let (bytes, stats) = crate::test_alloc::record_alloc_stats(|| written_bytes(plan));
+        assert_eq!(stats.total_alloc, 0);
+        let text = serde_json::to_string(plan).unwrap();
+        assert_eq!(bytes, Some(text.len() as u64));
+    }
+    let value = serde_json::to_value(&wide).unwrap();
+    assert_eq!(value["id"], "0");
+    assert_eq!(value["children"][10]["id"], "0.10");
+    assert_eq!(value["children"][10]["operator"]["id"], "0.10");
+    assert_eq!(value["children"][10]["children"][0]["id"], "0.10.0");
+    let text = serde_json::to_string(&deep).unwrap();
+    assert!(text.starts_with(r#"{"planFormat":2,"#) && !text.contains(r#""id""#));
+    // one level less has them
+    let text = serde_json::to_string(&deep.children[0]).unwrap();
+    assert!(text.contains(&format!(r#""id":"0{}""#, ".0".repeat(MAX_ID_DEPTH - 1))));
 }
 
 #[test]

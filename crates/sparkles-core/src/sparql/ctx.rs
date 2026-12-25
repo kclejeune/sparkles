@@ -3592,6 +3592,20 @@ impl Ctx {
         })
     }
 
+    /// [`output_lease`](Self::output_lease) for state that the query can do without. A
+    /// refusal is not recorded.
+    pub(super) fn optional_lease(&self, bytes: u64) -> Option<QueryMemoryLease> {
+        let ledger = self.memory();
+        let owner = ledger.owner(self.grant()).ok()?;
+        ledger.reserve(&owner, self.mem_limit, bytes, false).ok()?;
+        Some(QueryMemoryLease {
+            ledger: ledger.clone(),
+            owner,
+            bytes,
+            service: None,
+        })
+    }
+
     /// A worker planning one correlated group owns just its own scratch stack.
     /// Nested Rayon jobs restore the interrupted job's stack even on unwind.
     pub(super) fn with_group_plans<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -7252,7 +7266,6 @@ impl Drop for OutputCredit {
 }
 
 /// Weak retained state never owns the context, grant or ledger.
-#[derive(Debug)]
 pub(crate) struct RetainedCharge {
     owner: Weak<Ctx>,
     id: Option<u64>,
