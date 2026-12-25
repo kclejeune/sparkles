@@ -12638,6 +12638,8 @@ mod inactive;
 pub(super) mod private_abox;
 mod publish;
 mod settlement;
+#[cfg(test)]
+mod settlement_probe;
 mod split;
 mod tableau;
 #[cfg(test)]

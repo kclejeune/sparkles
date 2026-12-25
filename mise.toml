@@ -1411,6 +1411,26 @@ arg "[profile]" default="rdfs" help="rdfs | rdfs-simple | owl-rl"
 '''
 run = 'mbx run --release -p sparkles-reasoner --example reasoner-bench -- "$usage_triples" "$usage_profile"'
 
+[tasks."bench:f24-settlement"]
+description = "Times settling the classes that an uncounted Tier D run leaves open (roadmap item 895), over the files of a manifest with NAME, SIZE and PATH in tab-separated lines"
+usage = '''
+arg "<manifest>" help="the files, one per line"
+arg "[out]" default=".artifacts/f24-settlement" help="the directory for runs.jsonl and the taxonomies"
+flag "--rounds <n>" default="3" help="interleaved rounds of every arm"
+flag "--threads <list>" default="1,4" help="classifier threads"
+flag "--strategies <list>" default="cautious,eager"
+flag "--arms <list>" default="U,S2,D,B,S1,S0" help="U and B: no counting, alone and with every bound; D: the default; S2, S1 and S0: U and a settlement with subset, core and pairwise blocking"
+flag "--seconds <n>" default="120" help="the deadline of one run"
+'''
+run = '''
+mbx sparkles-task -- env \
+  F24_PROBE_MANIFEST="$(realpath "$usage_manifest")" F24_PROBE_OUT="$(realpath -m "$usage_out")" \
+  F24_PROBE_ROUNDS="$usage_rounds" F24_PROBE_THREADS="$usage_threads" \
+  F24_PROBE_STRATEGIES="$usage_strategies" F24_PROBE_ARMS="$usage_arms" \
+  F24_PROBE_SECONDS="$usage_seconds" CARGO_PROFILE_RELEASE_DEBUG=0 \
+  mbx test --release -p sparkles-owl --lib f24_settlement_probe -- --ignored --nocapture --test-threads=1
+'''
+
 [tasks."bench:rl-reference"]
 description = "OWL 2 RL or RDFS materialization against the reference, Nemo, on LUBM or OWL2Bench: the closures compared triple for triple, then full materialization on 1 and N threads, each run's closure checked, and incremental insertion and deletion (scripts/rl-reference/bench.sh)"
 depends = ["build"]

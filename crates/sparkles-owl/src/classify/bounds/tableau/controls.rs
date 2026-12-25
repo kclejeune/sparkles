@@ -203,3 +203,114 @@ pub(super) fn audit_refutation(
     }
     Ok(())
 }
+
+/// What the probe of roadmap item 895 asks of one settlement.
+pub(in super::super) struct Question<'a> {
+    pub(in super::super) module: &'a [&'a K],
+    pub(in super::super) low: &'a Taxonomy,
+    pub(in super::super) rows: &'a Closure,
+    /// the open classes, and whether `owl:Thing` is open
+    pub(in super::super) seed: &'a [&'a Class],
+    pub(in super::super) top: bool,
+    /// every individual for a settlement of the whole module, in place of the classes
+    pub(in super::super) whole: Option<&'a [&'a NamedIndividual]>,
+    /// 0 for pairwise blocking, 1 with core blocking and 2 for what a release does
+    pub(in super::super) blocking: usize,
+}
+
+/// The outcome of a measured settlement.
+pub(in super::super) enum Settled {
+    /// the module is outside what the tableau reads
+    Outside,
+    Declined,
+    Inconsistent,
+    Proved(Vec<K>),
+}
+
+#[derive(Default)]
+pub(in super::super) struct Measured {
+    pub(in super::super) read: std::time::Duration,
+    pub(in super::super) search: std::time::Duration,
+    pub(in super::super) tests: usize,
+    pub(in super::super) merges_tried: usize,
+    pub(in super::super) merges_made: usize,
+    pub(in super::super) harvest_hits: usize,
+    pub(in super::super) backjumps: usize,
+    pub(in super::super) accepted: usize,
+    pub(in super::super) rejected: usize,
+    pub(in super::super) blocks: [usize; 3],
+}
+
+/// Settles a question as a release does, with the check of each completion on and no
+/// replay, and times the parts.
+pub(in super::super) fn settle_measured(
+    q: &Question<'_>,
+    work: &mut usize,
+    par: Option<&ParallelAdmit<'_>>,
+    out: &mut Measured,
+    s: &Scratch<'_>,
+) -> Result<Settled, Error> {
+    let controls = Controls {
+        blocking: [Blocking::Pairwise, Blocking::Core, Blocking::Subset][q.blocking],
+        refusal_is_failure: false,
+        ..Controls::default()
+    };
+    let mark = s.meter.mark();
+    let start = std::time::Instant::now();
+    let kb = Kb::read_controlled(q.module, CountedMode::Auto, &controls, s)?;
+    out.read = start.elapsed();
+    let Some(mut kb) = kb else {
+        return Ok(Settled::Outside);
+    };
+    let start = std::time::Instant::now();
+    let found = if let Some(individuals) = q.whole {
+        let found = full_of(
+            &mut kb,
+            q.module,
+            q.low,
+            q.rows,
+            individuals,
+            &[],
+            None,
+            None,
+            work,
+            par,
+            s,
+        );
+        kb.free(s);
+        found.map(|answer| match answer {
+            None => Settled::Declined,
+            Some(FullAnswer::Inconsistent(tests)) => {
+                out.tests = tests;
+                Settled::Inconsistent
+            }
+            Some(FullAnswer::Consistent(proved, tests)) => {
+                out.tests = tests;
+                Settled::Proved(proved)
+            }
+        })
+    } else {
+        let found = settle_kb(kb, mark, q.seed, q.top, q.low, q.rows, None, work, par, s);
+        found.map(|answer| match answer {
+            None => Settled::Declined,
+            Some((proved, tests)) => {
+                out.tests = tests;
+                Settled::Proved(proved)
+            }
+        })
+    };
+    out.search = start.elapsed();
+    let t = &controls.tally;
+    out.merges_tried = t.merges_tried.get();
+    out.merges_made = t.merges_made.get();
+    out.harvest_hits = t.harvest_hits.get();
+    out.backjumps = t.backjumps.get();
+    out.accepted = t.accepted.get();
+    out.rejected = t.rejected.get();
+    out.blocks = [
+        t.pairwise_blocks.get(),
+        t.core_blocks.get(),
+        t.subset_blocks.get(),
+    ];
+    found
+}

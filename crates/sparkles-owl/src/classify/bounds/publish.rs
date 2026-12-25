@@ -148,6 +148,18 @@ fn hierarchy(
     Ok(Some(tax))
 }
 
+/// [`hierarchy`] for the probe that times a settlement of a whole answer.
+#[cfg(test)]
+pub(super) fn rebuild(
+    low: &Taxonomy,
+    proved: &[K],
+    session: &Session<'_>,
+    retained: usize,
+    s: &Scratch<'_>,
+) -> Result<Option<Taxonomy>, Error> {
+    hierarchy(low, proved, session, retained, s)
+}
+
 /// Merge disjoint, sorted signatures. Only retained names have explicit
 /// seeds. SplitAnswer supplies the entire final top node to every name.
 pub(super) fn restore<'a>(
