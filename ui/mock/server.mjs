@@ -44,6 +44,7 @@ import { handleAsk, isAdmin, ORG_MEMORY, ORG_PREFIXES, orgTrig, whoamiFor } from
 import { handleAssistant } from './assistant.mjs';
 import { handleMappings } from './mappings.mjs';
 import { handleFacets } from './facets.mjs';
+import { handleGraphql, install as installGraphql, WORLD_SDL } from './graphql.mjs';
 import { handleGraphrag } from './graphrag.mjs';
 import { handleAlgo, rewriteService } from './algo.mjs';
 import { handleExplain, timedOutPlan } from './explain.mjs';
@@ -249,6 +250,8 @@ function seedHistory(ds) {
   world.store.load(worldTurtle(), { format: 'text/turtle' });
   world.baseQuads = world.store.size;
   addCommit(world, 'upload', world.store.size, 0, { bulk: true });
+  // the GraphQL schema of the people, with mutations (mock/graphql.mjs)
+  installGraphql(world, { sdl: WORLD_SDL, reasoning: null, mutations: {} }, 'People and cities');
   seedVectors(datasets);
   // the ontology editor's university ontology (mock/ontology.mjs)
   const uni = makeDataset('uni', 'persistent');
@@ -2762,6 +2765,19 @@ const server = http.createServer(async (req, res) => {
         headCommit,
         commitHeaders,
         commitWrite,
+      })
+    )
+      return;
+    // GraphQL documents, schemas and configurations (mock/graphql.mjs)
+    if (
+      await handleGraphql(req, res, url, seg, {
+        datasets,
+        send,
+        fail,
+        readBody,
+        headCommit,
+        commitWrite,
+        commitHeaders,
       })
     )
       return;

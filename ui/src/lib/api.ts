@@ -619,6 +619,16 @@ async function toError(res: Response, maxBytes?: number): Promise<ApiError> {
         body,
       });
     }
+    // a refused GraphQL request answers with the errors of a GraphQL response
+    const first = Array.isArray(body?.errors) ? body.errors[0] : undefined;
+    if (typeof first?.message === 'string')
+      return new ApiError(res.status, first.message, {
+        line: first.locations?.[0]?.line,
+        column: first.locations?.[0]?.column,
+        requestId,
+        code: typeof first.extensions?.code === 'string' ? first.extensions.code : undefined,
+        body,
+      });
   } catch {
     /* not JSON */
   }
