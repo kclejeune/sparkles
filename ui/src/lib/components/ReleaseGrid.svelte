@@ -121,12 +121,17 @@
           </table>
         </div>
       {/if}
-      {#if g.suite != null && (g.otherChecks || !g.cells.length)}
+      {#if g.suite != null && (g.otherChecks || g.unlistedChecks || !g.cells.length)}
         <p class="faint note">
           {#if g.otherChecks}{g.otherChecks}
             {g.otherChecks === 1 ? 'other check pins' : 'other checks pin'} no stored answer and
             {g.otherChecks === 1 ? 'does' : 'do'} not block the merge.
-          {:else}No checks of this suite could be listed.{/if}
+          {/if}
+          {#if g.unlistedChecks}{g.unlistedChecks}
+            {g.unlistedChecks === 1 ? 'check does' : 'checks do'} not block the merge, but the board could
+            not read what {g.unlistedChecks === 1 ? 'it pins' : 'they pin'}.
+          {/if}
+          {#if !g.otherChecks && !g.unlistedChecks}No checks of this suite could be listed.{/if}
         </p>
       {/if}
     </section>

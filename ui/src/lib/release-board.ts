@@ -106,6 +106,7 @@ SELECT ?suite ?check ?type ?label ?name ?version ?digest WHERE {
   VALUES ?suite { ${suites.map(sparqlIri).join(' ')} }
   GRAPH ?suite {
     ?suite chk:check ?check . ?check a ?type .
+    FILTER(STRSTARTS(STR(?type), "${CHK}"))
     OPTIONAL { ?check rdfs:label ?label }
     OPTIONAL {
       ?check chk:storedQuery ?name ; chk:storedQueryVersion ?version
@@ -115,7 +116,10 @@ SELECT ?suite ?check ?type ?label ?name ?version ?digest WHERE {
 } ORDER BY ?suite ?check LIMIT ${CHECK_LIMIT + 1}`;
 }
 
-/** The rows of `checksQuery`, one check each: the first label of several is kept. */
+/**
+ * The rows of `checksQuery`, one check each: the first label of several is kept. As in the
+ * gate, only a type of the checks vocabulary says what a check is. A node may have others.
+ */
 export function parseChecks(rows: Record<string, Term | undefined>[]): SuiteCheck[] {
   const out = new Map<string, SuiteCheck>();
   const text = (t: Term | undefined) => (t && t.type !== 'triple' ? t.value : undefined);
@@ -123,7 +127,7 @@ export function parseChecks(rows: Record<string, Term | undefined>[]): SuiteChec
     const suite = text(r.suite);
     const check = text(r.check);
     const type = text(r.type);
-    if (!suite || !check || !type) continue;
+    if (!suite || !check || !type?.startsWith(CHK)) continue;
     const key = `${suite}\u0000${check}`;
     if (out.has(key)) continue;
     const name = text(r.name);
@@ -131,7 +135,7 @@ export function parseChecks(rows: Record<string, Term | undefined>[]): SuiteChec
     out.set(key, {
       suite,
       check,
-      type: type.startsWith(CHK) ? type.slice(CHK.length) : type,
+      type: type.slice(CHK.length),
       label: text(r.label),
       query:
         name && Number.isSafeInteger(version)
@@ -232,6 +236,8 @@ export type Group = {
   verdict?: GateSuiteVerdict;
   /** Checks of the suite that pin no answer and do not block. */
   otherChecks: number;
+  /** Checks that only the verdict names and that do not block. What they pin is unknown. */
+  unlistedChecks: number;
   cells: Cell[];
 };
 
@@ -381,6 +387,7 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
     const own = checks.filter((c) => c.suite === suite);
     const cells: Cell[] = [];
     let otherChecks = 0;
+    let unlistedChecks = 0;
     const seen = new Set<string>();
     for (const c of own) {
       seen.add(c.check);
@@ -436,7 +443,7 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
       if (seen.has(check)) continue;
       const j = judged(verdict, check, needsVerdict);
       if (!j) {
-        otherChecks++;
+        unlistedChecks++;
         continue;
       }
       cells.push({
@@ -454,6 +461,7 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
       required: required.find((r) => r.suite === suite),
       verdict,
       otherChecks,
+      unlistedChecks,
       cells,
     };
   });
@@ -479,7 +487,7 @@ export function buildGroups({ preview, required, checks, queries }: BoardInput):
         q,
       ),
     );
-  if (free.length) groups.push({ suite: null, otherChecks: 0, cells: free });
+  if (free.length) groups.push({ suite: null, otherChecks: 0, unlistedChecks: 0, cells: free });
   return groups;
 }
 

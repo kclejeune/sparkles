@@ -531,6 +531,22 @@ for (const [kind, status] of [
   });
 }
 
+test('checks that could not be read are not said to pin nothing', async ({ page }) => {
+  await world(page);
+  await page.route(/\/rel(@\w+)?\/sparql(\?|$)/, (route) =>
+    (route.request().postData() ?? '').includes('storedQueryVersion')
+      ? route.fulfill({ status: 500, json: { error: 'refused' } })
+      : route.fallback(),
+  );
+  await page.goto(URL_DEV);
+  const gate = page.getByRole('region', { name: SUITE });
+  await expect(gate).toContainText(
+    '2 checks do not block the merge, but the board could not read what they pin.',
+    { timeout: 30_000 },
+  );
+  await expect(gate).not.toContainText('no stored answer');
+});
+
 test('an answer that cannot be read is unavailable and can be read again', async ({ page }) => {
   await world(page);
   await page.route(/\/rel@dev\/queries\/team-list/, offline, { times: 1 });

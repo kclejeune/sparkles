@@ -150,6 +150,22 @@ describe('the checks of the suites', () => {
       },
     ]);
   });
+  it('reads the type of the checks vocabulary whichever type comes first', () => {
+    const row = { suite: u('urn:s'), check: u('urn:c'), name: lit('q'), version: lit('3') };
+    const own = { ...row, type: u('urn:x-sparkles:checks#QueryCheck') };
+    const other = { ...row, type: u('urn:example:Rule') };
+    for (const rows of [
+      [own, other],
+      [other, own],
+    ])
+      expect(parseChecks(rows)).toMatchObject([
+        { check: 'urn:c', type: 'QueryCheck', query: { name: 'q', version: 3 } },
+      ]);
+    expect(parseChecks([other])).toEqual([]);
+    expect(checksQuery(['urn:s'])).toContain(
+      'FILTER(STRSTARTS(STR(?type), "urn:x-sparkles:checks#"))',
+    );
+  });
 });
 
 describe('buildGroups', () => {
@@ -166,7 +182,7 @@ describe('buildGroups', () => {
     const [gate, free] = build();
     expect(gate.suite).toBe('urn:s');
     expect(gate.cells.map((c) => [c.title, c.status])).toEqual([['q1', 'pending']]);
-    expect(gate.otherChecks).toBe(1);
+    expect(gate).toMatchObject({ otherChecks: 1, unlistedChecks: 0 });
     expect(free.suite).toBeNull();
     expect(free.cells.map((c) => c.title)).toEqual(['q2']);
   });
@@ -211,6 +227,13 @@ describe('buildGroups', () => {
       }),
     });
     expect(gate.cells.map((c) => [c.title, c.status])).toEqual([['urn:c9', 'blocked']]);
+  });
+
+  it('does not say what a check pins when only the verdict names it', () => {
+    const [gate] = build({ checks: [check('urn:c1', 'q1')] });
+    expect(gate).toMatchObject({ otherChecks: 0, unlistedChecks: 1 });
+    const [none] = build({ checks: [] });
+    expect(none).toMatchObject({ otherChecks: 0, unlistedChecks: 2, cells: [] });
   });
 
   it('never clears an answer that the gate did not judge', () => {
