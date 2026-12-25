@@ -3998,9 +3998,10 @@ SELECT ?p ?doc WHERE {
 `multi(path)` counts the ways through the graph, with each `*`, `+` and `?` in it
 evaluated as the range `{*}`, `{+}` and `{0,1}`. `:p^:q`, an `^` between two path
 elements, is `:p/^:q`. `shortest(path)` gives each pair of nodes that a shortest walk of
-the path connects once, which are the pairs of `distinct(path)`. Its `{*}`, `{+}` and
-other unbounded ranges visit each node once instead of counting walks, so it stays small
-on densely connected graphs. ARQ parses `shortest(path)` but does not evaluate it. The
+the path connects once, which are the pairs of `distinct(path)`. Its `{*}` and `{+}`
+visit each node once instead of counting walks, so it stays small on densely connected
+graphs. A range `{n,}` does so after its first `n` steps, which count walks as a bounded
+range does. ARQ parses `shortest(path)` but does not evaluate it. The
 solutions do not hold the walk or its length, which [path search](#path-search) returns.
 
 **Composite datatypes.** Jena 5 and 6 read two literal datatypes of the SPARQL CDTs

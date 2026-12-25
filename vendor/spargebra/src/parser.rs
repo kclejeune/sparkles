@@ -4939,11 +4939,25 @@ mod tests {
 
     #[test]
     fn filters_before_other_elements_print_in_their_own_group() {
-        let reparsed = |group: &str| {
-            let text = parsed(group).to_string();
-            SparqlParser::new()
-                .parse_query(&text)
-                .unwrap_or_else(|e| panic!("{text}: {e}"))
+        // The pattern under the projection. A whole query can print a BIND that ends its
+        // group in the SELECT clause instead.
+        let pattern = |group: &str| match parsed(group) {
+            crate::Query::Select {
+                pattern: GraphPattern::Project { inner, .. },
+                ..
+            } => *inner,
+            query => panic!("{group}: {query:?}"),
+        };
+        // the text a SERVICE sends holds the group as it prints here
+        let service = |group: &str| format!("SERVICE <urn:e> {{ {group} }}");
+        let check = |group: &str, printed: &str| {
+            for (group, printed) in [
+                (group.to_owned(), printed.to_owned()),
+                (service(group), service(printed)),
+            ] {
+                let text = pattern(&group).to_string();
+                assert_eq!(pattern(&text), pattern(&printed), "{group}: {text}");
+            }
         };
         for group in [
             "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } ?s <urn:r> ?z",
@@ -4953,7 +4967,7 @@ mod tests {
             "?s <urn:p> ?o EXISTS { ?s <urn:q> ?z } { ?s <urn:r> ?z } UNION { ?s <urn:t> ?z }",
             "{ ?s <urn:p> ?o FILTER(!BOUND(?z)) } ?s <urn:r> ?z",
         ] {
-            assert_eq!(reparsed(group), parsed(group), "{group}");
+            check(group, group);
         }
         // a filter moves over an element that cannot change its test, and no further
         for (group, printed) in [
@@ -4974,7 +4988,7 @@ mod tests {
                 "?s <urn:p> ?o OPTIONAL { { ?o <urn:q> ?z BIND(1 AS ?y) FILTER EXISTS { ?s <urn:r> ?z } } }",
             ),
         ] {
-            assert_eq!(reparsed(group), parsed(printed), "{group}");
+            check(group, printed);
         }
     }
 }

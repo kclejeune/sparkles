@@ -1899,7 +1899,8 @@ impl Rewriter<'_> {
                 self.path_changes(a, top) || self.path_changes(b, top)
             }
             P::ZeroOrMore(x) | P::OneOrMore(x) | P::ZeroOrOne(x) => self.path_changes(x, false),
-            P::Distinct(x) | P::Shortest(x) => self.path_changes(x, top),
+            P::Distinct(x) => self.path_changes(x, top),
+            P::Shortest(x) => self.path_changes(&super::plan::connected(x), top),
             P::Multi(x) => self.path_changes(&super::plan::counted(x), top),
             // a short range is rewritten as its sequences, so its links count as at the top
             P::Range { path: x, max, .. } => {

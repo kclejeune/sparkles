@@ -1092,8 +1092,9 @@ evaluation of `shortest(…)`, which §1, §12.1 and §12.7 had left out.
 * **`shortest(…)`.** `?s shortest(p) ?o` gives each pair that `p` connects once, which are
   the pairs of `distinct(p)`. ARQ never evaluated the form, so there is no answer to
   match. The planner replaces the unbounded ranges `{*}` and `{+}` inside it with `*` and
-  `+`, which visit each node once, and `multi(…)` inside it loses its counting. A bounded
-  range such as `{2,5}` still counts its walks before the duplicates are removed. The
+  `+`, which visit each node once, and `multi(…)` inside it loses its counting. A range
+  `p{n,}` with a larger minimum becomes `p{n}/p*`. Its first `n` steps, and a bounded
+  range such as `{2,5}`, still count their walks before the duplicates are removed. The
   solutions do not hold a length, since the syntax has no place for one, and
   [path search](F07-path-search.md) returns the walks.
 * **`GRAPH ?g`.** `distinct(p)` under a graph variable projected the graph's name away. It

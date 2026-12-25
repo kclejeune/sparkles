@@ -3416,7 +3416,7 @@ impl<'a> Planner<'a> {
             PP::Distinct(p) | PP::Shortest(p) => {
                 let shortest = matches!(path, PP::Shortest(_));
                 let (_reached_charge, reached) = if shortest {
-                    let held = self.planning_scratch(|layout| layout.path(p))?;
+                    let held = self.planning_scratch(|layout| layout.connected_path(p))?;
                     (held, Some(connected(p)))
                 } else {
                     (None, None)
@@ -11047,7 +11047,9 @@ pub(super) fn counted(p: &PropertyPathExpression) -> PropertyPathExpression {
 }
 
 /// A path that connects the pairs that `p` connects, with each unbounded range in it
-/// as the closure that visits a node once instead of once per walk.
+/// as the closure that visits a node once instead of once per walk. A range `p{n,}` of
+/// two or more steps is `p{n}/p*`, whose first `n` steps still count walks. That copies
+/// `p`, so a change here must change `Layout::connected_path` and `Walk::path_levels`.
 pub(super) fn connected(p: &PropertyPathExpression) -> PropertyPathExpression {
     use PropertyPathExpression as PP;
     let b = |x: &PropertyPathExpression| Box::new(connected(x));
@@ -11064,6 +11066,21 @@ pub(super) fn connected(p: &PropertyPathExpression) -> PropertyPathExpression {
             max: None,
         }
         | PP::OneOrMore(path) => PP::OneOrMore(b(path)),
+        PP::Range {
+            path,
+            min,
+            max: None,
+        } => {
+            let path = b(path);
+            PP::Sequence(
+                Box::new(PP::Range {
+                    path: path.clone(),
+                    min: *min,
+                    max: Some(*min),
+                }),
+                Box::new(PP::ZeroOrMore(path)),
+            )
+        }
         PP::ZeroOrOne(path) => PP::ZeroOrOne(b(path)),
         PP::Range { path, min, max } => PP::Range {
             path: b(path),

@@ -229,6 +229,42 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The storage of `plan::connected(path)`, which writes `p{n,}` as `p{n}/p*`.
+    pub(super) fn connected_path(&mut self, path: &PropertyPathExpression) -> Result<()> {
+        use PropertyPathExpression as P;
+        match path {
+            P::Range {
+                path: inner,
+                min: 2..,
+                max: None,
+            } => {
+                self.slots::<P>(2)?;
+                for _ in 0..2 {
+                    self.slots::<P>(1)?;
+                    self.connected_path(inner)?;
+                }
+                Ok(())
+            }
+            P::Reverse(inner)
+            | P::ZeroOrMore(inner)
+            | P::OneOrMore(inner)
+            | P::ZeroOrOne(inner)
+            | P::Range { path: inner, .. }
+            | P::Distinct(inner)
+            | P::Multi(inner)
+            | P::Shortest(inner) => {
+                self.slots::<P>(1)?;
+                self.connected_path(inner)
+            }
+            P::Sequence(left, right) | P::Alternative(left, right) => {
+                self.slots::<P>(2)?;
+                self.connected_path(left)?;
+                self.connected_path(right)
+            }
+            P::NamedNode(_) | P::NegatedPropertySet(_) => self.path(path),
+        }
+    }
+
     pub(super) fn path(&mut self, path: &PropertyPathExpression) -> Result<()> {
         use PropertyPathExpression as P;
         match path {

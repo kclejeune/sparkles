@@ -180,9 +180,6 @@ pub enum NodeKind {
     SemiJoin,
     /// `ANTIJOIN { … }`
     AntiJoin,
-    /// `EXISTS { … }` or `NOT EXISTS { … }` as a group element; holds the `Exists` or
-    /// `NotExists` node
-    ExistsElement,
     /// `distinct(path)`, `multi(path)` or `shortest(path)`
     PathFunction,
 
@@ -216,4 +213,9 @@ pub enum NodeKind {
     ShaclcArrayItem,
     /// a string with its language tag or `^^` datatype
     ShaclcLiteral,
+
+    // ---- SPARQL: Jena ARQ's EXISTS elements
+    /// `EXISTS { … }` or `NOT EXISTS { … }` as a group element; holds the `Exists` or
+    /// `NotExists` node
+    ExistsElement,
 }

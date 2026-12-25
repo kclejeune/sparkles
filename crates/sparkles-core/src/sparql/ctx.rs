@@ -7439,6 +7439,29 @@ impl OwnedCharge {
             .resize(self.ctx.mem_limit, bytes)
             .inspect_err(|e| self.ctx.note_mem_refusal(e))
     }
+    /// Move `bytes` of this charge, which it must hold, to a charge of their own. Nothing
+    /// is released or admitted.
+    pub(super) fn split(&mut self, bytes: u64) -> Result<Self> {
+        if self.lease.service.is_some() {
+            return Err(Error::invalid("a service's credit cannot be split"));
+        }
+        let rest = self
+            .lease
+            .bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::invalid("a charge holds less than its split"))?;
+        let part = Self {
+            ctx: self.ctx.clone(),
+            lease: QueryMemoryLease {
+                ledger: self.lease.ledger.clone(),
+                owner: self.lease.owner.clone(),
+                bytes,
+                service: None,
+            },
+        };
+        self.lease.bytes = rest;
+        Ok(part)
+    }
     /// Attempt to resize an owned charge for an optional cache without recording a
     /// memory refusal. A refusal leaves the charge unchanged.
     pub(super) fn try_resize_optional(&mut self, bytes: u64) -> bool {

@@ -744,29 +744,40 @@ impl Walk {
     /// The levels of the plan a property path makes, or `limit + 1` once it is over. This
     /// mirrors `Planner::collect_path`: a change there must change this.
     fn path_levels(&self, p: &PropertyPathExpression) -> usize {
+        self.levels_of_path(p, false)
+    }
+
+    /// [`Walk::path_levels`], of the path `plan::connected` makes of `p` when `connected`.
+    fn levels_of_path(&self, p: &PropertyPathExpression, connected: bool) -> usize {
         use PropertyPathExpression as PP;
         let over = self.limit + 1;
         let cap = |n: usize| n.min(over);
         match p {
             // a join and a sort, as for a triple pattern
             PP::NamedNode(_) => 2,
-            PP::Reverse(a) => self.path_levels(a),
-            PP::Sequence(a, b) => cap(self.path_levels(a).saturating_add(self.path_levels(b))),
+            PP::Reverse(a) => self.levels_of_path(a, connected),
+            PP::Sequence(a, b) => cap(self
+                .levels_of_path(a, connected)
+                .saturating_add(self.levels_of_path(b, connected))),
             // a join, a sort, a union and a branch
             PP::Alternative(a, b) => {
-                cap(3usize.saturating_add(self.path_levels(a).max(self.path_levels(b))))
+                let (a, b) = (
+                    self.levels_of_path(a, connected),
+                    self.levels_of_path(b, connected),
+                );
+                cap(3usize.saturating_add(a.max(b)))
             }
             // a join, a sort, the path operator and the projection of the inner group
             PP::ZeroOrMore(a)
             | PP::OneOrMore(a)
             | PP::ZeroOrOne(a)
             | PP::Distinct(a)
-            | PP::Multi(a)
-            | PP::Shortest(a) => cap(4usize.saturating_add(self.path_levels(a))),
+            | PP::Multi(a) => cap(4usize.saturating_add(self.levels_of_path(a, connected))),
+            PP::Shortest(a) => cap(4usize.saturating_add(self.levels_of_path(a, true))),
             // a join, a sort, the projection, a filter and a scan
             PP::NegatedPropertySet(_) => 5,
             PP::Range { path, min, max } => {
-                let inner = self.path_levels(path);
+                let inner = self.levels_of_path(path, connected);
                 // the first `min` steps of a range are unrolled into joins, and the rest
                 // of it runs in the path operator
                 if (1..=32).contains(min) {
@@ -777,6 +788,9 @@ impl Walk {
                         4usize.saturating_add(inner)
                     };
                     cap(steps.saturating_add(rest))
+                } else if connected && *min > 32 && max.is_none() {
+                    // the first `min` steps, and the closure after them
+                    cap(4usize.saturating_add(inner).saturating_mul(2))
                 } else {
                     cap(4usize.saturating_add(inner))
                 }

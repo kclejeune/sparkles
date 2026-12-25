@@ -31,7 +31,8 @@
   the formatter and the linter. An element filters the solutions of the elements before
   it, where a `FILTER` tests the whole group.
 - Added ARQ's `shortest(…)` property paths, which give each pair of nodes that the path
-  connects once. Unbounded ranges inside them visit each node once.
+  connects once. Unbounded ranges inside them visit each node once after their required
+  steps.
 - A streamed `SERVICE <loop:…>` returns the solutions of its first requests before it
   sends the next ones, so a `LIMIT` or a closed cursor saves the remaining requests.
 - A streamed `SERVICE SILENT` whose answer outgrows the memory budget moves its rows to a

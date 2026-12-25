@@ -226,12 +226,12 @@ impl Replay {
             len,
             sorted: Vec::new(),
         };
-        let held = OwnedCharge::new(ctx, super::capacity_bytes(&table))?;
-        charge.resize(reader.buffer_capacity())?;
-        Ok(Some(Buffer {
-            table,
-            charge: held,
-        }))
+        // The rows keep the part of the frame's credit that admitted them, so they are
+        // never charged a second time.
+        let held = super::capacity_bytes(&table);
+        charge.resize(reader.buffer_capacity().saturating_add(held))?;
+        let charge = charge.split(held)?;
+        Ok(Some(Buffer { table, charge }))
     }
 }
 
@@ -1372,6 +1372,8 @@ mod tests {
             opened: true,
             source: None,
             buffered,
+            replay: None,
+            spilled: 0,
             bnodes: FxHashMap::default(),
         };
         assert!(ctx.memory().live.load(Ordering::Relaxed) > 0);
@@ -1774,6 +1776,8 @@ mod tests {
             opened: true,
             source: None,
             buffered,
+            replay: None,
+            spilled: 0,
             bnodes: FxHashMap::default(),
         };
         // Leave only 4 KiB of headroom — enough for control checks, far less than a second
@@ -1791,6 +1795,62 @@ mod tests {
                 panic!("expected direct lease transfer for drained SILENT buffer")
             }
         }
+    }
+
+    /// A frame of a spilled answer moves its admitted credit to the rows it gives, so the
+    /// room for one decoded frame is enough to read the answer back.
+    #[test]
+    fn a_replayed_frame_is_charged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let ctx = ctx(64 << 20);
+        let vars = [ctx.var("s"), ctx.var("o")];
+        let frames = 3;
+        let len = frames * FRAME_ROWS;
+        let rows = Table {
+            vars: vars.to_vec(),
+            cols: vec![vec![Id(7); len], vec![Id(9); len]],
+            len,
+            sorted: Vec::new(),
+        };
+        let query = Arc::new(spill.query(None));
+        let mut spool = Spool::new(&ctx, &query, vars.len()).unwrap();
+        spool.write(&ctx, &rows).unwrap();
+        let file = spool.writer.bytes();
+        let mut replay = spool.finish(&ctx).unwrap();
+
+        let frame = (vars.len() * FRAME_ROWS * size_of::<Id>()) as u64;
+        let slack = file + 4096;
+        assert!(slack < frame, "a second frame must not fit in {slack} B");
+        let headroom = frame + SpillReader::decode_scratch_bytes(FRAME_ROWS) + slack;
+        let _hold = OwnedCharge::new(&ctx, ctx.memory_remaining() - headroom).unwrap();
+        let before = ctx.memory().live.load(Ordering::Relaxed);
+        for _ in 0..frames {
+            let batch = replay
+                .next(&ctx, &vars)
+                .expect("room for one decoded frame")
+                .expect("a frame");
+            assert_eq!(batch.table.len, FRAME_ROWS);
+            assert!(batch.table.cols[0].iter().all(|id| *id == Id(7)));
+            assert!(batch.table.cols[1].iter().all(|id| *id == Id(9)));
+            let (rows, buffer) = (batch.charge.bytes(), replay.charge.bytes());
+            assert_eq!(rows, super::super::capacity_bytes(&batch.table));
+            assert_eq!(buffer, replay.reader.buffer_capacity());
+            assert_eq!(
+                ctx.memory().live.load(Ordering::Relaxed),
+                before + rows + buffer
+            );
+        }
+        assert!(replay.next(&ctx, &vars).unwrap().is_none());
+        drop(replay);
+        assert!(ctx.memory().live.load(Ordering::Relaxed) <= before);
     }
 
     #[test]

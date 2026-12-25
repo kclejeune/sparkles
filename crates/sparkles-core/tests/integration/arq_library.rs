@@ -749,6 +749,11 @@ fn shortest_paths_give_each_connected_pair_once() {
 #[test]
 fn shortest_paths_do_not_count_walks() {
     let mut data = String::from("PREFIX : <http://example/>\n:l0 :n :l1a, :l1b .\n");
+    // a chain of 40 steps to the graph
+    for i in 0..39 {
+        data.push_str(&format!(":c{i} :n :c{} .\n", i + 1));
+    }
+    data.push_str(":c39 :n :l0 .\n");
     for i in 1..24 {
         for from in ["a", "b"] {
             data.push_str(&format!(":l{i}{from} :n :l{0}a, :l{0}b .\n", i + 1));
@@ -759,10 +764,20 @@ fn shortest_paths_do_not_count_walks() {
         max_rows: Some(1000),
         ..Default::default()
     };
-    for (path, n) in [(":n{*}", 49), (":n{+}", 48), ("multi(:n*)", 49)] {
-        let q = format!("{PREFIXES}SELECT ?y {{ :l0 shortest({path}) ?y }}");
+    for (from, path, n) in [
+        (":l0", ":n{*}", 49),
+        (":l0", ":n{+}", 48),
+        (":l0", "multi(:n*)", 49),
+        (":l0", ":n{2,}", 46),
+        (":c38", ":n{2,}", 49),
+        // a minimum above 32 runs in the path operator instead of as joined steps
+        (":c0", ":n{33,}", 56),
+        (":c0", ":n{40,}", 49),
+        (":c0", ":n{41,}", 48),
+    ] {
+        let q = format!("{PREFIXES}SELECT ?y {{ {from} shortest({path}) ?y }}");
         let got = query(s.snapshot(), &q, &limited).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert_eq!(got.rows().unwrap().len(), n, "{path}");
+        assert_eq!(got.rows().unwrap().len(), n, "{from} {path}");
     }
 }
 
