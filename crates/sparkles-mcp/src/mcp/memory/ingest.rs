@@ -1972,7 +1972,7 @@ pub(super) fn secret_check(
 
 /// The code-point span of the only occurrence of `quote` in `text`, or of the first one
 /// with `first`.
-pub(super) fn find_quote(text: &str, quote: &str, first: bool) -> Option<(usize, usize)> {
+fn find_quote(text: &str, quote: &str, first: bool) -> Option<(usize, usize)> {
     if quote.is_empty() {
         return None;
     }

@@ -250,11 +250,30 @@ impl MemoryHost for Tools<'_> {
             preparation: self.call.preparation.clone(),
             stored_writes: self.call.stored_writes,
         };
+        // a grant limited to the branch says nothing about main, so nothing is compared
+        if !call
+            .principal
+            .can_at(&main.name, Endpoint::Query, crate::auth::Level::Read)
+        {
+            return Ok(None);
+        }
         let t = Tools {
             server: self.server,
             call: &call,
         };
-        t.reader(&main, None, None, Some(false), deadline, ctx)
+        // The head of main itself: an ask pins its own branch, and [`Tools::snapshot`]
+        // answers with that pin alone. Stored asks keep no review state, so this second
+        // state is not part of what their access record has to prove.
+        let options = sparkles::history::HistoryOptions {
+            cancel: Some(call.cancel.clone()),
+            deadline: Some(deadline),
+        };
+        let snap = self
+            .server
+            .shared
+            .pins
+            .resolve(&main, None, &options, &|e| ctx.engine(e))?;
+        t.reader_on(&main, snap, Some(false), deadline, ctx)
             .map(Some)
     }
 

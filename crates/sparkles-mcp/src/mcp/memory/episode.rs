@@ -7,7 +7,7 @@
 //! that `review_claims` may accept under a policy.
 
 use super::assert::{MAX_FACTS, MAX_KEY_CHARS, MAX_QUOTE_CHARS, nt, sparql_term};
-use super::ingest::{MAX_TEXT_BYTES, find_quote, secret_check};
+use super::ingest::{MAX_TEXT_BYTES, secret_check};
 use super::iri_arg;
 use crate::mcp::errors::ToolError;
 use crate::mcp::schemas::{SchemaExt, ToolDef, arr, enm_def, input_obj, int, num, obj, obj_req, s};
@@ -16,10 +16,11 @@ use crate::mcp::{McpConfig, Outcome};
 use oxrdf::{NamedNode, Term};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sparkles::access::contract::parse_rfc3339_ms;
-use sparkles::evidence::Sha256Digest;
-use sparkles::task::Control;
+use sparkles::evidence::binding::MAX_CLAIMS_BYTES;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
 /// The method recorded for the episode's text and for its times.
 const METHOD: &str = "urn:x-sparkles:method:ingest-episode";
@@ -115,10 +116,113 @@ pub fn tool_def(cfg: &McpConfig) -> [ToolDef; 1] {
     )]
 }
 
-fn digest(bytes: &[u8]) -> Result<String, ToolError> {
-    Sha256Digest::of_bytes(bytes, &Control::none())
-        .map(|d| d.to_string())
-        .map_err(|e| ToolError::bad_argument(e.to_string()))
+/// Whether the call may go on: an error once it is cancelled or past its deadline.
+type Check<'a> = &'a dyn Fn() -> Result<(), ToolError>;
+
+fn digest_name(hash: Sha256) -> String {
+    let mut out = String::from("sha256:");
+    for b in hash.finalize() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn digest(bytes: &[u8]) -> String {
+    digest_name(Sha256::new_with_prefix(bytes))
+}
+
+/// Bytes hashed between two looks at the call.
+const HASH_STEP: usize = 1 << 20;
+
+/// Hashes what is written to it, so that a batch is hashed without a copy of its JSON.
+struct Hashing<'a> {
+    hash: Sha256,
+    since: usize,
+    check: Check<'a>,
+    stopped: Option<ToolError>,
+}
+
+impl std::io::Write for Hashing<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.since += bytes.len();
+        if self.since >= HASH_STEP {
+            self.since = 0;
+            if let Err(e) = (self.check)() {
+                self.stopped = Some(e);
+                return Err(std::io::Error::other("the call stopped"));
+            }
+        }
+        self.hash.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The digest of the JSON of `batch`.
+fn batch_digest(batch: &Value, check: Check<'_>) -> Result<String, ToolError> {
+    let mut to = Hashing {
+        hash: Sha256::new(),
+        since: 0,
+        check,
+        stopped: None,
+    };
+    match serde_json::to_writer(&mut to, batch) {
+        Ok(()) => Ok(digest_name(to.hash)),
+        Err(e) => Err(to
+            .stopped
+            .unwrap_or_else(|| ToolError::bad_argument(e.to_string()))),
+    }
+}
+
+/// The bytes of `s` as a JSON string.
+fn json_len(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// The bytes of the batch's strings so far. A short request can name one long IRI that
+/// every fact repeats, so each string is counted before it is copied into the batch. The
+/// count leaves out keys and punctuation, so it never refuses a batch that the evidence
+/// operation would take.
+#[derive(Default)]
+struct Expanded(usize);
+
+impl Expanded {
+    fn add(&mut self, s: &str, times: usize) -> Result<(), ToolError> {
+        self.0 = self.0.saturating_add(json_len(s).saturating_mul(times));
+        if self.0 > MAX_CLAIMS_BYTES {
+            return Err(ToolError::new(
+                "too-large",
+                413,
+                format!(
+                    "the episode's evidence records hold more than {MAX_CLAIMS_BYTES} bytes, since every fact repeats its author"
+                ),
+            )
+            .hint("send fewer facts per call, or shorten the IRIs"));
+        }
+        Ok(())
+    }
+}
+
+/// The code-point span of `quote` in `text` when it occurs once. A second occurrence may
+/// overlap the first, as `aa` does in `aaa`, and then the passage is not unique either.
+fn unique_span(text: &str, quote: &str) -> Option<(usize, usize)> {
+    let first = quote.chars().next()?;
+    let at = text.find(quote)?;
+    if text[at + first.len_utf8()..].contains(quote) {
+        return None;
+    }
+    let start = text[..at].chars().count();
+    Some((start, start + quote.chars().count()))
 }
 
 /// How much of a fact's valid time was understood.
@@ -208,12 +312,39 @@ struct Claimed {
     validity: Validity,
 }
 
-/// The `EvidenceProposal` of an episode.
+/// The batch of an episode and what is told and checked about it.
+struct Proposal {
+    /// the `EvidenceProposal`
+    batch: Value,
+    claims: Vec<Claimed>,
+    /// The values the evidence writer stores as they were resolved: the IRIs behind
+    /// prefixed names and the lexical forms behind escapes, which the arguments may
+    /// spell in another way.
+    stored: Vec<String>,
+}
+
+/// The parts of a term that are stored: an IRI, or a literal's value, language tag and
+/// datatype.
+fn stored_parts(t: &Term, to: &mut Vec<String>) {
+    match t {
+        Term::NamedNode(n) => to.push(n.as_str().into()),
+        Term::Literal(l) => {
+            to.push(l.value().into());
+            match l.language() {
+                Some(tag) => to.push(tag.into()),
+                None => to.push(l.datatype().as_str().into()),
+            }
+        }
+        other => to.push(other.to_string()),
+    }
+}
+
 fn proposal(
     a: &EpisodeArgs,
     prefixes: &BTreeMap<String, String>,
     caller: &NamedNode,
-) -> Result<(Value, Vec<Claimed>), ToolError> {
+    check: Check<'_>,
+) -> Result<Proposal, ToolError> {
     if a.text.trim().is_empty() || a.text.len() > MAX_TEXT_BYTES {
         return Err(ToolError::bad_argument(format!(
             "text must have 1 to {MAX_TEXT_BYTES} bytes and not be blank"
@@ -235,8 +366,22 @@ fn proposal(
         }
         Some(k) => k.clone(),
         None if source.as_str().len() <= 256 => source.as_str().to_string(),
-        None => digest(source.as_str().as_bytes())?,
+        None => digest(source.as_str().as_bytes()),
     };
+    let mut size = Expanded::default();
+    let mut stored = vec![source.as_str().to_string()];
+    if author != source {
+        stored.push(author.as_str().into());
+    }
+    size.add(source.as_str(), 1)?;
+    size.add(&key, 1)?;
+    size.add(&a.text, 2)?;
+    for v in [&a.occurred_at, &a.language, &a.message, &a.idempotency_key]
+        .into_iter()
+        .flatten()
+    {
+        size.add(v, 1)?;
+    }
     if let Some(t) = &a.occurred_at
         && parse_rfc3339_ms(t).is_none()
     {
@@ -270,12 +415,20 @@ fn proposal(
     let mut seen = HashSet::new();
     let mut told = Vec::with_capacity(a.facts.len());
     for (i, f) in a.facts.iter().enumerate() {
+        check()?;
         let at = format!("facts[{i}]");
         let s = iri_arg(&f.s, prefixes, &format!("{at}.s"))?;
         let p = iri_arg(&f.p, prefixes, &format!("{at}.p"))?;
         let o: Term = sparql_term(&f.o, &terms)
             .map_err(|e| ToolError::bad_argument(format!("{at}.o: {e}")))?;
         let proposition = format!("{s} {p} {}", nt(&o));
+        size.add(&proposition, 1)?;
+        size.add(author.as_str(), 1)?;
+        if f.confidence.is_some() {
+            size.add(caller.as_str(), 1)?;
+        }
+        stored.extend([s.as_str().to_string(), p.as_str().to_string()]);
+        stored_parts(&o, &mut stored);
         let kind = f.kind.as_deref().unwrap_or("observation");
         let polarity = f.polarity.as_deref().unwrap_or("positive");
         let (valid, state) = validity(&at, f)?;
@@ -290,7 +443,7 @@ fn proposal(
             ])
             .to_string()
             .as_bytes(),
-        )?;
+        );
         if !seen.insert(occurrence.clone()) {
             return Err(ToolError::bad_argument(format!(
                 "{at} repeats an earlier fact"
@@ -327,7 +480,7 @@ fn proposal(
                 Some(n) => *n,
                 None => {
                     let n = quotes.len();
-                    let (start, end) = find_quote(&a.text, q, false).ok_or_else(|| {
+                    let (start, end) = unique_span(&a.text, q).ok_or_else(|| {
                         ToolError::new(
                             "quote-mismatch",
                             422,
@@ -335,12 +488,13 @@ fn proposal(
                         )
                         .hint("copy the passage verbatim, and lengthen it until it is unique")
                     })?;
+                    size.add(q, 1)?;
                     passages.push(json!({
                         "key": format!("passage-{n}"), "revision": rev,
                         "rendition": {"key": "rendition"},
                         "occurrenceKey": format!("{start}-{end}"),
                         "start": start, "end": end,
-                        "textDigest": digest(q.as_bytes())?, "quote": q,
+                        "textDigest": digest(q.as_bytes()), "quote": q,
                     }));
                     references.push(json!({
                         "key": format!("reference-{n}"), "occurrenceKey": format!("{start}-{end}"),
@@ -353,6 +507,7 @@ fn proposal(
                     n
                 }
             };
+            size.add(caller.as_str(), 1)?;
             links.push(json!({
                 "key": format!("link-{i}"), "occurrenceKey": "quote",
                 "target": {"key": claim_key}, "evidence": {"key": format!("reference-{n}")},
@@ -374,7 +529,10 @@ fn proposal(
         ("proposalGraph", &a.proposal_graph),
     ] {
         if let Some(g) = graph {
-            out[name] = iri_arg(g, prefixes, name)?.as_str().into();
+            let g = iri_arg(g, prefixes, name)?;
+            size.add(g.as_str(), 1)?;
+            stored.push(g.as_str().into());
+            out[name] = g.as_str().into();
         }
     }
     // the same episode is the same operation, whatever head it was sent against
@@ -385,7 +543,7 @@ fn proposal(
             )));
         }
         Some(k) => k.clone().into(),
-        None => format!("episode:{}", digest(out.to_string().as_bytes())?).into(),
+        None => format!("episode:{}", batch_digest(&out, check)?).into(),
     };
     if let Some(m) = &a.message {
         out["message"] = m.clone().into();
@@ -396,7 +554,11 @@ fn proposal(
     if a.dry_run {
         out["dryRun"] = true.into();
     }
-    Ok((out, told))
+    Ok(Proposal {
+        batch: out,
+        claims: told,
+        stored,
+    })
 }
 
 impl Tools<'_> {
@@ -430,19 +592,28 @@ impl Tools<'_> {
                 "text must have 1 to {MAX_TEXT_BYTES} bytes and not be blank"
             )));
         }
-        if memory.redaction_everywhere() {
-            let decoded = percent_encoding::percent_decode_str(&a.source).decode_utf8_lossy();
-            let mut texts = vec![a.text.as_str(), a.source.as_str(), decoded.as_ref()];
+        let redact = memory.redaction_everywhere();
+        if redact {
+            let mut texts = vec![a.text.as_str(), a.source.as_str()];
             texts.extend(
-                [&a.key, &a.author, &a.message, &a.idempotency_key]
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
+                [
+                    &a.key,
+                    &a.occurred_at,
+                    &a.language,
+                    &a.author,
+                    &a.source_graph,
+                    &a.proposal_graph,
+                    &a.message,
+                    &a.idempotency_key,
+                ]
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
             );
             for f in &a.facts {
                 texts.extend([f.s.as_str(), f.p.as_str(), f.o.as_str()]);
                 texts.extend(
-                    [&f.valid_from, &f.valid_until]
+                    [&f.quote, &f.valid_from, &f.valid_until]
                         .into_iter()
                         .flatten()
                         .map(String::as_str),
@@ -451,7 +622,30 @@ impl Tools<'_> {
             secret_check(&self.server.state, caller, &memory, &texts, check)?;
         }
         let prefixes = dataset_prefixes(&ds);
-        let (batch, told) = proposal(&a, &prefixes, &crate::evidence::principal_iri(caller))?;
+        let Proposal {
+            batch,
+            claims: told,
+            stored,
+        } = proposal(
+            &a,
+            &prefixes,
+            &crate::evidence::principal_iri(caller),
+            &check,
+        )?;
+        if redact {
+            // the same values as they are stored, and as a reader of an IRI decodes them
+            let mut seen = HashSet::new();
+            let mut texts: Vec<std::borrow::Cow<str>> = Vec::new();
+            for v in stored.iter().filter(|v| seen.insert(v.as_str())) {
+                let decoded = percent_encoding::percent_decode_str(v).decode_utf8_lossy();
+                if decoded.as_ref() != v.as_str() {
+                    texts.push(decoded);
+                }
+                texts.push(v.as_str().into());
+            }
+            let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+            secret_check(&self.server.state, caller, &memory, &texts, check)?;
+        }
         check()?;
         if let Value::Object(batch) = batch {
             request.extend(batch);
@@ -500,11 +694,20 @@ mod tests {
     use super::*;
 
     fn built(v: Value) -> Result<(Value, Vec<Claimed>), ToolError> {
+        built_while(v, &|| Ok(())).map(|p| (p.batch, p.claims))
+    }
+
+    fn built_while(v: Value, check: Check<'_>) -> Result<Proposal, ToolError> {
         let a: EpisodeArgs = serde_json::from_value(v).unwrap();
         let prefixes = [("ex".to_string(), "urn:ex:".to_string())]
             .into_iter()
             .collect();
-        proposal(&a, &prefixes, &NamedNode::new_unchecked("urn:caller"))
+        proposal(
+            &a,
+            &prefixes,
+            &NamedNode::new_unchecked("urn:caller"),
+            check,
+        )
     }
 
     fn episode(fact: Value) -> Value {
@@ -544,6 +747,86 @@ mod tests {
             ));
             assert!(e.is_err(), "{quote}");
         }
+    }
+
+    #[test]
+    fn overlapping_occurrences_of_a_quote_are_two() {
+        for (text, quote, span) in [
+            ("aaa", "aa", None),
+            ("éxéxé", "éxé", None),
+            ("aa", "aa", Some((0, 2))),
+            ("éaab", "aa", Some((1, 3))),
+        ] {
+            assert_eq!(unique_span(text, quote), span, "{quote} in {text}");
+        }
+        let mut e = episode(json!({"s": "ex:a", "p": "ex:b", "o": "1", "quote": "aa"}));
+        e["text"] = json!("aaa");
+        assert_eq!(built(e).err().unwrap().code.as_ref(), "quote-mismatch");
+    }
+
+    /// One long author that every fact repeats is refused while the batch is built: the
+    /// facts after the limit is reached are never looked at.
+    #[test]
+    fn a_repeated_author_is_counted_before_it_is_copied() {
+        let facts: Vec<Value> = (0..MAX_FACTS)
+            .map(|i| json!({"s": "ex:a", "p": "ex:b", "o": i.to_string()}))
+            .collect();
+        let mut e = episode(Value::Null);
+        e["author"] = json!(format!("urn:{}", "a".repeat(1 << 20)));
+        e["facts"] = json!(facts);
+        let looked = std::cell::Cell::new(0);
+        let refused = built_while(e, &|| {
+            looked.set(looked.get() + 1);
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert_eq!((refused.code.as_ref(), refused.status), ("too-large", 413));
+        assert!(looked.get() <= 24, "{}", looked.get());
+    }
+
+    #[test]
+    fn strings_are_counted_as_json_writes_them() {
+        for s in [
+            "",
+            "plain",
+            "é\u{1F600}",
+            "\"\\/\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{7f}",
+        ] {
+            assert_eq!(json_len(s), json!(s).to_string().len(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_call_stops_between_facts_and_while_hashing() {
+        let stop_after = |n: usize, e: Value| {
+            let looked = std::cell::Cell::new(0);
+            let r = built_while(e, &|| {
+                looked.set(looked.get() + 1);
+                if looked.get() > n {
+                    return Err(ToolError::new("cancelled", 499, "cancelled"));
+                }
+                Ok(())
+            });
+            (r.err().map(|e| e.code.to_string()), looked.get())
+        };
+        let mut e = episode(json!({"s": "ex:a", "p": "ex:b", "o": "1"}));
+        let more = json!({"s": "ex:a", "p": "ex:b", "o": "2"});
+        e["facts"].as_array_mut().unwrap().push(more);
+        assert_eq!(stop_after(1, e.clone()), (Some("cancelled".into()), 2));
+        // the two facts pass, and the text is long enough for a look while hashing
+        e["text"] = json!("a".repeat(MAX_TEXT_BYTES));
+        assert_eq!(stop_after(2, e), (Some("cancelled".into()), 3));
+    }
+
+    #[test]
+    fn stored_values_are_the_resolved_ones() {
+        let e = episode(json!({"s": "ex:a", "p": "ex:b", "o": r#""\u0061na"@EN"#}));
+        let p = built_while(e, &|| Ok(())).unwrap_or_else(|e| panic!("{}", e.message));
+        for v in ["urn:chat", "urn:ex:a", "urn:ex:b", "ana"] {
+            assert!(p.stored.iter().any(|s| s == v), "{v}: {:?}", p.stored);
+        }
+        assert!(p.stored.iter().any(|s| s.eq_ignore_ascii_case("en")));
     }
 
     #[test]

@@ -22,13 +22,64 @@ const NAMES: [&str; 6] = [
     "find_evidence_dependents",
 ];
 
+fn settings() -> Settings {
+    Settings {
+        enabled: true,
+        source_records: vec![SOURCES.into()],
+        proposals: vec![CLAIMS.into()],
+        decisions: vec![DECISIONS.into()],
+        supports: vec![SUPPORTS.into()],
+        identity: vec![IDENTITIES.into(), MAPS.into()],
+        projections: vec![ACCEPTED.into(), MAP.into()],
+        policies: [(
+            "main".into(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: vec![],
+                conflicts: ConflictMode::Refuse,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS.into(),
+                supports: SUPPORTS.into(),
+                output: ACCEPTED.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        matching_policies: [(
+            "people".into(),
+            MatchingPolicy {
+                version: 1,
+                boundary: vec![IDENTITIES.into()],
+                decisions: DECISIONS.into(),
+                maps: MAPS.into(),
+                output: MAP.into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    }
+}
+
 fn configured(flags: Vec<&'static str>, read_only: bool) -> AuthServer {
+    configured_with(flags, read_only, "", false)
+}
+
+/// [`configured`] with more of the server's access file, and with `history` in memory with
+/// an activated configuration history.
+fn configured_with(
+    flags: Vec<&'static str>,
+    read_only: bool,
+    access: &str,
+    history: bool,
+) -> AuthServer {
     let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
     let s = build(Fixture {
         mcp: Some(flags),
         read_only,
         extra: format!(
-            r#"
+            r#"{access}
 [[users]]
 name = "evw"
 password = "{}"
@@ -59,49 +110,20 @@ graphs = ["urn:ev:sources"]
         ),
         ..Default::default()
     });
-    let ds = s.state.attach("ev", DbType::Persistent, None).unwrap();
-    sparkles::evidence::configure(
-        &ds.dataset,
-        &Settings {
-            enabled: true,
-            source_records: vec![SOURCES.into()],
-            proposals: vec![CLAIMS.into()],
-            decisions: vec![DECISIONS.into()],
-            supports: vec![SUPPORTS.into()],
-            identity: vec![IDENTITIES.into(), MAPS.into()],
-            projections: vec![ACCEPTED.into(), MAP.into()],
-            policies: [(
-                "main".into(),
-                Policy {
-                    version: 1,
-                    admitted_kinds: vec![ClaimKind::Reported],
-                    required_scope: vec![],
-                    conflicts: ConflictMode::Refuse,
-                    boundary: vec![SOURCES.into(), CLAIMS.into()],
-                    decisions: DECISIONS.into(),
-                    supports: SUPPORTS.into(),
-                    output: ACCEPTED.into(),
-                },
-            )]
-            .into_iter()
-            .collect(),
-            matching_policies: [(
-                "people".into(),
-                MatchingPolicy {
-                    version: 1,
-                    boundary: vec![IDENTITIES.into()],
-                    decisions: DECISIONS.into(),
-                    maps: MAPS.into(),
-                    output: MAP.into(),
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        },
-        &Control::none(),
-    )
-    .unwrap();
+    let kind = if history {
+        DbType::Memory
+    } else {
+        DbType::Persistent
+    };
+    let ds = s.state.attach("ev", kind, None).unwrap();
+    if history {
+        let p = sparkles::access::Preparation::new(Control::none(), 64 << 20).unwrap();
+        ds.dataset
+            .store()
+            .activate_memory_configuration_history(&p)
+            .unwrap();
+    }
+    sparkles::evidence::configure(&ds.dataset, &settings(), &Control::none()).unwrap();
     s
 }
 
@@ -881,6 +903,86 @@ async fn refused_episodes_write_nothing() {
     assert!(!http.status.is_success(), "{}", http.status);
 }
 
+/// `redaction.everywhere` covers each value of an episode as it is stored, however the
+/// call spells it.
+#[tokio::test]
+async fn redaction_covers_every_stored_value_of_an_episode() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let ds = s.state.get("ev").unwrap();
+    crate::settings::store_runtime(
+        &s.state,
+        &ds,
+        &crate::settings::MEMORY,
+        &json!({"redaction": {
+            "everywhere": true, "personal": ["email"],
+            "patterns": [{"name": "internal", "regex": "itk[A-Za-z0-9]{12}"}],
+        }}),
+    )
+    .unwrap();
+    // "itk" + "Secret123456", with its first letter written in another way
+    ds.dataset
+        .store()
+        .set_prefix("leak", "urn:x:itkSecret")
+        .unwrap();
+    let h = head(&s);
+    let with = |path: &str, v: &str| {
+        let mut e = episode();
+        *e.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = json!(v);
+        e
+    };
+    let extra = |k: &str, v: &str| {
+        let mut e = episode();
+        e[k] = json!(v);
+        e
+    };
+    for e in [
+        extra("language", "itkSecret123456"),
+        extra("author", "urn:x:%69tkSecret123456"),
+        extra("author", "leak:123456"),
+        extra("message", "itkSecret123456"),
+        extra("proposalGraph", "urn:x:itkSecret123456"),
+        extra("idempotencyKey", "itkSecret123456"),
+        with("/key", "itkSecret123456"),
+        with("/source", "leak:123456"),
+        with("/facts/1/validUntil", "itkSecret123456"),
+        with("/facts/1/s", "leak:123456"),
+        with("/facts/1/p", "leak:123456"),
+        with("/facts/1/o", "leak:123456"),
+        with("/facts/1/o", "<urn:x:%69tkSecret123456>"),
+        with("/facts/1/o", r#""\u0069tkSecret123456""#),
+        with("/facts/1/o", r#""ana\u0040example.org""#),
+        with("/facts/1/o", r#""x"@itk-itkSecret123456"#),
+        with("/facts/1/o", r#""x"^^leak:123456"#),
+    ] {
+        let refused = invoke(&s, "evw", "ingest_episode", e.clone()).await;
+        assert_eq!(tool_error(&refused), "secret-detected", "{e}");
+        assert!(!refused.to_string().contains("Secret123456"), "{refused}");
+        let http = plain(&s, "/memory/episode", "evw", e.clone()).await;
+        assert_eq!(http.status, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+        assert_eq!(head(&s), h, "{e}");
+    }
+    let clean = success(&s, "ingest_episode", episode()).await;
+    assert_eq!(clean["committed"], true, "{clean}");
+}
+
+/// A short request whose records would repeat one long IRI is refused before they exist.
+#[tokio::test]
+async fn an_episode_that_expands_past_the_proposal_limit_is_refused() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    let h = head(&s);
+    let mut e = episode();
+    e["author"] = json!(format!("urn:{}", "a".repeat(1 << 20)));
+    let facts: Vec<J> = (0..500)
+        .map(|i| json!({"s": "urn:ana", "p": "urn:n", "o": i.to_string()}))
+        .collect();
+    e["facts"] = json!(facts);
+    let refused = invoke(&s, "evw", "ingest_episode", e.clone()).await;
+    assert_eq!(tool_error(&refused), "too-large");
+    let http = plain(&s, "/memory/episode", "evw", e).await;
+    assert_eq!(http.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(head(&s), h);
+}
+
 #[tokio::test]
 async fn a_timeline_keeps_recorded_and_valid_time_apart() {
     let s = configured(vec!["--mcp-allow-update"], false);
@@ -980,6 +1082,143 @@ async fn a_timeline_withholds_what_the_caller_cannot_read() {
     assert_eq!(sources, absent);
     let unknown = invoke(&s, "bob", "entity_timeline", json!({"entity": "urn:ana"})).await;
     assert_eq!(tool_error(&unknown), "unknown-dataset");
+}
+
+/// Whether an entry names nothing that only its claim's source revision proves.
+fn sourceless(e: &J) -> bool {
+    ["source", "publishedAt", "valid", "by"]
+        .iter()
+        .all(|k| e.get(k).is_none())
+}
+
+/// A caller who reads the source graph but not a revision's `prov:specializationOf` does
+/// not learn the source from the claim's author, which defaults to it.
+#[tokio::test]
+async fn a_partly_hidden_source_revision_proves_nothing() {
+    for (hidden, history) in [
+        ("http://www.w3.org/ns/prov#specializationOf", true),
+        ("http://www.w3.org/ns/prov#specializationOf", false),
+        ("urn:x-sparkles:evidence:graphProtection", true),
+        ("http://www.w3.org/ns/prov#endedAtTime", true),
+    ] {
+        let s = configured_with(
+            vec!["--mcp-allow-update"],
+            false,
+            &format!(
+                r#"
+[[protections]]
+name = "origins"
+dataset = "ev"
+predicates = ["{hidden}"]
+graphs = ["{SOURCES}"]
+[[users]]
+name = "importer"
+password = "{}"
+[[users.grants]]
+dataset = "ev"
+level = "write"
+lifts = ["origins"]
+"#,
+                hash_password_with("importer-pw", 8, 1, 1).unwrap()
+            ),
+            history,
+        );
+        let done = invoke(&s, "importer", "ingest_episode", episode()).await;
+        assert_eq!(done["isError"], false, "{done}");
+        let whole = invoke(
+            &s,
+            "importer",
+            "entity_timeline",
+            json!({"entity": "urn:ana"}),
+        )
+        .await;
+        let entries = whole["structuredContent"]["entries"].as_array().unwrap();
+        assert!(entries.iter().all(|e| !sourceless(e)), "{hidden}: {whole}");
+        let seen = success(&s, "entity_timeline", json!({"entity": "urn:ana"})).await;
+        let entries = seen["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{hidden}: {seen}");
+        for e in entries {
+            assert!(sourceless(e), "{hidden}: {e}");
+            assert!(e["recordedAt"].is_string(), "{hidden}: {e}");
+        }
+        assert!(!seen.to_string().contains("chat:7"), "{hidden}: {seen}");
+    }
+}
+
+/// A timeline reads the evidence configuration bound to the state it names. A graph that
+/// is protected again gets a new nonce, so its old records no longer authenticate, at the
+/// same commit.
+#[tokio::test]
+async fn a_timeline_reads_the_configuration_of_its_state() {
+    let s = configured_with(vec!["--mcp-allow-update"], false, "", true);
+    success(&s, "ingest_episode", episode()).await;
+    let h = head(&s);
+    let now = json!({"entity": "urn:ana"});
+    let then = json!({"entity": "urn:ana", "atCommit": h});
+    let before = success(&s, "entity_timeline", now.clone()).await;
+    assert!(
+        before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| !sourceless(e))
+    );
+    let ds = s.state.get("ev").unwrap();
+    let protect_again = |graph: &str| {
+        ds.dataset
+            .store()
+            .detach_managed(sparkles::managed::OwnerKind::Evidence, graph)
+            .unwrap();
+        sparkles::evidence::configure(&ds.dataset, &settings(), &Control::none()).unwrap();
+        assert_eq!(head(&s), h);
+    };
+    protect_again(SOURCES);
+    let unproved = success(&s, "entity_timeline", now.clone()).await;
+    let entries = unproved["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{unproved}");
+    assert!(entries.iter().all(sourceless), "{unproved}");
+    assert_eq!(success(&s, "entity_timeline", then.clone()).await, before);
+
+    protect_again(CLAIMS);
+    let none = success(&s, "entity_timeline", now).await;
+    assert_eq!(none["claims"], true);
+    assert_eq!(none["entries"], json!([]));
+    assert_eq!(success(&s, "entity_timeline", then.clone()).await, before);
+    // the caller's access is the current one, whatever state is read
+    let r = invoke(&s, "evp", "entity_timeline", then).await;
+    let entries = r["structuredContent"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{r}");
+    assert!(entries.iter().all(sourceless), "{r}");
+}
+
+/// The newest claim is kept after more claims than any one page of rows holds.
+#[tokio::test]
+async fn a_timeline_keeps_the_newest_of_many_claims() {
+    let s = configured(vec!["--mcp-allow-update"], false);
+    // the claims' IRIs are digests, so the newest one is anywhere in the order they are read
+    for turn in 0..11 {
+        let facts: Vec<J> = (0..500)
+            .map(|i| json!({"s": "urn:ana", "p": "urn:n", "o": (turn * 500 + i).to_string()}))
+            .collect();
+        let e = json!({"source": "urn:chat:7", "key": format!("t{turn}"), "text": "Numbers.", "facts": facts});
+        success(&s, "ingest_episode", e).await;
+    }
+    for last in 0..3 {
+        // recorded times have milliseconds
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let e = json!({"source": "urn:chat:7", "key": format!("last{last}"), "text": "Last.",
+            "facts": [{"s": "urn:ana", "p": "urn:last", "o": last.to_string()}]});
+        success(&s, "ingest_episode", e).await;
+        let newest = success(
+            &s,
+            "entity_timeline",
+            json!({"entity": "urn:ana", "limit": 1}),
+        )
+        .await;
+        assert_eq!(newest["truncated"], true);
+        assert_eq!(newest["entries"][0]["p"], "<urn:last>", "{newest}");
+        assert_eq!(newest["entries"][0]["o"], last.to_string(), "{newest}");
+    }
 }
 
 #[tokio::test]
