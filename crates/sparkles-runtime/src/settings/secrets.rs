@@ -210,8 +210,7 @@ mod sealer {
                     "the secrets key {shown} must not be readable by its group or by others (chmod 0400)"
                 );
             }
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let me = unsafe { libc::geteuid() };
+            let me = rustix::process::geteuid().as_raw();
             if md.uid() != me && md.uid() != 0 {
                 anyhow::bail!(
                     "the secrets key {shown} must belong to the user the server runs as, or to root"
@@ -247,8 +246,7 @@ mod sealer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let me = unsafe { libc::geteuid() };
+            let me = rustix::process::geteuid().as_raw();
             if std::fs::metadata(dir)?.uid() != me {
                 return Err(std::io::Error::other(format!(
                     "the data directory {} belongs to another user, so the server does not keep a key in it: change its owner to the user the server runs as, start it with --secrets-key SOURCE, or start it with --secrets-key none to keep the values as plaintext",

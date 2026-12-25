@@ -224,12 +224,13 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
             "configuration changed ({}): reloading as on SIGHUP",
             names.join(", ")
         );
-        // SAFETY: kill(2) with this process's own id and a signal that has a handler
-        if unsafe { libc::kill(libc::getpid(), libc::SIGHUP) } != 0 {
+        if let Err(e) =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::HUP)
+        {
             tracing::error!(
                 target: "sparkles::config_watch",
                 "cannot raise SIGHUP for the reload: {}",
-                std::io::Error::last_os_error()
+                std::io::Error::from(e)
             );
         }
     })?;

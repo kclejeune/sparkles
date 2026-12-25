@@ -191,6 +191,17 @@ pub fn start_idle_release(interval: Duration) {
         .expect("spawning the idle-release thread");
 }
 
+/// Return the free memory of every glibc arena to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+fn trim_glibc_heap() {
+    // SAFETY: `malloc_trim` takes no pointers and may run on any thread, since glibc locks
+    // each arena while it trims it. It releases only free memory, so every live allocation
+    // stays valid.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Return the calling thread's free heap memory to the system: what a local embedding
 /// model runs on each of its threads after it drops its weights (spec F12).
 #[cfg_attr(not(feature = "embed-local"), allow(dead_code))]
@@ -198,10 +209,7 @@ pub fn release_current_thread() {
     #[cfg(feature = "mimalloc")]
     sparkles_alloc::collect();
     #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
-    // SAFETY: malloc_trim only returns free memory to the OS.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    trim_glibc_heap();
 }
 
 fn release() {
@@ -212,10 +220,7 @@ fn release() {
         sparkles_alloc::collect();
     }
     #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
-    // SAFETY: malloc_trim only returns free memory to the OS.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    trim_glibc_heap();
 }
 
 #[cfg(test)]

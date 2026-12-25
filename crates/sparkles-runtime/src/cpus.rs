@@ -254,38 +254,26 @@ pub fn pin_current_thread(cpus: &[usize]) {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+
     /// The CPUs the calling thread may run on.
     pub fn allowed() -> Option<Vec<usize>> {
-        // SAFETY: a zeroed cpu_set_t is an empty set, and sched_getaffinity writes at
-        // most size_of::<cpu_set_t>() bytes into it.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-                return None;
-            }
-            Some(
-                (0..libc::CPU_SETSIZE as usize)
-                    .filter(|&c| libc::CPU_ISSET(c, &set))
-                    .collect(),
-            )
-        }
+        let set = sched_getaffinity(None).ok()?;
+        Some((0..CpuSet::MAX_CPU).filter(|&c| set.is_set(c)).collect())
     }
 
     pub fn pin(cpus: &[usize]) {
-        // SAFETY: CPU_SET writes within the zeroed set for CPUs below CPU_SETSIZE, and
-        // sched_setaffinity reads size_of::<cpu_set_t>() bytes of it.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            for &c in cpus.iter().filter(|&&c| c < libc::CPU_SETSIZE as usize) {
-                libc::CPU_SET(c, &mut set);
-            }
-            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-                tracing::debug!(
-                    target: "sparkles::cpus::linux",
-                    "could not pin a request thread: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
+        let mut set = CpuSet::new();
+        // `CpuSet::set` panics on a CPU past the end of the set
+        for &c in cpus.iter().filter(|&&c| c < CpuSet::MAX_CPU) {
+            set.set(c);
+        }
+        if let Err(e) = sched_setaffinity(None, &set) {
+            tracing::debug!(
+                target: "sparkles::cpus::linux",
+                "could not pin a request thread: {}",
+                std::io::Error::from(e)
+            );
         }
     }
 }
