@@ -161,9 +161,13 @@ impl Runtime {
                             None
                         }
                         None => Some(st.event_budgeted(false)?),
-                        Some(after) => {
-                            self.resume(store, st, after, &mut deferred_state.circuits, &shared)?
-                        }
+                        Some(after) => self.resume(
+                            store,
+                            st,
+                            (after, o.order),
+                            &mut deferred_state.circuits,
+                            &shared,
+                        )?,
                     };
                     // An unchanged ASK sends nothing on resume. Its next change
                     // must still refer to the caller's last complete answer.
@@ -223,6 +227,7 @@ impl Runtime {
             slot: cell,
             kind,
             vars,
+            order: Mutex::new(o.order.filter(|_| o.after.is_some())),
             _count: count,
         })
     }
@@ -317,7 +322,7 @@ impl Runtime {
         &self,
         store: &Store,
         st: &Slot,
-        after: u64,
+        (after, order): (u64, Option<u64>),
         temp_circuits: &mut Vec<Circuit>,
         shared: &Shared,
     ) -> Result<Option<(LiveEvent, crate::budget::ScratchLease)>> {
@@ -334,9 +339,10 @@ impl Runtime {
         if switched > 0 && after <= switched {
             return reset();
         }
-        // an ordered window keeps no positions for past commits, and a circuit built
-        // again since the subscriber's event may order ties otherwise, even at its commit
-        if st.circuit.ordered() {
+        // another circuit of the query may order ties otherwise than the one the
+        // subscriber's rows came from, even at their commit
+        let ordered = st.circuit.ordered();
+        if ordered && (order.is_none() || order != st.circuit.order_id()) {
             return reset();
         }
         // A commit number cannot establish which side of a same-commit evidence
@@ -354,6 +360,22 @@ impl Runtime {
         }
         if after > applied {
             return reset();
+        }
+        if ordered {
+            // only the circuit's own history knows how its ties stood
+            let Some((removed, added, lease)) = st.moves_since_budgeted(after) else {
+                return reset();
+            };
+            if removed.is_empty() && added.is_empty() {
+                return Ok(None);
+            }
+            let event = LiveEvent::Diff {
+                commit: applied,
+                from: after,
+                removed,
+                added,
+            };
+            return Ok(Some((event, lease)));
         }
         let ask = st.circuit.kind == Kind::Ask;
         let change = st.history_since_budgeted(after).or_else(|| {

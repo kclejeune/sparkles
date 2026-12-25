@@ -22,8 +22,9 @@ use super::super::footprint::{FGraph, Footprint, Resolved};
 use super::super::pass::Pass;
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{AChanges, Ann};
-use super::super::zset::{Changes, ZSet};
+use super::super::zset::{Changes, Row, ZSet, consolidate, row_bytes};
 use super::bgp::Bgp;
+use super::window::{Moves, sequence_moves};
 use spargebra::algebra::{GraphPattern, QueryDataset};
 use sparkles_core::error::Result;
 
@@ -36,6 +37,13 @@ pub struct Recompute {
     pub reason: String,
     /// the query's dataset clause, for a whole query evaluated again
     pub dataset: Option<QueryDataset>,
+    /// The pattern is a whole SELECT with `ORDER BY`, whose answer's order the node
+    /// keeps. Each evaluation's rows are compared as a sequence with those before it.
+    pub ordered: bool,
+    /// the runs of equal rows in the answer's order, when `ordered`
+    sequence: Vec<(Row, u64)>,
+    /// the rows that entered and left in the latest pass, with their positions
+    pub moves: Option<Moves>,
     prev: ZSet,
     resolved: Option<Resolved>,
     /// the pattern as a basic graph pattern whose change a pass enumerates, when it is
@@ -53,6 +61,9 @@ impl Recompute {
             footprint,
             reason,
             dataset: None,
+            ordered: false,
+            sequence: Vec::new(),
+            moves: None,
             prev: ZSet::new(),
             resolved: None,
             entailed,
@@ -60,7 +71,59 @@ impl Recompute {
         }
     }
 
+    /// The runs of rows in the answer's order.
+    pub(super) fn sequence(&self) -> &[(Row, u64)] {
+        &self.sequence
+    }
+
+    /// The node's rows.
+    pub(super) fn rows(&self) -> impl Iterator<Item = (&Row, i64)> {
+        self.prev.iter()
+    }
+
+    /// Evaluate the query, keep its rows in order and return the change from the rows
+    /// before, with their moves. The node's bag is the sequence's, so it is not kept
+    /// apart.
+    fn evaluate_ordered(&mut self, p: &mut Pass, schema: &[u32]) -> Result<Changes> {
+        let width = schema.len();
+        let mut tracked = self.bytes(width);
+        let mark = p.output_lease_mark();
+        let now = p.evaluate_ordered(&self.pattern, schema, self.dataset.as_ref())?;
+        let leases = p.take_output_leases_since(mark);
+        let mut lease = p.scratch_lease();
+        let moves = sequence_moves(
+            &mut || p.check_control(),
+            &self.sequence,
+            &now,
+            width,
+            &mut lease,
+        )?;
+        let mut out_lease = p.scratch_lease();
+        let mut out = Changes::new();
+        for (runs, sign) in [(&moves.removed, -1), (&moves.added, 1)] {
+            for (_, r, n) in runs {
+                p.preadmit_changes_push(&out, width, &mut out_lease)?;
+                out.push((r.clone(), sign * *n as i64));
+            }
+        }
+        let next = sequence_bytes(now.capacity(), now.len(), width) + moves.bytes(width);
+        let held = next.max(tracked);
+        p.sync_op_state(&mut tracked, held)?;
+        self.sequence = now;
+        self.moves = Some(moves);
+        p.sync_op_state(&mut tracked, self.bytes(width))?;
+        drop((leases, lease));
+        p.push_output_lease(out_lease);
+        Ok(consolidate(out))
+    }
+
     pub fn init(&mut self, p: &mut Pass, schema: &[u32]) -> Result<Changes> {
+        if self.ordered {
+            self.sequence = Vec::new();
+            let out = self.evaluate_ordered(p, schema)?;
+            self.moves = None;
+            return Ok(out);
+        }
         let mut tracked = self.bytes(schema.len());
         let mark = p.output_lease_mark();
         let rows = p.evaluate(&self.pattern, schema, self.dataset.as_ref())?;
@@ -94,7 +157,9 @@ impl Recompute {
     }
 
     pub fn delta(&mut self, p: &mut Pass, schema: &[u32]) -> Result<Changes> {
+        self.moves = None;
         if p.full
+            && !self.ordered
             && self.dataset.is_none()
             && let Some(e) = &self.entailed
             && let Some((d, lease)) = e.delta(p, schema, self.prev.len())?
@@ -108,6 +173,7 @@ impl Recompute {
             && self.depends_on_default_existence();
         if !p.full && !check_union {
             if p.added.is_empty() && p.removed.is_empty() {
+                self.moves = self.ordered.then(Moves::default);
                 return Ok(Vec::new());
             }
             if !self.resolved.as_ref().is_some_and(|r| r.current(&p.new)) {
@@ -115,8 +181,12 @@ impl Recompute {
             }
             let r = self.resolved.as_ref().expect("resolved above");
             if !r.touches(p.added.iter().chain(p.removed.iter())) {
+                self.moves = self.ordered.then(Moves::default);
                 return Ok(Vec::new());
             }
+        }
+        if self.ordered {
+            return self.evaluate_ordered(p, schema);
         }
         let mut tracked = self.bytes(schema.len());
         let mark = p.output_lease_mark();
@@ -217,9 +287,13 @@ impl Recompute {
 
     pub fn bytes(&self, width: usize) -> u64 {
         self.prev.bytes(width)
+            + sequence_bytes(self.sequence.capacity(), self.sequence.len(), width)
+            + self.moves.as_ref().map_or(0, |m| m.bytes(width))
     }
 
     pub fn clear(&mut self) {
+        self.sequence = Vec::new();
+        self.moves = None;
         self.prev = ZSet::new();
         self.resolved = None;
     }
@@ -239,14 +313,37 @@ impl Recompute {
     }
 
     pub fn save(&self, w: &mut Writer) -> Result<()> {
+        if self.ordered {
+            w.u64(self.sequence.len() as u64);
+            for (r, n) in &self.sequence {
+                w.row(r)?;
+                w.u64(*n);
+            }
+            return Ok(());
+        }
         w.zset(&self.prev)
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
-        self.prev = r.zset()?;
         self.resolved = None;
+        if self.ordered {
+            self.sequence = Vec::new();
+            for _ in 0..r.u64()? {
+                let row = r.row()?;
+                r.charge_state(row_bytes(row.len()) * 2)?;
+                let n = r.u64()?;
+                self.sequence.push((row, n));
+            }
+            return Ok(());
+        }
+        self.prev = r.zset()?;
         Ok(())
     }
+}
+
+/// The memory of a sequence of `len` runs in `slots` slots.
+fn sequence_bytes(slots: usize, len: usize, width: usize) -> u64 {
+    (slots * std::mem::size_of::<(Row, u64)>() + len * width * 8) as u64
 }
 
 /// The most triples a pass's joins visit, and solutions they produce, before it evaluates

@@ -800,6 +800,22 @@ impl Runtime {
         }
     }
 
+    /// Keep the latest moves of an ordered result in the replay history, or forget the
+    /// history when they are not known although the result `changed`.
+    fn remember_moves(st: &mut Slot, from: u64, to: u64, changed: bool, max: usize) {
+        match st.circuit.moves_history_budgeted() {
+            Ok(Some((rows, positions, mut lease))) => {
+                let part = HistRows {
+                    rows: rows.into(),
+                    positions: Some(positions.into()),
+                };
+                st.remember_charged(from, to, part, max, &mut lease);
+            }
+            Ok(None) if !changed => st.remember(from, to, Arc::from(Vec::new()), max),
+            _ => st.clear_history(),
+        }
+    }
+
     /// Decode `c` incrementally under a `ScratchLease` for replay history admission.
     /// Returns `Some((rows, lease))` when the decoded diff fits within the circuit's
     /// budget, or `None` after dropping partial rows and releasing scratch.
@@ -807,7 +823,7 @@ impl Runtime {
     fn decode_history_charged(
         st: &Slot,
         c: &Changes,
-    ) -> Option<(Arc<[(Vec<Option<Term>>, i64)]>, crate::budget::ScratchLease)> {
+    ) -> Option<(HistRows, crate::budget::ScratchLease)> {
         let mut lease = st.circuit.scratch_lease();
         let mut decoded = Vec::new();
         if let Some(snap) = &st.circuit.snap {
@@ -820,10 +836,8 @@ impl Runtime {
                 decoded.push((row, *w));
             }
         }
-        Some((
-            crate::circuit::into_arc_rows(decoded, &mut lease).ok()?,
-            lease,
-        ))
+        let rows = crate::circuit::into_arc_rows(decoded, &mut lease).ok()?;
+        Some((HistRows::unordered(rows), lease))
     }
 
     /// Clone a live diff event's decoded rows into a replay-history entry under an
@@ -833,7 +847,7 @@ impl Runtime {
     fn history_from_diff_charged(
         st: &Slot,
         ev: &LiveEvent,
-    ) -> Option<(Arc<[(Vec<Option<Term>>, i64)]>, crate::budget::ScratchLease)> {
+    ) -> Option<(HistRows, crate::budget::ScratchLease)> {
         let LiveEvent::Diff { removed, added, .. } = ev else {
             return None;
         };
@@ -853,10 +867,8 @@ impl Runtime {
                 decoded.push((r.terms.clone(), weight));
             }
         }
-        Some((
-            crate::circuit::into_arc_rows(decoded, &mut lease).ok()?,
-            lease,
-        ))
+        let rows = crate::circuit::into_arc_rows(decoded, &mut lease).ok()?;
+        Some((HistRows::unordered(rows), lease))
     }
 
     /// Clear commit-keyed replay history and replace every live subscriber's queued
@@ -925,6 +937,11 @@ impl Runtime {
                 drop(c);
                 drop(c_lease);
                 st.clear_history();
+            } else if st.circuit.ordered() {
+                let changed = !c.is_empty();
+                drop(c);
+                drop(c_lease);
+                Self::remember_moves(st, from, to, changed || reset, VIEW_HISTORY_COMMITS);
             } else if let Some((rows, mut lease)) = Self::decode_history_charged(st, &c) {
                 drop(c);
                 drop(c_lease);
@@ -956,23 +973,16 @@ impl Runtime {
                 },
                 st.circuit.scratch_lease(),
             )
-        } else if reset && (c.len() > reset_rows || st.circuit.ordered()) {
-            // an ordered window's evaluation has no positions to diff: the subscribers
-            // replace their copy
-            if c.len() > reset_rows {
-                drop(c);
-                drop(c_lease);
-                st.clear_history();
-            } else if let Some((rows, mut lease)) = Self::decode_history_charged(st, &c) {
-                drop(c);
-                drop(c_lease);
-                st.remember_charged(from, to, rows, max, &mut lease);
-                drop(lease);
-            } else {
-                drop(c);
-                drop(c_lease);
-                st.clear_history();
-            }
+        } else if reset
+            && (c.len() > reset_rows
+                || (st.circuit.ordered()
+                    && st.circuit.moves_row_count().is_none_or(|n| n > reset_rows)))
+        {
+            // too large a change, or an order that was not compared with the one before:
+            // the subscribers replace their copy
+            drop(c);
+            drop(c_lease);
+            st.clear_history();
             let event_rows = st
                 .circuit
                 .ordered_row_count()
@@ -1000,16 +1010,10 @@ impl Runtime {
             }
         } else if st.circuit.ordered() {
             // the positions come from the window: a row that moves nets out of `c`
-            if let Some((rows, mut lease)) = Self::decode_history_charged(st, &c) {
-                drop(c);
-                drop(c_lease);
-                st.remember_charged(from, to, rows, max, &mut lease);
-                drop(lease);
-            } else {
-                drop(c);
-                drop(c_lease);
-                st.clear_history();
-            }
+            let changed = !c.is_empty();
+            drop(c);
+            drop(c_lease);
+            Self::remember_moves(st, from, to, changed || reset, max);
             let Some(event_rows) = st.circuit.moves_row_count() else {
                 return;
             };

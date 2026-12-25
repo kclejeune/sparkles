@@ -510,7 +510,7 @@ impl<'a> Layout<'a> {
                     Func::Builtin(function) => self.function(function)?,
                     Func::Cast(node) => self.add(node.as_str().len())?,
                     Func::Ext(text) => self.string(text)?,
-                    Func::Registered(_) => {}
+                    Func::Registered(_) | Func::TermForm => {}
                 }
                 self.expressions(args)
             }

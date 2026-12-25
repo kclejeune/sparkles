@@ -5,6 +5,7 @@ use super::budget::ViewBudget;
 use super::compile::{Compiled, Kind};
 use super::footprint::{FGraph, Footprint, Resolved};
 use super::inference::{Inference, InferenceFootprint};
+use super::ops::window::{Moves, sequence_moves};
 use super::ops::{Node, Op, PlanNode};
 use super::pass::{Pass, PassStats, Vis};
 use super::persist::{Reader, Writer};
@@ -349,6 +350,12 @@ pub struct Circuit {
     /// snapshot instead of applying changes from the restored commit to state that
     /// already holds some of them
     pub(crate) rebuild_pending: bool,
+    /// The name of the order an ordered result's rows are in. Rows that the query's order
+    /// does not tell apart can stand otherwise in another circuit of the same query, or
+    /// after an evaluation whose moves are not known, and the name then differs.
+    order_id: u64,
+    /// the moves of an ordered result between two evaluations of the whole query
+    reset_moves: Option<Moves>,
     /// the annotation the circuit keeps besides the weights (spec F13 §5)
     prov: Provenance,
     /// the annotations of the result's rows
@@ -605,6 +612,8 @@ impl Circuit {
             slots: None,
             version_stale: false,
             rebuild_pending: false,
+            order_id: new_order_id(),
+            reset_moves: None,
             prov: Provenance::None,
             ann: AnnMap::default(),
             facts: FactCache::default(),
@@ -1112,16 +1121,25 @@ impl Circuit {
             + self.version_bytes()
             + self.ann.result_bytes(self.root.schema.len())
             + self.facts.bytes()
+            + self
+                .reset_moves
+                .as_ref()
+                .map_or(0, |m| m.bytes(self.columns_len()))
             + self.slots.as_ref().map_or(0, SlotIndex::bytes)
+    }
+
+    fn columns_len(&self) -> usize {
+        self.root
+            .ordered()
+            .and_then(|rows| rows.cols())
+            .map_or(self.root.schema.len(), <[_]>::len)
     }
 
     /// The rows the next published table holds: the window's runs when the query
     /// orders its result, or else the result's rows of positive weight.
     fn version_row_count(&self) -> usize {
-        if let Some((w, _)) = self.root.result_window()
-            && w.positions
-        {
-            w.row_count()
+        if let Some(rows) = self.root.ordered() {
+            rows.row_count()
         } else {
             self.result.iter().filter(|&(_, w)| w > 0).count()
         }
@@ -1131,20 +1149,18 @@ impl Circuit {
     /// window's hidden sort keys.
     fn projection_scratch(&self) -> u64 {
         self.root
-            .result_window()
-            .filter(|(w, _)| w.positions)
-            .and_then(|(_, cols)| cols)
+            .ordered()
+            .and_then(|rows| rows.cols())
             .map_or(0, |cols| (cols.len() * std::mem::size_of::<Id>()) as u64)
     }
 
     /// Visit the rows the published table holds, in window order when the query orders
     /// its result.
     fn for_each_published_row(&self, f: &mut dyn FnMut(&[Id], i64)) {
-        if let Some((w, cols)) = self.root.result_window()
-            && w.positions
-        {
+        if let Some(rows) = self.root.ordered() {
+            let cols = rows.cols();
             let mut buf = Vec::with_capacity(cols.map_or(0, <[_]>::len));
-            let _ = w.for_each_row(
+            let _ = rows.for_each_row(
                 |r, n| -> std::result::Result<(), std::convert::Infallible> {
                     if n > 0 {
                         match cols {
@@ -1168,6 +1184,29 @@ impl Circuit {
         }
     }
 
+    /// Visit the rows of an ordered result from position `pos` on while `f` returns
+    /// `true`, as [`Ordered::for_rows_from`](super::ops::Ordered::for_rows_from) does.
+    fn for_published_rows_from(
+        &self,
+        pos: u64,
+        place: &std::cell::Cell<(usize, u64)>,
+        f: &mut dyn FnMut(&[Id], i64) -> bool,
+    ) {
+        let Some(rows) = self.root.ordered() else {
+            return;
+        };
+        let cols = rows.cols();
+        let mut buf = Vec::with_capacity(cols.map_or(0, <[_]>::len));
+        rows.for_rows_from(pos, place, |r, n| match cols {
+            None => f(r, n),
+            Some(cols) => {
+                buf.clear();
+                buf.extend(cols.iter().map(|c| c.map_or(Id::UNDEF, |i| r[i])));
+                f(&buf, n)
+            }
+        });
+    }
+
     /// Choose how the next table is made. A pass's `changes` let it copy only the pages
     /// they touch of the current version's table. Without them, or when the changes
     /// reach a large share of the rows, every row goes to new pages. The plan's scratch
@@ -1188,6 +1227,19 @@ impl Circuit {
         let old = &prev.table;
         if self.ordered() {
             scratch.try_reserve(published::ordered_plan_scratch(old.pages().len()))?;
+            let place = std::cell::Cell::default();
+            let moved = self
+                .root
+                .ordered()
+                .and_then(|rows| rows.window_moves())
+                .and_then(|moves| {
+                    OrderedPlan::from_moves(old, moves, |pos, f| {
+                        self.for_published_rows_from(pos, &place, f);
+                    })
+                });
+            if let Some(plan) = moved {
+                return Ok(TablePlan::Ordered(plan));
+            }
             let mut planner = OrderedPlanner::new(old);
             self.for_each_published_row(&mut |ids, n| planner.push(ids, n));
             return Ok(TablePlan::Ordered(planner.finish(old)));
@@ -1447,7 +1499,9 @@ impl Circuit {
                 (table, slots)
             }
             TablePlan::Ordered(plan) => {
-                let table = share(plan.apply(|f| self.for_each_published_row(f), seal));
+                let place = std::cell::Cell::default();
+                let table =
+                    share(plan.apply(|pos, f| self.for_published_rows_from(pos, &place, f), seal));
                 (table, None)
             }
         };
@@ -1639,7 +1693,13 @@ impl Circuit {
         super::live::EvidenceStamp {
             managed_gen: self.managed_generation,
             key: self.evidence_key.clone(),
+            order: self.ordered().then_some(self.order_id),
         }
+    }
+
+    /// The name of the order of an ordered result's rows.
+    pub(crate) fn order_id(&self) -> Option<u64> {
+        self.ordered().then_some(self.order_id)
     }
 
     /// Record the evidence stamp restored alongside a recovered checkpoint or rebased result.
@@ -1653,6 +1713,7 @@ impl Circuit {
         super::live::EvidenceStamp {
             managed_gen: std::mem::take(&mut self.managed_generation),
             key: self.evidence_key.take(),
+            order: None,
         }
     }
 
@@ -1890,7 +1951,10 @@ impl Circuit {
         let pending = self.rebuild_pending;
         let result = self.build_state(snap, control, read_checks);
         match &result {
-            Ok(()) => self.rebuild_pending = false,
+            Ok(()) => {
+                self.rebuild_pending = false;
+                self.order_id = new_order_id();
+            }
             Err(_) => self.rebuild_pending = pending,
         }
         result
@@ -2270,6 +2334,8 @@ impl Circuit {
             self.remap(&prev, &snap)?;
         }
         self.budget.set_local_limit(self.max_memory_bytes);
+        let mut old_order = self.capture_order();
+        let old_order_id = self.order_id;
         let width = self.root.schema.len();
         let before_bytes =
             self.result
@@ -2304,19 +2370,26 @@ impl Circuit {
             // local ids of the old result must mean what the new ones mean
             let mut remapped_lease = self.budget.scratch_lease();
             let mut before_keys = ZSet::new();
-            for (idx, (r, w)) in before.iter().enumerate() {
-                let row: Row = r
-                    .iter()
+            let rekey = |terms: &mut Terms, r: &Row| -> Row {
+                r.iter()
                     .map(|&i| {
                         if i.tag() == sparkles_core::id::Tag::Local {
                             old_terms
                                 .term(&snap, i)
-                                .map_or(Id::UNDEF, |t| self.terms.intern(&snap, &t))
+                                .map_or(Id::UNDEF, |t| terms.intern(&snap, &t))
                         } else {
                             i
                         }
                     })
-                    .collect();
+                    .collect()
+            };
+            if let Some((rows, _)) = &mut old_order {
+                for (row, _) in rows {
+                    *row = rekey(&mut self.terms, row);
+                }
+            }
+            for (idx, (r, w)) in before.iter().enumerate() {
+                let row = rekey(&mut self.terms, r);
                 let next_bytes =
                     (before_keys.len() as u64 + 1).saturating_mul(super::zset::row_bytes(width));
                 if next_bytes > remapped_lease.bytes() {
@@ -2347,7 +2420,74 @@ impl Circuit {
             drop(diff_lease);
             return Err(e);
         }
+        if let Some((old, lease)) = old_order {
+            self.report_reset_moves(&old, lease, old_order_id, control);
+        }
         Ok((diff, diff_lease))
+    }
+
+    /// Report the moves from the rows `old` to those of the evaluation that has just
+    /// ended. The order then keeps its name `order_id`, since a client that applies the
+    /// moves holds the new order. Without the memory for them the order has a new name.
+    fn report_reset_moves(
+        &mut self,
+        old: &[(Row, u64)],
+        lease: super::budget::ScratchLease,
+        order_id: u64,
+        control: &Control,
+    ) {
+        let Some(moves) = self.order_since(old, lease, control) else {
+            return;
+        };
+        self.reset_moves = Some(moves);
+        if self.budget.try_set_state(self.accounted_bytes()).is_ok() {
+            self.order_id = order_id;
+        } else {
+            self.reset_moves = None;
+        }
+    }
+
+    /// The rows of an ordered result in order, without its hidden key columns, for an
+    /// evaluation that then reports the moves from them. `None` when the operators do
+    /// not hold the result's order or the budget does not hold a copy.
+    fn capture_order(&self) -> Option<(Vec<(Row, u64)>, super::budget::ScratchLease)> {
+        let ordered = self.root.ordered()?;
+        let cols = ordered.cols();
+        let n = ordered.row_count();
+        let bytes = n as u64
+            * (std::mem::size_of::<(Row, u64)>() as u64
+                + super::zset::row_bytes(self.columns_len()));
+        let mut lease = self.budget.scratch_lease();
+        lease.try_reserve(bytes).ok()?;
+        let mut rows = Vec::with_capacity(n);
+        let mut copies = 0i64;
+        let _ = ordered.for_each_row(|row, n| {
+            copies += n;
+            let row = cols.map_or_else(
+                || row.clone(),
+                |cols| {
+                    cols.iter()
+                        .map(|c| c.map_or(Id::UNDEF, |i| row[i]))
+                        .collect()
+                },
+            );
+            rows.push((row, n as u64));
+            Ok::<_, std::convert::Infallible>(())
+        });
+        // a circuit that took over another's result has not evaluated its own order
+        (copies == self.result.total()).then_some((rows, lease))
+    }
+
+    /// The moves from the captured rows `old` to the ordered result's.
+    fn order_since(
+        &self,
+        old: &[(Row, u64)],
+        mut lease: super::budget::ScratchLease,
+        control: &Control,
+    ) -> Option<Moves> {
+        let (new, _held) = self.capture_order()?;
+        let width = self.columns_len();
+        sequence_moves(&mut || control.check(), old, &new, width, &mut lease).ok()
     }
 
     fn hold_publication(&mut self) -> Result<HeldPublication> {
@@ -2382,6 +2522,7 @@ impl Circuit {
         control: &Control,
     ) -> Result<(Changes, super::budget::ScratchLease)> {
         self.budget.set_local_limit(self.max_memory_bytes);
+        let order_id = self.order_id;
         let held = self.hold_publication()?;
         self.slots = None;
         self.publication_installed();
@@ -2393,11 +2534,17 @@ impl Circuit {
             .minus_published(held.version.as_deref(), &snap, control)
             .and_then(|diff| control.check().map(|()| diff));
         match diff {
-            Ok(diff) => Ok(diff),
+            Ok((diff, lease, old)) => {
+                if let Some((old, old_lease)) = old {
+                    self.report_reset_moves(&old, old_lease, order_id, control);
+                }
+                Ok((diff, lease))
+            }
             Err(e) => {
                 // the rebuilt state and the keys the comparison added go with the
                 // version the rebuild published
                 self.clear_state();
+                self.order_id = order_id;
                 self.restore_published(held);
                 Err(e)
             }
@@ -2407,15 +2554,28 @@ impl Circuit {
     /// The new result minus the rows of `published`, whose ids are moved to the new id
     /// space: its local ids, and after a new generation its store ids, go through their
     /// terms. Each decoded term and each key the new dictionary gains is admitted before
-    /// it is allocated, and `control` is checked as the rows are read.
+    /// it is allocated, and `control` is checked as the rows are read. For an ordered
+    /// result the version's rows come back in order beside the difference, unless the
+    /// budget does not hold them.
+    #[allow(clippy::type_complexity)]
     fn minus_published(
         &mut self,
         published: Option<&ViewVersion>,
         snap: &Arc<Snapshot>,
         control: &Control,
-    ) -> Result<(Changes, super::budget::ScratchLease)> {
+    ) -> Result<(
+        Changes,
+        super::budget::ScratchLease,
+        Option<(Vec<(Row, u64)>, super::budget::ScratchLease)>,
+    )> {
         use sparkles_core::id::Tag;
         let width = self.root.schema.len();
+        let mut order = published.filter(|_| self.ordered()).and_then(|v| {
+            let mut lease = self.budget.scratch_lease();
+            let row = std::mem::size_of::<(Row, u64)>() as u64 + super::zset::row_bytes(width);
+            lease.try_reserve(v.table.len() as u64 * row).ok()?;
+            Some((Vec::with_capacity(v.table.len()), lease))
+        });
         let mut before_lease = self.budget.scratch_lease();
         // the dictionary's growth, which joins the state once every row is read
         let mut keys_lease = self.budget.scratch_lease();
@@ -2475,6 +2635,9 @@ impl Circuit {
                     before_lease.try_set(next_bytes)?;
                 }
                 let row = r.iter().map(|&i| remap(i)).collect::<Result<Row>>()?;
+                if let Some((rows, _)) = &mut order {
+                    rows.push((row.clone(), w.unsigned_abs()));
+                }
                 before.add(row, w);
             }
         }
@@ -2488,7 +2651,7 @@ impl Circuit {
         let diff = Self::minus_budgeted(&self.result, &before, width, &mut diff_lease, control)?;
         drop(before);
         drop(before_lease);
-        Ok((diff, diff_lease))
+        Ok((diff, diff_lease, order))
     }
 
     /// Put back the version that a rebuild after a failed pass compared with, when the
@@ -3061,10 +3224,9 @@ impl Circuit {
             out.push((decoded, w));
             Ok(())
         };
-        if let Some((w, cols)) = self.root.result_window()
-            && w.positions
-        {
-            w.for_each_row_checked(check, |row, n| push_decoded(cols, row, n))?;
+        if let Some(rows) = self.root.ordered() {
+            let cols = rows.cols();
+            rows.for_each_row_checked(check, |row, n| push_decoded(cols, row, n))?;
         } else {
             for (row, w) in self.result.iter() {
                 push_decoded(None, row, w)?;
@@ -3112,20 +3274,16 @@ impl Circuit {
 
     /// Number of rows in the ordered window, when this circuit is an ordered window.
     pub(crate) fn ordered_row_count(&self) -> Option<usize> {
-        let (w, _) = self.root.result_window()?;
-        w.positions.then(|| {
+        let rows = self.root.ordered()?;
+        Some(
             self.pending_version()
-                .map_or_else(|| w.row_count(), |v| v.table.len())
-        })
+                .map_or_else(|| rows.row_count(), |v| v.table.len()),
+        )
     }
 
     /// Total number of removed + added move runs from the latest ordered-window pass.
     pub(crate) fn moves_row_count(&self) -> Option<usize> {
-        if self.rebuild_pending {
-            return None;
-        }
-        let (w, _) = self.root.result_window()?;
-        let m = w.moves.as_ref()?;
+        let (m, _) = self.latest_moves()?;
         Some(m.removed.len().saturating_add(m.added.len()))
     }
 
@@ -3162,10 +3320,9 @@ impl Circuit {
             at += count;
             self.push_live_row(&mut out, (snap, cols, row), (count, position), &mut lease)
         };
-        if let Some((w, cols)) = self.root.result_window()
-            && w.positions
-        {
-            w.for_each_row(|row, n| push_row(cols, row, n))?;
+        if let Some(rows) = self.root.ordered() {
+            let cols = rows.cols();
+            rows.for_each_row(|row, n| push_row(cols, row, n))?;
         } else {
             for (row, w) in self.result.iter() {
                 push_row(None, row, w)?;
@@ -3191,15 +3348,54 @@ impl Circuit {
         Ok(())
     }
 
-    /// Decode the ordered window's latest moves with their positions.
-    pub(crate) fn moves_live_budgeted(&self) -> Result<Option<LiveDiffRows>> {
+    /// The moves of the latest pass or evaluation, and the columns of the result among
+    /// those of their rows.
+    #[allow(clippy::type_complexity)]
+    fn latest_moves(&self) -> Option<(&Moves, Option<&[Option<usize>]>)> {
         if self.rebuild_pending {
-            return Ok(None);
+            return None;
         }
-        let Some(((window, cols), snap)) = self.root.result_window().zip(self.snap.as_ref()) else {
+        if let Some(moves) = &self.reset_moves {
+            return Some((moves, None));
+        }
+        let rows = self.root.ordered()?;
+        Some((rows.moves()?, rows.cols()))
+    }
+
+    /// Decode the latest moves for the replay history: each run's row with its copies,
+    /// negative for a removed run, and the position of its first copy.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn moves_history_budgeted(
+        &self,
+    ) -> Result<
+        Option<(
+            Vec<(Vec<Option<Term>>, i64)>,
+            Vec<u64>,
+            super::budget::ScratchLease,
+        )>,
+    > {
+        let Some(((moves, cols), snap)) = self.latest_moves().zip(self.snap.as_ref()) else {
             return Ok(None);
         };
-        let Some(moves) = &window.moves else {
+        let n = moves.removed.len() + moves.added.len();
+        let slot = std::mem::size_of::<(Vec<Option<Term>>, i64)>() + std::mem::size_of::<u64>();
+        let mut lease = self.budget.scratch_lease();
+        lease.try_reserve((n * slot) as u64)?;
+        let mut rows = Vec::with_capacity(n);
+        let mut positions = Vec::with_capacity(n);
+        for (runs, sign) in [(&moves.removed, -1i64), (&moves.added, 1)] {
+            for (pos, row, count) in runs {
+                let row = self.decode_row_budgeted(snap, cols, row, &mut lease)?;
+                rows.push((row, sign * *count as i64));
+                positions.push(*pos);
+            }
+        }
+        Ok(Some((rows, positions, lease)))
+    }
+
+    /// Decode the ordered window's latest moves with their positions.
+    pub(crate) fn moves_live_budgeted(&self) -> Result<Option<LiveDiffRows>> {
+        let Some(((moves, cols), snap)) = self.latest_moves().zip(self.snap.as_ref()) else {
             return Ok(None);
         };
         let mut lease = self.budget.scratch_lease();
@@ -3273,7 +3469,7 @@ impl Circuit {
     /// Whether the result is an ordered window whose rows have positions (spec F13
     /// §4.4).
     pub fn ordered(&self) -> bool {
-        self.root.result_window().is_some_and(|(w, _)| w.positions)
+        self.root.ordered().is_some()
     }
 
     fn decode_projected(
@@ -3293,20 +3489,17 @@ impl Circuit {
 
     /// The rows of an ordered window in order, each with its copies.
     pub fn ordered_rows(&self) -> Option<Vec<(Vec<Option<Term>>, i64)>> {
-        let (w, cols) = self.root.result_window()?;
-        if !w.positions {
-            return None;
-        }
+        let ordered = self.root.ordered()?;
+        let cols = ordered.cols();
         if let Some(version) = self.pending_version() {
             return Some(version.to_view_rows().rows);
         }
         let mut rows = Vec::new();
         if let Some(snap) = &self.snap {
-            w.for_each_row(|row, n| {
+            let _ = ordered.for_each_row(|row, n| {
                 rows.push((self.decode_projected(snap, cols, row), n));
                 Ok::<_, std::convert::Infallible>(())
-            })
-            .unwrap();
+            });
         }
         Some(rows)
     }
@@ -3320,11 +3513,7 @@ impl Circuit {
         Vec<(u64, Vec<Option<Term>>, u64)>,
         Vec<(u64, Vec<Option<Term>>, u64)>,
     )> {
-        if self.rebuild_pending {
-            return None;
-        }
-        let (w, cols) = self.root.result_window()?;
-        let m = w.moves.as_ref()?;
+        let (m, cols) = self.latest_moves()?;
         let snap = self.snap.as_ref()?;
         let side = |v: &[(u64, Row, u64)]| {
             v.iter()
@@ -3339,21 +3528,26 @@ impl Circuit {
     /// relative order, so the window reads as before.
     fn window_still(&self) -> bool {
         self.root
-            .result_window()
-            .and_then(|(w, _)| w.moves.as_ref())
+            .ordered()
+            .and_then(|rows| rows.moves())
             .is_some_and(|m| m.removed.is_empty() && m.added.is_empty())
     }
 
     fn clear_moves(&mut self) {
-        let had = self
-            .root
-            .result_window_mut()
-            .and_then(|w| w.moves.take())
-            .is_some();
-        if had {
+        if self.root.clear_moves() | self.reset_moves.take().is_some() {
             self.budget.shrink_state_to(self.accounted_bytes());
         }
     }
+}
+
+/// A name for an order that no circuit of this or another process has used.
+fn new_order_id() -> u64 {
+    use std::hash::BuildHasher;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // the process's random hash keys tell processes apart
+    static KEYS: OnceLock<std::hash::RandomState> = OnceLock::new();
+    KEYS.get_or_init(Default::default).hash_one(n)
 }
 
 #[cfg(test)]

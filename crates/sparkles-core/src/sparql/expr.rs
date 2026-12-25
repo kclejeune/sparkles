@@ -673,6 +673,9 @@ pub enum Func {
     Builtin(Function),
     Cast(NamedNode),
     Ext(String),
+    /// The N-Triples form of a term. No query names it: it orders the rows of a view's
+    /// `LIMIT` without `ORDER BY` (spec F13 §4.4).
+    TermForm,
     Registered(Arc<super::extensions::ScalarDescriptor>),
 }
 
@@ -1185,6 +1188,7 @@ impl Expr {
                     Func::Ext(iri) => {
                         let _ = write!(out, "(ext {}:{iri})", iri.len());
                     }
+                    Func::TermForm => out.push_str("(term-form)"),
                 }
                 for a in args {
                     out.push(' ');
@@ -1383,6 +1387,7 @@ impl Expr {
                         })
                     )?,
                     Func::Ext(iri) => write!(text, "<{iri}>")?,
+                    Func::TermForm => text.write_str("N-Triples form")?,
                 }
                 arguments(ctx, text, args, term)
             }
@@ -2266,10 +2271,38 @@ fn call_charged<'c>(
         Func::Builtin(f) => builtin_charged(f, args, row, ctx),
         Func::Cast(dt) => cast_charged(dt, arg_charged(args, 0, row, ctx)?, ctx),
         Func::Ext(iri) => extension_charged(iri, args, row, ctx),
+        Func::TermForm => term_form(args, row, ctx),
         Func::Registered(descriptor) => {
             registered(descriptor, args, row, ctx).map(ChargedVal::uncharged)
         }
     }
+}
+
+/// The N-Triples form of the term of the only argument, charged before it is written.
+fn term_form<'c>(args: &[Expr], row: &Row<'_>, ctx: &'c Ctx) -> EvalResult<ChargedVal<'c>> {
+    use std::fmt::Write;
+    struct Count(u64);
+    impl Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len() as u64);
+            Ok(())
+        }
+    }
+    let id = eval(args.first().ok_or(TypeError)?, row, ctx)?.into_id(ctx);
+    let term = ctx.term(id).ok_or(TypeError)?;
+    let mut bytes = Count(0);
+    write!(bytes, "{term}").map_err(|_| TypeError)?;
+    // the string and the shared copy the value keeps
+    let charge = ctx
+        .charge(bytes.0.saturating_mul(2).saturating_add(16))
+        .map_err(|error| {
+            ctx.fail_memory(&error);
+            TypeError
+        })?;
+    Ok(ChargedVal {
+        val: Val::V(Value::Str(term.to_string().into())),
+        charge: Some(charge),
+    })
 }
 
 fn builtin_abs(v: &Value) -> EvalResult<Val> {

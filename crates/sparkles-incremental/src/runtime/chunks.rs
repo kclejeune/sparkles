@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::budget::{ScratchLease, ViewBudget};
-use sparkles_core::sparql::viewsvc::ViewPos;
+use sparkles_core::sparql::viewsvc::{RewindPos, RewindRow, ViewPos};
 
 type WeightedRow = (Vec<Option<Term>>, i64);
 
@@ -14,6 +14,8 @@ pub struct ViewChunks {
     _history: ScratchLease,
     budget: ViewBudget,
     pos: ViewPos,
+    /// where a read in the order of an earlier commit stands
+    rewind: RewindPos,
     removed: usize,
     remaining: usize,
     chunk_rows: usize,
@@ -28,16 +30,17 @@ impl ViewChunks {
         chunk_rows: usize,
         deadline: Option<Instant>,
     ) -> Self {
+        let stored = snapshot.version.table.len();
         Self {
-            remaining: snapshot
-                .version
-                .table
-                .len()
-                .saturating_add(snapshot.removed.len()),
+            remaining: snapshot.order.as_ref().map_or_else(
+                || stored.saturating_add(snapshot.removed.len()),
+                |order| order.most_runs(stored),
+            ),
             snapshot,
             _history: history,
             budget,
             pos: ViewPos::default(),
+            rewind: RewindPos::default(),
             removed: 0,
             chunk_rows,
             deadline,
@@ -67,6 +70,33 @@ impl ViewChunks {
         while rows.len() < slots && self.remaining > 0 {
             check()?;
             self.remaining -= 1;
+            if let Some(order) = &self.snapshot.order {
+                let (terms, weight) = match order.next(&version.table, &mut self.rewind) {
+                    None => {
+                        self.remaining = 0;
+                        break;
+                    }
+                    Some(RewindRow::Restored(terms, n)) => {
+                        let terms = terms.to_vec();
+                        lease.try_reserve(row_retained_bytes(&terms))?;
+                        (terms, n)
+                    }
+                    Some(RewindRow::Stored(ids, n)) => {
+                        lease.try_reserve((ids.len() * size_of::<Option<Term>>()) as u64)?;
+                        let mut terms = Vec::with_capacity(ids.len());
+                        for &id in ids {
+                            terms.push(version.terms.term_budgeted(
+                                &version.snap,
+                                id,
+                                &mut lease,
+                            )?);
+                        }
+                        (terms, n)
+                    }
+                };
+                rows.push((terms, weight as i64));
+                continue;
+            }
             let Some((ids, weight)) = version.table.next_row(&mut self.pos) else {
                 let (terms, weight) = &self.snapshot.removed[self.removed];
                 lease.try_reserve(row_retained_bytes(terms))?;

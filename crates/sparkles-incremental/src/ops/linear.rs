@@ -17,7 +17,7 @@ pub struct Filter {
 }
 
 impl Filter {
-    fn apply(&self, p: &mut Pass, c: Changes) -> Result<Changes> {
+    pub(super) fn apply(&self, p: &mut Pass, c: Changes) -> Result<Changes> {
         if c.is_empty() {
             return Ok(c);
         }
@@ -72,7 +72,7 @@ pub struct Extend {
 }
 
 impl Extend {
-    fn apply(&self, p: &mut Pass, c: Changes) -> Result<Changes> {
+    pub(super) fn apply(&self, p: &mut Pass, c: Changes) -> Result<Changes> {
         if c.is_empty() {
             return Ok(c);
         }
@@ -133,7 +133,7 @@ pub struct Project {
 }
 
 impl Project {
-    fn apply(&self, c: Changes) -> Changes {
+    pub(super) fn apply(&self, c: Changes) -> Changes {
         c.into_iter()
             .map(|(r, w)| {
                 let row: Row = self

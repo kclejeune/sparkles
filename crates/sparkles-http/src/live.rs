@@ -10,9 +10,12 @@
 //!
 //! A row is `{"values": [term, …]}` in the order of `vars`, with SPARQL JSON terms and
 //! `null` for unbound, plus `"count"` when the row was added or removed more than once.
-//! A query with `ORDER BY` and `LIMIT` gives each row its `"position"` in the result, 0
-//! for the first: a snapshot lists the rows in order, and a diff gives a removed row its
-//! position before the change and an added row its position after it (spec F13 §4.4).
+//! A query with `ORDER BY` gives each row its `"position"` in the result, 0 for the
+//! first: a snapshot lists the rows in order, and a diff gives a removed row its position
+//! before the change and an added row its position after it (spec F13 §4.4). Its event
+//! ids name the order beside the commit, since rows that `ORDER BY` does not tell apart
+//! can stand otherwise after a restart, and a resume in another order starts with a
+//! `reset`.
 //! ASK streams `{commit, value}`. The stream ends when the client closes it, when the
 //! server drains, and with an `error` event when the subscription fails or the access
 //! policy changes.
@@ -213,22 +216,39 @@ fn page(
             serde_json::to_writer(&mut out, &json!({"code":code, "error":message})).ok()?;
         }
     }
+    let complete = answer.event.commit().filter(|_| next.is_none());
     if id.is_some() {
+        // a server-sent event has its cursor as its id, and a message has a member
+        if let (Some(commit), Some(order)) = (complete, answer.order) {
+            write!(out, ",\"resume\":\"commit:{commit}.{order:016x}\"").ok()?;
+        }
         out.push(b'}');
     } else {
-        if next.is_none()
-            && let Some(commit) = answer.event.commit()
-        {
+        if let Some(commit) = complete {
             write!(out, "\nid: {commit}").ok()?;
+            if let Some(order) = answer.order {
+                write!(out, ".{order:016x}").ok()?;
+            }
         }
         out.extend_from_slice(b"\n\n");
     }
     Some((credit.attach(out.into_boxed_slice().into()), next))
 }
 
-/// A commit number from `commit:N` or `N`.
-fn commit_param(v: &str) -> Option<u64> {
-    v.strip_prefix("commit:").unwrap_or(v).trim().parse().ok()
+/// Where a client resumes: the commit of its rows, and for an ordered query the name of
+/// the order they are in.
+type Cursor = (u64, Option<u64>);
+
+/// A cursor from `commit:N`, `N` or the event id `N.ORDER` of an ordered query.
+fn cursor_param(v: &str) -> Option<Cursor> {
+    let v = v.strip_prefix("commit:").unwrap_or(v).trim();
+    match v.split_once('.') {
+        None => Some((v.parse().ok()?, None)),
+        Some((commit, order)) => Some((
+            commit.parse().ok()?,
+            Some(u64::from_str_radix(order, 16).ok()?),
+        )),
+    }
 }
 
 /// The error that ends a stream whose caller's access changed or ended.
@@ -418,9 +438,7 @@ impl Stream {
                 Some(e) => e,
                 None => self.recv().await?,
             };
-            // positioned diffs do not merge, so waiting for the next would only delay them
             if !self.coalesce.is_zero()
-                && !e.event.positioned()
                 && matches!(e.event, LiveEvent::Diff { .. } | LiveEvent::Value { .. })
             {
                 #[cfg(all(test, feature = "auth"))]
@@ -482,10 +500,10 @@ pub(super) async fn live(
     let last_event = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .and_then(commit_param);
+        .and_then(cursor_param);
     let after = match (last_event, params.get("after")) {
         (Some(n), _) => Some(n),
-        (None, Some(v)) => Some(commit_param(v).ok_or_else(|| bad("after takes commit:N"))?),
+        (None, Some(v)) => Some(cursor_param(v).ok_or_else(|| bad("after takes commit:N"))?),
         (None, None) => None,
     };
     let coalesce = match params.get("coalesceMs") {
@@ -524,7 +542,7 @@ async fn subscribe(
     ds: Arc<Dataset>,
     bound: LiveAccess,
     query: String,
-    after: Option<u64>,
+    after: Option<Cursor>,
     coalesce: Duration,
     id: Option<String>,
 ) -> ApiResult<Stream> {
@@ -536,8 +554,11 @@ async fn subscribe(
     } else {
         (ds.store.managed_generation(), None)
     };
+    let order = after.and_then(|(_, order)| order);
+    let after = after.map(|(commit, _)| commit);
     let o = LiveOptions {
         after,
+        order,
         max_memory_bytes: None,
         principal: (!p.is_local()).then(|| p.rate_key()),
     };

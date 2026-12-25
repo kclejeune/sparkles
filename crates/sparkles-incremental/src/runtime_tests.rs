@@ -2178,8 +2178,8 @@ fn views_recover_from_crashes() {
 }
 
 /// Item 419: a live query with ORDER BY and LIMIT streams its rows with positions, a
-/// client that applies them keeps the window in order, its diffs do not merge, and a
-/// resume starts with a reset.
+/// client that applies them keeps the window in order, and a resume that does not name
+/// the order of its rows starts with a reset.
 #[test]
 fn an_ordered_live_query_streams_positions() {
     let s = Store::in_memory(StoreOptions::default());
@@ -2223,7 +2223,7 @@ fn an_ordered_live_query_streams_positions() {
     upd(&s, "INSERT DATA { :d :age 45 }");
     rt.round(&s);
     let e = live.try_next().expect("a row entered");
-    assert!(e.merge(&e).is_none(), "positioned diffs do not merge");
+    assert!(e.merge(&e).is_none(), "a diff does not follow on itself");
     apply(&mut client, &e);
     assert_eq!(client, ["c 50", "d 45"]);
     // a row that moves inside the window and keeps its terms
@@ -2242,8 +2242,8 @@ fn an_ordered_live_query_streams_positions() {
     upd(&s, "INSERT DATA { :e :age 1 }");
     rt.round(&s);
     assert!(live.try_next().is_none());
-    // a resume at the circuit's commit starts with a reset as well, since a circuit
-    // built again may order ties otherwise
+    // a resume at the circuit's commit starts with a reset as well, since the rows may
+    // come from a circuit that ordered ties otherwise
     let at = rt
         .live(
             &s,

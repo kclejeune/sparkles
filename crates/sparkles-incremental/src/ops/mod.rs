@@ -6,14 +6,17 @@
 //! and after the commit, and updates its state. Rows are aligned to the node's schema.
 
 pub mod bgp;
+mod blocks;
 #[cfg(test)]
 mod cancel_tests;
 pub mod distinct;
 pub mod exists;
+pub mod first;
 pub mod group;
 pub mod join;
 pub mod linear;
 pub mod matching;
+pub(crate) mod moves;
 pub mod path;
 pub mod recompute;
 mod slab;
@@ -25,7 +28,7 @@ pub mod window;
 use super::pass::Pass;
 use super::persist::{Reader, Writer};
 use super::prov::{self, AChanges, AnnMap, Provenance};
-use super::zset::{Changes, Row};
+use super::zset::{Changes, Row, consolidate};
 
 use sparkles_core::error::Result;
 use sparkles_core::id::Id;
@@ -60,6 +63,7 @@ pub enum Op {
     Template(Box<template::Template>),
     Path(Box<path::PathOp>),
     Window(Box<window::Window>),
+    First(Box<first::First>),
 }
 
 impl Node {
@@ -82,6 +86,7 @@ impl Node {
             Op::Template(o) => o.init(p),
             Op::Path(o) => o.init(p, &schema),
             Op::Window(o) => o.init(p),
+            Op::First(o) => o.init(p),
         }
     }
 
@@ -104,6 +109,7 @@ impl Node {
             Op::Template(o) => o.delta(p),
             Op::Path(o) => o.delta(p, &schema),
             Op::Window(o) => o.delta(p),
+            Op::First(o) => o.delta(p),
         }
     }
 
@@ -128,6 +134,7 @@ impl Node {
             Op::Template(o) => o.init_a(p),
             Op::Path(o) => o.init_a(p, &schema),
             Op::Window(o) => o.init_a(p),
+            Op::First(o) => o.init_a(p),
         }
     }
 
@@ -152,6 +159,7 @@ impl Node {
             Op::Template(o) => o.delta_a(p),
             Op::Path(o) => o.delta_a(p, &schema),
             Op::Window(o) => o.delta_a(p),
+            Op::First(o) => o.delta_a(p),
         }
     }
 
@@ -163,6 +171,8 @@ impl Node {
             Op::Join(o) => o.enable_prov(mode),
             Op::Path(o) => o.enable_prov(mode),
             Op::Exists(o) => o.enable_prov(mode),
+            Op::Window(o) => o.prov = mode,
+            Op::First(o) => o.enable_prov(mode),
             Op::Match(o) if mode.is_none() => o.enable_prov(mode, u32::MAX),
             Op::Group(o) if mode.is_none() => o.enable_prov(mode, u32::MAX),
             Op::Match(o) => {
@@ -250,6 +260,7 @@ impl Node {
             Op::Group(o) => vec![&o.inner],
             Op::Template(o) => vec![&o.inner],
             Op::Window(o) => vec![&o.inner],
+            Op::First(o) => vec![&o.inner],
         }
     }
 
@@ -267,6 +278,7 @@ impl Node {
             Op::Group(o) => [Some(&mut o.inner), None],
             Op::Template(o) => [Some(&mut o.inner), None],
             Op::Window(o) => [Some(&mut o.inner), None],
+            Op::First(o) => [Some(&mut o.inner), None],
         }
     }
 
@@ -280,11 +292,12 @@ impl Node {
             .unwrap()
     }
 
-    /// Account for operator state, checking read controls during each window scan.
+    /// Account for operator state, checking read controls at each operator.
     pub(super) fn bytes_checked<E>(
         &self,
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<u64, E> {
+        check()?;
         let own = match &self.op {
             Op::Join(o) => o.bytes(),
             Op::Match(o) => o.bytes(),
@@ -294,7 +307,8 @@ impl Node {
             Op::Recompute(o) => o.bytes(self.schema.len()),
             Op::Template(o) => o.bytes(),
             Op::Path(o) => o.bytes(),
-            Op::Window(o) => o.bytes_checked(check)?,
+            Op::Window(o) => o.bytes(),
+            Op::First(o) => o.bytes(),
             _ => 0,
         };
         self.children()
@@ -319,7 +333,8 @@ impl Node {
             | Op::Recompute(_)
             | Op::Template(_)
             | Op::Path(_)
-            | Op::Window(_) => false,
+            | Op::Window(_)
+            | Op::First(_) => false,
         }
     }
 
@@ -336,11 +351,79 @@ impl Node {
             Op::Template(o) => o.clear(),
             Op::Path(o) => o.clear(),
             Op::Window(o) => o.clear(),
+            Op::First(o) => o.clear(),
             _ => {}
         }
         for c in self.children_mut() {
             c.clear();
         }
+    }
+
+    /// The node's whole output after the latest pass, from the state of an operator that
+    /// keeps it, or `None` when no such state gives it. The rows have the ids and values
+    /// that the node emitted.
+    pub fn state_rows(&self, p: &mut Pass) -> Result<Option<Changes>> {
+        let width = self.schema.len();
+        let mut lease = p.scratch_lease();
+        let mut out = Changes::new();
+        let mut push = |p: &Pass, r: Row, w: i64| -> Result<()> {
+            p.tick()?;
+            p.preadmit_changes_push(&out, width, &mut lease)?;
+            out.push((r, w));
+            Ok(())
+        };
+        match &self.op {
+            Op::Distinct(o) => {
+                for (r, w) in o.weights.iter() {
+                    if w > 0 {
+                        push(p, r.into(), 1)?;
+                    }
+                }
+            }
+            Op::Group(o) => {
+                for r in o.rows() {
+                    push(p, r.clone(), 1)?;
+                }
+            }
+            Op::Recompute(o) => {
+                for (r, w) in o.rows() {
+                    push(p, r.clone(), w)?;
+                }
+            }
+            Op::First(o) => o.rows(p, &mut |r, w| push(p, r, w))?,
+            Op::Filter(o) => {
+                let rows = o.inner.state_rows(p)?;
+                return rows.map(|c| o.apply(p, c)).transpose();
+            }
+            Op::Extend(o) => {
+                let rows = o.inner.state_rows(p)?;
+                return rows.map(|c| o.apply(p, c)).transpose();
+            }
+            Op::Project(o) => {
+                let rows = o.inner.state_rows(p)?;
+                return Ok(rows.map(|c| consolidate(o.apply(c))));
+            }
+            _ => return Ok(None),
+        }
+        p.push_output_lease(lease);
+        Ok(Some(out))
+    }
+
+    /// Whether the query engine's evaluation of the pattern that compiled to this node
+    /// gives rows with the ids the node emits. A sample, a concatenation and the order
+    /// of equal extremes follow the order of evaluation, and a sum of floating-point
+    /// numbers depends on it, so an aggregate other than a count may differ. A window
+    /// inside the pattern may break ties another way.
+    pub fn engine_gives_ids(&self) -> bool {
+        let own = match &self.op {
+            Op::Group(o) => o
+                .aggs
+                .iter()
+                .all(|a| matches!(a.kind, group::AggKind::CountAll | group::AggKind::Count)),
+            Op::Window(_) | Op::First(_) | Op::Template(_) => false,
+            _ => true,
+        };
+        own && self.children().iter().all(|c| c.engine_gives_ids())
     }
 
     /// Write the state of the node and its children, depth first.
@@ -355,6 +438,7 @@ impl Node {
             Op::Template(o) => o.save(w)?,
             Op::Path(o) => o.save(w)?,
             Op::Window(o) => o.save(w)?,
+            Op::First(o) => o.save(w)?,
             _ => {}
         }
         for c in self.children() {
@@ -375,6 +459,7 @@ impl Node {
             Op::Template(o) => o.load(r)?,
             Op::Path(o) => o.load(r)?,
             Op::Window(o) => o.load(r)?,
+            Op::First(o) => o.load(r)?,
             _ => {}
         }
         for c in self.children_mut() {
@@ -454,6 +539,7 @@ impl Node {
             Op::Template(_) => ("Template", None, Mode::Incremental),
             Op::Path(o) => ("FixedPoint", Some(o.describe()), Mode::Incremental),
             Op::Window(o) => ("Window", Some(o.describe(vars)), Mode::Incremental),
+            Op::First(o) => ("OrderedDistinct", Some(o.describe(vars)), Mode::Incremental),
         };
         PlanNode {
             operator: operator.to_string(),
@@ -461,6 +547,27 @@ impl Node {
             vars: names(&self.schema),
             detail,
             children: self.children().iter().map(|c| c.plan(vars)).collect(),
+        }
+    }
+
+    /// The rows of a SELECT whose order the node maintains, with the projection that
+    /// drops the window's key columns: the window at the node or under a projection, or
+    /// a query that is evaluated again and keeps its answer's order.
+    pub fn ordered(&self) -> Option<Ordered<'_>> {
+        if let Op::Recompute(r) = &self.op {
+            return r.ordered.then_some(Ordered::Recompute(r));
+        }
+        let (w, cols) = self.result_window()?;
+        w.positions.then_some(Ordered::Window(w, cols))
+    }
+
+    /// Drop the moves of the latest pass and return whether there were any.
+    pub(crate) fn clear_moves(&mut self) -> bool {
+        match &mut self.op {
+            Op::Recompute(r) => r.moves.take().is_some(),
+            _ => self
+                .result_window_mut()
+                .is_some_and(|w| w.moves.take().is_some()),
         }
     }
 
@@ -493,6 +600,105 @@ impl Node {
         match &self.op {
             Op::Bgp(b) => Some(b),
             _ => None,
+        }
+    }
+}
+
+/// The ordered rows at the root of a circuit.
+#[derive(Clone, Copy)]
+pub enum Ordered<'a> {
+    Window(&'a window::Window, Option<&'a [Option<usize>]>),
+    Recompute(&'a recompute::Recompute),
+}
+
+impl<'a> Ordered<'a> {
+    /// The columns of the result among those of the rows, or `None` for all of them.
+    pub fn cols(self) -> Option<&'a [Option<usize>]> {
+        match self {
+            Ordered::Window(_, cols) => cols,
+            Ordered::Recompute(_) => None,
+        }
+    }
+
+    /// The number of runs of rows.
+    pub fn row_count(self) -> usize {
+        match self {
+            Ordered::Window(w, _) => w.row_count(),
+            Ordered::Recompute(r) => r.sequence().len(),
+        }
+    }
+
+    /// The moves of the latest pass that reached the rows.
+    pub fn moves(self) -> Option<&'a window::Moves> {
+        match self {
+            Ordered::Window(w, _) => w.moves.as_ref(),
+            Ordered::Recompute(r) => r.moves.as_ref(),
+        }
+    }
+
+    /// The moves of the latest pass when a window made them, whose runs are the copies
+    /// of one kept row each, so that a row which stays keeps its run.
+    pub fn window_moves(self) -> Option<&'a window::Moves> {
+        match self {
+            Ordered::Window(w, _) => w.moves.as_ref(),
+            Ordered::Recompute(_) => None,
+        }
+    }
+
+    /// Visit the rows from position `pos` on, at which a run starts, while `f` returns
+    /// `true`. `place` is where an earlier visit of the same rows started, which a later
+    /// one continues from.
+    pub fn for_rows_from(
+        self,
+        pos: u64,
+        place: &std::cell::Cell<(usize, u64)>,
+        mut f: impl FnMut(&Row, i64) -> bool,
+    ) {
+        match self {
+            Ordered::Window(w, _) => w.for_rows_from(pos, f),
+            Ordered::Recompute(r) => {
+                let rows = r.sequence();
+                let (mut i, mut at) = place.get();
+                if at > pos {
+                    (i, at) = (0, 0);
+                }
+                while at < pos && i < rows.len() {
+                    at += rows[i].1;
+                    i += 1;
+                }
+                place.set((i, at));
+                let _ = rows[i..]
+                    .iter()
+                    .try_for_each(|(row, n)| f(row, *n as i64).then_some(()));
+            }
+        }
+    }
+
+    /// Visit the rows in order with their copies.
+    pub fn for_each_row<E>(
+        self,
+        f: impl FnMut(&Row, i64) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.for_each_row_checked(|| Ok(()), f)
+    }
+
+    /// The same, calling `check` every so many rows.
+    pub fn for_each_row_checked<E>(
+        self,
+        mut check: impl FnMut() -> std::result::Result<(), E>,
+        mut f: impl FnMut(&Row, i64) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        match self {
+            Ordered::Window(w, _) => w.for_each_row_checked(check, f),
+            Ordered::Recompute(r) => {
+                for (i, (row, n)) in r.sequence().iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        check()?;
+                    }
+                    f(row, *n as i64)?;
+                }
+                Ok(())
+            }
         }
     }
 }

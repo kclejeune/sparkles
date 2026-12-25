@@ -2704,6 +2704,9 @@ impl<'a> Planner<'a> {
                 let planned = self.plan(inner, g, Vec::new());
                 self.prefix_demand = previous;
                 let mut child = planned?;
+                if self.view_patterns.is_some_and(|p| p.contains(gp)) {
+                    child = self.order_by_terms(child, inner)?;
+                }
                 super::demand::plan_slice(self.ctx, &mut child, *start, *length);
                 let n = slice(child, *start, *length, self.ctx)?;
                 self.apply_filters(n, filters)
@@ -4090,6 +4093,28 @@ impl<'a> Planner<'a> {
             .map_or(est, |df| df as f64);
         let mut n = Node::leaf(Kind::TextSearch(Box::new(spec)), vars, est, desc);
         n.cost = est * 4.0;
+        Ok(n)
+    }
+
+    /// The rows of a view's `LIMIT` without `ORDER BY` over `child`, the plan of `inner`,
+    /// in the order whose first rows the maintained view reports.
+    fn order_by_terms(&self, child: Node, inner: &GraphPattern) -> Result<Node> {
+        let columns = super::viewsvc::limit_columns(inner);
+        self.admit_payload(|layout| {
+            layout.slots::<(Expr, bool)>(columns.len())?;
+            layout.slots::<Expr>(columns.len())?;
+            layout.metadata(&child)?;
+            layout.slots::<Node>(1)
+        })?;
+        let mut keys = Vec::with_capacity(columns.len());
+        for name in &columns {
+            let column = Expr::Var(self.branch_var(name)?);
+            keys.push((Expr::Call(super::expr::Func::TermForm, vec![column]), true));
+        }
+        let desc = "the N-Triples forms".to_string();
+        let mut n = Node::unary(Kind::OrderBy { keys, limit: None }, child, desc);
+        n.sorted.clear();
+        n.cost += n.est * n.est.max(2.0).log2() * 0.5;
         Ok(n)
     }
 

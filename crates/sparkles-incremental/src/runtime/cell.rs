@@ -2,6 +2,7 @@
 //! access ([`Cell`]), and its state ([`Slot`]).
 
 use super::*;
+use crate::ops::moves::{Diff, Run, compose};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Status {
@@ -35,7 +36,92 @@ pub(super) struct Info {
     pub(super) whole: Option<String>,
 }
 
-pub(super) type HistRows = Arc<[(Vec<Option<Term>>, i64)]>;
+/// The change of a result in one replay diff. An ordered result's rows are the runs that
+/// its passes report as moved, removed runs first, each with the position of its first
+/// copy before the change for a removed run and after it for an added one.
+#[derive(Clone)]
+pub(super) struct HistRows {
+    pub(super) rows: Arc<[(Vec<Option<Term>>, i64)]>,
+    pub(super) positions: Option<Arc<[u64]>>,
+}
+
+impl HistRows {
+    pub(super) fn unordered(rows: Arc<[(Vec<Option<Term>>, i64)]>) -> HistRows {
+        HistRows {
+            rows,
+            positions: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The change as a positioned diff over the history's own rows.
+    fn diff(&self) -> Diff<&Vec<Option<Term>>> {
+        let mut out = Diff {
+            removed: Vec::new(),
+            added: Vec::new(),
+        };
+        let positions = self.positions.iter().flat_map(|p| p.iter());
+        for ((row, w), &pos) in self.rows.iter().zip(positions) {
+            let side = if *w < 0 {
+                &mut out.removed
+            } else {
+                &mut out.added
+            };
+            side.push(Run {
+                pos,
+                count: w.unsigned_abs(),
+                row,
+            });
+        }
+        out
+    }
+}
+
+/// The one positioned diff that consecutive ordered `parts` amount to, with the bytes of
+/// its runs. Neighbours are composed in rounds, so the work is linear in the runs for
+/// each doubling of the parts. `admit` covers the runs of a round before it starts.
+#[allow(clippy::type_complexity)]
+pub(super) fn fold_positions<'a>(
+    parts: &'a [HistRows],
+    check: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<(Diff<&'a Vec<Option<Term>>>, u64)> {
+    let run = std::mem::size_of::<Run<&Vec<Option<Term>>>>() as u64;
+    let bytes = |runs: usize| (runs as u64).saturating_mul(run);
+    let runs = parts.iter().map(HistRows::len).sum();
+    let headers = std::mem::size_of_val(parts) as u64 * 2;
+    admit(headers.saturating_add(bytes(runs).saturating_mul(2)))?;
+    let mut level: Vec<Diff<&Vec<Option<Term>>>> = parts.iter().map(HistRows::diff).collect();
+    while level.len() > 1 {
+        let runs = level.iter().map(|d| d.removed.len() + d.added.len()).sum();
+        // the round's inputs, its outputs, which can split runs, and a step's working lists
+        admit(headers.saturating_add(bytes(runs).saturating_mul(10)))?;
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut old = level.into_iter();
+        while let Some(a) = old.next() {
+            check()?;
+            next.push(match old.next() {
+                Some(b) => compose(&a, &b),
+                None => a,
+            });
+        }
+        level = next;
+    }
+    let out = level.pop().unwrap_or(Diff {
+        removed: Vec::new(),
+        added: Vec::new(),
+    });
+    let held = bytes(out.removed.capacity() + out.added.capacity());
+    admit(held)?;
+    Ok((out, held))
+}
 
 pub(super) struct Hist {
     from: u64,
@@ -56,9 +142,11 @@ pub(super) struct HistoryBuf {
     pub(super) bytes: u64,
 }
 
-pub(super) fn hist_bytes(rows: &[(Vec<Option<Term>>, i64)]) -> u64 {
-    (std::mem::size_of::<Hist>() + std::mem::size_of_val(rows)) as u64
-        + rows
+pub(super) fn hist_bytes(part: &HistRows) -> u64 {
+    let positions = part.positions.as_ref().map_or(0, |p| p.len() * 8);
+    (std::mem::size_of::<Hist>() + std::mem::size_of_val(&*part.rows) + positions) as u64
+        + part
+            .rows
             .iter()
             .map(|(row, _)| crate::circuit::decoded_row_bytes(row))
             .sum::<u64>()
@@ -525,7 +613,7 @@ impl Slot {
         max: usize,
     ) {
         let mut empty = crate::budget::ScratchLease::default();
-        self.remember_charged(from, to, rows, max, &mut empty);
+        self.remember_charged(from, to, HistRows::unordered(rows), max, &mut empty);
     }
 
     /// Store `rows` in replay history while atomically handing off any pre-admitted
@@ -534,7 +622,7 @@ impl Slot {
         &mut self,
         from: u64,
         to: u64,
-        rows: Arc<[(Vec<Option<Term>>, i64)]>,
+        rows: HistRows,
         max: usize,
         lease: &mut crate::budget::ScratchLease,
     ) {
@@ -657,6 +745,14 @@ impl Slot {
             if at != self.circuit.applied {
                 return Ok(None);
             }
+            let ordered = self.circuit.ordered();
+            if h.entries
+                .iter()
+                .skip(start)
+                .any(|e| !e.rows.is_empty() && e.rows.positions.is_some() != ordered)
+            {
+                return Ok(None);
+            }
             count
         };
         admit((count * std::mem::size_of::<HistRows>()) as u64)?;
@@ -735,7 +831,49 @@ impl Slot {
             at = entry.to;
         }
         (at == self.circuit.applied)
-            .then(|| net(parts.into_iter().flat_map(|rows| rows.iter().cloned())))
+            .then(|| net(parts.into_iter().flat_map(|part| part.rows.iter().cloned())))
+    }
+
+    /// The positioned change of an ordered result from commit `after` to the circuit's
+    /// commit, from the history: `None` when the history does not reach back to `after`
+    /// or the budget does not hold the diff.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn moves_since_budgeted(
+        &self,
+        after: u64,
+    ) -> Option<(Arc<[LiveRow]>, Arc<[LiveRow]>, crate::budget::ScratchLease)> {
+        let mut held = self.circuit.scratch_lease();
+        let ok = || Ok(());
+        let parts = self
+            .history_rows_since(after, &ok, &mut |bytes| held.try_reserve(bytes))
+            .ok()??;
+        let mut runs = self.circuit.scratch_lease();
+        let (diff, _) = fold_positions(&parts, &ok, &mut |bytes| runs.try_set(bytes)).ok()?;
+        let n = diff.removed.len() + diff.added.len();
+        if n > crate::live::QUEUE_ROWS {
+            return None;
+        }
+        let slots = (n * std::mem::size_of::<LiveRow>()) as u64;
+        let terms = [&diff.removed, &diff.added]
+            .into_iter()
+            .flatten()
+            .map(|r| crate::circuit::decoded_row_bytes(r.row))
+            .sum::<u64>();
+        let mut lease = self.circuit.scratch_lease();
+        // the vectors and the slices made from them are held together for a moment
+        lease.try_set(terms + 2 * slots).ok()?;
+        let rows = |v: &[Run<&Vec<Option<Term>>>]| -> Arc<[LiveRow]> {
+            v.iter()
+                .map(|r| LiveRow {
+                    terms: r.row.clone(),
+                    count: r.count,
+                    position: Some(r.pos),
+                })
+                .collect()
+        };
+        let (removed, added) = (rows(&diff.removed), rows(&diff.added));
+        lease.try_set(terms + slots).ok()?;
+        Some((removed, added, lease))
     }
 }
 

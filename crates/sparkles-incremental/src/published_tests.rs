@@ -125,6 +125,41 @@ fn check_unordered(c: &Circuit) {
     }
 }
 
+/// The rows of an ordered circuit, which its published table holds in the same order.
+fn in_order(c: &Circuit) -> Vec<(Vec<Id>, i64)> {
+    let mut rows = Vec::new();
+    c.for_each_published_row(&mut |ids, w| rows.push((ids.to_vec(), w)));
+    rows
+}
+
+fn table_rows(table: &ViewTable) -> Vec<(Vec<Id>, i64)> {
+    table.iter().map(|(r, w)| (r.to_vec(), w)).collect()
+}
+
+/// The table after `old` that a circuit without the window's moves publishes, which it
+/// plans by comparing the rows with the pages.
+fn compared_table(old: &Arc<ViewTable>, c: &Circuit) -> ViewTable {
+    let mut planner = OrderedPlanner::new(old);
+    c.for_each_published_row(&mut |ids, n| planner.push(ids, n));
+    let place = Cell::default();
+    planner
+        .finish(old)
+        .apply(|pos, f| c.for_published_rows_from(pos, &place, f), Arc::new)
+}
+
+/// The moves and the comparison of the rows lead from `old` to equal tables that copy
+/// the same number of pages.
+fn check_compared(old: &ViewVersion, c: &Circuit) {
+    let new = version(c);
+    let compared = compared_table(&old.table, c);
+    assert_eq!(table_rows(&new.table), in_order(c));
+    assert_eq!(table_rows(&compared), in_order(c));
+    assert_eq!(
+        copied(&old.table, &compared),
+        copied(&old.table, &new.table)
+    );
+}
+
 /// A fresh circuit at the store's head publishes the same rows.
 fn check_fresh(store: &Store, c: &Circuit, text: &str) {
     let fresh = circuit(store, text, None);
@@ -267,16 +302,8 @@ fn an_ordered_window_reuses_pages_around_a_change() {
     let mut c = circuit(&store, &text, None);
     assert!(c.ordered());
     assert!(c.slots.is_none(), "an ordered table has no index");
-    let in_order = |c: &Circuit| {
-        let mut rows = Vec::new();
-        c.for_each_published_row(&mut |ids, w| rows.push((ids.to_vec(), w)));
-        rows
-    };
-    let table_rows = |v: &ViewVersion| -> Vec<(Vec<Id>, i64)> {
-        v.table.iter().map(|(r, w)| (r.to_vec(), w)).collect()
-    };
     let v0 = version(&c);
-    let before = table_rows(&v0);
+    let before = table_rows(&v0.table);
     assert_eq!(before, in_order(&c));
 
     // a row entering the middle shifts every row after it and pushes the last out
@@ -288,7 +315,7 @@ fn an_ordered_window_reuses_pages_around_a_change() {
     )
     .unwrap();
     let v1 = version(&c);
-    assert_eq!(table_rows(&v1), in_order(&c));
+    assert_eq!(table_rows(&v1.table), in_order(&c));
     assert!(
         copied(&v0.table, &v1.table) <= 4,
         "copied {}",
@@ -310,7 +337,7 @@ fn an_ordered_window_reuses_pages_around_a_change() {
     )
     .unwrap();
     let v2 = version(&c);
-    assert_eq!(table_rows(&v2), in_order(&c));
+    assert_eq!(table_rows(&v2.table), in_order(&c));
     assert!(
         copied(&v1.table, &v2.table) <= 4,
         "copied {}",
@@ -331,7 +358,7 @@ fn an_ordered_window_reuses_pages_around_a_change() {
             &format!("INSERT DATA {{ <urn:x{i}> <urn:p> \"{o}\"^^<{XSD_INT}> }}"),
         )
         .unwrap();
-        assert_eq!(table_rows(&version(&c)), in_order(&c));
+        assert_eq!(table_rows(&version(&c).table), in_order(&c));
     }
     let v4 = version(&c);
     assert!(v4.table.pages().len() <= 2 * rows.div_ceil(VIEW_PAGE_ROWS) + 1);
@@ -361,7 +388,7 @@ fn an_ordered_window_reuses_pages_around_a_change() {
     check_fresh(&store, &c, &text);
 
     // the pinned first version still reads its rows in its order
-    assert_eq!(table_rows(&v0), before);
+    assert_eq!(table_rows(&v0.table), before);
 }
 
 #[test]
@@ -719,6 +746,7 @@ fn ordered_pages_that_start_alike_are_reused_in_order() {
         );
     }
     assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_compared(&v0, &c);
     check_fresh(&store, &c, &text);
 }
 
@@ -756,7 +784,113 @@ fn short_ordered_pages_made_neighbours_by_a_delete_merge() {
     let v1 = version(&c);
     assert!(Arc::ptr_eq(&v0.table.pages()[0], &v1.table.pages()[0]));
     assert!(Arc::ptr_eq(&v0.table.pages()[6], &v1.table.pages()[2]));
+    check_compared(&v0, &c);
     check_fresh(&store, &c, text);
+}
+
+/// Random passes over ordered results with ties, repeated rows, hidden keys and an offset
+/// publish the window's rows, share the pages away from the change and read only the rows
+/// of the others.
+#[test]
+fn moves_publish_what_a_comparison_of_the_rows_does() {
+    use rand::{RngExt, SeedableRng};
+    let rows = 6 * VIEW_PAGE_ROWS;
+    for (seed, text) in [
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o",
+        "SELECT ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o",
+        "SELECT ?o WHERE { ?s <urn:p> ?o } ORDER BY DESC(?s)",
+        "SELECT ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o LIMIT 4000 OFFSET 1500",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1295 + seed as u64);
+        let value = |i: usize| i / 3;
+        let store = store_of((0..rows).map(|i| (format!("s{i:05}"), value(i))));
+        let mut c = circuit(&store, text, None);
+        assert!(c.ordered());
+        let mut live: Vec<(String, usize)> =
+            (0..rows).map(|i| (format!("s{i:05}"), value(i))).collect();
+        for pass in 0..40 {
+            let before = version(&c);
+            // most passes change a few rows, some at the edge of a page and some many
+            let n = [1, 2, 5, 400][(pass % 8usize).saturating_sub(4)];
+            let edge = rng.random_range(1..5usize) * VIEW_PAGE_ROWS;
+            let (mut gone, mut come) = (String::new(), String::new());
+            for k in 0..n {
+                let i = if rng.random_bool(0.5) {
+                    (edge + rng.random_range(0..4)).min(live.len() - 1)
+                } else {
+                    rng.random_range(0..live.len())
+                };
+                let triple =
+                    |(s, v): &(String, usize)| format!("<urn:{s}> <urn:p> \"{v}\"^^<{XSD_INT}> . ");
+                if rng.random_bool(0.5) {
+                    gone.push_str(&triple(&live.swap_remove(i)));
+                }
+                let new = (
+                    format!("s{:05}x{pass}-{k}", rng.random_range(0..rows)),
+                    rng.random_range(0..rows / 3),
+                );
+                if rng.random_bool(0.6) {
+                    come.push_str(&triple(&new));
+                    live.push(new);
+                }
+            }
+            run(
+                &store,
+                &mut c,
+                &format!("DELETE DATA {{ {gone} }} ; INSERT DATA {{ {come} }}"),
+            )
+            .unwrap();
+            let v = version(&c);
+            assert_eq!(table_rows(&v.table), in_order(&c), "{text}, pass {pass}");
+            if !Arc::ptr_eq(&before.table, &v.table) {
+                assert!(
+                    c.root.ordered().unwrap().window_moves().is_some(),
+                    "a pass reports its moves"
+                );
+                let compared = compared_table(&before.table, &c);
+                assert_eq!(table_rows(&compared), in_order(&c), "{text}, pass {pass}");
+                if n <= 5 {
+                    // each change touches a page, and a short run joins its neighbours
+                    let limit = 2 * n + 4;
+                    assert!(
+                        copied(&before.table, &v.table) <= limit,
+                        "{text}, pass {pass} copied {}",
+                        copied(&before.table, &v.table)
+                    );
+                }
+            }
+        }
+        check_fresh(&store, &c, text);
+    }
+}
+
+/// A pass over a long ordered result reads the rows near its change and none of the
+/// others, to maintain it and to publish it.
+#[test]
+fn a_change_of_a_long_ordered_result_reads_a_bounded_number_of_rows() {
+    let rows = 20 * VIEW_PAGE_ROWS;
+    let store = store_with(rows);
+    let text = "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?o";
+    let mut c = circuit(&store, text, None);
+    let reads = Rc::new(Cell::new(0));
+    for i in [3, rows / 2, rows - 2] {
+        let seen = reads.clone();
+        seen.set(0);
+        crate::ops::window::OUTPUT_SCAN_STEP
+            .with(|h| *h.borrow_mut() = Some(Box::new(move || seen.set(seen.get() + 1))));
+        run(
+            &store,
+            &mut c,
+            &format!("DELETE DATA {{ <urn:s{i}> <urn:p> \"{i}\"^^<{XSD_INT}> }}"),
+        )
+        .unwrap();
+        crate::ops::window::OUTPUT_SCAN_STEP.with(|h| *h.borrow_mut() = None);
+        assert!(reads.get() <= 6 * VIEW_PAGE_ROWS, "read {}", reads.get());
+        assert_eq!(table_rows(&version(&c).table), in_order(&c));
+    }
 }
 
 #[test]
@@ -777,10 +911,8 @@ fn an_ordered_plan_keeps_new_rows_as_one_run() {
     assert_eq!(lens.iter().sum::<usize>(), rows);
     assert!(lens.iter().all(|&l| l == 1000));
     let table = plan.apply(
-        |f| {
-            for i in 0..rows {
-                f(&[Id(i as u64)], 1);
-            }
+        |pos, f| {
+            let _ = (pos as usize..rows).try_for_each(|i| f(&[Id(i as u64)], 1).then_some(()));
         },
         Arc::new,
     );
@@ -1089,6 +1221,7 @@ fn a_short_last_page_that_starts_alike_does_not_skip_the_pages_before_it() {
         );
     }
     assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_compared(&v0, &c);
     check_fresh(&store, &c, text);
 }
 
@@ -1130,6 +1263,7 @@ fn a_short_last_page_matched_ahead_of_a_changed_page_keeps_the_pages_after_it() 
     }
     // the new first row and page 0 make two new pages
     assert_eq!(copied(&v0.table, &v1.table), 2);
+    check_compared(&v0, &c);
     check_fresh(&store, &c, text);
 }
 
@@ -1173,6 +1307,7 @@ fn a_changed_first_row_keeps_the_pages_that_match_in_full() {
         );
     }
     assert_eq!(copied(&v0.table, &v1.table), 1);
+    check_compared(&v0, &c);
     check_fresh(&store, &c, text);
 }
 

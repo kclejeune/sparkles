@@ -662,7 +662,8 @@ async fn live_reconnect_only_checkpoints_complete_replacements() {
     let s = server();
     let ds = s.state.get("ds").unwrap();
     let select = "SELECT ?p WHERE { ?p <urn:page> ?o }";
-    // An ordered window always resets on resume, even with replay history.
+    // An ordered window resets on a resume that names only its commit, even with replay
+    // history, since the client's rows may be in another order.
     let ordered = format!("{select} ORDER BY ?p LIMIT 30000");
     ds.dataset
         .update("INSERT DATA { <urn:old> <urn:page> 1, 2 }")
@@ -738,7 +739,9 @@ async fn live_reconnect_only_checkpoints_complete_replacements() {
                 apply_rows(&mut pending, &j["rows"], false);
                 if let Some(id) = id {
                     assert_eq!(page, 3);
-                    assert_eq!(id, head.to_string());
+                    let (commit, order) = id.split_once('.').unwrap_or((&id, ""));
+                    assert_eq!(commit, head.to_string());
+                    assert_eq!(order.is_empty(), kind == "snapshot");
                     complete = std::mem::take(&mut pending);
                     last_id = Some(head);
                 } else {
@@ -1016,7 +1019,8 @@ async fn live_wide_ordered_pages_pin_one_commit_and_reset_oversized_changes() {
     assert_eq!(second["commit"], first["commit"]);
     assert_eq!(second["rows"][0]["position"], 1);
     assert_eq!(second["more"], false);
-    assert_eq!(id.unwrap(), first["commit"].to_string());
+    let id = id.unwrap();
+    assert_eq!(id.split('.').next().unwrap(), first["commit"].to_string());
     for position in 0..4 {
         let (event, data, id) = next(&mut body, &mut buf).await;
         let reset: J = serde_json::from_str(&data).unwrap();
@@ -1452,4 +1456,82 @@ async fn failed_views_and_vector_indexes_show_no_causes() {
     let listed = get_json(&app, "/$/datasets/ds").await;
     assert_eq!(listed["degradedIndexes"], all["degradedIndexes"]);
     private(&listed["degradedIndexes"]);
+}
+
+/// An ordered stream merges its positioned diffs under `coalesceMs`, its event ids name
+/// the order beside the commit, and a client that sends one back resumes with a
+/// positioned diff.
+#[tokio::test]
+async fn live_ordered_queries_coalesce_and_resume_with_positions() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    ds.dataset
+        .update("INSERT DATA { <urn:s1> <urn:rank> 10 . <urn:s2> <urn:rank> 20 . <urn:s3> <urn:rank> 30 }")
+        .unwrap();
+    let q = "SELECT ?s WHERE { ?s <urn:rank> ?r } ORDER BY ?r LIMIT 3";
+    let open = |last: Option<String>| {
+        let mut r = Request::get(format!("/ds/live?query={}&coalesceMs=700", enc(q)));
+        if let Some(id) = last {
+            r = r.header("last-event-id", id);
+        }
+        s.app.clone().oneshot(r.body(Body::empty()).unwrap())
+    };
+    let mut body = open(None).await.unwrap().into_body().into_data_stream();
+    let mut buf = String::new();
+    let (event, _, id) = next(&mut body, &mut buf).await;
+    assert_eq!(event, "snapshot");
+    let first = id.expect("an id");
+    assert!(first.contains('.'), "{first}");
+    for u in [
+        "INSERT DATA { <urn:s4> <urn:rank> 5 }",
+        "INSERT DATA { <urn:s5> <urn:rank> 15 }",
+        "DELETE DATA { <urn:s4> <urn:rank> 5 }",
+    ] {
+        ds.dataset.update(u).unwrap();
+    }
+    let head = ds.store.head_commit().seq;
+    let mut rows = vec!["urn:s1", "urn:s2", "urn:s3"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let apply = |rows: &mut Vec<String>, diff: &J| {
+        for r in diff["removed"].as_array().unwrap().iter().rev() {
+            let gone = rows.remove(r["position"].as_u64().unwrap() as usize);
+            assert_eq!(gone, r["values"][0]["value"].as_str().unwrap());
+        }
+        for r in diff["added"].as_array().unwrap() {
+            rows.insert(
+                r["position"].as_u64().unwrap() as usize,
+                r["values"][0]["value"].as_str().unwrap().to_string(),
+            );
+        }
+    };
+    let mut last = first.clone();
+    let mut events = 0;
+    while last.split('.').next().unwrap() != head.to_string() {
+        let (event, data, id) = next(&mut body, &mut buf).await;
+        assert_eq!(event, "diff");
+        apply(&mut rows, &serde_json::from_str(&data).unwrap());
+        last = id.expect("an id");
+        events += 1;
+    }
+    assert_eq!(rows, ["urn:s1", "urn:s5", "urn:s2"]);
+    assert!(
+        events < 3,
+        "{events} events for three commits in one interval"
+    );
+    assert_eq!(last.split('.').nth(1), first.split('.').nth(1));
+    // the first id again: one diff over the three commits
+    let mut again = open(Some(first))
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let mut buf = String::new();
+    let (event, data, id) = next(&mut again, &mut buf).await;
+    assert_eq!(event, "diff");
+    let mut rows: Vec<String> = ["urn:s1", "urn:s2", "urn:s3"].map(str::to_string).into();
+    apply(&mut rows, &serde_json::from_str(&data).unwrap());
+    assert_eq!(rows, ["urn:s1", "urn:s5", "urn:s2"]);
+    assert_eq!(id, Some(last));
 }

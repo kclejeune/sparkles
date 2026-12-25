@@ -55,7 +55,7 @@ pub(crate) fn query(
     let (snap, _) = history::snapshot_for(ds, at.as_ref(), opts)?;
     let snap = sparkles::sparql::with_union_default(snap, opts);
     let (query, opts) = sparkles::sparql::parse_query_for(text, opts)?;
-    // A view ignores an unbounded outer ORDER BY. A one-off query has
+    // The circuit's annotated rows come without an order. A one-off query has
     // ordered result semantics and must never silently discard the order.
     if let spargebra::Query::Select { pattern, .. } = &query {
         use spargebra::algebra::GraphPattern as G;

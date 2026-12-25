@@ -393,6 +393,7 @@ impl Runtime {
                             st.circuit.set_evidence_stamp(crate::live::EvidenceStamp {
                                 managed_gen: snap_gen,
                                 key: snap_ev,
+                                order: None,
                             });
                             self.seen.fetch_max(h.commit, Ordering::AcqRel);
                             self.counters.loaded.fetch_add(1, Ordering::Relaxed);

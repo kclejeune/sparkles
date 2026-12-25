@@ -11,6 +11,7 @@ use super::footprint::{Entry, FGraph, Footprint};
 use super::ops::bgp::{Bgp, GSlot, Pat, Slot};
 use super::ops::distinct::Distinct;
 use super::ops::exists::{ExistsOp, Probes, exists_patterns};
+use super::ops::first::First;
 use super::ops::group::{AggKind, AggSpec, Group};
 use super::ops::join::Join;
 use super::ops::linear::{Extend, Filter, Project, Union, Values};
@@ -29,7 +30,7 @@ use spargebra::algebra::{
 };
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use sparkles_core::error::{ComponentError, Error, Result};
-use sparkles_core::sparql::viewsvc::ViewPatterns;
+use sparkles_core::sparql::viewsvc::{ViewPatterns, limit_columns as scope_vars};
 
 /// The prefix of the variables the compiler adds for the inner nodes of paths. A SPARQL
 /// variable name cannot hold `#`, so no query variable takes one of these names.
@@ -687,27 +688,6 @@ fn footprint_of(gp: &GP, scope: &Scope, fp: &mut Footprint) {
     }
 }
 
-/// The variables a subtree binds, in a stable order: a projection's own order, else the
-/// order of first appearance.
-fn scope_vars(gp: &GP) -> Vec<String> {
-    match gp {
-        GP::Project { variables, .. } => variables.iter().map(|v| v.as_str().to_string()).collect(),
-        GP::Distinct { inner }
-        | GP::Reduced { inner }
-        | GP::Slice { inner, .. }
-        | GP::OrderBy { inner, .. } => scope_vars(inner),
-        _ => {
-            let mut out: Vec<String> = Vec::new();
-            gp.on_in_scope_variable(|v| {
-                if !out.iter().any(|x| x == v.as_str()) {
-                    out.push(v.as_str().to_string());
-                }
-            });
-            out
-        }
-    }
-}
-
 /// The variables a subtree binds in every solution, for the join keys of a `recompute`
 /// node's parents.
 fn certain_of(gp: &GP) -> Vec<String> {
@@ -1127,6 +1107,35 @@ fn graph_var_ok(gp: &GP) -> bool {
         } => !has_exists(expression) && graph_var_ok(inner),
         _ => false,
     }
+}
+
+/// The pattern, the keys and the projection of a query level with `ORDER BY`, below its
+/// `LIMIT` and `OFFSET`.
+#[allow(clippy::type_complexity)]
+fn ordered_parts(gp: &GP) -> Option<(&GP, &[OrderExpression], Option<&Vec<Variable>>)> {
+    let rest = match gp {
+        GP::Distinct { inner } | GP::Reduced { inner } => inner,
+        other => other,
+    };
+    let (projected, rest) = match rest {
+        GP::Project { inner, variables } => (Some(variables), &**inner),
+        other => (None, other),
+    };
+    match rest {
+        GP::OrderBy { inner, expression } if !expression.is_empty() => {
+            Some((inner, expression, projected))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the rows of a SELECT with `pattern` have an order.
+fn is_ordered(pattern: &GP) -> bool {
+    ordered_parts(match pattern {
+        GP::Slice { inner, .. } => inner,
+        other => other,
+    })
+    .is_some()
 }
 
 struct C {
@@ -1697,9 +1706,11 @@ impl C {
                 start,
                 length: Some(limit),
             } => self.window(gp, inner, *start, *limit, scope),
-            GP::Slice { length: None, .. } => {
-                self.recompute(gp, scope, "OFFSET without LIMIT", None)
-            }
+            GP::Slice {
+                inner,
+                start,
+                length: None,
+            } => self.window(gp, inner, *start, usize::MAX, scope),
             GP::Group {
                 inner,
                 variables,
@@ -1758,29 +1769,42 @@ impl C {
         }
     }
 
-    /// `ORDER BY` with `LIMIT` and `OFFSET` as an ordered window (spec F13 §4.4). The
-    /// order's expressions become hidden variables bound below the projection, so the
-    /// window compares columns, and a projection above it drops them again.
+    /// `ORDER BY`, `LIMIT` and `OFFSET` as an ordered window (spec F13 §4.4), where a
+    /// `limit` of `usize::MAX` stands for none. The order's expressions become hidden
+    /// variables bound below the projection, so the window compares columns, and a
+    /// projection above it drops them again. Without `ORDER BY` the window orders the
+    /// rows by their terms.
     fn window(&mut self, gp: &GP, inner: &GP, offset: usize, limit: usize, scope: &Scope) -> Node {
         if matches!(scope, Scope::Var(_)) {
             return self.recompute(gp, scope, "an ordered window under GRAPH ?g", None);
         }
-        let (distinct, rest) = match inner {
-            GP::Distinct { inner } | GP::Reduced { inner } => (true, &**inner),
-            other => (false, other),
+        let Some((base, expression, projected)) = ordered_parts(inner) else {
+            let i = self.compile(inner, scope);
+            if matches!(i.op, Op::Recompute(_)) {
+                // the engine can stop at the limit, and evaluates the input either way
+                return self.recompute(gp, scope, "LIMIT without ORDER BY", None);
+            }
+            // an evaluation by the engine reports the same rows
+            self.native_patterns.push(std::ptr::from_ref(gp) as usize);
+            let (schema, certain) = (i.schema.clone(), i.certain.clone());
+            let named = self.vars_of(&scope_vars(inner));
+            let mut columns: Vec<usize> = named
+                .iter()
+                .filter_map(|v| schema.iter().position(|x| x == v))
+                .collect();
+            for c in 0..schema.len() {
+                if !columns.contains(&c) {
+                    columns.push(c);
+                }
+            }
+            return Node {
+                op: Op::Window(Box::new(Window::by_terms(i, &columns, limit, offset))),
+                schema,
+                certain,
+            };
         };
-        let (projected, rest) = match rest {
-            GP::Project { inner, variables } => (Some(variables.clone()), &**inner),
-            other => (None, other),
-        };
-        let GP::OrderBy {
-            inner: base,
-            expression,
-        } = rest
-        else {
-            return self.recompute(gp, scope, "LIMIT without ORDER BY", None);
-        };
-        let projected = projected.unwrap_or_else(|| {
+        let distinct = matches!(inner, GP::Distinct { .. } | GP::Reduced { .. });
+        let projected = projected.cloned().unwrap_or_else(|| {
             scope_vars(base)
                 .into_iter()
                 .map(Variable::new_unchecked)
@@ -1796,27 +1820,6 @@ impl C {
             if has_exists(e) {
                 return self.recompute(gp, scope, "EXISTS in an ORDER BY key", None);
             }
-            if distinct {
-                let mut used = Vec::new();
-                mentioned(
-                    &GP::Filter {
-                        expr: e.clone(),
-                        inner: Box::new(GP::Bgp { patterns: vec![] }),
-                    },
-                    &mut used,
-                );
-                if used
-                    .iter()
-                    .any(|u| !projected.iter().any(|v| v.as_str() == u))
-                {
-                    return self.recompute(
-                        gp,
-                        scope,
-                        "DISTINCT with an ORDER BY key outside the projection",
-                        None,
-                    );
-                }
-            }
             let var = match e {
                 Expression::Variable(v) => v.clone(),
                 _ => {
@@ -1829,6 +1832,25 @@ impl C {
             };
             keys.push((var, asc));
         }
+        // a row of DISTINCT holds the value of an expression over its own columns
+        let own = |v: &Variable| {
+            let own = |x: &str| projected.iter().any(|p| p.as_str() == x);
+            match expressions.iter().find(|(x, _)| x == v) {
+                None => own(v.as_str()),
+                Some((_, e)) => {
+                    let mut used = Vec::new();
+                    mentioned(
+                        &GP::Filter {
+                            expr: e.clone(),
+                            inner: Box::new(GP::Bgp { patterns: vec![] }),
+                        },
+                        &mut used,
+                    );
+                    used.iter().all(|u| own(u))
+                }
+            }
+        };
+        let sorts_apart = distinct && !keys.iter().all(|(v, _)| own(v));
         let mut cols = projected.clone();
         for (v, _) in &keys {
             if !cols.contains(v) {
@@ -1840,14 +1862,19 @@ impl C {
                 .push(std::ptr::from_ref(inner) as usize);
         }
         let mut i = self.compile(base, scope);
+        // the same input as algebra, for the engine's bounded top-k
+        let mut source = i.engine_gives_ids().then(|| scope.wrap(base.clone()));
         for (variable, expression) in expressions {
+            source = source.map(|s| GP::Extend {
+                inner: Box::new(s),
+                variable: variable.clone(),
+                expression: expression.clone(),
+            });
             i = self.extend(i, &variable, expression);
         }
         i = self.project(i, &cols);
-        if distinct {
-            i = Self::distinct(i);
-        }
-        let key_cols = keys
+        let width = projected.len();
+        let key_cols: Vec<(usize, bool)> = keys
             .iter()
             .map(|(v, asc)| {
                 let x = self.var(v.as_str());
@@ -1857,13 +1884,33 @@ impl C {
                 )
             })
             .collect();
+        if sorts_apart {
+            source = None;
+            let dropped = key_cols.iter().copied().filter(|k| k.0 >= width).collect();
+            let (schema, certain) = (i.schema.clone(), i.certain.clone());
+            i = Node {
+                op: Op::First(Box::new(First::new(i, width, dropped))),
+                schema,
+                certain,
+            };
+        } else if distinct {
+            source = source.map(|s| GP::Distinct {
+                inner: Box::new(GP::Project {
+                    inner: Box::new(s),
+                    variables: cols.clone(),
+                }),
+            });
+            i = Self::distinct(i);
+        }
         let (schema, certain) = (i.schema.clone(), i.certain.clone());
+        let mut window = Window::new(i, key_cols, limit, offset);
+        window.source = source;
         let node = Node {
-            op: Op::Window(Box::new(Window::new(i, key_cols, limit, offset))),
+            op: Op::Window(Box::new(window)),
             schema: schema.clone(),
             certain: certain.clone(),
         };
-        if cols.len() == projected.len() {
+        if cols.len() == width {
             return node;
         }
         let names: Vec<String> = projected.iter().map(|v| v.as_str().to_string()).collect();
@@ -2179,6 +2226,19 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
             footprint.all = true;
             c.recompute(pattern, &Scope::Default, "a dataset clause (FROM)", dataset)
         }
+        // the order of a SELECT's own rows is part of its result without a LIMIT too,
+        // except for a key that no window maintains, which leaves the rows incremental
+        (None, None)
+            if kind == Kind::Select
+                && !matches!(pattern, GP::Slice { .. })
+                && ordered_parts(pattern).is_some_and(|(_, keys, _)| {
+                    !keys.iter().any(|k| match k {
+                        OrderExpression::Asc(e) | OrderExpression::Desc(e) => has_exists(e),
+                    })
+                }) =>
+        {
+            c.window(pattern, pattern, 0, usize::MAX, &Scope::Default)
+        }
         (None, None) => c.compile(pattern, &Scope::Default),
     };
     match (kind, q) {
@@ -2249,11 +2309,12 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
     };
     // the window of a SELECT's own ORDER BY and LIMIT orders its result and reports
     // positions (a window in a subquery does not)
-    if kind == Kind::Select
-        && matches!(pattern, GP::Slice { .. })
-        && let Some(w) = root.result_window_mut()
-    {
-        w.positions = true;
+    if kind == Kind::Select && is_ordered(pattern) {
+        if let Op::Recompute(r) = &mut root.op {
+            r.ordered = true;
+        } else if let Some(w) = root.result_window_mut() {
+            w.positions = true;
+        }
     }
     Ok(Compiled {
         kind,

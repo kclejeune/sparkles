@@ -203,6 +203,11 @@ impl ViewPage {
         (&self.ids[start..start + width], self.weights[index])
     }
 
+    /// The copies of the page's rows.
+    pub fn copies(&self) -> u64 {
+        self.total_rows
+    }
+
     /// The bytes a page of `rows` rows of `width` ids retains once shared, including
     /// its `Arc` header.
     pub fn bytes_for(width: usize, rows: usize) -> u64 {
@@ -375,6 +380,12 @@ impl ViewTable {
         Some(row)
     }
 
+    /// The row at `pos` with its multiplicity, which a call leaves where it is.
+    fn peek_row(&self, pos: ViewPos) -> Option<(&[Id], i64)> {
+        let page = self.pages.get(pos.page)?;
+        Some(page.row(self.width, pos.at))
+    }
+
     /// Whether a read at `pos` has passed the last row.
     pub fn read_all(&self, pos: ViewPos) -> bool {
         pos.page >= self.pages.len()
@@ -493,14 +504,132 @@ pub struct RewoundView {
     pub added: FxHashMap<Vec<Option<Term>>, i64>,
     /// Rows removed since `commit` (stored with positive weights), emitted after `version`.
     pub removed: Vec<(Vec<Option<Term>>, i64)>,
+    /// How an ordered view's rows at `commit` stand among those of `version`. `added` and
+    /// `removed` are empty beside it.
+    pub order: Option<OrderedRewind>,
+}
+
+/// The rows of an ordered view at an earlier commit against a newer version's: the
+/// copies of the version that the commit does not have, and those it has besides them.
+/// The copies both have keep their relative order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderedRewind {
+    /// the first position in the version and the number of copies, in ascending order
+    pub dropped: Vec<(u64, u64)>,
+    /// the first position at the commit, the number of copies and the row, in ascending
+    /// order
+    pub restored: Vec<(u64, u64, Vec<Option<Term>>)>,
+}
+
+/// Where a read of an ordered view at an earlier commit stands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RewindPos {
+    table: ViewPos,
+    /// the copies of the version's current row already passed
+    used: u64,
+    /// the copies of the version already passed
+    version_at: u64,
+    /// the copies already read
+    read: u64,
+    dropped: usize,
+    restored: usize,
+}
+
+/// A run of equal rows of an ordered view at an earlier commit.
+pub enum RewindRow<'a> {
+    Stored(&'a [Id], u64),
+    Restored(&'a [Option<Term>], u64),
+}
+
+impl OrderedRewind {
+    /// The next run of rows in the order of the commit.
+    pub fn next<'a>(&'a self, table: &'a ViewTable, pos: &mut RewindPos) -> Option<RewindRow<'a>> {
+        loop {
+            let restored = self.restored.get(pos.restored);
+            let stored = table.peek_row(pos.table);
+            if let Some((at, n, row)) = restored
+                && (*at <= pos.read || stored.is_none())
+            {
+                pos.restored += 1;
+                pos.read += n;
+                return Some(RewindRow::Restored(row, *n));
+            }
+            let (ids, weight) = stored?;
+            let mut n = (weight.max(0) as u64).saturating_sub(pos.used);
+            let mut keep = true;
+            if let Some(&(at, count)) = self.dropped.get(pos.dropped) {
+                if at <= pos.version_at {
+                    let left = (at + count).saturating_sub(pos.version_at);
+                    keep = false;
+                    n = n.min(left);
+                    if n == left {
+                        pos.dropped += 1;
+                    }
+                } else {
+                    n = n.min(at - pos.version_at);
+                }
+            }
+            if let Some((at, _, _)) = restored
+                && keep
+            {
+                n = n.min(at - pos.read);
+            }
+            pos.used += n;
+            pos.version_at += n;
+            if pos.used >= weight.max(0) as u64 {
+                table.next_row(&mut pos.table);
+                pos.used = 0;
+            }
+            if keep && n > 0 {
+                pos.read += n;
+                return Some(RewindRow::Stored(ids, n));
+            }
+        }
+    }
+
+    /// Whether a read at `pos` has given every row.
+    pub fn read_all(&self, table: &ViewTable, pos: &RewindPos) -> bool {
+        table.read_all(pos.table) && pos.restored >= self.restored.len()
+    }
+
+    /// The most runs a read gives over a version of `rows` rows.
+    pub fn most_runs(&self, rows: usize) -> usize {
+        rows.saturating_add(self.dropped.len())
+            .saturating_add(self.restored.len().saturating_mul(2))
+    }
+
+    /// The retained heap bytes of the two lists.
+    pub fn retained_bytes(&self) -> u64 {
+        let slots = self.dropped.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.restored.capacity() * std::mem::size_of::<(u64, u64, Vec<Option<Term>>)>();
+        let rows: u64 = self
+            .restored
+            .iter()
+            .map(|(_, _, r)| row_retained_bytes(r))
+            .sum();
+        (slots as u64).saturating_add(rows)
+    }
 }
 
 impl RewoundView {
-    /// Retained heap bytes of `added` and `removed` (the shared `version` is not owned by
-    /// the query).
+    /// The rows of `version` as the view's rows at `commit`.
+    pub fn unchanged(version: Arc<ViewVersion>, commit: u64) -> RewoundView {
+        RewoundView {
+            version,
+            commit,
+            added: FxHashMap::default(),
+            removed: Vec::new(),
+            order: None,
+        }
+    }
+
+    /// Retained heap bytes of `added`, `removed` and `order` (the shared `version` is not
+    /// owned by the query).
     pub fn retained_bytes(&self) -> u64 {
+        let order = self.order.as_ref().map_or(0, OrderedRewind::retained_bytes);
         self.added_retained_bytes()
             .saturating_add(self.removed_retained_bytes())
+            .saturating_add(order)
     }
 
     pub fn added_retained_bytes(&self) -> u64 {
@@ -526,8 +655,33 @@ impl RewoundView {
     }
 }
 
-/// Native REDUCED and VALUES occurrences in the saved view query. The keys
-/// identify nodes in that query's allocation and are never dereferenced.
+/// The variables of `gp` in the order of its projection, or else in the order in which
+/// its patterns bind them. A view's `LIMIT` without `ORDER BY` over `gp` compares its
+/// rows column by column in this order.
+pub fn limit_columns(gp: &GraphPattern) -> Vec<String> {
+    match gp {
+        GraphPattern::Project { variables, .. } => {
+            variables.iter().map(|v| v.as_str().to_string()).collect()
+        }
+        GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::OrderBy { inner, .. } => limit_columns(inner),
+        _ => {
+            let mut out: Vec<String> = Vec::new();
+            gp.on_in_scope_variable(|v| {
+                if !out.iter().any(|x| x == v.as_str()) {
+                    out.push(v.as_str().to_string());
+                }
+            });
+            out
+        }
+    }
+}
+
+/// REDUCED, VALUES and LIMIT occurrences in the saved view query that the view's circuit
+/// evaluates in its own way, which an evaluation of the query by the engine follows. The
+/// keys identify nodes in that query's allocation and are never dereferenced.
 #[derive(Clone, Debug, Default)]
 pub struct ViewPatterns {
     #[doc(hidden)]

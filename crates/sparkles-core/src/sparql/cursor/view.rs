@@ -19,7 +19,8 @@ use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::table::VarId;
 use crate::sparql::viewsvc::{
-    self, OpenedView, RewoundView, ViewOpen, ViewPos, ViewRebuild, ViewRows, ViewVersion,
+    self, OpenedView, RewindPos, RewindRow, RewoundView, ViewOpen, ViewPos, ViewRebuild, ViewRows,
+    ViewVersion,
 };
 use oxrdf::Term;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ enum Source {
         version_at: ViewPos,
         removed_at: usize,
     },
+    /// Shared `ViewVersion` of an ordered view read in the order of an earlier commit.
+    Ordered { rewound: RewoundView, at: RewindPos },
     /// Rebuilt `SELECT` view streamed directly from a child cursor charged to this query.
     Rebuild {
         cursor: Box<QueryCursor>,
@@ -344,7 +347,12 @@ impl View {
                 )?;
                 self.commit_id = viewsvc::commit_id(rewound.commit);
                 self.charge = Some(charge);
-                if !rewound.version.table.is_empty() || !rewound.removed.is_empty() {
+                if rewound.order.is_some() {
+                    self.source = Some(Source::Ordered {
+                        rewound,
+                        at: RewindPos::default(),
+                    });
+                } else if !rewound.version.table.is_empty() || !rewound.removed.is_empty() {
                     self.source = Some(Source::Rewound {
                         rewound,
                         version_at: ViewPos::default(),
@@ -692,6 +700,29 @@ impl View {
                 }
                 Ok(rewound.version.table.read_all(*version_at)
                     && *removed_at >= rewound.removed.len())
+            }
+            Source::Ordered { rewound, at } => {
+                let version = &rewound.version;
+                let order = rewound.order.as_ref().expect("an ordered rewind");
+                while b.table.len < cap {
+                    ctx.check()?;
+                    let Some(row) = order.next(&version.table, at) else {
+                        return Ok(true);
+                    };
+                    let n = match row {
+                        RewindRow::Stored(ids, n) => {
+                            self.fill_ids_from_version(ctx, version, ids)?;
+                            n
+                        }
+                        RewindRow::Restored(terms, n) => {
+                            self.fill_ids_from_terms(ctx, terms);
+                            n
+                        }
+                    };
+                    ctx.check()?;
+                    self.emit_row_copies(ctx, b, cap, n)?;
+                }
+                Ok(order.read_all(&version.table, at))
             }
             Source::Rebuild {
                 cursor,

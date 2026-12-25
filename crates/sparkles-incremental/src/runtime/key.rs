@@ -5,7 +5,7 @@ use super::*;
 
 /// The version of the compiler, part of a checkpoint's fingerprint: a state written
 /// by another compiler is not loaded.
-pub(crate) const COMPILER: &str = "f13-phase2-8";
+pub(crate) const COMPILER: &str = "f13-phase2-9";
 
 /// Whether `access` has protections that depend on the data, with the reason the
 /// whole query is then evaluated again (spec F13 §6.2).
@@ -172,6 +172,10 @@ mod compiler_tests {
         // a GeoSPARQL relation or metric property and `ql:has-predicate` read the whole
         // store, so a view of one evaluates again after any change (item 958)
         ("f13-phase2-8", "33695b11351c501e"),
+        // every ordered SELECT and LIMIT without ORDER BY compile to windows, DISTINCT
+        // under a dropped order column to an operator of its own, and the window's state
+        // has a version and its rows' annotations (items 1294 to 1296)
+        ("f13-phase2-9", "b697cc4cd7dee486"),
     ];
 
     /// The variants of `ops::Op` as the source declares them, without comments or

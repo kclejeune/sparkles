@@ -14,8 +14,11 @@
 //! shrinks to one page drops its index, and one whose index is four times larger than a
 //! fresh one would be builds a smaller index.
 //!
-//! An ordered result has no index, since an entering row moves every row after it. Its
-//! next table is planned by reading the window in order against the current pages and
+//! An ordered result has no index, since an entering row moves every row after it. A
+//! window reports the positions at which rows left and entered, and these tell which
+//! pages recur, so a pass reads the rows of the other pages only. The next table of a
+//! query that is evaluated again as a whole, or of a window that reports no moves, is
+//! planned by reading the rows in order against the current pages and
 //! reusing each page whose rows recur unchanged and in sequence, so a change in the middle
 //! of the window copies the pages around it and shares the pages before and after it.
 //! A page that matches past the next expected page waits for the next row. When that row
@@ -31,6 +34,7 @@
 //! circuit admits the new pages first and a refusal leaves the published version, the
 //! index and the result as they were.
 
+use super::ops::window::Moves;
 use super::zset::{Changes, ZSet};
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -577,6 +581,22 @@ pub(crate) fn ordered_plan_scratch(pages: usize) -> u64 {
 }
 
 impl<'t> OrderedPlanner<'t> {
+    /// A planner that is told which pages recur and looks for none.
+    fn unmatched(old: &'t ViewTable) -> Self {
+        OrderedPlanner {
+            old,
+            first: FxHashMap::default(),
+            same_first: Vec::new(),
+            segs: Vec::with_capacity(2 * old.pages().len() + 1),
+            fresh: 0,
+            cand: None,
+            next_old: 0,
+            pending: None,
+            contest: None,
+            replay: Vec::new(),
+        }
+    }
+
     pub(crate) fn new(old: &'t ViewTable) -> Self {
         let count = old.pages().len();
         let mut first: FxHashMap<u64, usize> =
@@ -851,51 +871,154 @@ impl OrderedPlan {
         (self.segs.capacity() * std::mem::size_of::<OutPage>()) as u64
     }
 
-    /// Make the next table from the window's rows, which `rows` visits in the same order
-    /// as when the plan was made.
+    /// Make the next table from the window's rows. `rows` visits them from a position on
+    /// while its callback returns `true`, and holds the rows the plan was made from.
     pub(crate) fn apply(
         self,
-        rows: impl FnOnce(&mut dyn FnMut(&[Id], i64)),
+        rows: impl Fn(u64, &mut dyn FnMut(&[Id], i64) -> bool),
         mut seal: impl FnMut(ViewPage) -> Arc<ViewPage>,
     ) -> ViewTable {
         let old = &self.old;
         let width = old.width;
         let mut out: Vec<Arc<ViewPage>> = Vec::with_capacity(self.page_count());
-        let mut next = self.segs.iter();
-        let mut skip = 0usize;
-        let mut cur: Option<(ViewPageBuilder, usize)> = None;
-        let mut run = Run::balanced(0);
-        rows(&mut |ids, w| {
-            loop {
-                if skip > 0 {
-                    skip -= 1;
-                    return;
+        let mut pos = 0u64;
+        for (seg, mut run) in self.runs() {
+            if let OutPage::Reuse(j) = seg {
+                out.push(old.pages()[j].clone());
+                pos += old.pages()[j].copies();
+                continue;
+            }
+            let Some(mut left) = run.next() else {
+                continue;
+            };
+            let mut page = ViewPageBuilder::with_capacity(width, left);
+            let mut copies = 0u64;
+            let mut done = false;
+            rows(pos, &mut |ids, w| {
+                page.push(ids, w);
+                copies += w.unsigned_abs();
+                left -= 1;
+                if left > 0 {
+                    return true;
                 }
-                if let Some((page, left)) = cur.as_mut() {
-                    page.push(ids, w);
-                    *left -= 1;
-                    if *left == 0 {
-                        let (page, _) = cur.take().expect("a page in progress");
-                        out.push(seal(page.finish()));
+                out.push(seal(std::mem::take(&mut page).finish()));
+                match run.next() {
+                    Some(n) => {
+                        page = ViewPageBuilder::with_capacity(width, n);
+                        left = n;
+                        true
                     }
-                    return;
-                }
-                if let Some(n) = run.next() {
-                    cur = Some((ViewPageBuilder::with_capacity(width, n), n));
-                    continue;
-                }
-                match next.next() {
-                    Some(&OutPage::Reuse(j)) => {
-                        out.push(old.pages()[j].clone());
-                        skip = old.pages()[j].len();
+                    None => {
+                        done = true;
+                        false
                     }
-                    Some(&OutPage::Fresh(n)) => run = Run::balanced(n),
-                    None => unreachable!("the window holds more rows than its plan"),
+                }
+            });
+            assert!(done, "the window holds fewer rows than its plan");
+            pos += copies;
+        }
+        ViewTable::from_pages(width, out)
+    }
+
+    /// The plan of the table that follows `old` when `moves` lead from its rows to the
+    /// window's, which `rows` visits as in [`apply`](Self::apply). A page recurs when no
+    /// copy left it, none entered between its rows and none joined its first or last
+    /// row, so only the rows of the other pages are read. `None` when the moves and the
+    /// rows do not agree.
+    pub(crate) fn from_moves(
+        old: &Arc<ViewTable>,
+        moves: &Moves,
+        rows: impl Fn(u64, &mut dyn FnMut(&[Id], i64) -> bool),
+    ) -> Option<OrderedPlan> {
+        let width = old.width;
+        // the rows at the positions `from..to`, which start and end with whole rows
+        let count = |from: u64, to: u64| -> Option<usize> {
+            let (mut n, mut at) = (0usize, from);
+            if from < to {
+                rows(from, &mut |_, w| {
+                    n += 1;
+                    at += w.unsigned_abs();
+                    at < to
+                });
+            }
+            (at == to).then_some(n)
+        };
+        let mut plan = OrderedPlanner::unmatched(old);
+        // the runs that end at or before the latest position asked for, and their copies
+        let (mut gone, mut gone_copies) = (0usize, 0u64);
+        let mut removed_before = |at: u64| -> u64 {
+            while let Some((pos, _, n)) = moves.removed.get(gone)
+                && pos + n <= at
+            {
+                gone += 1;
+                gone_copies += n;
+            }
+            let part = moves.removed.get(gone);
+            gone_copies + part.map_or(0, |(pos, ..)| at.saturating_sub(*pos))
+        };
+        // The copies that stay are numbered in order, and a run of added copies stands
+        // before the one whose number is its position less the added copies before it.
+        let (mut came, mut came_copies) = (0usize, 0u64);
+        let (mut start, mut kept, mut done) = (0u64, 0u64, 0u64);
+        for (j, page) in old.pages().iter().enumerate() {
+            let end = start + page.copies();
+            let kept_end = end.checked_sub(removed_before(end))?;
+            let whole = kept_end.checked_sub(kept)? == end - start;
+            start = end;
+            let first = std::mem::replace(&mut kept, kept_end);
+            while let Some((pos, _, n)) = moves.added.get(came)
+                && pos.checked_sub(came_copies)? < first
+            {
+                came += 1;
+                came_copies += n;
+            }
+            if !whole {
+                continue;
+            }
+            let (mut at, mut copies, mut recurs) = (first, came_copies, true);
+            let mut beside = None;
+            let mut entered = moves.added[came..].iter().peekable();
+            while let Some((pos, _, n)) = entered.next() {
+                let gap = pos.checked_sub(copies)?;
+                if gap > kept_end {
+                    break;
+                }
+                copies += n;
+                let next = entered.peek().map(|(pos, ..)| pos.wrapping_sub(copies));
+                let (starts, ends) = (beside != Some(gap), next != Some(gap));
+                beside = Some(gap);
+                // The copies of a row stand together, so of the runs that enter at one
+                // place only the first can join the row before them and only the last
+                // the row after them.
+                let joins = |i: usize| {
+                    let mut same = false;
+                    rows(*pos, &mut |ids, _| {
+                        same = page.row(width, i).0 == ids;
+                        false
+                    });
+                    same
+                };
+                if gap > first && gap < kept_end
+                    || gap == first && ends && joins(0)
+                    || gap == kept_end && starts && joins(page.len() - 1)
+                {
+                    recurs = false;
+                    break;
+                }
+                if gap == first {
+                    at += n;
                 }
             }
-        });
-        debug_assert!(skip == 0 && cur.is_none() && run.next().is_none() && next.next().is_none());
-        ViewTable::from_pages(width, out)
+            if recurs {
+                let at = at + came_copies;
+                plan.fresh += count(done, at)?;
+                plan.take_page(j);
+                done = at + page.copies();
+            }
+        }
+        let added: u64 = moves.added.iter().map(|(_, _, n)| n).sum();
+        plan.fresh += count(done, kept + added)?;
+        Some(plan.finish(old))
     }
 }
 

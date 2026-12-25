@@ -1,7 +1,8 @@
 //! The window's construction, refill and refresh under the pass's work, memory and
 //! control (spec F13 §4.4, review of item 419).
 
-use super::{CANCEL_AFTER, CANCEL_PLACING, CMPS, HeapEntry, RECONCILED, Window};
+use super::super::blocks::Blocks;
+use super::{AnnUndo, CANCEL_AFTER, CANCEL_PLACING, CMPS, HeapEntry, RECONCILED, Window};
 use crate::circuit::{Circuit, DeltaSet};
 use crate::compile::compile;
 use crate::pass::{Pass, Vis};
@@ -260,9 +261,7 @@ fn a_refresh_charges_the_keys_it_computes() {
     upd(&s, &format!("INSERT DATA {{ {} }}", strings(300, 16 << 10)));
     let mut c = circuit(&s, "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 300");
     let w = window(&mut c);
-    for e in &mut w.kept {
-        e.keys.clear();
-    }
+    w.kept.clear_keys();
     w.mark_stale();
     assert!(w.bytes() < 1 << 20, "{} bytes before the keys", w.bytes());
     let r = with_pass(&mut c, &Control::none(), Some(1 << 20), |w, p| w.refresh(p));
@@ -317,15 +316,14 @@ fn keying_the_changes_charges_their_strings() {
 #[test]
 fn a_build_without_a_total_order_keeps_the_heaps_order() {
     use sparkles_core::sparql::sortkey::TopK;
-    const DT: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+    const LIST: &str = "http://w3id.org/awslabs/neptune/SPARQL-CDTs/List";
     let s = Store::in_memory(StoreOptions::default());
-    // dates with and without a timezone, minutes and hours apart, with repeated values
+    // lists with and without a null, with repeated values
     let d: Vec<String> = (0..24u32)
         .map(|i| {
-            let z = if i % 2 == 0 { "Z" } else { "" };
-            let h = 10 + (i * 7) % 5;
-            let m = (i * 13) % 4;
-            format!(":d{i} :v \"2026-01-01T{h:02}:{m:02}:00{z}\"^^<{DT}>")
+            let rest = if i % 2 == 0 { ", null" } else { "" };
+            let (h, m) = (10 + (i * 7) % 5, (i * 13) % 4);
+            format!(":d{i} :v \"[{h}, {m}{rest}]\"^^<{LIST}>")
         })
         .collect();
     upd(&s, &format!("INSERT DATA {{ {} }}", d.join(" . ")));
@@ -401,11 +399,11 @@ fn a_refresh_notices_a_cancellation_during_the_phase() {
 /// new ones, and both are charged.
 #[test]
 fn a_rebuild_charges_the_rows_it_replaces() {
-    const DT: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+    // lists have no total order, so every pass sorts the window again
+    const LIST: &str = "http://w3id.org/awslabs/neptune/SPARQL-CDTs/List";
     let s = Store::in_memory(StoreOptions::default());
     let pad = "x".repeat(80 << 10);
-    let row =
-        |i: u32| format!(":s{i} :d \"2026-01-01T12:{i:02}:00\"^^<{DT}> . :s{i} :t \"{i:03}{pad}\"");
+    let row = |i: u32| format!(":s{i} :d \"[{i}]\"^^<{LIST}> . :s{i} :t \"{i:03}{pad}\"");
     let d: Vec<String> = (0..8).map(row).collect();
     upd(&s, &format!("INSERT DATA {{ {} }}", d.join(" . ")));
     let q = "SELECT ?s WHERE { ?s :d ?d ; :t ?t } ORDER BY ?d ?t LIMIT 10";
@@ -452,8 +450,9 @@ fn a_window_that_holds_a_row_twice_does_not_load() {
     let mut c = circuit(&s, "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 5");
     let snap = c.snap.clone().expect("built");
     let mut w = window(&mut c).clone();
-    let first = w.kept[0].clone();
-    w.kept[1] = first;
+    let mut rows: Vec<_> = w.kept.iter().cloned().collect();
+    rows[1] = rows[0].clone();
+    w.kept = Blocks::of(rows);
     let mut out = Writer::new(&snap, &c.terms);
     w.save(&mut out).expect("save");
     let data = out.finish();
@@ -519,13 +518,12 @@ fn a_short_build_charges_its_fixed_entries() {
     with_pass(&mut c, &Control::none(), None, |w, p| {
         let rows = w.inner_init(p).expect("input");
         assert_eq!(rows.len(), 1000);
-        w.kept = Vec::new();
-        w.held = 0;
+        w.kept = Blocks::default();
         p.max_memory_bytes = Some(16 << 10);
         let r = w.fill(p, rows, false);
         assert!(over_memory(r), "the build passed its budget");
         assert!(
-            w.kept.is_empty() && w.held == 0,
+            w.kept.len() == 0 && w.held() == 0,
             "a failed build installed rows"
         );
     });
@@ -538,10 +536,9 @@ fn an_empty_build_charges_nothing() {
     upd(&s, &format!("INSERT DATA {{ {} }}", ints(0, 10, i64::from)));
     let mut c = circuit(&s, "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 20");
     with_pass(&mut c, &Control::none(), Some(0), |w, p| {
-        w.kept = Vec::new();
-        w.held = 0;
+        w.kept = Blocks::default();
         w.fill(p, Vec::new(), false).expect("an empty build");
-        assert!(w.kept.is_empty());
+        assert_eq!(w.kept.len(), 0);
         assert_eq!(w.total, 0);
     });
 }
@@ -562,7 +559,10 @@ fn placing_notices_a_cancellation_during_the_phase() {
     CANCEL_PLACING.with(|c| *c.borrow_mut() = None);
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
     let w = window(&mut c);
-    assert!(w.kept.is_empty() && w.held == 0, "a failed build kept rows");
+    assert!(
+        w.kept.len() == 0 && w.held() == 0,
+        "a failed build kept rows"
+    );
     assert_eq!(w.total, 10);
 }
 
@@ -582,7 +582,7 @@ fn reconciling_notices_a_cancellation_during_the_phase() {
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
     let w = window(&mut c);
     assert!(
-        w.kept.is_empty() && w.held == 0,
+        w.kept.len() == 0 && w.held() == 0,
         "a failed refill kept rows"
     );
     assert_eq!(w.total, 10);
@@ -651,7 +651,7 @@ fn mixed_datetime_keys_install_in_the_heaps_order() {
     let (got, want) = with_pass(&mut c, &Control::none(), None, |w, p| {
         use oxrdf::Term;
         use std::cmp::Ordering::{Equal, Less};
-        let e = w.kept.clone();
+        let e: Vec<_> = w.kept.iter().cloned().collect();
         assert_eq!(e.len(), 4);
         let by_iri = |iri: &str| {
             e.iter()
@@ -678,13 +678,12 @@ fn mixed_datetime_keys_install_in_the_heaps_order() {
             .into_iter()
             .enumerate()
             .map(|(i, e)| sparkles_core::sparql::sortkey::Entry {
-                keys: e.keys,
+                keys: e.keys.to_vec(),
                 seq: i as u64,
                 payload: (e.row, 1, None),
             })
             .collect();
-        w.kept = Vec::new();
-        w.held = 0;
+        w.kept = Blocks::default();
         w.place(p, sorted).expect("place");
         let got: Vec<_> = w.kept.iter().map(|e| e.row.clone()).collect();
         (got, want)
@@ -766,13 +765,13 @@ fn bounded_prefix_preserves_tied_survivors_and_total() {
         "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 10 OFFSET 5",
     );
     with_pass(&mut c, &Control::none(), None, |w, p| {
-        w.kept.truncate(7);
-        w.held = 7;
+        w.kept.trim(7, |_| {});
         let survivors = w.kept.iter().map(|e| e.serial).collect::<Vec<_>>();
         let rows = w.refill_prefix(p).unwrap().unwrap();
         assert_eq!(rows.len(), 115);
-        w.fill_rows(p, rows, true, true).unwrap();
-        assert_eq!((w.held, w.total), (115, 500));
+        w.fill_rows(p, rows, true, true, &mut AnnUndo::default())
+            .unwrap();
+        assert_eq!((w.held(), w.total), (115, 500));
         assert_eq!(
             w.kept.iter().take(7).map(|e| e.serial).collect::<Vec<_>>(),
             survivors

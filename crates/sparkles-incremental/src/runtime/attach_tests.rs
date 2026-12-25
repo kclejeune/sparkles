@@ -1863,7 +1863,7 @@ fn assert_ordered_eager_fallback_stops_window_scan(
         &store,
         "v",
         ViewDef::table(format!(
-            "SELECT * WHERE {{ VALUES ?n {{ {values} }} }} ORDER BY ?n LIMIT 1 OFFSET 550"
+            "SELECT * WHERE {{ VALUES ?n {{ {values} }} }} ORDER BY ?n LIMIT 550 OFFSET 50"
         )),
     )
     .unwrap();
@@ -1913,21 +1913,6 @@ fn ordered_eager_fallback_stops_window_output_scan_after_cancellation() {
     use crate::ops::window::OUTPUT_SCAN_STEP;
 
     assert_ordered_eager_fallback_stops_window_scan(&OUTPUT_SCAN_STEP, 1);
-}
-
-#[test]
-fn ordered_eager_fallback_stops_window_fill_accounting_after_cancellation() {
-    use crate::ops::window::BYTE_SCAN_STEP;
-
-    assert_ordered_eager_fallback_stops_window_scan(&BYTE_SCAN_STEP, 1);
-}
-
-#[test]
-fn ordered_eager_fallback_stops_window_final_accounting_after_cancellation() {
-    use crate::ops::window::BYTE_SCAN_STEP;
-
-    // The fill accounts for all 600 distinct retained entries before finalization.
-    assert_ordered_eager_fallback_stops_window_scan(&BYTE_SCAN_STEP, 601);
 }
 
 /// `wait_built` enforces its timeout while the registry is held, and both `open_view`

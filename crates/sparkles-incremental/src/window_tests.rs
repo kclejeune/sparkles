@@ -237,7 +237,76 @@ fn negated(m: &BTreeMap<u32, i64>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Each value once, at the place of its first subject.
+fn values_by_first_subject(m: &BTreeMap<u32, i64>) -> Vec<(String, String)> {
+    let mut first: BTreeMap<i64, String> = BTreeMap::new();
+    for (s, v) in m {
+        let s = format!("s{s}");
+        let at = first.entry(*v).or_insert_with(|| s.clone());
+        if s < *at {
+            *at = s;
+        }
+    }
+    let mut v: Vec<(String, String)> = first.into_iter().map(|(v, s)| (s, v.to_string())).collect();
+    v.sort();
+    v
+}
+
+/// Each value once, at the place of its last subject, last first.
+fn values_by_last_subject_desc(m: &BTreeMap<u32, i64>) -> Vec<(String, String)> {
+    let mut last: BTreeMap<i64, String> = BTreeMap::new();
+    for (s, v) in m {
+        let at = last.entry(*v).or_default();
+        *at = format!("s{s}").max(at.clone());
+    }
+    let mut v: Vec<(String, String)> = last.into_iter().map(|(v, s)| (s, v.to_string())).collect();
+    v.sort_by(|a, b| b.cmp(a));
+    v
+}
+
 const CASES: &[Case] = &[
+    Case {
+        q: "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY ?v",
+        offset: 0,
+        limit: usize::MAX,
+        full: by_value_asc,
+    },
+    Case {
+        q: "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY DESC(?v) ?s OFFSET 4",
+        offset: 4,
+        limit: usize::MAX,
+        full: by_value_desc_subject,
+    },
+    Case {
+        q: "SELECT ?v WHERE { ?s :v ?v } ORDER BY ?v",
+        offset: 0,
+        limit: usize::MAX,
+        full: values,
+    },
+    Case {
+        q: "SELECT DISTINCT ?v WHERE { ?s :v ?v } ORDER BY ?s",
+        offset: 0,
+        limit: usize::MAX,
+        full: values_by_first_subject,
+    },
+    Case {
+        q: "SELECT DISTINCT ?v WHERE { ?s :v ?v } ORDER BY ?s LIMIT 3 OFFSET 1",
+        offset: 1,
+        limit: 3,
+        full: values_by_first_subject,
+    },
+    Case {
+        q: "SELECT DISTINCT ?v WHERE { ?s :v ?v } ORDER BY DESC(?s) LIMIT 2",
+        offset: 0,
+        limit: 2,
+        full: values_by_last_subject_desc,
+    },
+    Case {
+        q: "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY ?v LIMIT 6 OFFSET 20",
+        offset: 20,
+        limit: 6,
+        full: by_value_asc,
+    },
     Case {
         q: "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY ?v LIMIT 5",
         offset: 0,
@@ -500,6 +569,11 @@ fn windows_and_their_fallbacks_compile() {
         "SELECT ?s WHERE { ?s :v ?v } ORDER BY (?v * 2) LIMIT 3 OFFSET 2",
         "SELECT DISTINCT ?v WHERE { ?s :v ?v } ORDER BY ?v LIMIT 3",
         "SELECT ?s WHERE { GRAPH :g { ?s :v ?v } } ORDER BY ?v LIMIT 3",
+        "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v",
+        "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v OFFSET 3",
+        // the order of DISTINCT rows by a variable they do not hold
+        "SELECT DISTINCT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 3",
+        "SELECT DISTINCT ?s WHERE { ?s :v ?v } ORDER BY ?v",
     ] {
         let k = c(q);
         assert!(!k.root.has_recompute(), "{q}: {:#?}", k.root.plan(&k.vars));
@@ -509,15 +583,19 @@ fn windows_and_their_fallbacks_compile() {
         );
     }
     for q in [
-        // the order of DISTINCT rows by a variable they do not hold
-        "SELECT DISTINCT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 3",
-        "SELECT ?s WHERE { ?s :v ?v } LIMIT 3",
-        "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v OFFSET 3",
         "SELECT ?s WHERE { ?s :v ?v } ORDER BY DESC(EXISTS { ?s :q ?y }) LIMIT 1",
         "SELECT ?g ?s WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 3 } } }",
     ] {
         assert!(c(q).root.has_recompute(), "{q}");
     }
+    // LIMIT without ORDER BY chooses rows and gives them no positions
+    let k = c("SELECT ?s WHERE { ?s :v ?v } LIMIT 3");
+    assert!(!k.root.has_recompute());
+    assert!(
+        k.root
+            .result_window()
+            .is_some_and(|(w, _)| w.by_terms && !w.positions)
+    );
     let k =
         c("SELECT ?s ?x WHERE { { SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 3 } ?s :w ?x }");
     assert!(!k.root.has_recompute());
@@ -657,10 +735,10 @@ fn a_hidden_key_never_meets_a_query_variable() {
     assert_eq!(window(&c), ["2"]);
 }
 
-/// Review of item 419: a refill whose evaluation changes a kept row's key drops the
-/// stale row and places the new one in order.
+/// Review of item 419: a refill gives a kept row the key that the maintained input has,
+/// whatever a new evaluation of the input would sample.
 #[test]
-fn a_refill_reorders_rows_its_input_changed() {
+fn a_refill_keeps_the_sample_its_input_maintains() {
     let s = Store::in_memory(StoreOptions::default());
     let mut data = vec![format!(":g0 :w \"300\"^^<{INT}>")];
     data.extend((1..=102).map(|i| format!(":g{i} :w \"{}\"^^<{INT}>", 100 + i)));
@@ -668,7 +746,7 @@ fn a_refill_reorders_rows_its_input_changed() {
     let q = "SELECT ?g ?x WHERE { { SELECT ?g (SAMPLE(?v) AS ?x) WHERE { ?g :w ?v } GROUP BY ?g } } ORDER BY DESC(?x) LIMIT 2";
     let mut c = circuit(&s, q);
     assert_eq!(window(&c), ["g0 300", "g102 202"]);
-    // the maintained sample of g0 stays 300, and an evaluation takes the smallest, 1
+    // the maintained sample of g0 stays 300, and a refill reads the maintained groups
     upd(&s, &format!("INSERT DATA {{ :g0 :w \"1\"^^<{INT}> }}"));
     step(&s, &mut c);
     assert_eq!(window(&c), ["g0 300", "g102 202"]);
@@ -678,7 +756,7 @@ fn a_refill_reorders_rows_its_input_changed() {
     upd(&s, &format!("DELETE DATA {{ {} }}", d.join(" . ")));
     step(&s, &mut c);
     assert_eq!(window_op(&c).refills, 1);
-    assert_eq!(window(&c), ["g1 101", "g0 1"]);
+    assert_eq!(window(&c), ["g0 300", "g1 101"]);
 }
 
 /// Review of item 419: a LIMIT or OFFSET beyond the 64-bit signed range neither wraps
@@ -701,7 +779,7 @@ fn huge_limits_and_offsets_do_not_wrap() {
 }
 
 /// A window under a provenance setting refills like one without, and each of its rows
-/// reports its copies as derivations whose atoms are not known.
+/// has the witnesses of its input row.
 #[test]
 fn a_window_with_provenance_refills() {
     use super::prov::Provenance;
@@ -722,21 +800,20 @@ fn a_window_with_provenance_refills() {
     for (r, w) in c.result.iter() {
         let a = c.annotation(r).expect("an annotation");
         assert_eq!(a.count, w);
-        assert!(a.truncated, "a window's derivations are not known");
+        assert!(!a.truncated, "a window's derivations are known");
+        assert_eq!(a.witnesses.len(), 1);
     }
 }
 
-/// Dates with and without a timezone have no total order, so a window that holds them
-/// rebuilds its rows from its input at each pass, keeps the right number of rows and
-/// takes them from the input.
+/// Composite lists have no total order, so a window that holds them rebuilds its rows at
+/// each pass, keeps the right number of rows and takes them from the input.
 #[test]
 fn a_window_over_keys_without_a_total_order_rebuilds() {
-    const DT: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+    const LIST: &str = "http://w3id.org/awslabs/neptune/SPARQL-CDTs/List";
     let s = Store::in_memory(StoreOptions::default());
-    let date = |i: u32, tz: bool| {
-        let z = if tz { "Z" } else { "" };
-        // minutes apart, so a date without a timezone is indeterminate against one with
-        format!(":d{i} :v \"2026-01-01T12:{i:02}:00{z}\"^^<{DT}>")
+    let date = |i: u32, two: bool| {
+        let rest = if two { ", null" } else { "" };
+        format!(":d{i} :v \"[{i}{rest}]\"^^<{LIST}>")
     };
     let data: Vec<String> = (0..20).map(|i| date(i, i % 2 == 0)).collect();
     upd(&s, &format!("INSERT DATA {{ {} }}", data.join(" . ")));
@@ -908,4 +985,304 @@ fn refill_keeps_partial_copies_across_offset_and_later_deletions() {
         window(&c),
         ["1", "1", "1", "1", "2", "2", "2", "2", "2", "2"]
     );
+}
+
+/// `LIMIT` without `ORDER BY` reports the first rows in the order of their terms'
+/// N-Triples forms after any history, and gives them no positions.
+#[test]
+fn a_limit_without_an_order_follows_the_data_alone() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let s = Store::in_memory(StoreOptions::default());
+    let mut model: BTreeMap<u32, i64> = BTreeMap::new();
+    let cases = [(5usize, 0usize), (3, 4), (0, 0), (200, 1)];
+    let mut cs: Vec<Circuit> = cases
+        .iter()
+        .map(|(k, m)| {
+            circuit(
+                &s,
+                &format!("SELECT ?s ?v WHERE {{ ?s :v ?v }} LIMIT {k} OFFSET {m}"),
+            )
+        })
+        .collect();
+    for n in 0..150 {
+        let i = rng.random_range(0..160u32);
+        let del = model.remove(&i).map(|v| triple(i, v)).unwrap_or_default();
+        let mut ins = String::new();
+        if n < 40 || rng.random_bool(0.5) {
+            for j in 0..if n < 10 { 20 } else { 1 } {
+                let i = (i + j) % 160;
+                if let std::collections::btree_map::Entry::Vacant(e) = model.entry(i) {
+                    let v = e.insert(rng.random_range(0..9));
+                    ins.push_str(&triple(i, *v));
+                    ins.push_str(" . ");
+                }
+            }
+        }
+        upd(
+            &s,
+            &format!("DELETE DATA {{ {del} }} ; INSERT DATA {{ {ins} }}"),
+        );
+        let mut all: Vec<(String, String)> = model
+            .iter()
+            .map(|(s, v)| (format!("<http://ex/s{s}>"), format!("s{s} {v}")))
+            .collect();
+        all.sort();
+        for ((k, m), c) in cases.iter().zip(&mut cs) {
+            step(&s, c);
+            assert!(c.ordered_rows().is_none() && c.moves().is_none());
+            let mut got: Vec<String> = c
+                .rows()
+                .into_iter()
+                .map(|(r, w)| {
+                    assert_eq!(w, 1);
+                    r.iter().map(canon).collect::<Vec<_>>().join(" ")
+                })
+                .collect();
+            got.sort();
+            let mut want: Vec<String> = all
+                .iter()
+                .skip(*m)
+                .take(*k)
+                .map(|(_, r)| r.clone())
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "LIMIT {k} OFFSET {m} step {n}");
+        }
+    }
+}
+
+/// The annotations of a window's rows are those of a build from the same data, through
+/// refills, copies beyond the window's edges and changes of a derivation that leave the
+/// row's copies.
+#[test]
+fn a_windows_annotations_follow_its_input() {
+    use super::prov::Provenance;
+    let queries = [
+        "SELECT ?s ?v WHERE { ?s :v ?v . ?s :tag ?t } ORDER BY ?v ?s LIMIT 6 OFFSET 3",
+        "SELECT ?s ?v WHERE { ?s :v ?v . ?s :tag ?t } ORDER BY DESC(?v) ?s",
+        "SELECT ?s ?v WHERE { ?s :v ?v . ?s :tag ?t } LIMIT 5",
+        "SELECT DISTINCT ?v WHERE { ?s :v ?v . ?s :tag ?t } ORDER BY ?s ?v LIMIT 3",
+    ];
+    let make = |s: &Store, q: &str, mode: Provenance| {
+        let parsed = sparql::parse_query(&format!("{PREFIX}{q}"), None, &[]).expect("parse");
+        let mut c = Circuit::new(compile(&parsed, None).expect("compile"), None);
+        c.set_provenance(mode).expect("provenance");
+        c.build(s.snapshot(), &Control::none()).expect("build");
+        c
+    };
+    let annotated = |c: &Circuit| {
+        let mut out: Vec<_> = c
+            .result
+            .iter()
+            .map(|(r, w)| {
+                let terms = c.decode_rows(&[(r.clone(), w)]).remove(0).0;
+                let a = c.annotation(r).expect("an annotation");
+                (
+                    terms.iter().map(canon).collect::<Vec<_>>().join(" "),
+                    w,
+                    a.count,
+                    a.truncated,
+                    a.witnesses,
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    for mode in [
+        Provenance::Count,
+        Provenance::Lineage,
+        Provenance::Why { max_witnesses: 64 },
+    ] {
+        let mut rng = StdRng::seed_from_u64(11);
+        let s = Store::in_memory(StoreOptions::default());
+        let tag = |i: u32, t: u32| format!(":s{i} :tag :t{t}");
+        let mut held: std::collections::BTreeSet<String> = Default::default();
+        for i in 0..150u32 {
+            held.insert(triple(i, (i % 30) as i64));
+            for t in 0..1 + i % 3 {
+                held.insert(tag(i, t));
+            }
+        }
+        let all: Vec<String> = held.iter().cloned().collect();
+        upd(&s, &format!("INSERT DATA {{ {} }}", all.join(" . ")));
+        let mut cs: Vec<Circuit> = queries.iter().map(|q| make(&s, q, mode)).collect();
+        for n in 0..60 {
+            let (mut del, mut ins) = (Vec::new(), Vec::new());
+            if n % 15 == 14 {
+                // the front of every window, so that the reserves run out
+                del.extend(held.iter().filter(|t| t.contains(" :v ")).take(70).cloned());
+            } else {
+                for _ in 0..3 {
+                    let i = rng.random_range(0..150u32);
+                    let t = if rng.random_bool(0.5) {
+                        tag(i, rng.random_range(0..3))
+                    } else {
+                        triple(i, rng.random_range(0..30))
+                    };
+                    if del.contains(&t) || ins.contains(&t) {
+                        continue;
+                    }
+                    if held.contains(&t) {
+                        del.push(t);
+                    } else {
+                        ins.push(t);
+                    }
+                }
+            }
+            for t in &del {
+                held.remove(t);
+            }
+            held.extend(ins.iter().cloned());
+            upd(
+                &s,
+                &format!(
+                    "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
+                    del.join(" . "),
+                    ins.join(" . ")
+                ),
+            );
+            for (q, c) in queries.iter().zip(&mut cs) {
+                if n % 13 == 12 {
+                    let snap = c.snap.clone().expect("built");
+                    let body = c.encode(&snap).expect("encode");
+                    c.decode(&body, &snap).expect("decode");
+                }
+                step(&s, c);
+                let fresh = make(&s, q, mode);
+                assert_eq!(annotated(c), annotated(&fresh), "{q} {mode:?} step {n}");
+            }
+        }
+    }
+}
+
+/// A pass over a window with a large offset reads the rows near its edges and the
+/// changed rows, and the offset's rows stay unread.
+#[test]
+fn a_large_offset_reads_the_windows_edges() {
+    let s = Store::in_memory(StoreOptions::default());
+    let data: Vec<String> = (0..20_000).map(|i| triple(i, i as i64)).collect();
+    upd(&s, &format!("INSERT DATA {{ {} }}", data.join(" . ")));
+    let mut c = circuit(
+        &s,
+        "SELECT ?s WHERE { ?s :v ?v } ORDER BY ?v LIMIT 10 OFFSET 15000",
+    );
+    let mut client = window(&c);
+    assert_eq!(client[0], "s15000");
+    let steps = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let seen = steps.clone();
+    super::ops::window::OUTPUT_SCAN_STEP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || seen.set(seen.get() + 1)));
+    });
+    for (i, u) in [
+        format!("DELETE DATA {{ {} }}", triple(3, 3)),
+        format!("INSERT DATA {{ {} }}", triple(30_000, 40)),
+        format!("DELETE DATA {{ {} }}", triple(15_004, 15_004)),
+        format!("INSERT DATA {{ {} }}", triple(30_001, 19_999)),
+    ]
+    .iter()
+    .enumerate()
+    {
+        upd(&s, u);
+        step(&s, &mut c);
+        apply_moves(&mut client, &c);
+        assert_eq!(client, window(&c), "update {i}");
+    }
+    super::ops::window::OUTPUT_SCAN_STEP.with(|h| *h.borrow_mut() = None);
+    assert!(steps.get() < 400, "{} entries read", steps.get());
+}
+
+/// A whole-query re-evaluation of an ordered query keeps the answer's order and reports
+/// the moves between two answers.
+#[test]
+fn a_reevaluated_order_reports_its_moves() {
+    let s = Store::in_memory(StoreOptions::default());
+    let data: Vec<String> = (0..30).map(|i| triple(i, (i as i64 * 7) % 11)).collect();
+    upd(&s, &format!("INSERT DATA {{ {} }}", data.join(" . ")));
+    let q =
+        "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY DESC(EXISTS { ?s :q ?y }) ?v ?s LIMIT 8 OFFSET 1";
+    let mut c = circuit(&s, q);
+    assert!(c.root.has_recompute());
+    let mut client = window(&c);
+    assert_eq!(client.len(), 8);
+    for i in 0..40u32 {
+        upd(
+            &s,
+            &match i % 4 {
+                0 => format!("INSERT DATA {{ :s{} :q 1 }}", i % 30),
+                1 => format!("DELETE DATA {{ {} }}", triple(i, (i as i64 * 7) % 11)),
+                2 => format!("INSERT DATA {{ {} }}", triple(100 + i, 2)),
+                _ => format!("DELETE DATA {{ :s{} :q 1 }}", (i - 3) % 30),
+            },
+        );
+        if i == 20 {
+            let snap = c.snap.clone().expect("built");
+            let body = c.encode(&snap).expect("encode");
+            c.decode(&body, &snap).expect("decode");
+        }
+        step(&s, &mut c);
+        apply_moves(&mut client, &c);
+        assert_eq!(client, window(&c), "update {i}");
+        let r = sparql::query(
+            s.snapshot(),
+            &format!("{PREFIX}{q}"),
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let want: Vec<String> = r
+            .test_application_rows()
+            .iter()
+            .map(|r| r.iter().map(canon).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(client, want, "update {i}");
+    }
+}
+
+/// An evaluation from scratch reports the moves from the rows before it, with local
+/// terms, across a generation switch and for a whole-query re-evaluation alike.
+#[test]
+fn an_evaluation_from_scratch_reports_its_moves() {
+    for q in [
+        "SELECT ?s ?v WHERE { ?s :v ?v } ORDER BY ?v ?s LIMIT 8 OFFSET 1",
+        "SELECT (CONCAT(\"made \", STR(?v)) AS ?t) WHERE { ?s :v ?v } ORDER BY ?v",
+        "SELECT ?s WHERE { ?s :v ?v } ORDER BY DESC(EXISTS { ?s :q ?y }) ?v ?s LIMIT 9",
+    ] {
+        let s = Store::in_memory(StoreOptions::default());
+        let data: Vec<String> = (0..30).map(|i| triple(i, (i as i64 * 7) % 11)).collect();
+        upd(&s, &format!("INSERT DATA {{ {} }}", data.join(" . ")));
+        let mut c = circuit(&s, q);
+        let mut client = window(&c);
+        for i in 0..12u32 {
+            upd(
+                &s,
+                &format!(
+                    "DELETE DATA {{ {} }} ; INSERT DATA {{ {} . {} }}",
+                    triple(i, (i as i64 * 7) % 11),
+                    triple(50 + i, i as i64),
+                    triple(i, 20 - i as i64)
+                ),
+            );
+            if i == 6 {
+                s.compact().expect("compact");
+            }
+            let order = c.order_id();
+            if i % 3 == 2 {
+                // a pass between two evaluations
+                step(&s, &mut c);
+            } else {
+                let mut d = DeltaSet::read(&s, c.applied, &Control::none());
+                d.complete = false;
+                let a = c.advance(&d, &Control::none()).expect("advance");
+                assert!(matches!(a, Advance::Reset(_)));
+            }
+            assert_eq!(c.order_id(), order, "{q}: the order keeps its name");
+            apply_moves(&mut client, &c);
+            assert_eq!(client, window(&c), "{q} step {i}");
+        }
+        c.build(s.snapshot(), &Control::none()).expect("build");
+        assert!(c.moves().is_none(), "a build has no rows before it");
+    }
 }

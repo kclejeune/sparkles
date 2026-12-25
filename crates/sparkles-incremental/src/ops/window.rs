@@ -1,35 +1,56 @@
-//! An ordered window: `ORDER BY` with `LIMIT k OFFSET m` (spec F13 §4.4).
+//! An ordered window: `ORDER BY` with `LIMIT k OFFSET m`, either of which may be absent,
+//! and `LIMIT` without `ORDER BY` (spec F13 §4.4).
 //!
 //! The operator keeps the best `k + m + r` rows of its input in order, where `r`, the
 //! reserve, is `max(k, 100)` rows, and emits the change of the rows at positions
-//! `m..m + k`. Every row it does not keep orders at or after every row it keeps, and it
-//! may keep only some copies of a row. A row enters the kept rows when it orders no later
-//! than the last of them, or when they hold the whole input. A change that removes a row
-//! from the window promotes the next kept row. When the kept rows fall below `k + m` while
-//! the input holds more, the input is evaluated again by its own operators and the best
-//! rows refill the reserve, so a run of deletions costs one evaluation per `r` of them.
+//! `m..m + k`. Without a `LIMIT` it keeps every row. Every row it does not keep orders at
+//! or after every row it keeps, and it may keep only some copies of a row. A row enters
+//! the kept rows when it orders no later than the last of them, or when they hold the
+//! whole input. A change that removes a row from the window promotes the next kept row.
+//! When the kept rows fall below `k + m` while the input holds more, the best rows of the
+//! input refill the reserve, so a run of deletions costs one refill per `r` of them. The
+//! input's rows then come from the state of an operator that holds them all, from the
+//! query engine's bounded top-k where its evaluation gives the circuit's ids, or from the
+//! input's own operators.
+//!
+//! The kept rows stand in blocks that count their copies ([`Blocks`]), so a pass that
+//! changes a few rows reads those rows and the window's two edges, wherever the window
+//! starts and however many rows it keeps.
 //!
 //! Rows the order does not tell apart keep the order in which they entered the kept rows,
 //! which a checkpoint and a generation switch keep, since the rows are saved in order and
-//! the order depends on the terms and not on their ids. Keys whose order is not total,
-//! such as dates with and without a timezone or NaN, make the operator rebuild its rows
-//! from its input at each pass that changes it, since a sorted vector needs a total order.
+//! the order depends on the terms and not on their ids. Keys that `ORDER BY` does not
+//! order totally, which are composite literals and triple terms, make the operator
+//! rebuild its rows at each pass that changes its input, since a sorted list needs a
+//! total order.
+//!
+//! `LIMIT` without `ORDER BY` leaves the choice of rows to the implementation. The window
+//! then orders the rows by the N-Triples forms of their terms, column by column, so a
+//! view reports the same rows after any history that leads to the same data. That order
+//! is not the result's, and the window reports no positions.
 //!
 //! The operator at the root of a SELECT also reports the rows that enter and leave the
 //! window with their positions ([`Moves`]). Each kept row has a serial, and its copies are
 //! numbered, so a copy that stays in the window is recognised however far it moves. The
 //! rows that stay keep their relative order.
+//!
+//! With provenance, a row of the window carries the annotation of its input row, which
+//! counts every copy's derivations, whether or not the window holds all the copies.
 
 use super::super::pass::Pass;
 use super::super::persist::{Reader, Writer};
-use super::super::prov::{AChanges, Ann};
+use super::super::prov::{self, AChanges, Ann, AnnMap};
 use super::super::zset::{Changes, Row, consolidate, row_bytes};
 use super::Node;
-use rustc_hash::FxHashMap;
+use super::blocks::{At, Blocks, Entry};
+use super::moves;
+use rustc_hash::{FxHashMap, FxHashSet};
+use spargebra::algebra::GraphPattern;
 use sparkles_core::error::Result;
 use sparkles_core::sparql::sortkey::{SortKey, TopK, cmp_keys};
+use sparkles_core::sparql::value::Value;
 use std::cmp::Ordering;
-use std::convert::Infallible;
+use std::sync::Arc;
 
 /// The least reserve of a window, in rows.
 pub const MIN_RESERVE: usize = 100;
@@ -56,7 +77,6 @@ thread_local! {
     pub(crate) static CANCEL_PLACING: Hook =
         const { std::cell::RefCell::new(None) };
     pub(crate) static OUTPUT_SCAN_STEP: ScanHook = const { std::cell::RefCell::new(None) };
-    pub(crate) static BYTE_SCAN_STEP: ScanHook = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -106,15 +126,6 @@ impl Moves {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Entry {
-    row: Row,
-    /// the copies kept, at least 1
-    w: i64,
-    keys: Vec<SortKey>,
-    serial: u64,
-}
-
 /// The copies `lo..hi` of the entry `serial` stand at the window positions from `pos`.
 #[derive(Clone, Debug)]
 struct Segment {
@@ -123,21 +134,53 @@ struct Segment {
     hi: i64,
     pos: u64,
     row: Row,
+    /// the window holds all the kept copies of the entry
+    whole: bool,
+}
+
+/// A changed input row with the keys it orders by.
+type Keyed = (Row, i64, Arc<[SortKey]>);
+
+/// What a pass records of the window before it changes the kept rows.
+enum Before {
+    /// every segment of the window
+    All(Vec<Segment>),
+    /// the segments near the edges and those of the changed rows. The pass changes at
+    /// most `reach` copies, so any other row of the window keeps its copies there.
+    Near {
+        reach: u64,
+        segments: Vec<Segment>,
+        /// the entries whose copies the pass changes
+        touched: FxHashSet<u64>,
+    },
+    /// the window's rows, for a pass that makes every entry again
+    Rows(Vec<(Row, u64)>),
+}
+
+/// The annotations that a pass changed, as they were, and the input rows it changed.
+#[derive(Default)]
+struct AnnUndo {
+    before: FxHashMap<Row, Option<Ann>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Window {
     pub inner: Node,
-    /// the key columns of the input, with `true` for ascending
+    /// the key columns of the input, with `true` for ascending. Without `ORDER BY` they
+    /// are every column.
     pub keys: Vec<(usize, bool)>,
+    /// `usize::MAX` without a `LIMIT`
     pub limit: usize,
     pub offset: usize,
     /// whether the pass records [`Moves`] (the window of a SELECT's result)
     pub positions: bool,
+    /// the keys compare the terms' N-Triples forms, for `LIMIT` without `ORDER BY`
+    pub by_terms: bool,
+    /// the input as algebra, when the query engine's evaluation of it gives the ids of
+    /// the input's operators
+    pub source: Option<GraphPattern>,
     asc: Vec<bool>,
-    kept: Vec<Entry>,
-    /// the copies `kept` holds
-    held: i64,
+    kept: Blocks,
     /// the input's total weight
     total: i64,
     /// the keys are not computed (after a load)
@@ -148,10 +191,13 @@ pub struct Window {
     /// Existing checkpoints only describe the prefix.
     prefix_ready: bool,
     serial: u64,
+    /// the circuit's annotations
+    pub prov: prov::Provenance,
+    /// the kept rows' annotations, when the circuit keeps them
+    anns: AnnMap,
     /// the moves of the latest pass, when `positions` is set
     pub moves: Option<Moves>,
-    /// the evaluations of the input that refilled the reserve, since the operator was
-    /// made
+    /// the refills of the reserve, since the operator was made
     pub refills: u64,
 }
 
@@ -164,16 +210,29 @@ impl Window {
             limit,
             offset,
             positions: false,
+            by_terms: false,
+            source: None,
             asc,
-            kept: Vec::new(),
-            held: 0,
+            kept: Blocks::default(),
             total: 0,
             stale: false,
             partial: false,
             prefix_ready: false,
             serial: 0,
+            prov: prov::Provenance::None,
+            anns: AnnMap::default(),
             moves: None,
             refills: 0,
+        }
+    }
+
+    /// The window of `LIMIT` without `ORDER BY`, over the N-Triples forms of every column
+    /// of the input, which `columns` lists in the order in which they are compared.
+    pub fn by_terms(inner: Node, columns: &[usize], limit: usize, offset: usize) -> Window {
+        let keys = columns.iter().map(|&c| (c, true)).collect();
+        Window {
+            by_terms: true,
+            ..Window::new(inner, keys, limit, offset)
         }
     }
 
@@ -186,6 +245,12 @@ impl Window {
         i64::try_from(n).unwrap_or(i64::MAX)
     }
 
+    /// The first position of the window and the first after it.
+    fn range(&self) -> (i64, i64) {
+        let big = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        (big(self.offset), self.need())
+    }
+
     fn need(&self) -> i64 {
         i64::try_from(self.limit.saturating_add(self.offset)).unwrap_or(i64::MAX)
     }
@@ -195,7 +260,14 @@ impl Window {
         count_down(&CANCEL_AFTER);
         self.keys
             .iter()
-            .map(|&(c, _)| SortKey::new(p.value(r[c])))
+            .map(|&(c, _)| {
+                if self.by_terms {
+                    let term = p.terms.term(&p.new, r[c]);
+                    SortKey::new(term.map(|t| Value::Str(t.to_string().into())))
+                } else {
+                    SortKey::new(p.value(r[c]))
+                }
+            })
             .collect()
     }
 
@@ -220,51 +292,35 @@ impl Window {
         p.check_control()?;
         let base_state = self.bytes();
         let mut used = base_state;
-        let len = self.kept.len();
-        for i in 0..len {
-            if let Err(e) = p.tick() {
-                for e in &mut self.kept[..i] {
-                    e.keys = Vec::new();
-                }
-                p.clear_window_scratch();
-                return Err(e);
-            }
-            let k = self.key_of(p, &self.kept[i].row);
-            // `bytes` counts each row's `SortKey` slots already, and populating `e.keys`
-            // in place allocates no outer vector, so only key heap payloads are new.
+        let mut partial = false;
+        let mut kept = std::mem::take(&mut self.kept);
+        let keyed = kept.set_keys(|e| {
+            p.tick()?;
+            let k = self.key_of(p, &e.row);
+            partial |= !total_keys(&k);
+            // `bytes` counts each row's `SortKey` slots already, so only the strings are
+            // new.
             used = used.saturating_add(k.iter().map(SortKey::payload_bytes).sum::<u64>());
-            if let Err(e) = charge(p, used, base_state) {
-                drop(k);
-                for e in &mut self.kept[..i] {
-                    e.keys = Vec::new();
-                }
-                p.clear_window_scratch();
-                return Err(e);
-            }
-            self.kept[i].keys = k;
-        }
-        if let Err(e) = p.check_control() {
-            for e in &mut self.kept {
-                e.keys = Vec::new();
-            }
+            charge(p, used, base_state)?;
+            Ok(k.into())
+        });
+        self.kept = kept;
+        if let Err(e) = keyed.and_then(|()| p.check_control()) {
+            self.kept.clear_keys();
             p.clear_window_scratch();
             return Err(e);
         }
         p.commit_window_state(self.bytes(), base_state)?;
-        self.partial = self
-            .kept
-            .iter()
-            .any(|e| e.keys.iter().any(|k| !k.totally_ordered()));
+        self.partial = partial;
         self.stale = false;
         Ok(())
     }
 
     /// The changes with their rows' keys.
-    #[allow(clippy::type_complexity)]
-    fn keyed(&self, p: &mut Pass, c: Changes) -> Result<Vec<(Row, i64, Vec<SortKey>)>> {
+    fn keyed(&self, p: &mut Pass, c: Changes) -> Result<Vec<Keyed>> {
         p.check_control()?;
         let width = self.inner.schema.len();
-        let slot = std::mem::size_of::<(Row, i64, Vec<SortKey>)>() as u64;
+        let slot = std::mem::size_of::<Keyed>() as u64;
         let base_state = self.bytes();
         let mut used = base_state.saturating_add((c.len() as u64).saturating_mul(slot));
         charge(p, used, base_state)?;
@@ -274,63 +330,106 @@ impl Window {
             let k = self.key_of(p, &r);
             used = used.saturating_add(heap_bytes(&k, width));
             charge(p, used, base_state)?;
-            out.push((r, w, k));
+            out.push((r, w, k.into()));
         }
         p.check_control()?;
         Ok(out)
     }
 
-    /// The index of `row`, whose keys are `keys`, among the kept rows.
-    fn find(&self, row: &[sparkles_core::id::Id], keys: &[SortKey]) -> Option<usize> {
+    /// The place of `row`, whose keys are `keys`, among the kept rows.
+    fn find(&self, row: &[sparkles_core::id::Id], keys: &[SortKey]) -> Option<At> {
         let lo = self
             .kept
-            .partition_point(|e| self.cmp(&e.keys, keys) == Ordering::Less);
-        self.kept[lo..]
-            .iter()
-            .take_while(|e| self.cmp(&e.keys, keys) == Ordering::Equal)
-            .position(|e| *e.row == *row)
-            .map(|i| lo + i)
+            .partition(|e| self.cmp(&e.keys, keys) == Ordering::Less);
+        let (at, e) = self
+            .kept
+            .from(lo)
+            .take(1)
+            .find(|(_, e)| *e.row == *row)
+            .or_else(|| {
+                let hi = self
+                    .kept
+                    .partition(|e| self.cmp(&e.keys, keys) != Ordering::Greater);
+                self.kept
+                    .from(lo)
+                    .take_while(|(at, _)| *at < hi)
+                    .find(|(_, e)| *e.row == *row)
+            })?;
+        (self.cmp(&e.keys, keys) == Ordering::Equal).then_some(at)
     }
 
     /// The window as segments of the kept rows.
     fn segments(&self) -> Vec<Segment> {
-        self.segment_slices()
-            .map(|(e, lo, hi, pos)| Segment {
-                serial: e.serial,
-                lo,
-                hi,
-                pos,
-                row: e.row.clone(),
-            })
-            .collect()
+        let (start, _) = self.range();
+        self.segments_from(start).collect()
     }
 
-    fn segment_slices(&self) -> impl Iterator<Item = (&Entry, i64, i64, u64)> {
-        self.scan_segments().flatten()
-    }
-
-    fn scan_segments(&self) -> impl Iterator<Item = Option<(&Entry, i64, i64, u64)>> {
-        let big = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        let start = big(self.offset);
-        let end = start.saturating_add(big(self.limit));
-        self.kept.iter().scan(0i64, move |at, e| {
-            if *at >= end {
-                return None;
-            }
-            #[cfg(test)]
-            scan_step(&OUTPUT_SCAN_STEP);
-            let lo = (*at).max(start);
-            let hi = (*at + e.w).min(end);
-            let slice = (lo < hi).then(|| (e, lo - *at, hi - *at, (lo - start) as u64));
-            *at += e.w;
-            Some(slice)
+    /// The segments of the entries from the one that holds the copy at `rank`.
+    fn segments_from(&self, rank: i64) -> impl Iterator<Item = Segment> {
+        self.slices_from(rank).map(|(e, lo, hi, pos)| Segment {
+            serial: e.serial,
+            lo,
+            hi,
+            pos,
+            row: e.row.clone(),
+            whole: hi - lo == e.w,
         })
     }
 
-    /// The slots of the kept rows' vector, for tests of its memory.
+    fn slices_from(&self, rank: i64) -> impl Iterator<Item = (&Entry, i64, i64, u64)> {
+        let (start, end) = self.range();
+        self.kept
+            .iter_from_rank(rank.max(start))
+            .take_while(move |(at, _)| *at < end)
+            .map(move |(at, e)| {
+                #[cfg(test)]
+                scan_step(&OUTPUT_SCAN_STEP);
+                let lo = at.max(start);
+                let hi = (at + e.w).min(end);
+                (e, lo - at, hi - at, (lo - start) as u64)
+            })
+    }
+
+    fn segment_slices(&self) -> impl Iterator<Item = (&Entry, i64, i64, u64)> {
+        self.slices_from(self.range().0)
+    }
+
+    /// The segment of the entry at `at`, when the window holds a copy of it.
+    fn segment_at(&self, starts: &[i64], at: At) -> Option<Segment> {
+        let (start, end) = self.range();
+        let e = self.kept.get(at);
+        let rank = self.kept.rank(starts, at);
+        let lo = rank.max(start);
+        let hi = (rank + e.w).min(end);
+        (lo < hi).then(|| Segment {
+            serial: e.serial,
+            lo: lo - rank,
+            hi: hi - rank,
+            pos: (lo - start) as u64,
+            row: e.row.clone(),
+            whole: hi - lo == e.w,
+        })
+    }
+
+    /// The copies of the entry of `row` in the window.
+    fn visible(&self, starts: &[i64], row: &[sparkles_core::id::Id], keys: &[SortKey]) -> i64 {
+        self.find(row, keys).map_or(0, |at| {
+            let (start, end) = self.range();
+            let rank = self.kept.rank(starts, at);
+            ((rank + self.kept.get(at).w).min(end) - rank.max(start)).max(0)
+        })
+    }
+
+    /// The slots of the kept rows' blocks, for tests of its memory.
     #[cfg(test)]
     pub fn slots(&self) -> usize {
-        self.kept.capacity()
+        self.kept.slots()
+    }
+
+    /// The kept copies.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> i64 {
+        self.kept.held()
     }
 
     /// Visit the rows of the window in order with their multiplicity (`(&Row, i64)`)
@@ -343,39 +442,144 @@ impl Window {
             .try_for_each(|(e, lo, hi, _)| f(&e.row, hi - lo))
     }
 
-    /// Poll even on entries skipped by the window's offset.
     pub(crate) fn for_each_row_checked<E>(
         &self,
         mut check: impl FnMut() -> std::result::Result<(), E>,
         mut f: impl FnMut(&Row, i64) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        for (i, segment) in self.scan_segments().enumerate() {
+        for (i, (e, lo, hi, _)) in self.segment_slices().enumerate() {
             if i.is_multiple_of(256) {
                 check()?;
             }
-            if let Some((e, lo, hi, _)) = segment {
-                f(&e.row, hi - lo)?;
-            }
+            f(&e.row, hi - lo)?;
         }
         Ok(())
     }
 
+    /// Visit the rows from the window position `pos` on while `f` returns `true`.
+    pub(crate) fn for_rows_from(&self, pos: u64, mut f: impl FnMut(&Row, i64) -> bool) {
+        let start = self.range().0;
+        let _ = self
+            .slices_from(start.saturating_add_unsigned(pos))
+            .try_for_each(|(e, lo, hi, _)| f(&e.row, hi - lo).then_some(()));
+    }
+
     /// The number of runs in the current window.
     pub(crate) fn row_count(&self) -> usize {
+        let (start, end) = self.range();
+        if start == 0 && end >= self.kept.held() {
+            return self.kept.len();
+        }
         self.segment_slices().count()
     }
 
     pub fn rows(&self) -> Vec<(Row, i64)> {
-        self.segments()
-            .into_iter()
-            .map(|s| (s.row, s.hi - s.lo))
+        self.segment_slices()
+            .map(|(e, lo, hi, _)| (e.row.clone(), hi - lo))
             .collect()
     }
 
-    /// The copies of `old` that are not in `new`, as runs with their positions.
+    /// The bytes of `n` segments and their rows.
+    fn segment_bytes(&self, n: usize) -> u64 {
+        (n as u64).saturating_mul(
+            std::mem::size_of::<Segment>() as u64 + row_bytes(self.inner.schema.len()),
+        )
+    }
+
+    /// The most segments the window has.
+    fn segment_count(&self) -> usize {
+        self.kept.len().min(self.limit)
+    }
+
+    /// The segments that a pass of at most `reach` changed copies can move over an edge
+    /// of the window, and those of the entries at `touched`, in order.
+    fn near(
+        &self,
+        reach: u64,
+        touched: &[At],
+        lease: &mut super::super::budget::ScratchLease,
+    ) -> Result<Vec<Segment>> {
+        // a row that stays in the window moves by at most `reach` copies, so a zone of
+        // twice that width holds after the pass every row that was as near before it
+        let zone = i64::try_from(reach.saturating_mul(2)).unwrap_or(i64::MAX);
+        let (start, end) = self.range();
+        let most = (4 * reach as usize + touched.len()).min(self.segment_count());
+        lease.try_reserve(
+            self.segment_bytes(most.next_power_of_two())
+                .saturating_add(self.kept.starts_bytes()),
+        )?;
+        let mut out = Vec::with_capacity(most);
+        out.extend(
+            self.segments_from(start)
+                .take_while(|s| s.pos < zone as u64),
+        );
+        if end - zone < self.kept.held() {
+            out.extend(self.segments_from(end - zone));
+        }
+        if !touched.is_empty() {
+            let starts = self.kept.starts();
+            out.extend(
+                touched
+                    .iter()
+                    .filter_map(|&at| self.segment_at(&starts, at)),
+            );
+        }
+        out.sort_unstable_by_key(|s| s.pos);
+        out.dedup_by_key(|s| s.serial);
+        Ok(out)
+    }
+
+    /// Record what the diff of a pass that applies `changes` needs of the window as it
+    /// is. A pass that may refill the reserve, or that changes a good share of the
+    /// window, records all of it.
+    fn before(
+        &self,
+        p: &Pass,
+        changes: &[Keyed],
+        lease: &mut super::super::budget::ScratchLease,
+    ) -> Result<Before> {
+        let mut reach = 0u64;
+        let mut lost = 0i64;
+        for (_, w, _) in changes {
+            reach = reach.saturating_add(w.unsigned_abs());
+            lost = lost.saturating_add((-w).max(0));
+        }
+        let held = self.kept.held();
+        let refills = held != self.total && held.saturating_sub(lost) < self.need();
+        let window = held.min(self.need()).saturating_sub(self.range().0).max(0) as u64;
+        if refills || reach.saturating_mul(4) >= window {
+            lease.try_reserve(self.segment_bytes(self.segment_count()))?;
+            return Ok(Before::All(self.segments()));
+        }
+        let mut touched = FxHashSet::default();
+        let mut places = Vec::with_capacity(changes.len());
+        lease.try_reserve(
+            sparkles_budget::sizes::table_bytes(
+                sparkles_budget::sizes::table_capacity(changes.len()),
+                std::mem::size_of::<u64>(),
+            ) as u64
+                + (changes.len() * std::mem::size_of::<At>()) as u64,
+        )?;
+        for (row, _, keys) in changes {
+            p.tick()?;
+            if let Some(at) = self.find(row, keys) {
+                touched.insert(self.kept.get(at).serial);
+                places.push(at);
+            }
+        }
+        Ok(Before::Near {
+            reach,
+            segments: self.near(reach, &places, lease)?,
+            touched,
+        })
+    }
+
+    /// The copies of `old` that are not in `new`, as runs with their positions. `stays`
+    /// tells the segments that are certain to hold the same copies in the other window.
     fn leaving(
         old: &[Segment],
         new: &FxHashMap<u64, (i64, i64)>,
+        stays: impl Fn(&Segment) -> bool,
         width: usize,
         base_bytes: u64,
         lease: &mut super::super::budget::ScratchLease,
@@ -388,6 +592,7 @@ impl Window {
             // the copies of [lo, hi) outside the entry's copies in the other window
             let parts = match new.get(&s.serial) {
                 Some(&(nlo, nhi)) => [(s.lo, s.hi.min(nlo)), (s.lo.max(nhi), s.hi)],
+                None if stays(s) => continue,
                 None => [(s.lo, s.hi), (0, 0)],
             };
             for (a, b) in parts {
@@ -412,52 +617,54 @@ impl Window {
         Ok((out, out_bytes))
     }
 
-    /// The change of the window from `old` to the current rows, and its moves.
+    /// The change of the window from what `before` records to the current rows, and its
+    /// moves. `changed` are the input rows the pass changed.
     fn diff(
         &mut self,
         p: &mut Pass,
         old_lease: super::super::budget::ScratchLease,
-        old: Vec<Segment>,
+        before: Before,
+        changed: &[(Row, Arc<[SortKey]>)],
     ) -> Result<Changes> {
         let width = self.inner.schema.len();
         let mut diff_lease = p.scratch_lease();
-        let new_est = (self.kept.len().min(self.limit) as u64)
-            .saturating_mul(std::mem::size_of::<Segment>() as u64 + row_bytes(width));
-        diff_lease.try_reserve(new_est)?;
-        let new = self.segments();
-        let idx_entry = std::mem::size_of::<(u64, (i64, i64))>();
-        let oi_bytes = sparkles_budget::sizes::table_bytes(
-            sparkles_budget::sizes::table_capacity(old.len()),
-            idx_entry,
-        ) as u64;
-        let ni_bytes = sparkles_budget::sizes::table_bytes(
-            sparkles_budget::sizes::table_capacity(new.len()),
-            idx_entry,
-        ) as u64;
-        let base_bytes = new_est.saturating_add(oi_bytes).saturating_add(ni_bytes);
-        if base_bytes > diff_lease.bytes() {
-            diff_lease.try_set(base_bytes)?;
-        }
-        let idx = |v: &[Segment]| -> FxHashMap<u64, (i64, i64)> {
-            v.iter().map(|s| (s.serial, (s.lo, s.hi))).collect()
+        let (removed, added, moves_scratch) = match before {
+            Before::Rows(old) => {
+                let new = self.window_runs(&mut diff_lease)?;
+                self.sequence_diff(p, &old, &new, &mut diff_lease)?
+            }
+            Before::All(old) => {
+                diff_lease.try_reserve(self.segment_bytes(self.segment_count()))?;
+                let new = self.segments();
+                Self::segment_diff(&old, &new, |_| false, width, &mut diff_lease)?
+            }
+            Before::Near {
+                reach,
+                segments: old,
+                mut touched,
+            } => {
+                let mut places = Vec::with_capacity(changed.len());
+                for (row, keys) in changed {
+                    p.tick()?;
+                    if let Some(at) = self.find(row, keys) {
+                        touched.insert(self.kept.get(at).serial);
+                        places.push(at);
+                    }
+                }
+                let new = self.near(reach, &places, &mut diff_lease)?;
+                let last = (self.limit as u64).saturating_sub(reach);
+                let stays = |s: &Segment| {
+                    s.whole
+                        && s.pos >= reach
+                        && s.pos.saturating_add((s.hi - s.lo) as u64) <= last
+                        && !touched.contains(&s.serial)
+                };
+                Self::segment_diff(&old, &new, stays, width, &mut diff_lease)?
+            }
         };
-        let (oi, ni) = (idx(&old), idx(&new));
-        let (removed, rem_bytes) = Self::leaving(&old, &ni, width, base_bytes, &mut diff_lease)?;
-        let (added, add_bytes) = Self::leaving(
-            &new,
-            &oi,
-            width,
-            base_bytes.saturating_add(rem_bytes),
-            &mut diff_lease,
-        )?;
-        drop(oi);
-        drop(ni);
-        drop(new);
-        drop(old);
         drop(old_lease);
-        // Release scratch for the dropped index maps and `new` segments while keeping
+        // Release scratch for the dropped index maps and segments while keeping
         // `removed` and `added` covered.
-        let moves_scratch = rem_bytes.saturating_add(add_bytes);
         if diff_lease.bytes() > moves_scratch {
             diff_lease.release(diff_lease.bytes() - moves_scratch);
         }
@@ -494,26 +701,65 @@ impl Window {
         Ok(out)
     }
 
-    /// Drop copies from the end until the kept rows fit the cap.
-    fn trim(&mut self) {
+    /// The runs that leave and enter between two lists of segments, and the bytes of the
+    /// lists.
+    fn segment_diff(
+        old: &[Segment],
+        new: &[Segment],
+        stays: impl Fn(&Segment) -> bool,
+        width: usize,
+        lease: &mut super::super::budget::ScratchLease,
+    ) -> Result<(Vec<MoveRun>, Vec<MoveRun>, u64)> {
+        let idx_entry = std::mem::size_of::<(u64, (i64, i64))>();
+        for n in [old.len(), new.len()] {
+            lease.try_reserve(sparkles_budget::sizes::table_bytes(
+                sparkles_budget::sizes::table_capacity(n),
+                idx_entry,
+            ) as u64)?;
+        }
+        let base_bytes = lease.bytes();
+        let idx = |v: &[Segment]| -> FxHashMap<u64, (i64, i64)> {
+            v.iter().map(|s| (s.serial, (s.lo, s.hi))).collect()
+        };
+        let (oi, ni) = (idx(old), idx(new));
+        let (removed, rem) = Self::leaving(old, &ni, &stays, width, base_bytes, lease)?;
+        let base_bytes = base_bytes.saturating_add(rem);
+        let (added, add) = Self::leaving(new, &oi, &stays, width, base_bytes, lease)?;
+        Ok((removed, added, rem.saturating_add(add)))
+    }
+
+    /// The window's rows with their copies.
+    fn window_runs(
+        &self,
+        lease: &mut super::super::budget::ScratchLease,
+    ) -> Result<Vec<(Row, u64)>> {
+        lease.try_reserve(self.segment_bytes(self.segment_count()))?;
+        Ok(self
+            .segment_slices()
+            .map(|(e, lo, hi, _)| (e.row.clone(), (hi - lo) as u64))
+            .collect())
+    }
+
+    /// The runs that leave and enter between two sequences of rows, and their bytes.
+    fn sequence_diff(
+        &self,
+        p: &Pass,
+        old: &[(Row, u64)],
+        new: &[(Row, u64)],
+        lease: &mut super::super::budget::ScratchLease,
+    ) -> Result<(Vec<MoveRun>, Vec<MoveRun>, u64)> {
+        let width = self.inner.schema.len();
+        let moves = sequence_moves(&mut || p.check_control(), old, new, width, lease)?;
+        let bytes = moves.bytes(self.inner.schema.len());
+        Ok((moves.removed, moves.added, bytes))
+    }
+
+    /// Drop copies from the end until the kept rows fit the cap. The rows that lose
+    /// their last copy lose their annotation.
+    fn trim(&mut self, undo: &mut AnnUndo) {
         let cap = self.cap();
-        if self.held <= cap {
-            return;
-        }
-        while self.held > cap {
-            let excess = self.held - cap;
-            let last = self.kept.last_mut().expect("held copies");
-            if last.w <= excess {
-                self.held -= last.w;
-                self.kept.pop();
-            } else {
-                last.w -= excess;
-                self.held -= excess;
-            }
-        }
-        if self.kept.capacity() > 2 * self.kept.len() + 64 {
-            self.kept.shrink_to_fit();
-        }
+        let anns = &mut self.anns;
+        self.kept.trim(cap, |e| forget(anns, undo, &e.row));
     }
 
     /// The best rows of `rows`, the input's whole result. With `keep`, the kept rows that
@@ -530,10 +776,17 @@ impl Window {
     /// total, a consistent state, and the runtime then fails the view, which a rebuild
     /// starts again from `init`.
     fn fill(&mut self, p: &mut Pass, rows: Changes, keep: bool) -> Result<()> {
-        self.fill_rows(p, rows, keep, false)
+        self.fill_rows(p, rows, keep, false, &mut AnnUndo::default())
     }
 
-    fn fill_rows(&mut self, p: &mut Pass, rows: Changes, keep: bool, prefix: bool) -> Result<()> {
+    fn fill_rows(
+        &mut self,
+        p: &mut Pass,
+        rows: Changes,
+        keep: bool,
+        prefix: bool,
+        undo: &mut AnnUndo,
+    ) -> Result<()> {
         p.check_control()?;
         let cap = usize::try_from(self.cap()).unwrap_or(usize::MAX);
         let width = self.inner.schema.len();
@@ -542,7 +795,7 @@ impl Window {
         let mut total = 0i64;
         // the window's rows stay allocated until the new ones replace them
         let per = std::mem::size_of::<(&[sparkles_core::id::Id], usize)>() as u64 + 16;
-        let base_state = self.build_bytes(p)?;
+        let base_state = self.bytes();
         let keep_len = if keep { self.kept.len() } else { 0 };
         let est_index_cap = sparkles_budget::sizes::table_capacity(keep_len) as u64;
         let est_index_bytes = est_index_cap.saturating_mul(per);
@@ -576,7 +829,7 @@ impl Window {
             }
             p.tick()?;
             let keys = self.key_of(p, &r);
-            partial |= keys.iter().any(|k| !k.totally_ordered());
+            partial |= !total_keys(&keys);
             let at = index.get(&*r).copied();
             if let Some(i) = at {
                 counts[i] = counts[i].saturating_add(w);
@@ -607,7 +860,7 @@ impl Window {
             // Keep its identity and at least its remaining weight. Every
             // omitted row orders no earlier than the last row in the prefix.
             total = self.total;
-            for (n, entry) in counts.iter_mut().zip(&self.kept) {
+            for (n, entry) in counts.iter_mut().zip(self.kept.iter()) {
                 *n = (*n).max(entry.w);
             }
         }
@@ -633,49 +886,44 @@ impl Window {
         let placed = if keep && !partial {
             self.reconcile(p, sorted, &counts)
         } else {
-            self.kept.clear();
-            self.held = 0;
+            self.kept = Blocks::default();
             self.place(p, sorted)
         };
         if let Err(e) = placed {
-            self.kept.clear();
-            self.held = 0;
+            self.kept = Blocks::default();
             self.total = total;
             return Err(e);
         }
         self.total = total;
         self.partial = partial;
         self.prefix_ready = !partial;
-        self.trim();
-        let next_state = self.build_bytes(p)?;
-        p.commit_window_state(next_state, base_state)?;
+        self.trim(undo);
+        p.commit_window_state(self.bytes(), base_state)?;
         Ok(())
     }
 
     /// The heap's rows in order as the kept rows, each with all its copies.
     fn place(&mut self, p: &mut Pass, sorted: Vec<HeapEntry>) -> Result<()> {
         let mut place_lease = p.scratch_lease();
-        place_lease.try_reserve(
-            (sorted.len() as u64).saturating_mul(std::mem::size_of::<Entry>() as u64),
-        )?;
-        let mut kept = Vec::with_capacity(sorted.len());
-        let mut held = 0i64;
+        place_lease.try_reserve(Blocks::bytes_for(sorted.len()))?;
+        let mut kept = Blocks::default();
+        let mut more = sorted.len();
         for e in sorted {
             p.tick()?;
             #[cfg(test)]
             count_down(&CANCEL_PLACING);
             let (row, w, _) = e.payload;
-            held = held.saturating_add(w);
-            kept.push(Entry {
+            more -= 1;
+            let e = Entry {
                 row,
                 w,
-                keys: e.keys,
+                keys: e.keys.into(),
                 serial: self.next_serial(),
-            });
+            };
+            kept.push(e, more);
         }
         p.check_control()?;
         self.kept = kept;
-        self.held = held;
         drop(place_lease);
         Ok(())
     }
@@ -686,9 +934,11 @@ impl Window {
     /// after the kept rows they tie with.
     fn reconcile(&mut self, p: &mut Pass, sorted: Vec<HeapEntry>, counts: &[i64]) -> Result<()> {
         let mut rec_lease = p.scratch_lease();
-        let extra_bytes = (counts.len() as u64).saturating_mul(std::mem::size_of::<i64>() as u64);
+        let extra_bytes =
+            (counts.len() as u64).saturating_mul(2 * std::mem::size_of::<i64>() as u64);
         rec_lease.try_reserve(extra_bytes)?;
         let mut extra = vec![0i64; counts.len()];
+        let kept_w: Vec<i64> = self.kept.iter().map(|e| e.w).collect();
         let fresh_slot = std::mem::size_of::<(Row, i64, Vec<SortKey>)>() as u64;
         let mut fresh = Vec::new();
         for e in sorted {
@@ -696,7 +946,7 @@ impl Window {
             let (row, full, at) = e.payload;
             match at {
                 Some(i) => {
-                    let retained = counts[i].min(self.kept[i].w);
+                    let retained = counts[i].min(kept_w[i]);
                     extra[i] = extra[i].saturating_add((full - retained).max(0));
                 }
                 None => {
@@ -715,15 +965,14 @@ impl Window {
                 }
             }
         }
-        let kept_bytes = (self.kept.len().saturating_add(fresh.len()) as u64)
-            .saturating_mul(std::mem::size_of::<Entry>() as u64);
-        rec_lease.try_reserve(kept_bytes)?;
+        drop(kept_w);
+        let mut more = self.kept.len().saturating_add(fresh.len());
+        rec_lease.try_reserve(Blocks::bytes_for(more))?;
         let old = std::mem::take(&mut self.kept);
-        self.held = 0;
-        let mut kept = Vec::with_capacity(old.len().saturating_add(fresh.len()));
-        let mut held = 0i64;
+        let mut kept = Blocks::default();
         let mut fresh = fresh.into_iter().peekable();
-        for (i, mut e) in old.into_iter().enumerate() {
+        for (i, mut e) in old.into_entries().enumerate() {
+            more -= 1;
             let w = counts[i].min(e.w).saturating_add(extra[i]);
             if w <= 0 {
                 continue;
@@ -732,76 +981,76 @@ impl Window {
                 p.tick()?;
                 #[cfg(test)]
                 count_down(&CANCEL_PLACING);
-                held = held.saturating_add(f.1);
-                kept.push(Entry {
-                    row: f.0,
-                    w: f.1,
-                    keys: f.2,
-                    serial: self.next_serial(),
-                });
+                kept.push(self.fresh_entry(f), more);
+                more -= 1;
             }
             p.tick()?;
             #[cfg(test)]
             count_down(&CANCEL_PLACING);
             e.w = w;
-            held = held.saturating_add(w);
-            kept.push(e);
+            kept.push(e, more);
         }
         for f in fresh {
             p.tick()?;
             #[cfg(test)]
             count_down(&CANCEL_PLACING);
-            held = held.saturating_add(f.1);
-            kept.push(Entry {
-                row: f.0,
-                w: f.1,
-                keys: f.2,
-                serial: self.next_serial(),
-            });
+            more -= 1;
+            kept.push(self.fresh_entry(f), more);
         }
         p.check_control()?;
         self.kept = kept;
-        self.held = held;
         drop(extra);
         drop(rec_lease);
         Ok(())
     }
 
+    fn fresh_entry(&mut self, (row, w, keys): (Row, i64, Vec<SortKey>)) -> Entry {
+        Entry {
+            row,
+            w,
+            keys: keys.into(),
+            serial: self.next_serial(),
+        }
+    }
+
     /// The memory of one kept row besides its keys' strings.
     fn per_row(&self) -> u64 {
-        (std::mem::size_of::<Entry>() + self.keys.len() * std::mem::size_of::<SortKey>()) as u64
+        (std::mem::size_of::<Entry>()
+            + KEYS_HEADER
+            + self.keys.len() * std::mem::size_of::<SortKey>()) as u64
             + row_bytes(self.inner.schema.len())
+    }
+
+    /// The input's rows for a refill, and whether they are only its best `cap` copies.
+    /// An operator that keeps its whole result gives it from its state, in the ids and
+    /// values the circuit has. Otherwise the query engine's bounded top-k gives the best
+    /// rows where [`source`](Self::source) allows, and the input's operators give them
+    /// all where it does not.
+    fn refill_rows(&mut self, p: &mut Pass) -> Result<(Changes, bool)> {
+        if let Some(rows) = self.inner.state_rows(p)? {
+            return Ok((rows, false));
+        }
+        if let Some(rows) = self.refill_prefix(p)? {
+            return Ok((rows, true));
+        }
+        Ok((consolidate(self.inner.init(p)?), false))
     }
 
     /// Ask for the whole ordered prefix including OFFSET and the reserve.
     /// ORDER BY runs before projection so a projected duplicate still
-    /// contributes one position per match. Only a stateless scan can reuse
-    /// the maintained total without reinitializing any child operators.
+    /// contributes one position per match. The input's operators keep the state that
+    /// the pass's changes gave them.
     fn refill_prefix(&self, p: &mut Pass) -> Result<Option<Changes>> {
         use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
-        use spargebra::term::{NamedNodePattern, TermPattern};
-        let super::Op::Project(project) = &self.inner.op else {
-            return Ok(None);
-        };
-        let Some(bgp) = project.inner.as_bgp() else {
-            return Ok(None);
-        };
-        let G::Bgp { patterns } = &bgp.source else {
-            return Ok(None);
-        };
-        let [triple] = patterns.as_slice() else {
-            return Ok(None);
-        };
-        let (TermPattern::Variable(s), NamedNodePattern::NamedNode(pred), TermPattern::Variable(o)) =
-            (&triple.subject, &triple.predicate, &triple.object)
-        else {
+        let Some(source) = &self.source else {
             return Ok(None);
         };
         if !self.prefix_ready
+            || self.by_terms
+            || self.limit == usize::MAX
             || !p.prov.is_none()
             || p.inference.is_some()
             || p.new.union_default_graph
-            || project.cols.iter().any(Option::is_none)
             || self.keys.is_empty()
         {
             return Ok(None);
@@ -809,24 +1058,18 @@ impl Window {
         let Ok(length) = usize::try_from(self.cap()) else {
             return Ok(None);
         };
+        let name = |col: usize| &p.vars[self.inner.schema[col] as usize];
         // Both this algebra and evaluate's SELECT wrapper overlap. The
         // query engine charges its own TopK through the child grant.
-        let name = |col: usize| &p.vars[self.inner.schema[col] as usize];
-        let bytes = self.keys.iter().fold(
-            4 * std::mem::size_of::<G>()
-                + std::mem::size_of_val(triple)
-                + s.as_str().len()
-                + o.as_str().len()
-                + pred.as_str().len(),
-            |sum, &(col, _)| {
-                sum.saturating_add(std::mem::size_of::<OrderExpression>() + name(col).len())
-            },
-        );
         let mut plan = p.scratch_lease();
-        let projection = self.inner.schema.iter().fold(0usize, |sum, &col| {
+        let names = self.inner.schema.iter().fold(0usize, |sum, &col| {
             sum.saturating_add(std::mem::size_of::<oxrdf::Variable>() + p.vars[col as usize].len())
         });
-        plan.try_reserve(bytes.saturating_mul(2).saturating_add(projection) as u64)?;
+        let keys = self.keys.len() * std::mem::size_of::<OrderExpression>();
+        let bytes = source_bytes(source)
+            .saturating_add(4 * std::mem::size_of::<G>() + names + keys)
+            .saturating_mul(2);
+        plan.try_reserve(bytes as u64)?;
         let expression = self
             .keys
             .iter()
@@ -841,7 +1084,7 @@ impl Window {
             .collect();
         let ordered = G::Slice {
             inner: Box::new(G::OrderBy {
-                inner: Box::new(bgp.source.clone()),
+                inner: Box::new(source.clone()),
                 expression,
             }),
             start: 0,
@@ -850,28 +1093,19 @@ impl Window {
         p.evaluate(&ordered, &self.inner.schema, None).map(Some)
     }
 
+    #[cfg(test)]
     fn inner_init(&mut self, p: &mut Pass) -> Result<Changes> {
-        if p.prov.is_none() {
-            return Ok(consolidate(self.inner.init(p)?));
-        }
-        Ok(strip(self.inner.init_a(p)?))
+        Ok(consolidate(self.inner.init(p)?))
     }
 
-    fn inner_delta(&mut self, p: &mut Pass) -> Result<Changes> {
-        if p.prov.is_none() {
-            return Ok(consolidate(self.inner.delta(p)?));
-        }
-        Ok(strip(self.inner.delta_a(p)?))
-    }
-
-    pub fn init(&mut self, p: &mut Pass) -> Result<Changes> {
-        self.moves = None;
-        self.stale = false;
-        let mark = p.output_lease_mark();
-        let rows = self.inner_init(p)?;
-        let rows_leases = p.take_output_leases_since(mark);
+    /// Fill the empty window from the input's rows `rows`, whose annotations are `anns`,
+    /// and return the window's rows.
+    fn build(&mut self, p: &mut Pass, rows: Changes, anns: Option<Anns>) -> Result<Changes> {
+        self.anns = AnnMap::default();
         self.fill(p, rows, false)?;
-        drop(rows_leases);
+        if let Some(anns) = anns {
+            self.take_annotations(p, anns, &mut AnnUndo::default())?;
+        }
         let width = self.inner.schema.len();
         let mut out_lease = p.scratch_lease();
         let mut out = Changes::new();
@@ -890,10 +1124,21 @@ impl Window {
         Ok(out)
     }
 
+    pub fn init(&mut self, p: &mut Pass) -> Result<Changes> {
+        self.moves = None;
+        self.stale = false;
+        let mark = p.output_lease_mark();
+        let rows = consolidate(self.inner.init(p)?);
+        let rows_leases = p.take_output_leases_since(mark);
+        let out = self.build(p, rows, None)?;
+        drop(rows_leases);
+        Ok(out)
+    }
+
     pub fn delta(&mut self, p: &mut Pass) -> Result<Changes> {
         self.moves = None;
         let mark = p.output_lease_mark();
-        let c = self.inner_delta(p)?;
+        let c = consolidate(self.inner.delta(p)?);
         let c_leases = p.take_output_leases_since(mark);
         if c.is_empty() {
             drop(c_leases);
@@ -903,71 +1148,108 @@ impl Window {
             return Ok(Vec::new());
         }
         self.refresh(p)?;
-        let base_state = self.bytes();
-        let mut old_lease = p.scratch_lease();
-        let width = self.inner.schema.len();
-        let seg_est = (self.kept.len().min(self.limit) as u64)
-            .saturating_mul(std::mem::size_of::<Segment>() as u64 + row_bytes(width));
-        old_lease.try_reserve(seg_est)?;
-        let old = self.segments();
         let keyed = self.keyed(p, c)?;
         drop(c_leases);
-        let partial = self.partial
-            || keyed
-                .iter()
-                .any(|(_, _, k)| k.iter().any(|k| !k.totally_ordered()));
-        if partial {
-            // no sorted vector without a total order: the input's rows again
-            drop(keyed);
-            p.clear_window_scratch();
-            let rmark = p.output_lease_mark();
-            let rows = self.inner_init(p)?;
-            let r_leases = p.take_output_leases_since(rmark);
+        self.step(p, keyed, false, &mut AnnUndo::default())
+    }
+
+    /// Apply the input's `changes` to the kept rows, whose keys are computed, and return
+    /// the change of the window.
+    fn step(
+        &mut self,
+        p: &mut Pass,
+        keyed: Vec<Keyed>,
+        annotated: bool,
+        undo: &mut AnnUndo,
+    ) -> Result<Changes> {
+        let base_state = self.bytes();
+        let mut old_lease = p.scratch_lease();
+        if self.partial || keyed.iter().any(|(_, _, k)| !total_keys(k)) {
+            // no sorted list without a total order: the input's rows again
+            let before = Before::Rows(self.window_runs(&mut old_lease)?);
+            let complete = self.kept.held() == self.total;
+            let mark = p.output_lease_mark();
+            let (rows, anns) = if complete {
+                p.clear_window_scratch();
+                (self.rows_after(p, keyed)?, None)
+            } else {
+                drop(keyed);
+                p.clear_window_scratch();
+                self.input_rows(p, annotated)?
+            };
+            let leases = p.take_output_leases_since(mark);
+            let old = std::mem::take(&mut self.anns);
             self.fill(p, rows, false)?;
-            drop(r_leases);
-            return self.diff(p, old_lease, old);
+            self.anns = old;
+            if let Some(anns) = anns {
+                self.take_annotations(p, anns, undo)?;
+            }
+            drop(leases);
+            if annotated && complete {
+                let kept: FxHashSet<&Row> = self.kept.iter().map(|e| &e.row).collect();
+                let gone: Vec<Row> = self
+                    .anns
+                    .keys()
+                    .filter(|r| !kept.contains(r))
+                    .cloned()
+                    .collect();
+                drop(kept);
+                for row in gone {
+                    forget(&mut self.anns, undo, &row);
+                }
+            }
+            return self.diff(p, old_lease, before, &[]);
         }
-        // Pre-admit the split remove/add vectors before partitioning `keyed`.
-        let split_slot = std::mem::size_of::<(Row, i64, Vec<SortKey>)>() as u64;
+        let before = self.before(p, &keyed, &mut old_lease)?;
+        // Pre-admit the split remove/add vectors before partitioning `keyed`, and the
+        // changed rows that the diff looks up again.
         let mut split_lease = p.scratch_lease();
-        split_lease.try_reserve((keyed.len() as u64).saturating_mul(split_slot))?;
+        let slot = std::mem::size_of::<Keyed>() as u64;
+        split_lease.try_reserve((keyed.len() as u64).saturating_mul(2 * slot))?;
+        let mut changed = Vec::new();
+        if matches!(before, Before::Near { .. }) {
+            old_lease.try_reserve(
+                (keyed.len() as u64).saturating_mul(slot + row_bytes(self.inner.schema.len())),
+            )?;
+            changed.extend(keyed.iter().map(|(r, _, k)| (r.clone(), k.clone())));
+        }
         // removals first, so that an insert sees the kept rows without them
         let (rem, add): (Vec<_>, Vec<_>) = keyed.into_iter().partition(|(_, w, _)| *w < 0);
         for (r, w, k) in rem {
             p.tick()?;
             self.total += w;
-            if let Some(i) = self.find(&r, &k) {
-                let e = &mut self.kept[i];
-                let take = e.w.min(-w);
-                e.w -= take;
-                self.held -= take;
-                if e.w == 0 {
-                    self.kept.remove(i);
+            if let Some(at) = self.find(&r, &k) {
+                let take = self.kept.get(at).w.min(-w);
+                if take == self.kept.get(at).w {
+                    let e = self.kept.remove(at);
+                    forget(&mut self.anns, undo, &e.row);
+                } else {
+                    self.kept.add(at, -take);
                 }
             }
         }
         for (r, w, k) in add {
             p.tick()?;
-            let complete = self.held == self.total;
+            let complete = self.kept.held() == self.total;
             self.total += w;
-            if let Some(i) = self.find(&r, &k) {
-                self.kept[i].w += w;
-                self.held += w;
+            if let Some(at) = self.find(&r, &k) {
+                self.kept.add(at, w);
                 continue;
             }
+            // A row that ties with the last kept row may have copies that are not kept,
+            // whose derivations this change does not carry.
             let enters = complete
-                || self
-                    .kept
-                    .last()
-                    .is_some_and(|l| self.cmp(&k, &l.keys) != Ordering::Greater);
+                || self.kept.last().is_some_and(|l| {
+                    let o = self.cmp(&k, &l.keys);
+                    o == Ordering::Less || (o == Ordering::Equal && !annotated)
+                });
             if !enters {
                 continue;
             }
             let at = self
                 .kept
-                .partition_point(|e| self.cmp(&e.keys, &k) != Ordering::Greater);
+                .partition(|e| self.cmp(&e.keys, &k) != Ordering::Greater);
             let serial = self.next_serial();
-            self.held += w;
             self.kept.insert(
                 at,
                 Entry {
@@ -978,46 +1260,225 @@ impl Window {
                 },
             );
             // a large insert into a window that held its whole input stays bounded
-            if self.held > self.cap() {
-                self.trim();
-            }
+            self.trim(undo);
         }
-        self.trim();
+        self.trim(undo);
         drop(split_lease);
         p.commit_window_state(self.bytes(), base_state)?;
-        if self.held < self.need() && self.total > self.held {
-            // the reserve ran out: the input's own operators give its rows again
+        if self.kept.held() < self.need() && self.total > self.kept.held() {
+            // the reserve ran out
             self.refills += 1;
-            let rmark = p.output_lease_mark();
-            let (rows, prefix) = match self.refill_prefix(p)? {
-                Some(rows) => (rows, true),
-                None => (self.inner_init(p)?, false),
+            let mark = p.output_lease_mark();
+            let (rows, prefix, anns) = if annotated {
+                let (rows, anns) = self.input_rows(p, true)?;
+                (rows, false, anns)
+            } else {
+                let (rows, prefix) = self.refill_rows(p)?;
+                (rows, prefix, None)
             };
-            let r_leases = p.take_output_leases_since(rmark);
-            self.fill_rows(p, rows, true, prefix)?;
-            drop(r_leases);
+            let leases = p.take_output_leases_since(mark);
+            self.fill_rows(p, rows, true, prefix, undo)?;
+            if let Some(anns) = anns {
+                self.take_annotations(p, anns, undo)?;
+            }
+            drop(leases);
         }
-        self.diff(p, old_lease, old)
+        self.diff(p, old_lease, before, &changed)
     }
 
-    /// [`init`](Self::init) with annotations. The window's rows carry unknown
-    /// derivations, as a `recompute` node's do.
+    /// The rows of a window that keeps its whole input after `changes`, without
+    /// evaluating the input.
+    fn rows_after(&self, p: &mut Pass, changes: Vec<Keyed>) -> Result<Changes> {
+        let width = self.inner.schema.len();
+        let mut lease = p.scratch_lease();
+        let entry = std::mem::size_of::<(Row, i64)>() as u64 + row_bytes(width);
+        let n = self.kept.len().saturating_add(changes.len());
+        let table = sparkles_budget::sizes::table_bytes(
+            sparkles_budget::sizes::table_capacity(changes.len()),
+            std::mem::size_of::<(Row, i64)>(),
+        );
+        lease.try_reserve(
+            (n as u64)
+                .saturating_mul(entry)
+                .saturating_add(table as u64),
+        )?;
+        let mut change: FxHashMap<Row, i64> = changes.into_iter().map(|(r, w, _)| (r, w)).collect();
+        let mut out = Changes::with_capacity(n);
+        for e in self.kept.iter() {
+            p.tick()?;
+            let w = e.w + change.remove(&e.row).unwrap_or(0);
+            if w > 0 {
+                out.push((e.row.clone(), w));
+            }
+        }
+        out.extend(change.into_iter().filter(|(_, w)| *w > 0));
+        p.push_output_lease(lease);
+        Ok(out)
+    }
+
+    /// The input's rows from its own operators, with their annotations if `annotated`.
+    fn input_rows(&mut self, p: &mut Pass, annotated: bool) -> Result<(Changes, Option<Anns>)> {
+        if !annotated {
+            return Ok((consolidate(self.inner.init(p)?), None));
+        }
+        let rows = self.inner.init_a(p)?;
+        let (c, a) = split(rows);
+        Ok((c, Some(a)))
+    }
+
+    /// Give the kept rows the annotations of the input's rows after a fill, and drop
+    /// those of the rows no longer kept.
+    fn take_annotations(&mut self, p: &mut Pass, mut anns: Anns, undo: &mut AnnUndo) -> Result<()> {
+        let (mode, width) = (p.prov, self.inner.schema.len());
+        let max = mode.max_witnesses();
+        let mut old = std::mem::take(&mut self.anns);
+        let mut tracked = prov::map_bytes(&old, width);
+        let old_bytes = tracked;
+        let mut new = AnnMap::default();
+        for e in self.kept.iter() {
+            p.tick()?;
+            let mut a = Ann::zero(mode);
+            if let Some(d) = anns.remove(&e.row) {
+                let growth = super::annotation_growth_for(&new, &e.row, &d, false, max);
+                p.sync_op_state(
+                    &mut tracked,
+                    old_bytes + prov::map_bytes(&new, width) + growth,
+                )?;
+                a.absorb(d, max);
+            }
+            let was = old.remove(&e.row);
+            if was.as_ref() != Some(&a) {
+                undo.before.entry(e.row.clone()).or_insert(was);
+            }
+            if !a.is_zero() {
+                new.insert(e.row.clone(), a);
+            }
+        }
+        for (row, a) in old.iter() {
+            undo.before
+                .entry(row.clone())
+                .or_insert_with(|| Some(a.clone()));
+        }
+        drop(old);
+        self.anns = new;
+        p.sync_op_state(&mut tracked, prov::map_bytes(&self.anns, width))
+    }
+
+    /// [`init`](Self::init) with annotations.
     pub fn init_a(&mut self, p: &mut Pass) -> Result<AChanges> {
+        self.moves = None;
+        self.stale = false;
+        let mark = p.output_lease_mark();
+        let (rows, anns) = self.input_rows(p, true)?;
+        let leases = p.take_output_leases_since(mark);
+        let out = self.build(p, rows, anns)?;
+        drop(leases);
         let mode = p.prov;
-        Ok(self
-            .init(p)?
+        Ok(out
             .into_iter()
-            .map(|(r, w)| (r, w, Ann::unknown(mode, w)))
+            .map(|(r, w)| {
+                let a = prov::get(&self.anns, &r, mode);
+                (r, w, a)
+            })
             .collect())
     }
 
+    /// [`delta`](Self::delta) with annotations. A row that enters the window brings its
+    /// input row's annotation, a row that leaves takes it back, and a change of a kept
+    /// row's annotation passes when the window holds the row.
     pub fn delta_a(&mut self, p: &mut Pass) -> Result<AChanges> {
+        self.moves = None;
+        let (mode, width) = (p.prov, self.inner.schema.len());
+        let max = mode.max_witnesses();
+        let (c, anns) = split(self.inner.delta_a(p)?);
+        if c.is_empty() && anns.is_empty() {
+            if self.positions {
+                self.moves = Some(Moves::default());
+            }
+            return Ok(Vec::new());
+        }
+        self.refresh(p)?;
+        let mut undo = AnnUndo::default();
+        let out = if c.is_empty() {
+            if self.positions {
+                self.moves = Some(Moves::default());
+            }
+            Vec::new()
+        } else {
+            let keyed = self.keyed(p, c)?;
+            let filled = self.refills;
+            let partial = self.partial || keyed.iter().any(|(_, _, k)| !total_keys(k));
+            let complete = self.kept.held() == self.total;
+            let out = self.step(p, keyed, true, &mut undo)?;
+            if self.refills != filled || (partial && !complete) {
+                // the input's annotations were read again after its change
+                return Ok(self.annotate(p, out, undo));
+            }
+            out
+        };
+        let mut tracked = prov::map_bytes(&self.anns, width);
+        for (row, d) in anns {
+            p.tick()?;
+            let k = self.key_of(p, &row);
+            let kept = if self.partial {
+                self.kept.iter().any(|e| e.row == row)
+            } else {
+                self.find(&row, &k).is_some()
+            };
+            if !kept {
+                continue;
+            }
+            let growth = super::annotation_growth_for(&self.anns, &row, &d, false, max);
+            p.sync_op_state(&mut tracked, prov::map_bytes(&self.anns, width) + growth)?;
+            undo.before
+                .entry(row.clone())
+                .or_insert_with(|| self.anns.get(&row).cloned());
+            prov::absorb_row(&mut self.anns, &row, d, mode);
+        }
+        p.sync_op_state(&mut tracked, prov::map_bytes(&self.anns, width))?;
+        Ok(self.annotate(p, out, undo))
+    }
+
+    /// The window's change `out` with the change of each row's annotation, from the
+    /// annotations before the pass that `undo` keeps.
+    fn annotate(&self, p: &Pass, out: Changes, undo: AnnUndo) -> AChanges {
         let mode = p.prov;
-        Ok(self
-            .delta(p)?
+        let zero = || Ann::zero(mode);
+        let mut moved: FxHashMap<Row, i64> = out.into_iter().collect();
+        for row in undo.before.keys() {
+            moved.entry(row.clone()).or_insert(0);
+        }
+        let starts = self.kept.starts();
+        // without a total order no search finds a row
+        let seen: Option<FxHashMap<&Row, i64>> = self.partial.then(|| {
+            self.segment_slices()
+                .map(|(e, lo, hi, _)| (&e.row, hi - lo))
+                .collect()
+        });
+        moved
             .into_iter()
-            .map(|(r, w)| (r, w, Ann::unknown(mode, w)))
-            .collect())
+            .filter_map(|(row, dw)| {
+                let now = match &seen {
+                    Some(seen) => seen.get(&row).copied().unwrap_or(0),
+                    None => self.visible(&starts, &row, &self.key_of(p, &row)),
+                };
+                let new = if now > 0 {
+                    prov::get(&self.anns, &row, mode)
+                } else {
+                    zero()
+                };
+                let old = if now - dw > 0 {
+                    match undo.before.get(&row) {
+                        Some(a) => a.clone().unwrap_or_else(zero),
+                        None => prov::get(&self.anns, &row, mode),
+                    }
+                } else {
+                    zero()
+                };
+                let d = new.sub(&old);
+                (dw != 0 || !d.is_zero()).then_some((row, dw, d))
+            })
+            .collect()
     }
 
     pub fn describe(&self, vars: &[String]) -> String {
@@ -1033,13 +1494,19 @@ impl Window {
                 }
             })
             .collect();
-        format!(
-            "ORDER BY {} LIMIT {} OFFSET {}, reserve {}",
-            keys.join(" "),
-            self.limit,
-            self.offset,
-            self.limit.max(MIN_RESERVE)
-        )
+        let mut out = if self.by_terms {
+            "in the order of the rows' N-Triples forms".to_string()
+        } else {
+            format!("ORDER BY {}", keys.join(" "))
+        };
+        if self.limit == usize::MAX {
+            if self.offset > 0 {
+                out += &format!(" OFFSET {}", self.offset);
+            }
+            return out;
+        }
+        out += &format!(" LIMIT {} OFFSET {}", self.limit, self.offset);
+        out + &format!(", reserve {}", self.limit.max(MIN_RESERVE))
     }
 
     /// Whether the keys are not computed.
@@ -1060,105 +1527,98 @@ impl Window {
         self.partial
     }
 
+    /// The memory of the kept rows, their annotations and the moves of the latest pass,
+    /// from counts that the pass keeps.
     pub fn bytes(&self) -> u64 {
-        self.bytes_checked(&mut || Ok::<(), Infallible>(()))
-            .unwrap()
-    }
-
-    fn build_bytes(&self, p: &Pass) -> Result<u64> {
-        if p.build_checks.is_none() {
-            return Ok(self.bytes());
-        }
-        let bytes = self.bytes_checked(&mut || p.check_control())?;
-        p.check_control()?;
-        Ok(bytes)
-    }
-
-    pub(super) fn bytes_checked<E>(
-        &self,
-        check: &mut impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<u64, E> {
-        // the vector's slots, whether used or not, then each row's ids and keys,
-        // plus any retained ordered-window movement lists.
-        let slots = self.kept.capacity() as u64 * std::mem::size_of::<Entry>() as u64;
         let per = self.per_row() - std::mem::size_of::<Entry>() as u64;
-        let moves = self
-            .moves
-            .as_ref()
-            .map_or(0, |m| m.bytes(self.inner.schema.len()));
-        let mut bytes = slots + moves;
-        for (i, e) in self.kept.iter().enumerate() {
-            if i.is_multiple_of(256) {
-                check()?;
-            }
-            #[cfg(test)]
-            scan_step(&BYTE_SCAN_STEP);
-            bytes += per + e.keys.iter().map(SortKey::payload_bytes).sum::<u64>();
-        }
-        Ok(bytes)
+        let width = self.inner.schema.len();
+        let moves = self.moves.as_ref().map_or(0, |m| m.bytes(width));
+        self.kept.bytes()
+            + self.kept.len() as u64 * per
+            + moves
+            + prov::map_bytes(&self.anns, width)
     }
 
     pub fn clear(&mut self) {
-        self.kept = Vec::new();
-        self.held = 0;
+        self.kept = Blocks::default();
         self.total = 0;
         self.stale = false;
         self.partial = false;
         self.prefix_ready = false;
+        self.anns = AnnMap::default();
         self.moves = None;
     }
 
     pub fn save(&self, w: &mut Writer) -> Result<()> {
+        w.u64(WINDOW_STATE_VERSION);
         w.i64(self.total);
         w.u64(self.kept.len() as u64);
-        for e in &self.kept {
+        for e in self.kept.iter() {
             w.row(&e.row)?;
             w.i64(e.w);
         }
-        Ok(())
+        prov::save_map(w, &self.anns)
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
+        use sparkles_core::error::Error;
+        let version = r.u64()?;
+        if version != WINDOW_STATE_VERSION {
+            return Err(Error::Unsupported(format!(
+                "unsupported window operator checkpoint state version {version}"
+            )));
+        }
         let total = r.i64()?;
         let n = r.u64()?;
         let width = self.inner.schema.len();
-        let mut kept = Vec::new();
+        let mut kept = Blocks::default();
         let mut held = 0i64;
         let per = self.per_row();
-        for _ in 0..n {
+        for i in 0..n {
             let row = r.row()?;
             let w = r.i64()?;
             if row.len() != width || w <= 0 {
-                return Err(sparkles_core::error::Error::Corrupt(
+                return Err(Error::Corrupt(
                     "a view's window holds a row of another width or weight".into(),
                 ));
             }
-            held = held.checked_add(w).ok_or_else(|| {
-                sparkles_core::error::Error::Corrupt("a view's window holds too many rows".into())
-            })?;
+            held = held
+                .checked_add(w)
+                .ok_or_else(|| Error::Corrupt("a view's window holds too many rows".into()))?;
             r.charge_state(per)?;
             self.serial += 1;
-            kept.push(Entry {
+            let e = Entry {
                 row,
                 w,
-                keys: Vec::new(),
+                keys: Arc::from([]),
                 serial: self.serial,
-            });
+            };
+            kept.push(e, usize::try_from(n - i - 1).unwrap_or(0));
         }
         if held > total {
-            return Err(sparkles_core::error::Error::Corrupt(
+            return Err(Error::Corrupt(
                 "a view's window holds more rows than its input".into(),
             ));
         }
-        let mut seen = rustc_hash::FxHashSet::default();
-        if !kept.iter().all(|e| seen.insert(&*e.row)) {
-            return Err(sparkles_core::error::Error::Corrupt(
-                "a view's window holds a row twice".into(),
+        let anns = prov::load_map(r, self.prov)?;
+        // the set refers to the kept rows, so it costs its slots alone
+        let mut seen_lease = r.scratch_lease();
+        seen_lease.try_reserve(sparkles_budget::sizes::table_bytes_for::<&Row>(
+            sparkles_budget::sizes::table_capacity(kept.len()),
+        ) as u64)?;
+        let mut seen = FxHashSet::with_capacity_and_hasher(kept.len(), Default::default());
+        if !kept.iter().all(|e| seen.insert(&e.row)) {
+            return Err(Error::Corrupt("a view's window holds a row twice".into()));
+        }
+        if anns.keys().any(|row| !seen.contains(row)) {
+            return Err(Error::Corrupt(
+                "a view's window annotates a row it does not hold".into(),
             ));
         }
         drop(seen);
+        drop(seen_lease);
         self.kept = kept;
-        self.held = held;
+        self.anns = anns;
         self.total = total;
         self.stale = true;
         self.prefix_ready = held == total;
@@ -1166,6 +1626,75 @@ impl Window {
         Ok(())
     }
 }
+
+/// The input's annotations by row, each once.
+type Anns = FxHashMap<Row, Ann>;
+
+/// The weights and the annotations of annotated changes, each row once.
+fn split(c: AChanges) -> (Changes, Anns) {
+    let mut weights = Changes::new();
+    let mut anns = Anns::default();
+    for (r, w, a) in prov::consolidate(c) {
+        if w != 0 {
+            weights.push((r.clone(), w));
+        }
+        if !a.is_zero() {
+            anns.insert(r, a);
+        }
+    }
+    (weights, anns)
+}
+
+/// Drop the annotation of a row that is no longer kept, remembering it as it was.
+fn forget(anns: &mut AnnMap, undo: &mut AnnUndo, row: &Row) {
+    if let Some(a) = anns.remove(row) {
+        undo.before.entry(row.clone()).or_insert(Some(a));
+    }
+}
+
+/// The moves between two sequences of rows of `width` ids, whose lists `lease` covers
+/// afterwards.
+pub(crate) fn sequence_moves(
+    check: &mut dyn FnMut() -> Result<()>,
+    old: &[(Row, u64)],
+    new: &[(Row, u64)],
+    width: usize,
+    lease: &mut super::super::budget::ScratchLease,
+) -> Result<Moves> {
+    lease.try_reserve(moves::between_scratch(old.len(), new.len()))?;
+    let a: Vec<(&Row, u64)> = old.iter().map(|(r, n)| (r, *n)).collect();
+    let b: Vec<(&Row, u64)> = new.iter().map(|(r, n)| (r, *n)).collect();
+    let d = moves::between(&a, &b, check)?;
+    let bytes = (d.removed.len() + d.added.len()) as u64
+        * (std::mem::size_of::<MoveRun>() as u64 + width as u64 * 8);
+    lease.try_reserve(bytes)?;
+    let owned = |v: Vec<moves::Run<&Row>>| -> Vec<MoveRun> {
+        v.into_iter()
+            .map(|r| (r.pos, r.row.clone(), r.count))
+            .collect()
+    };
+    Ok(Moves {
+        removed: owned(d.removed),
+        added: owned(d.added),
+    })
+}
+
+/// Whether every pair of rows with these keys compares by one total order.
+fn total_keys(keys: &[SortKey]) -> bool {
+    keys.iter().all(SortKey::orders_totally)
+}
+
+/// The approximate bytes of an algebra expression, from the length of its text.
+fn source_bytes(source: &GraphPattern) -> usize {
+    source.to_string().len().saturating_mul(8)
+}
+
+/// The version of the operator's state in a checkpoint. Version 0 is the state before
+/// the operator had one, which a compiler key of its own refuses first.
+const WINDOW_STATE_VERSION: u64 = 1;
+
+/// The reference counts in front of a row's shared keys.
+const KEYS_HEADER: usize = 2 * std::mem::size_of::<usize>();
 
 /// A row in the heap of a fill: the row, its copies in the input and its index among
 /// the kept rows.
@@ -1186,10 +1715,6 @@ fn key_bytes(keys: &[SortKey]) -> u64 {
 /// Fail with a memory budget error when `used` passes the pass's budget or parent pool.
 fn charge(p: &mut Pass, used: u64, base_state: u64) -> Result<()> {
     p.charge_window(used, base_state)
-}
-
-fn strip(c: AChanges) -> Changes {
-    consolidate(c.into_iter().map(|(r, w, _)| (r, w)).collect())
 }
 
 #[cfg(test)]

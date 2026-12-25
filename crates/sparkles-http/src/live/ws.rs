@@ -60,7 +60,7 @@ impl Connection {
         let after = cmd
             .after
             .as_deref()
-            .map(|s| commit_param(s).ok_or_else(|| bad("after takes commit:N")))
+            .map(|s| cursor_param(s).ok_or_else(|| bad("after takes commit:N")))
             .transpose()?;
         let coalesce = Duration::from_millis(cmd.coalesce_ms).min(MAX_COALESCE);
         let start = subscribe(

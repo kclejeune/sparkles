@@ -1,8 +1,10 @@
 //! Reading a view's rows (spec F13 §2.2), eagerly or as an immutable shared version
 //! for streaming cursors (item 1121).
 
+use super::cell::fold_positions;
 use super::*;
 use sparkles_budget::sizes::{table_bytes, table_grown};
+use sparkles_core::sparql::viewsvc::OrderedRewind;
 
 /// Step duration while waiting for a view to catch up or build so cooperative
 /// cancellation checks run promptly without busy-spinning.
@@ -25,7 +27,7 @@ fn build_rewound(
     let mut seen = 0usize;
     let parts_bytes = (parts.capacity() * std::mem::size_of::<HistRows>()) as u64;
     for part in &parts {
-        for (r, w) in part.iter() {
+        for (r, w) in part.rows.iter() {
             seen += 1;
             if seen.is_multiple_of(256) {
                 check()?;
@@ -125,6 +127,52 @@ fn build_rewound(
         commit,
         added,
         removed,
+        order: None,
+    };
+    admit(rewound.retained_bytes())?;
+    Ok(rewound)
+}
+
+/// The positions of an ordered view's rows at an earlier commit, from the positioned
+/// diffs since, folded outside the circuit lock into one diff with every allocation
+/// admitted.
+fn build_ordered_rewind(
+    version: Arc<ViewVersion>,
+    commit: u64,
+    parts: Vec<HistRows>,
+    check: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<RewoundView> {
+    let parts_bytes = (parts.capacity() * std::mem::size_of::<HistRows>()) as u64;
+    // the fold borrows the history's rows, so only the runs and the restored rows are new
+    let (since, runs) = fold_positions(&parts, check, &mut |bytes| {
+        admit(parts_bytes.saturating_add(bytes))
+    })?;
+    let restored: u64 = since
+        .removed
+        .iter()
+        .map(|r| row_retained_bytes(r.row) + std::mem::size_of::<(u64, u64, WeightedRow)>() as u64)
+        .sum();
+    let dropped = (since.added.len() * std::mem::size_of::<(u64, u64)>()) as u64;
+    admit(
+        parts_bytes
+            .saturating_add(runs)
+            .saturating_add(restored)
+            .saturating_add(dropped),
+    )?;
+    let order = OrderedRewind {
+        dropped: since.added.iter().map(|r| (r.pos, r.count)).collect(),
+        restored: since
+            .removed
+            .iter()
+            .map(|r| (r.pos, r.count, r.row.clone()))
+            .collect(),
+    };
+    drop(since);
+    drop(parts);
+    let rewound = RewoundView {
+        order: Some(order),
+        ..RewoundView::unchanged(version, commit)
     };
     admit(rewound.retained_bytes())?;
     Ok(rewound)
@@ -256,12 +304,10 @@ impl Runtime {
         self.fallback_memory(r, &mut memory)?;
         let (pool, parent, budget, mut scratch) = memory.expect("set up above");
         let snapshot = match opened {
-            OpenedView::Shared(version) | OpenedView::Owned(version) => RewoundView {
-                commit: version.commit,
-                version,
-                added: Default::default(),
-                removed: Vec::new(),
-            },
+            OpenedView::Shared(version) | OpenedView::Owned(version) => {
+                let commit = version.commit;
+                RewoundView::unchanged(version, commit)
+            }
             OpenedView::Rows(rows) => return Ok(ReadSource::Decoded(rows)),
             OpenedView::Rewound(rewound) => rewound,
             OpenedView::Rebuild(rebuild) => {
@@ -323,12 +369,7 @@ impl Runtime {
                     budget.set_local_limit(limit);
                     budget.set_publication_local(version.retained_bytes());
                     check_fallback()?;
-                    RewoundView {
-                        version,
-                        commit: rebuild.commit,
-                        added: Default::default(),
-                        removed: Vec::new(),
-                    }
+                    RewoundView::unchanged(version, rebuild.commit)
                 } else {
                     // The decoded rows stay with the scratch credit that covers them in an
                     // owner that frees the rows first, and the detached credit goes straight
@@ -710,6 +751,7 @@ impl Runtime {
         let beyond_retention = st.view_limits.get(r.name).is_some_and(|&(_, keep)| {
             keep != 0 && st.circuit.applied.saturating_sub(r.at) > keep as u64
         });
+        let ordered = st.circuit.ordered();
         let parts = if ev_active || beyond_retention {
             None
         } else {
@@ -724,14 +766,13 @@ impl Runtime {
             })?;
             drop(st);
             if parts.is_empty() {
-                return Ok(OpenedView::Rewound(RewoundView {
-                    version,
-                    commit: r.at,
-                    added: Default::default(),
-                    removed: Vec::new(),
-                }));
+                return Ok(OpenedView::Rewound(RewoundView::unchanged(version, r.at)));
             }
-            let rewound = build_rewound(version, r.at, parts, check, admit)?;
+            let rewound = if ordered {
+                build_ordered_rewind(version, r.at, parts, check, admit)?
+            } else {
+                build_rewound(version, r.at, parts, check, admit)?
+            };
             return Ok(OpenedView::Rewound(rewound));
         }
         let ahead = || {
@@ -1235,7 +1276,7 @@ mod tests {
             let cell = reg.views.get("v").unwrap().cell.as_ref().unwrap();
             cell.state.lock().circuit.version.clone().unwrap()
         };
-        let part: HistRows = vec![(vec![None], 1); 1600].into();
+        let part = HistRows::unordered(vec![(vec![None], 1); 1600].into());
         let admitted = std::cell::Cell::new(0);
         let outcome = build_rewound(
             version,

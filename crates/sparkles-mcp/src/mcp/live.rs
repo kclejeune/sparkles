@@ -169,6 +169,7 @@ impl Tools<'_> {
             after,
             max_memory_bytes: self.cfg().query_memory_bytes,
             principal: (!p.is_local()).then(|| p.rate_key()),
+            ..Default::default()
         };
         let live = ds
             .dataset

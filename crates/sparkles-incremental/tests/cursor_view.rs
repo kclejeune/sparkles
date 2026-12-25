@@ -792,13 +792,15 @@ fn reduced_rebuild_preserves_multiplicity_and_commit() {
     rt.put(
         &s,
         "reduced-limit",
-        ViewDef::table(format!("{P}SELECT REDUCED ?x {{ ?s ex:p ?x }} LIMIT 2")),
+        ViewDef::table(format!(
+            "{P}SELECT REDUCED ?x {{ ?s ex:p ?x }} ORDER BY (EXISTS {{ ?s ex:q ?q }}) LIMIT 2"
+        )),
     )
     .unwrap();
     rt.put(
         &s,
         "reduced-mixed",
-        ViewDef::table(format!("{P}SELECT ?x {{ {{ SELECT REDUCED ?x {{ ?s ex:p ?x }} }} UNION {{ SELECT REDUCED ?x {{ ?s ex:p ?x }} LIMIT 2 }} }}")),
+        ViewDef::table(format!("{P}SELECT ?x {{ {{ SELECT REDUCED ?x {{ ?s ex:p ?x }} }} UNION {{ SELECT REDUCED ?x {{ ?s ex:p ?x }} ORDER BY (EXISTS {{ ?s ex:q ?q }}) LIMIT 2 }} }}")),
     )
     .unwrap();
     rt.round(&s);
@@ -831,6 +833,87 @@ fn reduced_rebuild_preserves_multiplicity_and_commit() {
     }
     assert_eq!(drain(&snap, &q, &opts, 1).unwrap().0, expected);
     assert_eq!(eager_rows(&snap, &q, &opts), expected);
+}
+
+/// `LIMIT` without `ORDER BY` reports the same rows when the view is evaluated again for
+/// another reading of aggregate errors or for a commit that its history no longer holds.
+#[test]
+fn a_rebuild_reports_the_rows_of_an_unordered_limit() {
+    let s = Store::in_memory(StoreOptions::default());
+    // the engine reads the rows in the order in which their terms were added
+    for i in [7, 3, 9, 1, 8, 2, 6] {
+        upd(
+            &s,
+            &format!(
+                "INSERT DATA {{ ex:s{i} ex:p ex:o{} ; ex:r \"{i}\" }}",
+                10 - i
+            ),
+        );
+    }
+    let rt = runtime(&s);
+    rt.set_options(RuntimeOptions {
+        history_commits: 1,
+        ..rt.options()
+    });
+    let queries = [
+        "SELECT ?x { ?s ex:p ?x } LIMIT 3",
+        "SELECT ?x { ?s ex:p ?x } LIMIT 2 OFFSET 2",
+        "SELECT DISTINCT ?x { ?x ex:p|ex:r ?o } LIMIT 3",
+        "SELECT REDUCED ?x { ?s ex:p ?x } LIMIT 3",
+        "SELECT ?x { ?s ex:r ?x } LIMIT 4",
+        "SELECT ?x { ?x ex:r ?r { SELECT ?x ?o { ?x ex:p ?o } LIMIT 3 } }",
+        "SELECT ?x { ?x ex:p ?o OPTIONAL { SELECT ?x { ?x ex:r ?r } LIMIT 2 } } LIMIT 5",
+    ];
+    for (i, text) in queries.iter().enumerate() {
+        let def = ViewDef::table(format!("{P}{text}"));
+        rt.put(&s, &format!("limit{i}"), def).unwrap();
+    }
+    rt.put(
+        &s,
+        "construct",
+        ViewDef::table(format!(
+            "{P}CONSTRUCT {{ ?x ex:q ?o }} WHERE {{ ?o ex:p ?x }} LIMIT 3"
+        )),
+    )
+    .unwrap();
+    rt.round(&s);
+    let opts = QueryOptions {
+        views: Some(rt.clone()),
+        ..Default::default()
+    };
+    let alternate = QueryOptions {
+        aggregate_errors: Some(AggregateErrors::Sparkles),
+        ..opts.clone()
+    };
+    let mut reads: Vec<String> = (0..queries.len())
+        .map(|i| {
+            format!(
+                "{P}SELECT ?x {{ SERVICE view:read {{ [] view:name \"limit{i}\" ; view:bind ?x }} }}"
+            )
+        })
+        .collect();
+    reads.push(format!(
+        "{P}SELECT ?subject ?object {{ SERVICE view:read {{ [] view:name 'construct'; view:bind ?subject, ?object }} }}"
+    ));
+    let snap = s.snapshot();
+    let held: Vec<_> = reads
+        .iter()
+        .map(|q| bag(drain(&snap, q, &opts, 1).unwrap().0))
+        .collect();
+    for (q, held) in reads.iter().zip(&held) {
+        assert!(!held.is_empty(), "{q}");
+        assert_eq!(&bag(drain(&snap, q, &alternate, 1).unwrap().0), held, "{q}");
+    }
+    for i in 10..40 {
+        upd(
+            &s,
+            &format!("INSERT DATA {{ ex:a{i} ex:p ex:a{i} ; ex:r \"0{i}\" }}"),
+        );
+        rt.round(&s);
+    }
+    for (q, held) in reads.iter().zip(&held) {
+        assert_eq!(&bag(drain(&snap, q, &opts, 1).unwrap().0), held, "{q}");
+    }
 }
 
 #[test]
@@ -1037,7 +1120,7 @@ fn rebuilt_construct_hashes_the_native_values_terms() {
         "cdt",
         ViewDef::table(format!(
             "{P}CONSTRUCT {{ _:b ex:q ?x }} WHERE {{
-            {{ {values} }} UNION {{ SELECT ?x WHERE {{ {values} }} LIMIT 1 }}
+            {{ {values} }} UNION {{ SELECT ?x WHERE {{ {values} }} ORDER BY (EXISTS {{ ?s ex:q ?q }}) LIMIT 1 }}
         }}",
         )),
     )

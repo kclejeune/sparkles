@@ -241,6 +241,11 @@ impl Group {
         self.gann.as_ref().map_or(0, |m| m.allocation_size())
     }
 
+    /// The row of each group in the output.
+    pub(super) fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.slots.iter().filter_map(|g| g.out.as_ref())
+    }
+
     fn push_group(&mut self, key: Row) -> u32 {
         let slot = self.slots.len() as u32;
         self.index.insert(key.clone(), slot);

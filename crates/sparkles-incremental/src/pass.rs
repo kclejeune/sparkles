@@ -1065,7 +1065,6 @@ impl<'a> Pass<'a> {
         vars: &[u32],
         dataset: Option<&spargebra::algebra::QueryDataset>,
     ) -> Result<Changes> {
-        let t0 = Instant::now();
         let variables: Vec<Variable> = vars
             .iter()
             .map(|&v| Variable::new_unchecked(self.vars[v as usize].clone()))
@@ -1078,6 +1077,74 @@ impl<'a> Pass<'a> {
             },
             base_iri: self.base.clone(),
         };
+        let width = vars.len();
+        let mut z = super::zset::ZSet::new();
+        let mut z_lease = self.scratch_lease();
+        self.run_query(&q, width, &mut |row, decoded| {
+            let next_bytes = (z.len() as u64 + 1)
+                .saturating_mul(row_bytes(width))
+                .saturating_add(decoded);
+            if next_bytes > z_lease.bytes() {
+                z_lease.try_set(next_bytes)?;
+            }
+            z.add(row, 1);
+            Ok(())
+        })?;
+        let changes = z.into_changes();
+        let changes_bytes = (changes.len() as u64).saturating_mul(row_bytes(width));
+        z_lease.try_set(changes_bytes)?;
+        self.push_output_lease(z_lease);
+        Ok(changes)
+    }
+
+    /// Evaluate the whole SELECT pattern `pattern`, whose variables are `vars`, and
+    /// return its rows in the order of its answer, each run of equal rows once with its
+    /// number of rows.
+    pub fn evaluate_ordered(
+        &mut self,
+        pattern: &GraphPattern,
+        vars: &[u32],
+        dataset: Option<&spargebra::algebra::QueryDataset>,
+    ) -> Result<Vec<(Row, u64)>> {
+        let q = Query::Select {
+            dataset: dataset.cloned(),
+            pattern: pattern.clone(),
+            base_iri: self.base.clone(),
+        };
+        let width = vars.len();
+        let mut out: Vec<(Row, u64)> = Vec::new();
+        let mut lease = self.scratch_lease();
+        self.run_query(&q, width, &mut |row, decoded| {
+            if let Some(last) = out.last_mut()
+                && last.0 == row
+            {
+                last.1 += 1;
+                return Ok(());
+            }
+            let slot = std::mem::size_of::<(Row, u64)>();
+            let slots = sparkles_budget::sizes::vec_grown(out.capacity(), out.len(), 1, slot);
+            let next = (slots as u64 * slot as u64)
+                .saturating_add((out.len() as u64 + 1) * width as u64 * 8)
+                .saturating_add(decoded);
+            if next > lease.bytes() {
+                lease.try_set(next)?;
+            }
+            out.push((row, 1));
+            Ok(())
+        })?;
+        self.push_output_lease(lease);
+        Ok(out)
+    }
+
+    /// Run `q`, whose answer has `width` columns, and give `sink` each row in the
+    /// circuit's ids with the bytes of the terms decoded so far.
+    fn run_query(
+        &mut self,
+        q: &Query,
+        width: usize,
+        sink: &mut dyn FnMut(Row, u64) -> Result<()>,
+    ) -> Result<()> {
+        let t0 = Instant::now();
         let child = match &self.budget {
             Some(b) => b.child_parent(self.pool.as_ref())?,
             None => None,
@@ -1114,19 +1181,21 @@ impl<'a> Pass<'a> {
         let r = if parent.is_some() {
             sparkles_core::sparql::execute_query_with_parent(
                 self.new.clone(),
-                &q,
+                q,
                 &opts,
                 0.0,
                 parent,
             )?
         } else {
-            sparkles_core::sparql::execute_query(self.new.clone(), &q, &opts, 0.0)?
+            sparkles_core::sparql::execute_query(self.new.clone(), q, &opts, 0.0)?
         };
         let snap = self.new.clone();
-        let width = r.table().width();
-        let mut z = super::zset::ZSet::new();
+        if r.table().width() != width {
+            return Err(Error::Corrupt(
+                "a recompute node's evaluation returned other columns".into(),
+            ));
+        }
         let mut decoded: FxHashMap<Id, Id> = FxHashMap::default();
-        let mut z_lease = self.scratch_lease();
         let mut terms_tracked = self.terms.bytes();
         for i in 0..r.table().len() {
             let mut row: Vec<Id> = Vec::with_capacity(width);
@@ -1151,14 +1220,7 @@ impl<'a> Pass<'a> {
                 };
                 row.push(m);
             }
-            let row: Row = row.into();
-            let next_bytes = (z.len() as u64 + 1)
-                .saturating_mul(row_bytes(width))
-                .saturating_add((decoded.len() as u64) * 24);
-            if next_bytes > z_lease.bytes() {
-                z_lease.try_set(next_bytes)?;
-            }
-            z.add(row, 1);
+            sink(row.into(), decoded.len() as u64 * 24)?;
             if i % 1024 == 1023 {
                 let now_terms = self.terms.bytes();
                 self.sync_op_state(&mut terms_tracked, now_terms)?;
@@ -1169,21 +1231,11 @@ impl<'a> Pass<'a> {
         }
         let now_terms = self.terms.bytes();
         self.sync_op_state(&mut terms_tracked, now_terms)?;
-        let r_width = r.table().width();
         drop(decoded);
         drop(r);
         self.stats.recompute += t0.elapsed();
         self.stats.recomputes += 1;
-        if r_width != vars.len() {
-            return Err(Error::Corrupt(
-                "a recompute node's evaluation returned other columns".into(),
-            ));
-        }
-        let changes = z.into_changes();
-        let changes_bytes = (changes.len() as u64).saturating_mul(row_bytes(width));
-        z_lease.try_set(changes_bytes)?;
-        self.push_output_lease(z_lease);
-        Ok(changes)
+        Ok(())
     }
 }
 

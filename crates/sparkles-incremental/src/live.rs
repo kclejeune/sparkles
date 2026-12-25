@@ -8,6 +8,7 @@
 //! decoded once per pass and shared by every subscriber.
 
 use super::compile::Kind;
+use super::ops::moves::{self, Diff, Run};
 use oxrdf::Term;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use sparkles_budget::MemoryLease;
@@ -24,7 +25,7 @@ pub struct LiveRow {
     /// how many times the row was added or removed
     pub count: u64,
     /// The row's position in an ordered window's result, 0 for the first row (spec F13
-    /// §4.4), and `None` for a query without `ORDER BY` and `LIMIT`. The copies of a row
+    /// §4.4), and `None` for a query without `ORDER BY`. The copies of a row
     /// with a count above 1 stand at the consecutive positions from it. A removed row
     /// has its position before the change and an added row its position after it, and
     /// the rows that stay keep their relative order, so removing the removed rows and
@@ -70,8 +71,7 @@ impl LiveEvent {
         }
     }
 
-    /// Whether the event's rows carry positions, which an ordered window's do. Such
-    /// events do not [`merge`](Self::merge).
+    /// Whether the event's rows carry positions, which an ordered query's do.
     pub fn positioned(&self) -> bool {
         let any = |rows: &[LiveRow]| rows.iter().any(|r| r.position.is_some());
         match self {
@@ -94,9 +94,8 @@ impl LiveEvent {
     /// `coalesceMs`), or `None` when they do not merge (an error, or a change that does
     /// not follow on).
     pub fn merge(&self, next: &LiveEvent) -> Option<LiveEvent> {
-        // rows with positions are sent one change at a time
         if self.positioned() || next.positioned() {
-            return None;
+            return self.merge_positioned(next);
         }
         match (self, next) {
             (
@@ -214,6 +213,117 @@ impl LiveEvent {
     }
 }
 
+/// A positioned diff's rows by reference.
+type RowDiff<'a> = Diff<&'a Vec<Option<Term>>>;
+
+/// The rows of a diff event as runs, or `None` when one has no position.
+fn runs<'a>(removed: &'a [LiveRow], added: &'a [LiveRow]) -> Option<RowDiff<'a>> {
+    let side = |rows: &'a [LiveRow]| {
+        rows.iter()
+            .map(|r| {
+                Some(Run {
+                    pos: r.position?,
+                    count: r.count,
+                    row: &r.terms,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    Some(Diff {
+        removed: side(removed)?,
+        added: side(added)?,
+    })
+}
+
+fn positioned_rows(runs: Vec<Run<&Vec<Option<Term>>>>) -> Arc<[LiveRow]> {
+    runs.into_iter()
+        .map(|r| LiveRow {
+            terms: r.row.clone(),
+            count: r.count,
+            position: Some(r.pos),
+        })
+        .collect()
+}
+
+impl LiveEvent {
+    /// [`merge`](Self::merge) for rows with positions: the positioned diff that two
+    /// consecutive ones amount to, or the ordered result after a diff.
+    fn merge_positioned(&self, next: &LiveEvent) -> Option<LiveEvent> {
+        let LiveEvent::Diff {
+            from: f2,
+            commit: c2,
+            removed: r2,
+            added: a2,
+        } = next
+        else {
+            return None;
+        };
+        let second = runs(r2, a2)?;
+        match self {
+            LiveEvent::Diff {
+                from,
+                commit,
+                removed,
+                added,
+            } if commit == f2 => {
+                let net = moves::compose(&runs(removed, added)?, &second);
+                Some(LiveEvent::Diff {
+                    commit: *c2,
+                    from: *from,
+                    removed: positioned_rows(net.removed),
+                    added: positioned_rows(net.added),
+                })
+            }
+            LiveEvent::Snapshot {
+                commit,
+                vars,
+                rows,
+                value: None,
+                reset,
+            } if commit == f2 => {
+                let old: Vec<_> = rows.iter().map(|r| (&r.terms, r.count)).collect();
+                let mut at = 0;
+                let rows = moves::apply(&old, &second)?
+                    .into_iter()
+                    .map(|(terms, count)| {
+                        let position = Some(at);
+                        at += count;
+                        LiveRow {
+                            terms: terms.clone(),
+                            count,
+                            position,
+                        }
+                    })
+                    .collect();
+                Some(LiveEvent::Snapshot {
+                    commit: *c2,
+                    vars: vars.clone(),
+                    rows,
+                    value: None,
+                    reset: *reset,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The bytes of the event's decoded rows.
+    fn row_bytes(&self) -> u64 {
+        let sum = |rows: &[LiveRow]| {
+            std::mem::size_of_val(rows) as u64
+                + rows
+                    .iter()
+                    .map(|r| crate::circuit::decoded_row_bytes(&r.terms))
+                    .sum::<u64>()
+        };
+        match self {
+            LiveEvent::Snapshot { rows, .. } => sum(rows),
+            LiveEvent::Diff { removed, added, .. } => sum(removed) + sum(added),
+            _ => 0,
+        }
+    }
+}
+
 /// How a live query starts.
 #[derive(Clone, Debug, Default)]
 pub struct LiveOptions {
@@ -221,6 +331,10 @@ pub struct LiveOptions {
     /// it to the circuit's commit when the runtime can compute it, and a `reset`
     /// otherwise
     pub after: Option<u64>,
+    /// The order that the rows held at `after` are in, from [`LiveQuery::order`]. An
+    /// ordered query resumes with a positioned diff only in the same order, since rows
+    /// that `ORDER BY` does not tell apart may stand otherwise after a restart.
+    pub order: Option<u64>,
     /// the budget of the circuit and the decoded event queue (the runtime's default when `None`)
     pub max_memory_bytes: Option<u64>,
     /// the principal the per-principal limit counts against
@@ -250,11 +364,21 @@ impl QueuedLease {
 
 /// Support-aware evidence configuration stamp (`managed_generation`, `evidence_key`)
 /// observed when a live event was produced.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct EvidenceStamp {
     pub(crate) managed_gen: u64,
     pub(crate) key: Option<String>,
+    /// the order an ordered result's rows were in, which says nothing about evidence
+    pub(crate) order: Option<u64>,
 }
+
+impl PartialEq for EvidenceStamp {
+    fn eq(&self, o: &Self) -> bool {
+        self.managed_gen == o.managed_gen && self.key == o.key
+    }
+}
+
+impl Eq for EvidenceStamp {}
 
 /// One queued live event paired with the detached pool lease covering its decoded rows.
 ///
@@ -265,6 +389,8 @@ pub struct QueuedEvent {
     pub event: LiveEvent,
     pub(crate) pinned: Option<Pinned>,
     pub(crate) stamp: Option<EvidenceStamp>,
+    /// the order of the rows an ordered query's subscriber holds after the event
+    pub order: Option<u64>,
     lease: Option<Arc<QueuedLease>>,
 }
 
@@ -274,6 +400,7 @@ impl QueuedEvent {
             event,
             pinned: None,
             stamp: None,
+            order: None,
             lease,
         }
     }
@@ -286,6 +413,7 @@ impl QueuedEvent {
         Self {
             event,
             pinned: None,
+            order: stamp.as_ref().and_then(|s| s.order),
             stamp,
             lease,
         }
@@ -637,6 +765,8 @@ pub struct LiveQuery {
     pub(crate) slot: Arc<super::runtime::Cell>,
     pub(crate) kind: Kind,
     pub(crate) vars: Arc<[String]>,
+    /// the order of the rows of the latest event taken
+    pub(crate) order: Mutex<Option<u64>>,
     pub(crate) _count: Count,
 }
 
@@ -659,6 +789,19 @@ impl LiveQuery {
     /// CONSTRUCT, none for ASK).
     pub fn vars(&self) -> &[String] {
         &self.vars
+    }
+
+    /// The name of the order that an ordered query's rows are in after the latest event
+    /// taken, to resume with [`LiveOptions::order`]. `None` for other queries.
+    pub fn order(&self) -> Option<u64> {
+        *self.order.lock()
+    }
+
+    fn deliver(&self, e: QueuedEvent) -> LiveEvent {
+        if e.event.commit().is_some() {
+            *self.order.lock() = e.order;
+        }
+        e.event
     }
 
     fn take(&self, q: &mut MutexGuard<'_, Queue>) -> Option<QueuedEvent> {
@@ -813,7 +956,7 @@ impl LiveQuery {
         loop {
             if let Some(e) = self.take(&mut q) {
                 drop(q);
-                return Some(e.event);
+                return Some(self.deliver(e));
             }
             if q.closed {
                 return None;
@@ -824,7 +967,7 @@ impl LiveQuery {
                     if self.shared.cv.wait_until(&mut q, t).timed_out() {
                         let out = self.take(&mut q);
                         drop(q);
-                        return out.map(|e| e.event);
+                        return out.map(|e| self.deliver(e));
                     }
                 }
             }
@@ -836,12 +979,12 @@ impl LiveQuery {
         let mut q = self.shared.queue.lock();
         let out = self.take(&mut q);
         drop(q);
-        out.map(|e| e.event)
+        out.map(|e| self.deliver(e))
     }
 
     /// The next event, awaiting it. `None` once the subscription has ended.
     pub async fn recv(&self) -> Option<LiveEvent> {
-        self.recv_leased().await.map(|e| e.event)
+        self.recv_leased().await.map(|e| self.deliver(e))
     }
 
     /// Retain the queue's decoded grant until delivery completes.
@@ -878,8 +1021,13 @@ impl LiveQuery {
             return None;
         }
         let size = |e: &QueuedEvent| e.lease.as_ref().map_or(0, |l| l.bytes);
-        let bytes = size(a).checked_add(size(b))?;
-        let scratch = (a.event.rows() + b.event.rows()) as u64 * 192;
+        let mut bytes = size(a).checked_add(size(b))?;
+        let mut scratch = (a.event.rows() + b.event.rows()) as u64 * 192;
+        let positioned = a.event.positioned() || b.event.positioned();
+        if positioned {
+            // a diff can split the runs of the event before it, whose rows then double
+            scratch = scratch.checked_add(bytes)?.checked_mul(2)?;
+        }
         let total = bytes.checked_add(scratch)?;
         if total > self.shared.byte_limit {
             return None;
@@ -892,10 +1040,16 @@ impl LiveQuery {
             .transpose()
             .ok()?;
         let event = a.event.merge(&b.event)?;
+        if positioned {
+            bytes = event.row_bytes().min(total);
+            scratch = total - bytes;
+        }
         if let Some(c) = &mut credit {
             c.shrink(scratch).ok()?;
         }
-        Some(QueuedEvent::new(event, QueuedLease::new(bytes, credit)))
+        let mut merged = QueuedEvent::new(event, QueuedLease::new(bytes, credit));
+        merged.order = b.order;
+        Some(merged)
     }
 
     /// End the subscription and wake every thread waiting for its next event.
@@ -1039,6 +1193,7 @@ pub(crate) mod tests {
         let gen1_stamp = EvidenceStamp {
             managed_gen: gen1,
             key: None,
+            order: None,
         };
         let commit = store.head_commit().seq;
         let vars: Arc<[String]> = Arc::from(vec!["s".to_string()]);
@@ -1147,6 +1302,7 @@ pub(crate) mod tests {
         let cur_stamp = EvidenceStamp {
             managed_gen: store.managed_generation(),
             key: None,
+            order: None,
         };
         let sub_for_hook = Arc::clone(&sub);
         let mut saw_start = false;

@@ -42,6 +42,8 @@ mod graph_view_tests;
 #[cfg(test)]
 mod internal_tests;
 #[cfg(test)]
+mod ordered_runtime_tests;
+#[cfg(test)]
 mod prov_tests;
 #[cfg(test)]
 mod runtime_tests;

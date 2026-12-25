@@ -141,6 +141,20 @@ impl SortKey {
         totally_ordered(self.value.as_ref())
     }
 
+    /// Whether [`order_cmp`] orders the key's value totally with every other value for
+    /// which this holds. [`totally_ordered`] leaves out further kinds, whose sorts keep
+    /// the general path. Dates, times and durations compare by an instant or by a length
+    /// that extends their partial order, NaN stands after the other numbers, and ties
+    /// compare by lexical form. Composite literals may be incomparable, and a triple term
+    /// may hold one.
+    pub fn orders_totally(&self) -> bool {
+        match &self.value {
+            Some(Value::Triple(_)) => false,
+            Some(Value::Other { dt, .. }) => !super::cdt::is_cdt(dt),
+            _ => true,
+        }
+    }
+
     /// Bytes this key keeps beyond its own size, for memory accounting.
     pub fn payload_bytes(&self) -> u64 {
         match &self.value {

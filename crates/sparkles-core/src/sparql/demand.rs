@@ -474,9 +474,8 @@ fn effect_free(expr: &Expr, left: &mut usize) -> bool {
         Expr::Const(_) | Expr::Lit(..) | Expr::Var(_) | Expr::Bound(_) => true,
         Expr::Exists(_) => false,
         Expr::Call(Func::Ext(_) | Func::Registered(_), _) => false,
-        Expr::Call(Func::Builtin(_) | Func::Cast(_), args) | Expr::Coalesce(args) => {
-            args.iter().all(|a| effect_free(a, left))
-        }
+        Expr::Call(Func::Builtin(_) | Func::Cast(_) | Func::TermForm, args)
+        | Expr::Coalesce(args) => args.iter().all(|a| effect_free(a, left)),
         Expr::Or(a, b)
         | Expr::And(a, b)
         | Expr::Eq(a, b)

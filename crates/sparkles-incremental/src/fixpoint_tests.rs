@@ -806,7 +806,9 @@ fn recomputed_star_observes_hidden_graph_creation_and_removal() {
         Graphs::Only(GraphRule::new(["default"], &[])),
         Graphs::none(),
     ));
-    let text = format!("{PREFIX}SELECT ?y WHERE {{ :n0 :p* ?y }} LIMIT 1");
+    let text = format!(
+        "{PREFIX}SELECT ?y WHERE {{ :n0 :p* ?y }} ORDER BY (EXISTS {{ ?y :q ?z }}) LIMIT 1"
+    );
     let parsed = sparql::parse_query(&text, None, &[]).unwrap();
     let mut c = Circuit::new(compile(&parsed, None).unwrap(), Some(access));
     assert!(c.root.has_recompute());
