@@ -53,6 +53,18 @@ impl Remote {
         Self::with_credentials(normalize(&raw, insecure)?, creds)
     }
 
+    /// The server as [`open`](Self::open) finds it, with the token of its saved login
+    /// whatever `SPARKLES_TOKEN` holds, or `None` without one. The commands that manage
+    /// the saved login use this.
+    pub fn open_saved(server: Option<&str>, insecure: bool) -> Result<Remote> {
+        let r = Self::open(server, insecure)?;
+        let creds = credentials::load()?;
+        Ok(Remote {
+            token: creds.servers.get(&r.base).map(|c| c.token.clone()),
+            ..r
+        })
+    }
+
     /// Open a client for an already normalized and admitted server base.
     pub fn open_base(base: String) -> Result<Remote> {
         Self::with_credentials(base, credentials::load()?)

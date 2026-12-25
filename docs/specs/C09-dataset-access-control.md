@@ -1159,6 +1159,8 @@ expires = "2026-10-30T12:00:00Z"
 - The first login sets `default_server`, and `--set-default` overrides it.
 - **Token resolution.** Remote commands use `SPARKLES_TOKEN` from the environment, then
   the entry for the normalized server URL, and otherwise no token (anonymous).
+  `auth logout` and `auth status` manage saved logins, so they use the saved entry's
+  token whatever `SPARKLES_TOKEN` holds.
 
 ### 7.4 Minimal remote client
 

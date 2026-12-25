@@ -451,6 +451,61 @@ fn device_login_status_tokens_and_logout() {
     assert_eq!(r.status().as_u16(), 401);
 }
 
+/// `auth logout` and `auth status` act on the saved login, whatever `SPARKLES_TOKEN`
+/// holds: the environment's token stays valid, and the forgotten one is revoked.
+#[test]
+fn logout_revokes_the_saved_token_and_not_the_environments() {
+    let s = start();
+    let (cookie, csrf) = alice_session(&s.url);
+    let http = reqwest::blocking::Client::new();
+    let mint = |name: &str| {
+        let r = http
+            .post(format!("{}/$/auth/tokens", s.url))
+            .header("cookie", &cookie)
+            .header("x-sparkles-csrf", &csrf)
+            .header("content-type", "application/json")
+            .body(format!(r#"{{"name":"{name}"}}"#))
+            .send()
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        let j: serde_json::Value = serde_json::from_slice(&r.bytes().unwrap()).unwrap();
+        (
+            j["id"].as_str().unwrap().to_string(),
+            j["token"].as_str().unwrap().to_string(),
+        )
+    };
+    let ((saved_id, saved), (env_id, env)) = (mint("saved"), mint("env"));
+    let l =
+        run(sparkles(s.home.path()).args(["auth", "login", "--server", &s.url, "--token", &saved]));
+    assert!(l.status.success(), "{}", stderr(&l));
+    let st = run(sparkles(s.home.path())
+        .env("SPARKLES_TOKEN", &env)
+        .args(["auth", "status"]));
+    assert!(
+        stdout(&st).contains(&saved_id) && !stdout(&st).contains(&env_id),
+        "{}",
+        stdout(&st)
+    );
+    let lo = run(sparkles(s.home.path())
+        .env("SPARKLES_TOKEN", &env)
+        .args(["auth", "logout"]));
+    assert!(lo.status.success(), "{}", stderr(&lo));
+    let status = |token: &str| {
+        http.get(format!("{}/$/whoami", s.url))
+            .bearer_auth(token)
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!((status(&saved), status(&env)), (401, 200));
+    // a server without a saved login is reported with the environment's token
+    let st = run(sparkles(s.home.path())
+        .env("SPARKLES_TOKEN", &env)
+        .args(["auth", "status", "--server", &s.url]));
+    assert!(stdout(&st).contains(&env_id), "{}", stdout(&st));
+}
+
 #[test]
 fn browser_login() {
     let s = start();

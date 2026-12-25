@@ -96,11 +96,12 @@ pub fn login(
     Ok(())
 }
 
-/// `sparkles auth logout`: revoke the token on the server and forget it.
+/// `sparkles auth logout`: revoke the saved token on the server and forget it. A token in
+/// `SPARKLES_TOKEN` is neither used nor revoked.
 pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
-    let r = Remote::open(server, insecure)?;
+    let r = Remote::open_saved(server, insecure)?;
     let mut all = super::credentials::load()?;
-    if !all.servers.contains_key(&r.base) {
+    if r.token.is_none() {
         bail!("not logged in to {}", r.base);
     }
     match r.check(r.req(Method::DELETE, "/$/auth/tokens/self").send(), None) {
@@ -113,10 +114,14 @@ pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
     }
     super::credentials::save(&all)?;
     println!("Logged out of {}", r.base);
+    if std::env::var("SPARKLES_TOKEN").is_ok_and(|t| !t.is_empty()) {
+        eprintln!("note: SPARKLES_TOKEN is still set, and remote commands use it");
+    }
     Ok(())
 }
 
-/// `sparkles auth status`
+/// `sparkles auth status`: each saved login by its own token. A server given without a
+/// saved login is reported with `SPARKLES_TOKEN`.
 pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
     let all = super::credentials::load()?;
     let servers: Vec<String> = match server {
@@ -130,7 +135,11 @@ pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
     for base in servers {
         let default = all.default_server.as_deref() == Some(base.as_str());
         println!("{base}{}", if default { " (default)" } else { "" });
-        let r = Remote::open(Some(&base), true)?;
+        let r = if all.servers.contains_key(&base) {
+            Remote::open_saved(Some(&base), true)?
+        } else {
+            Remote::open(Some(&base), true)?
+        };
         if r.token.is_none() {
             println!("  not logged in");
             continue;
