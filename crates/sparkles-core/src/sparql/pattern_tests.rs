@@ -517,13 +517,11 @@ fn random_differential() {
                 same(&s, q, None);
             }
             if step == 1 {
-                let r = s
-                    .compact_with(&CompactOptions {
-                        partial: Some(PartialMode::Always),
-                        ..Default::default()
-                    })
-                    .unwrap();
-                let _ = r;
+                s.compact_with(&CompactOptions {
+                    partial: Some(PartialMode::Always),
+                    ..Default::default()
+                })
+                .unwrap();
                 if let Some(d) = s.snapshot().generation.dir.clone()
                     && s.snapshot().generation.patterns.file.is_some()
                 {

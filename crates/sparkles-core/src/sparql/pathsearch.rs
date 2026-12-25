@@ -91,8 +91,6 @@ use context::lookup_weight_charged;
 #[cfg(test)]
 use engine::Engine;
 #[cfg(test)]
-use jobs::ban_yen_prefix_edges;
-#[cfg(test)]
 use oxrdf::Term;
 #[cfg(test)]
 use reader::{copy_slice_checked, fill_undef_checked, push_row_checked};

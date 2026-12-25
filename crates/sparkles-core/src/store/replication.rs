@@ -4877,26 +4877,15 @@ mod tests {
         next_bnode_stats::reset();
         let mut reader = store.commit_next_bnodes();
         let mut walked = Vec::new();
-        let started = std::time::Instant::now();
         for s in base + 1..=head {
             walked.push((s, reader.get(s).unwrap()));
         }
-        let walk_time = started.elapsed();
         drop(reader);
         let stats = next_bnode_stats::get();
         assert_eq!(walked, legacy);
         assert_eq!(stats.whole_log_scans, 0, "{stats:?}");
         assert_eq!(stats.walks_opened, 1, "{stats:?}");
         assert_eq!(stats.walk_buffer_bytes, wal::NEXT_BNODES_BUFFER as u64);
-        let started = std::time::Instant::now();
-        for s in base + 1..=head {
-            store.commit_next_bnode(s).unwrap();
-        }
-        eprintln!(
-            "{} commits over a {len}-byte log: walk {walk_time:?}, per-commit lookups {:?}",
-            head - base,
-            started.elapsed()
-        );
 
         // Damage: a byte flipped in each record of the first transactions, and in the
         // large transaction's first, middle and last records and its commit record. The

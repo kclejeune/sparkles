@@ -278,52 +278,42 @@ pub(super) fn thread_local_decoder_live() -> bool {
     CACHED_CODECS.with(|cache| cache.decoder.borrow().is_some())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "zstd"))]
 mod tests {
     use super::*;
 
     #[test]
     fn codec_working_set_bounds_cover_active_backend() {
-        #[cfg(not(feature = "zstd"))]
-        {
-            assert_eq!(encoder_working_set_bytes(), 16 * 1024);
-            assert_eq!(decoder_working_set_bytes(), 0);
-        }
+        // Verify the conservative constants strictly cover a real level-1 CCtx after
+        // compressing a full 320 KiB column (`RUN_BLOCK * 10`) and a real DCtx after
+        // decompressing it.
+        let raw: Vec<u8> = (0..(32 * 1024 * 10))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let mut cctx = zstd::zstd_safe::CCtx::create();
+        cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(1))
+            .unwrap();
+        let mut comp = Vec::with_capacity(max_compressed_size(raw.len()));
+        cctx.compress2(&mut comp, &raw).unwrap();
+        let actual_enc = cctx.sizeof();
+        assert!(
+            actual_enc <= encoder_working_set_bytes(),
+            "zstd level-1 CCtx ({actual_enc} B) exceeded encoder_working_set_bytes() ({} B)",
+            encoder_working_set_bytes()
+        );
 
-        #[cfg(feature = "zstd")]
-        {
-            // Verify the conservative constants strictly cover a real level-1 CCtx after
-            // compressing a full 320 KiB column (`RUN_BLOCK * 10`) and a real DCtx after
-            // decompressing it.
-            let raw: Vec<u8> = (0..(32 * 1024 * 10))
-                .map(|i| ((i * 31 + 17) & 0xff) as u8)
-                .collect();
-            let mut cctx = zstd::zstd_safe::CCtx::create();
-            cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(1))
-                .unwrap();
-            let mut comp = Vec::with_capacity(max_compressed_size(raw.len()));
-            cctx.compress2(&mut comp, &raw).unwrap();
-            let actual_enc = cctx.sizeof();
-            assert!(
-                actual_enc <= encoder_working_set_bytes(),
-                "zstd level-1 CCtx ({actual_enc} B) exceeded encoder_working_set_bytes() ({} B)",
-                encoder_working_set_bytes()
-            );
-
-            let mut dctx = zstd::zstd_safe::DCtx::create();
-            let mut out = Vec::with_capacity(raw.len());
-            let n = dctx.decompress(&mut out, &comp).unwrap();
-            assert_eq!(n, raw.len());
-            let actual_dec = dctx.sizeof();
-            assert!(
-                actual_dec <= decoder_working_set_bytes(),
-                "zstd DCtx ({actual_dec} B) exceeded decoder_working_set_bytes() ({} B)",
-                decoder_working_set_bytes()
-            );
-        }
+        let mut dctx = zstd::zstd_safe::DCtx::create();
+        let mut out = Vec::with_capacity(raw.len());
+        let n = dctx.decompress(&mut out, &comp).unwrap();
+        assert_eq!(n, raw.len());
+        let actual_dec = dctx.sizeof();
+        assert!(
+            actual_dec <= decoder_working_set_bytes(),
+            "zstd DCtx ({actual_dec} B) exceeded decoder_working_set_bytes() ({} B)",
+            decoder_working_set_bytes()
+        );
     }
 
-    #[cfg(feature = "zstd")]
     #[test]
     fn scoped_zstd_codec_and_decoder_release_contexts_on_drop_without_populating_tls() {
         // Run on a fresh thread so no prior test in this binary has populated TLS.
@@ -374,7 +364,6 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(feature = "zstd")]
     #[test]
     fn cached_zstd_contexts_reuse_independent_slots() {
         std::thread::spawn(|| {
@@ -405,7 +394,7 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(all(feature = "zstd", target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn cached_zstd_contexts_drop_before_tls_teardown_fallback() {
         const RAW: &[u8] = b"builder block during TLS teardown";

@@ -2937,8 +2937,6 @@ mod tests {
             },
         );
         assert_eq!(keep(&h), [1]);
-        h.pins.clear();
-        h.retention.max_bytes = None;
     }
 
     #[test]

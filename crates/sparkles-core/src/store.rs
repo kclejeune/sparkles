@@ -19690,9 +19690,6 @@ mod ordinary_sync_tests {
         writer.tail.lock().direct = state;
         drop(writer);
         assert_eq!(std::fs::read(&wal_path).unwrap(), before);
-        eprintln!(
-            "controlled real Direct::handle None; cached Off; WAL bytes untouched; requested direct remains true"
-        );
     }
 
     // A requested option or an acquired handle is not capability evidence. This
@@ -19799,9 +19796,6 @@ mod ordinary_sync_tests {
                     "direct={direct}, unavailable={unavailable}, panic={panic}"
                 );
                 assert_observed(&probe, path);
-                eprintln!(
-                    "observed success/unwind requested_direct={direct} controlled_unavailable={unavailable} calibrated_direct={calibrated} panic={panic}: actual {path:?}, counts {before:?} -> {expected:?}"
-                );
                 assert!(store.writer.try_lock().is_some());
                 if !panic {
                     assert_eq!(store.snapshot().commit, head + 1);
@@ -19857,9 +19851,6 @@ mod ordinary_sync_tests {
                 expected[SyncPath::Buffered as usize] += 1;
                 assert_observed(&probe, SyncPath::Buffered);
             }
-            eprintln!(
-                "injected vocabulary error requested_direct={direct} controlled_unavailable={unavailable} calibrated_direct={calibrated}: actual {path:?}, counts {before:?} -> {expected:?}"
-            );
             assert_eq!(counts(&store), expected);
             assert!(matches!(insert(&store, "poisoned"), Err(Error::Poisoned)));
             assert_eq!(counts(&store), expected);
@@ -19898,10 +19889,6 @@ mod ordinary_sync_tests {
             expected[SyncPath::Buffered as usize] += 1;
             assert_eq!(counts(&store), expected);
             assert_observed(&probe, SyncPath::Buffered);
-            eprintln!(
-                "direct-false caller adapter calibrated_direct={calibrated} controlled_unavailable={unavailable}: exercised={}; actual Buffered",
-                probe.skipped.get()
-            );
             drop(store);
             let reopened = Store::open(dir.path(), Default::default()).unwrap();
             assert_eq!(reopened.snapshot().commit, head + 1);
@@ -20061,10 +20048,6 @@ mod ordinary_sync_tests {
                 );
             }
             assert_eq!(counts(&store), expected);
-            eprintln!(
-                "sample counts {before:?} -> {expected:?}; publication {:?}; no acknowledgement; published head {head}",
-                probe.last.get()
-            );
             assert_eq!(store.snapshot().commit, head);
             assert!(matches!(insert(&store, "poisoned"), Err(Error::Poisoned)));
             assert_eq!(counts(&store), expected);

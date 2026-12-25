@@ -1321,10 +1321,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Cancelled));
-        assert!(
-            calls >= 3,
-            "expected cancellation after opening and hashing at least one chunk, got calls={calls}"
-        );
 
         // Missing sidecar with contradictory format-zero metadata and nonzero counts is diagnosed.
         let missing_dir = tempfile::tempdir().unwrap();

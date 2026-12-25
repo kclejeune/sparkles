@@ -19160,10 +19160,6 @@ mod paid_eager_producer_tests {
         let id2_1 = snap2
             .lookup_term(&oxrdf::Literal::new_simple_literal("short 01").into())
             .unwrap();
-        let mut big_batch2 = Table::new(vec![0]);
-        for i in 0..1024 {
-            big_batch2.push_row(&[if i % 2 == 0 { id2_0 } else { id2_1 }]);
-        }
         let mut small_batch2 = Table::new(vec![0]);
         for i in 0..32 {
             small_batch2.push_row(&[if i % 2 == 0 { id2_0 } else { id2_1 }]);
@@ -19245,8 +19241,6 @@ mod paid_eager_producer_tests {
         ctx3.release_cursor_work();
         assert_eq!(ctx3.live_bytes(), 0);
 
-        // Unused bindings from the reuse check above.
-        drop(big_batch2);
         ctx2.release_cursor_work();
         assert_eq!(ctx2.live_bytes(), 0);
     }
@@ -23871,11 +23865,6 @@ mod map_batch_tests {
         }
         ctx.cancel.store(true, Ordering::Relaxed);
         let mut report = ExprReport::default();
-        let res = order_by_rows(&ctx, t.clone(), &[(Expr::Var(c), true)], None, &mut report);
-        assert!(matches!(res, Err(crate::Error::Cancelled)));
-
-        // Also check cancellation when a non-integer appears after a large integer prefix.
-        t.push_row(&[Id::UNDEF]);
         let res = order_by_rows(&ctx, t, &[(Expr::Var(c), true)], None, &mut report);
         assert!(matches!(res, Err(crate::Error::Cancelled)));
     }

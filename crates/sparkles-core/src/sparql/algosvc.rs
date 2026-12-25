@@ -3200,10 +3200,6 @@ mod projection_capacity_tests {
             assert_eq!(out.lease.as_ref().unwrap().bytes, capacity);
             assert!(out.lease.as_ref().unwrap().service.is_none());
             let bound = 8 * out.table.width() * out.table.len;
-            eprintln!(
-                "GRAPH_ACCUMULATION {}",
-                serde_json::json!({"context":"public-planner-ActiveGraph-Var", "graphs":graphs, "rows":out.table.len, "width":out.table.width(), "copy_visits":visits.get(), "allocated_column_cells":cells.get(), "linear_bound":bound, "cached_projections":graphs, "retained_capacity_bytes":capacity,"column_capacities":out.table.cols.iter().map(Vec::capacity).collect::<Vec<_>>(), "columns":out.table.cols.iter().map(|c|c.iter().map(|id|id.0).collect::<Vec<_>>()).collect::<Vec<_>>()})
-            );
             observed.push((graphs, visits.get(), cells.get(), bound));
         }
         observed

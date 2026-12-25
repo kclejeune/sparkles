@@ -176,9 +176,6 @@ fn merging_two_passes_gives_one_pass() {
         AggregateFunction::Sample,
     ] {
         let agg = agg(func, true, false);
-        let mut whole = Running::new(&agg, true);
-        whole.init(3);
-        fold(&ctx, &mut whole, &values, &slots);
         for split in [0, 1, 4, 10] {
             let (mut left, mut right) = (Running::new(&agg, true), Running::new(&agg, true));
             left.init(3);
@@ -198,7 +195,6 @@ fn merging_two_passes_gives_one_pass() {
                 agg.func
             );
         }
-        let _ = results(&ctx, &mut whole, 3);
     }
 }
 

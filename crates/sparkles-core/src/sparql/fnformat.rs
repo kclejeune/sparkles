@@ -1396,17 +1396,8 @@ mod tests {
                 panic!("{label}: expected format_number_checked to fit within ceiling {ceiling}")
             });
             assert!(
-                max_admitted <= *ceiling,
-                "{label}: admitted {max_admitted} exceeded ceiling {ceiling}"
-            );
-            assert!(
                 (stats.peak_live as u64) <= max_admitted,
                 "{label}: live peak {} exceeded admitted {max_admitted} (ceiling {ceiling})",
-                stats.peak_live
-            );
-            assert!(
-                (stats.peak_live as u64) <= *ceiling,
-                "{label}: live peak {} exceeded ceiling {ceiling}",
                 stats.peak_live
             );
             if *label == "pos-infinity-large-prefix" {

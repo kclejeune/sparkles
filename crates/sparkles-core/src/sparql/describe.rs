@@ -2449,7 +2449,6 @@ mod reification_hoisting_tests {
             hoist_evicted: false,
         };
         HOIST_BUILDS.with(|c| c.set(0));
-        HOIST_EVICTIONS.with(|c| c.set(0));
         capped_d.describe_all(vec![s_id], true).unwrap();
         assert!(
             HOIST_BUILDS.with(std::cell::Cell::get) >= 1,

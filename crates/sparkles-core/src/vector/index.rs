@@ -4106,7 +4106,6 @@ mod tests {
             "offset=5000 Dot must trigger HalfSpace f32 fallback"
         );
         assert!(dot5k_f32 >= 0.95);
-        let _ = dot5k_f16;
     }
 
     #[test]

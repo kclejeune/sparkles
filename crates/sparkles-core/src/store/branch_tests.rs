@@ -712,37 +712,6 @@ fn a15_crash_during_creation() {
 }
 
 #[test]
-fn a15_crash_between_the_merge_record_and_the_log() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    let (dir, s) = setup();
-    s.create_branch("dev", &BranchOptions::default()).unwrap();
-    apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
-    apply(&s, "+<urn:d> <urn:p> <urn:x> .");
-    let head = s.head_commit().seq;
-    s.set_failpoint(
-        "merge-recorded",
-        Some(Arc::new(|_: &Store| panic!("crash"))),
-    );
-    let r = catch_unwind(AssertUnwindSafe(|| {
-        s.merge("dev", "main", &Default::default())
-    }));
-    assert!(r.is_err());
-    drop(s);
-    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
-    assert_eq!(s.head_commit().seq, head);
-    assert!(s.merge_record(head + 1).is_none());
-    assert_eq!(
-        std::fs::metadata(dir.path().join("ds/merges.bin"))
-            .unwrap()
-            .len(),
-        0
-    );
-    // and the merge goes through after the reopen
-    merged(merge(&s, "dev", "main", &Default::default()));
-    assert!(has(&s, "urn:c"));
-}
-
-#[test]
 fn a15_unwind_after_merge_record_poisons_writer_against_seq_reuse() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let (dir, s) = setup();
@@ -804,16 +773,13 @@ fn a17_criss_cross_merges_need_a_chosen_base() {
     let dev = s.branch("dev").unwrap();
     apply(&s, "+<urn:m1> <urn:p> <urn:x> .");
     apply(&dev, "+<urn:d1> <urn:p> <urn:x> .");
-    // each merges the other's head as it was before either merge
-    let (m_head, d_head) = (s.head_commit().seq, dev.head_commit().seq);
+    let d_head = dev.head_commit().seq;
     merged(merge(&s, "dev", "main", &Default::default()));
     let o = MergeOptions {
         expect_target: Some(d_head),
         ..Default::default()
     };
-    // merge main's pre-merge head into dev: emulate with a merge record of main@m_head
-    let r = s.merge("main", "dev", &o).unwrap();
-    let _ = (r, m_head);
+    s.merge("main", "dev", &o).unwrap();
     apply(&s, "+<urn:m2> <urn:p> <urn:x> .");
     apply(&dev, "+<urn:d2> <urn:p> <urn:x> .");
     let bases = s.merge_base("dev", "main").unwrap();

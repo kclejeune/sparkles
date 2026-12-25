@@ -3763,7 +3763,6 @@ mod tests {
             update_parsed_as(&store, &parsed, &opts, crate::commit::CommitKind::Update).unwrap();
         assert_eq!(stats.inserted, 2);
         assert_eq!(stats.operations, 1);
-        assert!(stats.timing.parse_ms >= 0.0);
         let n = crate::sparql::query(
             store.snapshot(),
             "SELECT * WHERE { ?s <urn:p> ?o }",

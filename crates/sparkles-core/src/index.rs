@@ -4740,14 +4740,12 @@ mod tests {
             assert_eq!(&*blk.cols[c], &*idx.decode_col(3, c).unwrap());
         }
         // a read-through view keeps nothing
-        let through = cache.read_through();
         let empty = BlockCache::new(1 << 26);
         empty
             .read_through()
             .warm(&idx, &blocks, mask, &|| Ok(()))
             .unwrap();
         assert!(!empty.has_cols(&idx, 0, mask));
-        let _ = through;
     }
 
     fn warm_fixture(rows: usize) -> (tempfile::TempDir, PermIndex) {
@@ -6072,7 +6070,6 @@ mod codec_probe {
                     let keys: Vec<Key> = (s..e).map(|i| blk.key(i)).collect();
                     for c in 0..4 {
                         let vals: Vec<u64> = keys.iter().map(|k| k[c]).collect();
-                        let none = vec![false; vals.len()];
                         let mut first = vec![false; vals.len()];
                         first[0] = true;
                         // a column restarts where any column before it changes
@@ -6084,7 +6081,6 @@ mod codec_probe {
                         pf[c] += pfor_size(&vals, &restart);
                         z3[c] += zstd_size(&vals, 3);
                         z9[c] += zstd_size(&vals, 9);
-                        let _ = none;
                     }
                 }
             }

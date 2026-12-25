@@ -879,9 +879,7 @@ mod tests {
         );
         assert_eq!(score(Metric::Cosine, &a, norm(&a), &[0.0; 3], 0.0), None);
         assert_eq!(score(Metric::Dot, &a, 0.0, &[1.0, 2.0], 0.0), None);
-        // a long vector: the lanes give the same sum however the loop is compiled
         let long: Vec<f32> = (0..1000).map(|i| (i as f32).sin()).collect();
-        assert_eq!(dot(&long, &long), dot(&long, &long));
         let c = score(Metric::Cosine, &long, norm(&long), &long, norm(&long)).unwrap();
         assert!((c - 1.0).abs() < 1e-6);
         // bit-exact parity between runtime-dispatched AVX2 and portable 8-lane scalar

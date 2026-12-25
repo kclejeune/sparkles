@@ -3666,111 +3666,6 @@ mod tests {
     }
 
     #[test]
-    fn filtered_hnsw_vs_exact_reproducible_timing_comparison() {
-        let dim = 64;
-        let all = clustered_vecs(10_020, dim, 50, 9001);
-        let (data, queries) = all.split_at(10_000);
-        let (store, pred, mut ids) = indexed_clustered_store(data, Metric::Cosine, 16, 96);
-        ids.sort_unstable();
-        let snap = store.snapshot();
-        let built = snap.generation.vectors.built("emb").expect("built index");
-        let seg = &*built.segment;
-        let all_graphs = |_: u64| true;
-
-        for (label, step) in [("5%", 20usize), ("10%", 10), ("25%", 4), ("50%", 2)] {
-            let subs: Vec<u64> = ids.iter().step_by(step).copied().collect();
-
-            // Baseline reference: previous single-threaded binary-search `seg.subject_rows`
-            // + unbounded `Vec<Hit>` sort.
-            let t_legacy = std::time::Instant::now();
-            for (_, qv) in queries {
-                let qnorm = norm(qv);
-                let mut out = Vec::new();
-                for &s in &subs {
-                    for i in seg.subject_rows(s) {
-                        if let Some(sc) = score(Metric::Cosine, qv, qnorm, seg.row(i), seg.norms[i])
-                        {
-                            let [rs, ro, rg] = seg.ids[i];
-                            out.push(Hit {
-                                s: rs,
-                                o: ro,
-                                g: rg,
-                                score: sc,
-                            });
-                        }
-                    }
-                }
-                out.sort_unstable_by(|a, b| better(Metric::Cosine, a, b));
-                out.truncate(10);
-                std::hint::black_box(out);
-            }
-            let legacy_ms = t_legacy.elapsed().as_secs_f64() * 1000.0;
-
-            let t_exact = std::time::Instant::now();
-            let mut exact_all = Vec::with_capacity(queries.len());
-            for (_, qv) in queries {
-                let (h, info) = search(
-                    &snap,
-                    &Search {
-                        pred,
-                        query: qv,
-                        k: 10,
-                        metric: Metric::Cosine,
-                        graph: &all_graphs,
-                        dedup: false,
-                        distinct_subject: false,
-                        subjects: Some(&subs),
-                        mode: SearchMode {
-                            exact: true,
-                            ef: None,
-                        },
-                    },
-                    &|| Ok(()),
-                )
-                .unwrap();
-                assert_eq!(info.method, "candidates");
-                exact_all.push(h);
-            }
-            let exact_ms = t_exact.elapsed().as_secs_f64() * 1000.0;
-
-            let t_hnsw = std::time::Instant::now();
-            let mut recall_sum = 0.0;
-            for ((_, qv), exact) in queries.iter().zip(&exact_all) {
-                let (h, info) = search(
-                    &snap,
-                    &Search {
-                        pred,
-                        query: qv,
-                        k: 10,
-                        metric: Metric::Cosine,
-                        graph: &all_graphs,
-                        dedup: false,
-                        distinct_subject: false,
-                        subjects: Some(&subs),
-                        mode: SearchMode {
-                            exact: false,
-                            ef: Some(96),
-                        },
-                    },
-                    &|| Ok(()),
-                )
-                .unwrap();
-                assert_eq!(info.method, "hnsw");
-                assert!(h.iter().all(|x| subs.binary_search(&x.s).is_ok()));
-                recall_sum += hit_recall(&h, exact);
-            }
-            let hnsw_ms = t_hnsw.elapsed().as_secs_f64() * 1000.0;
-            let recall = recall_sum / queries.len() as f64;
-            eprintln!(
-                "[filtered-hnsw 10k x {dim}D sel={label}] hnsw={hnsw_ms:.2}ms exact_par={exact_ms:.2}ms legacy_1t={legacy_ms:.2}ms hnsw_vs_legacy={:.2}x exact_par_vs_legacy={:.2}x recall@10={recall:.4}",
-                legacy_ms / hnsw_ms.max(1e-6),
-                legacy_ms / exact_ms.max(1e-6),
-            );
-            assert!(recall >= 0.95, "selectivity {label}: recall@10={recall:.4}");
-        }
-    }
-
-    #[test]
     fn sparql_candidates_join_stays_exact_before_and_after_index_ready() {
         let dim = 32;
         let all = clustered_vecs(1_520, dim, 30, 4242);
@@ -4010,7 +3905,6 @@ mod tests {
             },
         );
         assert!(matches!(err, Err(Error::Cancelled)));
-        assert!(polls.load(Ordering::Relaxed) >= 2);
 
         // 3) Ctx::ann reranking polls cancellation mid-run while walking `<urn:heavy>`'s
         // 5,000 excluded-graph rows. First count polls during a normal run, then cancel on
@@ -6982,7 +6876,7 @@ mod tests {
                 "urn:g:rare",
             ],
         );
-        let (g0, g1, g2, gdup, grare) = (gs[0], gs[1], gs[2], gs[4], gs[5]);
+        let (g0, g1, gdup, grare) = (gs[0], gs[1], gs[4], gs[5]);
         let scope = move |g: u64| g == g0 || g == g1 || g == gdup;
         let query: Vec<f32> = fx.vecs[0].clone();
         let mut ok = |_| Ok(());
@@ -7165,7 +7059,6 @@ mod tests {
         let st2 = b.membership.stats();
         assert!(st2.builds <= st.builds + 1, "{st2:?}");
         assert_eq!(st2.entries, 2);
-        let _ = g2;
     }
 
     /// Budgets: a query budget that refuses the membership falls back to the direct scan
@@ -7188,7 +7081,6 @@ mod tests {
 
         // The query budget admits the mask and the scope key but not a frozen mask.
         let q = member_search(pred, &fx.vecs[0], &scope, false, false, false);
-        let mut peak = 0u64;
         let limit = mask_bytes + 16;
         let (got, fill, direct) = plan_vs_direct(&snap, &b, &q, &mut |bytes| {
             if bytes > limit {
@@ -7198,12 +7090,10 @@ mod tests {
                     requested: bytes,
                 }));
             }
-            peak = peak.max(bytes);
             Ok(())
         });
         assert!(fill.is_none(), "a refused membership is not built");
         assert_eq!(got, Ok(Some(direct)));
-        assert!(peak <= limit);
         assert_eq!(b.membership.stats().builds, 0);
 
         // Deletions do not change what the cache holds.

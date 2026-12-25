@@ -905,10 +905,6 @@ mod tests {
         concat[8] = Some(Literal::new_simple_literal("1,3,2,3").into());
         assert_ne!(aggregate_row_code("all", &sample, 0), code);
         assert_ne!(aggregate_row_code("all", &concat, 0), code);
-        let concat_bits = code & 255;
-        for sample in 1..=3 {
-            assert_eq!(((sample << 8) | concat_bits) & 255, concat_bits);
-        }
     }
     #[test]
     fn concat_oracle_refuses_changed_rdf_string_spelling() {

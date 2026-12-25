@@ -4390,7 +4390,7 @@ fn checked_graph_r12_refuses_graph_binding_index_candidate() {
     let text = checked_graph_binding_query();
     // The filter's list, which the candidate copies after the phase.
     let size = 101 * std::mem::size_of::<crate::sparql::expr::Expr>();
-    let (outcome, rows, events, _, seen, allocated) =
+    let (outcome, _, events, _, seen, allocated) =
         checked_join_order_at_phase(&store, &text, GRAPH_INDEX_PHASE, 0, false, false, size);
     outcome.unwrap();
     assert!(events > 0, "the phase is reached");
@@ -4398,7 +4398,6 @@ fn checked_graph_r12_refuses_graph_binding_index_candidate() {
         allocated > seen,
         "the candidate copies the list after the phase"
     );
-    let _ = rows;
     for (cancel, fill) in [(true, false), (false, true)] {
         let (outcome, rows, _, _, seen, allocated) =
             checked_join_order_at_phase(&store, &text, GRAPH_INDEX_PHASE, 0, cancel, fill, size);
@@ -5106,17 +5105,14 @@ fn ordinary_exists_deduped_vectors_compact_and_charge_capacity() {
         unreachable!();
     };
     let mut exists_expr = None;
-    let mut exists_gp = None;
     super::walk::visit_algebra_ordinary::<()>(super::walk::Algebra::Pattern(&pattern), |item| {
-        if let super::walk::Algebra::Expr(e @ spargebra::algebra::Expression::Exists(p)) = item {
+        if let super::walk::Algebra::Expr(e @ spargebra::algebra::Expression::Exists(_)) = item {
             exists_expr = Some(e.clone());
-            exists_gp = Some(p.as_ref());
         }
         Ok(())
     })
     .unwrap();
     let exists_expr = exists_expr.expect("EXISTS expr");
-    let exists_gp = exists_gp.expect("EXISTS pattern");
 
     let mut ctx = ctx::Ctx::new(store.snapshot());
     ctx.mem_limit = 4 << 20;
@@ -5244,7 +5240,6 @@ fn ordinary_exists_deduped_vectors_compact_and_charge_capacity() {
         cursor::plan_bytes(&filter_node) >= spare_bytes,
         "plan_bytes fallback must include retained capacity (>= {spare_bytes})"
     );
-    let _ = exists_gp;
 }
 
 #[test]

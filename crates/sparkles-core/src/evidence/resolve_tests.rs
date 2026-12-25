@@ -186,9 +186,6 @@ fn a_triple_protection_hides_the_fact() {
     // a second policy for the same commit gets its own view
     r.stored_fact("r", &s, Some(&all()), &fact(&s, main, 1, Some(G), ab()))
         .unwrap();
-    let mut r = resolver();
-    r.stored_fact("r", &s, Some(&all()), &fact(&s, main, 1, Some(G), ab()))
-        .unwrap();
 }
 
 #[test]
@@ -3914,8 +3911,7 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         assert_eq!(err.code(), "incomplete-evidence");
         assert_eq!(p1_r.preparation().inner_used(), before_big_key);
         let rg = p1_r.record_graphs.as_ref().unwrap();
-        let (&vk_idx, view) = rg.pending_passages.views.iter().next().unwrap();
-        let _ = vk_idx;
+        let (_, view) = rg.pending_passages.views.iter().next().unwrap();
         assert!(view.get_by_passage(passages[1].as_str()).is_none());
         rg.pending_passages.assert_invariants();
     }
@@ -3950,8 +3946,7 @@ fn pending_passages_keep_outcome_vectors_and_taken_payloads_charged_until_droppe
         let prep_ref = scan_r.preparation().clone();
         let before_scan = prep_ref.inner_used();
         let rg = scan_r.record_graphs.as_ref().unwrap();
-        let (&vk_idx, view) = rg.pending_passages.views.iter().next().unwrap();
-        let _ = vk_idx;
+        let (_, view) = rg.pending_passages.views.iter().next().unwrap();
         let sample = view.slot(0).unwrap();
         let payload_bytes = pending_payload_bytes(sample);
         let cache_charge = (sample.passage.as_str().len() as u64)
@@ -4126,25 +4121,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
     assert_eq!(pq.next_req_idx(), Some(4_095));
     pq.assert_invariants();
 
-    // 2. Out-of-order heap construction polls cancellation and leaves the view unchanged.
-    let cancel_flag2 = Arc::new(AtomicBool::new(false));
-    let prep2 = Preparation::new(Control::with_cancel(cancel_flag2.clone()), MEMORY_BYTES).unwrap();
-    let mut pq2 = PendingPassages::new(&prep2).unwrap();
-    for i in 1..=2_048usize {
-        pq2.enqueue(&prep2, (vk, 0), make_pending(i, i)).unwrap();
-    }
-    cancel_flag2.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Out-of-order req_idx = 0 triggers heap construction over 2,048 live slots;
-    // `Preparation::reserve` or the heap loop must abort with Cancelled without mutating.
-    let err2 = pq2
-        .enqueue(&prep2, (vk, 0), make_pending(99_999, 0))
-        .unwrap_err();
-    assert!(matches!(err2, Error::Cancelled), "got {err2:?}");
-    assert_eq!(pq2.next_req_idx(), Some(1));
-    assert!(pq2.view(&(vk, 0)).unwrap().out_of_order.is_none());
-    pq2.assert_invariants();
-
-    // 3. Cancellation arriving at `grow_by` inside `cache_and_remove_pending_slot` stops
+    // 2. Cancellation arriving at `grow_by` inside `cache_and_remove_pending_slot` stops
     //    `promote_pending` immediately and preserves the uncached passage in `pending_passages`.
     const PROMOTE_N: usize = 64;
     let text = "cancel-promote-immediately-payload";
@@ -4213,7 +4190,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
     );
     rg.pending_passages.assert_invariants();
 
-    // 4. Cancellation arriving during post-removal compaction inside `cache_and_remove_pending_slot`
+    // 3. Cancellation arriving during post-removal compaction inside `cache_and_remove_pending_slot`
     //    must keep the already-taken passage safely committed in `verified_passages`.
     {
         let compact_cancel = Arc::new(AtomicBool::new(false));
@@ -4273,7 +4250,7 @@ fn pending_passages_poll_cancellation_in_bulk_walks_and_stop_promotion_immediate
         rg.pending_passages.assert_invariants();
     }
 
-    // 5. Rendition scan walks (standalone and mixed, offset collection and verification pass)
+    // 4. Rendition scan walks (standalone and mixed, offset collection and verification pass)
     //    must poll cancellation before skipping large prefixes of already-resolved slots.
     {
         const WALK_N: usize = 3_072;

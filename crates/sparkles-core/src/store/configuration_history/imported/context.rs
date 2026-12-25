@@ -1198,16 +1198,3 @@ pub(super) fn verify_legacy_unbound_base<'a>(
     }
     preparation.check()
 }
-
-#[cfg(test)]
-impl Sources {
-    /// Tests enter the private resolver through real captured source owners.
-    pub(in crate::store) fn test_resolve_prior(
-        &self,
-        start: Sha256Digest,
-        identity: ConfigurationIdentity,
-        preparation: &Preparation,
-    ) -> Result<()> {
-        resolve_prior(self, source_index(self, start)?, identity, preparation)
-    }
-}

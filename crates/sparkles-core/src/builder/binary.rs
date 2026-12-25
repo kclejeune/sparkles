@@ -673,9 +673,6 @@ mod tests {
             &stats.charsets,
             &stats.correlations.get().unwrap().node_sets,
         ] {
-            if !sets.is_empty() {
-                let _ = &sets[0];
-            }
             assert_eq!(sets.len(), sets[..].len());
             assert!(sets.is_empty());
         }

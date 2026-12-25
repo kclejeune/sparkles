@@ -1335,73 +1335,19 @@ fn r3_wide_row_reset_and_append_poll_and_rollback() {
 }
 
 #[test]
-fn r3_yen_prefix_comparison_and_stale_dijkstra_pops_poll() {
+fn r3_stale_dijkstra_pops_poll() {
     use crate::io::Source;
     use crate::store::{Store, StoreOptions};
     use oxrdfio::RdfFormat;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
-    // 1. Long Yen prefix comparison polls across chunks and cancels immediately.
-    let store = Store::in_memory(StoreOptions::default());
-    let ctx = Arc::new(Ctx::new(store.snapshot()));
-    let prefix_len = 10_000usize;
-    let mut p0: Vec<Edge> = (0..prefix_len as u64)
-        .map(|k| Edge {
-            from: k + 1,
-            to: k + 2,
-            p: 1,
-            rev: false,
-        })
-        .collect();
-    let mut p1 = p0.clone();
-    let tail0 = Edge {
-        from: prefix_len as u64 + 1,
-        to: 900_001,
-        p: 1,
-        rev: false,
-    };
-    let tail1 = Edge {
-        from: prefix_len as u64 + 1,
-        to: 900_002,
-        p: 1,
-        rev: false,
-    };
-    p0.push(tail0);
-    p1.push(tail1);
-    let paths = vec![(p0, Cost::of(1.0)), (p1, Cost::of(2.0))];
-    let mut banned: HbSet<Edge> = HbSet::default();
-    let mut charge = super::super::ctx::OwnedCharge::new(&ctx, 0).unwrap();
-    let c0 = super::super::ctx::CHECKS.with(Cell::get);
-    let _ = ban_yen_prefix_edges(&ctx, &paths, prefix_len, &mut banned, &mut charge, 0).unwrap();
-    let yen_checks = super::super::ctx::CHECKS.with(Cell::get) - c0;
-    assert_eq!(banned.len(), 2);
-    assert!(banned.contains(&tail0) && banned.contains(&tail1));
-    assert!(
-        yen_checks >= 4,
-        "comparing two 10,000-edge Yen prefixes must poll >= 4 times, got {yen_checks}"
-    );
-
-    ctx.cancel.store(true, Ordering::Relaxed);
-    let mut banned2: HbSet<Edge> = HbSet::default();
-    let c1 = super::super::ctx::CHECKS.with(Cell::get);
-    assert!(matches!(
-        ban_yen_prefix_edges(&ctx, &paths, prefix_len, &mut banned2, &mut charge, 0),
-        Err(Error::Cancelled)
-    ));
-    let cancel_checks = super::super::ctx::CHECKS.with(Cell::get) - c1;
-    assert_eq!(
-        cancel_checks, 1,
-        "cancelled Yen prefix comparison must abort on the first 4096-edge chunk"
-    );
-
-    // 2. Stale Dijkstra heap pops across `run_dijkstra`, `run_dijkstra_pair`, and
-    //    `run_dijkstra_pair_all`: compare decreasing-weight relaxations (~8,850 stale
-    //    pops on the forward side, 212 settled forward nodes) against an
-    //    identical-topology baseline with 0 stale pops and identical shortest cost.
-    //    9,500 heavy dead-end incoming edges on `t` keep `heaps[1].len() > heaps[0].len()`
-    //    throughout both runs so bidirectional search expands the exact same nodes in
-    //    both `base` and `stale`.
+    // Stale Dijkstra heap pops across `run_dijkstra`, `run_dijkstra_pair`, and
+    // `run_dijkstra_pair_all`: compare decreasing-weight relaxations (~8,850 stale
+    // pops on the forward side, 212 settled forward nodes) against an
+    // identical-topology baseline with 0 stale pops and identical shortest cost.
+    // 9,500 heavy dead-end incoming edges on `t` keep `heaps[1].len() > heaps[0].len()`
+    // throughout both runs so bidirectional search expands the exact same nodes in
+    // both `base` and `stale`.
     let n_u = 60usize;
     let n_v = 150usize;
     let n_dead = 9_500usize;

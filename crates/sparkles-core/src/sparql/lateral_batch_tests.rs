@@ -1063,10 +1063,6 @@ fn cursor_reuses_one_template_across_skewed_pulls() {
         rows.sort();
         assert_eq!(rows, format_rows(&reference, false));
         let batches = LATERAL_BATCH_RUNS.get();
-        eprintln!(
-            "skewed lateral per-key plans={plans} cursor batches={batches} templates={}",
-            LATERAL_PLANS.get()
-        );
         assert_eq!(plans, 128);
         assert!(batches > 1);
         assert_eq!(LATERAL_PLANS.get(), 1);

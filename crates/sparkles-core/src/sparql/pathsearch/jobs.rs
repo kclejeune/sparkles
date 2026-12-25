@@ -673,58 +673,6 @@ pub(super) enum YenMode {
     },
 }
 
-#[cfg(test)]
-pub(super) fn ban_yen_prefix_edges(
-    ctx: &Ctx,
-    paths: &[(Vec<Edge>, Cost)],
-    i: usize,
-    banned_edges: &mut HbSet<Edge>,
-    charge: &mut super::super::ctx::OwnedCharge,
-    mut loop_base: u64,
-) -> Result<u64> {
-    let cur_edges = &paths.last().unwrap().0;
-    let root_slice = &cur_edges[..i];
-    let mut cmp_work = 0usize;
-    for (p, _) in paths {
-        if p.len() <= i {
-            cmp_work += 1;
-            if cmp_work >= 4096 {
-                cmp_work = 0;
-                ctx.check()?;
-            }
-            continue;
-        }
-        let mut same = true;
-        if i == 0 {
-            cmp_work += 1;
-            if cmp_work >= 4096 {
-                cmp_work = 0;
-                ctx.check()?;
-            }
-        } else {
-            let mut pos = 0usize;
-            while pos < i {
-                let chunk = (i - pos).min(4096 - cmp_work);
-                let eq = p[pos..pos + chunk] == root_slice[pos..pos + chunk];
-                cmp_work += chunk;
-                if cmp_work >= 4096 {
-                    cmp_work = 0;
-                    ctx.check()?;
-                }
-                if !eq {
-                    same = false;
-                    break;
-                }
-                pos += chunk;
-            }
-        }
-        if same {
-            (_, loop_base) = insert_hb_set(banned_edges, p[i], charge, loop_base)?;
-        }
-    }
-    Ok(loop_base)
-}
-
 /// Capacity-aware charged prefix trie over accepted Yen paths for `O(branch_degree)`
 /// banned-edge lookup, shared by resumable (`YenJob`) and eager (`Engine::yen`).
 #[derive(Default)]

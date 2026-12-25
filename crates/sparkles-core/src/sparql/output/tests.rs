@@ -916,7 +916,6 @@ fn receiving_exact_contribution_does_not_consume_or_strand_a_live_siblings_credi
     )
     .unwrap();
     let original = root.budget.ctx.charge(4096).unwrap();
-    let sibling = vec![7u8; 4096];
     let preparation = root.budget.ctx.source_preparation.as_ref().unwrap();
     let base = preparation.inner_used();
     let live = root.budget.ctx.live_bytes();
@@ -936,8 +935,6 @@ fn receiving_exact_contribution_does_not_consume_or_strand_a_live_siblings_credi
     drop(reservation);
     assert_eq!(preparation.inner_used(), base);
     assert_eq!(root.budget.ctx.live_bytes(), live);
-    assert!(sibling.iter().all(|b| *b == 7));
-    drop(sibling);
     drop(original);
 }
 

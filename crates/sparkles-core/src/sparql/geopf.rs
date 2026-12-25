@@ -1959,10 +1959,6 @@ ex:far geo:hasGeometry ex:gf . ex:gf geo:asKML "<Point><coordinates>40,40</coord
         let q =
             format!("SELECT ?g {{ ?g geo:asWKT ?w FILTER(geof:relate(?w, {GA}, \"FF*FF****\")) }}");
         warned(&q, "do not intersect");
-        let q = format!(
-            "SELECT ?g {{ ?g geo:asWKT ?w BIND(5 AS ?r) FILTER(geof:metricDistance(?w, {GA}) < ?r) }}"
-        );
-        let _ = q;
         let q =
             format!("SELECT ?g {{ ?g geo:asWKT ?w FILTER(geof:metricDistance(?w, {GA}) > 5) }}");
         warned(&q, "lower bound");

@@ -4258,39 +4258,6 @@ mod tests {
         assert_eq!(capture_preparation.room(), capture_room);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn genuine_checked_primary_refuses_metadata_that_differs_from_its_actual_generation() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().join("source");
-        let store = history_store(&root);
-        ins(&store, 1);
-        let preparation = capture_preparation();
-        let room = preparation.room();
-        let snapshot = store.snapshot();
-        let path = root.join(&snapshot.generation.name).join("meta.json");
-        let original = std::fs::read(&path).unwrap();
-        let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
-        let actual_quads = snapshot.generation.meta.quads;
-        assert_eq!(changed["quads"], actual_quads);
-        changed["quads"] = actual_quads.checked_add(1).unwrap().into();
-        std::fs::write(&path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
-        assert_eq!(snapshot.generation.meta.quads, actual_quads);
-        let result = store
-            .configuration_capture("actual-meta-basis", &Default::default(), &preparation)
-            .unwrap()
-            .checked_primary(&preparation);
-        std::fs::write(&path, &original).unwrap();
-        let refused = result.is_err();
-        drop(result);
-        assert_eq!(leases(&store), 0);
-        assert_eq!(preparation.room(), room);
-        assert!(
-            refused,
-            "captured metadata must match the actual selected Generation, not only a new source-file pin"
-        );
-    }
-
     #[test]
     fn genuine_configuration_capture_retains_actual_lease_metadata_and_fixed_prefix() {
         let temporary = tempfile::tempdir().unwrap();

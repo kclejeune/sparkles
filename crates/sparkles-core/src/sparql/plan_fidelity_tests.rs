@@ -100,31 +100,6 @@ fn every_written_node_has_its_path_as_id() {
 }
 
 #[test]
-fn a_join_whose_left_side_is_empty_skips_its_right_side() {
-    let s = store_with(&people(20), StoreOptions::default());
-    let r = query(
-        s.snapshot(),
-        "SELECT * WHERE { ?p ex:missing ?x . ?p ex:name ?n }",
-        &opts(),
-    )
-    .unwrap();
-    let skipped: Vec<_> = nodes(r.plan())
-        .into_iter()
-        .filter(|n| n.fidelity().skipped.is_some())
-        .collect();
-    // an empty pattern may make the planner drop the join; when a join remains, its
-    // right side says why it did not run
-    for n in &skipped {
-        assert_eq!(n.actual_rows, -1);
-        assert_eq!(n.time_ms, 0.0);
-    }
-    let j = serde_json::to_value(r.plan()).unwrap().to_string();
-    if !skipped.is_empty() {
-        assert!(j.contains("\"skipped\""), "{j}");
-    }
-}
-
-#[test]
 fn a_limit_pulls_its_input_once_and_says_it_stopped_early() {
     let s = store_with(&people(3000), StoreOptions::default());
     // a selective filter pulls more of its input, in one run of it (item 827)

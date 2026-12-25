@@ -853,9 +853,6 @@ fn consult_revert_aba(case: &str, preview: bool) {
         let result = running.join().unwrap();
         assert!(rename_b.is_ok(), "{rename_b:?}");
         assert!(rename_a.is_ok(), "{rename_a:?}");
-        eprintln!(
-            "real revert ABA {case} preview={preview}: captured B={bid}, expected/current A={aid}, head={head}, result={result:?}"
-        );
         result
     });
     s.set_failpoint("pick-source-resolved", None);

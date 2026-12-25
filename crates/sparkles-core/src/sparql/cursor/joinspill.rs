@@ -2792,10 +2792,6 @@ mod tests {
                                 spilled += 1;
                             }
                             result.sort();
-                            let case = format!(
-                                "{} heavy {heavy} right {right:?} ordered {ordered} cap {cap}",
-                                node.operator()
-                            );
                             assert_eq!(result.len(), expected.len(), "{case}");
                             assert_eq!(result, expected, "{case}");
                         }

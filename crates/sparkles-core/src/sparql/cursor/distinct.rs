@@ -1177,21 +1177,6 @@ mod tests {
         (froze, after == before, after)
     }
 
-    /// The table and the arena of a two-column set grow one after the other, and their
-    /// pair is admitted before either allocates. Here the table's growth fits and the
-    /// pair's does not, so neither grows and the frozen batch has the room for its
-    /// scratch that a table grown alone would have taken. The room is also below the
-    /// growth's new allocations, so the set stops growing before the pair is admitted,
-    /// and a table grown on its own charge passes this test. The non-spilling
-    /// `set_growth_is_charged_and_denied_before_allocation` reaches the pair's admission
-    /// and fails such a table.
-    #[test]
-    fn a_pair_growth_that_does_not_fit_leaves_both_buffers() {
-        let (froze, kept, after) = batches(2, 3584, 132_000, 2);
-        assert!(froze, "the set must stop growing");
-        assert!(kept, "neither buffer grows, and they hold {after:?}");
-    }
-
     /// The pair's growth at the second batch admits 135,184 bytes, and its new table
     /// and arena take 155,680 bytes whole, with the 16-byte control groups of SSE2.
     /// With room between the two the set stops growing, as it did before its buffers

@@ -406,8 +406,6 @@ fn run_op(s: &Store, op: &Op, indexed: bool, fault: Fault) -> Outcome {
         }
         Ok(Err(Error::DryRun(_))) if op.kind == Kind::DryRun => Outcome::NoCommit,
         Ok(Err(Error::PreconditionFailed(_))) if op.kind == Kind::Fails => Outcome::NoCommit,
-        // nothing it does can reach the log
-        Ok(Err(e)) if !op.kind.commits() => Outcome::Uncertain(format!("refused: {e}")),
         Ok(Err(e)) => Outcome::Uncertain(e.to_string()),
     }
 }
