@@ -14,6 +14,7 @@
 
 use super::human_count;
 use super::load::Eta;
+use crate::error::human_bytes;
 use std::time::{Duration, Instant};
 
 /// Separates the phase of a message from its detail.
@@ -147,26 +148,13 @@ pub fn counted(phase: &str, done: u64, total: u64, unit: &str) -> String {
     )
 }
 
-/// [`counted`] for bytes, such as `copying files · 1.2 MB of 3.4 GB`.
+/// [`counted`] for bytes, such as `copying files · 1.2 MiB of 3.4 GiB`.
 pub fn counted_bytes(phase: &str, done: u64, total: u64) -> String {
     format!(
         "{phase}{SEPARATOR}{} of {}",
         human_bytes(done.min(total)),
         human_bytes(total)
     )
-}
-
-/// A size with at most one decimal and a decimal unit, such as `950 B` or `1.2 MB`.
-fn human_bytes(n: u64) -> String {
-    let (div, unit) = match n {
-        0..1_000 => return format!("{n} B"),
-        // From here on, one decimal would round up to 1000.0 kB.
-        1_000..999_950 => (1e3, "kB"),
-        999_950..999_950_000 => (1e6, "MB"),
-        999_950_000..999_950_000_000 => (1e9, "GB"),
-        _ => (1e12, "TB"),
-    };
-    format!("{:.1} {unit}", n as f64 / div)
 }
 
 /// Whether the detail of `message` counts the work done against a total.
@@ -207,10 +195,8 @@ mod tests {
         // a total that grew meanwhile never shows more than all of it
         assert_eq!(counted("x", 9, 5, "rows"), "x · 5 of 5 rows");
         let m = counted_bytes("copying files", 999, 3_400_000_000);
-        assert_eq!(m, "copying files · 999 B of 3.4 GB");
+        assert_eq!(m, "copying files · 999 B of 3.2 GiB");
         assert!(is_counted(&m));
-        assert_eq!(human_bytes(999_949), "999.9 kB");
-        assert_eq!(human_bytes(999_950), "1.0 MB");
     }
 
     #[test]
