@@ -392,24 +392,38 @@ fn print(out: &J, format: &str) -> Result<()> {
 
 // ----------------------------------------------------------- query --live ----
 
-/// A term as text: an IRI in angle brackets, a literal in N-Triples form.
+/// A term of the SPARQL JSON results form in N-Triples form.
 #[cfg(feature = "auth")]
 fn term_text(t: &J) -> String {
+    use oxrdf::{BaseDirection, BlankNodeRef, Literal, NamedNode, NamedNodeRef};
+    let v = &t["value"];
+    let text = v.as_str().unwrap_or("");
     match t["type"].as_str() {
         None => "UNDEF".into(),
-        Some("uri") => format!("<{}>", t["value"].as_str().unwrap_or("")),
-        Some("bnode") => format!("_:{}", t["value"].as_str().unwrap_or("")),
-        Some(_) => {
-            let v = t["value"].as_str().unwrap_or("");
-            let q = format!("{v:?}");
-            if let Some(l) = t["xml:lang"].as_str() {
-                format!("{q}@{l}")
-            } else if let Some(d) = t["datatype"].as_str() {
-                format!("{q}^^<{d}>")
-            } else {
-                q
+        Some("uri") => NamedNodeRef::new_unchecked(text).to_string(),
+        Some("bnode") => BlankNodeRef::new_unchecked(text).to_string(),
+        Some("triple") => format!(
+            "<<( {} {} {} )>>",
+            term_text(&v["subject"]),
+            term_text(&v["predicate"]),
+            term_text(&v["object"])
+        ),
+        Some(_) => match (t["xml:lang"].as_str(), t["its:dir"].as_str()) {
+            (Some(lang), Some(dir)) => {
+                let dir = if dir == "rtl" {
+                    BaseDirection::Rtl
+                } else {
+                    BaseDirection::Ltr
+                };
+                Literal::new_directional_language_tagged_literal_unchecked(text, lang, dir)
             }
+            (Some(lang), None) => Literal::new_language_tagged_literal_unchecked(text, lang),
+            (None, _) => match t["datatype"].as_str() {
+                Some(d) => Literal::new_typed_literal(text, NamedNode::new_unchecked(d)),
+                None => Literal::new_simple_literal(text),
+            },
         }
+        .to_string(),
     }
 }
 
@@ -651,12 +665,66 @@ mod tests {
     #[cfg(feature = "auth")]
     #[test]
     fn live_events_print() {
+        // every kind of term, as the server serializes it
+        let terms = [
+            r#"<<( <urn:s> <urn:p> <<( _:b <urn:p> "o" )>> )>>"#,
+            r#""a\"\\\t\n\u0001\u0000\u007F é""#,
+            r#""x"@en"#,
+            r#""x"@ar--rtl"#,
+            r#""1"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+            "_:b0",
+        ];
+        let mut values: Vec<J> = [
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("urn:s"),
+                oxrdf::NamedNode::new_unchecked("urn:p"),
+                oxrdf::Triple::new(
+                    oxrdf::BlankNode::new_unchecked("b"),
+                    oxrdf::NamedNode::new_unchecked("urn:p"),
+                    oxrdf::Literal::from("o"),
+                ),
+            )
+            .into(),
+            oxrdf::Literal::from("a\"\\\t\n\u{1}\0\u{7f} é").into(),
+            oxrdf::Literal::new_language_tagged_literal_unchecked("x", "en").into(),
+            oxrdf::Literal::new_directional_language_tagged_literal_unchecked(
+                "x",
+                "ar",
+                oxrdf::BaseDirection::Rtl,
+            )
+            .into(),
+            oxrdf::Literal::from(1).into(),
+            oxrdf::BlankNode::new_unchecked("b0").into(),
+        ]
+        .iter()
+        .map(sparkles::sparql::results::term_json)
+        .collect();
+        values.push(J::Null);
         let snap = json!({ "commit": 3, "vars": ["p"], "rows": [{ "values": [{ "type": "uri", "value": "urn:a" }] }], "more": false });
         let mut out = Vec::new();
         print_event(&mut out, "snapshot", &snap, "text").unwrap();
-        let diff = json!({ "commit": 4, "from": 3, "removed": [], "added": [{ "values": [{ "type": "literal", "value": "x", "xml:lang": "en" }], "count": 2 }] });
+        let diff = json!({
+            "commit": 4,
+            "from": 3,
+            "removed": [{ "values": [{ "type": "uri", "value": "urn:a" }] }],
+            "added": [
+                { "values": [{ "type": "literal", "value": "x", "xml:lang": "en" }], "count": 2 },
+                { "values": values, "position": 1 },
+            ],
+        });
         print_event(&mut out, "diff", &diff, "text").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "# snapshot at commit 3: ?p\n<urn:a>\n# commit 4 (from 3)\n- <urn:a>\n\
+                 + \"x\"@en\t(x2)\n+ @1\t{}\tUNDEF\n",
+                terms.join("\t")
+            )
+        );
+        let mut out = Vec::new();
         print_event(&mut out, "diff", &diff, "json").unwrap();
-        assert_eq!(row_text(&diff["added"][0]), "\"x\"@en\t(x2)");
+        let mut expected = diff;
+        expected["event"] = "diff".into();
+        assert_eq!(serde_json::from_slice::<J>(&out).unwrap(), expected);
     }
 }

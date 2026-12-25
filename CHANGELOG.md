@@ -1023,6 +1023,8 @@
 - Shape maps read prefixed names as ShExC does, including an escaped final `.` and
   prefixes such as `a.b:` and `true.x:`. The ShExC writer uses a prefixed name only when
   ShExC can read it back.
+- The text output of `sparkles query --live` prints triple terms, base directions and
+  escaped control characters in N-Triples form.
 
 ### Performance recovery
 
