@@ -8683,6 +8683,21 @@ impl Store {
         self.prefixes.lock().clone()
     }
 
+    /// Copy the dataset prefixes after `admit` accepts a bound on the bytes of the copy.
+    fn prefixes_admitted(
+        &self,
+        admit: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<BTreeMap<String, String>> {
+        let prefixes = self.prefixes.lock();
+        let text: u64 = prefixes
+            .iter()
+            .map(|(name, iri)| (name.len() + iri.len()) as u64)
+            .sum();
+        let nodes = sparkles_budget::sizes::btree_map_bytes::<String, String>(prefixes.len());
+        admit(text.saturating_add(nodes as u64))?;
+        Ok(prefixes.clone())
+    }
+
     /// Copy the dataset prefixes under the caller's preparation controls.
     /// Admission runs before each copy while the prefix map is locked.
     pub fn prefixes_with(

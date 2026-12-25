@@ -544,3 +544,68 @@ fn a_named_lsm_dataset_flushes_runs_within_a_memory_limit() {
         sound(dir.path(), &expected);
     }
 }
+
+/// The prefix map has no size of its own in the build plan, and `max_prefixes: 0` lifts
+/// its limit. Its copy and the encoded metadata are charged before they are allocated.
+#[test]
+fn a_large_prefix_map_cannot_exceed_the_grant_of_a_partial_compaction() {
+    if !default_writer() {
+        return;
+    }
+    const PREFIXES: usize = 200_000;
+    let dir = tempfile::tempdir().unwrap();
+    drop(partitioned(dir.path(), 3000, BuildOptions::default()));
+    let s = Store::open(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: u64::MAX,
+            max_prefixes: 0,
+            build: BuildOptions {
+                memory_budget: Some(MIN_PLAN_BYTES),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    insert(&s, "urn:before");
+    assert_eq!(s.compact_with(&always()).unwrap().mode, "partial");
+
+    // The copy fits in 128 MiB and so does the encoding, below the 64 MiB file limit,
+    // but the two together do not.
+    s.add_prefixes(
+        (0..PREFIXES)
+            .map(|i| (format!("p{i:06}"), format!("urn:{i:0>289}")))
+            .collect(),
+    )
+    .unwrap();
+    let mut copy = 0;
+    let prefixes = s
+        .prefixes_admitted(|bytes| {
+            copy = bytes;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(prefixes.len(), PREFIXES);
+    let encoded = serde_json::to_vec(&prefixes).unwrap().len() as u64;
+    drop(prefixes);
+    assert!(copy < MIN_PLAN_BYTES && encoded < crate::format6::LIMIT);
+    assert!(copy + encoded > MIN_PLAN_BYTES, "{copy} + {encoded}");
+    let refused = s.prefixes_admitted(|_| Err(Error::invalid("refused")));
+    assert!(refused.is_err());
+
+    insert(&s, "urn:after");
+    let expected = dump(&s);
+    let report = s.compact_with(&always()).unwrap();
+    assert_eq!(report.mode, "full", "{report:?}");
+    let reason = report.full_reason.unwrap();
+    assert!(reason.contains("needs more memory"), "{reason}");
+    let snap = s.snapshot();
+    assert!(snap.delta.is_empty());
+    assert_eq!(snap.generation.meta.prefixes.len(), PREFIXES);
+    assert_eq!(dump(&s), expected);
+    no_stray_members(&s);
+    drop(snap);
+    drop(s);
+    sound(dir.path(), &expected);
+}

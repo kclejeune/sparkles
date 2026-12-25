@@ -990,26 +990,28 @@ pub(in crate::store) fn compact(
     )?;
     drop(phase);
     d.reifiers_file = sidecar(dir, &**interrupt, "reifiers.bin", reifiers.bytes > 0)?;
+    let prefixes = store.prefixes_admitted(|bytes| work.standing.try_admit(bytes))?;
     let mut meta = IndexMeta::generation(
         quads,
         terms,
         next_bnode.max(g.meta.next_bnode),
-        store.prefixes(),
+        prefixes,
         g.meta.features.clone(),
         patterns,
         reifiers,
     );
-    // the encoded directory, with the room its buffer takes as it grows
+    // the names and slots that the directory's validation collects, then the encoding
     let members: usize = d.partitions.len()
         + Perm::ALL
             .iter()
             .map(|p| d.permutations.get(*p).len())
             .sum::<usize>();
-    let fences: u64 = d.partitions.iter().map(fence_bytes).sum();
-    let _encoding = work.lease(4 * fences + members as u64 * MEMBER_BYTES)?;
+    let mut phase = work.lease(members as u64 * MEMBER_BYTES)?;
     d.attach(&mut meta)?;
     store.require_generation_reader(meta.required_reader(false))?;
-    IndexMeta::sync_generation(dir, meta.encoded()?, || Ok(()))?;
+    let encoded = meta.encoded_admitted(|bytes| phase.try_admit(bytes))?;
+    IndexMeta::sync_generation(dir, encoded, || Ok(()))?;
+    drop(phase);
     Ok(Ok((meta, rewritten, copied)))
 }
 

@@ -502,16 +502,45 @@ impl IndexMeta {
         u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
     }
     pub(crate) fn encoded(&self) -> Result<Vec<u8>> {
-        let bytes = if self.directory.is_some() {
-            serde_json::to_vec(self)
-        } else {
-            serde_json::to_vec_pretty(self)
+        self.encoded_admitted(|_| Ok(()))
+    }
+
+    /// Encode after `admit` accepts the exact length. The buffer is allocated once at
+    /// that length, so it never holds a second copy while it grows.
+    pub(crate) fn encoded_admitted(
+        &self,
+        admit: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        struct Length(u64);
+        impl std::io::Write for Length {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        .map_err(std::io::Error::from)?;
-        if bytes.len() as u64 > crate::format6::LIMIT {
+        let mut length = Length(0);
+        self.write_json(&mut length)?;
+        if length.0 > crate::format6::LIMIT {
             return Err(Error::invalid("meta.json exceeds 64 MiB"));
         }
+        admit(length.0)?;
+        let mut bytes = Vec::with_capacity(length.0 as usize);
+        self.write_json(&mut bytes)?;
+        debug_assert_eq!(bytes.len() as u64, length.0);
         Ok(bytes)
+    }
+
+    fn write_json(&self, out: impl std::io::Write) -> Result<()> {
+        if self.directory.is_some() {
+            serde_json::to_writer(out, self)
+        } else {
+            serde_json::to_writer_pretty(out, self)
+        }
+        .map_err(std::io::Error::from)?;
+        Ok(())
     }
 
     pub fn has_feature(&self, f: &str) -> bool {
@@ -3046,6 +3075,29 @@ mod tests {
     use super::*;
     use crate::index::{BlockCache, PermIndex};
     use crate::io::{RdfFormat, Source};
+
+    #[test]
+    fn metadata_is_admitted_at_its_exact_encoded_length() {
+        let meta = IndexMeta {
+            // control characters and quotes take more bytes in JSON than in memory
+            prefixes: (0..1000)
+                .map(|i| (format!("p{i}"), "\u{1}\"\\é".repeat(20)))
+                .collect(),
+            ..Default::default()
+        };
+        let mut asked = 0;
+        let bytes = meta
+            .encoded_admitted(|n| {
+                asked = n;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(asked, bytes.len() as u64);
+        assert_eq!(bytes, serde_json::to_vec_pretty(&meta).unwrap());
+        assert_eq!(bytes, meta.encoded().unwrap());
+        let refused = meta.encoded_admitted(|_| Err(Error::invalid("refused")));
+        assert!(refused.is_err());
+    }
 
     // The only global worker is occupied by finish. Waiting for work
     // submitted back to that worker would otherwise hang the test binary.
