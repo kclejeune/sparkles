@@ -114,6 +114,13 @@
   with single checked point-offset validation, and skipped consecutive duplicate
   disclosure links in pinned guard scans.
 
+### SPARQL hang and panic fixes
+
+- **Query planning, `afn:bnode` and explanations.** Fixed planning that never ended when an
+  `OPTIONAL` gave an ARQ property function a list whose cells refer to themselves, a panic
+  in `afn:bnode()` without an argument, which is now an expression error, and a panic in
+  plan explanations whose text has a multi-byte character shortly after a `?`.
+
 ### Pre-v1 simplification
 
 - **Core execution and memory (`S1`–`S3`).** Enabled automatic streaming cursors to

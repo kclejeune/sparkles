@@ -320,11 +320,13 @@ fn shorten_generated(s: &str) -> String {
     while let Some(i) = rest.find('?') {
         out.push_str(&rest[..=i]);
         let tail = &rest[i + 1..];
-        if tail.len() >= 32 && is_generated(&tail[..32]) {
-            out.push_str("agg");
-            rest = &tail[32..];
-        } else {
-            rest = tail;
+        // byte 32 may fall inside a character of a literal or an IRI
+        match tail.split_at_checked(32) {
+            Some((name, after)) if is_generated(name) => {
+                out.push_str("agg");
+                rest = after;
+            }
+            _ => rest = tail,
         }
     }
     out.push_str(rest);

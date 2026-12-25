@@ -315,3 +315,26 @@ fn numbers_round_and_shorten() {
     );
     assert_eq!(vars_in("?a and $b with ?a"), ["a", "b"]);
 }
+
+/// A `?` less than 32 bytes before a multi-byte character, at every offset of byte 32 in
+/// characters of two, three and four bytes.
+#[test]
+fn descriptions_with_multi_byte_text_are_cleaned() {
+    for c in ["é", "日", "🦀"] {
+        for pad in 0..32 {
+            let d = format!("?x = \"{}{}\"", "a".repeat(pad), c.repeat(32));
+            assert_eq!(clean(&d), d);
+        }
+    }
+    // a generated name is shortened beside such text, and only a whole one is
+    let name = "0123456789abcdef0123456789abcdef";
+    assert_eq!(clean(&format!("?{name}日本 ?é")), "?agg日本 ?é");
+    assert_eq!(
+        clean(&format!("?{}é", &name[..31])),
+        format!("?{}é", &name[..31])
+    );
+
+    let d = "(?name = \"Why?日本語日本語日本語日本語\")";
+    let plan = Plan::read(&node("Filter", d, 1.0, 1, 1.0, vec![])).unwrap();
+    assert_eq!(plan.nodes[0].description, d);
+}
