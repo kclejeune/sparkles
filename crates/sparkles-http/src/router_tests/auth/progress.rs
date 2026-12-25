@@ -385,3 +385,68 @@ async fn a_narrowed_caller_does_not_read_plans_of_wider_queries() {
     assert_eq!(r.json()["outcome"], "ok", "{}", r.text());
     assert!(r.json()["plan"].is_object());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_response_is_the_outcome() {
+    fn limited(
+        dir: &std::path::Path,
+        config: &std::path::Path,
+        f: &Fixture,
+    ) -> (Arc<AppState>, Router) {
+        auth_test_support::open_state_with(
+            dir,
+            config,
+            f,
+            |d| auth_test_support::default_app_state(d, StoreOptions::default()),
+            // less than any answer takes
+            |st, _| st.limits.max_result_bytes = Some(16),
+            router,
+        )
+    }
+    let s = filled(AuthServer::build(Fixture::default(), limited), 400);
+    let all = "SELECT * { ?s <urn:n> ?o }";
+    for (id, query, uri) in [
+        ("select", all, "/wiki/sparql"),
+        ("streamed", all, "/wiki/sparql?execution=streaming"),
+        // an ASK has ended when its answer is written
+        ("ask", "ASK { ?s <urn:n> 7 }", "/wiki/sparql"),
+    ] {
+        let auth = b("bob");
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("x-request-id", id),
+            ("content-type", "application/sparql-query"),
+            ("accept", "application/sparql-results+json"),
+            ("sparkles-progress", "true"),
+        ];
+        call(&s.app, "POST", uri, &headers, query).await;
+        let events = events(&s.app, id, "bob").await;
+        let (name, end) = events.last().unwrap();
+        assert_eq!(name, "end");
+        assert_eq!(end["outcome"], "budget", "{id}: {end:#}");
+    }
+}
+
+#[tokio::test]
+async fn provenance_has_no_progress() {
+    let s = server(10);
+    let auth = b("bob");
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("x-request-id", "why"),
+        ("content-type", "application/sparql-query"),
+        ("accept", "application/sparql-results+json"),
+        ("sparkles-progress", "true"),
+    ];
+    let query = "SELECT ?s { ?s <urn:n> 7 }";
+    let uri = "/wiki/sparql?provenance=why";
+    let r = call(&s.app, "POST", uri, &headers, query).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text().contains("Sparkles-Progress"), "{}", r.text());
+    // it was never registered
+    let r = get_as(&s.app, "/$/running/why", Some(&auth)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // without the header it answers
+    let r = call(&s.app, "POST", uri, &headers[..4], query).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}

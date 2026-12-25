@@ -313,6 +313,13 @@ async fn run_query_text(
 ) -> ApiResult {
     let io = io_profile(&params, &p)?;
     let progress = running::requested(&headers)?;
+    if progress.is_some() && params.get("provenance").is_some() {
+        // the provenance runs over several queries, and none of them is this one
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Sparkles-Progress is not available with provenance",
+        ));
+    }
     let requested = match params.get("execution") {
         None => None,
         Some("auto") => Some(sparkles::sparql::ExecutionMode::Auto),

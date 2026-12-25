@@ -15,6 +15,7 @@ use super::negotiation::Formats;
 use super::*;
 use axum::body::{Body, BodyDataStream};
 use futures_util::Stream;
+use sparkles::sparql::progress::{self, Progress};
 use sparkles::sparql::results::{
     CursorWriteOptions, CursorWriter, LimitedWriter, OwnedNativeJsonMetadata, WriteStep,
 };
@@ -22,6 +23,7 @@ use sparkles::sparql::{CursorPlan, CursorStats, CursorStatus, ExecutionMode, Que
 use sparkles_runtime::obs::DeferredReport;
 use sparkles_runtime::state::running::Registration;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -118,6 +120,7 @@ struct OpenState {
     receipt: Option<read_receipt::Open>,
     /// whether the answer's spans include the cursor's operators
     keep_plan: bool,
+    progress: Option<Arc<Progress>>,
 }
 
 /// How a cursor's answer ended: its statistics, and its final plan when the answer's
@@ -158,6 +161,27 @@ struct SharedReportState {
     kind: QueryKind,
     t0: Option<std::time::SystemTime>,
     waits: stream::StreamControl,
+    /// The progress of a watched query, which ends as its response does.
+    progress: Option<Arc<Progress>>,
+}
+
+/// Make the way an answer failed the outcome of a watched query. The cursor may have seen
+/// another one: it ended before the response went over its limit, or the query was an ASK,
+/// which ends before its answer is written. Without a cause of its own, a failure of an
+/// answer that nobody reads is its reader's.
+fn conclude(progress: Option<&Arc<Progress>>, error: &Error, unread: bool) {
+    let Some(progress) = progress else { return };
+    progress.conclude(match progress::Outcome::of(error) {
+        progress::Outcome::Error if unread => progress::Outcome::Cancelled,
+        outcome => outcome,
+    });
+}
+
+/// A watched query whose answer has no format that the request accepts.
+fn conclude_unwritten(options: &QueryOptions) {
+    if let Some(progress) = &options.progress {
+        progress.conclude(progress::Outcome::Error);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,6 +200,7 @@ fn write_cursor_execution(
     plan_slot: &parking_lot::Mutex<Option<serde_json::Value>>,
     stats_slot: &parking_lot::Mutex<Option<Ended>>,
     keep_plan: bool,
+    progress: Option<&Arc<Progress>>,
 ) -> sparkles::Result<()> {
     let read_receipt = receipt.map(|open| &**open.receipt());
     let metadata = Some(results::NativeJsonMetadata {
@@ -237,6 +262,11 @@ fn write_cursor_execution(
         }
     }
     .map_err(|e| writer.classify(e));
+    if let Err(error) = &result {
+        // now, since the end of the answer may be read before its producer reports it
+        let unread = cursor.cancellation_token().load(Ordering::Relaxed);
+        conclude(progress, error, unread);
+    }
     if result.is_err() && fmt.sparkles_error_plan {
         // a cursor's plan serializes on stack segments it grows per level, and the
         // response writer sizes the stack for writing and dropping the value
@@ -268,6 +298,9 @@ fn finish_stream_end(
         None => (None, None, None),
     };
     ended_slot.lock().clone_from(&stats);
+    if let Some(error) = &end.error {
+        conclude(shared.progress.as_ref(), error, end.disconnected);
+    }
     let wait_ms = shared.waits.wait_ms();
     let exec_ms = stats.as_ref().map_or(0.0, |s| s.timing.exec_ms);
     let serialize_ms = (shared.began.elapsed().as_secs_f64() * 1000.0 - exec_ms - wait_ms).max(0.0);
@@ -536,7 +569,12 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
             let inferences = read.inferences(sources, wants_receipt);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
-            let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
+            let fmt = ResolvedFormat::new(
+                kind,
+                formats
+                    .check(kind)
+                    .inspect_err(|_| conclude_unwritten(&options))?,
+            );
             let receipt = wants_receipt.then(|| {
                 read.receipt(
                     sources,
@@ -559,6 +597,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 kind,
                 t0,
                 waits: control.clone(),
+                progress: options.progress.clone(),
             });
             Ok(stream::Opened {
                 meta: OpenMeta {
@@ -579,6 +618,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                     fmt,
                     receipt,
                     keep_plan: sparkles_runtime::otel::wants_plan(t0),
+                    progress: options.progress.clone(),
                 },
             })
         },
@@ -598,6 +638,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 &plan_slot,
                 &stats_slot,
                 state.keep_plan,
+                state.progress.as_ref(),
             )
         },
         move |end| {
@@ -725,7 +766,12 @@ pub(super) async fn run_auto_pool(
             let inferences = read.inferences(sources, wants_receipt);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
-            let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
+            let fmt = ResolvedFormat::new(
+                kind,
+                formats
+                    .check(kind)
+                    .inspect_err(|_| conclude_unwritten(&options))?,
+            );
             let receipt = wants_receipt.then(|| {
                 read.receipt(
                     sources,
@@ -748,6 +794,7 @@ pub(super) async fn run_auto_pool(
                 kind,
                 t0,
                 waits: control.clone(),
+                progress: options.progress.clone(),
             });
             Ok(stream::Opened {
                 meta: OpenMeta {
@@ -768,6 +815,7 @@ pub(super) async fn run_auto_pool(
                     fmt,
                     receipt,
                     keep_plan: sparkles_runtime::otel::wants_plan(t0),
+                    progress: options.progress.clone(),
                 },
             })
         },
@@ -787,6 +835,7 @@ pub(super) async fn run_auto_pool(
                 &plan_slot,
                 &stats_slot,
                 state.keep_plan,
+                state.progress.as_ref(),
             )
         },
         move |end| {
@@ -1392,6 +1441,8 @@ async fn run_in_place_mode(
                 kind: meta.fmt.kind,
                 t0: meta.t0,
                 waits: control.clone(),
+                // a watched query never runs in place
+                progress: None,
             };
             let serialized = stream::finish_handoff_controlled(
                 w,
@@ -1551,6 +1602,8 @@ pub(super) async fn serve(
         kind,
         t0,
         waits: control.clone(),
+        // only an answer that began in place comes here, which a watched query's does not
+        progress: None,
     };
     let dataset_id = ds.store.dataset_id().to_string();
     // A request that asked for streaming gets its first bytes after the first batch.
@@ -1576,6 +1629,7 @@ pub(super) async fn serve(
                 &plan_slot,
                 &stats_slot,
                 keep_plan,
+                None,
             )
         },
         move |end| {
