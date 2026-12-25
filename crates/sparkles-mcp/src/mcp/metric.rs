@@ -118,16 +118,16 @@ impl Tools<'_> {
         let deadline = self.deadline(timeout);
         let read = self.read_pin(&ds, at_commit, at.as_ref(), deadline)?;
         let mode = Self::reasoning_mode(&ds, None)?;
-        // The defaults come from `ds`, which is the branch that the call names. Its name
-        // is the one of main, whose views and inferences are of other data. RDFS on read
-        // needs no materialization, so the mode alone decides what a run reads, as over
-        // HTTP.
-        let mut defaults = ds.dataset.query_options();
-        ds.dataset
-            .stored_inference_view(mode.reads_inferences())
-            .apply(&mut defaults);
+        // RDFS on read needs no materialization, so the mode alone decides what a run
+        // reads, as over HTTP
         let mut opts = self
-            .query_options_with_defaults(&ds.name, Endpoint::Query, defaults, deadline, &prefix_map)
+            .dataset_query_options(
+                &ds,
+                Endpoint::Query,
+                mode.reads_inferences(),
+                deadline,
+                &prefix_map,
+            )
             .map_err(|e| ctx.engine(e))?;
         self.apply_demand(&ds, mode, None, None, &mut opts)?;
         let mut answer = sparkles::metric::evaluate(

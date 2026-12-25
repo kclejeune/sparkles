@@ -1738,6 +1738,50 @@ fn a_named_metric_and_its_rows_read_rdfs() {
     assert_eq!(rows(), 3);
 }
 
+/// The rows beside a metric follow the RDFS setting of the branch that the ask names, not
+/// the one of `main`.
+#[test]
+fn a_named_metric_on_a_branch_reads_the_rdfs_of_the_branch() {
+    use sparkles::reasoning::rdfs::NewSchema;
+    let s = server(ORG);
+    put_headcount(&s, "approved");
+    let main = s.state.datasets()["org"].clone();
+    main.store
+        .load(&[Source::from_bytes(
+            b"@prefix o: <http://example.org/ontology#> .
+              o:founded <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> o:memberOf .
+              <http://example.org/resource/zoe> o:founded <http://example.org/resource/new-team> ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    let m = models("http://127.0.0.1:1", json!({}));
+    let rows = |branch: Option<&str>| {
+        let o = AskOptions {
+            branch: branch.map(str::to_string),
+            ..opts("What is the head count by team?")
+        };
+        let (out, _) = run(&s, &m, &o);
+        assert_eq!(out["outcome"], "answered", "{out:#}");
+        out["result"]["results"]["rows"].as_array().unwrap().len()
+    };
+    for (on, off, on_main, on_dev) in [(&main, &dev, 3, 2), (&dev, &main, 2, 3)] {
+        on.dataset
+            .reasoning()
+            .rdfs()
+            .set(NewSchema::Graph("default".into()))
+            .unwrap();
+        off.dataset.reasoning().rdfs().reset().unwrap();
+        assert_eq!(rows(None), on_main);
+        assert_eq!(rows(Some("dev")), on_dev);
+    }
+}
+
 /// A metric that refuses to run fails the ask, and no model writes another query.
 #[test]
 fn a_metric_that_refuses_is_not_replaced_by_a_draft() {

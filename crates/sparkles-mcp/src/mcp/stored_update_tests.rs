@@ -728,6 +728,55 @@ async fn a_metric_reads_rdfs_without_a_materialization() {
     }
 }
 
+/// `sparql_query` and `explain_query` read the RDFS setting of the branch they name.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_query_tools_read_the_rdfs_of_the_branch() {
+    use sparkles::reasoning::rdfs::NewSchema;
+    let s = writable();
+    let main = s.state.get("t").unwrap();
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    for ds in [&main, &dev] {
+        ds.dataset
+            .update(
+                "PREFIX ex: <http://ex.org/>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 INSERT DATA { ex:Pilot rdfs:subClassOf ex:Person . ex:cy a ex:Pilot }",
+            )
+            .unwrap();
+    }
+    let reader = user("r", vec![grant(Level::Read, None)]);
+    for (on, off, with_rdfs) in [(&main, &dev, "main"), (&dev, &main, "dev")] {
+        let schema = NewSchema::Graph("default".into());
+        on.dataset.reasoning().rdfs().set(schema).unwrap();
+        off.dataset.reasoning().rdfs().reset().unwrap();
+        for branch in ["main", "dev"] {
+            let inferred = branch == with_rdfs;
+            let query = "PREFIX ex: <http://ex.org/> SELECT ?p WHERE { ?p a ex:Person }";
+            let args = json!({ "dataset": "t", "branch": branch, "query": query });
+            let mut explain = args.clone();
+            explain["profile"] = "run".into();
+            let out = run(&s, &reader, "explain_query", explain).await.unwrap();
+            assert_eq!(out["rows"], if inferred { 3 } else { 2 }, "{branch}: {out}");
+            let out = s
+                .call(
+                    "sparql_query",
+                    args.as_object().cloned().unwrap(),
+                    call_for(reader.clone()),
+                )
+                .await;
+            let text = match out {
+                Ok(Ok(Outcome::Structured(v))) => v.to_string(),
+                Ok(Ok(Outcome::Text(t))) => t,
+                Ok(Ok(Outcome::Retained(p))) => p.as_str().to_string(),
+                Ok(Err(e)) => panic!("{}", e.text()),
+                Err(_) => panic!("unknown tool sparql_query"),
+            };
+            let found = text.contains("ex:cy") || text.contains("ex.org/cy");
+            assert_eq!(found, inferred, "{branch}: {text}");
+        }
+    }
+}
+
 /// The limit holds for the whole result, with the name of the branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_metric_keeps_to_the_result_byte_limit() {

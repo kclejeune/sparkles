@@ -908,6 +908,24 @@ impl Tools<'_> {
         self.query_options_with_defaults(ds, endpoint, defaults, deadline, prefixes)
     }
 
+    /// [`Tools::query_options`] with the defaults of `ds` itself. The name of a branch's
+    /// dataset is the one of `main`, whose RDFS on read, inferences and views are of other
+    /// data, so a tool that reads the branch of its call takes the options from here.
+    pub(super) fn dataset_query_options(
+        &self,
+        ds: &Dataset,
+        endpoint: crate::auth::Endpoint,
+        reasoning: bool,
+        deadline: Instant,
+        prefixes: &BTreeMap<String, String>,
+    ) -> Result<QueryOptions, Error> {
+        let mut defaults = ds.dataset.query_options();
+        ds.dataset
+            .stored_inference_view(reasoning)
+            .apply(&mut defaults);
+        self.query_options_with_defaults(&ds.name, endpoint, defaults, deadline, prefixes)
+    }
+
     pub(super) fn query_options_with_defaults(
         &self,
         ds: &str,
@@ -1571,8 +1589,8 @@ impl Tools<'_> {
             };
         }
         let mut opts = self
-            .query_options(
-                &ds.name,
+            .dataset_query_options(
+                &ds,
                 crate::auth::Endpoint::Query,
                 reasoning,
                 deadline,
@@ -1812,8 +1830,8 @@ impl Tools<'_> {
         let parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
         let deadline = self.deadline(timeout);
         let mut opts = self
-            .query_options(
-                &ds.name,
+            .dataset_query_options(
+                &ds,
                 crate::auth::Endpoint::Query,
                 mode.reads_inferences(),
                 deadline,

@@ -173,7 +173,8 @@
 - The `metric` field is part of format 3 of `queries.json`.
 - Fixed `sparql_query`, `explain_query`, stored queries and their result notifications over
   MCP, which left out RDFS on read on a dataset without materialized inferences. They now
-  answer as HTTP does.
+  answer as HTTP does. `sparql_query` and `explain_query` on a branch follow the settings
+  of that branch and no longer those of `main`.
 
 ### Guarded stored updates
 
