@@ -555,10 +555,10 @@ mod security {
             }
             quads
         };
-        let value = from_rdf(&quads(200), &options()).unwrap();
+        let value = from_rdf(quads(200), &options()).unwrap();
         assert!(value.to_string().contains("end"));
-        assert!(is_limit(from_rdf(&quads(300), &options())));
-        assert!(is_limit(from_rdf(&quads(20_000), &options())));
+        assert!(is_limit(from_rdf(quads(300), &options())));
+        assert!(is_limit(from_rdf(quads(20_000), &options())));
     }
 
     #[test]
