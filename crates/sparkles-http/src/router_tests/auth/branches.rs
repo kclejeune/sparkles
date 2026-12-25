@@ -2158,8 +2158,12 @@ branches = ["{branch}"]
             };
             assert!(r.status.is_success(), "{uri}: {}", r.text());
             let started = r.json();
-            // a vector index answers with its status beside the task
-            let task = started.get("task").unwrap_or(&started);
+            // A vector index answers with its status beside the task. In a task itself,
+            // `task` is Fuseki's name of its kind.
+            let task = started
+                .get("task")
+                .filter(|t| t.is_object())
+                .unwrap_or(&started);
             assert_eq!(task["kind"], kind, "{uri}");
             let id = task["id"].as_str().unwrap().to_string();
             for (user, sees) in [(insider, true), (outsider, false), ("owner", true)] {
