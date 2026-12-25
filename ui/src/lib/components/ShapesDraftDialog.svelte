@@ -21,6 +21,7 @@
   import { shexDraftKey, validateLangKey } from '$lib/shex';
   import { save } from '$lib/storage';
   import Icon from './Icon.svelte';
+  import { isAbort } from '$lib/supersede';
   import Modal from './Modal.svelte';
 
   let {
@@ -56,30 +57,35 @@
   $effect(() => {
     void ds;
     void graph;
+    ctl?.abort();
+    ctl = null;
     draft = null;
     error = null;
+    loading = false;
   });
 
   async function run() {
     if (support == null) return;
     ctl?.abort();
-    ctl = new AbortController();
+    const c = (ctl = new AbortController());
     loading = true;
     error = null;
     try {
-      draft = await api.draftShapes(ds, {
+      const answer = await api.draftShapes(ds, {
         support,
         closed,
         graph,
         reasoning,
-        signal: ctl.signal,
+        signal: c.signal,
       });
+      if (ctl === c) draft = answer;
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctl !== c || isAbort(e)) return;
       error = api.errorMessage(e);
       draft = null;
     } finally {
-      loading = false;
+      // a newer run keeps its own busy flag
+      if (ctl === c) loading = false;
     }
   }
 

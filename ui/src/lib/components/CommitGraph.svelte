@@ -63,6 +63,8 @@
   async function reload() {
     const owns = runs.claim('graph');
     loading = true;
+    // the reload supersedes a page of older commits, which then leaves its flag alone
+    loadingOlder = false;
     try {
       const p = await api.commitGraph(name, { limit: PAGE });
       if (!owns()) return;
@@ -76,7 +78,8 @@
   }
 
   async function loadOlder() {
-    if (!page?.next) return;
+    // a pending reload replaces the list the page would extend
+    if (!page?.next || loading) return;
     const owns = runs.claim('graph');
     loadingOlder = true;
     try {
@@ -340,7 +343,7 @@
       </span>
       <span class="spacer"></span>
       {#if page.next}
-        <button class="btn sm" onclick={loadOlder} disabled={loadingOlder}>
+        <button class="btn sm" onclick={loadOlder} disabled={loading || loadingOlder}>
           {#if loadingOlder}<span class="spinner"></span>{:else}<Icon
               name="chevronDown"
               size={13}

@@ -208,6 +208,8 @@
       } else if (urlDs && urlDs !== app.current && !app.datasetsLoaded) {
         app.setDataset(urlDs);
         lastDs = urlDs;
+        // the dataset effect takes `lastDs` as read, so the starters are read here
+        void loadStarters(urlDs);
       }
     });
   });
@@ -2403,11 +2405,13 @@
   async function loadStarters(name: string) {
     try {
       const s = await api.datasetStats(name);
+      // the page stays mounted across datasets, so a late answer may be of the one before
+      if (name !== ds) return;
       namedGraphs = s.graphs
         .map((g) => g.name)
         .filter((g): g is string => !!g && g !== INFERRED_GRAPH);
     } catch {
-      namedGraphs = [];
+      if (name === ds) namedGraphs = [];
     }
   }
 

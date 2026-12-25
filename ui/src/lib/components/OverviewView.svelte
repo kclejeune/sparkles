@@ -368,26 +368,44 @@
     builtins = !p.classes.some((c) => !c.builtin && c.instances > 0);
   }
 
-  async function load(at?: string) {
+  /** Stop the read in flight and clear its busy flag, which it no longer clears itself. */
+  function retire() {
     controller?.abort();
-    controller = new AbortController();
+    controller = undefined;
+    loading = false;
+    reportsLoading = false;
+    opening = null;
+  }
+
+  /** Start a read in place of the one in flight; `owns` is false once another starts. */
+  function begin() {
+    retire();
+    const c = (controller = new AbortController());
+    return { signal: c.signal, owns: () => controller === c };
+  }
+
+  /** Read the base level of classes; false when a newer read took its place. */
+  async function load(at?: string): Promise<boolean> {
+    const { signal, owns } = begin();
     loading = true;
     loadError = null;
     try {
-      await readProfiles(at, controller.signal);
+      await readProfiles(at, signal);
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
-      loadError = errorText(e);
+      if (owns()) loadError = errorText(e);
     } finally {
-      loading = false;
+      if (owns()) loading = false;
     }
+    return owns();
   }
 
-  /** The communities of the whole dataset at `level` (the coarsest by default). */
-  async function loadCommunities(level?: number) {
-    if (branch) return;
-    controller?.abort();
-    controller = new AbortController();
+  /**
+   * The communities of the whole dataset at `level` (the coarsest by default); false when a
+   * newer read took its place.
+   */
+  async function loadCommunities(level?: number): Promise<boolean> {
+    if (branch) return true;
+    const { signal, owns } = begin();
     reportsLoading = true;
     reportsError = null;
     const t = performance.now();
@@ -395,23 +413,23 @@
       const a = await api.graphGroups(
         ds,
         { by: { reports: level != null ? { level } : {} } },
-        controller.signal,
+        signal,
       );
+      if (!owns()) return false;
       reports = a;
       baseCommit = a.commit;
       loadMs = performance.now() - t;
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
-      reportsError = errorText(e);
+      if (owns()) reportsError = errorText(e);
     } finally {
-      reportsLoading = false;
+      if (owns()) reportsLoading = false;
     }
+    return owns();
   }
 
   function setMode(m: 'classes' | 'communities') {
     if (m === mode) return;
-    controller?.abort();
-    opening = null;
+    retire();
     openError = null;
     changed = false;
     path = [];
@@ -441,7 +459,7 @@
     // opening a class pauses the time-lapse; groups are read at the head
     if (playing) slider?.pause();
     if (timeOpen && (ovAt || ovCompare || lapsed) && !key.startsWith('m:')) {
-      await closeTime();
+      if (!(await closeTime())) return;
       timeNote = 'Groups are only available at the latest commit, so the overview returned to it.';
     }
     if (key.startsWith('m:')) {
@@ -451,26 +469,26 @@
     const target = byKey.get(key);
     if (!target && current?.key !== key) return;
     if (target && !target.openable) return;
-    controller?.abort();
-    controller = new AbortController();
+    const { signal, owns } = begin();
     opening = key;
     openError = null;
     try {
       const within = key.startsWith('c:') ? { class: key.slice(2) } : { group: key.slice(2) };
-      const answer = await api.graphGroups(ds, { within, by: how }, controller.signal);
+      const answer = await api.graphGroups(ds, { within, by: how }, signal);
+      if (!owns()) return;
       changed = false;
       // after a write, the levels already drawn and this answer count different data:
       // read the base level again, and keep only an opened class, whose answer is new
       if (baseCommit != null && answer.commit !== baseCommit) {
         path = [];
         selected = null;
-        if (communities) {
-          await loadCommunities(startLevel);
-          changed = true;
-          return;
-        }
-        await load();
+        const reread = communities ? loadCommunities(startLevel) : load();
+        // the reread took this request's place, and the group is still opening until it ends
+        opening = key;
+        if (!(await reread)) return;
+        opening = null;
         changed = true;
+        if (communities) return;
         // the classes may have moved on again: keep the answer only at their commit
         if (key.startsWith('c:') && answer.commit === baseCommit)
           path = [{ key, label: target?.label ?? key, answer }];
@@ -506,17 +524,15 @@
               : 'auto';
       selected = null;
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
-      openError = errorText(e);
+      if (owns()) openError = errorText(e);
     } finally {
-      opening = null;
+      if (owns()) opening = null;
     }
   }
 
   /** Close the levels from index `i` on (0 closes everything). */
   function closeTo(i: number) {
-    controller?.abort();
-    opening = null;
+    retire();
     openError = null;
     const closed = path[i]?.key;
     path = path.slice(0, i);

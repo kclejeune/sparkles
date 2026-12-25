@@ -2,6 +2,7 @@
   // The plan tree with the explanation panel beside it (C18 §6.6.6). The **Explanation**
   // switch asks `/{ds}/sparql/explain` about the plan shown, so the notes and node ids
   // agree with the tree. A failed query's plan opens with the panel (**Explain why**).
+  import { onDestroy } from 'svelte';
   import type { CursorPlan, PlanNode } from '$lib/api';
   import { errorMessage } from '$lib/api';
   import {
@@ -12,6 +13,7 @@
     type NodeFacts,
   } from '$lib/explain';
   import type { PrefixMap } from '$lib/rdf';
+  import { LatestRun } from '$lib/supersede';
   import ExplainPanel from './ExplainPanel.svelte';
   import PlanView from './PlanView.svelte';
 
@@ -75,18 +77,25 @@
   const marks = $derived(marksOf(explanation?.notes ?? notes));
   const stopped = $derived(notes.some((n) => n.code === 'budget'));
 
+  // the plan changes with the query tab, so a stream of the plan before is stopped
+  const runs = new LatestRun();
+  onDestroy(() => runs.abortAll());
+
   async function fetchExplanation() {
     if (!query || asked === plan) return;
+    const owns = runs.claim('explain');
     asked = plan;
     loading = true;
     failure = null;
     explanation = null;
     notes = [];
+    nodes = [];
     try {
       await explainStream(
         ds,
         { query, profile: 'given', plan, commit, ...(error ? { error } : {}) },
         (e) => {
+          if (!owns()) return;
           if (e.event === 'notes') {
             notes = e.data.notes;
             nodes = e.data.nodes;
@@ -97,12 +106,14 @@
             failure = e.data.error;
           }
         },
+        runs.signal('explain'),
       );
     } catch (e) {
+      if (!owns()) return;
       failure = errorMessage(e);
       asked = null;
     } finally {
-      loading = false;
+      if (owns()) loading = false;
     }
   }
 

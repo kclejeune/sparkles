@@ -81,26 +81,33 @@
       })),
   ]);
 
-  function onInput() {
+  /** Give up the search waiting or in flight, whose text is no longer the one typed. */
+  function stopSearch() {
     clearTimeout(timer);
+    ctl?.abort();
+    ctl = undefined;
+    searching = false;
+    err = null;
+  }
+
+  function onInput() {
+    stopSearch();
     clearTimeout(blurTimer);
     open = true;
     active = 0;
     const q = text.trim();
     if (q.length < 2 || direct) {
       hits = [];
-      searching = false;
       return;
     }
     searching = true;
     timer = setTimeout(async () => {
-      ctl?.abort();
       const c = (ctl = new AbortController());
-      err = null;
       try {
-        hits = await (search ? search(q, c.signal) : ex.search(ds, q, c.signal));
+        const found = await (search ? search(q, c.signal) : ex.search(ds, q, c.signal));
+        if (ctl === c) hits = found;
       } catch (e) {
-        if (!(e instanceof DOMException && e.name === 'AbortError')) err = api.errorMessage(e);
+        if (ctl === c) err = api.errorMessage(e);
       } finally {
         if (ctl === c) searching = false;
       }
@@ -108,6 +115,7 @@
   }
 
   function pick(o: Picked) {
+    stopSearch();
     value = { term: o.term, label: o.label };
     text = '';
     hits = [];
