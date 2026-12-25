@@ -386,7 +386,7 @@ fn changes(
             }
             Op::Set(Values::default())
         } else if f.list && !create {
-            let part = |k: &str| v.get(k).filter(|p| !p.is_null()).map(&terms).transpose();
+            let part = |k: &str| v.get(k).filter(|p| !p.is_null()).map(terms).transpose();
             match (part("set")?, part("add")?, part("remove")?) {
                 (Some(set), None, None) => Op::Set(set),
                 (Some(_), ..) => {
