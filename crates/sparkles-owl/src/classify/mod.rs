@@ -4470,6 +4470,35 @@ struct ElOldDiff {
     added_key_mask: Vec<bool>,
     any_key_added: bool,
     any_key_removed: bool,
+    /// the roles whose loops give a negative `ObjectHasSelf` restriction that came or
+    /// went, by [`loop_roles`]
+    loop_roles: Marks,
+    /// whether the index closes loops on individuals ([`index::Index::nominal_selfs`])
+    /// and the last one did not
+    nominal_selfs_gained: bool,
+}
+
+/// The subroles of the roles `selfs`, which are sorted, whose loops give a context the
+/// `ObjectHasSelf` restriction of one of them (roadmap item 1259). The marks take
+/// [`Marks::bytes_for`] the roles, which the caller admits.
+fn loop_roles(
+    roles: &index::Roles,
+    selfs: &[index::Role],
+    tick: &mut impl FnMut(usize) -> Result<(), Error>,
+) -> Result<Marks, Error> {
+    if selfs.is_empty() {
+        return Ok(Marks::default());
+    }
+    let mut marks = Marks::new(roles.sup.len());
+    for (r, sup) in roles.sup.iter().enumerate() {
+        tick(sup.len().saturating_add(1))?;
+        if selfs.binary_search(&(r as index::Role)).is_ok()
+            || sup.iter().any(|s| selfs.binary_search(s).is_ok())
+        {
+            marks.insert(r as Ex);
+        }
+    }
+    Ok(marks)
 }
 
 impl ElOldDiff {
@@ -4479,6 +4508,7 @@ impl ElOldDiff {
             .saturating_add(self.added_universal_fillers.capacity())
             .saturating_mul(std::mem::size_of::<Ex>())
             .saturating_add(self.added_key_mask.capacity())
+            .saturating_add(self.loop_roles.bytes())
     }
 }
 
@@ -4544,7 +4574,7 @@ fn patchable(ax: &AxiomKind) -> bool {
 }
 
 /// What a walk of an axiom's entities finds for [`needs_full_run`],
-/// [`mentions_el_individual_or_key`] and [`mentions_data`], without building a
+/// [`mentions_el_individual_or_key`] and [`needs_el_index_diff`], without building a
 /// [`crate::model::Signature`], so that the checks allocate nothing (roadmap item 1365).
 #[derive(Default)]
 struct Mentions {
@@ -4608,7 +4638,7 @@ impl Mentions {
         // every axiom that the tests check gives what the signature checks gave
         #[cfg(test)]
         assert_eq!(
-            (m.needs_full_run(ax), m.individual_or_key, m.data(ax)),
+            (m.self_restriction, m.individual_or_key, m.data(ax)),
             mentions_by_signature(ax),
             "{ax:?}"
         );
@@ -4616,7 +4646,7 @@ impl Mentions {
     }
 
     fn needs_full_run(&self, ax: &AxiomKind) -> bool {
-        role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..)) || self.self_restriction
+        needs_full_run(ax)
     }
 
     fn data(&self, ax: &AxiomKind) -> bool {
@@ -4624,17 +4654,18 @@ impl Mentions {
     }
 }
 
-/// Whether a change to the axiom needs a run that starts again: one that changes the
-/// role table or datatype definitions, which a run builds once, or one with a self
-/// restriction (roadmap item 1258). A negative self restriction gives its subsumer to
-/// every context with a loop by a subrole, and a loop comes from a self restriction of
-/// another role, a reflexive role or a chain as well as from the restriction itself, so
-/// a kept context can have the loop without holding the changed expression that the
-/// invalidation looks for.
+/// Whether a change to the axiom needs a run that starts again whatever its tier: one
+/// that changes the role table or datatype definitions, which a run builds once.
+///
+/// A change to a self restriction also starts a run with the Horn rules or Tier D again
+/// ([`Saturation::must_restart_with`]). A negative self restriction gives its subsumer
+/// to every context with a loop by a subrole, and a loop comes from a self restriction
+/// of another role, a reflexive role or a chain as well as from the restriction itself,
+/// so a kept context can have the loop without holding the changed expression that the
+/// invalidation looks for (roadmap item 1258). A run by the EL rules looks for the loop
+/// itself ([`loop_roles`], roadmap item 1259).
 fn needs_full_run(ax: &AxiomKind) -> bool {
-    role_axiom(ax)
-        || matches!(ax, AxiomKind::DatatypeDefinition(..))
-        || Mentions::of(ax).self_restriction
+    role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..))
 }
 
 /// Whether `ax` is an OWL 2 EL+ object role axiom supported by differential additive
@@ -4678,7 +4709,6 @@ fn mentions_el_individual_or_key(ax: &AxiomKind) -> bool {
 fn mentions_by_signature(ax: &AxiomKind) -> (bool, bool, bool) {
     let mut sig = crate::model::Signature::default();
     sig.axiom(ax);
-    let full = role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..)) || sig.2;
     let ind = matches!(ax, AxiomKind::HasKey(..))
         || profiles::individuals(ax)
             .iter()
@@ -4696,14 +4726,17 @@ fn mentions_by_signature(ax: &AxiomKind) -> (bool, bool, bool) {
             .0
             .iter()
             .any(|e| matches!(e, Entity::DataProperty(_) | Entity::Datatype(_)));
-    (full, ind, data)
+    (sig.2, ind, data)
 }
 
-/// Whether `ax` is a logical axiom or declaration mentioning any data property or
-/// datatype, so a kept EL run must compare indexes instead of using the EL premise
-/// bitset fast path.
-fn mentions_data(ax: &AxiomKind) -> bool {
-    Mentions::of(ax).data(ax)
+/// Whether a kept EL run whose edit has `ax` must compare indexes instead of using the
+/// EL premise bitset fast path: `ax` mentions an individual, a key or a top or bottom
+/// property, it is a logical axiom or declaration with a data property or datatype, or
+/// it has a self restriction, whose contexts the premises do not find (roadmap item
+/// 1259).
+fn needs_el_index_diff(ax: &AxiomKind) -> bool {
+    let m = Mentions::of(ax);
+    m.individual_or_key || m.self_restriction || m.data(ax)
 }
 
 /// Whether an edit of `ax` is compatible with keeping a Horn (or data-bearing EL)
@@ -14485,13 +14518,6 @@ impl Saturation {
                     && retained_norm::class_only(&p.new) =>
             {
                 old.patch_covers(&self.interner, &|| poll(limits))?
-                    && old.patch_admits(
-                        &p.gone.subs,
-                        &p.new.subs,
-                        p.names_individual,
-                        &self.interner,
-                        &|| poll(limits),
-                    )?
             }
             _ => false,
         };
@@ -14572,6 +14598,16 @@ impl Saturation {
                                 .filter(|n| old.nominals.binary_search(n).is_err())
                                 .collect();
                             assert_eq!(changed.dead_nominals, dead, "the individuals that go");
+                            assert_eq!(
+                                Ok(&changed.changed_selfs),
+                                old.changed_selfs(b, &|| Ok::<(), Error>(())).as_ref(),
+                                "the self restrictions that change"
+                            );
+                            assert_eq!(
+                                changed.nominal_selfs_gained,
+                                old.nominal_selfs && !b.nominal_selfs,
+                                "loops on individuals"
+                            );
                         }
                         #[cfg(test)]
                         if !emit {
@@ -15770,6 +15806,15 @@ impl Saturation {
                 .index
                 .as_ref()
                 .is_some_and(|ix| ix.additive_el_compatible())
+            // the first individual beside negative self restrictions brings the links to
+            // individuals that close loops, which no kept context has
+            && !(self
+                .index
+                .as_ref()
+                .is_some_and(|ix| !ix.selfs.is_empty() && !ix.nominal_selfs)
+                && changes.is_some_and(|c| {
+                    c.added.iter().any(|k| mentions_el_individual_or_key(k))
+                }))
             && changes.is_some_and(|c| {
                 c.removed.is_empty()
                     && !c.added.is_empty()
@@ -16362,10 +16407,9 @@ impl Saturation {
                     }
                 }
             }
-            // a patched index keeps the tables that the comparison reads (and refreshes
-            // `nominals` and `anonymous` in place while reporting `dead_nominals` for
-            // invalidation), since a patchable edit changes no role, key, data, or
-            // self-restriction table
+            // a patched index keeps the tables that the comparison reads, since a
+            // patchable edit changes no role, key or data table, and gives the
+            // individuals and the self restrictions that it changes
             None => patch_changed.is_some(),
         };
         if !reuse {
@@ -16986,9 +17030,14 @@ impl Saturation {
                     heads,
                     changed: list,
                     dead_nominals,
+                    changed_selfs,
+                    nominal_selfs_gained,
                     additive,
                 } = patched;
-                let Some(delta) = additive else {
+                // the additive run follows no loop that a changed self restriction reads
+                let Some(delta) =
+                    additive.filter(|_| changed_selfs.is_empty() && !nominal_selfs_gained)
+                else {
                     return Ok(ControlFlow::Break(LateRestart::Incompatible {
                         normalized_peak: normalized_peak.max(outside_peak),
                     }));
@@ -17121,12 +17170,23 @@ impl Saturation {
             // growth overlap. Pre-admit the peak of both phases; a run that passes it
             // starts again in full (`run_with`).
             let slots = self.ctx.len() + d_len;
+            // the roles whose self restriction changed and the marks of their subroles
+            let loop_roles_bytes = if el_indiv_reuse && old.selfs != ix.selfs {
+                old.selfs
+                    .len()
+                    .saturating_add(ix.selfs.len())
+                    .saturating_mul(std::mem::size_of::<index::Role>())
+                    .saturating_add(Marks::bytes_for(ix.roles.sup.len()))
+            } else {
+                0
+            };
             let el_old_diff_retained_bound = if el_indiv_reuse {
                 old.nominals
                     .len()
                     .saturating_add(ix.universal.len())
                     .saturating_mul(std::mem::size_of::<Ex>())
                     .saturating_add(ix.keys.len())
+                    .saturating_add(loop_roles_bytes)
             } else {
                 0
             };
@@ -17149,6 +17209,7 @@ impl Saturation {
                 vecs_peak
                     .saturating_add(ix.keys.len())
                     .saturating_add(old_key_map_bound)
+                    .saturating_add(loop_roles_bytes)
             } else {
                 0
             };
@@ -17253,6 +17314,11 @@ impl Saturation {
                         push_capped(&mut el_old_diff.dead_nominals, n, old.nominals.len());
                     }
                 }
+                el_old_diff.nominal_selfs_gained = ix.nominal_selfs && !old.nominal_selfs;
+                el_old_diff.loop_roles = {
+                    let selfs = ix.changed_selfs(&old, &|| poll(limits))?;
+                    loop_roles(&ix.roles, &selfs, &mut tick_diff)?
+                };
                 el_old_diff.horn_top_changed =
                     ix.horn.is_some() && old.has_individuals() != ix.has_individuals();
                 el_old_diff.universal_rules_changed = old.universal != ix.universal;
@@ -17302,14 +17368,22 @@ impl Saturation {
             // changed, so the run marks them without a second index (roadmap item
             // 1365). The edit changes no key, universal restriction or checker
             // component, so the summary of the last index holds the individuals that
-            // went, which the patch gave, and the key mask. The run holds the lists and
-            // the marks beside the closure's scratch, which it admits first.
+            // went and the loops of the self restrictions that changed, which the patch
+            // gave, and the key mask. The run holds the lists and the marks beside the
+            // closure's scratch, which it admits first.
             let index::Patched {
                 heads,
                 changed: list,
                 dead_nominals,
+                changed_selfs,
+                nominal_selfs_gained,
                 additive: _,
             } = patched;
+            let loop_marks_bytes = if changed_selfs.is_empty() {
+                0
+            } else {
+                Marks::bytes_for(ix.roles.sup.len())
+            };
             stats.incremental = true;
             let slots = self.ctx.len() + dynamic.as_ref().map_or(0, |d| d.len());
             let inv_closure_peak = if el_indiv_reuse {
@@ -17321,7 +17395,8 @@ impl Saturation {
                     dead_nominals
                         .capacity()
                         .saturating_mul(std::mem::size_of::<Ex>())
-                        .saturating_add(ix.keys.len()),
+                        .saturating_add(ix.keys.len())
+                        .saturating_add(loop_marks_bytes),
                     ix.horn.is_some(),
                 )
             } else {
@@ -17346,6 +17421,7 @@ impl Saturation {
                 .saturating_add(
                     list.capacity()
                         .saturating_add(dead_nominals.capacity())
+                        .saturating_add(changed_selfs.capacity())
                         .saturating_mul(std::mem::size_of::<Ex>()),
                 )
                 .saturating_add(heads)
@@ -17380,6 +17456,16 @@ impl Saturation {
             }
             if el_indiv_reuse {
                 el_old_diff.dead_nominals = dead_nominals;
+                el_old_diff.nominal_selfs_gained = nominal_selfs_gained;
+                let mut since_poll = 0usize;
+                el_old_diff.loop_roles = loop_roles(&ix.roles, &changed_selfs, &mut |work| {
+                    since_poll = since_poll.saturating_add(work);
+                    if since_poll >= POLL_INVALIDATE {
+                        poll(limits)?;
+                        since_poll = 0;
+                    }
+                    Ok(())
+                })?;
             }
             Some((changed, None, live_base))
         } else {
@@ -23575,7 +23661,7 @@ impl Saturation {
                 c.added
                     .iter()
                     .chain(c.removed)
-                    .any(|k| mentions_data(k) || mentions_el_individual_or_key(k))
+                    .any(|k| needs_el_index_diff(k))
             })
     }
 
@@ -23617,6 +23703,9 @@ impl Saturation {
     fn must_restart_with(&self, k: &Kept, c: Changes<'_>, additive_el: bool) -> bool {
         let changed = || c.added.iter().chain(c.removed).copied();
         if changed().any(|ax| needs_full_run(ax) && !(additive_el && additive_el_role_axiom(ax))) {
+            return true;
+        }
+        if k.tier != KeptTier::El && changed().any(|ax| Mentions::of(ax).self_restriction) {
             return true;
         }
         // A lower bound deliberately excludes Tier D on both runs. A
@@ -23667,7 +23756,9 @@ impl Saturation {
     /// Computes the exact fixed-point closure of:
     /// 1. Static and dynamic contexts holding changed index expressions, changed
     ///    dynamic conjunction cores, changed datatype-checker components, dead roots,
-    ///    or dead nominals.
+    ///    dead nominals or loops that a changed negative self restriction reads, and
+    ///    contexts with a link to an individual once the index closes loops on them
+    ///    (roadmap item 1259).
     /// 2. Backward existential links (`st.back`), nominal member links
     ///    (`extra.members`), real-to-nominal merge edges (`st.real && extra.noms`, or
     ///    unconditional `extra.noms` under Horn), Horn equality partners (`horn.same`),
@@ -23766,6 +23857,28 @@ impl Saturation {
                         }
                     }
                 }
+                // A context with the loop of a self restriction that came or went holds
+                // the restriction, or misses it, without holding a changed expression.
+                if !hit && !el_old_diff.loop_roles.0.is_empty() {
+                    tick(st.loops.len())?;
+                    hit = st.loops.iter().any(|&r| el_old_diff.loop_roles.has(r));
+                }
+                // The kept contexts hold no links to individuals from before the index
+                // closed loops on them, so the sources of a context that stands for an
+                // individual link to it again.
+                if el_old_diff.nominal_selfs_gained
+                    && ((e < base && matches!(ix.head(e).node, Node::Nominal(_)))
+                        || !st.noms().is_empty())
+                {
+                    for (_, srcs) in &st.back {
+                        for &s in &srcs.list {
+                            tick(1)?;
+                            if affected.insert(s) {
+                                push_capped(&mut queue, s, slots);
+                            }
+                        }
+                    }
+                }
                 if hit && affected.insert(e) {
                     push_capped(&mut queue, e, slots);
                 }
@@ -23788,6 +23901,11 @@ impl Saturation {
                 {
                     push_capped(&mut queue, n, slots);
                 }
+            }
+            // A world records no loops, so a self restriction that changed drops them all.
+            if !el_old_diff.loop_roles.0.is_empty() || el_old_diff.nominal_selfs_gained {
+                self.worlds = PhysHashMap::default();
+                self.el_deps.world_deps = PhysHashMap::default();
             }
             // Pre-filter cached worlds against `changed` and `dt_align` while `changed`
             // is still live, polling cooperatively and remapping surviving world datatype
@@ -24936,8 +25054,9 @@ impl Saturation {
     /// What a kept context takes from the index stays as it is (roadmap item 1256). Its
     /// propagations are the negative existential restrictions `∃s.d` of the index for
     /// each subsumer `d`. The index finds them among the left sides of the subsumptions,
-    /// the members of the disjointness sets and the classes of keys, and a change to a
-    /// key, a role axiom or a self restriction starts again ([`needs_full_run`]). So a restriction that an
+    /// the members of the disjointness sets and the classes of keys. A change to a role
+    /// axiom starts again ([`needs_full_run`]), and one to a key or a self restriction
+    /// compares the indexes instead ([`needs_el_index_diff`]). So a restriction that an
     /// edit adds or removes has its filler `d` among the parts of the changed left sides
     /// or sets walked below, and every context that holds `d` is cleared. The
     /// disjointness sets of the index are numbered by their place among the run's sets,
@@ -25559,11 +25678,21 @@ fn push_capped<T>(queue: &mut Vec<T>, e: T, max_len: usize) {
 
 /// A set of expressions or contexts by id, one bit each, which the invalidation reads
 /// once for each member of every context it passes.
+#[derive(Default)]
 struct Marks(Vec<u64>);
 
 impl Marks {
     fn new(n: usize) -> Marks {
         Marks(vec![0; n.div_ceil(64)])
+    }
+
+    /// The bytes of the marks of `n` ids.
+    fn bytes_for(n: usize) -> usize {
+        n.div_ceil(64).saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.capacity().saturating_mul(std::mem::size_of::<u64>())
     }
 
     /// Adds `e`, and answers whether it was new.

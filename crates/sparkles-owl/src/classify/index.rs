@@ -6187,6 +6187,9 @@ impl Index {
     ) -> Result<Option<bool>, E> {
         let (a, b) = (&old.roles, &self.roles);
         let n = a.sup.len();
+        // The tracked OWL 2 EL invalidation reads which negative self restrictions came
+        // or went ([`Index::changed_selfs`]), so they may differ there.
+        let selfs_free = el_individuals && old.horn.is_none() && self.horn.is_none();
         if b.sup.len() < n
             || b.right.len() < a.right.len()
             || b.left.len() < a.left.len()
@@ -6198,7 +6201,7 @@ impl Index {
             || b.linear.len() < a.linear.len()
             || b.inv.len() < a.inv.len()
             || a.clash.groups().len() != b.clash.groups().len()
-            || old.selfs.len() != self.selfs.len()
+            || (!selfs_free && old.selfs.len() != self.selfs.len())
             || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
             || old.dt.is_some() != self.dt.is_some()
         {
@@ -6207,7 +6210,7 @@ impl Index {
         if el_individuals {
             if old.dl.is_some()
                 || self.dl.is_some()
-                || old.nominal_selfs != self.nominal_selfs
+                || (!selfs_free && old.nominal_selfs != self.nominal_selfs)
                 || (old.tops[0].is_some() && old.tops[0] != self.tops[0])
                 || (old.tops[1].is_some() && old.tops[1] != self.tops[1])
                 || (self.dt.is_some() && self.tops[1].is_some())
@@ -6445,8 +6448,13 @@ impl Index {
         let Some(clash_eq) = a.clash.same_groups_with_stop(&b.clash, &mut ticks, stop) else {
             return Ok(None);
         };
-        let Some(selfs_eq) = slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop) else {
-            return Ok(None);
+        let selfs_eq = if selfs_free {
+            true
+        } else {
+            match slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop) {
+                Some(eq) => eq,
+                None => return Ok(None),
+            }
         };
         if !empty_eq || !linear_eq || !inv_eq || !clash_eq || !selfs_eq {
             return Ok(Some(false));
@@ -6801,6 +6809,35 @@ impl Index {
             b.changed_with_heads(a, Some(&old.heads), &mut changed, poll)?;
         }
         Ok(changed)
+    }
+
+    /// The roles whose negative `ObjectHasSelf` restriction is in one of this index and
+    /// `old` and not in the other, sorted (roadmap item 1259). A context with a loop by a
+    /// subrole of one holds no expression that [`Index::changed`] marks for it. The list
+    /// takes at most `old.selfs.len() + self.selfs.len()` entries, which the caller admits.
+    pub fn changed_selfs<E>(
+        &self,
+        old: &Index,
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<Role>, E> {
+        let (a, b) = (&old.selfs, &self.selfs);
+        if a == b {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        for (from, other) in [(a, b), (b, a)] {
+            for (i, pair) in from.iter().enumerate() {
+                if i.is_multiple_of(POLL_CHANGED) {
+                    poll()?;
+                }
+                if other.binary_search(pair).is_err() {
+                    out.push(pair.0);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 
     /// The bytes of the `Vec<bool>` returned by [`Index::changed`] for this `old` index.
@@ -7285,11 +7322,7 @@ impl Index {
         // gets that successor too, which holds the range by the told subsumption.
         tick(ax.subs.len())?;
         for &(a, c) in &ax.subs {
-            if let Node::Nominal(_) = it.nodes[a as usize]
-                && let Node::Exist(r, f) = it.nodes[c as usize]
-                && let Node::Nominal(_) = it.nodes[f as usize]
-                && ix.roles.range.get(r as usize).copied().flatten().is_some()
-            {
+            if patch::asserted_pair(&ix.roles, it, a, c) {
                 b.asserted.insert(c);
             }
         }
@@ -8387,6 +8420,7 @@ impl Index {
         drop(top_atmost_guard);
         drop(blocks_guard);
         let extra_told = std::mem::take(&mut b.told);
+        let max_asserted = b.asserted.len();
         drop(b);
         let mut counts_guard = None;
         if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
@@ -8398,7 +8432,7 @@ impl Index {
             // are live. A budget or pool refusal leaves the index usable without counts.
             let max_extra = reflexive_range_count.checked_add(extra_told.len());
             let counts_bytes =
-                max_extra.and_then(|n| patch::Counts::build_bytes(it.nodes.len(), n));
+                max_extra.and_then(|n| patch::Counts::build_bytes(it.nodes.len(), n, max_asserted));
             let extra_told_bytes = extra_told
                 .capacity()
                 .checked_mul(std::mem::size_of::<(Ex, Ex)>());
@@ -8438,7 +8472,8 @@ impl Index {
                 (None, None) => false,
             };
             if admitted {
-                ix.counts = patch::Counts::of(ax, &ix, it, &extra_told, stop)?.map(Box::new);
+                ix.counts =
+                    patch::Counts::of(ax, &ix, it, &extra_told, max_asserted, stop)?.map(Box::new);
                 drop(extra_told);
                 if let Some(g) = guard.as_mut() {
                     let actual_counts = ix.counts.as_ref().map_or(0, |c| c.bytes());

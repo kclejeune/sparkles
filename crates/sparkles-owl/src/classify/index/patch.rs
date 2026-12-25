@@ -38,6 +38,9 @@ pub struct Counts {
     /// give each; tracked with physical capacity so hashbrown tombstones never
     /// undercount resident memory or growth admission
     pub(in crate::classify) extra: PhysHashMap<(Ex, Ex), u32>,
+    /// the inclusions `{a} ⊑ ∃r.{b}` over a role with a range, by the restriction, whose
+    /// successor is then `b` itself ([`asserted_pair`])
+    pub(in crate::classify) asserted: PhysHashMap<Ex, u32>,
     /// the entries of the told, conjunction and existential arrays outside every head's
     /// span
     pub(in crate::classify) garbage: [usize; 3],
@@ -56,30 +59,43 @@ impl Counts {
             .saturating_add(self.pos.capacity())
             .saturating_mul(4)
             .saturating_add(self.extra.table_bytes())
+            .saturating_add(self.asserted.table_bytes())
             .saturating_add(std::mem::size_of::<Counts>())
     }
 
     /// Upper bound on the heap bytes allocated by [`Counts::of`] for `nodes` expressions
-    /// and at most `max_extra` non-inclusion told pairs.
-    pub(super) fn build_bytes(nodes: usize, max_extra: usize) -> Option<usize> {
+    /// and at most `max_extra` non-inclusion told pairs and `max_asserted` restrictions
+    /// that an individual's assertion tells over a role with a range.
+    pub(super) fn build_bytes(
+        nodes: usize,
+        max_extra: usize,
+        max_asserted: usize,
+    ) -> Option<usize> {
         let vecs = nodes.checked_mul(8)?;
         let extra = super::super::dl_clause::checked_hash_table_bytes(
             max_extra,
             std::mem::size_of::<((Ex, Ex), u32)>(),
         )?;
+        let asserted = super::super::dl_clause::checked_hash_table_bytes(
+            max_asserted,
+            std::mem::size_of::<(Ex, u32)>(),
+        )?;
         vecs.checked_add(extra)?
+            .checked_add(asserted)?
             .checked_add(std::mem::size_of::<Counts>())
     }
 
     /// The counts of the index `ix` built over `ax`, with `extra_told` the non-inclusion
     /// told pairs emitted by the builder (reflexive-role ranges are read directly from
-    /// `ix.roles`). `Ok(None)` when an expression has an operand above it, which no
+    /// `ix.roles`) and `max_asserted` the number of restrictions that the builder gave
+    /// an individual as their successor. `Ok(None)` when an expression has an operand above it, which no
     /// interner gives.
     pub(super) fn of(
         ax: &super::Axioms,
         ix: &Index,
         it: &Interner,
         extra_told: &[(Ex, Ex)],
+        max_asserted: usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Counts>, Halt> {
         let mut work = 0usize;
@@ -94,10 +110,18 @@ impl Counts {
         let n = it.nodes.len();
         let mut neg = vec![0u32; n];
         let mut pos = vec![0u32; n];
+        let mut asserted: PhysHashMap<Ex, u32> = PhysHashMap::with_capacity(max_asserted);
         for &(a, c) in &ax.subs {
             check_stop(1)?;
             neg[a as usize] += 1;
             pos[c as usize] += 1;
+            if asserted_pair(&ix.roles, it, a, c) {
+                if let Some(n) = asserted.get_mut(&c) {
+                    *n += 1;
+                } else {
+                    asserted.insert(c, 1);
+                }
+            }
         }
         for set in &ax.disjoint {
             check_stop(1)?;
@@ -191,11 +215,26 @@ impl Counts {
             neg,
             pos,
             extra: counted,
+            asserted,
             garbage: [0; 3],
             roles: it.roles.len(),
             vals: it.vals.len(),
         }))
     }
+}
+
+/// Whether the inclusion `a ⊑ c` tells an individual an existential restriction of an
+/// individual `b` over a role with a range, as a property assertion over the role does.
+/// The restriction then has `b` as its successor, and `b` is told the range (roadmap item
+/// 1025).
+pub(super) fn asserted_pair(roles: &super::Roles, it: &Interner, a: Ex, c: Ex) -> bool {
+    matches!(it.nodes[a as usize], Node::Nominal(_))
+        && matches!(
+            it.nodes[c as usize],
+            Node::Exist(r, f)
+                if matches!(it.nodes[f as usize], Node::Nominal(_))
+                    && roles.range.get(r as usize).copied().flatten().is_some()
+        )
 }
 
 /// What a patchable edit of class axioms or named-individual assertions changes in the
@@ -280,6 +319,12 @@ pub struct Patched {
     /// the individuals of the index before the patch that the normalization no longer
     /// meets, sorted
     pub dead_nominals: Vec<Ex>,
+    /// the roles whose negative `ObjectHasSelf` restriction the patch registered or
+    /// dropped, sorted (roadmap item 1259)
+    pub changed_selfs: Vec<Role>,
+    /// whether the patch turned [`Index::nominal_selfs`] on, so that contexts without a
+    /// changed expression miss the links to individuals that close loops
+    pub nominal_selfs_gained: bool,
     /// exact monotone rules added when `Edit::emit_additive` was requested
     pub(in crate::classify) additive: Option<AdditiveDelta>,
 }
@@ -352,7 +397,7 @@ thread_local! {
     /// refused by the build budget before allocating.
     pub(in crate::classify) static COUNTS_BUILD_REFUSALS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-    /// The polls executed inside [`Index::patch_admits`] preflight on this thread.
+    /// The polls executed inside the [`Index::patch_covers`] preflight on this thread.
     pub(in crate::classify) static PREFLIGHT_POLLS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -454,6 +499,12 @@ struct Patch<'a> {
     conj: Vec<Change<(Ex, Ex)>>,
     exist: Vec<Change<(Role, Ex)>>,
     extra: FxHashMap<(Ex, Ex), i64>,
+    /// the `ObjectHasSelf` restrictions whose negative count passed between zero and one
+    selfs: Vec<(Role, Ex)>,
+    /// the restrictions of an individual over a role with a range that the edit counts,
+    /// and whether an individual's assertion told each before the patch, whose
+    /// successors the patch settles once every count is final
+    settle: FxHashMap<Ex, bool>,
     stack: Vec<Ex>,
     ctl: Ctl<'a>,
     /// the heads of the index before the patch whose changes the patch gives, none
@@ -506,6 +557,7 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), true))?;
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
+                Node::SelfLoop(r) => Self::push(&mut self.ctl, &mut self.selfs, (r, e))?,
                 Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
@@ -537,6 +589,7 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), false))?;
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
+                Node::SelfLoop(r) => Self::push(&mut self.ctl, &mut self.selfs, (r, e))?,
                 Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
@@ -544,13 +597,150 @@ impl Patch<'_> {
         Ok(())
     }
 
-    /// Moves the empty-role bottom pair of `e` by `d`.
-    fn bottom(&mut self, e: Ex, d: i64) -> Result<(), Miss> {
-        if !self.extra.contains_key(&(e, BOTTOM)) {
+    /// Moves the told pair `pair`, which comes from elsewhere than an inclusion, by `d`.
+    fn told_elsewhere(&mut self, pair: (Ex, Ex), d: i64) -> Result<(), Miss> {
+        if !self.extra.contains_key(&pair) {
             self.ctl.room_map(&self.extra)?;
         }
-        *self.extra.entry((e, BOTTOM)).or_insert(0) += d;
+        *self.extra.entry(pair).or_insert(0) += d;
         Ok(())
+    }
+
+    /// Moves the empty-role bottom pair of `e` by `d`.
+    fn bottom(&mut self, e: Ex, d: i64) -> Result<(), Miss> {
+        self.told_elsewhere((e, BOTTOM), d)
+    }
+
+    /// Leaves the successor of `e`, a restriction of an individual over a role with a
+    /// range, to [`Patch::settle_successors`], before the patch moves its counts.
+    fn unsettle(&mut self, e: Ex) -> Result<(), Miss> {
+        if !self.settle.contains_key(&e) {
+            let was = self.counts().asserted.contains_key(&e);
+            self.ctl.room_map(&self.settle)?;
+            self.settle.insert(e, was);
+        }
+        Ok(())
+    }
+
+    /// One more (`on`) or one less inclusion that tells an individual the restriction
+    /// `e` of another over a role with a range.
+    fn assert_moved(&mut self, e: Ex, on: bool) -> Result<(), Miss> {
+        self.unsettle(e)?;
+        let Patch { ix, ctl, .. } = self;
+        let asserted = &mut ix
+            .counts
+            .as_mut()
+            .expect("a patched index keeps counts")
+            .asserted;
+        match (asserted.get_mut(&e), on) {
+            (Some(n), true) => *n = n.checked_add(1).ok_or_else(overflow)?,
+            (None, true) => {
+                ctl.room_phys_map(asserted)?;
+                asserted.insert(e, 1);
+            }
+            (Some(n), false) if *n > 1 => *n -= 1,
+            (Some(_), false) => {
+                asserted.remove(&e);
+            }
+            (None, false) => return Err(Miss::Underflow),
+        }
+        Ok(())
+    }
+
+    /// Gives each restriction that [`Patch::unsettle`] left the successor that a build
+    /// gives it, the individual when an assertion tells it and the individual in the
+    /// role's range when only class axioms do, and tells the individual the range when
+    /// the first assertion comes, or no longer when the last one goes.
+    fn settle_successors(&mut self, it: &mut Interner) -> Result<(), Miss> {
+        let settle = std::mem::take(&mut self.settle);
+        let mut order: Vec<(Ex, bool)> = Vec::new();
+        self.ctl.room(&mut order, settle.len())?;
+        order.extend(settle);
+        // in the order of the ids, so that what the patch interns does not follow a table
+        self.ctl.tick(order.len())?;
+        order.sort_unstable();
+        for (e, was) in order {
+            self.ctl.tick(1)?;
+            let Node::Exist(r, f) = it.nodes[e as usize] else {
+                return Err(Miss::Uncovered);
+            };
+            let Some(range) = self.ix.roles.range.get(r as usize).copied().flatten() else {
+                return Err(Miss::Uncovered);
+            };
+            let now = self.counts().asserted.contains_key(&e);
+            let positive = self.counts().pos[e as usize] > 0;
+            if now && !positive {
+                return Err(Miss::Underflow);
+            }
+            let succ = if now || !positive {
+                f
+            } else {
+                it.conj(f, range)
+            };
+            self.set_succ(e, succ, it)?;
+            if now != was && f != range {
+                self.told_elsewhere((f, range), if now { 1 } else { -1 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the negative `ObjectHasSelf` restrictions that the edit brings and
+    /// drops those it takes, and gives their roles, sorted.
+    fn settle_selfs(&mut self) -> Result<Vec<Role>, Miss> {
+        let mut touched = std::mem::take(&mut self.selfs);
+        let mut roles: Vec<Role> = Vec::new();
+        if touched.is_empty() {
+            return Ok(roles);
+        }
+        self.ctl.tick(touched.len())?;
+        touched.sort_unstable();
+        touched.dedup();
+        let Patch { ix, ctl, .. } = self;
+        let neg = &ix
+            .counts
+            .as_ref()
+            .expect("a patched index keeps counts")
+            .neg;
+        let selfs = &mut ix.selfs;
+        // an expression that the edit moves from one axiom to another stays as it is
+        let mut write = 0;
+        for read in 0..touched.len() {
+            ctl.tick(1)?;
+            let pair = touched[read];
+            if (neg[pair.1 as usize] > 0) != selfs.binary_search(&pair).is_ok() {
+                touched[write] = pair;
+                write += 1;
+            }
+        }
+        touched.truncate(write);
+        if touched.is_empty() {
+            return Ok(roles);
+        }
+        let held = selfs.len();
+        let mut work = Ok(());
+        selfs.retain(|pair| {
+            if work.is_ok() {
+                work = ctl.tick(1);
+            }
+            touched.binary_search(pair).is_err()
+        });
+        work?;
+        // those that were not held come
+        let gone = held - selfs.len();
+        ctl.room(selfs, touched.len() - gone)?;
+        ctl.room(&mut roles, touched.len())?;
+        for &(r, e) in &touched {
+            ctl.tick(1)?;
+            if neg[e as usize] > 0 {
+                selfs.push((r, e));
+            }
+            roles.push(r);
+        }
+        ctl.tick(selfs.len())?;
+        selfs.sort_unstable();
+        roles.dedup();
+        Ok(roles)
     }
 
     /// One more positive occurrence of `root`, which gives each existential restriction
@@ -570,20 +760,28 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.stack, b)?;
                     Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
-                // an existential restriction of an individual over a role with a range
-                // that an assertion tells, which a build gives the individual as its
-                // successor, is left to a build ([`Index::patch_admits`]), and one that
-                // only class axioms name has the successor of any other
                 Node::Exist(r, f) => {
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                     if self.ix.roles.is_empty_role(r) {
                         self.bottom(e, 1)?;
                     }
-                    let succ = match self.ix.roles.range.get(r as usize).copied().flatten() {
-                        Some(range) => it.conj(f, range),
-                        None => f,
-                    };
-                    self.set_succ(e, succ, it)?;
+                    match self.ix.roles.range.get(r as usize).copied().flatten() {
+                        // the successor of a restriction of an individual depends on
+                        // whether an assertion tells it
+                        Some(_) if matches!(it.nodes[f as usize], Node::Nominal(_)) => {
+                            self.unsettle(e)?;
+                        }
+                        Some(range) => {
+                            let succ = it.conj(f, range);
+                            self.set_succ(e, succ, it)?;
+                        }
+                        None => self.set_succ(e, f, it)?,
+                    }
+                }
+                Node::SelfLoop(r) => {
+                    if self.ix.roles.is_empty_role(r) {
+                        self.bottom(e, 1)?;
+                    }
                 }
                 Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -615,7 +813,17 @@ impl Patch<'_> {
                     if self.ix.roles.is_empty_role(r) {
                         self.bottom(e, -1)?;
                     }
-                    self.set_succ(e, f, it)?;
+                    let ranged = self.ix.roles.range.get(r as usize).copied().flatten();
+                    if ranged.is_some() && matches!(it.nodes[f as usize], Node::Nominal(_)) {
+                        self.unsettle(e)?;
+                    } else {
+                        self.set_succ(e, f, it)?;
+                    }
+                }
+                Node::SelfLoop(r) => {
+                    if self.ix.roles.is_empty_role(r) {
+                        self.bottom(e, -1)?;
+                    }
                 }
                 Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -945,7 +1153,7 @@ impl Index {
     /// as it is when it does not: the index has counts that agree with the interner's
     /// roles and data values, it has no rules of another tier, no checker components
     /// and no top roles, and the expressions interned since its build are classes,
-    /// nominals, intersections and existential restrictions. Polls cancellation at
+    /// nominals, intersections, existential restrictions and self restrictions. Polls cancellation at
     /// bounded intervals over newly interned expressions.
     pub(in crate::classify) fn patch_covers(
         &self,
@@ -967,11 +1175,14 @@ impl Index {
         let added = &it.nodes[self.heads.len().min(it.nodes.len())..];
         for (i, n) in added.iter().enumerate() {
             if i.is_multiple_of(POLL_STEP) {
+                #[cfg(test)]
+                PREFLIGHT_POLLS.with(|c| c.set(c.get() + 1));
                 poll()?;
             }
             if !matches!(
                 n,
                 Node::Class(_)
+                    | Node::SelfLoop(_)
                     | Node::Nominal(_)
                     | Node::Conj(..)
                     | Node::Exist(..)
@@ -982,61 +1193,6 @@ impl Index {
             }
         }
         Ok(true)
-    }
-
-    /// Whether [`Index::patch`] covers the edit whose removed and added axioms
-    /// normalize to the inclusions `gone` and `new`, read without changing anything, so
-    /// that a caller can keep the index as it is when it does not (roadmap item 1365).
-    /// A build gives an existential restriction `∃r.{b}` that an inclusion tells of an
-    /// individual, over a role with a range, the individual `b` as its successor and
-    /// tells `b` the range, which the counts do not follow, so an edit with such an
-    /// inclusion is left to a build. So is an edit that names an individual over an
-    /// index with self restrictions, whose individuals may come or all go, which turns
-    /// the self restrictions of individuals on or off. Polls cancellation at bounded
-    /// intervals across the edit's inclusions and met-individual flags.
-    pub(in crate::classify) fn patch_admits(
-        &self,
-        gone: &[(Ex, Ex)],
-        new: &[(Ex, Ex)],
-        names_individual: bool,
-        it: &Interner,
-        poll: &dyn Fn() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        let asserted = |&(a, c): &(Ex, Ex)| {
-            matches!(it.nodes[a as usize], Node::Nominal(_))
-                && matches!(
-                    it.nodes[c as usize],
-                    Node::Exist(r, f)
-                        if matches!(it.nodes[f as usize], Node::Nominal(_))
-                            && self.roles.range.get(r as usize).copied().flatten().is_some()
-                )
-        };
-        for (i, pair) in gone.iter().chain(new).enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                #[cfg(test)]
-                PREFLIGHT_POLLS.with(|c| c.set(c.get() + 1));
-                poll()?;
-            }
-            if asserted(pair) {
-                return Ok(false);
-            }
-        }
-        if !names_individual || self.selfs.is_empty() {
-            return Ok(true);
-        }
-        let mut any_met = false;
-        for (i, &m) in it.met_individuals.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                #[cfg(test)]
-                PREFLIGHT_POLLS.with(|c| c.set(c.get() + 1));
-                poll()?;
-            }
-            if m {
-                any_met = true;
-                break;
-            }
-        }
-        Ok(any_met == !self.nominals.is_empty())
     }
 
     /// Whether the tables of this index that no patchable edit changes are ones
@@ -1058,7 +1214,8 @@ impl Index {
     /// edit. It gives the expressions of the index before the patch whose successor,
     /// told subsumers, conjunctions, negative existential restrictions or disjointness
     /// sets the patch changed, sorted, together with `dead_nominals` when the edit names
-    /// an individual and the head count before the patch. The list holds every expression
+    /// an individual, the roles of the negative self restrictions that came or went and
+    /// the head count before the patch. The list holds every expression
     /// that [`Index::changed`] finds between the index before and after the patch, and
     /// may hold more members of disjointness sets that the edit removes and gives again.
     /// After an `Err` the index and its counts are out of step and the caller drops the
@@ -1129,6 +1286,8 @@ impl Index {
             conj: Vec::new(),
             exist: Vec::new(),
             extra: FxHashMap::default(),
+            selfs: Vec::new(),
+            settle: FxHashMap::default(),
             stack: Vec::new(),
             ctl,
             old_len: mark,
@@ -1141,6 +1300,9 @@ impl Index {
         for &(a, c) in edit.new {
             p.neg_inc(a, it)?;
             p.pos_inc(c, it)?;
+            if asserted_pair(&p.ix.roles, it, a, c) {
+                p.assert_moved(c, true)?;
+            }
         }
         for &e in edit.new_sets.iter().flatten() {
             p.neg_inc(e, it)?;
@@ -1148,10 +1310,15 @@ impl Index {
         for &(a, c) in edit.gone {
             p.neg_dec(a, it)?;
             p.pos_dec(c, it)?;
+            if asserted_pair(&p.ix.roles, it, a, c) {
+                p.assert_moved(c, false)?;
+            }
         }
         for &e in edit.gone_sets.iter().flatten() {
             p.neg_dec(e, it)?;
         }
+        p.settle_successors(it)?;
+        let changed_selfs = p.settle_selfs()?;
         // the told pairs whose sources passed between none and some
         let toggled_bytes = super::super::dl_clause::checked_hash_table_bytes(
             edit.toggles.len(),
@@ -1358,14 +1525,12 @@ impl Index {
                     }
                 }
             }
-            debug_assert_eq!(
-                ix.nominal_selfs,
-                !ix.selfs.is_empty() && !nominals.is_empty(),
-                "Index::patch_admits keeps the self restrictions of individuals"
-            );
             ix.nominals = nominals;
             ix.anonymous = anonymous;
         }
+        let nominal_selfs = !ix.selfs.is_empty() && !ix.nominals.is_empty();
+        let nominal_selfs_gained = nominal_selfs && !ix.nominal_selfs;
+        ix.nominal_selfs = nominal_selfs;
         #[cfg(test)]
         if PATCH_MISS.with(|c| c.replace(false)) {
             return Err(Miss::Underflow);
@@ -1376,6 +1541,8 @@ impl Index {
             heads: old_len,
             changed,
             dead_nominals,
+            changed_selfs,
+            nominal_selfs_gained,
             additive,
         })
     }
@@ -1513,6 +1680,7 @@ impl Index {
         assert_eq!(x.neg, y.neg, "negative counts");
         assert_eq!(x.pos, y.pos, "positive counts");
         assert_eq!(x.extra, y.extra, "other told sources");
+        assert_eq!(x.asserted, y.asserted, "asserted restrictions");
         let live = |ix: &Index| {
             [
                 ix.told.len() - ix.spilled()[0],

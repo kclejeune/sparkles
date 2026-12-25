@@ -1473,15 +1473,15 @@ fn an_added_self_restriction_on_a_superrole_reaches_kept_loops() {
 }
 
 #[test]
-fn a_change_with_a_self_restriction_runs_everything_again() {
+fn a_change_with_a_self_restriction_keeps_the_other_contexts() {
     let held = vec![sub(c("A"), self_of("r")), sub(self_of("s"), c("C"))];
     let mut k = Classifier::of(&held);
     k.classify(&Limits::default()).unwrap();
     let edit = sub(self_of("s"), c("D"));
     k.add([&edit]);
-    assert!(!k.classify(&Limits::default()).unwrap().stats.incremental);
+    assert!(k.classify(&Limits::default()).unwrap().stats.incremental);
     k.remove([&edit]);
-    assert!(!k.classify(&Limits::default()).unwrap().stats.incremental);
+    assert!(k.classify(&Limits::default()).unwrap().stats.incremental);
     let plain = sub(c("A"), c("B"));
     k.add([&plain]);
     assert!(k.classify(&Limits::default()).unwrap().stats.incremental);

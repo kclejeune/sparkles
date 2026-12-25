@@ -3060,7 +3060,7 @@ fn the_entity_walk_matches_the_signature_checks() {
     for k in kinds(&body) {
         let m = Mentions::of(&k);
         assert_eq!(
-            (m.needs_full_run(&k), m.individual_or_key, m.data(&k)),
+            (m.self_restriction, m.individual_or_key, m.data(&k)),
             mentions_by_signature(&k),
             "{k:?}"
         );
@@ -3253,56 +3253,246 @@ fn the_first_and_the_last_individual_patch_the_index() {
     }
 }
 
-/// An inclusion that an assertion over a role with a range gives hands the last index
-/// back untouched, and the run compares it with a new one, while a class axiom over the
-/// same existential restriction, which the assertion keeps positive, patches.
+/// Assertions over a role with a range, whose restriction then has the individual as its
+/// successor, and class axioms over the same restriction patch the index in every order
+/// in which the two come and go (roadmap item 1365).
 #[test]
-fn an_assertion_over_a_ranged_role_compares_the_untouched_index() {
+fn assertions_over_a_ranged_role_patch_the_index() {
     let base = abox_with(&[
         "ObjectPropertyRange(:q :B)",
+        "ObjectPropertyRange(:q2 :R)",
+        "SubObjectPropertyOf(:q2 :q)",
         "ObjectPropertyAssertion(:q :a :c)",
     ]);
-    let plus = |l: &str| format!("{base}\n{l}");
+    let plus = |ls: &[&str]| format!("{base}\n{}", ls.join("\n"));
+    let class = "SubClassOf(:H ObjectHasValue(:q :c))";
+    let other = "SubClassOf(:H ObjectHasValue(:q :f))";
+    let told = "ObjectPropertyAssertion(:q :e :f)";
+    let again = "ClassAssertion(ObjectHasValue(:q :f) :a)";
+    let below = "ObjectPropertyAssertion(:q2 :e :f)";
+    let without = base.replace("\nObjectPropertyAssertion(:q :a :c)", "");
     let steps = [
-        plus("SubClassOf(:H :A)"),
-        plus("SubClassOf(:H ObjectHasValue(:q :c))"),
-        plus("ObjectPropertyAssertion(:q :e :f)"),
-        plus("SubClassOf(:H :A)"),
+        plus(&["SubClassOf(:H :A)"]),
+        plus(&[class]),
+        plus(&[told]),
+        plus(&[told, again, other]),
+        plus(&[again, other]),
+        plus(&[other]),
+        plus(&[other, told, below]),
+        plus(&[below]),
+        plus(&[]),
+        plus(&[class]),
+        format!("{without}\n{class}"),
+        without.clone(),
+        plus(&[told, other]),
+        plus(&["ObjectPropertyAssertion(:q :c :c)", "SameIndividual(:c :f)"]),
         base.clone(),
     ];
     let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
     for threads in [1, 4] {
         let back = handbacks();
         let (norm, ix) = index_sequence(&base, &steps, threads);
-        assert_eq!(
-            norm,
-            steps.len() - 1,
-            "{threads}: the edits patch the state"
-        );
-        assert_eq!(ix, 2, "{threads}: the class edits patch the index");
-        assert_eq!(
-            handbacks() - back,
-            2,
-            "{threads}: the assertion's edits hand the index back"
-        );
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert_eq!(handbacks(), back, "{threads}: no index goes back");
     }
 }
 
-/// The first individual beside self restrictions turns the self restrictions of
-/// individuals on, so its edit hands the index back and the run answers as a fresh
-/// run does.
+/// The first individual beside negative self restrictions closes loops on individuals,
+/// which the last index did not, and the last individual ends that. Both edits patch
+/// the index, in whichever order the restriction and the individual come (roadmap item
+/// 1259).
 #[test]
-fn the_first_individual_beside_self_restrictions_hands_the_index_back() {
-    let base = with(&["SubClassOf(ObjectHasSelf(:r) :S)"]);
-    let (mut sat, warm) = kept(&base);
-    let now = kinds(&format!("{base}\nSubClassOf(:H :A)\nClassAssertion(:S :a)"));
-    let back = handbacks();
-    edit(&mut sat, &warm, &now, 1);
-    assert_eq!(handbacks() - back, 1, "the edit hands the index back");
-    let later = kinds(&format!(
-        "{base}\nSubClassOf(:H :A)\nClassAssertion(:S :a)\nClassAssertion(:A :b)"
-    ));
-    edit(&mut sat, &now, &later, 1);
+fn the_first_individual_beside_self_restrictions_patches_the_index() {
+    let neg = "SubClassOf(ObjectHasSelf(:s) :S)";
+    let link = "SubClassOf(:N ObjectSomeValuesFrom(:r ObjectIntersectionOf(:M ObjectOneOf(:n))))";
+    let one = "SubClassOf(:N ObjectOneOf(:n))";
+    let mk = |ls: &[&str]| with(&[&["SubClassOf(:H :A)"], ls].concat());
+    let steps = [
+        mk(&[neg]),
+        mk(&[neg, "ClassAssertion(:A :a)"]),
+        mk(&[
+            neg,
+            "ClassAssertion(:A :a)",
+            "ObjectPropertyAssertion(:r :a :a)",
+        ]),
+        mk(&[neg]),
+        mk(&[neg, link, one]),
+        mk(&[neg, link]),
+        mk(&[link, one]),
+        mk(&[neg, link, one]),
+        mk(&[neg, link, one, "ClassAssertion(:N :b)"]),
+        mk(&[link, one, "ClassAssertion(:N :b)"]),
+        mk(&[neg, one, "ClassAssertion(:N :b)"]),
+        mk(&[]),
+        mk(&[neg, link, one, "ClassAssertion(:N :b)"]),
+        mk(&[neg]),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let back = handbacks();
+        let (norm, ix) = index_sequence(BASE, &steps, threads);
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert_eq!(handbacks(), back, "{threads}: no index goes back");
+    }
+}
+
+/// Self restrictions on both sides, over subroles, a reflexive role, a chain, an empty
+/// role and a role with a range, patch the index as they come and go, and the kept runs
+/// reach every loop that one of them reads (roadmap item 1259).
+#[test]
+fn self_restriction_edits_patch_the_index_and_reach_the_loops() {
+    let base = with(&[
+        "SubObjectPropertyOf(:r2 :r)",
+        "ReflexiveObjectProperty(:refl)",
+        "SubObjectPropertyOf(:refl :above)",
+        "SubObjectPropertyOf(ObjectPropertyChain(:r :r) :t)",
+        "SubObjectPropertyOf(:e owl:bottomObjectProperty)",
+        "ObjectPropertyRange(:g :R)",
+        "SubClassOf(:K ObjectHasSelf(:r2))",
+        "SubClassOf(:K2 :K)",
+        "SubClassOf(:U ObjectSomeValuesFrom(:t :K2))",
+        "SubClassOf(ObjectSomeValuesFrom(:t :S) :V)",
+    ]);
+    let mk = |ls: &[&str]| format!("{base}\n{}", ls.join("\n"));
+    let above = "SubClassOf(ObjectHasSelf(:s) :S)";
+    let twice = "SubClassOf(ObjectIntersectionOf(:K ObjectHasSelf(:s)) :S2)";
+    let chain = "SubClassOf(ObjectHasSelf(:t) :T)";
+    let refl = "SubClassOf(ObjectHasSelf(:above) :W)";
+    let empty = "SubClassOf(:X ObjectHasSelf(:e))";
+    let ranged = "SubClassOf(:Y ObjectHasSelf(:g))";
+    let both = "EquivalentClasses(:Z ObjectHasSelf(:g))";
+    let filler = "SubClassOf(ObjectSomeValuesFrom(:t ObjectHasSelf(:s)) :V2)";
+    let steps = [
+        mk(&[above]),
+        mk(&[above, twice]),
+        mk(&[twice]),
+        mk(&[twice, chain]),
+        mk(&[chain, refl]),
+        mk(&[refl, empty, ranged]),
+        mk(&[ranged, both]),
+        mk(&[both]),
+        mk(&[filler]),
+        mk(&[filler, above, "SubClassOf(:B ObjectHasSelf(:r))"]),
+        mk(&["SubClassOf(:B ObjectHasSelf(:r))"]),
+        mk(&[]),
+        mk(&[above, twice, chain, refl, empty, ranged, both, filler]),
+        mk(&["ClassAssertion(:K :a)", above]),
+        mk(&["ClassAssertion(:K :a)", chain]),
+        mk(&[]),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let (start, back) = (patched_invalidations(), handbacks());
+        let (norm, ix) = index_sequence(&base, &steps, threads);
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert!(
+            patched_invalidations() - start >= steps.len() - 1,
+            "{threads}: the edits read their changes from the patch"
+        );
+        assert_eq!(handbacks(), back, "{threads}: no index goes back");
+    }
+}
+
+/// An edit of a self restriction clears the contexts with a loop that it reads and those
+/// that link to them, and keeps the others.
+#[test]
+fn a_self_restriction_edit_clears_only_the_loops_it_reads() {
+    let mut base = String::from(
+        "SubObjectPropertyOf(:r :s)\nSubClassOf(:K ObjectHasSelf(:r))\nSubClassOf(:K2 :K)\n\
+         SubClassOf(:U ObjectSomeValuesFrom(:p :K2))\nSubClassOf(:O ObjectHasSelf(:q))\n\
+         SubClassOf(:F0 :S)",
+    );
+    for i in 0..200 {
+        base.push_str(&format!("\nSubClassOf(:F{} :F{i})", i + 1));
+    }
+    for individual in ["", "\nClassAssertion(:F3 :a)"] {
+        let base = format!("{base}{individual}");
+        for threads in [1, 4] {
+            let (mut sat, warm) = kept(&base);
+            let now = kinds(&format!(
+                "{base}\nSubClassOf(:H :A)\nSubClassOf(ObjectHasSelf(:s) :S)"
+            ));
+            for (from, to) in [(&warm, &now), (&now, &warm), (&warm, &now)] {
+                let out = edit_with(&mut sat, from, to, &lim(threads)).unwrap();
+                assert!(out.stats.incremental);
+                // `:K`, `:K2` and `:U`
+                assert_eq!(out.stats.cleared, 3, "{threads}: {individual:?}");
+                let refs: Vec<&AxiomKind> = to.iter().collect();
+                let fresh = Saturation::new()
+                    .classify(&refs, None, &lim(threads))
+                    .unwrap();
+                assert_eq!(out.taxonomy, fresh.taxonomy);
+            }
+        }
+    }
+}
+
+/// A self restriction over a role that no axiom named before leaves the index to a
+/// build, and the run compares the two.
+#[test]
+fn a_self_restriction_over_a_new_role_compares_the_indexes() {
+    for individual in ["SubClassOf(:I :A)", "ClassAssertion(:A :a)"] {
+        let base = with(&["SubClassOf(ObjectHasSelf(:s) :S)", individual]);
+        let (mut sat, warm) = kept(&base);
+        let mut last = warm;
+        let back = handbacks();
+        for body in [
+            format!("{base}\nSubClassOf(ObjectHasSelf(:new) :S)"),
+            format!(
+                "{base}\nSubClassOf(ObjectHasSelf(:new) :S)\nSubClassOf(:A ObjectHasSelf(:new))"
+            ),
+            format!(
+                "{base}\nSubClassOf(:A ObjectHasSelf(:newer))\nSubClassOf(ObjectHasSelf(:newer) :S)"
+            ),
+            base.clone(),
+        ] {
+            let now = kinds(&body);
+            edit(&mut sat, &last, &now, 1);
+            last = now;
+        }
+        assert_eq!(handbacks() - back, 2, "a new role hands the index back");
+    }
+}
+
+/// A budget that refuses the index patch of a self restriction edit and a stop inside it
+/// leave the next runs with the answers of fresh ones.
+#[test]
+fn a_refused_or_stopped_self_restriction_patch_starts_again() {
+    let base = with(&["SubClassOf(:K ObjectHasSelf(:r))", "ClassAssertion(:K :a)"]);
+    let mut wide = base.clone();
+    for i in 0..29 {
+        wide.push_str(&format!(
+            "\nSubClassOf(ObjectIntersectionOf(ObjectHasSelf(:s) :M{i}) :N{i})\nObjectPropertyAssertion(:r :a :i{i})"
+        ));
+    }
+    let now = kinds(&wide);
+    for refuse in [true, false] {
+        let (mut sat, warm) = kept(&base);
+        let start = index_patches();
+        if refuse {
+            let _refuse = retained_norm::Scoped::set(&index::PATCH_REFUSE, true);
+            edit(&mut sat, &warm, &now, 1);
+            assert!(!index::PATCH_REFUSE.with(|c| c.get()));
+        } else {
+            let _polls = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+            let limits = Limits {
+                cancelled: Some(std::sync::Arc::new(|| {
+                    index::PATCH_POLLS.with(|c| c.get()) >= 1
+                })),
+                ..lim(1)
+            };
+            let out = edit_with(&mut sat, &warm, &now, &limits);
+            assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+            edit(&mut sat, &warm, &now, 1);
+        }
+        assert_eq!(index_patches(), start, "no patch ended");
+        let then = kinds(&base);
+        edit(&mut sat, &now, &then, 1);
+        edit(&mut sat, &then, &now, 1);
+    }
 }
 
 /// Over a base whose index the patch does not cover, here one with a top role, an
@@ -3329,7 +3519,7 @@ fn assertion_edits_beside_a_top_role_patch_the_state_and_build_the_index() {
 
 impl Gen {
     /// An assertion over the individuals `:i0` to `:i9`, the unranged roles `:p0` and
-    /// `:p1`, and the ranged role `:p2`, whose assertions hand the index back.
+    /// `:p1`, and the ranged role `:p2`.
     fn assertion(&mut self) -> String {
         let i = self.next(10);
         let j = (i + 1 + self.next(9)) % 10;
@@ -3406,7 +3596,95 @@ fn randomized_assertion_edits_match_a_fresh_run() {
         read > 24,
         "the edits read their changes from the patch ({read})"
     );
-    assert!(back > 0, "some edits hand the index back ({back})");
+    assert_eq!(back, 0, "no edit hands the index back");
+}
+
+impl Gen {
+    /// An axiom with self restrictions over the roles `:p0`, `:p1`, the ranged role
+    /// `:p2`, the reflexive role `:p3` and the chain's role `:p4`.
+    fn self_axiom(&mut self) -> String {
+        let (r, a, b) = (self.next(5), self.next(8), self.next(8));
+        match self.next(6) {
+            0 | 1 => format!("SubClassOf(ObjectHasSelf(:p{r}) :C{a})"),
+            2 | 3 => format!("SubClassOf(:C{a} ObjectHasSelf(:p{r}))"),
+            4 => format!(
+                "SubClassOf(ObjectSomeValuesFrom(:p{} ObjectHasSelf(:p{r})) :C{b})",
+                self.next(2)
+            ),
+            _ => format!("ClassAssertion(ObjectHasSelf(:p{r}) :i{b})"),
+        }
+    }
+}
+
+/// Randomized batches of self restrictions, assertions and class axioms, which start
+/// and end without individuals or self restrictions now and then, each compared with a
+/// fresh run and its instances, a counted build of the index and a comparison of the
+/// index before and after its patch (roadmap items 1259 and 1365).
+#[test]
+fn randomized_self_restriction_and_removal_batches_match_a_fresh_run() {
+    let _check = retained_norm::Scoped::set(&index::CHECK_CHANGED, true);
+    let (mut read, back) = (0, handbacks());
+    for seed in 0..12u64 {
+        let mut g = Gen(seed.wrapping_add(0x1259));
+        let head = "ObjectPropertyRange(:p2 :C7)\nSubObjectPropertyOf(:p0 :p1)\nReflexiveObjectProperty(:p3)\n\
+            SubObjectPropertyOf(ObjectPropertyChain(:p1 :p1) :p4)\nDeclaration(Class(:C0))";
+        let mut held: Vec<String> = (0..10).map(|_| g.axiom()).collect();
+        let body = |held: &[String]| {
+            let mut v: Vec<&String> = held.iter().collect();
+            v.sort();
+            v.dedup();
+            let v: Vec<&str> = v.into_iter().map(String::as_str).collect();
+            format!("{head}\n{}", v.join("\n"))
+        };
+        let base = body(&held);
+        let mut steps = Vec::new();
+        for _ in 0..10 {
+            match g.next(8) {
+                // a batch removes the individuals, the self restrictions or a half
+                0 => held.retain(|l| !l.contains(":i")),
+                1 => held.retain(|l| !l.contains("HasSelf")),
+                2 => held.retain(|_| g.next(2) == 0),
+                _ => {}
+            }
+            for _ in 0..=g.next(5) {
+                match g.next(5) {
+                    0 if !held.is_empty() => {
+                        let i = g.next(held.len() as u64) as usize;
+                        held.remove(i);
+                    }
+                    1 => held.push(g.axiom()),
+                    2 => held.push(g.assertion()),
+                    _ => held.push(g.self_axiom()),
+                }
+            }
+            steps.push(body(&held));
+        }
+        steps.dedup();
+        for threads in [1, 4] {
+            let mut sat = Saturation::new();
+            let mut last = distinct(&base);
+            let refs: Vec<&AxiomKind> = last.iter().collect();
+            sat.classify(&refs, None, &lim(threads)).unwrap();
+            for step in &steps {
+                let now = distinct(step);
+                let before = patched_invalidations();
+                edit(&mut sat, &last, &now, threads);
+                if patched_invalidations() > before {
+                    read += 1;
+                    let (after, ix_after) = (patches(), index_patches());
+                    oracle(&mut sat, &now);
+                    retained_norm::PATCHES.with(|c| c.set(after));
+                    retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
+                }
+                last = now;
+            }
+        }
+    }
+    assert!(
+        read > 60,
+        "the edits read their changes from the patch ({read})"
+    );
+    assert_eq!(handbacks(), back, "no edit hands the index back");
 }
 
 /// Individual counts that do not follow the held axioms keep the state: class edits
@@ -3876,7 +4154,7 @@ fn first_counted_build_preadmits_counts_under_real_cap_and_pool() {
     );
     let (mut sat_hb_ref, warm_hb) = kept(&hb_body);
     let mut hb_next_body = hb_body.clone();
-    hb_next_body.push_str("SubClassOf(:H :A)\nObjectPropertyAssertion(:ranged :indA :indB)\n");
+    hb_next_body.push_str("SubClassOf(:H :A)\nObjectPropertyAssertion(:fresh :indA :indB)\n");
     let hb_now = kinds(&hb_next_body);
     let hb_now_refs: Vec<&AxiomKind> = hb_now.iter().collect();
     let fresh_hb = Saturation::new()
@@ -3888,7 +4166,7 @@ fn first_counted_build_preadmits_counts_under_real_cap_and_pool() {
     assert_eq!(
         handbacks(),
         hb_start + 1,
-        "ranged assertion hands back old index"
+        "an assertion over a new role hands back the old index"
     );
     let hb_peak = out_hb_with.stats.peak_memory;
     let hb_counts_sz = sat_hb_ref
@@ -4237,7 +4515,7 @@ fn wide_head_and_disjoint_set_poll_mid_pass_and_preflight_propagates_stop() {
     );
 
     // Part C: wide edit (one `EquivalentClasses` axiom with 128 classes, so 1 <= patch_bound)
-    // cancelled inside `patch_admits` preflight propagates without entering `Index::patch`.
+    // cancelled inside the `patch_covers` preflight propagates without entering `Index::patch`.
     let (mut sat_p, warm_p) = kept("SubClassOf(:A :B)");
     let mut wide_p = String::from("SubClassOf(:A :B)\nSubClassOf(:H :A)\nEquivalentClasses(");
     for i in 0..128 {
