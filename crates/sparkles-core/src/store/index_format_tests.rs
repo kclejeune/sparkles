@@ -322,3 +322,156 @@ fn rebuilt_clones_and_archive_imports_choose_their_format() {
         sound(&saved, &expected);
     }
 }
+
+/// A partitioned dataset of `n` subjects in one compacted generation.
+fn partitioned(root: &Path, n: usize, build: BuildOptions) -> Store {
+    let s = Store::open(
+        root,
+        StoreOptions {
+            bulk_threshold: u64::MAX,
+            build: build.with_index_format(IndexFormat::Partitioned),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut data = String::new();
+    for i in 0..n {
+        data.push_str(&format!(
+            "<urn:s{i:05}> <urn:p> \"value {i}\" .\n<urn:s{i:05}> <urn:q> {} <urn:g> .\n",
+            i % 9
+        ));
+    }
+    s.load_base(&[source(&data)]).unwrap();
+    assert!(s.snapshot().generation.meta.directory.is_some());
+    s
+}
+
+fn always() -> CompactOptions {
+    CompactOptions {
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    }
+}
+
+/// The current generation has the members its directory lists and no others.
+fn no_stray_members(s: &Store) {
+    let snap = s.snapshot();
+    let directory = snap.generation.meta.directory.as_ref().unwrap();
+    let listed = directory.partitions.len()
+        + Perm::ALL
+            .iter()
+            .map(|p| directory.permutations.get(*p).len())
+            .sum::<usize>();
+    let found = std::fs::read_dir(snap.generation.dir.as_ref().unwrap())
+        .unwrap()
+        .filter(|e| {
+            let path = e.as_ref().unwrap().path();
+            path.extension().is_some_and(|x| x == "dat")
+        })
+        .count();
+    assert_eq!(found, listed);
+}
+
+/// A server's bulk pool, or an embedder's build budget, limits a partial compaction of a
+/// partitioned generation instead of ruling it out.
+#[test]
+fn a_partitioned_partial_compaction_runs_within_a_memory_limit() {
+    if !default_writer() {
+        return;
+    }
+    let reifies = crate::reifiers::RDF_REIFIES;
+    // the smallest build plan, by the pool's share and by the option, and a larger pool
+    for (pool, budget) in [
+        (Some(256 << 20), None),
+        (Some(2 << 30), None),
+        (None, Some(MIN_PLAN_BYTES)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = partitioned(
+            dir.path(),
+            3000,
+            BuildOptions {
+                memory_budget: budget,
+                ..Default::default()
+            },
+        );
+        let pool = pool.map(crate::sparql::pool::QueryPool::new);
+        if let Some(pool) = &pool {
+            s.bind_bulk_pool(pool);
+        }
+        for round in 0..3 {
+            // new terms, a reifier, deletions and changes to the statistics
+            update(
+                &s,
+                &format!(
+                    "INSERT DATA {{ <urn:s00001x{round}> <urn:p> \"new {round}\" ; <urn:r{round}> 1 . \
+                     <urn:e{round}> <{reifies}> <<( <urn:s00001> <urn:p> \"value 1\" )>> }} ; \
+                     DELETE DATA {{ <urn:s0000{round}> <urn:p> \"value {round}\" }}"
+                ),
+                &QueryOptions::default(),
+            )
+            .unwrap();
+            let expected = dump(&s);
+            let report = s.compact_with(&always()).unwrap();
+            assert_eq!(report.mode, "partial", "{report:?}");
+            assert!(s.snapshot().delta.is_empty());
+            assert_eq!(dump(&s), expected);
+            assert!(s.snapshot().generation.reifiers.file.is_some());
+            assert!(s.snapshot().generation.patterns.file.is_some());
+            no_stray_members(&s);
+            if let Some(pool) = &pool {
+                assert_eq!(pool.granted(), 0, "the compaction returned its grant");
+            }
+        }
+        let expected = dump(&s);
+        drop(s);
+        sound(dir.path(), &expected);
+    }
+}
+
+/// A delta whose working set exceeds the limit is compacted by the full build, which
+/// spills, and a small delta after it by the partial one again.
+#[test]
+fn a_partial_compaction_too_large_for_its_limit_falls_back_to_a_full_build() {
+    if !default_writer() {
+        return;
+    }
+    // Many new terms exceed the limit before any member is written. A subject with more
+    // predicates than the statistics update may tally exceeds its part of the limit
+    // after the vocabulary and the permutations are written.
+    let many_terms: String = (0..60_000)
+        .map(|i| format!("<urn:n{i}> <urn:p> \"new value {i}\" .\n"))
+        .collect();
+    let hub: String = (0..33_000)
+        .map(|i| format!("<urn:hub> <urn:wide{i}> <urn:s00001> .\n"))
+        .collect();
+    for (case, delta) in [("terms", many_terms), ("hub", hub)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = partitioned(dir.path(), 100, BuildOptions::default());
+        let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+        s.bind_bulk_pool(&pool);
+        s.load(&[source(&delta)]).unwrap();
+        assert!(!s.snapshot().delta.is_empty(), "{case}");
+        let expected = dump(&s);
+        let report = s.compact_with(&always()).unwrap();
+        assert_eq!(report.mode, "full", "{case}: {report:?}");
+        assert!(
+            report
+                .full_reason
+                .as_deref()
+                .unwrap()
+                .contains("more memory than its limit allows"),
+            "{case}: {report:?}"
+        );
+        assert_eq!(format(&s), 6, "{case}");
+        assert_eq!(dump(&s), expected, "{case}");
+        no_stray_members(&s);
+        assert_eq!(pool.granted(), 0, "{case}");
+        insert(&s, "urn:small");
+        let report = s.compact_with(&always()).unwrap();
+        assert_eq!(report.mode, "partial", "{case}: {report:?}");
+        let expected = dump(&s);
+        drop(s);
+        sound(dir.path(), &expected);
+    }
+}

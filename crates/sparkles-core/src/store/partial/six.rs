@@ -93,11 +93,94 @@ pub(super) fn place(
     Ok(Some(result))
 }
 
+/// Buffers of the phase that writes vocabulary partitions, then permutation ranges, one
+/// writer at a time: the file buffers, the FSST batch's entries and coded blocks, and
+/// two decoded blocks.
+const OUTPUT_BYTES: u64 = 12 << 20;
+/// The directory entry, open handles and fences of one partition or range, in the old
+/// and the new generation.
+const MEMBER_BYTES: u64 = 4 << 10;
+
+/// The memory of a partial compaction under the build's budget. State that lives to the
+/// end is charged to `standing`. The phases run one after another, and each holds its
+/// own lease while it does. A refused charge is [`Error::BudgetExceeded`], which sends
+/// the caller to the full build.
+struct Working {
+    limit: Option<u64>,
+    pool: ParentHandle,
+    standing: MemoryLease,
+}
+
+impl Working {
+    fn new(opts: &crate::builder::BuildOptions, g: &Generation, old: &Directory) -> Result<Self> {
+        let pool = partial_pool_for(opts);
+        let mut work = Working {
+            limit: opts.memory_budget,
+            standing: pool.reserve(0).expect("zero-byte reservation"),
+            pool,
+        };
+        let ranges: usize = Perm::ALL
+            .iter()
+            .map(|p| old.permutations.get(*p).len())
+            .sum();
+        let members = (old.partitions.len() + ranges) as u64;
+        // The new vocabulary is open beside the base's from its writing on.
+        work.standing.try_admit(
+            g.vocab
+                .resident_bytes()
+                .saturating_add(members.saturating_mul(MEMBER_BYTES)),
+        )?;
+        Ok(work)
+    }
+
+    fn lease(&self, bytes: u64) -> Result<MemoryLease> {
+        let mut lease = self.pool.reserve(0).expect("zero-byte reservation");
+        lease.try_admit(bytes)?;
+        Ok(lease)
+    }
+
+    /// Suffixes an FSST partition collects before it codes them.
+    fn fsst_batch(&self) -> usize {
+        self.limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit / 32)
+                .unwrap_or(usize::MAX)
+                .clamp(1 << 20, 64 << 20)
+        })
+    }
+
+    fn output(&self) -> u64 {
+        // the batch with the room its growth takes, and its coded blocks
+        OUTPUT_BYTES + 4 * self.fsst_batch().min(64 << 20) as u64
+    }
+
+    fn stats(&self) -> u64 {
+        // Slightly more than the share that `incremental_pool_for` grants.
+        StatsScratch::within(self.limit).bytes() + self.limit.map_or(0, |limit| limit / 5)
+    }
+
+    fn reifiers(&self, g: &Generation) -> u64 {
+        crate::reifiers::working_bytes(self.limit)
+            .saturating_add(g.perm(Perm::Pos).resident_bytes())
+    }
+
+    /// The rows sealed into a run and those of the two runs merged to make room for it,
+    /// with the ordinals that order them.
+    fn runs(layout: &crate::format6::runs::Layout, delta: usize) -> u64 {
+        let merged: usize = if layout.runs.len() == crate::format6::runs::MAX_RUNS {
+            layout.runs[..2].iter().map(|r| r.len()).sum()
+        } else {
+            0
+        };
+        (delta + merged) as u64 * 64
+    }
+}
+
 struct Candidate<'a> {
     build: Build<'a>,
     uuid: uuid::Uuid,
     source: &'a Path,
     store: &'a Store,
+    fsst_batch: usize,
 }
 impl Candidate<'_> {
     // Seal the translated delta against the prior logical generation. The
@@ -266,6 +349,7 @@ impl Candidate<'_> {
                 let stop = (start + width).min(end);
                 let terms = stop - start;
                 let mut writer = b.vocab_writer(p.codec, start, stop, key)?;
+                writer.limit_fsst_batch(self.fsst_batch);
                 let first_new = labels.partition_point(|p| p.rank < start);
                 let past_new = labels.partition_point(|p| p.rank < stop);
                 let mut next = first_new;
@@ -622,7 +706,10 @@ pub(in crate::store) fn compact(
             return Ok(Err("missing numeric column".into()));
         }
     }
-    let extension = match new_terms(snap, &**interrupt)? {
+    let mut work = Working::new(bopts, g, old)?;
+    let extension = match new_terms(snap, &**interrupt, &mut |bytes| {
+        work.standing.try_admit(bytes)
+    })? {
         Ok(e) => e,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -631,6 +718,22 @@ pub(in crate::store) fn compact(
     let quads = (g.meta.quads + snap.delta.inserts() as u64)
         .checked_sub(snap.delta.deletes() as u64)
         .ok_or_else(|| bad("negative row count"))?;
+    let delta_rows = snap.delta.inserts() + snap.delta.deletes();
+    // Refuse a limit that one of the phases of known size exceeds before writing any
+    // member. The patterns and the statistics can still exceed it further on.
+    let reifies = g.vocab.find_id(crate::reifiers::RDF_REIFIES_KEY).is_some()
+        || extension.as_ref().is_some_and(|e| {
+            e.keys
+                .iter()
+                .any(|key| key == crate::reifiers::RDF_REIFIES_KEY)
+        });
+    let largest = [
+        work.output(),
+        work.stats(),
+        if reifies { work.reifiers(g) } else { 0 },
+        layout.as_ref().map_or(0, |l| Working::runs(l, delta_rows)),
+    ];
+    drop(work.lease(largest.into_iter().max().unwrap_or(0))?);
 
     fs::create_dir_all(dir)?;
     let scratch = tempfile::tempdir_in(dir)?;
@@ -648,7 +751,9 @@ pub(in crate::store) fn compact(
         uuid: uuid::Uuid::new_v4(),
         source,
         store,
+        fsst_batch: work.fsst_batch(),
     };
+    let output = work.lease(work.output())?;
     let (target, blocks) = targets(terms, quads);
     let mut d = Directory {
         layout: None,
@@ -670,6 +775,7 @@ pub(in crate::store) fn compact(
     let mut copied = 0;
     let mut rewritten = 0;
     if let Some(layout) = layout {
+        let _rows = work.lease(Working::runs(&layout, delta_rows))?;
         d.layout = Some(c.flush(old, snap, layout)?);
         d.permutations = old.permutations.clone();
         copied = Perm::ALL
@@ -689,18 +795,32 @@ pub(in crate::store) fn compact(
         }
     }
     scratch.close()?;
-    let stats = update_stats(snap, &v, &incremental_pool_for(bopts)?)?;
+    drop(output);
+    let phase = work.lease(work.stats())?;
+    let stats = update_stats(
+        snap,
+        &v,
+        &incremental_pool_for(bopts)?,
+        StatsScratch::within(work.limit),
+    )?;
     if stats.value.quads != quads || terms != v.len() {
         return Err(bad("partial build counts"));
     }
     stats.write(dir)?;
+    drop(phase);
     d.stats_binary = binary_stats(dir, &**interrupt)?;
     d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
-    let patterns = rewrite_patterns(snap, dir, bopts.patterns, interrupt)?;
+    let mut phase = work.lease(0)?;
+    let patterns = rewrite_patterns(snap, dir, bopts.patterns, interrupt, &mut |bytes| {
+        phase.try_admit(bytes)
+    })?;
+    drop(phase);
     d.patterns_file = sidecar(dir, &**interrupt, "patterns.bin", patterns.format != 0)?;
-    let reifiers = rebuild_reifiers(dir, &v, interrupt, || {
+    let phase = work.lease(if reifies { work.reifiers(g) } else { 0 })?;
+    let reifiers = rebuild_reifiers(dir, &v, interrupt, work.limit, || {
         PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited)
     })?;
+    drop(phase);
     d.reifiers_file = sidecar(dir, &**interrupt, "reifiers.bin", reifiers.bytes > 0)?;
     let mut meta = IndexMeta::generation(
         quads,
@@ -855,6 +975,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4(),
             source: dir,
             store: &store,
+            fsst_batch: usize::MAX,
         };
         let mut d = old.clone();
         d.build = c.uuid;

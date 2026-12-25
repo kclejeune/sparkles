@@ -514,6 +514,41 @@ pub fn build(
     )
 }
 
+/// The entries a build under a memory limit of `limit` bytes sorts at once.
+fn chunk_within(limit: Option<u64>) -> usize {
+    limit.map_or(SORT_CHUNK_ENTRIES, |bytes| {
+        usize::try_from(bytes / 16 / ENTRY as u64)
+            .unwrap_or(usize::MAX)
+            .clamp(1 << 15, SORT_CHUNK_ENTRIES)
+    })
+}
+
+/// The memory [`build_within`] holds besides the mapped index it reads: the sort buffer
+/// with the room its growth takes, then the merge readers and the writers.
+pub(crate) fn working_bytes(limit: Option<u64>) -> u64 {
+    (3 * chunk_within(limit) * ENTRY + MAX_MERGE_FANIN * (64 << 10) + (1 << 20)) as u64
+}
+
+/// [`build`] with a sort buffer sized for a memory limit of `limit` bytes.
+pub(crate) fn build_within(
+    dir: &Path,
+    vocab: &Vocab,
+    pos: &PermIndex,
+    reifies: Option<Id>,
+    limit: Option<u64>,
+    interrupt: &dyn Fn() -> Result<()>,
+) -> Result<ReifierInfo> {
+    build_with_limits(
+        dir,
+        vocab,
+        pos,
+        reifies,
+        chunk_within(limit),
+        MAX_MERGE_FANIN,
+        interrupt,
+    )
+}
+
 fn build_with_limits(
     dir: &Path,
     vocab: &Vocab,

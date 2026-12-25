@@ -41,6 +41,14 @@ pub(crate) fn incremental_pool_for(
     Ok(memory::pool(plan.share(512)))
 }
 
+/// The parent of every working set of a partitioned partial compaction: the whole build
+/// budget, or no limit without one.
+pub(crate) fn partial_pool_for(opts: &super::BuildOptions) -> sparkles_budget::ParentHandle {
+    memory::pool(opts.memory_budget.map_or(usize::MAX, |bytes| {
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }))
+}
+
 /// Pre-admit `Vec<T>` growth (both old and new buffers live during reallocation) before
 /// reserving capacity.
 pub(crate) fn admit_vec_grow<T, C: StatsCredit>(

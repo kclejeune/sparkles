@@ -7,17 +7,19 @@
 //! rows need, of even size. Every other block is copied byte for byte, so the new
 //! permutation reads the same as a full build of the same quads would, block boundaries
 //! aside. An ordered tail of new IRIs extends the encoded vocabulary without
-//! moving existing IDs. Format 6 also fits interleaved keys into free labels. The statistics
-//! are updated from the delta and exact counts of the old generation, and the
-//! predicate patterns from the old
-//! generation's tables and the subjects the delta touches ([`crate::patterns::rewrite`]).
+//! moving existing IDs. A `partitioned` generation also fits interleaved keys into free
+//! labels. The statistics are updated from the delta and exact counts of the old
+//! generation, and the predicate patterns from the old generation's tables and the
+//! subjects the delta touches ([`crate::patterns::rewrite`]).
 //!
 //! The C13 spec (Phase 2) has the design and the cost model.
 
 mod six;
 use super::*;
 use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
-use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool_for};
+use crate::builder::stats_collector::{
+    StatsCredit, admit_vec_grow, incremental_pool_for, partial_pool_for,
+};
 use crate::builder::{CharSet, MAX_CHARSETS, PredicateStat};
 use crate::index::{BLOCK_ROWS, BlockMeta, PermWriter};
 use rayon::prelude::*;
@@ -27,6 +29,38 @@ use sparkles_budget::{MemoryLease, ParentHandle};
 
 /// The block cache of the statistics update.
 const STATS_CACHE_BYTES: u64 = 64 << 20;
+
+/// What the statistics update holds besides its charged arrays: the decoded blocks in its
+/// private cache, and the distinct items of each of its two node tallies.
+#[derive(Clone, Copy)]
+struct StatsScratch {
+    cache: u64,
+    hub: usize,
+}
+
+impl StatsScratch {
+    const FULL: StatsScratch = StatsScratch {
+        cache: STATS_CACHE_BYTES,
+        hub: HUB_BYTES,
+    };
+
+    /// A quarter of `limit` at most, so that the update fits beside its arrays.
+    fn within(limit: Option<u64>) -> StatsScratch {
+        let Some(limit) = limit else {
+            return Self::FULL;
+        };
+        StatsScratch {
+            cache: (limit / 8).min(STATS_CACHE_BYTES),
+            hub: usize::try_from(limit / 16)
+                .unwrap_or(usize::MAX)
+                .min(HUB_BYTES),
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        self.cache + 2 * self.hub as u64
+    }
+}
 
 /// The cost model of the automatic choice, in milliseconds of a compaction's wall time
 /// per unit, measured on the 10.5M-triple benchmark data (the C13 spec, Phase 2): a full
@@ -156,12 +190,22 @@ struct Extension {
     translated: Box<Snapshot>,
 }
 
+/// The bytes of a new term besides its key: its entry and its placement, both in vectors
+/// that grow, its key's vector and its slot in the map from old to new IDs.
+const TERM_BYTES: u64 = 256;
+/// The nodes one translated quad copies, in all seven trees, and the bytes one inserted
+/// quad takes in seven sparsely filled trees.
+const TRANSLATED_PATH_BYTES: u64 = 64 << 10;
+const TRANSLATED_ROW_BYTES: u64 = 1 << 10;
+
 // Each quad position leads one permutation. Only visit the delta-ID range
 // in each tree, and translate each changed quad once even if it has several
-// new terms. The snapshot's other persistent subtrees remain shared.
+// new terms. The snapshot's other persistent subtrees remain shared. `admit` is
+// asked for the bytes of each part of the extension before it is allocated.
 fn new_terms(
     snap: &Snapshot,
     check: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<std::result::Result<Option<Extension>, String>> {
     let g = &snap.generation;
     // Both index formats plan the vocabulary extension before writing any
@@ -203,6 +247,7 @@ fn new_terms(
                     .dvocab
                     .get(id.payload())
                     .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
+                admit(term.capacity() as u64 + TERM_BYTES)?;
                 // No literal or triple-term boundary, numeric value, FSST
                 // split or existing ID may move under a partial rewrite.
                 if last
@@ -244,6 +289,18 @@ fn new_terms(
         ids.insert(id, index);
         keys.push(key);
     }
+    // Each translated quad rewrites a path in every tree. The copied nodes never
+    // exceed whole trees, whose leaves stay at least a quarter full.
+    let changed_rows: u64 = by_position
+        .into_iter()
+        .map(|perm| changed(perm).count() as u64)
+        .sum();
+    let whole = (snap.delta.inserts() as u64).saturating_mul(TRANSLATED_ROW_BYTES);
+    admit(
+        changed_rows
+            .saturating_mul(TRANSLATED_PATH_BYTES)
+            .min(whole.saturating_add(TRANSLATED_PATH_BYTES)),
+    )?;
     let mut translated = Box::new(snap.clone());
     for (position, perm) in by_position.into_iter().enumerate() {
         for (i, key) in changed(perm).enumerate() {
@@ -281,13 +338,14 @@ fn rebuild_reifiers(
     dir: &Path,
     vocabulary: &Vocab,
     interrupt: &crate::builder::InterruptFn,
+    limit: Option<u64>,
     open_pos: impl FnOnce() -> Result<PermIndex>,
 ) -> Result<crate::reifiers::ReifierInfo> {
     let Some(id) = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY) else {
         return Ok(crate::reifiers::ReifierInfo::empty());
     };
     let pos = open_pos()?;
-    crate::reifiers::build(dir, vocabulary, &pos, Some(id), &|| interrupt())
+    crate::reifiers::build_within(dir, vocabulary, &pos, Some(id), limit, &|| interrupt())
 }
 
 fn rewrite_patterns(
@@ -295,9 +353,10 @@ fn rewrite_patterns(
     dir: &Path,
     enabled: bool,
     interrupt: &crate::builder::InterruptFn,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<crate::patterns::PatternInfo> {
     if enabled {
-        crate::patterns::rewrite(snap, dir, &|| interrupt())
+        crate::patterns::rewrite(snap, dir, &|| interrupt(), admit)
     } else {
         Ok(crate::patterns::PatternInfo::skipped(
             crate::patterns::DISABLED_FOR_BUILD,
@@ -307,15 +366,18 @@ fn rewrite_patterns(
 
 /// Reserve the incremental statistics share, both hub tallies, the private
 /// block cache and seven simultaneous writers before constructing a plan.
-/// Under a binding budget leave vocabulary extensions, range directories
-/// and reifier sorting to the individually metered full merge.
+/// Under a binding budget leave vocabulary extensions and reifier sorting to
+/// the individually metered full merge. A partitioned generation is not
+/// estimated here, since [`six::compact`] charges its phases as it runs them.
 pub(super) fn fits(snap: &Snapshot, opts: &crate::builder::BuildOptions) -> bool {
     let Some(limit) = opts.memory_budget else {
         return true;
     };
     let g = &snap.generation;
-    if g.meta.directory.is_some()
-        || g.vocab.find_id(crate::reifiers::RDF_REIFIES_KEY).is_some()
+    if g.meta.directory.is_some() {
+        return true;
+    }
+    if g.vocab.find_id(crate::reifiers::RDF_REIFIES_KEY).is_some()
         || [Perm::Spo, Perm::Pso, Perm::Osp, Perm::Gspo]
             .iter()
             .any(|p| {
@@ -357,7 +419,7 @@ pub(super) fn plan_checked(
     if g.meta.directory.is_some() {
         return Ok(Err("partitioned generations require full compaction".into()));
     }
-    let extension = match new_terms(snap, check)? {
+    let extension = match new_terms(snap, check, &mut |_| Ok(()))? {
         Ok(extension) => extension,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -677,7 +739,8 @@ pub(crate) fn write(
         || {
             rayon::join(
                 || {
-                    let r = update_stats(snap, vocabulary, &incremental_pool_for(bopts)?);
+                    let r = incremental_pool_for(bopts)
+                        .and_then(|pool| update_stats(snap, vocabulary, &pool, StatsScratch::FULL));
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: statistics updated in {:?}",
@@ -686,7 +749,7 @@ pub(crate) fn write(
                     r
                 },
                 || {
-                    let r = rewrite_patterns(snap, dir, bopts.patterns, interrupt);
+                    let r = rewrite_patterns(snap, dir, bopts.patterns, interrupt, &mut |_| Ok(()));
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: predicate patterns written in {:?}",
@@ -710,7 +773,7 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let reifiers = rebuild_reifiers(dir, vocabulary, interrupt, || {
+    let reifiers = rebuild_reifiers(dir, vocabulary, interrupt, None, || {
         PermIndex::open(dir, Perm::Pos)
     })?;
     let features = if plan.extension.is_some() {
@@ -821,14 +884,19 @@ fn count_entry<'a, T>(
 /// them. The characteristic sets beyond [`MAX_CHARSETS`] are the exception: a full build
 /// keeps the most common sets among those it sees, and this keeps the most common among
 /// the old ones and those the delta makes.
-fn update_stats(snap: &Snapshot, vocabulary: &Vocab, pool: &ParentHandle) -> Result<ChargedStats> {
+fn update_stats(
+    snap: &Snapshot,
+    vocabulary: &Vocab,
+    pool: &ParentHandle,
+    scratch: StatsScratch,
+) -> Result<ChargedStats> {
     let g = &snap.generation;
     let old = &g.stats;
     let mut result = ChargedStats::copy_from(old, pool)?;
     let ChargedStats { value: st, credit } = &mut result;
     // probes come in key order: a small cache of its own decodes each block once, and
     // keeps the old generation's blocks out of the store's cache
-    let cache = BlockCache::new(STATS_CACHE_BYTES);
+    let cache = BlockCache::new(scratch.cache);
     let d = &snap.delta;
     let set = |p: Perm| (&d.ins[p.index()], &d.del[p.index()]);
     st.quads = old.quads + d.inserts() as u64 - d.deletes() as u64;
@@ -926,7 +994,7 @@ fn update_stats(snap: &Snapshot, vocabulary: &Vocab, pool: &ParentHandle) -> Res
         classes.retain(|&(_, n)| n > 0);
         classes.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
     }
-    update_charsets(snap, &cache, rdf_type, st, pool, credit)?;
+    update_charsets(snap, &cache, rdf_type, st, pool, credit, scratch.hub)?;
     Ok(result)
 }
 
@@ -1093,12 +1161,12 @@ impl Placing {
 /// covers vector doubling, overlap during growth and the separate class list.
 /// Repeated edges of a hub require no additional space.
 const HUB_BYTES: usize = 64 << 20;
-fn admit_width(width: usize) -> Result<()> {
+fn admit_width(width: usize, hub: usize) -> Result<()> {
     let requested = width.saturating_mul(256);
-    if requested > HUB_BYTES {
+    if requested > hub {
         return Err(Error::BudgetExceeded(crate::Budget {
             kind: crate::BudgetKind::Memory,
-            limit: HUB_BYTES as u64,
+            limit: hub as u64,
             requested: requested as u64,
         }));
     }
@@ -1113,7 +1181,9 @@ fn incoming(
     x: u64,
     old: &mut NodeTally,
     new: &mut NodeTally,
+    hub: usize,
 ) -> Result<()> {
+    let admit = |width: usize| admit_width(width, hub);
     let ops = snap.generation.perm(Perm::Ops);
     let d = &snap.delta;
     let mut delta = prefix_groups(
@@ -1125,16 +1195,16 @@ fn incoming(
     let mut record = |q: u64, before: u64| -> Result<()> {
         while let Some((k, (added, removed))) = delta.next_if(|(k, _)| k[1] < q) {
             if added > removed {
-                new.inn(k[1], added - removed, admit_width)?;
+                new.inn(k[1], added - removed, admit)?;
             }
         }
         let (ins, del) = delta.next_if(|(k, _)| k[1] == q).map_or((0, 0), |(_, n)| n);
         let after = (before + ins).saturating_sub(del);
         if before != 0 {
-            old.inn(q, before, admit_width)?;
+            old.inn(q, before, admit)?;
         }
         if after != 0 {
-            new.inn(q, after, admit_width)?;
+            new.inn(q, after, admit)?;
         }
         Ok(())
     };
@@ -1189,7 +1259,9 @@ fn update_charsets(
     st: &mut Stats,
     pool: &ParentHandle,
     retained: &mut MemoryLease,
+    hub: usize,
 ) -> Result<()> {
+    let admit = |width: usize| admit_width(width, hub);
     let d = &snap.delta;
     if d.is_empty() {
         return Ok(());
@@ -1240,18 +1312,18 @@ fn update_charsets(
             .for_each_range(cache, &[x], |b, lo, hi| {
                 for i in lo..hi {
                     let k = b.key(i);
-                    old.out(k[1], k[2], rdf_type, admit_width)?;
+                    old.out(k[1], k[2], rdf_type, admit)?;
                     while let Some(n) = add.next_if(|n| **n < k) {
-                        new.out(n[1], n[2], rdf_type, admit_width)?;
+                        new.out(n[1], n[2], rdf_type, admit)?;
                     }
                     if gone.next_if(|g| **g == k).is_none() {
-                        new.out(k[1], k[2], rdf_type, admit_width)?;
+                        new.out(k[1], k[2], rdf_type, admit)?;
                     }
                 }
                 Ok(())
             })?;
         for k in add {
-            new.out(k[1], k[2], rdf_type, admit_width)?;
+            new.out(k[1], k[2], rdf_type, admit)?;
         }
         let mut replace = |place: &mut Placing, before: &NodeTally, after: &NodeTally| {
             before.signature(&mut items, &mut counts);
@@ -1263,7 +1335,7 @@ fn update_charsets(
             replace(&mut subject_sets, &old, &new)?;
         }
         if let Some(place) = &mut node_sets {
-            incoming(snap, cache, x, &mut old, &mut new)?;
+            incoming(snap, cache, x, &mut old, &mut new, hub)?;
             replace(place, &old, &new)?;
         }
     }
@@ -1353,6 +1425,7 @@ mod tests {
             snap.lookup_iri("urn:o").unwrap().0,
             &mut old,
             &mut new,
+            HUB_BYTES,
         )
         .unwrap();
         let (mut items, mut counts) = (Vec::new(), Vec::new());
@@ -1468,16 +1541,16 @@ mod tests {
         let t = Id::new(crate::id::Tag::Vocab, 2).0;
         let mut admit = |width| {
             widths.push(width);
-            admit_width(width)
+            admit_width(width, HUB_BYTES)
         };
         tally
             .out(t, Id::new(crate::id::Tag::Vocab, 3).0, Some(t), &mut admit)
             .unwrap();
         tally.inn(t, 1_000_000, &mut admit).unwrap();
         assert_eq!(widths, [1, 2, 3, 4]);
-        assert!(admit_width(HUB_BYTES / 256).is_ok());
+        assert!(admit_width(HUB_BYTES / 256, HUB_BYTES).is_ok());
         assert!(matches!(
-            admit_width(HUB_BYTES / 256 + 1),
+            admit_width(HUB_BYTES / 256 + 1, HUB_BYTES),
             Err(Error::BudgetExceeded(_))
         ));
     }

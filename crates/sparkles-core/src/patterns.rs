@@ -1161,6 +1161,18 @@ pub fn correction(
     limit: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<Correction>> {
+    correction_admitted(snap, table, scope, limit, check, &mut |_| Ok(()))
+}
+
+/// [`correction`], passing the bytes it is about to hold to `admit`.
+fn correction_admitted(
+    snap: &Snapshot,
+    table: TableRef<'_>,
+    scope: Scope,
+    limit: usize,
+    check: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<Option<Correction>> {
     let Some(subjects) = touched_subjects(snap, scope, limit) else {
         return Ok(None);
     };
@@ -1173,6 +1185,7 @@ pub fn correction(
         }
         let base = cursor.seek(s)?;
         current_predicates(snap, scope, s, &mut now)?;
+        admit((now.capacity() * size_of::<u64>()) as u64)?;
         touched.push(Touched {
             subject: s,
             base,
@@ -1617,14 +1630,34 @@ pub fn predicates_of_subjects(
 
 // ------------------------------------------------------------ partial compaction --
 
+/// The bytes [`rewrite`] holds for `t`, apart from the predicates of the subjects the
+/// delta touches. Vectors that grow count twice their length and half as much again for
+/// the old allocation, and hash tables four times their entries.
+fn rewrite_bytes(snap: &Snapshot, t: TableRef<'_>) -> u64 {
+    let subjects = [&snap.delta.ins, &snap.delta.del].map(|sets| sets[Perm::Spo.index()].len());
+    // a touched subject: its id twice, its entry, its set of predicates and its number
+    let touched = (3 * size_of::<u64>() + size_of::<Touched>() + 4 * 24 + 4) as u64;
+    // a pattern: its subject count, and its directory entry
+    let pattern = 3 * (size_of::<u64>() + 2 * size_of::<u64>()) as u64;
+    let block = 4 * 2 * size_of::<u64>() as u64;
+    (subjects.iter().sum::<usize>() as u64)
+        .saturating_mul(touched + pattern)
+        .saturating_add(t.t.patterns.saturating_mul(pattern))
+        .saturating_add(t.t.preds.saturating_mul(64 + 32))
+        .saturating_add(t.t.blocks.saturating_mul(block))
+        .saturating_add(4 << 20)
+}
+
 /// Write the patterns of the generation that a partial compaction of `snap` writes into
 /// `dir`: the base's tables with each subject the delta touches given its predicates
 /// now. A new set of predicates becomes a new pattern with the next number, and a
-/// pattern that lost its last subject stays until the next full build.
+/// pattern that lost its last subject stays until the next full build. `admit` is asked
+/// for the bytes of each part before it is allocated, all of which live to the end.
 pub(crate) fn rewrite(
     snap: &Snapshot,
     dir: &Path,
     check: &dyn Fn() -> Result<()>,
+    admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<PatternInfo> {
     let Some(file) = snap.generation.patterns.file.clone() else {
         return Ok(PatternInfo::skipped(
@@ -1648,7 +1681,9 @@ pub(crate) fn rewrite(
                 scope.name()
             )));
         };
-        let corr = correction(snap, t, scope, usize::MAX, check)?.unwrap_or_default();
+        admit(rewrite_bytes(snap, t))?;
+        let corr =
+            correction_admitted(snap, t, scope, usize::MAX, check, admit)?.unwrap_or_default();
         // the distinct new sets, then their numbers among the old patterns
         let mut sets: FxHashMap<&[u64], u32> = FxHashMap::default();
         for x in &corr.touched {
@@ -1694,6 +1729,8 @@ pub(crate) fn rewrite(
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| Error::Corrupt("too many predicate patterns".into()))?;
+                // the pattern, and its predicates among the file's totals
+                admit((x.now.len() * (size_of::<u64>() + 64)) as u64)?;
                 added.push(x.now.clone());
                 counts.push(0);
             }

@@ -2116,12 +2116,26 @@ impl Store {
             }
             _ if o.format6 => {
                 let interrupt = self.compaction_interrupt(o, dir);
-                match partial::compact_six(self, snap, dir, next_bnode, &build, &interrupt)? {
-                    Ok((meta, rewritten, copied)) => {
+                match partial::compact_six(self, snap, dir, next_bnode, &build, &interrupt) {
+                    Ok(Ok((meta, rewritten, copied))) => {
                         interrupt()?;
                         return Ok((meta, How::Partial { rewritten, copied }));
                     }
-                    Err(reason) => reason,
+                    Ok(Err(reason)) => reason,
+                    // The working set outgrew the build budget, possibly after some
+                    // members were written. The full build spills within the same
+                    // budget, and it starts from an empty directory.
+                    Err(Error::BudgetExceeded(budget))
+                        if budget.kind == crate::error::BudgetKind::Memory =>
+                    {
+                        streaming_full::cleanup_dir_except_marker(dir)?;
+                        format!(
+                            "the partial compaction needs more memory than its limit allows \
+                             ({} bytes requested, {} allowed)",
+                            budget.requested, budget.limit
+                        )
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             _ => match partial::plan_checked(snap, &*self.compaction_interrupt(o, dir))? {
@@ -2458,6 +2472,7 @@ impl Store {
         if meta.prefer_virtual_gspo() || meta.format_version == crate::format6::runs::VERSION {
             return true;
         }
+        let empty = meta.quads == 0 && meta.terms == 0;
         self.root.is_some()
             && limit.is_none_or(|bytes| bytes >= crate::builder::MIN_PLAN_BYTES)
             && (meta.directory.is_some() || (empty && self.default_partitioned()))
@@ -2468,7 +2483,6 @@ impl Store {
     pub(super) fn default_partitioned(&self) -> bool {
         self.opts
             .build
-        let empty = meta.quads == 0 && meta.terms == 0;
             .index_format
             .unwrap_or_else(crate::builder::IndexFormat::process_default)
             != crate::builder::IndexFormat::Flat

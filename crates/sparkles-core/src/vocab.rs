@@ -3512,6 +3512,14 @@ impl VocabWriter {
         Ok(w)
     }
 
+    /// Code an FSST batch once it holds `bytes` of suffixes, when that is less than the
+    /// usual batch. The files are the same whatever the batches are.
+    pub(crate) fn limit_fsst_batch(&mut self, bytes: usize) {
+        if let Some(f) = &mut self.fsst {
+            f.batch_bytes = f.batch_bytes.min(bytes);
+        }
+    }
+
     /// Number of completed FSST batch flushes executed by this writer so far.
     pub(crate) fn fsst_flushes(&self) -> u64 {
         self.fsst.as_ref().map_or(0, |f| f.flushes)
