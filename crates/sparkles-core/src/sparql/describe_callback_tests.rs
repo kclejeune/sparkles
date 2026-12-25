@@ -489,3 +489,68 @@ fn the_names_of_a_callbacks_variables_stay_charged() {
         .unwrap();
     assert_eq!(ctx.live_bytes(), held);
 }
+
+/// The parser's work on a callback's text is admitted before it runs, also where a short
+/// text repeats long terms.
+#[test]
+fn parsing_a_callbacks_text_is_admitted() {
+    let store = store();
+    let long = "n".repeat(2_000);
+    let texts = [
+        // each short name expands to a long IRI
+        format!(
+            "PREFIX l: <urn:{long}/> CONSTRUCT {{ {} }} WHERE {{}}",
+            "l:a l:b l:c . ".repeat(100)
+        ),
+        // an object list repeats its long subject
+        format!(
+            "CONSTRUCT {{ <urn:{long}> <urn:p> {} }} WHERE {{}}",
+            vec!["1"; 900].join(",")
+        ),
+        // each nested sub-select lists the variables again
+        format!(
+            "CONSTRUCT {{ ?resource <urn:p> ?{long} }} WHERE {{ {} ?resource <urn:p> ?{long} {} }}",
+            "{ SELECT * {".repeat(40),
+            "} }".repeat(40)
+        ),
+    ];
+    for text in texts {
+        let mut opts = options(move |_, _| Ok(text.clone()));
+        for run in [eager, streamed] {
+            opts.max_memory_bytes = None;
+            run(&store, "DESCRIBE <urn:a>", &opts).unwrap();
+        }
+        opts.max_memory_bytes = Some(1 << 20);
+        both_fail(&store, &opts, |e| matches!(e, Error::BudgetExceeded(_)));
+    }
+}
+
+/// The parser copies the prefixes it is given, whether the text uses them or not, and
+/// their bytes are admitted with the text's.
+#[test]
+fn the_prefixes_a_callbacks_text_is_parsed_with_are_admitted() {
+    let store = store();
+    let with = |prefixes: Vec<(String, String)>, limit: u64| {
+        let answer = |_: &ScalarContext<'_>, _: &Term| -> Answer { Ok(COPY.into()) };
+        let handler = CallbackHandler::new("test", prefixes, answer).unwrap();
+        let mut opts = QueryOptions::default();
+        opts.describe.mode = handler.mode();
+        opts.describe_handler = Some(Arc::new(handler));
+        opts.max_memory_bytes = Some(limit);
+        opts
+    };
+    let iri = format!("urn:{}/", "n".repeat(4_000));
+    let few_long = (0..1_000).map(|i| (format!("p{i}"), iri.clone()));
+    // short ones, whose map takes most of the memory
+    let many = (0..20_000).map(|i| (format!("p{i}"), "urn:x:".to_owned()));
+    for given in [few_long.collect::<Vec<_>>(), many.collect()] {
+        let limit = 3 << 20;
+        for run in [eager, streamed] {
+            run(&store, DESCRIBE, &with(Vec::new(), limit)).unwrap();
+            run(&store, DESCRIBE, &with(given.clone(), 256 << 20)).unwrap();
+        }
+        both_fail(&store, &with(given, limit), |e| {
+            matches!(e, Error::BudgetExceeded(_))
+        });
+    }
+}

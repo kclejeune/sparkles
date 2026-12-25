@@ -250,20 +250,106 @@ impl DescribeHandler for CallbackHandler {
                 "the DESCRIBE callback returned a query longer than {MAX_BATCH_BYTES} bytes"
             )));
         }
-        // The text and the algebra the parser builds from it. The caller charges the
+        // The text and what the parser may allocate for it. The caller charges the
         // algebra it keeps.
+        let bound = ParseBound::of(&text, &self.prefixes);
         let _parsing = context
-            .charge((text.len() as u64).saturating_mul(64).saturating_add(4096))
+            .charge((text.capacity() as u64).saturating_add(bound.bytes))
             .map_err(|e| e.engine())?;
         super::depth::with_parser_stack(&text, || {
             super::parse_query_with_max_resolved_iri_bytes(
                 &text,
                 None,
                 &self.prefixes,
-                MAX_BATCH_BYTES as usize,
+                bound.iri_bytes.min(MAX_BATCH_BYTES as usize),
             )
         })
         .map(Arc::new)
+    }
+}
+
+/// Upper estimates of what parsing a text allocates.
+struct ParseBound {
+    /// the algebra, with the copies the parser makes of its terms
+    bytes: u64,
+    /// the IRIs that the parser resolves, which it is held to, without the prefixes
+    /// that it is given
+    iri_bytes: usize,
+}
+
+impl ParseBound {
+    fn of(text: &str, prefixes: &[(String, String)]) -> Self {
+        /// The nodes a token adds: a list item adds two triples, and the names the
+        /// parser supplies, such as `rdf:first`, are short.
+        const TOKEN: usize = std::mem::size_of::<spargebra::term::TriplePattern>()
+            + std::mem::size_of::<spargebra::algebra::GraphPattern>();
+        let bytes = text.as_bytes();
+        // Tokens that touch are told apart by punctuation or by a number's end.
+        let (mut tokens, mut run, mut longest) = (0usize, 0usize, 0usize);
+        let mut previous = b' ';
+        for &b in bytes {
+            if b.is_ascii_whitespace() {
+                run = 0;
+            } else {
+                run += 1;
+                longest = longest.max(run);
+                tokens += usize::from(
+                    b.is_ascii_punctuation()
+                        || previous.is_ascii_whitespace()
+                        || previous.is_ascii_punctuation()
+                        || (previous.is_ascii_digit() && !b.is_ascii_digit()),
+                );
+            }
+            previous = b;
+        }
+        // A string can hold whitespace. Every string lies between the first and the last
+        // quote, wherever a comment holds others.
+        let quote = |b: &u8| matches!(b, b'"' | b'\'');
+        if let (Some(first), Some(last)) =
+            (bytes.iter().position(quote), bytes.iter().rposition(quote))
+        {
+            longest = longest.max(last - first + 1);
+        }
+        let word = |word: &[u8]| {
+            bytes
+                .windows(word.len())
+                .filter(|w| w.eq_ignore_ascii_case(word))
+                .count()
+        };
+        // An IRI is a local name after a namespace, which can itself be relative to the
+        // base. Each BASE can extend the one before it.
+        let resolved = if word(b"base") > 0 {
+            text.len().saturating_add(longest.saturating_mul(2))
+        } else {
+            longest.saturating_mul(3)
+        };
+        let namespace = prefixes.iter().map(|(_, iri)| iri.len()).max().unwrap_or(0);
+        let term = resolved.saturating_add(namespace);
+        // A predicate or an object repeats the terms before it, so a token gives up to
+        // three. CONSTRUCT WHERE copies its pattern, and each level of nested
+        // sub-selects its variables.
+        let selects = word(b"select");
+        let levels = match selects {
+            0 => 0,
+            n => n.min(spargebra::nesting::measure(text).depth),
+        };
+        let copies = levels.saturating_add(1).saturating_mul(2);
+        // The parser takes a copy of every prefix, whether the text uses it or not, into
+        // a map that doubles as it grows, with the smaller map live beside it.
+        const ENTRY: usize = 4 * (std::mem::size_of::<(String, String)>() + 1) + 32;
+        let given = prefixes.iter().fold(0usize, |n, (name, iri)| {
+            n.saturating_add(name.len())
+                .saturating_add(iri.len())
+                .saturating_add(ENTRY)
+        });
+        Self {
+            bytes: tokens
+                .saturating_mul(3)
+                .saturating_mul(term.saturating_add(TOKEN))
+                .saturating_mul(copies)
+                .saturating_add(given) as u64,
+            iri_bytes: tokens.saturating_mul(term),
+        }
     }
 }
 
