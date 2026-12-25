@@ -1233,7 +1233,15 @@ table.data td {
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
-table.data tr:last-child td {
+/* a row's own heading reads as its first cell */
+table.data tbody th {
+  position: static;
+  color: var(--text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+table.data tr:last-child td,
+table.data tbody tr:last-child th {
   border-bottom: 0;
 }
 table.data tbody tr:hover td {
@@ -1305,6 +1313,12 @@ table.data[data-stack] td:first-child,
 table.data[data-stack] td.actions,
 table.data[data-stack] td:not([data-label]) {
   padding-left: var(--sp-3);
+}
+table.data[data-stack] tbody th {
+  display: block;
+  min-width: 0;
+  padding: 2px var(--sp-3) var(--sp-1);
+  border: 0;
 }
 table.data[data-stack] td:first-child {
   padding-bottom: var(--sp-1);

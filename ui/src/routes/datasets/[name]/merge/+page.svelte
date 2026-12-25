@@ -47,6 +47,7 @@
     type Choices,
     type Take,
   } from '$lib/merge-page';
+  import { releasesHref } from '$lib/release-board';
   import { LatestRun } from '$lib/supersede';
   import DiffLines from '$components/DiffLines.svelte';
   import GuardReportView from '$components/GuardReportView.svelte';
@@ -390,6 +391,11 @@
       >
         <Icon name="layers" size={14} /> Consequences
       </button>
+      {#if source}
+        <a class="btn" href={releasesHref(resolve('/datasets/[name]', { name }), source, target)}
+          ><Icon name="table" size={14} /> Release board</a
+        >
+      {/if}
       <button class="btn" data-primary onclick={load} disabled={loading} aria-label="Compare again">
         {#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if} Compare
         again

@@ -16,6 +16,7 @@ const PAGES: [string, string][] = [
   ['datasets', '/ui/datasets'],
   ['datasets/[name]', '/ui/datasets/uni'],
   ['merge', '/ui/datasets/orchard/merge?source=dev&target=main'],
+  ['releases', '/ui/datasets/orchard/releases?source=dev&target=main'],
   ['review/[branch]', '/ui/datasets/org/review/ingest.standup-2026-10-08-1'],
   ['workbench/ontology', '/ui/workbench/ontology?ds=uni'],
   ['workbench/thesaurus', '/ui/workbench/thesaurus?ds=thes'],
