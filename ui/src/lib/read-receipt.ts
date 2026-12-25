@@ -2,6 +2,7 @@
 // `ReadReceiptV1` in docs/openapi.json and `sparkles_core::read_receipt`.
 import { ApiError } from './api';
 import { splitTarget } from './branches';
+import { fmtBytes, fmtCount, fmtInt, fmtMs } from './format';
 
 export const READ_RECEIPT_VERSION = 1;
 export const EVIDENCE_SOURCES = [
@@ -223,3 +224,81 @@ export function failedRead(e: unknown): ReadOutcome | null {
         : 'unavailable';
   return { state, reason: e instanceof Error ? e.message : String(e) };
 }
+
+/** What the badge says of a read that has or should have a receipt. */
+export const READ_STATE_LABELS: Record<ReadState, string> = {
+  ready: 'Complete',
+  stale: 'Stale',
+  incomplete: 'Incomplete',
+  unavailable: 'Not verified',
+  unauthorized: 'Not permitted',
+  unsupported: 'Unsupported',
+};
+
+const EVIDENCE: Record<string, string> = {
+  asserted: 'Asserted facts',
+  materialized: 'Asserted facts and stored inferences',
+  derived: 'Asserted facts and inferences derived for this read',
+  mixed: 'Asserted facts, stored inferences and inferences derived for this read',
+  classification: 'The ontology classification',
+  external: 'Another server, through SERVICE',
+};
+const COMPLETION: Record<CompletionStatus, string> = {
+  complete: 'Whole answer',
+  truncated: 'Cut at a limit',
+  partial: 'An input is missing',
+  timedOut: 'Stopped at the time limit',
+};
+
+function reasoningText({ profile, freshness, commitsSince }: EffectiveReasoning): string {
+  if (freshness === 'notApplicable') return 'None';
+  const age =
+    freshness === 'unknown'
+      ? 'of unknown freshness'
+      : freshness === 'stale' && commitsSince !== undefined
+        ? `stale by ${fmtCount(commitsSince, 'commit')}`
+        : freshness;
+  return `${profile}, ${age}`;
+}
+
+function capsText({ rows, bytes, timeMs }: ReadCaps): string {
+  const caps = [
+    rows === undefined ? '' : fmtCount(rows, 'row'),
+    bytes === undefined ? '' : fmtBytes(bytes),
+    timeMs === undefined ? '' : fmtMs(timeMs),
+  ].filter(Boolean);
+  return caps.join(', ') || 'None';
+}
+
+/** The receipt as labelled facts, in the order the inspector lists them. */
+export function receiptFacts(receipt: ReadReceiptV1): { label: string; value: string }[] {
+  const id = (name: string, uuid?: string) => (uuid ? `${name} (${uuid})` : name);
+  return [
+    { label: 'Dataset', value: id(receipt.dataset, receipt.datasetId) },
+    { label: 'Branch', value: id(receipt.branch, receipt.branchId) },
+    { label: 'Commit', value: fmtInt(receipt.commit) },
+    // the set is open, so a value of a later release is shown as given
+    { label: 'Evidence', value: EVIDENCE[receipt.evidenceSource] ?? receipt.evidenceSource },
+    { label: 'Reasoning', value: reasoningText(receipt.effectiveReasoning) },
+    { label: 'Completion', value: COMPLETION[receipt.completionStatus] },
+    { label: 'Limits', value: capsText(receipt.caps) },
+  ];
+}
+
+/** Why an answered read is in `state`, in a sentence. */
+export function stateReason(state: AnsweredState, receipt: ReadReceiptV1): string {
+  if (state === 'ready') return 'The answer is whole and current for what it read.';
+  if (state === 'incomplete')
+    return receipt.completionStatus === 'truncated'
+      ? 'The answer reached a limit, so it can lack rows.'
+      : receipt.completionStatus === 'partial'
+        ? 'A SERVICE SILENT call failed, so the answer lacks its input.'
+        : 'The read ran out of time.';
+  const { freshness } = receipt.effectiveReasoning;
+  if (freshness === 'stale') return 'The inferences are older than the commit that was read.';
+  if (freshness === 'unknown') return 'It is not known whether the inferences are current.';
+  return `The branch has changed since commit ${fmtInt(receipt.commit)}.`;
+}
+
+export const receiptFileName = (r: ReadReceiptV1): string =>
+  `read-receipt-${`${r.dataset}-${r.branch}`.replace(/[^\w.-]+/g, '_')}-${r.commit}.json`;

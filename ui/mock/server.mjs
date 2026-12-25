@@ -322,11 +322,31 @@ function send(res, status, body, type = 'application/json', headers = {}) {
     'Content-Type': type,
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Expose-Headers':
-      'X-Request-Id, Sparkles-Commit, Sparkles-Dataset-Id, Sparkles-Branch, Sparkles-Branch-Id, Sparkles-At, Sparkles-Head, Memento-Datetime',
+      'X-Request-Id, Sparkles-Commit, Sparkles-Dataset-Id, Sparkles-Branch, Sparkles-Branch-Id, Sparkles-At, Sparkles-Head, Memento-Datetime, Sparkles-Read-Receipt',
     'X-Request-Id': res.requestId ?? '',
     ...headers,
   });
   res.end(data);
+}
+
+/** The read receipt of a query that asks for one (spec C35). */
+function readReceipt(ds, p, { seq, truncated = false }) {
+  if (p.get('receipt') !== 'true') return undefined;
+  const inferred = !!ds.reasoning && p.get('reasoning') !== 'false';
+  return {
+    version: 1,
+    dataset: ds.name,
+    datasetId: ds.id,
+    branch: ds.branchName ?? 'main',
+    branchId: ds.branchId ?? ds.id,
+    commit: seq,
+    evidenceSource: inferred ? 'materialized' : 'asserted',
+    effectiveReasoning: inferred
+      ? { profile: ds.reasoning.profile ?? 'unknown', freshness: p.has('at') ? 'unknown' : 'fresh' }
+      : { profile: 'none', freshness: 'notApplicable' },
+    completionStatus: truncated ? 'truncated' : 'complete',
+    caps: { ...(p.has('send') ? { rows: Number(p.get('send')) } : {}), timeMs: 60_000 },
+  };
 }
 
 const commitHeaders = (ds, seq = headCommit(ds).seq) => ({
@@ -1579,6 +1599,7 @@ async function handleQuery(req, res, ds, p) {
         plan: plan(query, total, execMs, true),
         commit: readSeq,
         datasetId: ds.branchId ?? ds.id,
+        readReceipt: readReceipt(ds, p, { seq: readSeq, truncated: sent < total }),
       },
     },
     'application/x-sparkles+json',

@@ -572,6 +572,17 @@ describe('workbench downloads', () => {
     }
   });
 
+  it('asks for a read receipt on the run and not on its replays', async () => {
+    const readReceipt = { version: 1, commit: 41 };
+    const body = { ...answer, meta: { readReceipt } };
+    const calls = stubFetch(() => new Response(JSON.stringify(body), { headers: source }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}', { receipt: true });
+    expect(calls[0].url).toContain('receipt=true');
+    expect(run.result.meta.readReceipt).toEqual(readReceipt);
+    await run.replay!.download('text/csv');
+    expect(calls[1].url).not.toContain('receipt');
+  });
+
   it('cancels an export when union-default-graph changes at the same commit', async () => {
     const changed = native({ ...source, 'Sparkles-Graph-Scope': 'union=true' });
     stubFetch((url) => (url.includes('at=') ? changed : native(source)));

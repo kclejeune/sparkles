@@ -489,6 +489,11 @@ export type SparklesResult = {
     /** The commit the query read (absent on servers that predate commits). */
     commit?: number;
     datasetId?: string;
+    /**
+     * The read receipt of a query with `receipt`, for `answeredRead` to check. A server
+     * that predates receipts sends none, and neither does an answer the browser cut.
+     */
+    readReceipt?: unknown;
     /** Sparkles-Graph-Scope binds the union setting and the selected graphs to this run. */
     graphScope?: string;
   };
@@ -1301,6 +1306,8 @@ export type QueryOptions = {
   reasoning?: Reasoning;
   /** `reasoningProfile=` of a `demand` or `auto` query; absent, the dataset's profile. */
   reasoningProfile?: QueryTimeProfile;
+  /** Ask what the answer was read from, which comes back as `meta.readReceipt`. */
+  receipt?: boolean;
   /** Bypass the server's result cache. */
   nocache?: boolean;
   /**
@@ -1319,6 +1326,7 @@ function queryParams(opts: QueryOptions): string {
   for (const iri of opts.namedGraphUris ?? []) p.append('named-graph-uri', iri);
   if (opts.at) p.set('at', opts.at);
   if (opts.nocache) p.set('nocache', 'true');
+  if (opts.receipt) p.set('receipt', 'true');
   if (opts.aggregateErrors) p.set('aggregate-errors', opts.aggregateErrors);
   if (opts.send != null) p.set('send', String(opts.send));
   if (opts.execution && opts.execution !== 'server') p.set('execution', opts.execution);
@@ -1524,6 +1532,8 @@ export async function queryWithReplay(
 
   const pinned = new URLSearchParams(params);
   pinned.delete('send');
+  // the page shows the receipt of the run, not of its replays
+  pinned.delete('receipt');
   pinned.set('at', `commit:${commit}`);
   if (stored && version) pinned.set('version', version);
   const replay = async (params: URLSearchParams, accept: string, signal?: AbortSignal) => {

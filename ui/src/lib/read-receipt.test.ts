@@ -11,7 +11,10 @@ import {
   parseReadReceipt,
   readScope,
   REASONING_FRESHNESS,
+  receiptFacts,
+  receiptFileName,
   ReceiptVersionError,
+  stateReason,
   type ReadReceiptV1,
 } from './read-receipt';
 
@@ -133,5 +136,52 @@ describe('failedRead', () => {
       state: 'unavailable',
       reason: 'Failed to fetch',
     });
+  });
+});
+
+describe('the inspector', () => {
+  const facts = (r: ReadReceiptV1) =>
+    Object.fromEntries(receiptFacts(r).map((f) => [f.label, f.value]));
+
+  it('describes the receipt in words', () => {
+    expect(facts(receipt({ datasetId: 'id-1', commit: 1042 }))).toEqual({
+      Dataset: 'uni (id-1)',
+      Branch: 'main',
+      Commit: '1,042',
+      Evidence: 'Asserted facts',
+      Reasoning: 'None',
+      Completion: 'Whole answer',
+      Limits: 'None',
+    });
+    const stale = receipt({
+      evidenceSource: 'materialized',
+      effectiveReasoning: { profile: 'rdfs', freshness: 'stale', commitsSince: 1 },
+      completionStatus: 'truncated',
+      caps: { rows: 0, bytes: 1024, timeMs: 30_000 },
+    });
+    expect(facts(stale)).toMatchObject({
+      Reasoning: 'rdfs, stale by 1 commit',
+      Completion: 'Cut at a limit',
+      Limits: '0 rows, 1.0 KiB, 30.0 s',
+    });
+    // a restricted caller's receipt leaves the count out
+    expect(facts(inferred('stale')).Reasoning).toBe('rdfs, stale');
+  });
+
+  it('shows an evidence source of a later release as given', () => {
+    expect(facts(receipt({ evidenceSource: 'sensor' })).Evidence).toBe('sensor');
+  });
+
+  it('gives the reason for each answered state', () => {
+    expect(stateReason('ready', receipt())).toContain('whole and current');
+    expect(stateReason('stale', receipt())).toBe('The branch has changed since commit 42.');
+    expect(stateReason('stale', inferred('stale'))).toContain('older than the commit');
+    expect(stateReason('stale', inferred('unknown'))).toContain('not known');
+    const partial = receipt({ completionStatus: 'partial' });
+    expect(stateReason('incomplete', partial)).toContain('SERVICE SILENT');
+  });
+
+  it('names the file after the read', () => {
+    expect(receiptFileName(receipt({ branch: 'feat/x' }))).toBe('read-receipt-uni-feat_x-42.json');
   });
 });

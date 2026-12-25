@@ -106,6 +106,8 @@
   import QuestionHeader from '$components/QuestionHeader.svelte';
   import AnswerSummary from '$components/AnswerSummary.svelte';
   import CitationDrillDown from '$components/CitationDrillDown.svelte';
+  import ReadReceiptBadge from '$components/ReadReceiptBadge.svelte';
+  import { readScope as receiptScope } from '$lib/read-receipt';
   import StaleBadge from '$components/StaleBadge.svelte';
   import GlobalAnswer from '$components/GlobalAnswer.svelte';
   import { commitOf, rowCitation, type CitationRequest } from '$lib/citations';
@@ -2310,7 +2312,7 @@
         // comparison runs both reads eagerly, since it compares whole results or counts.
         const execution: api.QueryOptions['execution'] = compareOn ? 'auto' : 'server';
         const [current, earlier] = await Promise.all([
-          read({ ...opts, execution }).then((answer) => {
+          read({ ...opts, execution, receipt: true }).then((answer) => {
             // Its query has left the server's list, where another may hold its id.
             const pending = outcomes[tabId];
             if (owns() && pending?.controller === controller) pending.readEnded = true;
@@ -3399,6 +3401,9 @@
       };
     });
   });
+
+  /** The newest known commit of the result's dataset, which dates its read receipt. */
+  const receiptHead = $derived(app.datasets.find((d) => d.name === outcome?.ds)?.head);
 
   // --- raw / downloads -------------------------------------------------------
 
@@ -4670,6 +4675,19 @@
             >
           {/if}
           <span class="spacer"></span>
+          {#if outcome.result?.meta.readReceipt !== undefined && outcome.view !== 'explain'}
+            {@const { at, meta } = outcome.result}
+            {@const scope = onBranch(outcome.ds, outcome.branch)}
+            <ReadReceiptBadge
+              value={meta.readReceipt}
+              scope={receiptScope(
+                scope,
+                at?.historical ? (at.commit ?? null) : null,
+                outcome.branch ? { branchId: meta.datasetId } : { datasetId: meta.datasetId },
+              )}
+              head={outcome.branch ? null : (receiptHead ?? null)}
+            />
+          {/if}
           {#if outcome.result?.at?.historical && outcome.view !== 'explain'}
             {@const at = outcome.result.at}
             <span
