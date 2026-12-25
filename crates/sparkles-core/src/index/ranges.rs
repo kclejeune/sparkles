@@ -169,6 +169,10 @@ impl PermIndex {
         Ok(())
     }
 
+    pub(crate) fn has_ranges(&self) -> bool {
+        self.ranges.is_some()
+    }
+
     pub(crate) fn has_cold_ranges(&self) -> bool {
         self.ranges
             .as_ref()

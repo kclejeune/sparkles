@@ -2432,6 +2432,11 @@ impl Snapshot {
         self.generation.perms.iter().any(PermIndex::has_cold_ranges)
     }
 
+    /// Whether the base has range files, which a transfer can turn cold at any time.
+    pub(crate) fn has_ranges(&self) -> bool {
+        self.generation.perms.iter().any(PermIndex::has_ranges)
+    }
+
     /// Never subtract deletes from a midpoint estimate. An underestimated
     /// boundary block must not make the planner discard a nonempty interval.
     pub(crate) fn planning_count_between(

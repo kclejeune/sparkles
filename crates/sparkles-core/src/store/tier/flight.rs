@@ -88,9 +88,10 @@ impl Drop for Waiting {
 }
 
 /// Whether a query that collects its whole result should leave the calling thread, because
-/// that is a worker of a shared Rayon pool and the query can wait for a cold range. A caller
-/// that reads local files only never waits, and a query below a writer, a callback or a view
-/// operation depends on state of its thread, so these stay.
+/// that is a worker of a shared Rayon pool and the query can wait for a cold range. A range
+/// that is local now can turn cold while the query runs, since a transfer changes the ranges
+/// of open snapshots too. A caller that reads local files only never waits, and a query below
+/// a writer, a callback or a view operation depends on state of its thread, so these stay.
 pub(crate) fn needs_own_pool(snap: &crate::store::Snapshot) -> bool {
     TIERS.load(Ordering::Relaxed) != 0
         && rayon::current_thread_index().is_some()
@@ -98,7 +99,7 @@ pub(crate) fn needs_own_pool(snap: &crate::store::Snapshot) -> bool {
         && !LocalOnly::active()
         && !crate::sparql::extensions::tracks_thread()
         && !crate::view_contract::operation::Operation::active()
-        && snap.has_cold_ranges()
+        && snap.has_ranges()
 }
 
 /// Run a query that collects its whole result, with `own_pool` from [`needs_own_pool`] in a

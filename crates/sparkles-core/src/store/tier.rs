@@ -1044,6 +1044,54 @@ mod tests {
     }
 
     #[test]
+    fn a_range_that_turns_cold_during_a_query_keeps_the_querys_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Backend::default());
+        backend.enabled.store(true, SeqCst);
+        let tier = SegmentTier::open(&dir.path().join("cache"), backend, 1 << 20).unwrap();
+        tier.defer_transfers();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                segment_tier: Some(tier),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let full = CompactOptions {
+            format6: true,
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        };
+        store.compact_with(&full).unwrap();
+        let snap = store.snapshot();
+        assert!(!snap.has_cold_ranges());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let ended = pool.install(|| {
+            whole_query(needs_own_pool(&snap), || {
+                // The transfer ends after the choice of a thread and before the first read.
+                assert_ne!(store.tier_current().unwrap(), 0);
+                assert!(snap.has_cold_ranges());
+                let _waiting = Waiter::query(|| Waiter {
+                    cancel: Some(Arc::new(AtomicBool::new(true))),
+                    ..Default::default()
+                });
+                Waiter::current().map(|waiter| waiter.check())
+            })
+        });
+        assert!(matches!(ended, Some(Err(Error::Cancelled))), "{ended:?}");
+    }
+
+    #[test]
     fn partial_reuse_releases_slot_while_publication_and_forced_delete_wait() {
         let dir = tempfile::tempdir().unwrap();
         let backend = Arc::new(Backend::default());

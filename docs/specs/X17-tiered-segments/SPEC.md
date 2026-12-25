@@ -143,9 +143,10 @@ turn is taken, since the download may itself wait for that read.
 
 A worker of a shared Rayon pool can run another request's job while it joins, so one
 query's controls cannot be installed there. A query called on such a worker that collects
-its whole result and can meet a cold range therefore runs in a pool of one thread of its
-own. It costs two thread starts and runs serially, and the calling worker waits for it. A
-query below an open writer, an extension callback or a view operation stays on its thread,
+its whole result therefore runs in a pool of one thread of its own when a segment cache is
+open and its snapshot has range files. Those files may still be local, because a transfer
+can turn them cold while the query runs. The query costs two thread starts and runs
+serially, and the calling worker waits for it. A query below an open writer, an extension callback or a view operation stays on its thread,
 and so does a cursor pulled on a Rayon worker. Both wait for a download without their
 controls, which [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
 tracks.
