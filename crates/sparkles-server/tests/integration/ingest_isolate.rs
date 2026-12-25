@@ -283,7 +283,7 @@ fn the_probe_checks_the_child() {
     let docx = sparkles_office::fixtures::docx();
     let iso = Isolation {
         exe: binary(),
-        memory: 512 << 20,
+        memory: TEST_AS,
         prefix: Vec::new(),
     };
     probe(&iso).unwrap();
@@ -301,7 +301,7 @@ fn the_binary_converts_in_a_child() {
     let docx = sparkles_office::fixtures::docx();
     let iso = Isolation {
         exe: binary(),
-        memory: 512 << 20,
+        memory: TEST_AS,
         prefix: Vec::new(),
     };
     let rt = PdfRuntime::new(1, None).with_isolation(Some(iso));
