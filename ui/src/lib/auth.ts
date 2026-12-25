@@ -60,6 +60,17 @@ export function callerSessionKey(who: Whoami | null): string | null {
   ]);
 }
 
+/**
+ * Whose drafts and preferences the browser keeps: the same over sessions of one principal,
+ * another for each other principal, and null while the caller is unknown.
+ */
+export function principalKey(who: Whoami | null | undefined): string | null {
+  if (!who) return null;
+  if (!who.authEnabled) return 'local';
+  const { kind, name = null, owner = null } = who.principal;
+  return JSON.stringify([kind, name, owner, who.tokenId ?? null]);
+}
+
 export const LEVELS: Level[] = ['read', 'write', 'admin'];
 export const SERVER_PERMS: ServerPerm[] = ['metrics', 'federate', 'server-admin'];
 

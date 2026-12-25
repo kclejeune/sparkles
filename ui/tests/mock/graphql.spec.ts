@@ -131,6 +131,93 @@ test('a reader queries but neither mutates nor edits the configuration', async (
   await expect(page.getByRole('button', { name: 'Save new version' })).toHaveCount(0);
 });
 
+test('another account in the same browser sees no draft of the first', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const as = (value: string) =>
+    context.addCookies([{ name: 'mock-principal', value, url: baseURL ?? 'http://localhost' }]);
+  await as('admin');
+  await open(page);
+  await expect(doc(page)).toContainText('allPerson');
+  await type(doc(page), '{ allPerson(first: 7) { nodes { id } } }');
+  await type(variables(page), '{"secret": 1}');
+  await page.getByRole('tab', { name: 'Configuration' }).click();
+  const sdl = page.getByRole('textbox', { name: 'Mapping schema' });
+  await expect(sdl).toContainText('type Person');
+  await type(sdl, 'type Secret { a: String }');
+  await expect(page.getByText('unsaved')).toBeVisible();
+  await page.getByRole('tab', { name: 'Playground' }).click();
+  await expect(doc(page)).toContainText('first: 7');
+  // the session ends, and the next request finds someone else signed in
+  await as('reader');
+  await page.route('**/world/graphql', (r) => r.fulfill({ status: 401, json: { error: 'no' } }), {
+    times: 1,
+  });
+  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/$/whoami');
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  expect((await (await who).json()).principal.name).toBe('reader');
+  await expect(doc(page)).toContainText('allPerson(first: 10)');
+  await expect(variables(page)).not.toContainText('secret');
+  await page.getByRole('tab', { name: 'Configuration' }).click();
+  await expect(sdl).toContainText('type Person');
+  await expect(sdl).not.toContainText('Secret');
+  await page.reload();
+  await page.getByRole('tab', { name: 'Playground' }).click();
+  await expect(doc(page)).toContainText('allPerson(first: 10)');
+  // the first account finds its document again
+  await as('admin');
+  await page.reload();
+  await expect(doc(page)).toContainText('first: 7');
+  await expect(variables(page)).toContainText('secret');
+});
+
+test('a preview reads with the reasoning chosen for the commit', async ({ page }) => {
+  await open(page);
+  await expect(doc(page)).toContainText('allPerson');
+  await type(doc(page), 'mutation { deletePerson(id: "http://example.org/world/omar") }');
+  await page.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('materialized');
+  const preview = page.waitForRequest((r) => r.url().includes('dryRun=true'));
+  await page.getByRole('button', { name: 'Preview changes' }).click();
+  expect(new URL((await preview).url()).searchParams.get('reasoning')).toBe('true');
+});
+
+test('a question asked beside the page reads its branch', async ({ page }) => {
+  await open(page, 'ds=org');
+  const branch = page.getByRole('combobox', { name: 'Branch' });
+  const ask = async (question: string) => {
+    const sent = page.waitForRequest(
+      (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+    );
+    await page.locator('#ask-thread-input').fill(question);
+    await page.locator('#ask-thread-input').press('Enter');
+    return (await sent).postDataJSON().branch;
+  };
+  await branch.selectOption('scratch-s2');
+  await expect(page).toHaveURL(/branch=scratch-s2/);
+  await page.keyboard.press('Shift+A');
+  expect(await ask('Who is in the payments team?')).toBe('scratch-s2');
+  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0, {
+    timeout: 15_000,
+  });
+  await branch.selectOption('main');
+  await expect(page).not.toHaveURL(/branch=/);
+  expect(await ask('How many people are there?')).toBeUndefined();
+});
+
+test('a question on the Query page reads its branch', async ({ page }) => {
+  await page.goto('/ui/query?ds=org&branch=scratch-s2');
+  await expect(page.locator('.cm-content')).toBeVisible({ timeout: 20_000 });
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === '/org/ask' && r.method() === 'POST',
+  );
+  await page.locator('#ask-thread-input').fill('Who is in the payments team?');
+  await page.locator('#ask-thread-input').press('Enter');
+  expect((await sent).postDataJSON().branch).toBe('scratch-s2');
+});
+
 test('the schema browser follows types and starts a document', async ({ page }) => {
   await open(page, 'ds=world&tab=schema');
   const types = page.getByRole('navigation', { name: 'Schema types' });
@@ -155,7 +242,14 @@ test('a schema is drafted, corrected, installed and opened again', async ({ page
   await expect(page.getByText('No GraphQL schema is installed on foaf')).toBeVisible();
   await page.getByRole('button', { name: 'Set up a schema' }).click();
   await expect(page).toHaveURL(/tab=config/);
+  await page.locator('summary', { hasText: 'Draft options' }).click();
+  await page.getByLabel('Classes, one IRI per line').fill('http://xmlns.com/foaf/0.1/Person');
+  await page.getByLabel('Fewest instances').fill('2');
+  const draft = page.waitForRequest((r) => r.url().includes('/draft?'));
   await page.getByRole('button', { name: 'Draft from data' }).click();
+  const asked = new URL((await draft).url()).searchParams;
+  expect(asked.get('class')).toBe('http://xmlns.com/foaf/0.1/Person');
+  expect(asked.get('minInstances')).toBe('2');
   await expect(page.getByText(/Drafted from the data/)).toBeVisible();
   const sdl = page.getByRole('textbox', { name: 'Mapping schema' });
   await expect(sdl).toContainText('type ');

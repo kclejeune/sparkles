@@ -8,13 +8,15 @@ import GraphqlConfigPanel from './components/GraphqlConfigPanel.svelte';
 import GraphqlResult from './components/GraphqlResult.svelte';
 import GraphqlSchemaBrowser from './components/GraphqlSchemaBrowser.svelte';
 import { parseSchema } from './graphql';
+import { principalKey, type Whoami } from './auth';
 import { previewMutation, runGraphql } from './graphql-api';
-import { GraphqlConfigState } from './graphql-config.svelte';
+import { draftOptions, GraphqlConfigState } from './graphql-config.svelte';
 import { GraphqlPageState, type Shown } from './graphql-page.svelte';
 import { reasoningPref } from './reasoning-pref.svelte';
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const DEV = '22222222-2222-4222-8222-222222222222';
+const ME = 'local';
 const revision = { datasetId: ID, branchId: ID, commit: 7 };
 
 type Sent = { url: URL; init: RequestInit; headers: Headers; body: Record<string, unknown> };
@@ -65,7 +67,7 @@ afterEach(() => {
 const runs = () => sent.filter((s) => s.init.method === 'POST');
 async function opened(target = 'world') {
   const ctrl = new GraphqlPageState();
-  ctrl.setTarget(target);
+  ctrl.setTarget(target, ME);
   await vi.waitFor(() => expect(ctrl.schema.status).toBe('ready'));
   await vi.waitFor(() => expect(ctrl.config).not.toBeNull());
   return ctrl;
@@ -159,6 +161,43 @@ describe('running a document', () => {
     expect(ctrl.failure).not.toMatch(/committed/);
   });
 
+  it('says so too when a successful reply cannot be read', async () => {
+    const ctrl = await opened();
+    ctrl.query = 'mutation { deletePerson(id: "x") }';
+    const broken = () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('{"data": {'));
+            c.error(new TypeError('terminated'));
+          },
+        }),
+      );
+    const lost = [
+      broken,
+      () => reply('{"data": {"deletePerson": '),
+      () => reply(''),
+      () => reply('null'),
+      () => reply('<h1>Bad gateway</h1>', 502),
+    ];
+    for (const a of lost) {
+      answer = a;
+      expect(await ctrl.run()).toBeNull();
+      expect(ctrl.failure).toMatch(/may have been committed/);
+    }
+    // a refusal is certain, and a query commits nothing
+    answer = () => reply({ error: 'no access' }, 403);
+    await ctrl.run();
+    expect(ctrl.failure).toBe('no access');
+    ctrl.query = '{ a }';
+    for (const a of lost) {
+      answer = a;
+      await ctrl.run();
+      expect(ctrl.failure).toBeTruthy();
+      expect(ctrl.failure).not.toMatch(/committed/);
+    }
+  });
+
   it('drops the reply of a stopped run and of another target', async () => {
     const ctrl = await opened();
     let release: (r: Response) => void = () => {};
@@ -175,7 +214,7 @@ describe('running a document', () => {
     await vi.waitFor(() => expect(runs()).toHaveLength(2));
     const releaseSecond = release;
     answer = installed;
-    ctrl.setTarget('foaf');
+    ctrl.setTarget('foaf', ME);
     releaseSecond(reply({ data: { late: 2 } }));
     expect(await second).toBeNull();
     expect(ctrl.answer).toBeNull();
@@ -187,16 +226,55 @@ describe('running a document', () => {
     expect(ctrl.query).toContain('allPerson(first: 10)');
     ctrl.query = '{ mine }';
     ctrl.persist();
-    ctrl.setTarget('b');
+    ctrl.setTarget('b', ME);
     await vi.waitFor(() => expect(ctrl.query).toContain('allPerson'));
-    ctrl.setTarget('a');
+    ctrl.setTarget('a', ME);
     expect(ctrl.query).toBe('{ mine }');
+  });
+
+  it('shows another caller neither the draft nor the answer', async () => {
+    const who = (name: string, tokenId?: string) =>
+      principalKey({ authEnabled: true, principal: { kind: 'user', name }, tokenId } as Whoami);
+    const alice = who('alice');
+    const ctrl = new GraphqlPageState();
+    ctrl.setTarget('world', alice);
+    await vi.waitFor(() => expect(ctrl.schema.status).toBe('ready'));
+    ctrl.query = '{ secret }';
+    ctrl.variables = '{"ssn": 1}';
+    ctrl.persist();
+    answer = () => reply({ data: { secret: 1 } });
+    await ctrl.run();
+    expect(ctrl.answer).not.toBeNull();
+    let release: (r: Response) => void = () => {};
+    answer = () => new Promise<Response>((r) => (release = r));
+    const late = ctrl.run();
+    await vi.waitFor(() => expect(runs()).toHaveLength(2));
+    const reply2 = release;
+    answer = installed;
+    ctrl.setTarget('world', who('bob'));
+    expect([ctrl.query, ctrl.variables, ctrl.answer, ctrl.running]).toEqual(['', '', null, false]);
+    reply2(reply({ data: { secret: 2 } }));
+    expect(await late).toBeNull();
+    await vi.waitFor(() => expect(ctrl.query).toContain('allPerson'));
+    expect(ctrl.answer).toBeNull();
+    // an unknown caller's draft is not kept at all
+    ctrl.setTarget('world', null);
+    ctrl.query = '{ nobody }';
+    ctrl.persist();
+    ctrl.setTarget('world', alice);
+    expect([ctrl.query, ctrl.variables]).toEqual(['{ secret }', '{"ssn": 1}']);
+    ctrl.setTarget('world', null);
+    expect(ctrl.query).toBe('');
+    // sessions of one principal share its drafts, and its tokens do not
+    expect(who('alice')).toBe(alice);
+    expect(who('alice', 't1')).not.toBe(alice);
+    expect(principalKey(null)).toBeNull();
   });
 
   it('tells a dataset without a schema from one that cannot be read', async () => {
     const ctrl = new GraphqlPageState();
     answer = () => reply({ error: 'none' }, 404);
-    ctrl.setTarget('a');
+    ctrl.setTarget('a', ME);
     await vi.waitFor(() => expect(ctrl.schema.status).toBe('missing'));
     answer = () => reply({ error: 'broken' }, 500);
     await ctrl.loadSchema();
@@ -255,6 +333,25 @@ describe('a mutation', () => {
     expect(sent[1].headers.get('If-Match')).toBe(`W/"${DEV}:7:ttl"`);
   });
 
+  it('is previewed with the reasoning that its commit sends', async () => {
+    const ctrl = await opened('world@dev');
+    ctrl.query = req.query;
+    reasoningPref.mode = 'materialized';
+    const reviewed = ctrl.input;
+    answer = () => reply(report, 200, headers);
+    await previewMutation('world@dev', ctrl.request, dev, { reasoning: ctrl.reads });
+    answer = () => reply({ data: {} });
+    await ctrl.run(dev);
+    expect(runs().map((s) => s.url.searchParams.get('reasoning'))).toEqual(['true', 'true']);
+    // another choice outdates the preview
+    reasoningPref.mode = 'false';
+    expect(ctrl.input).not.toBe(reviewed);
+    expect(ctrl.reads).toBe(false);
+    // a configuration that fixes the reasoning leaves nothing to send
+    ctrl.config = { ...ctrl.config!, config: { sdl: '', reasoning: true } };
+    expect(ctrl.reads).toBeUndefined();
+  });
+
   it('refuses a preview of another head, and one the server did not mark', async () => {
     answer = () => reply({ ...report, head: 9 }, 200, { ...headers, 'Sparkles-Commit': '9' });
     await expect(previewMutation('world@dev', req, dev)).rejects.toThrow(/changed/);
@@ -282,7 +379,7 @@ describe('a mutation', () => {
 describe('the configuration', () => {
   async function config(target: string) {
     const c = new GraphqlConfigState();
-    c.setTarget(target);
+    c.setTarget(target, ME);
     await vi.waitFor(() => expect(c.loading).toBe(false));
     return c;
   }
@@ -305,6 +402,63 @@ describe('the configuration', () => {
     await c.load(true);
     expect(c.conflict).toBe(false);
     expect(c.dirty).toBe(false);
+  });
+
+  it('keeps unsaved edits for the caller who made them', async () => {
+    const c = await config('c9');
+    c.form.sdl = 'type Secret { a: String }';
+    c.drafting.graph = 'http://example.org/secret';
+    c.setTarget('c9', 'bob');
+    expect(c.form.sdl).not.toContain('Secret');
+    expect(c.drafting.graph).toBe('');
+    await vi.waitFor(() => expect(c.loading).toBe(false));
+    expect(c.dirty).toBe(false);
+    // the page was closed and opened by someone else, and then by the first caller again
+    c.destroy();
+    const other = new GraphqlConfigState();
+    other.setTarget('c9', 'bob');
+    await vi.waitFor(() => expect(other.loading).toBe(false));
+    expect(other.dirty).toBe(false);
+    const again = await config('c9');
+    expect(again.form.sdl).toContain('Secret');
+  });
+
+  it('drafts from the graph, classes and counts asked for', async () => {
+    const c = await config('c10');
+    answer = () => reply({ source: 'observed', sdl: 'type A { b: String }' });
+    Object.assign(c.drafting, {
+      shapesGraph: ' http://example.org/shapes ',
+      data: 'graph',
+      graph: 'http://example.org/g',
+      classes: 'http://example.org/A\n\n<http://example.org/B>\n',
+      minInstances: '5',
+      support: '0.9',
+      reasoning: true,
+    });
+    expect(await c.draft('observed')).toBe(true);
+    expect([...sent.at(-1)!.url.searchParams]).toEqual([
+      ['source', 'observed'],
+      ['format', 'json'],
+      ['graph', 'http://example.org/g'],
+      ['reasoning', 'true'],
+      ['class', 'http://example.org/A'],
+      ['class', '<http://example.org/B>'],
+      ['minInstances', '5'],
+      ['support', '0.9'],
+    ]);
+    expect(await c.draft('shapes')).toBe(true);
+    expect([...sent.at(-1)!.url.searchParams]).toEqual([
+      ['source', 'shapes'],
+      ['format', 'json'],
+      ['shapesGraph', 'http://example.org/shapes'],
+    ]);
+    const n = sent.length;
+    c.drafting.minInstances = '-1';
+    expect(await c.draft('observed')).toBe(false);
+    expect(c.error?.message).toMatch(/whole number/);
+    c.drafting.graph = ' ';
+    expect(draftOptions('observed', c.drafting).error).toMatch(/Name the graph/);
+    expect(sent).toHaveLength(n);
   });
 
   it('installs the first version only where there is none', async () => {
@@ -347,14 +501,14 @@ describe('the configuration', () => {
   it('keeps unsaved edits of a target, and notices a version installed meanwhile', async () => {
     const c = await config('c4');
     c.form.introspection = false;
-    c.setTarget('c5');
+    c.setTarget('c5', ME);
     await vi.waitFor(() => expect(c.loading).toBe(false));
     expect(c.form.introspection).toBe(true);
     answer = (s) =>
       s.url.pathname.endsWith('/versions')
         ? installed(s)
         : reply({ version: 2, created: '2026-01-01T00:00:00Z', config: { sdl: 'type B' } });
-    c.setTarget('c4');
+    c.setTarget('c4', ME);
     await vi.waitFor(() => expect(c.loading).toBe(false));
     expect(c.form.introspection).toBe(false);
     expect(c.form.sdl).toBe(WORLD_SDL);
@@ -364,10 +518,13 @@ describe('the configuration', () => {
   it('puts a draft in the form and gives the earlier text back', async () => {
     const c = await config('c6');
     answer = () => reply({ source: 'observed', sdl: 'type Drafted', skipped: ['p'] });
-    await c.draft('observed', 0.5);
+    c.drafting.support = '0.5';
+    await c.draft('observed');
     expect(Object.fromEntries(sent.at(-1)!.url.searchParams)).toEqual({
       source: 'observed',
       format: 'json',
+      graph: 'default',
+      minInstances: '1',
       support: '0.5',
     });
     expect(c.form.sdl).toBe('type Drafted');

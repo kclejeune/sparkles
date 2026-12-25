@@ -1,7 +1,7 @@
 // The state of the GraphQL page (docs/specs/C03-graphql/SPEC.md, section 14.2) for one
 // dataset and branch: its API schema, the document with its variables, and the last answer.
-// Each target keeps a draft of its own, and a reply that comes back after the target
-// changed is dropped.
+// Each caller has a draft of its own per target, and a reply that comes back after the
+// caller or the target changed is dropped.
 import { ApiError, errorMessage } from './api';
 import {
   chosenOperation,
@@ -37,7 +37,19 @@ export type SchemaState =
 type Draft = { query?: string; variables?: string; operation?: string | null };
 export type Shown = GraphqlAnswer & { operation: Operation; target: string };
 
-const draftKey = (target: string) => `sparkles.graphql:${target}`;
+const draftKey = (caller: string, target: string) =>
+  `sparkles.graphql:${JSON.stringify([caller, target])}`;
+
+/**
+ * Whether a mutation that failed so may have committed: no reply came, a success could not
+ * be read, or a gateway gave up on the server. A refusal by the server itself is certain.
+ */
+const uncertain = (e: unknown) =>
+  !(e instanceof ApiError) ||
+  e.status === 0 ||
+  (e.status >= 200 && e.status < 300) ||
+  e.status === 502 ||
+  e.status === 504;
 
 export class GraphqlPageState {
   target = $state('');
@@ -75,7 +87,20 @@ export class GraphqlPageState {
     return this.parsedVariables.error;
   });
 
+  /** The `reasoning` a request carries. A fixed configuration decides, whatever it asks. */
+  readonly reads = $derived(
+    this.fixedReasoning !== null || this.reasoning === ''
+      ? undefined
+      : this.reasoning === 'materialized',
+  );
+  /** A key of everything a preview reviewed, which its commit sends again. */
+  readonly input = $derived(
+    JSON.stringify([this.query, this.variables, this.operationName, this.reads ?? null]),
+  );
+
   #runs = new LatestRun();
+  /** Whose draft this is (`principalKey`). An unknown caller's is not kept. */
+  #caller: string | null = null;
   /** What is running, which the document can stop describing while it does. */
   #kind: Operation['kind'] = 'query';
 
@@ -90,16 +115,17 @@ export class GraphqlPageState {
     };
   }
 
-  /** Show another dataset or branch, with its own draft. */
-  setTarget(target: string) {
-    if (target === this.target) return;
+  /** Show another dataset or branch, or the page of another caller, with its own draft. */
+  setTarget(target: string, caller: string | null) {
+    if (target === this.target && caller === this.#caller) return;
+    this.#caller = caller;
     this.#runs.abortAll();
     this.running = false;
     this.target = target;
     this.answer = null;
     this.failure = null;
     this.config = null;
-    const draft = load<Draft | null>(draftKey(target), null) ?? {};
+    const draft = (caller && load<Draft | null>(draftKey(caller, target), null)) || {};
     this.query = typeof draft.query === 'string' ? draft.query : '';
     this.variables = typeof draft.variables === 'string' ? draft.variables : '';
     this.operationName = typeof draft.operation === 'string' ? draft.operation : null;
@@ -146,8 +172,8 @@ export class GraphqlPageState {
   }
 
   persist() {
-    if (this.target)
-      save(draftKey(this.target), {
+    if (this.target && this.#caller)
+      save(draftKey(this.#caller, this.target), {
         query: this.query,
         variables: this.variables,
         operation: this.operationName,
@@ -171,11 +197,7 @@ export class GraphqlPageState {
     this.failure = null;
     try {
       const a = await runGraphql(target, req, {
-        // a fixed configuration decides, whatever a request asks
-        reasoning:
-          this.fixedReasoning !== null || this.reasoning === ''
-            ? undefined
-            : this.reasoning === 'materialized',
+        reasoning: this.reads,
         explain: this.explain,
         revision,
         signal,
@@ -183,10 +205,9 @@ export class GraphqlPageState {
       if (!owns()) return null;
       return (this.answer = { ...a, operation, target });
     } catch (e) {
-      if (!owns() || isAbort(e)) return null;
+      if (!owns()) return null;
       this.answer = null;
-      // a mutation that got no answer may still have committed
-      const lost = e instanceof ApiError && e.status === 0 && operation.kind === 'mutation';
+      const lost = operation.kind === 'mutation' && uncertain(e);
       this.failure = `${errorMessage(e)}${lost ? '. The mutation may have been committed. Check the history before running it again.' : ''}`;
       return null;
     } finally {

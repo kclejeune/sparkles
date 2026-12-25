@@ -3,6 +3,7 @@
 import { ApiError, json, request } from './api';
 import { responseErrors, type GraphqlConfig, type GraphqlError } from './graphql';
 import { revisionTag, type Revision } from './reviewed-revision';
+import { isAbort } from './supersede';
 import { acceptPreview, previewAnswer, type WritePreview } from './validation-overlay';
 import { PREVIEW_LIST, type PreviewExtra } from './write-preview';
 
@@ -112,7 +113,11 @@ export async function runGraphql(
       body: JSON.stringify(req),
       signal,
     });
-    const text = await res.text();
+    // a reply that breaks off keeps its status, which says that the server accepted the request
+    const text = await res.text().catch((e: unknown) => {
+      if (isAbort(e)) throw e;
+      throw new ApiError(res.status, 'The response broke off', { detail: String(e) });
+    });
     const ms = performance.now() - started;
     let body: unknown;
     try {
@@ -122,6 +127,10 @@ export async function runGraphql(
         detail: text.slice(0, 300),
       });
     }
+    if (!body || typeof body !== 'object' || !('data' in body || 'errors' in body))
+      throw new ApiError(res.status, 'Server returned no GraphQL response', {
+        detail: text.slice(0, 300),
+      });
     return answerOf(res.status, body, ms);
   } catch (e) {
     if (e instanceof ApiError && Array.isArray(e.body?.errors) && e.body.error === undefined)
@@ -135,9 +144,17 @@ export async function previewMutation(
   target: string,
   req: GraphqlRequest,
   expected: Revision,
-  { changes = PREVIEW_LIST, entailments, profile, signal }: PreviewExtra = {},
+  {
+    changes = PREVIEW_LIST,
+    entailments,
+    profile,
+    reasoning,
+    signal,
+  }: PreviewExtra & Pick<RunOptions, 'reasoning'> = {},
 ): Promise<{ report: WritePreview; canApply: boolean }> {
   const p = new URLSearchParams({ dryRun: 'true', changes: String(changes) });
+  // the mutation finds its nodes and links in what it reads, so the commit reads the same
+  if (reasoning !== undefined) p.set('reasoning', String(reasoning));
   if (entailments) p.set('entailments', 'true');
   if (entailments && profile) p.set('profile', profile);
   const answer = await previewAnswer(() =>
@@ -239,13 +256,35 @@ export type SchemaDraft = {
   commit?: number;
 };
 
-/** Draft a mapping schema from the write guard's shapes or from the data. Nothing is saved. */
+/** What a draft reads. The shapes graph belongs to `shapes`, and the rest to `observed`. */
+export type DraftOptions = {
+  /** The named graph of the shapes, instead of the write guard's shapes. */
+  shapesGraph?: string;
+  /** `default`, `union` or a graph IRI. */
+  graph?: string;
+  /** Count the materialized inferences as data. */
+  reasoning?: boolean;
+  classes?: string[];
+  minInstances?: number;
+  support?: number;
+};
+
+/** Draft a mapping schema from SHACL shapes or from the data. Nothing is saved. */
 export const draftGraphqlSchema = (
   target: string,
-  { source, support }: { source: 'shapes' | 'observed'; support?: number },
+  source: 'shapes' | 'observed',
+  o: DraftOptions = {},
   signal?: AbortSignal,
 ) => {
   const p = new URLSearchParams({ source, format: 'json' });
-  if (source === 'observed' && support !== undefined) p.set('support', String(support));
+  if (source === 'shapes') {
+    if (o.shapesGraph) p.set('shapesGraph', o.shapesGraph);
+  } else {
+    if (o.graph) p.set('graph', o.graph);
+    if (o.reasoning) p.set('reasoning', 'true');
+    for (const c of o.classes ?? []) p.append('class', c);
+    if (o.minInstances !== undefined) p.set('minInstances', String(o.minInstances));
+    if (o.support !== undefined) p.set('support', String(o.support));
+  }
   return json<SchemaDraft>(`/$/graphql/${enc(target)}/draft?${p}`, { signal });
 };

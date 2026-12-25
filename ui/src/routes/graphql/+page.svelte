@@ -9,6 +9,8 @@
   import { page } from '$app/state';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
+  import { useAskTarget } from '$lib/ask-thread.svelte';
+  import { principalKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { starter, type FieldDef } from '$lib/graphql';
@@ -40,6 +42,8 @@
   const tab = $derived(
     TABS.find((t) => t.id === page.url.searchParams.get('tab'))?.id ?? 'playground',
   );
+  // drafts, answers and edits belong to the caller who made them
+  const caller = $derived(principalKey(auth.who));
   const canWrite = $derived(!!ds && auth.can(ds, 'write'));
   // an unknown caller is not offered the editor
   const canAdmin = $derived(!!ds && !!auth.who && !auth.error && auth.can(ds, 'admin'));
@@ -59,19 +63,26 @@
       ? REASONING_CHOICES.find((c) => c.value === reasoningPref.mode)?.label
       : undefined,
   );
+  useAskTarget(() => ({ branch }));
   $effect(() => {
     const t = target;
+    const who = caller;
     if (!auth.loaded) return;
     untrack(() => {
       preview = null;
-      ctrl.setTarget(t);
+      ctrl.setTarget(t, who);
     });
   });
-  // the configuration is read when its tab first shows a target
+  // the configuration is read when its tab first shows a target, and another caller's edits
+  // leave the page at once
   $effect(() => {
-    const t = target;
-    if (tab !== 'config' || !auth.loaded) return;
-    untrack(() => config.setTarget(t));
+    const t = tab === 'config' ? target : null;
+    const who = caller;
+    if (!auth.loaded) return;
+    untrack(() => {
+      if (t !== null) config.setTarget(t, who);
+      else if (!config.belongsTo(who)) config.setTarget('', who);
+    });
   });
   onDestroy(() => {
     ctrl.destroy();
@@ -81,6 +92,8 @@
   let branches = $state.raw<{ ds: string; list: api.Branch[] } | null>(null);
   $effect(() => {
     const name = ds;
+    void caller;
+    branches = null;
     if (!name) return;
     const c = new AbortController();
     api
@@ -128,8 +141,6 @@
     ctrl.use(starter(ctrl.api, kind, field));
     void go({ tab: 'playground' });
   }
-
-  const input = $derived(JSON.stringify([ctrl.query, ctrl.variables, ctrl.operationName]));
 </script>
 
 <svelte:head><title>GraphQL{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
@@ -323,13 +334,14 @@
     <ReviewedWrite
       ds={target}
       subject="GraphQL mutation"
-      {input}
+      input={ctrl.input}
       problem={ctrl.problem ?? (mutation ? null : 'The operation is not a mutation.')}
       review={async (signal) => {
         await auth.ensure();
         return branchRevision(target, signal);
       }}
-      read={(revision, extra) => previewMutation(target, ctrl.request, revision, extra)}
+      read={(revision, extra) =>
+        previewMutation(target, ctrl.request, revision, { ...extra, reasoning: ctrl.reads })}
       label="Commit mutation"
       oncommit={(revision) => {
         preview = null;

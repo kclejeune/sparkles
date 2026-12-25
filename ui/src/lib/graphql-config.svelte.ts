@@ -1,6 +1,6 @@
 // The GraphQL configuration of one dataset and branch as the page edits it: the installed
 // version, the form, and saving over the version the form was opened on. Edits are kept per
-// target while the app is open, so a look at another dataset does not lose them.
+// caller and target while the app is open, so a look at another dataset does not lose them.
 import { ApiError, errorMessage } from './api';
 import { configForm, formConfig, sameForm, type ConfigForm } from './graphql';
 import {
@@ -10,12 +10,59 @@ import {
   graphqlVersions,
   putGraphqlConfig,
   type ConfigVersion,
+  type DraftOptions,
   type StoredConfig,
 } from './graphql-api';
 import { isAbort, LatestRun } from './supersede';
 
 type Kept = { base: StoredConfig | null; form: ConfigForm; message: string };
 const kept = new Map<string, Kept>();
+
+/** The draft options as the form holds them. */
+export type DraftForm = {
+  shapesGraph: string;
+  data: 'default' | 'union' | 'graph';
+  graph: string;
+  reasoning: boolean;
+  /** Class IRIs, one per line. */
+  classes: string;
+  minInstances: string;
+  support: string;
+};
+const draftForm = (): DraftForm => ({
+  shapesGraph: '',
+  data: 'default',
+  graph: '',
+  reasoning: false,
+  classes: '',
+  minInstances: '1',
+  support: '1',
+});
+
+/** The request the draft form describes for `source`, or why it describes none. */
+export function draftOptions(
+  source: 'shapes' | 'observed',
+  f: DraftForm,
+): { options: DraftOptions; error?: undefined } | { options?: undefined; error: string } {
+  if (source === 'shapes') {
+    const shapesGraph = f.shapesGraph.trim();
+    return { options: shapesGraph ? { shapesGraph } : {} };
+  }
+  const graph = f.data === 'graph' ? f.graph.trim() : f.data;
+  if (!graph) return { error: 'Name the graph to draft from.' };
+  const min = f.minInstances.trim() || '1';
+  if (!/^\d+$/.test(min) || !Number.isSafeInteger(Number(min)))
+    return { error: 'The fewest instances must be a whole number.' };
+  return {
+    options: {
+      graph,
+      reasoning: f.reasoning,
+      classes: f.classes.split(/\s+/).filter(Boolean),
+      minInstances: Number(min),
+      support: Number(f.support),
+    },
+  };
+}
 
 export type SaveError = { message: string; errors: { message: string; line?: number }[] };
 
@@ -28,6 +75,7 @@ export class GraphqlConfigState {
   versions = $state.raw<ConfigVersion[]>([]);
   form = $state<ConfigForm>(configForm(null));
   message = $state('');
+  drafting = $state<DraftForm>(draftForm());
   busy = $state<'' | 'save' | 'draft' | 'remove' | 'version'>('');
   error = $state.raw<SaveError | null>(null);
   /** Another caller installed a version after the form was opened. */
@@ -41,12 +89,27 @@ export class GraphqlConfigState {
   readonly checked = $derived(formConfig(this.form));
 
   #runs = new LatestRun();
+  /** Whose edits these are (`principalKey`). An unknown caller's are not kept. */
+  #caller: string | null = null;
 
-  setTarget(target: string) {
-    if (target === this.target) return;
+  get #key() {
+    return JSON.stringify([this.#caller, this.target]);
+  }
+
+  /** Whether the state is `caller`'s, and not that of someone who was signed in before. */
+  belongsTo(caller: string | null) {
+    return this.#caller === caller;
+  }
+
+  setTarget(target: string, caller: string | null) {
+    if (target === this.target && caller === this.#caller) return;
     this.keep();
     this.#runs.abortAll();
     this.busy = '';
+    this.loading = false;
+    this.loadError = null;
+    this.drafting = draftForm();
+    this.#caller = caller;
     this.target = target;
     this.#show(null);
     this.versions = [];
@@ -55,14 +118,14 @@ export class GraphqlConfigState {
 
   /** Remember unsaved edits of the target on screen. */
   keep() {
-    if (!this.target || this.loading) return;
+    if (!this.target || !this.#caller || this.loading) return;
     if (this.dirty)
-      kept.set(this.target, {
+      kept.set(this.#key, {
         base: this.base,
         form: $state.snapshot(this.form),
         message: this.message,
       });
-    else kept.delete(this.target);
+    else kept.delete(this.#key);
   }
 
   #show(base: StoredConfig | null) {
@@ -78,7 +141,7 @@ export class GraphqlConfigState {
   /** Read the installed configuration. `discard` drops the edits, which otherwise return. */
   async load(discard = false) {
     const target = this.target;
-    if (discard) kept.delete(target);
+    if (discard) kept.delete(this.#key);
     if (!target) return;
     const owns = this.#runs.claim('load');
     const signal = this.#runs.signal('load');
@@ -92,7 +155,7 @@ export class GraphqlConfigState {
       if (!owns()) return;
       this.#show(stored);
       this.versions = versions;
-      const edits = kept.get(target);
+      const edits = kept.get(this.#key);
       if (edits) {
         this.base = edits.base;
         this.form = structuredClone(edits.form);
@@ -145,7 +208,7 @@ export class GraphqlConfigState {
       'save',
       (target) => putGraphqlConfig(target, config, base, message),
       (saved) => {
-        kept.delete(this.target);
+        kept.delete(this.#key);
         const { warnings, changed, ...stored } = saved;
         this.#show(stored);
         this.note = {
@@ -164,10 +227,15 @@ export class GraphqlConfigState {
   }
 
   /** Put a drafted schema in the form. Nothing is installed until it is saved. */
-  draft(source: 'shapes' | 'observed', support?: number): Promise<boolean> {
+  draft(source: 'shapes' | 'observed'): Promise<boolean> {
+    const { options, error } = draftOptions(source, this.drafting);
+    if (!options) {
+      this.error = { message: error, errors: [] };
+      return Promise.resolve(false);
+    }
     return this.#act(
       'draft',
-      (target, signal) => draftGraphqlSchema(target, { source, support }, signal),
+      (target, signal) => draftGraphqlSchema(target, source, options, signal),
       (d) => {
         this.replaced = this.form.sdl;
         this.form.sdl = d.sdl;
@@ -216,7 +284,7 @@ export class GraphqlConfigState {
       'remove',
       (target) => deleteGraphqlConfig(target, version),
       () => {
-        kept.delete(this.target);
+        kept.delete(this.#key);
         this.#show(null);
         this.versions = [];
         this.note = { text: 'The configuration and its versions are removed.', details: [] };

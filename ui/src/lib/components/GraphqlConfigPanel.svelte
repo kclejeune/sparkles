@@ -23,7 +23,6 @@
   const uid = $props.id();
   let editor: GraphqlEditor | undefined = $state();
   let removing = $state(false);
-  let support = $state('1');
 
   const locked = $derived(!canAdmin || !!ctrl.busy || ctrl.loading);
   const blocked = $derived(ctrl.dirty ? ctrl.checked.error : 'There are no changes to save.');
@@ -57,22 +56,8 @@
         <button class="btn sm" disabled={locked} onclick={() => ctrl.draft('shapes')}
           >Draft from shapes</button
         >
-        <button
-          class="btn sm"
-          disabled={locked}
-          onclick={() => ctrl.draft('observed', Number(support))}
+        <button class="btn sm" disabled={locked} onclick={() => ctrl.draft('observed')}
           >{#if ctrl.busy === 'draft'}<span class="spinner"></span>{/if} Draft from data</button
-        >
-        <label
-          class="form-row small"
-          title="The share of a class's instances that must have a property for a data draft to include it"
-          >Support
-          <select class="select sm" bind:value={support} aria-label="Draft support">
-            <option value="1">100%</option>
-            <option value="0.9">90%</option>
-            <option value="0.5">50%</option>
-            <option value="0.1">10%</option>
-          </select></label
         >
       {/if}
     </div>
@@ -82,6 +67,77 @@
         API schema that clients see from it.
         {#if !canAdmin}Changing it needs admin access to the dataset.{/if}
       </p>
+      {#if canAdmin}
+        <details class="drafting">
+          <summary>Draft options</summary>
+          <fieldset disabled={locked}>
+            <legend class="sr-only">Draft options</legend>
+            <label class="field"
+              >Shapes graph
+              <input
+                class="input mono"
+                bind:value={ctrl.drafting.shapesGraph}
+                placeholder="A graph IRI, or empty for the write guard's shapes"
+              /></label
+            >
+            <label class="field"
+              >Data read
+              <select class="select" bind:value={ctrl.drafting.data}>
+                <option value="default">Default graph</option>
+                <option value="union">Every graph</option>
+                <option value="graph">One named graph</option>
+              </select></label
+            >
+            {#if ctrl.drafting.data === 'graph'}
+              <label class="field"
+                >Graph drafted from
+                <input
+                  class="input mono"
+                  bind:value={ctrl.drafting.graph}
+                  placeholder="A graph IRI"
+                /></label
+              >
+            {/if}
+            <label class="field"
+              >Classes, one IRI per line
+              <textarea
+                class="textarea mono"
+                rows="2"
+                bind:value={ctrl.drafting.classes}
+                placeholder="Empty for every class"></textarea></label
+            >
+            <div class="limits">
+              <label class="field" title="A class with fewer instances is left out"
+                >Fewest instances
+                <input
+                  class="input"
+                  inputmode="numeric"
+                  bind:value={ctrl.drafting.minInstances}
+                /></label
+              >
+              <label
+                class="field"
+                title="The share of a class's instances that must have a property for the draft to include it"
+                >Support
+                <select class="select" bind:value={ctrl.drafting.support}>
+                  <option value="1">100%</option>
+                  <option value="0.9">90%</option>
+                  <option value="0.5">50%</option>
+                  <option value="0.1">10%</option>
+                </select></label
+              >
+            </div>
+            <label class="form-row"
+              ><input type="checkbox" bind:checked={ctrl.drafting.reasoning} /> Count materialized inferences
+              as data</label
+            >
+            <p class="muted small">
+              The shapes graph applies to a draft from shapes, and the other options to a draft from
+              data.
+            </p>
+          </fieldset>
+        </details>
+      {/if}
       {#if ctrl.conflict}
         <div class="error-box" role="alert">
           Another version was installed after this form was opened. Load it to start from it, which
@@ -297,6 +353,15 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--sp-3);
+  }
+  .drafting fieldset {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+    margin: var(--sp-2) 0 0;
+    padding: 0;
+    border: 0;
+    max-width: 640px;
   }
   .options {
     margin: 0;
