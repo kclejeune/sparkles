@@ -16092,10 +16092,11 @@ rows are read for an entity, and `capped: true` marks counts that are lower boun
 
 `review` appears when the dataset's [memory settings](#memory-settings) name
 `agentGraphs`. It is `reviewed`, `unreviewed` or `proposed` when every fact counted has
-that status, `mixed` with the three counts when they differ, and `none` without facts.
-The counts follow the graphs, triples and branch the caller may read, so a hidden fact
-changes nothing. They do not show that a fact is true or that nothing else is known.
-`coverage: false` leaves them out.
+that status, `mixed` with the three counts when they differ, and `none` without facts. The
+counts follow the graphs, triples and branch the caller may read, so a hidden fact changes
+nothing. On a branch, a caller who may not read `main` gets no `proposed` status, since
+comparing the two would disclose what `main` holds. The counts do not show that a fact is
+true or that nothing else is known. `coverage: false` leaves them out.
 
 `ask` returns the same counts in `coverage`, one entry per linked mention with its
 `text`, `verdict` and `candidates`. With `reviewedOnly` they count only the facts that the
@@ -16125,11 +16126,23 @@ offset, and `validBetween` takes two, the second exclusive. A fact without a val
 record has the verdict `unknown`. `verdicts` names the verdicts to keep, which by default
 are all but `outside`.
 
-A caller who cannot read a claim's source revision still sees the claim, without its
-source, author, publication time or validity, and its verdict is `unknown`. Entries come in
-recorded order, or by the earliest start of their validity with `order: "valid"`. The
-newest `limit` entries are kept. `truncated` is true when older entries were left out or
-when a query reached its bound of 5,000 rows.
+A claim appears only when it authenticates in its proposal graph and the caller's view
+hides none of its triples. Its source, author, publication time and validity appear only
+when its source revision authenticates too, with its receipt and the protection nonce of its
+graph, and the view hides none of the revision's triples. Otherwise the four are left out
+together and the verdict is `unknown`.
+
+Claims are read with the evidence settings and protections that are bound to the selected
+state, and with the caller's current access. `claims` is false when that state has no
+proposal graph that the caller reads. A dataset without activated configuration history
+has claims only in the timeline of its current state.
+
+Entries come in recorded order, or by the earliest start of their validity with
+`order: "valid"`. Every matching record is ranked, and the newest `limit` entries are kept.
+Entries without a time in the chosen order count as the oldest, and so do recorded times
+without a timezone. `truncated` is true when older entries were left out, or when the lookup
+of the facts that revise the listed ones reached its bound of 5,000 rows. A timeline that
+needs more than its memory budget fails with `507`.
 
 ### Episodes
 
@@ -16155,10 +16168,10 @@ The dataset needs evidence settings with a source-record graph and a proposal gr
 The text is retained verbatim as a source revision, whose publication time is
 `occurredAt`. Each fact becomes a claim occurrence, and `kind` (`observation` by default),
 `polarity` (`positive`), `author` (the source) and `confidence` describe it. A `quote`
-must occur in the text exactly once, or the call fails with `quote-mismatch`. The claim
-then cites that passage. Nothing is asserted until
-[`review_claims`](#evidence-reviews) accepts a claim under a policy, and the result gives
-each claim's `iri` and `recordDigest` for that call.
+must occur in the text exactly once, or the call fails with `quote-mismatch`. Overlapping
+occurrences count, so `aa` occurs twice in `aaa`. The claim then cites that passage.
+Nothing is asserted until [`review_claims`](#evidence-reviews) accepts a claim under a
+policy, and the result gives each claim's `iri` and `recordDigest` for that call.
 
 `validFrom` and `validUntil` take an RFC 3339 instant with an offset or `unbounded`. Any
 other expression, such as a date or `last spring`, is kept as written, and the claim's
@@ -16168,7 +16181,11 @@ An equal episode is recorded once. Its idempotency key is derived from the reque
 repeated call writes nothing and answers the first receipt with `replayed: true`. The
 message, `ifHead` and `dryRun` do not take part in that key. When the dataset's
 [redaction](#memory-settings) covers every write, an episode that holds a secret fails
-with `secret-detected` before anything is stored.
+with `secret-detected` before anything is stored. The check covers every value of the call,
+and the IRIs, literals and language tags again as they are stored, after prefixes and
+escapes are resolved. An episode whose records would exceed the 24 MiB limit of a proposal
+fails with `413` and the code `too-large`. Each fact repeats its author, so a long author
+IRI counts once per fact.
 
 **`POST /{ds}/recall`** runs `recall` in its JSON format, for the memory browser of the
 UI. `format` may be left out or set to `json`. The answer is the JSON form described
@@ -16212,7 +16229,8 @@ the caller's view asserts it in a graph that `agentGraphs` does not match, and
 of the JSON format carries `status`, and the text format marks unreviewed facts with
 ` unreviewed` and every citation with `status=`. On a branch other than `main`, a fact
 that the branch asserts and `main` does not is `proposed`, and the text format marks it
-with ` proposed`. The `statuses` argument keeps only the
+with ` proposed`. A caller who may not read `main` gets no `proposed` status.
+The `statuses` argument keeps only the
 listed statuses, and `unreviewedWeight` (0 to 1, 0.7 by default) multiplies the score of
 the seeds a search finds when all their facts are unreviewed. `recency`, a half-life
 such as `90d`, `12h`, `2w` or `1y`, multiplies the score of each seed a search finds by

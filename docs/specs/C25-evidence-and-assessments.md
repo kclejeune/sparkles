@@ -446,7 +446,10 @@ implementation status. This spec's status and Outcome describe its delivery.
 its facts, with a revision, a rendition, one passage and reference per distinct quote, and
 a claim per fact. The batch goes through the propose operation unchanged, and its default
 idempotency key is a digest of the batch. `entity_timeline` reads claims and withdrawals
-only from proposal graphs whose records carry the graph's protection nonce.
+that authenticate under the settings and nonces bound to the state it reads, with the
+caller's current access. It publishes a claim's source, author, publication time and
+validity only when the source revision's receipt authenticates and is wholly visible, which
+is the availability proof of the read contract.
 
 The delivered scope includes settings, cross-dataset holds, historical
 configuration and selectors, resolution rebuilds, support-aware accepted

@@ -477,9 +477,10 @@ semantics, with XML Schema value comparisons and independent enumeration control
 ## Outcome
 
 `entity_timeline` compares each claim's validity record with an instant or an interval and
-returns the profile's verdict beside the recorded time. A claim whose source revision the
-caller cannot read has the verdict unknown, and so has a memory fact, which has no validity
-record. `ingest_episode` writes validity records from RFC 3339 instants with an offset. It
+returns the profile's verdict beside the recorded time. A claim whose source revision does
+not authenticate in the caller's view has the verdict unknown, and so has a memory fact,
+which has no validity record. `ingest_episode` writes validity records from RFC 3339
+instants with an offset. It
 keeps every other expression as the source value of an unknown boundary with the status
 `vt:Unresolved`, and it does not import dates.
 
