@@ -51,6 +51,12 @@ those on this envelope. The receipt of a write is the commit receipt of
 | `completionStatus` | yes | Whether the answer is whole, as described in section 2.3. |
 | `caps` | yes | The limits that applied, as described in section 2.4. |
 
+Every integer lies between 0 and 9007199254740991, the largest that every JSON reader holds
+exactly, and is written without a fraction or an exponent. The times in `validTime` also
+go down to -9007199254740991. Dataset and branch IDs are UUIDs in their canonical form,
+lowercase with hyphens, so that equal IDs are equal strings. Readers refuse other values,
+and the Rust type does not write them.
+
 The IDs are optional because a producer that knows only a name can still write a useful
 receipt. A server includes both, since names can be reused and commit numbers are
 meaningful only within one branch.
@@ -112,7 +118,7 @@ can give them values without changing the contract. Producers leave them out unt
 | Member | Type | Purpose |
 |---|---|---|
 | `meaningDigest` | string | The digest of the meaning reference the read was evaluated under, as `<algorithm>:<lowercase hex>`. The reference covers such inputs as the rule program and the resolved import closure. |
-| `validTime` | object | The valid time the read selected, in the shape that [temporal select](../../API.md#temporal-select) returns. It is absent when the read selected none. |
+| `validTime` | object | The valid time the read selected, in the shape that [temporal select](../../API.md#temporal-select) returns. An interval's `start_ms` is less than its `end_ms`. The member is absent when the read selected none. |
 | `invalidationToken` | string | An opaque digest of the read's footprint. Clients compare tokens for equality only. |
 | `signature` | object | `algorithm`, `keyId` and `value`. The algorithm's name also fixes the canonical form of the signed bytes, which Phase 3 defines. |
 
@@ -121,7 +127,10 @@ can give them values without changing the contract. Producers leave them out unt
 * A later release adds optional members only. A reader ignores members it does not know.
 * A change to the meaning or type of a member, or a new required member, needs a new
   `version`. A reader refuses a version it does not know.
-* Producers write absent optional members by leaving them out, never as `null`.
+* The rule for unknown members covers the nested objects, `validTime` and `signature`
+  included. The header of temporal select keeps its closed `validTime`.
+* Producers write absent optional members by leaving them out. Readers refuse `null`, an
+  array in place of an object and an object in place of an enumerated string.
 * A program that stores or verifies a receipt keeps the bytes it received, because reading
   a receipt into a typed value drops the members that the program does not know.
 
@@ -135,7 +144,7 @@ carries its receipt, and the other states carry a reason.
 | `ready` | The answer is whole and current for its scope. |
 | `stale` | The answer is whole, but its inferences are `stale` or `unknown`, or the scope follows the head and a newer commit is known. |
 | `incomplete` | The completion status is not `complete`. This takes precedence over `stale`. |
-| `unavailable` | There is no answer, or the answer belongs to another dataset, branch or commit than the page asked for. |
+| `unavailable` | There is no answer, or the answer belongs to another dataset, branch or commit than the page asked for. A page that knows the durable IDs compares them too. |
 | `unauthorized` | The server answered `401` or `403`. |
 | `unsupported` | The server answered `405`, `406` or `501`, or sent a receipt of an unknown version. |
 
@@ -152,7 +161,7 @@ access, so replaying one uses the permissions of the caller at that time.
 
 1. The Rust type, the OpenAPI schema and the web UI's reader accept and refuse the same
    fixtures in `testsuite/read-receipt/v1.json`.
-2. A round trip through the Rust type preserves every member of an accepted fixture.
+2. A round trip through the Rust type preserves every member that version 1 describes.
 3. The HTTP compatibility check passes without a new entry in `docs/api-breaks.toml`.
 4. For Phase 2, each read route's receipt agrees with its response headers and result
    metadata, under restricted grants as well as full access.
@@ -177,8 +186,10 @@ Phase 1 is built.
   `ReadCaps`, and the TypeScript client has their generated types.
 * `ui/src/lib/read-receipt.ts` holds the web UI's receipt reader, read scope and read
   states.
+* JSON Schema cannot compare two members, so the schema names the ends of an interval in
+  `x-sparkles-increasing`, which the contract tests' validator enforces.
 * The shared fixtures run against the Rust type, the schema and the web UI's reader.
 
 No server route returns a receipt and no page uses the read states yet.
-[Item 1767](../../ROADMAP-DETAILS.md#tier-5-backlog) covers both, and the values of the
+[Item 1771](../../ROADMAP-DETAILS.md#tier-5-backlog) covers both, and the values of the
 reserved members.

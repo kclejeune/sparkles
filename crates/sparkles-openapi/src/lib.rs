@@ -1260,6 +1260,14 @@ pub fn to_yaml(doc: &J) -> String {
     yaml::to_string(&sorted(doc))
 }
 
+fn canonical_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 /// Why `v` does not match `schema` (`$ref`s resolve in `doc`), if it does not.
 pub fn mismatch(doc: &J, schema: &J, v: &J, at: &str) -> Option<String> {
     let fail = |m: String| Some(format!("{at}: {m}"));
@@ -1303,6 +1311,30 @@ pub fn mismatch(doc: &J, schema: &J, v: &J, at: &str) -> Option<String> {
         && n < min
     {
         return fail(format!("{v} is below {min}"));
+    }
+    if let (Some(max), Some(n)) = (schema.get("maximum").and_then(J::as_f64), v.as_f64())
+        && n > max
+    {
+        return fail(format!("{v} is above {max}"));
+    }
+    if schema.get("format").and_then(J::as_str) == Some("uuid")
+        && v.as_str().is_some_and(|s| !canonical_uuid(s))
+    {
+        return fail(format!("{v} is not a lowercase hyphenated UUID"));
+    }
+    // JSON Schema cannot compare two members, so the document names them in order.
+    if let Some(keys) = schema
+        .get("x-sparkles-increasing")
+        .and_then(J::as_array)
+        .filter(|_| v.is_object())
+    {
+        let values: Vec<i64> = keys
+            .iter()
+            .filter_map(|k| v.get(k.as_str()?)?.as_i64())
+            .collect();
+        if !values.is_sorted_by(|a, b| a < b) {
+            return fail(format!("{keys:?} do not increase"));
+        }
     }
     for s in schema
         .get("allOf")

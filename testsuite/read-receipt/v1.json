@@ -187,6 +187,123 @@
           "end_ms": 1
         }
       }
+    },
+    {
+      "name": "largest integers",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 9007199254740991,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "stale",
+          "commitsSince": 9007199254740991
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "rows": 9007199254740991,
+          "bytes": 9007199254740991,
+          "timeMs": 9007199254740991
+        }
+      }
+    },
+    {
+      "name": "latest instant",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "at",
+          "instant_ms": 9007199254740991
+        }
+      }
+    },
+    {
+      "name": "widest interval",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": -9007199254740991,
+          "end_ms": 9007199254740991
+        }
+      }
+    },
+    {
+      "name": "members of a later release",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable",
+          "added": 1
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "added": 1
+        },
+        "added": {
+          "a": 1
+        },
+        "validTime": {
+          "kind": "at",
+          "instant_ms": 1,
+          "added": 1
+        },
+        "signature": {
+          "algorithm": "example",
+          "keyId": "k1",
+          "value": "c2ln",
+          "added": 1
+        }
+      },
+      "written": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "at",
+          "instant_ms": 1
+        },
+        "signature": {
+          "algorithm": "example",
+          "keyId": "k1",
+          "value": "c2ln"
+        }
+      }
     }
   ],
   "refused": [
@@ -473,6 +590,729 @@
           "algorithm": "example",
           "keyId": "k1"
         }
+      }
+    },
+    {
+      "name": "commit above the largest integer",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 9007199254740992,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "commitsSince above the largest integer",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "stale",
+          "commitsSince": 9007199254740992
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "rows cap above the largest integer",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "rows": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "bytes cap above the largest integer",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "bytes": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "timeMs cap above the largest integer",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "timeMs": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "instant after the latest",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "at",
+          "instant_ms": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "instant before the earliest",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "at",
+          "instant_ms": -9007199254740992
+        }
+      }
+    },
+    {
+      "name": "interval start before the earliest",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": -9007199254740992,
+          "end_ms": 0
+        }
+      }
+    },
+    {
+      "name": "interval end after the latest",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": 0,
+          "end_ms": 9007199254740992
+        }
+      }
+    },
+    {
+      "name": "empty interval",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": 5,
+          "end_ms": 5
+        }
+      }
+    },
+    {
+      "name": "reversed interval",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": {
+          "kind": "between",
+          "start_ms": 6,
+          "end_ms": 5
+        }
+      }
+    },
+    {
+      "name": "datasetId without hyphens",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "3f1c9a2e7b4d4c1e9a550c2b8e61d7aa"
+      }
+    },
+    {
+      "name": "datasetId in capitals",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "3F1C9A2E-7B4D-4C1E-9A55-0C2B8E61D7AA"
+      }
+    },
+    {
+      "name": "datasetId in braces",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "{3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa}"
+      }
+    },
+    {
+      "name": "datasetId as a URN",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "urn:uuid:3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa"
+      }
+    },
+    {
+      "name": "datasetId that is no UUID",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": "main"
+      }
+    },
+    {
+      "name": "branchId without hyphens",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": "3f1c9a2e7b4d4c1e9a550c2b8e61d7aa"
+      }
+    },
+    {
+      "name": "branchId in capitals",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": "3F1C9A2E-7B4D-4C1E-9A55-0C2B8E61D7AA"
+      }
+    },
+    {
+      "name": "branchId in braces",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": "{3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa}"
+      }
+    },
+    {
+      "name": "branchId as a URN",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": "urn:uuid:3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa"
+      }
+    },
+    {
+      "name": "branchId that is no UUID",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": "main"
+      }
+    },
+    {
+      "name": "null datasetId",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "datasetId": null
+      }
+    },
+    {
+      "name": "null branchId",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "branchId": null
+      }
+    },
+    {
+      "name": "null meaningDigest",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "meaningDigest": null
+      }
+    },
+    {
+      "name": "null validTime",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": null
+      }
+    },
+    {
+      "name": "null invalidationToken",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "invalidationToken": null
+      }
+    },
+    {
+      "name": "null signature",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "signature": null
+      }
+    },
+    {
+      "name": "null rows cap",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "rows": null
+        }
+      }
+    },
+    {
+      "name": "null bytes cap",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "bytes": null
+        }
+      }
+    },
+    {
+      "name": "null timeMs cap",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {
+          "timeMs": null
+        }
+      }
+    },
+    {
+      "name": "null commitsSince",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "rdfs",
+          "freshness": "stale",
+          "commitsSince": null
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "receipt as an array",
+      "receipt": [
+        1,
+        "uni",
+        null,
+        "main",
+        null,
+        42,
+        "asserted",
+        {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "complete",
+        {},
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "name": "caps as an array",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": []
+      }
+    },
+    {
+      "name": "full caps as an array",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "name": "reasoning as an array",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": [
+          "none",
+          "notApplicable"
+        ],
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "signature as an array",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "signature": [
+          "example",
+          "k1",
+          "c2ln"
+        ]
+      }
+    },
+    {
+      "name": "valid time as an array",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {},
+        "validTime": [
+          "at",
+          1
+        ]
+      }
+    },
+    {
+      "name": "completion status as an object",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": {
+          "complete": null
+        },
+        "caps": {}
+      }
+    },
+    {
+      "name": "freshness as an object",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": "asserted",
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": {
+            "notApplicable": null
+          }
+        },
+        "completionStatus": "complete",
+        "caps": {}
+      }
+    },
+    {
+      "name": "evidence source as an object",
+      "receipt": {
+        "version": 1,
+        "dataset": "uni",
+        "branch": "main",
+        "commit": 42,
+        "evidenceSource": {
+          "asserted": null
+        },
+        "effectiveReasoning": {
+          "profile": "none",
+          "freshness": "notApplicable"
+        },
+        "completionStatus": "complete",
+        "caps": {}
       }
     }
   ]

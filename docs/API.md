@@ -5844,6 +5844,10 @@ type ReadReceiptV1 = {
 };
 ```
 
+Integers do not exceed 9007199254740991, and times also go down to its negative. An
+interval's `start_ms` is less than its `end_ms`. IDs are lowercase hyphenated UUIDs. An
+absent member is left out and never `null`.
+
 Later releases add optional members only. A client ignores members it does not know and
 refuses a `version` it does not know. The [C35 design](specs/C35-read-receipts/SPEC.md)
 defines each value.

@@ -10,7 +10,112 @@
 
 use crate::access::contract::ValidTimeSelection;
 use crate::commit::DatasetId;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error as _, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+/// The largest integer in a receipt, 2^53 - 1, which every JSON reader holds exactly.
+/// Times go down to its negative. Writing or reading an integer outside is an error.
+pub const MAX_INTEGER: u64 = (1 << 53) - 1;
+
+/// Read the listed types from the one JSON form that the contract describes. Serde's
+/// derived code also takes a struct as an array and a unit variant as an object. With
+/// `remote = "Self"` the derived code becomes inherent functions, which these call.
+macro_rules! wire_form {
+    ($expecting:literal, $method:ident, $visit:ident, $($ty:ident)*) => {$(
+        impl Serialize for $ty {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                $ty::serialize(self, s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str($expecting)
+                    }
+                    $visit!($ty);
+                }
+                d.$method(V)
+            }
+        }
+    )*};
+}
+macro_rules! from_object {
+    ($ty:ident) => {
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$ty, A::Error> {
+            $ty::deserialize(MapAccessDeserializer::new(map))
+        }
+    };
+}
+macro_rules! from_string {
+    ($ty:ident) => {
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<$ty, E> {
+            $ty::deserialize(v.into_deserializer())
+        }
+    };
+}
+wire_form!("an object", deserialize_map, from_object, EffectiveReasoning ReadCaps ReceiptSignature ReadReceiptV1);
+wire_form!("a string", deserialize_str, from_string, EvidenceSource ReasoningFreshness CompletionStatus);
+
+/// An optional member that is present, so `null` is refused.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Integers from 0 to [`MAX_INTEGER`].
+mod count {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        if *v > MAX_INTEGER {
+            return Err(serde::ser::Error::custom(format!(
+                "{v} is above {MAX_INTEGER}, the largest integer of a read receipt"
+            )));
+        }
+        s.serialize_u64(*v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let v = u64::deserialize(d)?;
+        if v > MAX_INTEGER {
+            return Err(D::Error::custom(format!(
+                "{v} is above {MAX_INTEGER}, the largest integer of a read receipt"
+            )));
+        }
+        Ok(v)
+    }
+}
+
+/// An optional [`count`].
+mod optional_count {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(v) => count::serialize(v, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        count::deserialize(d).map(Some)
+    }
+}
+
+/// A UUID in its canonical form, lowercase with hyphens.
+fn canonical_uuid<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DatasetId>, D::Error> {
+    let text = String::deserialize(d)?;
+    DatasetId::parse_str(&text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(format!("{text:?} is not a lowercase hyphenated UUID")))
+}
 
 /// The envelope's version, which is always the number 1 in JSON. Reading any other
 /// version is an error.
@@ -46,7 +151,7 @@ impl TryFrom<u64> for ReadReceiptVersion {
 /// The facts an answer was computed from. The set is open: a reader keeps a value it does
 /// not know as [`EvidenceSource::Other`] and shows it as given.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 #[non_exhaustive]
 pub enum EvidenceSource {
     /// stored statements only, without the inferred graph
@@ -69,7 +174,7 @@ pub enum EvidenceSource {
 
 /// Whether the inferences an answer used were current at its commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub enum ReasoningFreshness {
     Fresh,
     /// a commit since the materialization changed an input
@@ -82,14 +187,18 @@ pub enum ReasoningFreshness {
 
 /// The reasoning in effect for a read, after the server resolved defaults and `auto`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 #[non_exhaustive]
 pub struct EffectiveReasoning {
     /// the resolved profile, such as `rdfs` or `owl-rl`, or `none`
     pub profile: String,
     pub freshness: ReasoningFreshness,
     /// the commits since the materialization, when stale and countable
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
     pub commits_since: Option<u64>,
 }
 
@@ -113,7 +222,7 @@ impl EffectiveReasoning {
 /// Whether an answer is whole. When several reasons apply, a producer reports the first of
 /// `timedOut`, `partial` and `truncated`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub enum CompletionStatus {
     /// everything the request asked for
     Complete,
@@ -129,23 +238,36 @@ pub enum CompletionStatus {
 /// the request's. An absent member means that no limit applied, and zero is a limit of
 /// zero. A `LIMIT` in the query text is part of the question and not a cap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 #[non_exhaustive]
 pub struct ReadCaps {
     /// result rows, triples or items
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
     pub rows: Option<u64>,
     /// bytes of the serialized result
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
     pub bytes: Option<u64>,
     /// the deadline in milliseconds
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
     pub time_ms: Option<u64>,
 }
 
 /// A signature over a receipt. Reserved: version 1 defines the members and no algorithm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
+#[non_exhaustive]
 pub struct ReceiptSignature {
     /// names the signature scheme and the canonical form of the signed bytes
     pub algorithm: String,
@@ -153,23 +275,46 @@ pub struct ReceiptSignature {
     pub value: String,
 }
 
+impl ReceiptSignature {
+    pub fn new(
+        algorithm: impl Into<String>,
+        key_id: impl Into<String>,
+        value: impl Into<String>,
+    ) -> ReceiptSignature {
+        ReceiptSignature {
+            algorithm: algorithm.into(),
+            key_id: key_id.into(),
+            value: value.into(),
+        }
+    }
+}
+
 /// What a read answered from (spec C35 §2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 #[non_exhaustive]
 pub struct ReadReceiptV1 {
     pub version: ReadReceiptVersion,
     /// the dataset's name at the time of the read, without a branch
     pub dataset: String,
     /// the durable id, which a rename keeps
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "canonical_uuid"
+    )]
     pub dataset_id: Option<DatasetId>,
     /// the branch's name, `main` included
     pub branch: String,
     /// the branch's durable id, which on `main` is the dataset's
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "canonical_uuid"
+    )]
     pub branch_id: Option<DatasetId>,
     /// the sequence number of the commit the read resolved to, never a selector
+    #[serde(with = "count")]
     pub commit: u64,
     pub evidence_source: EvidenceSource,
     pub effective_reasoning: EffectiveReasoning,
@@ -177,21 +322,29 @@ pub struct ReadReceiptV1 {
     pub caps: ReadCaps,
     /// Reserved: the digest of the meaning reference the read was evaluated under, as
     /// `<algorithm>:<lowercase hex>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub meaning_digest: Option<String>,
     /// Reserved: the valid time the read selected. Leave it `None` rather than
     /// [`ValidTimeSelection::Any`], which the wire contract does not have.
-    #[serde(
-        default,
-        skip_serializing_if = "no_valid_time",
-        deserialize_with = "valid_time"
-    )]
+    #[serde(default, skip_serializing_if = "no_valid_time", with = "valid_time")]
     pub valid_time: Option<ValidTimeSelection>,
     /// Reserved: an opaque digest of the read's footprint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub invalidation_token: Option<String>,
     /// Reserved: a signature over the receipt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub signature: Option<ReceiptSignature>,
 }
 
@@ -199,16 +352,50 @@ fn no_valid_time(v: &Option<ValidTimeSelection>) -> bool {
     matches!(v, None | Some(ValidTimeSelection::Any))
 }
 
-fn valid_time<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<ValidTimeSelection>, D::Error> {
-    let v = Option::<ValidTimeSelection>::deserialize(d)?;
-    match v {
-        Some(ValidTimeSelection::Any) => Err(serde::de::Error::custom(
-            "a read receipt leaves validTime out when no valid time was selected",
-        )),
-        Some(s) => s.validate().map_err(serde::de::Error::custom).map(|()| v),
-        None => Ok(None),
+/// The selection as the wire contract has it: an instant or a nonempty interval, with
+/// every time in the integer range.
+fn check_valid_time(v: &ValidTimeSelection) -> Result<(), String> {
+    let in_range = |ms: &i64| ms.unsigned_abs() <= MAX_INTEGER;
+    let times = match v {
+        ValidTimeSelection::Any => return Err("validTime names no selection".into()),
+        ValidTimeSelection::At { instant_ms } => [*instant_ms; 2],
+        ValidTimeSelection::Between { start_ms, end_ms } => [*start_ms, *end_ms],
+    };
+    if !times.iter().all(in_range) {
+        return Err(format!("a time in validTime is beyond {MAX_INTEGER} ms"));
+    }
+    v.validate().map_err(|e| e.to_string())
+}
+
+mod valid_time {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        v: &Option<ValidTimeSelection>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if let Some(v) = v {
+            check_valid_time(v).map_err(serde::ser::Error::custom)?;
+        }
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<ValidTimeSelection>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ValidTimeSelection;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                ValidTimeSelection::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        let v = d.deserialize_map(V)?;
+        check_valid_time(&v).map_err(D::Error::custom)?;
+        Ok(Some(v))
     }
 }
 
@@ -323,18 +510,69 @@ mod tests {
         }
     }
 
+    /// The fixtures of spec C35, which the OpenAPI schema and the web UI's reader also run.
     #[test]
-    fn valid_time_is_a_selection_or_absent() {
-        let mut r: ReadReceiptV1 = serde_json::from_value(minimal()).unwrap();
-        r.valid_time = Some(ValidTimeSelection::Any);
-        assert_eq!(serde_json::to_value(&r).unwrap(), minimal());
-        for bad in [
-            json!({ "kind": "any" }),
-            json!({ "kind": "between", "start_ms": 5, "end_ms": 5 }),
+    fn the_shared_fixtures_agree() {
+        let fixtures: J =
+            serde_json::from_str(include_str!("../../../testsuite/read-receipt/v1.json")).unwrap();
+        for c in fixtures["accepted"].as_array().unwrap() {
+            let (name, j) = (&c["name"], &c["receipt"]);
+            // members of a later release are read and dropped
+            let written = c.get("written").unwrap_or(j);
+            for r in [
+                serde_json::from_value::<ReadReceiptV1>(j.clone()),
+                serde_json::from_str(&j.to_string()),
+            ] {
+                let r = r.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(&serde_json::to_value(&r).unwrap(), written, "{name}");
+            }
+        }
+        for c in fixtures["refused"].as_array().unwrap() {
+            let (name, j) = (&c["name"], &c["receipt"]);
+            assert!(
+                serde_json::from_value::<ReadReceiptV1>(j.clone()).is_err(),
+                "{name}"
+            );
+            assert!(
+                serde_json::from_str::<ReadReceiptV1>(&j.to_string()).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_outside_the_contract_are_not_written() {
+        let r: ReadReceiptV1 = serde_json::from_value(minimal()).unwrap();
+        let mut any = r.clone();
+        any.valid_time = Some(ValidTimeSelection::Any);
+        assert_eq!(serde_json::to_value(&any).unwrap(), minimal());
+
+        let max = MAX_INTEGER as i64;
+        let edits: [fn(&mut ReadReceiptV1); 4] = [
+            |r| r.commit = MAX_INTEGER + 1,
+            |r| r.caps.bytes = Some(MAX_INTEGER + 1),
+            |r| r.effective_reasoning.commits_since = Some(MAX_INTEGER + 1),
+            |r| {
+                r.valid_time = Some(ValidTimeSelection::Between {
+                    start_ms: 5,
+                    end_ms: 5,
+                });
+            },
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut r = r.clone();
+            edit(&mut r);
+            assert!(serde_json::to_value(&r).is_err(), "{i}");
+        }
+        for (instant_ms, ok) in [
+            (max, true),
+            (-max, true),
+            (max + 1, false),
+            (i64::MIN, false),
         ] {
-            let mut j = minimal();
-            j["validTime"] = bad.clone();
-            assert!(serde_json::from_value::<ReadReceiptV1>(j).is_err(), "{bad}");
+            let mut r = r.clone();
+            r.valid_time = Some(ValidTimeSelection::At { instant_ms });
+            assert_eq!(serde_json::to_value(&r).is_ok(), ok, "{instant_ms}");
         }
     }
 }

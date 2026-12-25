@@ -126,12 +126,13 @@ let
       ../crates/sparkles-core/tests
       ../testsuite/trix
       ../testsuite/evidence
+      ../testsuite/read-receipt
     ];
     extraCopyScript = real: ''
       rm -rf "$out/crates/sparkles-core/tests"
       cp -r --no-preserve=mode "${real}/crates/sparkles-core/tests" "$out/crates/sparkles-core/tests"
       mkdir -p "$out/testsuite"
-      cp -r --no-preserve=mode "${real}/testsuite/trix" "${real}/testsuite/evidence" "$out/testsuite/"
+      cp -r --no-preserve=mode "${real}/testsuite/trix" "${real}/testsuite/evidence" "${real}/testsuite/read-receipt" "$out/testsuite/"
     '';
   };
 

@@ -93,6 +93,15 @@ describe('answeredRead', () => {
     expect(state(receipt(), 'uni', 41)).toBe('unavailable');
     expect(state(receipt({ branch: 'dev' }), 'uni@dev')).toBe('ready');
   });
+
+  it.each(['datasetId', 'branchId'] as const)('refuses a contradictory %s', (key) => {
+    const [a, b] = ['3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa', '8a0f2d14-51c6-4c0b-8f0e-2f6f0f9b7c31'];
+    const scope = readScope('uni', null, { [key]: a });
+    expect(answeredRead(receipt({ [key]: a }), scope).state).toBe('ready');
+    expect(answeredRead(receipt({ [key]: b }), scope).state).toBe('unavailable');
+    expect(answeredRead(receipt(), scope).state).toBe('ready');
+    expect(answeredRead(receipt({ [key]: b }), readScope('uni')).state).toBe('ready');
+  });
 });
 
 describe('failedRead', () => {
@@ -109,6 +118,14 @@ describe('failedRead', () => {
     [507, 'unavailable'],
   ])('maps %i to %s', (status, state) => {
     expect(failedRead(new ApiError(status, 'why'))).toEqual({ state, reason: 'why' });
+  });
+
+  it('has no outcome for a cancelled read', () => {
+    expect(failedRead(new DOMException('Aborted', 'AbortError'))).toBeNull();
+    const reason = AbortSignal.abort().reason;
+    expect(failedRead(reason)).toBeNull();
+    // a deadline is a failure and not a cancellation
+    expect(failedRead(new DOMException('Too slow', 'TimeoutError'))?.state).toBe('unavailable');
   });
 
   it('is unavailable when the server could not be reached', () => {

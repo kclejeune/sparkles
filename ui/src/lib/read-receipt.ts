@@ -52,8 +52,10 @@ export type ReadReceiptV1 = {
   signature?: ReceiptSignature;
 };
 
+/** Durable ids that a page expects, which tell a reused name from the original. */
+export type ScopeIds = { datasetId?: string; branchId?: string };
 /** What a page asked to read. A null commit follows the branch's head. */
-export type ReadScope = { dataset: string; branch: string; commit: number | null };
+export type ReadScope = ScopeIds & { dataset: string; branch: string; commit: number | null };
 
 /**
  * The state of a read as every page names it.
@@ -89,7 +91,8 @@ export class ReceiptVersionError extends Error {
 }
 
 type Json = Record<string, unknown>;
-const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+/** The canonical form, so equal ids are equal strings. */
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const isObject = (v: unknown): v is Json =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const isString = (v: unknown): v is string => typeof v === 'string';
@@ -146,15 +149,26 @@ export function parseReadReceipt(value: unknown): ReadReceiptV1 {
 }
 
 /** The scope of an API target, which is `dataset` or `dataset@branch`. */
-export function readScope(target: string, commit: number | null = null): ReadScope {
+export function readScope(
+  target: string,
+  commit: number | null = null,
+  ids: ScopeIds = {},
+): ReadScope {
   const { name, branch } = splitTarget(target);
-  return { dataset: name, branch, commit };
+  return { ...ids, dataset: name, branch, commit };
 }
 
-/** Whether `receipt` answers `scope`, so that a late answer cannot pass for another scope's. */
+const sameId = (a?: string, b?: string) => a === undefined || b === undefined || a === b;
+
+/**
+ * Whether `receipt` answers `scope`, so that a late answer cannot pass for another scope's.
+ * An id counts only when both sides have it, since a receipt may leave its ids out.
+ */
 export const answersScope = (receipt: ReadReceiptV1, scope: ReadScope): boolean =>
   receipt.dataset === scope.dataset &&
   receipt.branch === scope.branch &&
+  sameId(receipt.datasetId, scope.datasetId) &&
+  sameId(receipt.branchId, scope.branchId) &&
   (scope.commit === null || receipt.commit === scope.commit);
 
 /**
@@ -197,8 +211,9 @@ export function answeredRead(
   return { state: answeredState(receipt, scope, head), receipt };
 }
 
-/** The outcome of a read that failed with `e`. A cancelled read has no outcome. */
-export function failedRead(e: unknown): ReadOutcome {
+/** The outcome of a read that failed with `e`, or null for a cancelled read, which has none. */
+export function failedRead(e: unknown): ReadOutcome | null {
+  if (e instanceof Error && e.name === 'AbortError') return null;
   const status = e instanceof ApiError ? e.status : 0;
   const state =
     status === 401 || status === 403

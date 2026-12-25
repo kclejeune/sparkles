@@ -9974,6 +9974,7 @@
         "properties": {
           "commitsSince": {
             "description": "The commits since the materialization, when it is stale and they can be counted.",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
@@ -27298,16 +27299,19 @@
         "properties": {
           "bytes": {
             "description": "Bytes of the serialized result.",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
           "rows": {
             "description": "Result rows, triples or items.",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
           "timeMs": {
             "description": "The deadline in milliseconds.",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           }
@@ -27315,7 +27319,7 @@
         "type": "object"
       },
       "ReadReceiptV1": {
-        "description": "What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know.",
+        "description": "What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#read-receipts"
         },
@@ -27327,6 +27331,7 @@
           "branchId": {
             "description": "The branch's durable id, which on `main` is the dataset's.",
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "type": "string"
           },
           "caps": {
@@ -27334,6 +27339,7 @@
           },
           "commit": {
             "description": "The sequence number of the commit the read resolved to.",
+            "maximum": 9007199254740991,
             "minimum": 0,
             "type": "integer"
           },
@@ -27354,6 +27360,7 @@
           "datasetId": {
             "description": "The dataset's durable id, which a rename keeps.",
             "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "type": "string"
           },
           "effectiveReasoning": {
@@ -27404,9 +27411,10 @@
             "description": "Reserved. The valid time the read selected, in Unix milliseconds. Absent when it selected none.",
             "oneOf": [
               {
-                "additionalProperties": false,
                 "properties": {
                   "instant_ms": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
                     "type": "integer"
                   },
                   "kind": {
@@ -27421,9 +27429,11 @@
                 "type": "object"
               },
               {
-                "additionalProperties": false,
+                "description": "The half-open interval from `start_ms` to `end_ms`. `start_ms` is less than `end_ms`.",
                 "properties": {
                   "end_ms": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
                     "type": "integer"
                   },
                   "kind": {
@@ -27431,6 +27441,8 @@
                     "type": "string"
                   },
                   "start_ms": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
                     "type": "integer"
                   }
                 },
@@ -27439,7 +27451,11 @@
                   "start_ms",
                   "end_ms"
                 ],
-                "type": "object"
+                "type": "object",
+                "x-sparkles-increasing": [
+                  "start_ms",
+                  "end_ms"
+                ]
               }
             ]
           },

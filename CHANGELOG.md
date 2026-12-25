@@ -138,7 +138,7 @@
 - **Read receipt envelope version 1 (C35 Phase 1).** Added `sparkles::read_receipt`, the
   OpenAPI schemas `ReadReceiptV1`, `EffectiveReasoning` and `ReadCaps` with their
   TypeScript client types, and the web UI's shared receipt reader and read states. No
-  route returns a receipt yet (item 1767).
+  route returns a receipt yet (item 1771).
 
 ### Storage formats, Core Horn, Windows and workspace hygiene
 

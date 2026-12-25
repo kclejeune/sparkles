@@ -13121,7 +13121,7 @@ export interface components {
             /** @description The deadline in milliseconds. */
             timeMs?: number;
         };
-        /** @description What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. */
+        /** @description What a read answered from. No operation returns it yet. Later releases add optional members only, so a reader ignores members it does not know and refuses a `version` it does not know. An absent member is left out and never null. */
         ReadReceiptV1: {
             /** @description The branch's name, `main` included. */
             branch: string;
