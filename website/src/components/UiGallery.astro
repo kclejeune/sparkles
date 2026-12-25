@@ -89,14 +89,46 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     return clone.textContent?.trim() ?? "";
   }
 
-  function extractStandaloneImage(el: Element): HTMLImageElement | null {
+  interface StandaloneMedia {
+    mediaSource: HTMLElement;
+    imgs: HTMLImageElement[];
+    alt: string;
+  }
+
+  function isDarkMode(): boolean {
+    return document.documentElement.getAttribute("data-mode") === "dark";
+  }
+
+  function activeImage(root: ParentNode): HTMLImageElement | null {
+    return (
+      root.querySelector<HTMLImageElement>(isDarkMode() ? "img.sp-shot-dark" : "img.sp-shot-light") ??
+      root.querySelector<HTMLImageElement>("img")
+    );
+  }
+
+  function imageAlt(root: ParentNode): string {
+    for (const img of root.querySelectorAll<HTMLImageElement>("img")) {
+      const alt = img.alt.trim();
+      if (alt) return alt;
+    }
+    return "";
+  }
+
+  function extractStandaloneImage(el: Element): StandaloneMedia | null {
     if (el.tagName !== "P") return null;
-    const img = el.querySelector<HTMLImageElement>("img");
-    if (!img) return null;
+    const themed = el.querySelector<HTMLElement>(".sp-themed-shot");
+    const firstImg = el.querySelector<HTMLImageElement>("img");
+    if (!firstImg) return null;
     const clone = el.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll("img, picture, button[data-nb-zoom-trigger]").forEach((node) => node.remove());
+    clone.querySelectorAll("img, picture, .sp-themed-shot, button[data-nb-zoom-trigger]").forEach((node) => node.remove());
     if ((clone.textContent ?? "").trim().length > 0) return null;
-    return img;
+    const mediaSource =
+      themed ?? (firstImg.parentElement instanceof HTMLPictureElement ? firstImg.parentElement : firstImg);
+    const imgs =
+      mediaSource instanceof HTMLImageElement
+        ? [mediaSource]
+        : [...mediaSource.querySelectorAll<HTMLImageElement>("img")];
+    return { mediaSource, imgs, alt: imageAlt(mediaSource) };
   }
 
   mount("[data-ui-gallery]", (filterBar) => {
@@ -162,8 +194,8 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 
         if (!currentSectionEl || !currentSectionRecord) continue;
 
-        const img = extractStandaloneImage(child);
-        if (img) {
+        const standalone = extractStandaloneImage(child);
+        if (standalone) {
           if (!currentGrid) {
             currentGrid = document.createElement("div");
             currentGrid.className = "ui-gallery-grid";
@@ -171,13 +203,14 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
             currentSectionEl.append(currentGrid);
           }
 
-          const mediaSource = img.parentElement instanceof HTMLPictureElement ? img.parentElement : img;
-          img.setAttribute("data-nb-zoom", "off");
-          img.classList.add("ui-gallery-thumb");
-          img.loading = "lazy";
-          img.decoding = "async";
+          const { mediaSource, imgs, alt } = standalone;
+          for (const img of imgs) {
+            img.setAttribute("data-nb-zoom", "off");
+            img.classList.add("ui-gallery-thumb");
+            img.loading = "lazy";
+            img.decoding = "async";
+          }
 
-          const alt = img.alt.trim();
           const button = document.createElement("button");
           button.type = "button";
           button.className = "ui-gallery-card";
@@ -196,11 +229,12 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
           currentGrid.append(button);
           child.remove();
 
+          const current = activeImage(button) ?? imgs[0];
           currentSectionRecord.count += 1;
           items.push({
             sectionId: currentSectionId,
             sectionTitle: currentSectionTitle,
-            src: img.currentSrc || img.src,
+            src: current?.currentSrc || current?.src || "",
             alt,
             button,
           });
@@ -219,13 +253,13 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
         const buttons = [...sec.querySelectorAll<HTMLButtonElement>("button.ui-gallery-card")];
         sections.push({ id, title, element: sec, count: buttons.length });
         for (const button of buttons) {
-          const img = button.querySelector<HTMLImageElement>("img");
+          const img = activeImage(button);
           if (!img) continue;
           items.push({
             sectionId: id,
             sectionTitle: title,
             src: img.currentSrc || img.src,
-            alt: img.alt.trim(),
+            alt: imageAlt(button),
             button,
           });
         }
@@ -303,7 +337,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     const renderLightbox = () => {
       const item = filteredItems[currentIndex];
       if (!item) return;
-      const img = item.button.querySelector<HTMLImageElement>("img");
+      const img = activeImage(item.button);
       imgEl.src = img?.currentSrc || img?.src || item.src;
       imgEl.alt = item.alt;
       sectionEl.textContent = item.sectionTitle;
@@ -313,6 +347,14 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
       prevBtn.disabled = !canStep;
       nextBtn.disabled = !canStep;
     };
+
+    const themeObserver = new MutationObserver(() => {
+      if (dialog.open) renderLightbox();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-mode"],
+    });
 
     const step = (delta: number) => {
       if (filteredItems.length <= 1) return;
@@ -377,6 +419,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     );
 
     return () => {
+      themeObserver.disconnect();
       controller.abort();
       if (dialog.open) {
         dialog.close();
@@ -507,6 +550,12 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
     background: var(--nb-muted);
     border-bottom: 1px solid var(--nb-border);
     overflow: hidden;
+  }
+
+  .ui-gallery-frame .sp-themed-shot {
+    display: block;
+    width: 100%;
+    height: 100%;
   }
 
   .ui-gallery-thumb {

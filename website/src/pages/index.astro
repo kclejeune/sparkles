@@ -20,15 +20,24 @@ import { withBase } from "@cloudflare/nimbus-docs/runtime";
 import BenchmarkChart from "../components/BenchmarkChart.astro";
 import { getBenchmarkCharts, type BenchmarkChart as ChartData } from "../lib/benchmark-charts";
 import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
+import ontologyEditorLightImg from "../../../docs/images/light/ontology-editor.png";
 import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
+import ontologyDlQueryLightImg from "../../../docs/images/light/ontology-dl-query.png";
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
+import thesaurusEditorLightImg from "../../../docs/images/light/thesaurus-editor.png";
 import browseTermImg from "../../../docs/images/browse-term.png";
 import ontologyPreviewImg from "../../../docs/images/ontology-preview.png";
+import ontologyPreviewLightImg from "../../../docs/images/light/ontology-preview.png";
 import shapeEditorImg from "../../../docs/images/shape-editor.png";
+import shapeEditorLightImg from "../../../docs/images/light/shape-editor.png";
 import formsBranchImg from "../../../docs/images/forms-branch.png";
+import formsBranchLightImg from "../../../docs/images/light/forms-branch.png";
 import askAnswerImg from "../../../docs/images/ask-answer.png";
+import askAnswerLightImg from "../../../docs/images/light/ask-answer.png";
 import patternImg from "../../../docs/images/pattern.png";
+import patternLightImg from "../../../docs/images/light/pattern.png";
 import timeSliderGraphImg from "../../../docs/images/time-slider-graph.png";
+import timeSliderGraphLightImg from "../../../docs/images/light/time-slider-graph.png";
 
 export const prerender = true;
 
@@ -135,6 +144,7 @@ const reasoningHighlights = [
 
 interface ShowcaseShot {
   readonly image: ImageMetadata;
+  readonly lightImage?: ImageMetadata;
   readonly alt: string;
   readonly caption: string;
   readonly fit?: "cover" | "contain";
@@ -167,12 +177,14 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     shots: [
       {
         image: ontologyEditorImg,
+        lightImage: ontologyEditorLightImg,
         alt: "The Sparkles ontology editor showing the class tree of a university ontology beside the Manchester-syntax frame for Professor",
         caption:
           "Class, property, and individual trees paired with Manchester-syntax frames, multilingual labels, and usage tabs.",
       },
       {
         image: ontologyDlQueryImg,
+        lightImage: ontologyDlQueryLightImg,
         alt: "The DL Query tab evaluating Person and (teaches some Course) with the OWL 2 EL classifier beside the Professor frame",
         caption:
           "Live DL Query evaluates Manchester class expressions against the kept OWL 2 taxonomy and reports the reasoning tier.",
@@ -192,6 +204,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     shots: [
       {
         image: thesaurusEditorImg,
+        lightImage: thesaurusEditorLightImg,
         alt: "The Sparkles thesaurus editor showing a polyhierarchical animals concept tree beside multilingual and SKOS-XL labels for Whales",
         caption:
           "Polyhierarchical SKOS concept tree with multi-parent badges beside multilingual and SKOS-XL label controls.",
@@ -217,6 +230,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     shots: [
       {
         image: shapeEditorImg,
+        lightImage: shapeEditorLightImg,
         alt: "The visual SHACL shape editor showing a Person node shape tree beside an Employer property shape with a sequence path",
         caption:
           "Visual SHACL shape tree and editor covering targets, sequence paths, constraints, sample checks, and Turtle export.",
@@ -224,6 +238,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       },
       {
         image: formsBranchImg,
+        lightImage: formsBranchLightImg,
         alt: "A SHACL-generated editing form on a session branch highlighting an inline minimum-age validation error before saving",
         caption:
           "Shape-driven editing form checking constraints inline and saving commits to a session branch for review and merge.",
@@ -245,12 +260,14 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     shots: [
       {
         image: askAnswerImg,
+        lightImage: askAnswerLightImg,
         alt: "The Ask workspace answering a question about the payments team with a checked SPARQL query, commit-pinned rows, inline citations, and quoted agent memory sources",
         caption:
           "Grounded Ask runs a checked SPARQL query, cites commit-pinned rows, and links supporting agent memory entries.",
       },
       {
         image: patternImg,
+        lightImage: patternLightImg,
         alt: "The Sparkles query workspace pairing a SPARQL SELECT query with its live visual pattern graph, phase timing bar, and result table",
         caption:
           "Live visual pattern builder paired with SPARQL syntax, query phase timings, and tabular results.",
@@ -274,12 +291,14 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     shots: [
       {
         image: ontologyPreviewImg,
+        lightImage: ontologyPreviewLightImg,
         alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
         caption:
           "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
       },
       {
         image: timeSliderGraphImg,
+        lightImage: timeSliderGraphLightImg,
         alt: "The Explore graph with the time slider comparing commit 2 to commit 4, highlighting added and removed team membership edges",
         caption:
           "Time-slider comparison replays graph state across retained commits and highlights edge changes inline.",
@@ -578,25 +597,55 @@ const conformance = [
                         <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
                           <button
                             type="button"
-                            class="sp-shot-trigger group relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b] p-0 text-left"
+                            class="sp-shot-trigger group relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-muted p-0 text-left"
                             data-sp-lightbox-trigger
                             data-sp-lightbox-group={tab.label}
                             data-sp-lightbox-caption={shot.caption}
                             aria-haspopup="dialog"
                             aria-label={`View full-size screenshot: ${shot.alt}`}
                           >
-                            <Image
-                              src={shot.image}
-                              alt={shot.alt}
-                              width={1200}
-                              quality={85}
-                              loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
-                              data-nb-zoom="off"
-                              class:list={[
-                                "sp-shot-img block h-full w-full",
-                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
-                              ]}
-                            />
+                            {shot.lightImage ? (
+                              <span class="sp-themed-shot block h-full w-full">
+                                <Image
+                                  src={shot.lightImage}
+                                  alt=""
+                                  aria-hidden="true"
+                                  width={1200}
+                                  quality={85}
+                                  loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
+                                  data-nb-zoom="off"
+                                  class:list={[
+                                    "sp-shot-img sp-shot-light block h-full w-full",
+                                    shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                                  ]}
+                                />
+                                <Image
+                                  src={shot.image}
+                                  alt={shot.alt}
+                                  width={1200}
+                                  quality={85}
+                                  loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
+                                  data-nb-zoom="off"
+                                  class:list={[
+                                    "sp-shot-img sp-shot-dark block h-full w-full",
+                                    shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                                  ]}
+                                />
+                              </span>
+                            ) : (
+                              <Image
+                                src={shot.image}
+                                alt={shot.alt}
+                                width={1200}
+                                quality={85}
+                                loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
+                                data-nb-zoom="off"
+                                class:list={[
+                                  "sp-shot-img block h-full w-full",
+                                  shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                                ]}
+                              />
+                            )}
                             <span class="sp-shot-zoom-badge" aria-hidden="true">
                               <Icon name="ph:arrows-out-simple" class="size-3.5" />
                             </span>
@@ -846,19 +895,44 @@ const conformance = [
     let currentIndex = 0;
     let opener: HTMLButtonElement | null = null;
 
+    const activeImage = (root: ParentNode): HTMLImageElement | null => {
+      const isDark = document.documentElement.getAttribute("data-mode") === "dark";
+      return (
+        root.querySelector<HTMLImageElement>(isDark ? "img.sp-shot-dark" : "img.sp-shot-light") ??
+        root.querySelector<HTMLImageElement>("img")
+      );
+    };
+
+    const imageAlt = (root: ParentNode): string => {
+      for (const img of root.querySelectorAll<HTMLImageElement>("img")) {
+        const alt = img.alt.trim();
+        if (alt) return alt;
+      }
+      return "";
+    };
+
     const render = () => {
       const item = items[currentIndex];
       if (!item) return;
-      const img = item.button.querySelector<HTMLImageElement>("img");
+      const img = activeImage(item.button);
+      const alt = imageAlt(item.button);
       imgEl.src = img?.currentSrc || img?.src || "";
-      imgEl.alt = img?.alt ?? "";
+      imgEl.alt = alt;
       sectionEl.textContent = item.group;
       counterEl.textContent = `${currentIndex + 1} / ${items.length}`;
-      captionEl.textContent = item.caption || img?.alt || "";
+      captionEl.textContent = item.caption || alt;
       const canStep = items.length > 1;
       prevBtn.disabled = !canStep;
       nextBtn.disabled = !canStep;
     };
+
+    const themeObserver = new MutationObserver(() => {
+      if (dialog.open) render();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-mode"],
+    });
 
     const step = (delta: number) => {
       if (items.length <= 1) return;
@@ -920,6 +994,7 @@ const conformance = [
     );
 
     return () => {
+      themeObserver.disconnect();
       controller.abort();
       if (dialog.open) {
         dialog.close();

@@ -47,3 +47,25 @@ test("docs/visualization/ui-tour.md embeds every screenshot in docs/images/", ()
     assert.ok(match[1]!.trim().length > 0, `screenshot ${match[2]} should have non-empty alt text`);
   }
 });
+
+test("every light screenshot in docs/images/light/ pairs with a primary PNG in docs/images/", () => {
+  const imagesDir = path.join(DOCS_DIR, "images");
+  const lightDir = path.join(imagesDir, "light");
+  assert.ok(fs.existsSync(lightDir), "docs/images/light/ should exist");
+
+  const primarySet = new Set(
+    fs.readdirSync(imagesDir).filter((name) => name.endsWith(".png")),
+  );
+  const lightImages = fs
+    .readdirSync(lightDir)
+    .filter((name) => name.endsWith(".png"))
+    .sort();
+  assert.ok(lightImages.length > 0, "docs/images/light/ should contain paired light PNGs");
+
+  const orphans = lightImages.filter((name) => !primarySet.has(name));
+  assert.deepEqual(
+    orphans,
+    [],
+    "every light PNG in docs/images/light/ must have a matching dark PNG in docs/images/",
+  );
+});
