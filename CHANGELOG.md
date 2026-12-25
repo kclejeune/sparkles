@@ -67,6 +67,10 @@
 
 ### Wave F
 
+- **Consequence drawer.** Added one drawer over merge and editor write previews with the
+  exact facts, gained and lost inferences with their proofs, shape-result changes, and
+  removed supports. Stale, capped, failed and unsupported previews say so instead of
+  showing an empty result.
 - **Bindings and MCP parity (`F1`, `F7` Part 2).** Added view and live-query controls
   across MCP, Python, Node.js and JVM, Python and Node.js kept-classification selectors,
   Python mapping cancellation and timeouts, durable job read/submit/cancel and gate

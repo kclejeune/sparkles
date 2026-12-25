@@ -25,9 +25,13 @@
     type Op,
     type OpAnswer,
     type Selection,
+    type WriteOpts,
   } from '$lib/ontology';
+  import { app } from '$lib/app.svelte';
+  import { auth } from '$lib/auth.svelte';
   import type { WritePreview } from '$lib/validation-overlay';
   import DiffLines from './DiffLines.svelte';
+  import EditConsequences from './EditConsequences.svelte';
   import Modal from './Modal.svelte';
 
   let {
@@ -89,9 +93,9 @@
   let tag: string | null = null;
   let at: number | null = null;
   let sourceId: string | undefined;
-  let ranCoedit: CoeditMergeTarget | null = null;
+  let ranCoedit = $state.raw<CoeditMergeTarget | null>(null);
   /** The target and graphs the dry run ran on, which the commit writes to. */
-  let ranTarget = '';
+  let ranTarget = $state('');
   let ranSel: Selection = { graph: null, imports: true };
   /** A refusal because another commit landed: `412`, or a revert's `409` `head-moved`. */
   const isStale = (e: unknown) =>
@@ -127,6 +131,39 @@
 
   $effect(() => () => dryCtl?.abort());
 
+  /** The control that opened the consequence drawer, while it is open. */
+  let consequences = $state<{ opener: HTMLElement } | null>(null);
+  $effect(() => {
+    if (!open) consequences = null;
+  });
+
+  /** The dry run of `o` on the state the editor shows, with more to list or analyse. */
+  function dryRun(o: Op, extra: WriteOpts) {
+    const mergeOpts = writeCoeditOpts(ranCoedit, o.kind);
+    return runOp(ranTarget, ranSel, o, {
+      dryRun: true,
+      etag: tag,
+      head: mergeOpts.head ?? at,
+      sourceId,
+      ...(mergeOpts.merge ? { merge: true, entity: mergeOpts.entity } : {}),
+      ...extra,
+    });
+  }
+
+  async function analyse(extra: WriteOpts): Promise<WritePreview> {
+    if (!op) throw new Error('The edit is no longer open.');
+    const r = await dryRun(op, extra);
+    if (!isPreview(r)) throw new Error('The server answered a dry run without its preview.');
+    return r;
+  }
+
+  /** Only a co-edited change can be previewed on a newer head. Others name the one shown. */
+  function refresh() {
+    if (ranCoedit && op) return void dry(op);
+    open = false;
+    onstale();
+  }
+
   async function dry(o: Op) {
     dryCtl?.abort();
     const ctl = new AbortController();
@@ -137,15 +174,7 @@
     coeditConflict = null;
     busy = true;
     try {
-      const mergeOpts = writeCoeditOpts(ranCoedit, o.kind);
-      const r = await runOp(ranTarget, ranSel, o, {
-        dryRun: true,
-        etag: tag,
-        head: mergeOpts.head ?? at,
-        sourceId,
-        ...(mergeOpts.merge ? { merge: true, entity: mergeOpts.entity } : {}),
-        signal: ctl.signal,
-      });
+      const r = await dryRun(o, { signal: ctl.signal });
       if (ran !== o || ctl.signal.aborted) return;
       if (isPreview(r)) preview = r;
       else error = 'The server answered a dry run without its preview.';
@@ -303,6 +332,12 @@
           {fmtCount(preview.commit.inserted, 'triple')} added, {fmtInt(preview.commit.deleted)} removed.
         {/if}
       </p>
+      <button
+        type="button"
+        class="btn sm consequences"
+        aria-haspopup="dialog"
+        onclick={(e) => (consequences = { opener: e.currentTarget })}>Review consequences</button
+      >
       {#if stale}
         <p class="warn-text">Reload the editor to see the new state, then make the edit again.</p>
       {/if}
@@ -339,6 +374,22 @@
       </label>
     {/if}
   </div>
+  <!-- outside the live region, which would announce the whole drawer -->
+  {#if consequences && op}
+    <EditConsequences
+      ds={ranTarget}
+      subject={title}
+      {preview}
+      {busy}
+      run={analyse}
+      canWrite={!disabled && auth.can(splitTarget(ranTarget).name, 'write')}
+      prefixes={app.prefixes(splitTarget(ranTarget).name)}
+      opener={consequences.opener}
+      refreshLabel={ranCoedit ? undefined : 'Reload latest'}
+      onrefresh={refresh}
+      onclose={() => (consequences = null)}
+    />
+  {/if}
   {#snippet actions()}
     <button class="btn" disabled={committing} onclick={() => (open = false)}>Cancel</button>
     {#if coeditConflict && op}
@@ -407,6 +458,9 @@
   }
   .axioms.del li {
     background: var(--removed-soft);
+  }
+  .consequences {
+    justify-self: start;
   }
   .sparql {
     font-family: var(--font-mono);

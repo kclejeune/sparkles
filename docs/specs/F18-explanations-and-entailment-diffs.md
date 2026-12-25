@@ -767,6 +767,18 @@ with an explicit apply step. The removal patch retains stored blank identity and
 draft branch's UUID and head. Generated OpenAPI types describe triples and supports and
 keep inference explanation requests separate from query-plan explanations.
 
+### Consequence drawer, 2026-12-24
+
+The merge page and the editors' write previews open one drawer with the facts,
+inferences, shape results and removed supports of a pending write. It adds no route. A lost
+triple is explained by `/explain` at the preview's head commit, and the answer is refused
+when it comes from another commit. A gained triple has no stored state to explain, so the
+drawer asks for a `whyNot` answer on the state before the write and accepts a hypothesis
+only when every missing fact is one the write adds. Findings and unsatisfiable classes use
+`/justify`, which takes no other triple. Which stored answers a write changes stays unknown,
+since no route reports it. That needs the executable answer contracts for merges listed
+under the roadmap's [delivery checks](../ROADMAP-DETAILS.md#delivery-checks).
+
 ### U10 Phase 3, 2026-10-24
 
 U10 Phase 3 built the first engine of §3 for the `why` mode, a backward search over the

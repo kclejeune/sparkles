@@ -4456,6 +4456,37 @@ candidate with the target before the merge. Its program selector also permits an
 profile. A branch review has **Compare entailments**, pinned to the upstream and review
 heads, so it shows the reasoning consequences alongside proposed facts.
 
+### Review the consequences of a write
+
+**Consequences** on the merge page and **Review consequences** in an editor's write preview
+open one drawer over the pending write. The editors are the ontology, thesaurus and shapes
+workbenches and the entity page. The drawer leaves the page or dialog behind it usable,
+Escape closes it and returns the focus to the button that opened it, and it has four tabs.
+
+- **Facts** lists the asserted additions and removals as N-Quads statements with their
+  exact terms, and copies one statement or the whole listed set.
+- **Inferences** computes the gained and lost entailments and the new consistency findings
+  under a selected program. Choosing a lost triple shows its derivation at the commit
+  before the write. Choosing a gained triple shows a derivation that uses facts the write
+  adds, when the server finds one within its bounds. A new finding or unsatisfiable class
+  shows its minimal supports. For a merge these are read from the source branch, since the
+  merged state has no commit until the merge lands.
+- **Shapes** shows the write-time guard's SHACL or ShEx outcome, with the blocking results
+  the write introduces, the ones it resolves and the ones that remain. A dataset without a
+  guard has no result here.
+- **Answers** shows the merge gate's required checks and the removed facts, each with a
+  **Preview removal** action. It creates a draft branch after a confirmation and shows
+  what stops being inferred when only that fact is removed.
+  Sparkles does not report which stored answers a write changes, and the tab says that they
+  are unknown.
+
+Each tab states when its content is loading, stale, incomplete, unavailable, unsupported or
+refused for lack of access. A preview becomes stale when a branch that it read moves, which
+the drawer checks every ten seconds, and its contents stay listed under the warning until
+it is refreshed. A capped list gives the number listed and the total. An editor computes
+inferences in a separate dry run, so a comparison that exceeds the reasoning budget leaves
+the edit's own preview and its **Commit** button as they were.
+
 For scripts, compare two retained states with
 `sparkles infer --loc DB --diff main..feature --format json`. Use
 `sparkles infer --loc DB --check --justify --format json` for findings and their first

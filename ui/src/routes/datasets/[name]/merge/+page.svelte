@@ -52,6 +52,8 @@
   import GuardReportView from '$components/GuardReportView.svelte';
   import Icon from '$components/Icon.svelte';
   import EntailmentDiffView from '$components/EntailmentDiffView.svelte';
+  import MergeConsequences from '$components/MergeConsequences.svelte';
+  import { failureOf } from '$lib/consequences';
 
   /** Conflicts the page lists at most. */
   const CONFLICT_LIMIT = 1000;
@@ -108,6 +110,10 @@
 
   let preview = $state<api.MergeOutcome | null>(null);
   let previewError = $state<string | null>(null);
+  /** Why the last read of the comparison or of its changes failed. */
+  let cause = $state.raw<unknown>(null);
+  /** The control that opened the consequence drawer, while it is open. */
+  let consequences = $state<{ opener: HTMLElement } | null>(null);
   let loading = $state(false);
   let includeReasoning = $state(false);
   let analysisProfile = $state('');
@@ -136,6 +142,7 @@
       if (!owns()) return;
       preview = p;
       previewError = null;
+      cause = null;
       const pair = JSON.stringify([name, source, target, p.source.seq, p.target.seq]);
       if (lastPair && lastPair !== pair) {
         choices = noChoices();
@@ -147,6 +154,7 @@
       if (!owns()) return;
       preview = null;
       previewError = api.errorMessage(e);
+      cause = e;
     } finally {
       if (owns()) loading = false;
     }
@@ -239,12 +247,14 @@
       if (!owns()) return;
       dry = d;
       dryError = null;
+      cause = null;
     } catch (e) {
       if (!owns()) return;
       dry = null;
       gate = gateFailure(e);
       override = undefined;
       dryError = gate ? null : api.errorMessage(e);
+      cause = gate ? null : e;
       if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = 'A branch changed while you were reviewing. Check the new changes and choices.';
         void load();
@@ -270,11 +280,19 @@
       reason = '';
       dry = null;
       dryError = null;
+      if (preview) cause = null;
     });
     if (!canMerge) return;
     const t = setTimeout(() => untrack(() => void dryRun()), 250);
     return () => clearTimeout(t);
   });
+
+  /** Compute the reasoning changes under `profile`, again when nothing else changed. */
+  function computeReasoning(profile: string) {
+    if (includeReasoning && analysisProfile === profile) return void load();
+    analysisProfile = profile;
+    includeReasoning = true;
+  }
 
   // --- merging ------------------------------------------------------------------------
 
@@ -362,6 +380,14 @@
     </nav>
     <h1>Merge {source || 'a branch'} into {target}</h1>
     <PageActions>
+      <button
+        class="btn"
+        disabled={!source}
+        aria-haspopup="dialog"
+        onclick={(e) => (consequences = { opener: e.currentTarget })}
+      >
+        <Icon name="layers" size={14} /> Consequences
+      </button>
       <button class="btn" data-primary onclick={load} disabled={loading} aria-label="Compare again">
         {#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if} Compare
         again
@@ -794,6 +820,33 @@
         </div>
       </section>
     {/if}
+  {/if}
+  {#if consequences && source}
+    <MergeConsequences
+      {name}
+      {source}
+      {target}
+      {preview}
+      {dry}
+      busy={loading ||
+        dryLoading ||
+        (canMerge && !!preview && !preview.upToDate && !dry && !dryError && !gate)}
+      failure={cause ? failureOf(cause) : null}
+      {gate}
+      open={onConflict === 'fail' ? open : 0}
+      decided={resolutions.length > 0 || onConflict !== 'fail'}
+      {includeReasoning}
+      profile={analysisProfile}
+      {canMerge}
+      {prefixes}
+      opener={consequences.opener}
+      oncompute={computeReasoning}
+      onmore={changeLimit < 10000
+        ? () => (changeLimit = Math.min(10000, changeLimit + CHANGE_LIMIT))
+        : undefined}
+      onrefresh={load}
+      onclose={() => (consequences = null)}
+    />
   {/if}
 </div>
 
