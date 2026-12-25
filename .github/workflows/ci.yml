@@ -88,7 +88,7 @@ env:
   # mbx would replace each build script with a launcher whose binary lives in the target's
   # profile directory, which rust-cache's cleanup removes, so build scripts run directly.
   MBX_BUILD_SCRIPT_EXECUTION: "0"
-  # The saved mbx stores stay small enough for GitHub's 10 GB repository cache.
+  # The limit of a saved mbx store. The test builds of `rest` and `owl` set their own.
   MBX_GC_MAX_SIZE: 3GiB
   CARGO_TERM_COLOR: always
   # Omit DWARF debug info from debug and test builds so the nextest archive stays small
@@ -337,7 +337,9 @@ jobs:
   # wait for them.
   build-rest:
     name: Build tests (rest)
-    env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off" }
+    # Its workspace crates' outputs and incremental state take 5.1 GiB. A smaller limit
+    # drops most of the state, and the next run compiles those crates from nothing.
+    env: { PART: rest, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
@@ -498,7 +500,7 @@ jobs:
 
   build-owl:
     name: Build tests (owl)
-    env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off" }
+    env: { PART: owl, CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 1GiB }
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 60
@@ -552,7 +554,7 @@ jobs:
     timeout-minutes: 45
     runs-on: *runner
     # the build of the `rest` part, whose caches this job restores
-    env: { CARGO_PROFILE_DEV_LTO: "off" }
+    env: { CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     steps:
       - uses: actions/checkout@v5
       # The same removal as in the test build, when the runner has less than 60 GiB free
@@ -745,7 +747,7 @@ jobs:
       matrix:
         set: [none, auth, mcp, memory, graphql, shacl]
     runs-on: ubuntu-24.04
-    env: { CARGO_PROFILE_DEV_LTO: "off" }
+    env: { CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     steps:
       - uses: actions/checkout@v5
       # The server's test build and the swap file take much of the free disk of GitHub's
