@@ -538,7 +538,6 @@ fn exists_indexed_rollback_and_budget_refusals() {
 
     // 1. Mid-`apply` budget refusal rollback: delete 10 existing rows and insert 400 new rows
     //    under a tight local limit that cannot hold the new projection index entries.
-    let before_snap = store.snapshot();
     let before_entries: Vec<(Row, i64, bool)> = {
         let ex = find_exists(&c.root).unwrap();
         let mut v: Vec<_> = ex
@@ -675,7 +674,6 @@ fn exists_indexed_rollback_and_budget_refusals() {
         "failed checkpoint load must leak 0 pool credit"
     );
 
-    drop(before_snap);
     drop(c);
     assert_eq!(
         pool.granted(),
@@ -1493,12 +1491,11 @@ fn exists_indexed_annotated_consolidate_and_output_pre_admit_under_tight_budget(
         // into 400 unique rows (each with net weight 5), every row matching `:p0 :gate 99999`.
         let make_raw = || -> AChanges {
             let mut raw = Vec::with_capacity(2000);
-            for dup in 0..5 {
+            for _ in 0..5 {
                 for i in 0..400i64 {
                     let mut r = vec![Id::UNDEF; 2];
                     r[p_col] = p0_id;
                     r[v_col] = Id::from_i64(i).unwrap();
-                    let _ = dup;
                     raw.push((r.into_boxed_slice(), 1, Ann::unknown(mode, 1)));
                 }
             }

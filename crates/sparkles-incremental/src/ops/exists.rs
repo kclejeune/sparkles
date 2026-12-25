@@ -441,7 +441,6 @@ impl ProjectionIndex {
 #[derive(Debug)]
 struct Guarded<T> {
     value: T,
-    #[allow(dead_code)]
     lease: ScratchLease,
 }
 
@@ -954,7 +953,6 @@ pub(crate) fn matches_without_quads(gp: &GraphPattern) -> bool {
         GP::Group {
             inner, variables, ..
         } => variables.is_empty() || matches_without_quads(inner),
-        GP::Values { .. } => true,
         _ => true,
     }
 }

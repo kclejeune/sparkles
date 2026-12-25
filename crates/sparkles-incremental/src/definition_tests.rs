@@ -146,8 +146,8 @@ fn racing_definition_changes_stay_consistent_with_the_captured_data() {
 }
 
 /// Without a live source, such as a stopped database opened for an offline backup, the
-/// capture reads the definitions from the directory. Unreadable definitions refuse the
-/// capture rather than leaving them out.
+/// capture reads the definitions from the directory. A definition of an unknown format is
+/// retained as a failed view.
 #[test]
 fn directory_and_live_captures_retain_unknown_versions_as_failed() {
     let tmp = tempfile::tempdir().unwrap();

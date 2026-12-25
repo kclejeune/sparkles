@@ -113,8 +113,8 @@ impl Scope {
 
 /// The feature that makes a query unfit for a view, if any (spec F13 §4.5).
 pub fn refused(q: &Query) -> Option<String> {
-    let (pattern, construct) = match q {
-        Query::Select { pattern, .. } | Query::Ask { pattern, .. } => (pattern, None),
+    let pattern = match q {
+        Query::Select { pattern, .. } | Query::Ask { pattern, .. } => pattern,
         Query::Construct {
             pattern,
             graph_templates,
@@ -123,11 +123,10 @@ pub fn refused(q: &Query) -> Option<String> {
             if !graph_templates.is_empty() {
                 return Some("a GRAPH block in a CONSTRUCT template".into());
             }
-            (pattern, Some(()))
+            pattern
         }
         Query::Describe { .. } => return Some("DESCRIBE".into()),
     };
-    let _ = construct;
     let mut found = None;
     refused_gp(pattern, &mut found);
     found
@@ -250,10 +249,9 @@ fn refused_gp(gp: &GP, found: &mut Option<String>) {
                 NamedNodePattern::NamedNode(n) if n.as_str() == super::VIEW_READ => {
                     "SERVICE view:read".to_string()
                 }
-                NamedNodePattern::NamedNode(n)
+                NamedNodePattern::NamedNode(_)
                     if sparkles_core::sparql::history_svc::is_changes(name) =>
                 {
-                    let _ = n;
                     "SERVICE hist:changes".to_string()
                 }
                 NamedNodePattern::NamedNode(_)

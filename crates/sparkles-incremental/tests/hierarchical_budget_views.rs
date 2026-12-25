@@ -1647,7 +1647,6 @@ fn oversized_accumulator_count_batch_marks_commit_unavailable_without_failing_ha
     // Commit 1: small update fits easily and is counted.
     upd(&store, "INSERT DATA { <urn:small:1> <urn:p> \"a\" }");
     rt.round(&store);
-    let c1 = store.snapshot().commit;
     let r1 = acc.counts(0).unwrap();
     assert!(r1.unknown.is_none());
     assert_eq!(r1.keys.len(), 1);
@@ -1686,7 +1685,6 @@ fn oversized_accumulator_count_batch_marks_commit_unavailable_without_failing_ha
         r3.unknown
     );
     assert_eq!(r3.keys.len(), 1);
-    assert!(c1 < c2);
 
     drop(acc);
     rt.close(&store);

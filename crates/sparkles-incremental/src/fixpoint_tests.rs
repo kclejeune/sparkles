@@ -328,15 +328,8 @@ fn paths_compile_to_the_fixed_point() {
 /// facts that keep another walk stay, and the circuit's change lists only what goes.
 #[test]
 fn deletions_break_cycles_exactly() {
-    let s = Store::in_memory(StoreOptions::default());
     let data = r#"@prefix : <http://ex/> .
         :n0 :p :n1 . :n1 :p :n2 . :n2 :p :n0 . :n2 :p :n3 . :n3 :p :n3 . :n1 :p :n4 . :n4 :p :n2 ."#;
-    s.load(&[sparkles_core::io::Source::from_bytes(
-        data.as_bytes().to_vec(),
-        RdfFormat::Turtle,
-        None,
-    )])
-    .unwrap();
     for q in [
         "SELECT ?x ?y WHERE { ?x :p+ ?y }",
         "SELECT ?x ?y WHERE { ?x :p* ?y }",
@@ -377,7 +370,6 @@ fn deletions_break_cycles_exactly() {
             assert_eq!((removed, added), (gone, new), "{q}: {u}");
         }
     }
-    drop(s);
 }
 
 /// The state survives the checkpoint encoding and a generation switch.

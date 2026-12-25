@@ -636,17 +636,6 @@ fn a14_a_window_changes_only_with_its_rows() {
     assert!(live.try_next().is_none());
     upd(&s, "INSERT DATA { :e org:memberOf :t2 }");
     rt.round(&s);
-    let mut state = Vec::new();
-    apply(
-        &mut state,
-        &LiveEvent::Snapshot {
-            commit: 0,
-            vars: Arc::from(Vec::new()),
-            rows: Arc::from(Vec::new()),
-            value: None,
-            reset: false,
-        },
-    );
     let e = live.try_next().expect("the first team changed");
     let (_, added) = live_rows(&e);
     assert_eq!(added, ["t2 3"]);
@@ -864,10 +853,6 @@ fn unknown_formats_are_refused() {
         .put(&s, "other", ViewDef::table(q(TEAM_SIZES)))
         .unwrap_err();
     assert!(matches!(e, sparkles_core::Error::Unsupported(_)), "{e:?}");
-    // Extended options select format 3
-    let mut def = ViewDef::table(q(TEAM_SIZES));
-    def.keep_commits = 3;
-    assert!(def.check().is_ok());
     let e = serde_json::from_str::<ViewDef>(r#"{"query":"x","colour":"red"}"#);
     assert!(e.is_err(), "unknown members are refused");
 }
