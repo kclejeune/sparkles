@@ -6431,6 +6431,8 @@ fn hash_partitions_group_triple_terms_unbound_keys_and_equal_values_as_one_threa
 /// spare, it stays within the limit, and it releases what it charged (item 1066).
 #[test]
 fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let base = ctx();
     let mut table = Table::new(vec![0, 1]);
     for i in 0..20_000usize {
@@ -6449,6 +6451,9 @@ fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
         c.mem_limit = limit;
         c.into_shared()
     };
+    // The peak also records the attempt of an output check that the limit refuses, which
+    // charges nothing. An attempt adds at most the whole output to what is held.
+    let output = super::ctx::table_bytes(3000, 1 + aggs.len());
     for charged in [false, true] {
         let free = limited(u64::MAX);
         let (expected, _) = run_whole_in_pool(1, &free, &table, &[0], &aggs, charged).unwrap();
@@ -6467,7 +6472,17 @@ fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
             let label = format!("limit {limit} of a peak of {peak}, charged {charged}");
             let c = limited(limit);
             let baseline = c.live_bytes();
-            match run_whole_in_pool(4, &c, &table, &[0], &aggs, charged) {
+            let most = Arc::new(AtomicU64::new(0));
+            let seen = most.clone();
+            let guard = super::group::par::observe_low_card_distinct_slot_chunks(
+                &c,
+                move |_, _, _, live| {
+                    seen.fetch_max(live, Ordering::Relaxed);
+                },
+            );
+            let result = run_whole_in_pool(4, &c, &table, &[0], &aggs, charged);
+            drop(guard);
+            match result {
                 Ok((got, _)) => assert_tables_exact_eq(&c, &got, &expected, &label),
                 Err(crate::error::Error::BudgetExceeded(b)) => {
                     assert_eq!(b.kind, crate::BudgetKind::Memory, "{label}");
@@ -6475,7 +6490,9 @@ fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
                 }
                 Err(other) => panic!("{label}: {other:?}"),
             }
-            assert!(c.mem_peak() <= limit, "{label}");
+            let (held, peak) = (most.load(Ordering::Relaxed), c.mem_peak());
+            assert!(held <= limit, "{label}: held {held}");
+            assert!(peak <= limit + output, "{label}: attempted {peak}");
             assert_eq!(c.live_bytes(), baseline, "{label}");
         }
     }
