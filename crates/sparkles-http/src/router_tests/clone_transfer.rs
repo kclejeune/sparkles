@@ -582,6 +582,7 @@ async fn cancelling_an_export_withdraws_its_queued_archive() {
 /// A shutdown ends an export whose whole archive waits for its reader, small or streamed.
 #[tokio::test]
 async fn a_shutdown_withdraws_an_unread_archive() {
+    use futures_util::StreamExt;
     for data in [DATA.to_owned(), literals(80)] {
         let dir = tempfile::tempdir().unwrap();
         let st = source(dir.path(), &data, |st| {
@@ -596,8 +597,12 @@ async fn a_shutdown_withdraws_an_unread_archive() {
         let stop = sparkles_runtime::startup::StopFlag::unset();
         sparkles_runtime::startup::begin_shutdown(&st, &stop);
         assert_eq!(ended(&st, &task.id).await.state, "cancelled");
-        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await;
-        assert!(body.is_err(), "the archive was still sent");
+        // one error in place of the end, and then the end for a reader that goes on
+        let items = r.into_body().into_data_stream().take(1000);
+        let items = tokio::time::timeout(WAIT, items.collect::<Vec<_>>()).await;
+        let items = items.expect("a body that ends");
+        assert!(items.last().unwrap().is_err(), "the archive was still sent");
+        assert_eq!(items.iter().filter(|item| item.is_err()).count(), 1);
     }
 }
 

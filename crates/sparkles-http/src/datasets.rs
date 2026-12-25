@@ -1106,8 +1106,10 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
 struct ExportBody {
     inner: axum::body::BodyDataStream,
     done: Arc<AtomicBool>,
+    /// the stream gave its end or its error, and only ends from then on
+    ended: bool,
     /// dropped after `inner`, when the client leaves
-    _cancel: CancelOnDrop,
+    _cancel: sparkles_runtime::obs::CancelOnDrop,
 }
 
 impl futures_util::Stream for ExportBody {
@@ -1118,10 +1120,14 @@ impl futures_util::Stream for ExportBody {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.ended {
+            return std::task::Poll::Ready(None);
+        }
         let item = std::task::ready!(futures_util::Stream::poll_next(
             std::pin::Pin::new(&mut this.inner),
             cx
         ));
+        this.ended = !matches!(item, Some(Ok(_)));
         std::task::Poll::Ready(match item {
             // the task ends before its body does
             None if !this.done.load(std::sync::atomic::Ordering::Acquire) => Some(Err(
@@ -1226,6 +1232,7 @@ pub(super) async fn export(
     let body = axum::body::Body::from_stream(ExportBody {
         inner: body.into_data_stream(),
         done,
+        ended: false,
         _cancel: guard,
     });
     let mut response = (
