@@ -364,6 +364,7 @@ async fn a_pass_with_more_transfers_than_slots_queues_none() {
 #[tokio::test]
 async fn a_restore_cancels_a_transfer_that_starts_as_it_reserves() {
     let f = server(|_, _| {});
+    let p = f.st.get("p").unwrap();
     f.bucket.hold.store(true, SeqCst);
     let restore = Arc::new(Mutex::new(None));
     let hook = {
@@ -393,14 +394,21 @@ async fn a_restore_cancels_a_transfer_that_starts_as_it_reserves() {
     f.bucket.hold.store(false, SeqCst);
     finish(&f.st).await;
     assert_eq!(transfers(&f.st)[0].state, task_state::CANCELLED);
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status_json(&f.st, &p, true).unwrap();
     assert_eq!(j["tieredRanges"], 0, "{j}");
     // The next passes see the reservation, also after the wait that follows a cancellation.
     tick(&f.st, Instant::now() + Duration::from_secs(7200));
     assert_eq!(transfers(&f.st).len(), 1);
-    let j = status(&f.app, "/$/tiering/p").await;
+    let j = status_json(&f.st, &p, true).unwrap();
     assert_eq!(j["deferred"], "restore", "{j}");
+    // A request for the dataset is refused for as long as the restore holds it.
+    let (code, body) = get(&f.app, "/$/tiering/p", None).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let j: J = serde_json::from_str(&body).unwrap();
+    assert_eq!(j["code"], "dataset-restoring", "{j}");
     drop(reservation);
+    let j = status(&f.app, "/$/tiering/p").await;
+    assert_eq!(j["tieredRanges"], 0, "{j}");
 }
 
 #[tokio::test]
