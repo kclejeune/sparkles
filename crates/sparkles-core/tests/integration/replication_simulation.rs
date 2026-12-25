@@ -313,23 +313,48 @@ struct Page {
     v2: Vec<u8>,
 }
 
-/// Deliver `page`, and require that each format either applies it as a unit, skips what it
-/// has, or refuses it and changes nothing.
-fn deliver(node: &mut Node, page: &Page, stream: &Stream) -> bool {
+/// Whether a node at `applied` accepts records that start at `first`: they leave no gap,
+/// and all of them are records of the stream.
+fn acceptable(first: Option<u64>, applied: u64, all_known: bool) -> bool {
+    first.is_none_or(|first| first <= applied + 1) && all_known
+}
+
+/// Deliver `page`, and require that each format on its own either applies it as a unit,
+/// skips what it has, or refuses it and changes nothing. Which one it must be follows from
+/// the reference and not from the other format. Returns whether each format applied it.
+fn deliver(node: &mut Node, page: &Page, stream: &Stream) -> [bool; 2] {
     let id = node.store().dataset_id();
     let RecordPage::V1(v1) = read_records(&page.v1, page.binary, id).unwrap() else {
         panic!("a format 1 page");
     };
     let store = node.store();
     let before = (store.head_commit(), store.replication_file());
-    let applied = match store.apply_replicated_envelopes(&v1) {
-        Ok(_) => true,
+    let applied = before.1.applied_stream_pos;
+    let expected = acceptable(
+        v1.first().map(|e| e.stream_pos),
+        applied,
+        v1.iter().all(|e| {
+            let at = stream.v1.get(e.stream_pos as usize - 1);
+            at.is_some_and(|known| known.record_hash == e.record_hash)
+        }),
+    );
+    let outcome = store.apply_replicated_envelopes(&v1);
+    assert_eq!(
+        outcome.is_ok(),
+        expected,
+        "{}: format 1 at {applied}: {outcome:?}",
+        node.name
+    );
+    let after = match outcome {
+        Ok(_) => v1.last().map_or(applied, |e| e.stream_pos.max(applied)),
         Err(Error::Conflict(_) | Error::Diverged(_)) => {
             assert_eq!((store.head_commit(), store.replication_file()), before);
-            false
+            applied
         }
         Err(e) => panic!("{}: {e}", node.name),
     };
+    assert_eq!(store.replication_file().applied_stream_pos, after);
+    let v1_applied = expected;
 
     let v2 = match read_records(&page.v2, page.binary, id).unwrap() {
         RecordPage::V2(v) => v,
@@ -338,19 +363,44 @@ fn deliver(node: &mut Node, page: &Page, stream: &Stream) -> bool {
             Vec::new()
         }
     };
+    let applied = node.cut.stream_pos;
+    // The hash is the identity of a record. The records themselves also differ in fields
+    // that are local to a node.
+    let known = |e: &EnvelopeV2| {
+        let at = stream.v2.get(e.header.stream_pos as usize - 1);
+        at.is_some_and(|known| known.record_hash == e.record_hash)
+    };
+    let expected = acceptable(
+        v2.first().map(|e| e.header.stream_pos),
+        applied,
+        v2.iter().all(known),
+    );
     // A retry repeats records that the cut already covers, which must be the same ones.
     let fresh = v2
         .iter()
-        .position(|e| e.header.stream_pos > node.cut.stream_pos)
+        .position(|e| e.header.stream_pos > applied)
         .unwrap_or(v2.len());
-    let known = v2[..fresh]
-        .iter()
-        .all(|e| stream.v2[e.header.stream_pos as usize - 1] == *e);
-    match node.cut.follow_page(&v2[fresh..]) {
-        Ok(cut) if known => node.cut = cut,
-        _ => {}
+    let outcome = if v2[..fresh].iter().all(known) {
+        node.cut.follow_page(&v2[fresh..])
+    } else {
+        Err(Error::Diverged("another record at a known position".into()))
+    };
+    assert_eq!(
+        outcome.is_ok(),
+        expected,
+        "{}: format 2 at {applied}: {outcome:?}",
+        node.name
+    );
+    match outcome {
+        Ok(cut) => {
+            let last = v2.last().map_or(applied, |e| e.header.stream_pos);
+            assert_eq!(cut.stream_pos, last.max(applied));
+            node.cut = cut;
+        }
+        Err(Error::Conflict(_) | Error::Diverged(_)) => {}
+        Err(e) => panic!("{}: {e}", node.name),
     }
-    applied
+    [v1_applied, expected]
 }
 
 /// What must hold of a follower at every step.
@@ -424,7 +474,7 @@ fn simulate(seed: u64) {
     // the pages in flight, each addressed to a follower
     let mut network: Vec<(usize, Page)> = Vec::new();
     let mut partitioned = false;
-    let mut refused = 0;
+    let mut refused = [0; 2];
 
     for step in 0..60 {
         match rng.below(10) {
@@ -453,8 +503,11 @@ fn simulate(seed: u64) {
                 // any page may arrive next
                 let (to, page) = network.swap_remove(rng.below(network.len()));
                 let lost = rng.chance(15) || (to == 1 && partitioned);
-                if !lost && !deliver(&mut nodes[to], &page, &stream) {
-                    refused += 1;
+                if !lost {
+                    let applied = deliver(&mut nodes[to], &page, &stream);
+                    for (count, applied) in refused.iter_mut().zip(applied) {
+                        *count += u32::from(!applied);
+                    }
                 }
             }
             8 => {
@@ -484,7 +537,7 @@ fn simulate(seed: u64) {
         usize::MAX >> 1,
         true,
     );
-    assert!(deliver(&mut nodes[0], &page, &stream));
+    assert_eq!(deliver(&mut nodes[0], &page, &stream), [true; 2]);
     check(&nodes[0], &stream);
     assert_eq!(&nodes[0].cut, stream.cuts.last().unwrap());
     let fork = stream.states.len() as u64 - 1;
@@ -538,7 +591,9 @@ fn simulate(seed: u64) {
     // suffix, and converges on A. A format 1 settings record names the current dataset, so
     // the old ones come before the lineage. Format 2 orders this with the term start.
     let mut adopted = false;
-    loop {
+    let mut converged = false;
+    // Every page moves at least one of the two positions, so this many are enough.
+    for _ in 0..=stream.v1.len() + stream.v2.len() {
         let lineage = nodes[0].store().lineage();
         let b = &mut nodes[1];
         let at = b.store().replication_file().applied_stream_pos as usize;
@@ -554,19 +609,24 @@ fn simulate(seed: u64) {
         if at2 > fork_records.1 {
             // P's unshipped commit has a position that B holds under another identity.
             let head = b.store().head_commit();
-            assert!(!deliver(b, &unshipped, &stream));
+            assert_eq!(deliver(b, &unshipped, &stream), [false; 2]);
             assert_eq!(b.store().head_commit(), head);
         }
         if at == stream.v1.len() && at2 == stream.v2.len() {
+            converged = true;
             break;
         }
         let page = stream.page(at, at2, len, rng.chance(50));
-        assert!(deliver(b, &page, &stream));
+        assert_eq!(deliver(b, &page, &stream), [true; 2]);
+        let moved = b.store().replication_file().applied_stream_pos as usize > at
+            || b.cut.stream_pos as usize > at2;
+        assert!(moved, "a page moved neither format");
         check(b, &stream);
         if rng.chance(30) {
             b.restart();
         }
     }
+    assert!(converged, "B did not converge on A");
     let (a, b) = (nodes[0].store(), nodes[1].store());
     assert_eq!(dump(a), dump(b));
     assert_eq!(a.dataset_id(), b.dataset_id());
@@ -589,7 +649,7 @@ fn simulate(seed: u64) {
         .is_err()
     );
     println!(
-        "seed {seed}: {} records, {refused} refused pages",
+        "seed {seed}: {} records, {refused:?} refused pages",
         stream.v2.len()
     );
 }
