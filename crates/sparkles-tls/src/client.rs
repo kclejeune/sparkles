@@ -4,11 +4,12 @@
 use crate::Profile;
 use crate::pkcs11;
 use rustls::client::ResolvesClientCert;
-use rustls::client::danger::ServerCertVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,7 @@ impl ClientOptions {
             .map_err(|e| invalid(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(verifier);
+        let identity = key.is_some();
         let mut config = match key {
             Some(key) => {
                 let resolver: Arc<dyn ResolvesClientCert> =
@@ -126,6 +128,7 @@ impl ClientOptions {
         };
         Ok(ClientTls {
             profile: self.profile,
+            identity,
             config,
         })
     }
@@ -135,6 +138,7 @@ impl ClientOptions {
 #[derive(Clone, Debug)]
 pub struct ClientTls {
     profile: Profile,
+    identity: bool,
     config: rustls::ClientConfig,
 }
 
@@ -143,9 +147,67 @@ impl ClientTls {
         self.profile
     }
 
+    /// Whether there is a client certificate to present to a server that asks for one.
+    pub fn has_identity(&self) -> bool {
+        self.identity
+    }
+
     /// The configuration for `reqwest::ClientBuilder::tls_backend_preconfigured`.
     pub fn config(&self) -> rustls::ClientConfig {
         self.config.clone()
+    }
+
+    /// [`ClientTls::config`] for a server on a loopback address, which its certificate
+    /// does not name. Any certificate is accepted, and the server still has to prove that
+    /// it holds the certificate's key.
+    pub fn loopback_config(&self) -> rustls::ClientConfig {
+        let mut config = self.config();
+        let verifier = AnyServer(config.crypto_provider().clone());
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(verifier));
+        config
+    }
+}
+
+/// Accepts any certificate of a server, see [`ClientTls::loopback_config`].
+#[derive(Debug)]
+struct AnyServer(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -197,10 +259,7 @@ fn server_verifier(
         extra = read_certificates(path)?;
     }
     if !extra.is_empty() || !crate::use_bundle()? {
-        return Ok(Arc::new(
-            rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider.clone())
-                .map_err(|e| invalid(format!("loading the trusted certificates: {e}")))?,
-        ));
+        return platform_verifier(extra, provider.clone());
     }
     let mut roots = rustls::RootCertStore::empty();
     for der in crate::bundle() {
@@ -211,6 +270,30 @@ fn server_verifier(
             .build()
             .map_err(|e| invalid(e.to_string()))?;
     Ok(verifier)
+}
+
+fn platform_verifier(
+    extra: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+) -> io::Result<Arc<dyn ServerCertVerifier>> {
+    #[cfg(not(target_os = "android"))]
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider);
+    // Android verifies through its own trust manager, which takes no other roots
+    #[cfg(target_os = "android")]
+    let verifier = {
+        if !extra.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "on Android, a CA for Sparkles servers has to be installed in the system's \
+                 trust store",
+            ));
+        }
+        rustls_platform_verifier::Verifier::new(provider)
+    };
+    match verifier {
+        Ok(verifier) => Ok(Arc::new(verifier)),
+        Err(e) => Err(invalid(format!("loading the trusted certificates: {e}"))),
+    }
 }
 
 fn read(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {

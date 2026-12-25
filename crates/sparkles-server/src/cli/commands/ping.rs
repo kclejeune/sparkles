@@ -1,6 +1,7 @@
 //! `sparkles ping`: ask a server whether it is ready, for health checks. The container
 //! image's probe runs it, so that the probe works whether the server speaks HTTP or,
-//! with `--tls-cert`, HTTPS.
+//! with `--tls-cert`, HTTPS. A server with `--tls-client-auth required` answers it when
+//! the TLS options name a client certificate.
 
 use anyhow::{Result, bail};
 
@@ -65,11 +66,21 @@ pub fn run(a: PingArgs) -> Result<()> {
     let mut last = String::new();
     for u in &urls {
         let url = reqwest::Url::parse(u).map_err(|e| anyhow::anyhow!("{u}: {e}"))?;
-        let client = reqwest::blocking::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
+        let client = reqwest::blocking::Client::builder();
+        // the TLS options can ask for the PIN of a token, which plain HTTP does not need
+        let client = if url.scheme() == "https" {
+            let tls = sparkles_tls::client::ambient()?;
+            client.tls_backend_preconfigured(if loopback(&url) {
+                tls.loopback_config()
+            } else {
+                tls.config()
+            })
+        } else {
+            client.tls_certs_merge(sparkles::outbound::fallback_roots()?)
+        };
+        let client = client
             .timeout(per_try)
             .connect_timeout(per_try)
-            .danger_accept_invalid_certs(url.scheme() == "https" && loopback(&url))
             .user_agent(concat!("sparkles-ping/", env!("CARGO_PKG_VERSION")))
             .build()?;
         match client.get(url.clone()).send() {

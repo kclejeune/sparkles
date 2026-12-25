@@ -140,13 +140,20 @@ pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
         } else {
             Remote::open(Some(&base), true)?
         };
-        if r.token.is_none() {
+        // without a token, a client certificate can still sign in over TLS
+        if r.token.is_none()
+            && !(base.starts_with("https://") && sparkles_tls::client::ambient()?.has_identity())
+        {
             println!("  not logged in");
             continue;
         }
         match r.check(r.req(Method::GET, "/$/whoami").send(), None) {
             Ok(resp) => {
                 let w = resp.json_value()?;
+                if r.token.is_none() && w["principal"]["kind"] == "anonymous" {
+                    println!("  not logged in: the server names no principal for the certificate");
+                    continue;
+                }
                 let principal = w["principal"]["owner"]
                     .as_str()
                     .map(str::to_string)
@@ -177,6 +184,7 @@ pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
                     }
                 }
             }
+            Err(e) if r.token.is_none() => println!("  not logged in: {e:#}"),
             Err(_) => {
                 println!("  token invalid or expired: run sparkles auth login --server {base}")
             }

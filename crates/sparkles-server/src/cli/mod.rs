@@ -63,8 +63,8 @@ const STORE_HEADING: &str = "Store and engine options";
 /// The help heading of the client TLS flags on the commands that connect to a server.
 const TLS_HEADING: &str = "TLS options";
 
-/// Commands that connect to a server although they have no `--server` at their level.
-const CONNECTING_COMMANDS: &[&str] = &["auth", "memory", "mcp", "rsparql", "rupdate"];
+/// Commands that connect to a server although they have no `--server` flag at their level.
+const CONNECTING_COMMANDS: &[&str] = &["auth", "memory", "mcp", "ping", "rsparql", "rupdate"];
 
 fn is_tls_flag(id: &str) -> bool {
     id == tls::PROFILE_FLAG || tls::IDENTITY_FLAGS.contains(&id)

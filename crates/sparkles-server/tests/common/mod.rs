@@ -373,7 +373,7 @@ fn listener_port(output: &str) -> Option<u16> {
     static RECORD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?m)^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +INFO sparkles: Sparkles \S+",
-            r" listening on http://(\S+)/ \(UI at /ui/\), opening [0-9]+ datasets\r?\n"
+            r" listening on https?://(\S+)/ \(UI at /ui/\), opening [0-9]+ datasets\r?\n"
         ))
         .unwrap()
     });

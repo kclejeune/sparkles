@@ -123,6 +123,38 @@ fn profiles_negotiate_their_groups() {
     }
 }
 
+/// A probe of a loopback address accepts the certificate of an unknown CA and still
+/// presents its own.
+#[test]
+fn a_loopback_client_accepts_any_server() {
+    let tls = sparkles_tls::ClientOptions {
+        identity: Some(data("software.pem")),
+        ..Default::default()
+    }
+    .load()
+    .unwrap();
+    assert!(tls.has_identity());
+    let server = || {
+        let auth = ClientAuth::open(
+            ClientAuthOptions {
+                required: true,
+                ..ClientAuthOptions::new(data("ca.pem"))
+            },
+            Profile::default().provider(),
+        )
+        .unwrap();
+        server(
+            Profile::default(),
+            "server.pem",
+            "server-key.pem",
+            Some(auth),
+        )
+    };
+    assert!(handshake(tls.config(), server()).is_err());
+    let (_, s) = handshake(tls.loopback_config(), server()).unwrap();
+    assert!(s.peer_certificates().is_some());
+}
+
 #[test]
 fn tls12_is_refused_outside_legacy() {
     let tls12 = || {

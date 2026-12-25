@@ -34,7 +34,11 @@ pub fn open(
     let module = Module::load(path)?;
     let mut tokens = Vec::new();
     for slot in module.slots()? {
-        if uri.slot_id.is_some_and(|id| id != slot) {
+        // CK_ULONG has 32 bits on some systems
+        if uri
+            .slot_id
+            .is_some_and(|id| u128::from(id) != u128::from(slot))
+        {
             continue;
         }
         // a reader can hold a card that the module does not know
@@ -124,10 +128,13 @@ fn field(b: &[u8]) -> String {
 #[derive(Clone, Copy)]
 struct Module(&'static FunctionList);
 
-// SAFETY: the function list is read-only and lives as long as the process. The module
-// is initialized for use from several threads, and one without that support is only
-// reached through the lock around its session.
+// SAFETY: the function list is read-only and lives as long as the process, and
+// `initialize` only lets through a module that locks for calls from several threads.
 unsafe impl Send for Module {}
+
+/// The addresses of the function lists that this process initialized for use from several
+/// threads. The lock also keeps two threads from initializing one module together.
+static INITIALIZED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 impl Module {
     fn load(path: &Path) -> io::Result<Module> {
@@ -164,24 +171,25 @@ impl Module {
         Ok(module)
     }
 
+    /// Initialize the module for calls from several threads. Every connection signs on
+    /// its own thread, and a lock of ours would not cover other users of the library, so
+    /// a module that cannot lock by itself is refused.
     fn initialize(self) -> io::Result<()> {
         let f = function(self.0.initialize)?;
+        let address = std::ptr::from_ref(self.0).addr();
+        let mut initialized = INITIALIZED.lock().unwrap_or_else(PoisonError::into_inner);
+        if initialized.contains(&address) {
+            return Ok(());
+        }
         let mut args = InitializeArgs {
             mutex: [null_mut(); 4],
             flags: CKF_OS_LOCKING_OK,
             reserved: null_mut(),
         };
         // SAFETY: `args` is a valid CK_C_INITIALIZE_ARGS for the call.
-        let mut rv = unsafe { f((&raw mut args).cast()) };
-        if rv == CKR_CANT_LOCK {
-            // SAFETY: a null argument means use from one thread at a time, which the
-            // lock around the session gives.
-            rv = unsafe { f(null_mut()) };
-        }
-        if rv == CKR_CRYPTOKI_ALREADY_INITIALIZED {
-            return Ok(());
-        }
-        check(rv, "C_Initialize")
+        check(unsafe { f((&raw mut args).cast()) }, "C_Initialize")?;
+        initialized.push(address);
+        Ok(())
     }
 
     /// The slots that hold a token.
@@ -638,6 +646,11 @@ fn check(rv: Rv, call: &str) -> io::Result<()> {
         CKR_OK => return Ok(()),
         CKR_PIN_INCORRECT | CKR_PIN_LEN_RANGE => "the PIN is wrong",
         CKR_PIN_LOCKED => "the PIN is locked",
+        CKR_CANT_LOCK => "the PKCS#11 module cannot be used from several threads",
+        CKR_CRYPTOKI_ALREADY_INITIALIZED => {
+            "other code of this process uses the PKCS#11 module, maybe without support for \
+             several threads"
+        }
         CKR_TOKEN_NOT_PRESENT | CKR_DEVICE_REMOVED | CKR_SESSION_HANDLE_INVALID => {
             "the token was removed"
         }
@@ -660,6 +673,7 @@ fn error(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn ecdsa_signatures_become_minimal_der() {
@@ -686,6 +700,47 @@ mod tests {
         assert!(matches(&"pkcs11:token=PIV_test".parse().unwrap(), &info));
         assert!(matches(&Uri::default(), &info));
         assert!(!matches(&"pkcs11:token=PIV".parse().unwrap(), &info));
+    }
+
+    fn module(initialize: unsafe extern "C" fn(*mut c_void) -> Rv) -> Module {
+        // SAFETY: zeros are a version, null pointers and absent functions.
+        let mut list: FunctionList = unsafe { std::mem::zeroed() };
+        list.initialize = Some(initialize);
+        Module(Box::leak(Box::new(list)))
+    }
+
+    #[test]
+    fn a_module_must_lock_for_several_threads() {
+        unsafe extern "C" fn one_thread(args: *mut c_void) -> Rv {
+            if args.is_null() {
+                CKR_OK
+            } else {
+                CKR_CANT_LOCK
+            }
+        }
+        let refused = module(one_thread).initialize().unwrap_err().to_string();
+        assert!(refused.contains("several threads"), "{refused}");
+
+        unsafe extern "C" fn taken(_: *mut c_void) -> Rv {
+            CKR_CRYPTOKI_ALREADY_INITIALIZED
+        }
+        let refused = module(taken).initialize().unwrap_err().to_string();
+        assert!(refused.contains("other code"), "{refused}");
+    }
+
+    #[test]
+    fn a_module_is_initialized_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn once(_: *mut c_void) -> Rv {
+            match CALLS.fetch_add(1, Ordering::Relaxed) {
+                0 => CKR_OK,
+                _ => CKR_CRYPTOKI_ALREADY_INITIALIZED,
+            }
+        }
+        let module = module(once);
+        module.initialize().unwrap();
+        module.initialize().unwrap();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

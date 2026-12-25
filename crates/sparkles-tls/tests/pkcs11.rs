@@ -79,7 +79,7 @@ fn connect(options: &ClientOptions) -> Arc<VerifiedCert> {
             c.process_new_packets().unwrap();
         }
     }
-    Arc::new(VerifiedCert::new(s.peer_certificates().unwrap(), auth).unwrap())
+    VerifiedCert::new(s.peer_certificates().unwrap(), auth).unwrap()
 }
 
 #[test]

@@ -78,6 +78,7 @@ impl FromStr for Uri {
         }
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let mut uri = Uri::default();
+        let mut kind = None;
         for part in path.split(';').filter(|p| !p.is_empty()) {
             let (name, value) = attribute(part)?;
             let twice = match name {
@@ -94,7 +95,7 @@ impl FromStr for Uri {
                 }
                 // the certificate and its private key are used together
                 "type" => match &value[..] {
-                    b"cert" | b"private" => false,
+                    b"cert" | b"private" => set(&mut kind, ()),
                     _ => return Err("its type is neither cert nor private".into()),
                 },
                 _ => return Err(format!("the attribute {name:?} is not supported")),
@@ -226,6 +227,8 @@ mod tests {
             "pkcs11:token=%ff",
             "pkcs11:slot-id=one",
             "pkcs11:type=public",
+            "pkcs11:type=cert;type=cert",
+            "pkcs11:type=cert;type=private",
             "pkcs11:library-version=2",
             "pkcs11:x-vendor=1",
             "pkcs11:token=a#b",

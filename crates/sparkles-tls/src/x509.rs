@@ -313,7 +313,8 @@ impl Certificate {
             let mut names = vec![&self.issuer];
             let mut next = 0;
             while next < names.len() {
-                for ca in presented.iter().filter(|c| c.subject_der == *names[next]) {
+                let issuer = names[next];
+                for ca in presented.iter().filter(|c| c.subject_der == *issuer) {
                     if !ca.policies.iter().any(|x| x == p || x == ANY_POLICY) {
                         return false;
                     }

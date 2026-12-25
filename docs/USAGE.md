@@ -243,6 +243,8 @@ except the replication routes of a listed peer.
 With `--tls-client-auth optional`, a client without a certificate can still use a
 password, a token or a session. With `required`, the handshake fails without a verified
 certificate, and that includes health checks and metrics scrapes on the same port.
+`sparkles ping` presents the certificate that `--tls-identity` or `SPARKLES_TLS_IDENTITY`
+names, so a container's health check works once that variable is set.
 
 `--tls-client-crl` names a CRL in PEM or DER, or a directory of `.crl`, `.pem` and `.der`
 files, and can be repeated. The server reads CRLs from disk only. A timer or cron job has
@@ -250,8 +252,9 @@ to download them, and should replace each file by renaming a complete one over i
 files are read within a minute and on SIGHUP. A set that does not load is logged, and the
 server keeps the CRLs it has until they expire.
 
-A certificate that a CRL lists is always refused. `--tls-client-crl-mode` decides what
-happens without a current CRL:
+Without `--tls-client-crl`, revocation is not checked. With it, a certificate that a CRL
+lists is always refused, and `--tls-client-crl-mode` decides what happens without a current
+CRL:
 
 * `require`, the default, fails closed. Every certificate below the trust anchor needs an
   unexpired CRL of its issuer, so an expired CRL locks its holders out.
@@ -267,9 +270,9 @@ minimum. The CA bundle is read once at startup, so a change to it needs a restar
 
 #### Connecting with a client certificate
 
-Every command that takes `--server`, along with `sparkles auth` and the MCP bridge, can
-present a client certificate. `--tls-identity FILE` reads a certificate chain and its
-private key from one PEM file:
+Every command that takes `--server`, along with `sparkles auth`, `sparkles ping` and the
+MCP bridge, can present a client certificate. `--tls-identity FILE` reads a certificate
+chain and its private key from one PEM file:
 
 ```sh
 sparkles query --server https://sparql.example.org --dataset wiki \
@@ -313,10 +316,11 @@ server's `--tls-client-ca` bundle therefore has to contain the issuing CAs, and 
 their root.
 
 The module is loaded when a command first connects, so neither the build nor a machine
-without a card needs any PKCS#11 library. The module's path must be absolute, and the module
-runs as code inside the process, so it must come from a trusted source. RSA, P-256 and
-P-384 keys on a card are supported on Unix. The `pkcs11` Cargo feature is on by default in
-the `sparkles` binary and off in the Rust client crate.
+without a card needs any PKCS#11 library. The module's path must be absolute, and the
+module runs as code inside the process, so it must come from a trusted source. A module
+that cannot be used from several threads is refused. RSA, P-256 and P-384 keys on a card
+are supported on Unix. The `pkcs11` Cargo feature is on by default in the `sparkles` binary
+and off in the Rust client crate.
 
 ### Endpoints and operations
 
@@ -9391,7 +9395,9 @@ front of the container, or `--tls-cert` and `--tls-key` on mounted files ([TLS](
 
 The image's health check runs `sparkles ping`, which asks for `/$/ready` over plain HTTP
 and then over HTTPS. On the loopback address it accepts the server's certificate without
-checking the name, since the certificate names the public host.
+checking the name, since the certificate names the public host. A server with
+`--tls-client-auth required` also needs `SPARKLES_TLS_IDENTITY` in the container's
+environment, with a mounted client certificate and key.
 `SPARKLES_HEALTHCHECK_PORT` sets the port when `serve` listens on another one than 3030.
 `SPARKLES_HEALTHCHECK_URL` sets the whole target, such as `https://127.0.0.1:8443`.
 

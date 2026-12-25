@@ -740,3 +740,79 @@ fn mcp_bridge() {
     let text = a[2]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.ends_with("true"), "{text}");
 }
+
+/// A client certificate signs in without a token, and it is what lets the health check
+/// through `--tls-client-auth required`.
+#[cfg(feature = "tls")]
+#[test]
+fn a_client_certificate_without_a_token() {
+    let data = |name: &str| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sparkles-tls/testdata")
+            .join(name)
+    };
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("auth.toml");
+    std::fs::write(
+        &cfg,
+        "version = 1\n[tls]\nprincipal = [\"cn\"]\n[external]\nallowed_users = [\"jane\"]\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (_child, port) = common::ServerProcess::start(
+        common::serve()
+            .args(["--mem", "wiki", "--tls-client-auth", "required"])
+            .arg("--data")
+            .arg(home.path().join("data"))
+            .arg("--auth-config")
+            .arg(&cfg)
+            .arg("--tls-cert")
+            .arg(data("server.pem"))
+            .arg("--tls-key")
+            .arg(data("server-key.pem"))
+            .arg("--tls-client-ca")
+            .arg(data("ca.pem")),
+        &home.path().join("server.log"),
+    );
+    let client = |args: &[&str]| {
+        let mut c = sparkles(home.path());
+        c.args(args).env_remove("SPARKLES_TLS_IDENTITY");
+        c
+    };
+
+    // the server's CA is not trusted here: a probe accepts any loopback certificate
+    let addr = format!("127.0.0.1:{port}");
+    let t0 = Instant::now();
+    loop {
+        let o = run(client(&["ping", &addr, "--tls-identity"]).arg(data("software.pem")));
+        if o.status.success() {
+            assert!(stdout(&o).contains("https://"), "{}", stdout(&o));
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "server did not answer: {}",
+            stderr(&o)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!run(&mut client(&["ping", &addr])).status.success());
+
+    let url = format!("https://{addr}");
+    let mut status = client(&["auth", "status", "--server", &url]);
+    status.env("SSL_CERT_FILE", data("ca.pem"));
+    let o = run(&mut status);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("not logged in"), "{}", stdout(&o));
+    let o = run(status.arg("--tls-identity").arg(data("software.pem")));
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("principal  cert:jane"),
+        "{}",
+        stdout(&o)
+    );
+}
