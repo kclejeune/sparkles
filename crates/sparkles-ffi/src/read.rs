@@ -2,13 +2,16 @@
 //! names. A read transaction, a write transaction (on its view after a flush) and the
 //! dataset outside a transaction (on the head snapshot) share them.
 
-use crate::encode::{self, Indexed, Item, Reader, RowWriter, TermTable};
+use crate::encode::{self, Borrowed, Indexed, Item, Reader, RowWriter, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
-use oxrdf::{NamedOrBlankNode, Term};
+use oxrdf::{NamedOrBlankNode, Term, TermRef};
 use parking_lot::Mutex;
 use sparkles::QuadIter;
-use sparkles::embed::{GraphMatch, QuadPattern, contains_in, count_in, quads_in, term_id_in};
+use sparkles::embed::{
+    GraphMatch, IdGraph, IdPattern, QuadPattern, contains_by_ids, contains_in, count_in,
+    quads_by_ids, quads_in, term_id_in,
+};
 use sparkles::id::Id;
 use sparkles::store::Snapshot;
 use std::sync::Arc;
@@ -69,6 +72,64 @@ fn pattern_of(g: Item, s: Item, p: Item, o: Item) -> Option<QuadPattern> {
         predicate,
         object,
     })
+}
+
+/// A pattern whose terms were looked up where they lie in the batch.
+enum Lookup {
+    /// the snapshot does not know one of the terms, so nothing matches
+    Absent,
+    Ids(IdPattern),
+    /// not looked up: the pattern has a term that needs an owned copy or a label, reads the
+    /// union graph, or has a term that cannot be in its position
+    Owned,
+}
+
+fn lookup_pattern(snap: &Snapshot, batch: &[u8]) -> Lookup {
+    let no_labels = |_: &str| -> Option<oxrdf::BlankNode> { None };
+    let mut r = Reader::new(batch, &no_labels);
+    let mut items = [Borrowed::None; 4];
+    for item in &mut items {
+        match r.borrowed() {
+            Some(read) => *item = read,
+            None => return Lookup::Owned,
+        }
+    }
+    let [g, s, p, o] = items;
+    let node =
+        |item: Borrowed<'_>| matches!(item, Borrowed::None | Borrowed::Term(TermRef::NamedNode(_)));
+    let graph = match g {
+        Borrowed::None => Some(IdGraph::Any),
+        Borrowed::DefaultGraph => Some(IdGraph::Default),
+        Borrowed::Term(TermRef::NamedNode(n)) if n.as_str() == encode::DEFAULT_GRAPH_IRI => {
+            Some(IdGraph::Default)
+        }
+        Borrowed::Term(TermRef::NamedNode(n)) if n.as_str() != encode::UNION_GRAPH_IRI => None,
+        _ => return Lookup::Owned,
+    };
+    if !node(s) || !node(p) || !matches!(o, Borrowed::None | Borrowed::Term(_)) {
+        return Lookup::Owned;
+    }
+    // the id of a bound term, `None` for a wildcard, or an error for an unknown term
+    let id = |item: Borrowed<'_>| match item {
+        Borrowed::Term(t) => term_id_in(snap, t).map(Some).ok_or(()),
+        _ => Ok(None),
+    };
+    let ids = || -> Result<IdPattern, ()> {
+        let subject = id(s)?;
+        let predicate = id(p)?;
+        let object = id(o)?;
+        let graph = match graph {
+            Some(graph) => graph,
+            None => id(g)?.map_or(IdGraph::Any, IdGraph::Named),
+        };
+        Ok(IdPattern {
+            graph,
+            subject,
+            predicate,
+            object,
+        })
+    };
+    ids().map_or(Lookup::Absent, Lookup::Ids)
 }
 
 /// One position of a pattern in a batch of probes, with a term as its index among the
@@ -407,13 +468,19 @@ impl SnapReader<'_> {
         first_rows: u32,
         named: bool,
     ) -> FfiResult<FindResult> {
-        let Some(p) = self.pattern(pattern)? else {
-            return Ok(FindResult {
-                batch: encode::empty_batch(4),
-                cursor: None,
-            });
+        let iter = match lookup_pattern(self.snap, pattern) {
+            Lookup::Absent => quads_by_ids(self.snap.clone(), None),
+            Lookup::Ids(p) => quads_by_ids(self.snap.clone(), Some(&p)),
+            Lookup::Owned => {
+                let Some(p) = self.pattern(pattern)? else {
+                    return Ok(FindResult {
+                        batch: encode::empty_batch(4),
+                        cursor: None,
+                    });
+                };
+                quads_in(self.snap.clone(), &p)
+            }
         };
-        let iter = quads_in(self.snap.clone(), &p);
         let mut st = CursorState {
             iter: if named {
                 iter.named_graphs_only()
@@ -536,6 +603,11 @@ impl SnapReader<'_> {
     }
 
     pub fn contains(&self, pattern: &[u8]) -> FfiResult<bool> {
+        match lookup_pattern(self.snap, pattern) {
+            Lookup::Absent => return Ok(false),
+            Lookup::Ids(p) => return Ok(contains_by_ids(self.snap, &p)?),
+            Lookup::Owned => {}
+        }
         match self.pattern(pattern)? {
             Some(p) => Ok(contains_in(self.snap, &p)?),
             None => Ok(false),
@@ -545,6 +617,24 @@ impl SnapReader<'_> {
     /// Return a complete immutable vocabulary probe when all four terms are
     /// stable. Never cache a negative lookup or a delta, composite or label ID.
     pub(crate) fn resolve_probe(&self, pattern: &[u8], out: &mut [i64; 5]) -> FfiResult<bool> {
+        match lookup_pattern(self.snap, pattern) {
+            Lookup::Absent => return Ok(false),
+            Lookup::Ids(p) => {
+                if !self.snap.union_default_graph
+                    && pattern.len() <= 512
+                    && let (Some(s), Some(pred), Some(o)) = (p.subject, p.predicate, p.object)
+                    && let Some(g) = match p.graph {
+                        IdGraph::Default => Some(Id::DEFAULT_GRAPH),
+                        IdGraph::Named(id) => Some(id),
+                        IdGraph::Any => None,
+                    }
+                {
+                    self.keep_probe([s, pred, o, g], out);
+                }
+                return Ok(contains_by_ids(self.snap, &p)?);
+            }
+            Lookup::Owned => {}
+        }
         let Some(p) = self.pattern(pattern)? else {
             return Ok(false);
         };
@@ -576,18 +666,23 @@ impl SnapReader<'_> {
                 return Ok(false);
             };
             let ids = [s, pred, o, g];
-            if ids
-                .iter()
-                .all(|id| *id == Id::DEFAULT_GRAPH || id.tag() == sparkles::id::Tag::Vocab)
-            {
-                out[0] = self.snap.generation.uid as i64;
-                for (dest, id) in out[1..].iter_mut().zip(ids) {
-                    *dest = id.0 as i64;
-                }
-            }
+            self.keep_probe(ids, out);
             return Ok(self.snap.contains(&ids)?);
         }
         Ok(contains_in(self.snap, &p)?)
+    }
+
+    /// Hand out the ids of a probe that stay valid for the generation, if they all do.
+    fn keep_probe(&self, ids: [Id; 4], out: &mut [i64; 5]) {
+        if ids
+            .iter()
+            .all(|id| *id == Id::DEFAULT_GRAPH || id.tag() == sparkles::id::Tag::Vocab)
+        {
+            out[0] = self.snap.generation.uid as i64;
+            for (dest, id) in out[1..].iter_mut().zip(ids) {
+                *dest = id.0 as i64;
+            }
+        }
     }
 
     /// Whether each pattern of a batch matches a quad: one byte per pattern, 1 for a

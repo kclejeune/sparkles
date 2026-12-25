@@ -545,6 +545,14 @@ no permit.
     `module-info.class` would require JNA's and Jena's module names and export the
     public packages only, and it needs a test that runs the library on the module path.
 
+### Patterns read in place
+
+`find`, `contains` and the first probe of a quad look the IRIs and the untagged literals
+of a pattern up in the bytes that Java sent, without an owned copy of a term, and match by
+their ids. A pattern with a blank node, a tagged or composite literal, a triple term, a
+repeat or the union graph is decoded as before. The answers and the errors are unchanged.
+The effect has not been timed, and item 33 keeps that measurement.
+
 ### Remaining integration contract
 
 Automatic ARQ fallback runs basic graph patterns in Sparkles while Jena evaluates the

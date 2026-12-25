@@ -26,8 +26,8 @@
 //! table (0 is unbound).
 
 use oxrdf::{
-    BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term,
-    TermRef, Triple,
+    BaseDirection, BlankNode, Literal, LiteralRef, NamedNode, NamedNodeRef, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Term, TermRef, Triple,
 };
 use rustc_hash::FxBuildHasher;
 use std::hash::{Hash, Hasher};
@@ -723,6 +723,17 @@ pub enum Item {
     Term(Term),
 }
 
+/// One item of a pattern whose text stays in the batch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Borrowed<'a> {
+    /// a wildcard
+    None,
+    DefaultGraph,
+    UnionGraph,
+    /// an IRI, or a literal without a language tag
+    Term(TermRef<'a>),
+}
+
 /// One item of an incoming batch whose reader keeps the batch's terms, such as a batch
 /// of probes: a term arrives once, and a repeat names it by its index among the terms
 /// written in full at the top level.
@@ -837,6 +848,35 @@ impl<'a> Reader<'a> {
                 self.seen.push(at);
                 Item::Term(t)
             }
+        })
+    }
+
+    /// The next item of a pattern without a copy of its text. `None` when the item is of a
+    /// kind that needs an owned term, which are blank nodes, tagged and composite literals,
+    /// triple terms and repeats, or when it is malformed. The caller then reads the pattern
+    /// again with [`item`](Self::item), which decodes it or reports what is wrong.
+    pub fn borrowed(&mut self) -> Option<Borrowed<'a>> {
+        let tag = self.byte().ok()?;
+        let typed = |v: &'a str, datatype: &'a str| {
+            (!sparkles::sparql::cdt::is_cdt(datatype))
+                .then(|| LiteralRef::new_typed_literal(v, NamedNodeRef::new_unchecked(datatype)))
+        };
+        Some(match tag {
+            NONE => Borrowed::None,
+            DEFAULT_GRAPH => Borrowed::DefaultGraph,
+            UNION_GRAPH => Borrowed::UnionGraph,
+            IRI => Borrowed::Term(NamedNodeRef::new_unchecked(self.string().ok()?).into()),
+            STRING => Borrowed::Term(LiteralRef::new_simple_literal(self.string().ok()?).into()),
+            COMMON => {
+                let v = self.string().ok()?;
+                let i = self.byte().ok()? as usize;
+                Borrowed::Term(typed(v, DATATYPES.get(i).copied()?)?.into())
+            }
+            TYPED => {
+                let v = self.string().ok()?;
+                Borrowed::Term(typed(v, self.string().ok()?)?.into())
+            }
+            _ => return None,
         })
     }
 

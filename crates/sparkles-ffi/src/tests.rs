@@ -459,6 +459,10 @@ fn contains_all_answers_each_pattern_as_contains_does() {
             .collect()
     };
     let expected = alone(&|pat| ds.contains(pat).unwrap());
+    // `contains` and `find` look a pattern of IRIs and untagged literals up where it lies
+    // in the batch, and `count` decodes its terms first
+    assert_eq!(alone(&|pat| ds.count(pat).unwrap() > 0), expected);
+    assert_eq!(alone(&|pat| !find_all(&ds, &pat).is_empty()), expected);
     assert_eq!(ds.contains_all(batch.clone()).unwrap(), expected);
     assert_eq!(
         expected,
