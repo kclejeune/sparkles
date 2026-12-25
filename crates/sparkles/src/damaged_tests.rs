@@ -1,5 +1,9 @@
 //! Datasets on disk with unreadable indexes, for the tests of failed reads.
 
+// The gate is here and not on the declaration, since `scripts/api-compat.py` accepts only
+// feature gates in the crate's root.
+#![cfg(all(test, unix))]
+
 use crate::io::{RdfFormat, Source};
 use crate::store::{Store, StoreOptions};
 use std::os::unix::fs::FileExt;
