@@ -160,7 +160,7 @@ export type RetentionGraph = {
   newest?: string | null;
   ageDays?: number;
   delete?: boolean;
-  kept?: 'recent' | 'no-time' | 'unconsolidated' | 'too-many-facts';
+  kept?: 'recent' | 'no-time' | 'unconsolidated' | 'too-many-facts' | 'gone';
 };
 
 /** What a retention dry run found: the graphs it would delete and those it keeps. */
@@ -185,4 +185,5 @@ export const KEPT_TEXT: Record<NonNullable<RetentionGraph['kept']>, string> = {
   'no-time': 'no time on its facts',
   unconsolidated: 'has facts no reviewed graph asserts',
   'too-many-facts': 'more than 5,000 facts',
+  gone: 'already deleted, or its deletion waits for review',
 };

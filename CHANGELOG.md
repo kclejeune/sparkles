@@ -98,6 +98,7 @@
 - **Input limits.** JSONPath filters in mappings nest at most 64 levels, and long `||` and
   `&&` chains no longer use stack in proportion to their length.
 - **Stored data.** Retention deletes a session graph only while it is as it was judged,
+  on `main` or on the review branch that holds the caller's updates,
   `GraphView::clear` refuses the union graph, and turning RDFS on read off flushes the
   directory. Writing one ingest profile keeps siblings that do not parse,
   `infer --query-default` refuses to replace a setting it cannot read,

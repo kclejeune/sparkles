@@ -1518,62 +1518,38 @@ async fn retention_task() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
 }
 
-/// A session graph written between retention's scan and its deletion is judged again: a
-/// recent fact keeps it, and a write elsewhere does not.
-#[tokio::test(flavor = "multi_thread")]
-async fn retention_keeps_a_graph_written_after_its_scan() {
-    use super::pipeline::{Approval, Ctx, Progress};
-    struct WriteBeforeDelete<F: Fn(usize)>(std::cell::Cell<usize>, F);
-    impl<F: Fn(usize)> Progress for WriteBeforeDelete<F> {
-        fn status(&self, s: super::Status, _: f32, _: Option<String>) {
-            if s == super::Status::Writing {
-                (self.1)(self.0.get());
-                self.0.set(self.0.get() + 1);
-            }
+/// A `Progress` that calls its function with the number of each graph that retention is
+/// about to delete.
+struct WriteBeforeDelete<F: Fn(usize)>(std::cell::Cell<usize>, F);
+
+impl<F: Fn(usize)> super::pipeline::Progress for WriteBeforeDelete<F> {
+    fn status(&self, s: super::Status, _: f32, _: Option<String>) {
+        if s == super::Status::Writing {
+            (self.1)(self.0.get());
+            self.0.set(self.0.get() + 1);
         }
-        fn estimate(&self, _: &Value) {}
-        fn confirm(&self) -> bool {
-            false
-        }
-        fn approval(&self, _: Approval) {}
     }
-    let (st, app) = app(None);
-    memory(&app, json!({})).await;
-    let org = st.get("org").unwrap();
-    let stamp = |g: &str, at: &str| {
-        format!(
-            "<{AGENTS}agent-7/sessions/{g}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> . }}\n"
-        )
-    };
-    let load = |trig: String| {
-        org.store
-            .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
-            .unwrap();
-    };
-    load(
-        ["s1", "s2", "s3"]
-            .map(|g| stamp(g, "2020-01-01T00:00:00Z"))
-            .concat(),
-    );
-    let now = chrono::Utc::now().to_rfc3339();
-    let progress = WriteBeforeDelete(Default::default(), |i| match i {
-        // a recent fact in the graph about to be deleted
-        0 => load(stamp("s1", &now)),
-        // a write to a graph that retention does not cover
-        1 => load("<urn:other> { <urn:a> <urn:b> <urn:c> . }".into()),
-        _ => {}
-    });
-    let cfg = crate::mcp::rest::config(&st, crate::mcp::rest::Mode::Write);
+    fn estimate(&self, _: &Value) {}
+    fn confirm(&self) -> bool {
+        false
+    }
+    fn approval(&self, _: super::pipeline::Approval) {}
+}
+
+/// A retention pass of `p` over the session graphs older than a year, which calls
+/// `before` ahead of each deletion.
+fn retain(st: &Arc<AppState>, p: &crate::auth::Principal, before: impl Fn(usize)) -> Value {
+    let progress = WriteBeforeDelete(Default::default(), before);
+    let cfg = crate::mcp::rest::config(st, crate::mcp::rest::Mode::Write);
     let server = crate::mcp::McpServer::new(st.clone(), cfg);
-    let p = crate::auth::Principal::local();
-    let ctx = Ctx {
+    let ctx = super::pipeline::Ctx {
         server: &server,
         models: None,
-        principal: &p,
+        principal: p,
         progress: &progress,
         deadline: std::time::Instant::now() + Duration::from_secs(60),
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        pdf: crate::ingest::runtime(&st).pdf.clone(),
+        pdf: crate::ingest::runtime(st).pdf.clone(),
         request_id: String::new(),
     };
     let req = super::maintain::RetentionRequest {
@@ -1585,35 +1561,190 @@ async fn retention_keeps_a_graph_written_after_its_scan() {
         scheduled: false,
     };
     let (out, _) = tokio::task::block_in_place(|| super::maintain::retention(&ctx, &req));
-    let out = out.unwrap();
-    let iri = |g: &str| format!("{AGENTS}agent-7/sessions/{g}");
-    for (g, kept) in [("s1", true), ("s2", false), ("s3", false)] {
-        assert_eq!(
-            ask(
-                &app,
-                &format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", iri(g))
-            )
-            .await,
-            kept,
-            "{g}: {out}"
-        );
-    }
-    let deleted: Vec<&str> = out["deleted"]
-        .as_array()
+    out.unwrap()
+}
+
+fn session_iri(g: &str) -> String {
+    format!("{AGENTS}agent-7/sessions/{g}")
+}
+
+/// A session graph with one time, as TriG.
+fn stamp(g: &str, at: &str) -> String {
+    format!(
+        "<{}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{at}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> . }}\n",
+        session_iri(g)
+    )
+}
+
+fn load_trig(st: &AppState, trig: String) {
+    st.get("org")
         .unwrap()
-        .iter()
-        .map(|d| d["graph"].as_str().unwrap())
-        .collect();
-    assert_eq!(deleted, [iri("s2"), iri("s3")], "{out}");
-    assert_eq!(out["delete"], json!([iri("s2"), iri("s3")]), "{out}");
-    assert!(out.get("errors").is_none(), "{out}");
-    let s1 = out["graphs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["graph"] == iri("s1"))
+        .store
+        .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
         .unwrap();
-    assert_eq!(s1["kept"], "recent", "{out}");
+}
+
+/// The names of the graphs that a retention pass deleted.
+fn deleted(out: &Value) -> Vec<&str> {
+    out["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["graph"].as_str().unwrap().rsplit('/').next().unwrap())
+        .collect()
+}
+
+/// Why a retention pass kept the session graph `g`.
+fn kept<'a>(out: &'a Value, g: &str) -> &'a Value {
+    &out["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["graph"] == session_iri(g))
+        .unwrap()["kept"]
+}
+
+const OLD: &str = "2020-01-01T00:00:00Z";
+
+/// A session graph written between retention's scan and its deletion is judged again: a
+/// recent fact keeps it, and a write elsewhere does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_a_graph_written_after_its_scan() {
+    let (st, app) = app(None);
+    memory(&app, json!({})).await;
+    load_trig(&st, ["s1", "s2", "s3"].map(|g| stamp(g, OLD)).concat());
+    let now = chrono::Utc::now().to_rfc3339();
+    let out = retain(&st, &crate::auth::Principal::local(), |i| match i {
+        // a recent fact in the graph about to be deleted
+        0 => load_trig(&st, stamp("s1", &now)),
+        // a write to a graph that retention does not cover
+        1 => load_trig(&st, "<urn:other> { <urn:a> <urn:b> <urn:c> . }".into()),
+        _ => {}
+    });
+    for (g, is_kept) in [("s1", true), ("s2", false), ("s3", false)] {
+        let q = format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", session_iri(g));
+        assert_eq!(ask(&app, &q).await, is_kept, "{g}: {out}");
+    }
+    assert_eq!(deleted(&out), ["s2", "s3"], "{out}");
+    assert_eq!(
+        out["delete"],
+        json!([session_iri("s2"), session_iri("s3")]),
+        "{out}"
+    );
+    assert!(out.get("errors").is_none(), "{out}");
+    assert_eq!(kept(&out, "s1"), "recent", "{out}");
+}
+
+/// A write that moves the head before one graph's deletion can have refreshed a graph
+/// that comes later, which is judged again too.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_a_later_graph_written_before_an_earlier_deletion() {
+    let (st, app) = app(None);
+    memory(&app, json!({})).await;
+    load_trig(&st, ["s1", "s2", "s3"].map(|g| stamp(g, OLD)).concat());
+    let now = chrono::Utc::now().to_rfc3339();
+    // whichever graph comes first, the others are written before it is deleted
+    let first = std::cell::Cell::new(true);
+    let out = retain(&st, &crate::auth::Principal::local(), |_| {
+        if first.replace(false) {
+            load_trig(&st, [stamp("s2", &now), stamp("s3", &now)].concat());
+        }
+    });
+    for (g, is_kept) in [("s1", false), ("s2", true), ("s3", true)] {
+        let q = format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", session_iri(g));
+        assert_eq!(ask(&app, &q).await, is_kept, "{g}: {out}");
+    }
+    assert_eq!(deleted(&out), ["s1"], "{out}");
+    assert_eq!(out["delete"], json!([session_iri("s1")]), "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    assert_eq!(kept(&out, "s2"), "recent", "{out}");
+    assert_eq!(kept(&out, "s3"), "recent", "{out}");
+}
+
+/// Deletions held for review go to the caller's review branch. A graph with newer facts
+/// there is kept, even when the heads of `main` and of the branch have the same number,
+/// and a write to the branch during the pass has its graphs judged again.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_judges_the_review_branch_it_deletes_on() {
+    use crate::auth::{Access, Grants, Kind, Level, Principal, Scheme};
+    let (st, app) = app(None);
+    memory(
+        &app,
+        json!({ "agents": { "agent-7": { "sparqlUpdates": "review" } } }),
+    )
+    .await;
+    load_trig(
+        &st,
+        ["s1", "s2", "s3", "s4"].map(|g| stamp(g, OLD)).concat(),
+    );
+    let p = Principal::new(
+        Kind::User,
+        "agent-7",
+        Scheme::Basic,
+        Access::of(Grants {
+            datasets: vec![("org".into(), Level::Admin)],
+            ..Default::default()
+        }),
+    );
+    // an update of agent-7, which is held on the review branch
+    let update = |u: String| {
+        let cfg = crate::mcp::rest::config(&st, crate::mcp::rest::Mode::Write);
+        let server = crate::mcp::McpServer::new(st.clone(), cfg);
+        let mut call = crate::mcp::Call {
+            arrived: std::time::Instant::now(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            request_id: String::new(),
+            principal: p.clone(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        let Value::Object(args) = json!({ "dataset": "org", "update": u }) else {
+            unreachable!()
+        };
+        let out = server
+            .run_now("sparql_update", args, &mut call)
+            .unwrap()
+            .into_json_value();
+        assert_eq!(out["reviewRequired"], true, "{out}");
+        out
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let fact = |g: &str| {
+        format!(
+            "INSERT DATA {{ GRAPH <{}> {{ <urn:x-{g}> <http://www.w3.org/ns/prov#generatedAtTime> \"{now}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> }} }}",
+            session_iri(g)
+        )
+    };
+    let held = tokio::task::block_in_place(|| update(fact("s1")));
+    // `main` gets a commit of the same number
+    load_trig(&st, "<urn:other> { <urn:a> <urn:b> <urn:c> . }".into());
+    let main = st.get("org").unwrap();
+    assert_eq!(held["commit"], main.store.head_commit().seq);
+    let out = retain(&st, &p, |i| {
+        if i == 0 {
+            update(fact("s3"));
+        }
+    });
+    assert_eq!(deleted(&out), ["s2", "s4"], "{out}");
+    assert!(out.get("errors").is_none(), "{out}");
+    assert_eq!(kept(&out, "s1"), "recent", "{out}");
+    assert_eq!(kept(&out, "s3"), "recent", "{out}");
+    let branch = held["reviewBranch"].as_str().unwrap();
+    let on_branch = st.branch_dataset(&main, branch).unwrap();
+    for (g, is_kept) in [("s1", true), ("s2", false), ("s3", true), ("s4", false)] {
+        let q = format!("ASK {{ GRAPH <{}> {{ ?s ?p ?o }} }}", session_iri(g));
+        assert!(ask(&app, &q).await, "{g} stays on main: {out}");
+        let r =
+            sparkles::sparql::query(on_branch.store.snapshot(), &q, &Default::default()).unwrap();
+        assert_eq!(r.boolean, is_kept, "{g}: {out}");
+    }
+    // a second pass finds the held deletions
+    let out = retain(&st, &p, |_| {});
+    assert_eq!(out["outcome"], "nothing-to-delete", "{out}");
+    assert_eq!(kept(&out, "s2"), "gone", "{out}");
 }
 
 /// §7.8: the values of an IRI column that names an existing class are linked with

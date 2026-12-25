@@ -10,18 +10,23 @@
 //!   checks for duplicates and conflicts.
 //! - `memory_retention_scan` reads the session graphs of agent memory with the time of
 //!   their newest fact and the facts that no reviewed graph asserts, and says which
-//!   graphs the retention of §8.4 deletes.
+//!   graphs the retention of §8.4 deletes. When the caller's updates are held on a
+//!   review branch, a graph is deleted only when it is due on that branch too. `head` is
+//!   the head of the branch a deletion is written to, for the `ifHead` of the update.
 
 use super::inbox::{ReifiedFact, asserting_graphs, copy_links, plain_facts, reified_facts};
-use super::{PROV, RDF_TYPE, Reader, SPK, values_iris};
+use super::{PROV, RDF_TYPE, Reader, SPK, policy, values_iris};
 use crate::mcp::Outcome;
-use crate::mcp::errors::ToolError;
+use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::tools::{Tools, bounded, parse};
+use crate::state::Dataset;
 use oxrdf::{NamedNode, Term};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sparkles::error::Error;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
 
 const MEM: &str = "urn:x-sparkles:mem:";
 const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
@@ -57,6 +62,16 @@ struct RetentionArgs {
     graphs: Option<Vec<String>>,
     require_consolidated: Option<bool>,
     timeout_seconds: Option<f64>,
+}
+
+/// The session graphs of one branch as retention judges them.
+struct SessionScan {
+    /// the commit they were read at
+    commit: u64,
+    /// each graph with `delete: true` or the reason it is kept
+    graphs: Vec<Value>,
+    /// the graphs to delete
+    delete: Vec<String>,
 }
 
 /// One triple of agent memory with the graphs and reifiers that assert it.
@@ -240,16 +255,82 @@ impl Tools<'_> {
         let ds = self.server.main_dataset(&p, a.dataset.as_deref())?;
         let ctx = self.ctx(&[], timeout.as_secs_f64());
         let deadline = self.call.arrived + timeout;
-        let r = self.reader(&ds, None, None, Some(false), deadline, &ctx)?;
-        let eng = |e: Error| ctx.engine(e);
         let memory = crate::assist::memory_settings(&self.server.state, &ds);
-        let rule = crate::assist::Retention {
+        let mut rule = crate::assist::Retention {
             after: a.after.clone(),
             graphs: a.graphs.clone().unwrap_or_default(),
             require_consolidated: a.require_consolidated.unwrap_or(true),
             every: None,
         };
-        let sessions: Vec<NamedNode> = agent_graphs(&r, &memory)
+        let on_main = self.judge_sessions(&ds, &memory, &rule, after, deadline, &ctx)?;
+        let SessionScan {
+            commit,
+            mut graphs,
+            mut delete,
+        } = on_main;
+        let mut head = commit;
+        // `sparql_update` holds this caller's deletions on a review branch, which can have
+        // facts that `main` does not, so a graph is deleted there only as it is there
+        if !delete.is_empty()
+            && let Some(plan) = policy::plan_update_redirect(self.server, &ds, self.call)?
+            && ds.store.branch_info(&plan.branch).is_ok()
+        {
+            let id =
+                policy::verify_queue_branch(&ds, &plan.branch, &self.call.principal, &plan.queue)?;
+            let branch = self
+                .server
+                .state
+                .branch_dataset_by_id(&ds, &plan.branch, id)
+                .map_err(|e| ctx.engine(e))?;
+            let call = policy::call_on_branch(self.call, Some(&plan.branch));
+            let on_branch = Tools {
+                server: self.server,
+                call: &call,
+            };
+            rule.graphs = delete.clone();
+            let held = on_branch.judge_sessions(&branch, &memory, &rule, after, deadline, &ctx)?;
+            head = held.commit;
+            delete.retain(|g| held.delete.contains(g));
+            for entry in &mut graphs {
+                let g = entry["graph"].clone();
+                if entry["delete"] != true || delete.iter().any(|d| g == d.as_str()) {
+                    continue;
+                }
+                // a graph without an entry is no longer on the branch: its deletion
+                // already waits for review
+                *entry = held
+                    .graphs
+                    .iter()
+                    .find(|e| e["graph"] == g)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "graph": g, "kept": "gone" }));
+            }
+        }
+        Ok(Outcome::Structured(json!({
+            "dataset": ds.name,
+            "commit": commit,
+            "head": head,
+            "after": a.after,
+            "afterDays": after,
+            "requireConsolidated": rule.require_consolidated,
+            "graphs": graphs,
+            "delete": delete,
+        })))
+    }
+
+    /// Judge the session graphs of `ds`, the dataset on this call's branch, by `rule`.
+    fn judge_sessions(
+        &self,
+        ds: &Arc<Dataset>,
+        memory: &crate::assist::MemorySettings,
+        rule: &crate::assist::Retention,
+        after: f64,
+        deadline: Instant,
+        ctx: &ErrorContext,
+    ) -> Result<SessionScan, ToolError> {
+        let r = self.reader(ds, None, None, Some(false), deadline, ctx)?;
+        let eng = |e: Error| ctx.engine(e);
+        let sessions: Vec<NamedNode> = agent_graphs(&r, memory)
             .map_err(eng)?
             .into_iter()
             .filter(|g| rule.covers(g.as_str()))
@@ -318,15 +399,11 @@ impl Tools<'_> {
             delete.push(g.as_str().to_string());
             graphs.push(j);
         }
-        Ok(Outcome::Structured(json!({
-            "dataset": ds.name,
-            "commit": r.commit(),
-            "after": a.after,
-            "afterDays": after,
-            "requireConsolidated": rule.require_consolidated,
-            "graphs": graphs,
-            "delete": delete,
-        })))
+        Ok(SessionScan {
+            commit: r.commit(),
+            graphs,
+            delete,
+        })
     }
 }
 

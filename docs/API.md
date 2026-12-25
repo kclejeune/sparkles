@@ -15538,8 +15538,11 @@ that of its newest `xsd:dateTime` under a `prov:`, `mem:`, `dcterms:modified` or
 its facts appears in no reviewed graph. The result lists each graph with `delete: true`
 or the reason it stays: `recent`, `no-time`, `unconsolidated` or `too-many-facts` (more
 than 5,000). Each deletion holds only while the dataset is as the pass read it. After
-another write the pass reads the graph again, so a graph that gained a recent or
-unconsolidated fact stays, and one that another writer removed is listed as `gone`. A
+another write the pass reads every graph that is left again, so a graph that gained a
+recent or unconsolidated fact stays, and one that another writer removed is listed as
+`gone`. When the memory settings hold the caller's updates for review, the deletions go to
+the caller's review branch. A graph is then deleted only when it is due on that branch as
+well as on `main`, and one whose deletion already waits there is listed as `gone`. A
 graph whose deletion keeps meeting other writes stays until the next pass and is listed in
 `errors` with `precondition-failed`. The `outcome` is `deleted`, `dry-run` or `nothing-to-delete`. A deleted
 graph stays in history and backups.
