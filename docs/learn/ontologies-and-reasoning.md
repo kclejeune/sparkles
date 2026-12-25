@@ -147,10 +147,10 @@ INSERT DATA { ops:refund-worker a ops:AutoDeployEligible }
 ```
 
 The statement is syntactically valid RDF, so parsers accept it. Return to the dataset
-page's reasoning panel, click **Materialize inferences** again, and run **Consistency
-checks** with **Use inferences** enabled (see
-[Reasoning and validation](../reasoning/README.md) for CLI and HTTP routes). The check
-reports the disjoint-class conflict (text rendering):
+page's reasoning panel and click **Re-run reasoning**, which reuses the recorded profile
+and input graphs. Then click **Run checks** under **Consistency checks** with **Use
+inferences** enabled (see [Reasoning and validation](../reasoning/README.md) for CLI and
+HTTP routes). The check reports the disjoint-class conflict (text rendering):
 
 ```text
 cax-dw         ops:refund-worker is an instance of the disjoint classes ops:AutoDeployEligible and ops:RequiresHumanApproval (uses inferences)
