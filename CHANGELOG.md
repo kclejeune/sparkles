@@ -44,6 +44,21 @@
   `--http2-ping-interval`.
 - Added the `sparkles_http_connections*` metrics. They count refused connections apart from
   the requests that a rate limit or a query budget refuses.
+
+### Live query profiling
+
+- The query page draws the plan of a query that runs longer than a second while it runs,
+  with each operator's state, rows, time and memory and a mark on the slowest one. **Stop**
+  keeps the plan with its last counts, and **Stop and explain** also explains it. **Plan on
+  pattern** shows the same counts on the drawing.
+- **Admin > Server** lists the running queries. The list and the one on the dataset page
+  open the live plan of a query and stop it.
+- A query sent with `Sparkles-Progress: true` reports its operators at
+  `GET /$/running/{id}`, as JSON or as server-sent events. The new state `ended` marks a
+  query that has finished, which stays readable for 60 seconds.
+- Added `sparkles query --progress`, which prints the operators of a local query, and
+  `QueryOptions::progress` for Rust callers.
+
 ### Agent memory coverage, timelines and episodes
 
 - `link_entities` now gives each candidate a `coverage` with the number of facts and graphs

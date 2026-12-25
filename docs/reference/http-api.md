@@ -72,6 +72,7 @@ Long-running routes return a task ID tracked under `/$/tasks`.
 | `/$/server/secrets`, `/$/server/secrets/{name}` | `GET`, `PUT`, `DELETE` | `server-admin` | List, seal or delete runtime model secrets. |
 | `/$/running`, `/$/running/{id}` | `GET`, `DELETE` | `any caller` | List running queries with their live progress, or cancel one. |
 | `/$/tasks`, `/$/tasks/{id}` | `GET`, `DELETE` | `any caller` | List, inspect or cancel background tasks. |
+| `/$/running`, `/$/running/{id}` | `GET`, `DELETE` | `any caller` | List running queries, follow [the progress](../API.md#live-query-progress) of one, or cancel it. |
 | `/$/views/{ds}`, `/$/views/{ds}/{name}`, `/$/views/{ds}/{name}/rebuild` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage and rebuild incremental views. |
 | `/$/view-graphs/{ds}`, `/$/view-graphs/{ds}/declassify` | `GET`, `POST` | `admin` | List the output graphs of views and declassify one. |
 | `/$/format`, `/$/lint` | `POST` | `any caller` | Format or lint SPARQL and RDF documents. |

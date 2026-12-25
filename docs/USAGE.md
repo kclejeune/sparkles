@@ -1252,7 +1252,11 @@ sparkles query --loc books --results csv 'SELECT ?title { ?book <https://example
 
 For other inputs, choose a file syntax and a destination. To inspect a plan
 without running the query, add `--explain`. Use `--time` for the executed plan
-and timing.
+and timing. Use `--progress` to profile a local query. It reports the slowest operator
+every second while the query runs. It then prints each operator's rows, time, processor
+time, peak memory and spilled bytes and ranks the slowest operators. Both go to standard
+error. For a query on a server, see
+[live query progress](API.md#live-query-progress).
 
 ```sh
 sparkles load    --loc db data/*.ttl.gz       # parallel bulk load (tdb2.tdbloader)
@@ -4997,6 +5001,29 @@ The numbers come from the plan the page already has, and the bar names its commi
 branch. An **Explain** shows estimates only. A reader whose view a graph grant limits gets
 actual rows only and no `⚠`. The Pattern pane beside the editor draws the plan only while
 its text is the text that ran. The result's Pattern tab always draws the text that ran.
+
+### The plan of a running query
+
+A query that runs longer than a second shows its plan before its result. Each operator has
+a state, which is `waiting`, `running`, `done` or `skipped`, with its rows and times so
+far. A scan also shows how much of its range it has read. The line above the tree gives
+the elapsed time, the rows sent, the memory that the operators hold and the spilled bytes.
+
+`●` marks the operator that took over half of the time so far, and `⚠` marks one whose
+rows reached ten times its estimate. With **Plan on pattern** on, the Pattern pane shows
+the same counts on the drawing. When the query ends, its result replaces the plan. The
+plan stays open if the Plan tab was chosen during the run. When an earlier result is still
+on screen, that result stays and the Plan tab opens the live plan.
+
+**Stop** cancels the query and keeps its plan with the last counts, which are partial.
+**Stop and explain** also opens the explanation of that plan. **Cancel** in the toolbar
+discards the run instead.
+
+**Running queries** on the **Admin > Server** page lists the queries that the reader may
+see, which for a server administrator are those of everyone. **Live plan** opens the plan
+of a query and **Stop** cancels it. The list on the dataset page has the same two actions.
+A query from another client has a live plan only when that client
+[asked for its progress](API.md#live-query-progress).
 
 ### From an operator to its patterns
 

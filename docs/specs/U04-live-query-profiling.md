@@ -1,8 +1,10 @@
 # U04: Live query profiling
 
-> **Status:** implemented in part (Phase 4)
+> **Status:** implemented in part (Phases 1, 2 and 4)
 >
-> **Phases:** The registry, cancellation and Phase 4 are available. Phase 1 specifies a
+> **Phases:** The registry, cancellation, the progress of the operators with their
+> hotspots, the live plan in the web UI and Phase 4 are available. The overhead
+> measurement and Phase 3 are not. Phase 1 specifies a
 > progress registry in the engine and server,
 > `GET /$/running/{id}` as JSON and server-sent events, cancellation by id, and the query
 > page's plan tree updating while a query runs. Phase 2 adds hot-spot marks, **Stop and
@@ -12,10 +14,12 @@
 > [U08](U08-visual-query-builder.md) and marks misestimates.
 >
 > **User docs:** [Usage: The plan on the pattern](../USAGE.md#the-plan-on-the-pattern) ·
+> [Usage: The plan of a running query](../USAGE.md#the-plan-of-a-running-query) ·
+> [API: Live query progress](../API.md#live-query-progress) ·
 > [API: Explain](../API.md#explain) · [Features](../visualization/README.md#web-ui)
 >
 > This is the design as written before implementation. The [Outcome](#outcome) section at
-> the end records how Phase 4 landed.
+> the end records what landed and where it differs.
 
 This design was written from the Sparkles code and specs: the executed plan with node
 ids that `/{ds}/sparql` returns in `meta.plan` and the query page draws with `PlanView`,
@@ -505,8 +509,8 @@ capabilities and remaining work are described by the spec status and Outcome.
     descriptions of per-operator progress;
   - the Sparkles code (`sparkles-core` executor and plan, `PlanView`, `explain.ts`) and
     specs C01, C12, C18, P03, P06 and X05.
-- **Implementation:** not built. No new dependency is planned. The server uses its
-  existing HTTP and event-stream code, and the UI its existing `SseParser`.
+- **Implementation:** written from the sources above. It adds no dependency. The server
+  uses its existing HTTP and event-stream code, and the UI its existing `SseParser`.
 - **Rejected** (spec §9):
   - progress inside the query response;
   - WebSockets;
@@ -526,8 +530,103 @@ has moved by 64 KiB. The memory is that of the whole query's budget, which inclu
 view prepared for a restricted caller. An eager execution reports its whole result as one
 batch, and a `provenance=why` query reports from its private circuit. The dataset page,
 the query page and `sparkles running` show them. These are figures of the whole query.
-Item 27 retains live progress per operator, hotspots and verified rewrites. Phase 4,
-item 102, shipped on 2026-10-23.
+Phase 4, item 102, shipped on 2026-10-23. The engine and server parts of Phases 1 and 2
+followed on 2026-12-24 and their web UI on 2026-12-25. Item 27 retains the overhead
+measurement and the verified rewrites of Phase 3.
+
+### Phases 1 and 2 (2026-12-25)
+
+**Engine.** `QueryOptions::progress` takes a `sparql::progress::Progress`, and
+`Progress::snapshot` reads it from any thread. Every query runs from the cursor executor,
+so the operators of the cursor report, and the sink of §3.4 in the eager executor was not
+needed. A watched query that the caller collects also runs from its cursor. The planned
+tree is registered before the first pull under the IDs of the executed plan. Each pull of
+an operator records an entry and a return, and everything spent since the previous event
+belongs to the operator that was on top. Elapsed time, thread processor time, charged query
+memory and spilled bytes are read at the same events. The parts therefore add up to the
+query's, and a snapshot taken during a long pull shows the operator that is at work. The
+memory of a batch moves to the parent with the batch. When the query ends, the counts of
+the executed plan replace the live ones.
+
+**Hotspots.** A snapshot ranks at most five operators by their own time. An operator with
+over half of the time so far is `hot`, and one whose rows reached ten times its estimate
+has `overEstimate`. Both rules are those of §2.1.
+
+**Server.** `Sparkles-Progress: true` asks for progress on the query routes and stored
+queries. `GET /$/running/{id}` returns the snapshot as JSON, or the `plan`, `progress` and
+`end` events of §3.2. The stream checks the caller's access before each event.
+[API](../API.md#live-query-progress) describes the members.
+
+**CLI.** `sparkles query --progress` profiles a local query. It names the slowest operator
+once a second on standard error and prints a table of the operators at the end. A remote
+query is refused, since `--progress` reads the engine directly.
+
+**Without progress.** An operator holds an empty `Option<Box<_>>`, so each pull of a batch
+tests one discriminant and reads no clock, lock or meter. A test counts the meter readings
+of a query without progress and finds none. That shows the design, and it is not a timing
+measurement. A6 and the 1% goal of §1 have not been measured.
+
+**Deviations.**
+
+- §3.4 planned relaxed atomic counters per node. The ledger needs the operator on top and
+  the last reading together, so one mutex per watched query guards it. It is taken twice
+  per batch and by readers.
+- `batches` replaces `runs`, since a cursor operator runs once and is pulled many times.
+- The snapshot's `memoryBytes` is the budget of the whole query, as in the list. The part
+  that the operators hold is `operatorMemoryBytes`.
+- `selfMs` is present in every state and not only for finished operators. `totalMs`,
+  `cpuMs`, the memory and spill members and `overEstimate` are additions.
+- The `end` event can be read any number of times in the 60 seconds after the end, not
+  once. At most 128 ended queries are kept.
+- The snapshot of a caller with a limited view also leaves out the memory, spill and
+  processor time, because the executed plan hides its counters from that caller.
+- The query text is in neither the list nor the snapshot. The plan names terms of the
+  query, and only the owner and server administrators read it.
+- An eager kernel, such as a property path that materializes, reports the operators
+  inside it when it has finished. They have rows and time and no memory or processor time.
+- `cpuMs` leaves out the work an operator gives to other threads.
+- A watched query is never run in place on the thread that accepted it, because that
+  thread also serves its progress.
+
+**Query page.** `ui/src/lib/progress.ts` reads the events and puts the counts where a
+finished plan has them, so the tree, the flame view, the operator strip, the pattern and
+the explanation draw a live plan with the code they had. The page opens the stream one
+second after it sends the query, and opens it again when it drops. A first run shows the
+live plan until its result arrives. A run that keeps an earlier result on screen shows the
+live plan when the Plan tab is chosen. **Stop** cancels by ID, waits at most one second for
+the last counts and keeps the tree. **Stop and explain** sends that tree to
+`POST /{ds}/sparql/explain` with `profile: "given"`. The states are words beside the
+operators, and the live region names the hot operator without a number, so that it speaks
+only when the operator or its state changes.
+
+**Other queries.** The server page has the Running queries card of §2.4. It and the
+dataset page's list open the live plan of a query by its ID and registration.
+
+**Live counts on the pattern (A18).** The live tree is a source of the plan overlay of
+§11, so its edges and chips show the rows so far, and the strip says **Running**.
+
+**Deviations of the UI.**
+
+- The toolbar's **Cancel** still discards the run. The **Stop** of the live plan keeps the
+  tree.
+- The page sends the header with every query that has a request ID, because it cannot know
+  which will run longer than a second. Downloads and replays do not send it.
+- The page does not have the text of a saved query, so its live plan offers **Stop** alone.
+- The Running queries card shows no query text, because the registry holds none.
+
+**Not built.** The measurement of §4.2 (A6) and Phase 3. Phase 3 stays separate from the
+progress code, which has no model or rewrite in it.
+
+**Tests.** `progress_tests.rs` compares the counts of each operator with the executed plan
+for scans, filters, joins, sorts, groups, optional parts, unions, paths, `LIMIT` and
+`CONSTRUCT`. It also covers the fraction of a scan, the ledger's arithmetic, the hotspot of
+a slow filter, a reader on another thread, a spilling sort, each outcome, limited views and
+cached results. The router tests in `router_tests/auth/progress.rs` cover the event stream,
+the JSON snapshot, other callers, cancellation, ended queries and refused requests.
+`progress.test.ts` covers the merging of events, reconnection, the marks and the stop.
+`ui/tests/mock/live-plan.spec.ts` drives the query page, A18 and the server page with a
+scripted stream, and `ui/tests/e2e/live-plan.spec.ts` runs A1 and A7 against a
+server.
 
 ### Phase 4 (2026-10-23)
 
@@ -574,7 +673,7 @@ is the only block of its kind and the plan has exactly one operator of the match
 such as one `BIND` and one `Bind`, and none otherwise. The Pattern pane's **Edit** button
 of a result moved into the pane's header, where it no longer covers the canvas buttons.
 
-**Deviations.** Live counts and A18 wait for Phases 1 and 2, which are not built. The
+**Deviations.** Live counts and A18 landed with Phases 1 and 2. The
 misestimate rule of PlanView, a ratio of ten or more either way, moved into
 `plan-pattern.ts`, and both views use it. A pattern inside a locked block counts toward
 the server's occurrence index but is not a triple of the drawing, so an equal pattern
@@ -636,8 +735,8 @@ beside its measurements with the states measured, partial, estimate only, unavai
 stale. The plan tree is one Tab stop that the arrow keys move in.
 
 The marks inherit the matching of Phase 4, so an equal pattern after a `UNION`, `GRAPH` or
-subquery can still name the wrong operator. Updates during a run wait for Phases 1 and 2,
-and memory per operator waits for the server to report it for more operators.
+subquery can still name the wrong operator. During a run the strip shows the live
+counts of Phases 1 and 2, which include the peak memory of each operator.
 
 ### Initial bindings in estimated plans
 

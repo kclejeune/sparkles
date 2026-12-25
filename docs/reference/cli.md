@@ -139,7 +139,7 @@ keeps running on the server.
 | Command | Purpose | Key flags and defaults | Lock / ownership |
 |---|---|---|---|
 | `load` | Bulk load RDF, CSV or TSV (`--create` for new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`, `--dry-run`, `--quiet`. | Write lock or HTTP upload. |
-| `query` | Run SELECT, ASK, CONSTRUCT or DESCRIBE. | `--loc`, `--data`, or `--server --dataset`; `--results text\|json\|csv\|tsv\|xml\|sparkles`, `--memory-mb`, `--at`, `--live`. | Local lock on `--loc` only. |
+| `query` | Run SELECT, ASK, CONSTRUCT or DESCRIBE. | `--loc`, `--data`, or `--server --dataset`; `--results text\|json\|csv\|tsv\|xml\|sparkles`, `--memory-mb`, `--at`, `--live`, `--progress` (local). | Local lock on `--loc` only. |
 | `update` | Execute SPARQL Update script or inline text. | `--loc` or `--server --dataset`, `--file`, `--dry-run`, `--message`. | Write lock or HTTP update. |
 | `patch` | Apply RDF Patch files, one commit per file. | `--loc` or `--server --dataset`, `--dry-run`. | Write lock or HTTP patch. |
 | `dump` | Export database or graph in any RDF syntax. | `--loc` or `--server --dataset`, `--format nq`, `--compress`, `--at`. | Local lock or HTTP. |

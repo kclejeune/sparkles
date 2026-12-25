@@ -106,7 +106,8 @@ This page consolidates the current technical and operational boundaries across a
 - Thesaurus trees page large hierarchies and display cross-dataset mapping labels, while `skosxl:labelRelation` and multi-graph notes or members stay read-only.
 - Derived frames are read-only, while Browse renders structured OWL and collection fields alongside SKOS-XL summaries.
 - Writes enforce branch grants and entity history includes blank-node commits, while co-editing does not broadcast across the store.
-- The Pattern pane keeps subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, unions inside unions and multi-variable `VALUES` as locked text without server formatting fallback, and **Plan on pattern** shows completed or explained plans only.
+- The Pattern pane keeps subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, unions inside unions and multi-variable `VALUES` as locked text without server formatting fallback.
+- The [live plan](API.md#live-query-progress) counts processor time on an operator's own thread only, and an operator that materializes reports the operators inside it once it has finished. Its overhead has not been measured ([item 27](ROADMAP-DETAILS.md)).
 - Graph layout runs client-side without server caching or binary transfer, the overview does not group by named graph, and WebGL omits interactive badges, parallel predicates, and self-loops.
 - Explore maps and facets apply the selected branch and bucket short date ranges by month.
 - The embedding map gives a caller limited to some graphs or triples the PCA layout only, for an index it names itself, and the server keeps projections in memory and not on disk.

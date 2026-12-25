@@ -155,6 +155,8 @@ paths, and budget pressure without an LLM, or rewrites notes with an `explain` m
 Streams enforce `--stream-idle-timeout` (default 60 s) and optional
 `--stream-transfer-timeout`.
 
+A running query reports its operators when it is asked to. `Sparkles-Progress: true` makes each operator's rows, time, processor time, memory and spilled bytes readable at `/$/running/{id}`, as JSON or as events, with a ranking of the slowest operators ([API.md](../API.md#live-query-progress)). `sparkles query --progress` prints the same for a local query. The query page draws the plan of a [query that is still running](../USAGE.md#the-plan-of-a-running-query).
+
 ![Plan on pattern overlaying estimated and actual rows](../images/plan-pattern.png)
 
 See [views](incremental-views.md), [formats](formats-and-tooling.md),

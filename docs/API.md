@@ -866,7 +866,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | PUT    | `/$/aggregate-errors/{ds}`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
 | DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
 | GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries as [`RunningQuery`](#running-queries) objects. The dataset filter is optional. Server administrators see all callers. |
-| GET    | `/$/running/{id}`             | Returns one active query by its `Sparkles-Query-Id`. An unknown or inaccessible query returns `404`. |
+| GET    | `/$/running/{id}`             | Returns one active query by its `Sparkles-Query-Id`, and the progress of its operators when it was asked for. `Accept: text/event-stream` follows it. See [Live query progress](#live-query-progress). An unknown or inaccessible query returns `404`. |
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
@@ -943,17 +943,6 @@ type DatasetQuota = {
   usedBytes: number;                // on-disk bytes of the dataset directory
 };
 
-type RunningQuery = {
-  id: string;
-  registration: string;
-  principal: string;
-  dataset: string;
-  branch: string;
-  startedAt: string;
-  elapsedMs: number;
-  state: "running" | "cancelling";
-};
-
 type Task = {
   id: string;
   kind: "compact" | "backup" | "reason" | "load" | "clone" | "export" | "text-rebuild" | "geo-index"
@@ -998,17 +987,43 @@ type RunningQuery = {
   registration: string;     // selects one query when several share an id
   dataset: string; branch: string; principal: string;
   startedAt: string; elapsedMs: number;
-  state: "running" | "cancelling";
+  state: "running" | "cancelling" | "ended";
   phase: "planning" | "executing" | "sorting" | "aggregating" | "streaming";
   rowsEmitted: number;
   memoryBytes: number;
   memoryLimitBytes?: number; // absent without a memory limit
   timeoutMs?: number;        // absent without a timeout
+  // the rest only from /$/running/{id}, for a query sent with Sparkles-Progress: true
+  plan?: CursorPlan;                // the planned tree, and the executed one after the end
+  nodes?: OperatorProgress[];       // each operator before those below it
+  hotspots?: { id: string; operator: string; selfMs: number; share: number; hot: boolean }[];
+  rowsSent?: number;                // solutions or triples handed to the response
+  operatorMemoryBytes?: number;     // the part of the query memory that the operators hold
+  spilledBytes?: number;
+  outcome?: "ok" | "cancelled" | "timeout" | "budget" | "error";   // once it has ended
+};
+
+type OperatorProgress = {
+  id: string;                       // the path in the plan, such as "0.1.2"
+  state: "waiting" | "running" | "done" | "skipped";
+  rows: number;                     // rows produced so far
+  batches: number;                  // batches handed to the parent
+  startedMs?: number;               // first asked for a row, since the query started
+  selfMs: number;                   // time in the operator itself
+  totalMs: number;                  // with the operators below it
+  cpuMs?: number;                   // processor time of the operator's own thread
+  memoryBytes?: number;             // query memory it holds
+  memoryPeakBytes?: number;
+  spilledBytes?: number;            // bytes it wrote to spill files
+  fraction?: number;                // 0..1 of the index range a scan has read
+  overEstimate?: number;            // rows over the estimate, once that is 10 or more
 };
 ```
 
 `GET /$/running`, `GET /$/running/{id}` and the `202` of a cancellation use this form. It
-never carries the text of the query or its bindings.
+never carries the text of the query or its bindings. The members from `plan` on are
+described under [Live query progress](#live-query-progress), and the plan names the
+patterns of the query.
 
 - `phase` is what the executor is doing. `sorting` and `aggregating` cover the reading of
   the input as well as the work on it, and the phase returns to the one before when the
@@ -1040,6 +1055,56 @@ callers have no private inventory. Different principals and different token scop
 can use the same ID independently. If an administrator sees several matches,
 inspection and cancellation return `409`. Include `?registration=` from the list
 to select one execution. The optional `?principal=` filter also narrows the matches.
+
+#### Live query progress
+
+A query sent with the header `Sparkles-Progress: true` reports its operators while it
+runs. The header works on every route that runs a SPARQL query of a dataset, including
+stored queries. A client that wants to follow the query also sends an `X-Request-Id` of
+its own, since it then knows the ID before the response starts.
+
+```sh
+curl -N -H 'Accept: text/event-stream' http://localhost:3030/$/running/slow-1 &
+curl -H 'Sparkles-Progress: true' -H 'X-Request-Id: slow-1' \
+  --data-urlencode 'query=SELECT ...' http://localhost:3030/ds/sparql
+```
+
+An authenticated caller owns its queries. An anonymous caller has no inventory, so on a
+server with access control only a server administrator can follow an anonymous query,
+under the ID that the response names.
+
+`GET /$/running/{id}` with `Accept: application/json` returns the `RunningQuery` as it is
+at that moment. With `Accept: text/event-stream` it returns these events.
+
+| Event | Data |
+|---|---|
+| `plan` | `id`, `registration`, `dataset`, `branch`, `startedAt` and the planned tree as `plan`. Sent once, before the first counts. |
+| `progress` | The members of `RunningQuery` from `nodes` on, with `elapsedMs`. `nodes` holds only the operators that changed since the last event. Sent every 250 ms while something changes. |
+| `end` | `id`, `outcome`, every operator, and the executed `plan`. The stream then closes. |
+| `error` | `error` and the code `access-changed`, when the caller lost access to the dataset. The stream then closes. |
+
+A stream waits up to five seconds for a query that has not arrived, so it can be opened
+first. The query stays readable for 60 seconds after its end, with the state `ended` in
+JSON and an `end` event in a stream. The server keeps at most 128 ended queries, and the
+list `/$/running` shows none of them. A stream on a query without the header answers
+`409` with the code `no-progress`.
+
+The operators have the IDs of the executed plan, and at the end their rows are the
+plan's `actualRows`. The time of a query is divided among its operators, so the `selfMs`
+of all operators add up to the `totalMs` of the root. The time that the response waits
+for its reader belongs to none. `hotspots` ranks at most five operators by `selfMs`, and
+`hot` marks one that took over half of the time so far. `cpuMs` covers the thread that
+ran the operator and leaves out work that the operator gave to other threads. An operator
+that a materializing parent runs inside itself gets its counts when that parent has
+finished, and has no memory or processor time of its own. A query answered from the result
+cache reports only the root. At most 10,000 operators are reported, and the work of the
+others counts for the nearest reported operator above them.
+
+A caller whose view hides graphs gets no `cpuMs`, memory, spill, `fraction` or
+`overEstimate`, as the executed plan hides its counters from the same caller.
+
+A query with the header always runs on the server's query threads and names the patterns
+in its plan. A query without the header reads no extra clock.
 
 ### Load progress
 

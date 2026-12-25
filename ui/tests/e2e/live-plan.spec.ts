@@ -1,5 +1,5 @@
 // The live plan against a real server (spec U04 §7): A1 shows the operators of a query that
-// is still running, A7 marks the slow filter and explains the stopped query, and A3 stops it.
+// is still running, and A7 marks the slow filter and explains the query once it is stopped.
 
 import { expect, open } from './fixtures';
 import { resultsRegion as results, runQuery } from '../helpers/query';

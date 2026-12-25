@@ -20,6 +20,7 @@ screenshot.
   unsupported clauses as locked text). **Build a query** opens the Pattern pane from a
   class in the Explore overview.
 - **Plan profiler and facets:** [compare estimated and actual rows](../USAGE.md#the-plan-on-the-pattern),
+  [watch and stop a running query](../USAGE.md#the-plan-of-a-running-query),
   [brush facets](../USAGE.md#facets-and-use-in-query),
   [pick entailment](../visualization/explore-and-query.md#reasoning-selector) and view
   result shortest paths.
@@ -77,7 +78,8 @@ screenshot.
   to a preset. Creating a dataset requires server-admin access; loading into an existing
   dataset requires whole-dataset write access.
 - **Datasets, views and jobs:** manage uploads, quotas, running queries, incremental
-  views, durable jobs, reasoning imports, validation guards and gate overrides. Large
+  views, durable jobs, reasoning imports, validation guards and gate overrides. **Admin > Server** lists the
+  running queries of all datasets. Large
   restricted views count against [read-view preparation limits](../server/README.md#read-view-preparation-limits).
 - **Backups, access and replication:** [verify restores](../deploy/backup-and-restore.md),
   issue scoped tokens, inspect replication lag and pause, resume, reseed, promote or
