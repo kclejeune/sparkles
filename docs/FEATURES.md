@@ -190,7 +190,7 @@ opens any of them.
 | Review a proposal | A [change request](API.md#change-requests) collects a branch's changes and gate results. The [Review tab](visualization/ontology-workbench.md#ontology-review) compares classified revisions. |
 | Preview a release | The [release board](visualization/ui-tour.md#release-board) shows which stored answers a merge changes or a gate blocks, and compares vocabulary locks. |
 | Define constraints | The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor) writes SHACL, draws the shapes as a diagram and validates samples. The schema diagram [marks constraints](visualization/ontology-workbench.md#ontology-review) that the data breaks. |
-| Edit records | [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) are generated from shapes. A save fails if another commit changed the same field. |
+| Edit records | [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) are generated from shapes and reach values at the end of a property path. A save fails if another commit changed the same field. |
 
 The query page's [Pattern pane](USAGE.md#the-pattern-pane) draws a query as a graph and
 writes edits back to its text. It edits triple patterns, filters, `OPTIONAL`, `UNION`,

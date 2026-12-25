@@ -17,6 +17,7 @@
     sameTerm,
     serverPatterns,
     termText,
+    valueReason,
     viewerOf,
     type Entry,
     type FieldResult,
@@ -121,6 +122,13 @@
   const full = $derived(
     c.maxCount !== undefined && entries.filter((e) => e.term).length >= c.maxCount,
   );
+  /**
+   * Whether the field takes one more value: one that cannot grow takes a new value only
+   * while fewer are left than it had.
+   */
+  const growable = $derived(
+    field.addable !== false || (!child && entries.length < field.values.length),
+  );
   const noted = $derived(serverPatterns(field));
   const inputTypeOf = (w: Widget) =>
     w === 'date'
@@ -166,7 +174,7 @@
     const e = entryOf(null, options_[option]?.widget ?? widget);
     if (e.lang === '' && options_[option]?.widget === 'text-lang')
       e.lang = options_[option].constraints.languageIn?.[0] ?? lang;
-    entries[i] = { ...e, key: entries[i].key, option };
+    entries[i] = { ...e, key: entries[i].key, from: entries[i].from, option };
   }
 
   function add() {
@@ -196,7 +204,7 @@
   }
 
   function choose(t: Term | null) {
-    entries = [t ? entryOf(t, widget) : entryOf(null, widget)];
+    entries = [{ ...entryOf(t, widget), from: entries[0]?.from }];
   }
 
   const boolTerm = (v: boolean): Term => ({
@@ -338,7 +346,7 @@
           {:else if e.readOnly && e.term}
             <div class="ro-value" id={inputId(i)} tabindex="-1" aria-describedby="{inputId(i)}-ro">
               <TermView term={e.term} {prefixes} />
-              <span class="faint small" id="{inputId(i)}-ro">in a graph you cannot write to</span>
+              <span class="faint small" id="{inputId(i)}-ro">{valueReason(e)}</span>
             </div>
           {:else if (ew === 'select' || ew === 'radio') && optionsOf(e).length}
             <select
@@ -484,7 +492,7 @@
           </div>
         {/if}
       {/each}
-      {#if many || (onaddchild && !entries.some((e) => e.term))}
+      {#if (many && growable) || (onaddchild && !entries.some((e) => e.term))}
         <button
           type="button"
           class="btn sm add"

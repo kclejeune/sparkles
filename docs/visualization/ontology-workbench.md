@@ -142,7 +142,9 @@ live validation, **Preview** and **Save**.
 
 - **Nested structures:** `sh:node` renders atomic blank-node subforms, SHACL 1.2 lists
   edit `rdf:List` entries, and node-level `sh:or`/`sh:xone` expose **Kind of** selectors
-  (switching removes values unique to the prior choice in the same save).
+  (switching removes values unique to the prior choice in the same save). Fields on
+  sequence, alternative and repeated paths edit the values that
+  [one triple holds](../API.md#the-form-model).
 - **Concurrency and limits:** previewing or saving on the opened branch checks `If-Match`
   and returns `412` on any head move, even if the loaded fields still match. Redirecting
   to an editing branch checks the original field values. Blank-node-named graphs stay

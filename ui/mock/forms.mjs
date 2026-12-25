@@ -143,6 +143,15 @@ const LAYOUTS = new Map([
           widget: 'entity',
           constraints: { class: [`${WORLD}Person`], nodeKind: `${SH}IRI` },
         },
+        {
+          // a sequence path, which ends at each contact
+          path: `<${WORLD}knows>/<${WORLD}email>`,
+          label: 'Contact emails',
+          group: NETWORK.iri,
+          order: 3,
+          widget: 'text',
+          constraints: { datatype: `${XSD}string` },
+        },
       ],
     },
   ],
@@ -356,7 +365,10 @@ const NODE_LAYOUTS = new Map([
   ],
 ]);
 
-const idOf = (path) => `<${path}>`;
+/** The predicates of a sequence path such as `<a>/<b>`, or null for a predicate. */
+const stepsOf = (path) =>
+  path.startsWith('<') ? [...path.matchAll(/<([^>]*)>/g)].map((m) => m[1]) : null;
+const idOf = (path) => (stepsOf(path) ? path : `<${path}>`);
 const named = (v) => ox.namedNode(v);
 
 function termJson(t) {
@@ -396,8 +408,46 @@ function layoutsOf(store, focus, map = LAYOUTS) {
   return { types, layouts: types.map((t) => map.get(t)).filter(Boolean) };
 }
 
-/** The values of a field: the objects of the focus and the predicate, in every graph. */
-const valuesOf = (store, focus, path) => store.match(focus, named(path), null, null);
+/** The nodes a sequence path's last step starts from, and that step's predicate. */
+function sitesOf(store, focus, path) {
+  const steps = stepsOf(path);
+  let nodes = [focus];
+  for (const p of steps.slice(0, -1)) {
+    const next = nodes.flatMap((n) => store.match(n, named(p), null, null).map((q) => q.object));
+    nodes = [...new Map(next.map((n) => [String(n), n])).values()];
+  }
+  return { nodes, predicate: named(steps.at(-1)) };
+}
+
+/** The triples that hold a field's values: the last step of its path, in every graph. */
+const valuesOf = (store, focus, path) => {
+  if (!stepsOf(path)) return store.match(focus, named(path), null, null);
+  const { nodes, predicate } = sitesOf(store, focus, path);
+  return nodes.flatMap((n) => store.match(n, predicate, null, null));
+};
+
+/**
+ * What a sequence path adds to a field, as the server decides it: a value that two triples
+ * hold is read-only, only a path that ends at one node takes a value of its own, and a
+ * field with neither is read-only.
+ */
+function pathField(store, focus, f, editable, values) {
+  if (!stepsOf(f.path)) return { values };
+  const count = (v) =>
+    values.filter((x) => JSON.stringify(x.term) === JSON.stringify(v.term)).length;
+  const out = values
+    .filter(
+      (v, i) => values.findIndex((x) => JSON.stringify(x.term) === JSON.stringify(v.term)) === i,
+    )
+    .map((v) => (count(v) > 1 ? { ...v, readOnly: true, reason: 'complex-path' } : v));
+  const addable = sitesOf(store, focus, f.path).nodes.length === 1;
+  const named = addable || out.some((v) => !v.readOnly);
+  return {
+    values: out,
+    ...(addable ? {} : { addable: false }),
+    ...(editable && !named ? { editable: false, reason: 'complex-path' } : {}),
+  };
+}
 
 /** The members of the `rdf:List` that `head` starts, or null when it is not one. */
 function listOf(store, head) {
@@ -524,22 +574,28 @@ function model(ds, focusIri, opts) {
         ...(f.editor ? { editor: f.editor } : {}),
         constraints: f.constraints,
         sources: [l.shape],
-        values: valuesOf(store, focus, f.path).map((q) => ({
-          term: termJson(q.object),
-          graph: q.graph.termType === 'DefaultGraph' ? null : q.graph.value,
-          ...(labelOf(store, q.object) ? { label: labelOf(store, q.object) } : {}),
-          // the mock's stand-in for a graph the caller cannot write
-          ...(q.graph.value.includes('readonly') ? { readOnly: true } : {}),
-          ...(f.constraints.list
-            ? {
-                items: (listOf(store, q.object) ?? []).map((t) => ({
-                  term: termJson(t),
-                  graph: null,
-                  ...(labelOf(store, t) ? { label: labelOf(store, t) } : {}),
-                })),
-              }
-            : {}),
-        })),
+        ...pathField(
+          store,
+          focus,
+          f,
+          opts.editable,
+          valuesOf(store, focus, f.path).map((q) => ({
+            term: termJson(q.object),
+            graph: q.graph.termType === 'DefaultGraph' ? null : q.graph.value,
+            ...(labelOf(store, q.object) ? { label: labelOf(store, q.object) } : {}),
+            // the mock's stand-in for a graph the caller cannot write
+            ...(q.graph.value.includes('readonly') ? { readOnly: true } : {}),
+            ...(f.constraints.list
+              ? {
+                  items: (listOf(store, q.object) ?? []).map((t) => ({
+                    term: termJson(t),
+                    graph: null,
+                    ...(labelOf(store, t) ? { label: labelOf(store, t) } : {}),
+                  })),
+                }
+              : {}),
+          })),
+        ),
       });
     }
   }
@@ -639,9 +695,16 @@ function plan(ds, body) {
       const f = fieldMap.get(c.field);
       if (!f) return { error: [400, { error: `no field ${c.field} in this form` }] };
       try {
+        // where the last step of a sequence path starts: a new value goes there
+        const ends = stepsOf(f.path) ? sitesOf(ds.store, node, f.path).nodes : null;
+        const places = [];
         for (const t of c.remove ?? []) {
           const v = rdfTerm(t, fresh);
-          for (const q of ds.store.match(node, named(f.path), v, null)) del.push(q);
+          const held = valuesOf(ds.store, node, f.path).filter((q) => q.object.equals(v));
+          if (ends && held.length !== 1)
+            return { error: [400, { error: `${c.field}: no single triple holds the value` }] };
+          places.push(held[0]?.subject);
+          for (const q of held) del.push(q);
           if (v.termType === 'BlankNode') removed.push(v);
         }
         if (c.list) {
@@ -659,8 +722,12 @@ function plan(ds, body) {
             );
           });
         }
-        for (const t of c.add ?? [])
-          ins.push(ox.quad(node, named(f.path), rdfTerm(t, fresh), ox.defaultGraph()));
+        for (const [k, t] of (c.add ?? []).entries()) {
+          const at = !ends ? node : ends.length === 1 ? ends[0] : places[k];
+          if (!at) return { error: [400, { error: `${c.field}: no place for a new value` }] };
+          const p = named(stepsOf(f.path)?.at(-1) ?? f.path);
+          ins.push(ox.quad(at, p, rdfTerm(t, fresh), ox.defaultGraph()));
+        }
       } catch (e) {
         return { error: [400, { error: String(e.message ?? e) }] };
       }
@@ -697,7 +764,7 @@ const quadJson = (op) => (q) => ({
 
 const result = (focus, f, value, component, message) => ({
   focusNode: termJson(focus),
-  resultPath: { type: 'uri', value: f.path },
+  resultPath: { type: stepsOf(f.path) ? 'path' : 'uri', value: f.path },
   value: value ? termJson(value) : null,
   sourceShape: { type: 'bnode', value: 'b0' },
   sourceConstraintComponent: { type: 'uri', value: `${SH}${component}ConstraintComponent` },

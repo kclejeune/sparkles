@@ -29,7 +29,7 @@ const DATA = `PREFIX ex: <${EX}> INSERT DATA {
 }`;
 
 /** A dataset with the data and the guard, one per test so that tests run in parallel. */
-async function people(request: APIRequestContext, name: string) {
+async function people(request: APIRequestContext, name: string, shapes = SHAPES) {
   const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'persistent' } });
   expect(made.ok(), await made.text()).toBe(true);
   const r = await request.post(`/${name}/update`, {
@@ -38,7 +38,7 @@ async function people(request: APIRequestContext, name: string) {
   });
   expect(r.ok(), await r.text()).toBe(true);
   const g = await request.put(`/$/validation/${name}`, {
-    data: { mode: 'reject', shapes: { inline: SHAPES } },
+    data: { mode: 'reject', shapes: { inline: shapes } },
   });
   expect(g.ok(), await g.text()).toBe(true);
 }
@@ -268,3 +268,21 @@ open('a new instance of a class gets a minted IRI', async ({ page, request }) =>
       .getByRole('textbox', { name: 'Name', exact: true }),
   ).toHaveValue('Carol King');
 });
+
+open(
+  'a value at the end of a sequence path is edited where it is stored',
+  async ({ page, request }) => {
+    const ds = 'forms-path';
+    const field = `sh:property [ sh:path ( ex:worksFor ex:name ) ; sh:name "Employer name" ;
+    sh:minLength 3 ; sh:order 5 ] .`;
+    await people(request, ds, SHAPES.replace(/\.$/, `; ${field}`));
+    const form = await openForm(page, ds);
+    const employer = form.locator('.ff', { hasText: 'Employer name' }).locator('input');
+    await expect(employer).toHaveValue('Acme Corp');
+    await employer.fill('Acme Ltd');
+    await form.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByText(/^Saved commit/)).toBeVisible();
+    const query = `ASK { <${EX}acme> <${EX}name> "Acme Ltd" FILTER NOT EXISTS { ?s <${EX}name> "Acme Corp" } }`;
+    expect(await ask(request, ds, query)).toBe(true);
+  },
+);

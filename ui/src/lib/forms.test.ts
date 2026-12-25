@@ -5,6 +5,7 @@ import {
   changeSet,
   checkField,
   choiceGroup,
+  complexPath,
   compilePattern,
   detachLost,
   diffValues,
@@ -21,7 +22,9 @@ import {
   optionOf,
   reachable,
   nestedField,
+  storedEntry,
   templateFits,
+  valueReason,
   type FormField,
   type FormModel,
   type FormNode,
@@ -699,4 +702,83 @@ it('keeps edits across conflicts on hidden and specialized fields in one conditi
   } finally {
     fetch.mockRestore();
   }
+});
+
+describe('fields with complex paths', () => {
+  const at = (value: string) => ({ term: lit(value), graph: null });
+  /** A path that ends at two places, so a new value needs the place of an old one. */
+  const names = (over: Partial<FormField> = {}) =>
+    field({
+      id: '<employer>/<name>',
+      path: '<employer>/<name>',
+      addable: false,
+      values: [at('A'), at('B'), at('C')],
+      ...over,
+    });
+  const model = (f: FormField) => ({ fields: [f] }) as unknown as FormModel;
+  const changes = (f: FormField, now: (Term | null)[], from: (Term | undefined)[]) =>
+    changeSet(model(f), { [f.id]: now }, {}, { [f.id]: from }).changes;
+
+  it('tells complex paths from predicates and inverse predicates', () => {
+    expect(['<urn:a/b?c+d|e*f>', '^<urn:a/b>'].map((id) => complexPath({ id }))).toEqual([
+      false,
+      false,
+    ]);
+    expect(
+      ['<urn:a>/<urn:b>', '<urn:a>|^<urn:b>', '<urn:a>*', '<urn:a>+', '(<urn:a>)?'].every((id) =>
+        complexPath({ id }),
+      ),
+    ).toBe(true);
+  });
+
+  it('puts each replacement at the position of the value it replaces', () => {
+    const from = [lit('A'), lit('B'), lit('C')];
+    // B is dropped, and A and C are edited, so C's new value follows A's
+    expect(changes(names(), [lit('A2'), lit('C2')], [from[0], from[2]])).toEqual([
+      {
+        field: '<employer>/<name>',
+        remove: [lit('A'), lit('C'), lit('B')],
+        add: [lit('A2'), lit('C2')],
+      },
+    ]);
+    // an emptied input removes its value and pairs with nothing
+    expect(changes(names(), [null, lit('B2'), lit('C')], from)).toEqual([
+      { field: '<employer>/<name>', remove: [lit('B'), lit('A')], add: [lit('B2')] },
+    ]);
+    // a value typed after a removal takes the place that is left
+    expect(changes(names(), [lit('A'), lit('C'), lit('N')], [from[0], from[2], undefined])).toEqual(
+      [{ field: '<employer>/<name>', remove: [lit('B')], add: [lit('N')] }],
+    );
+  });
+
+  it('refuses more new values than removed ones only where the field cannot grow', () => {
+    const now = [lit('A'), lit('B'), lit('C'), lit('D')];
+    const why = 'takes a new value only in place of an existing one';
+    expect(messages(names(), now)).toEqual([why]);
+    expect(messages(names(), [lit('A'), lit('B'), lit('D')])).toEqual([]);
+    expect(messages(names({ addable: undefined }), now)).toEqual([]);
+    // each option checks one value alone
+    const options = [{ shape: '_:a', label: 'Text', widget: 'text' as const, constraints: {} }];
+    expect(messages(names({ constraints: { or: { kind: 'or', options } } }), [lit('Z')])).toEqual(
+      [],
+    );
+  });
+
+  it('keeps the stored value and the reason of a read-only one on its entry', () => {
+    const shared = { ...at('A'), readOnly: true, reason: 'complex-path' as const };
+    const e = storedEntry(shared, 'text');
+    expect(e).toMatchObject({ from: lit('A'), readOnly: true, reason: 'complex-path' });
+    expect(valueReason(e)).toContain('more than one statement');
+    expect(valueReason(storedEntry({ ...at('A'), readOnly: true }, 'text'))).toBe(
+      'in a graph you cannot write to',
+    );
+  });
+
+  it('does not write a lost child again without the steps of its complex path', () => {
+    const child = (f: FormField): Record<string, FormNode> => ({
+      b1: { key: 'b1', term: { type: 'bnode', value: 'b1' }, fields: [f], isNew: false },
+    });
+    expect(detachLost(child(names({ addable: undefined })), {}, ['b1'], '<addr>')).toBeNull();
+    expect(detachLost(child(names({ values: [] })), {}, ['b1'], '<addr>')).not.toBeNull();
+  });
 });

@@ -5383,8 +5383,12 @@ entity pickers for `sh:class` and IRIs, and generic term inputs otherwise), and 
 known `dash:editor` and `dash:viewer` overrides.
 
 Unshaped triples appear read-only under **Other properties**. Hidden fields are omitted,
-and `dash:readOnly`, write-protected or complex-path fields are shown read-only with the
+and `dash:readOnly` or write-protected fields are shown read-only with the
 reason beside them (values in unwritable graphs stay read-only inside editable fields).
+A field on a sequence, alternative or repeated path, such as the name of an employer, edits
+the statement at the end of the path, which may belong to another resource. A value that
+several statements lead to stays read-only. When the path ends at several resources, a new
+value takes the place of an existing one, and the form offers no other way to add one.
 Date-time values preserve their timezone on edit, and new `xsd:dateTimeStamp` values take
 the browser's offset.
 
@@ -5401,9 +5405,8 @@ The form's fields follow the property shapes:
 - A field whose `sh:or` or `sh:xone` names alternative value shapes offers a **Kind of**
   select for each value, which chooses the constraints the browser checks and the widget
   that edits the value.
-
-Node-level alternatives with their own properties are not offered as a choice, and nested
-values reached through complex paths are read-only.
+- Nested values at the end of a sequence, alternative or repeated path open as nested forms
+  too.
 
 A class that a node shape targets gets **New instance** in the schema tab, which opens an
 empty form at `/ui/datasets/{name}/edit?class=…`. The first save mints the resource's IRI

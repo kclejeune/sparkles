@@ -22,6 +22,7 @@
     choiceGroup,
     detachLost,
     entryOf,
+    storedEntry,
     fieldDomId,
     fieldKey,
     grouped,
@@ -153,7 +154,11 @@
       const id = fieldKey(key, f.id);
       if (!entries[id].length) entries[id] = entriesOf({ ...f, values: [] }, model);
       else if (widgetOf(f) !== before.find((x) => x.id === f.id)?.widget)
-        entries[id] = entries[id].map((e) => entryOf(e.term, widgetOf(f), e.label, e.readOnly));
+        entries[id] = entries[id].map((e) => ({
+          ...entryOf(e.term, widgetOf(f), e.label, e.readOnly),
+          from: e.from,
+          reason: e.reason,
+        }));
     }
     confirmed = null;
     check = null;
@@ -173,13 +178,13 @@
     // a list field edits the members of its list
     if (f.constraints.list) {
       const mw = f.constraints.list.memberWidget;
-      return listItems(f).map((v) => entryOf(v.term, mw, v.label, v.readOnly));
+      return listItems(f).map((v) => storedEntry(v, mw));
     }
     const or = f.constraints.or;
     const out = f.values.map((v) => {
-      if (!or) return entryOf(v.term, w, v.label, v.readOnly);
+      if (!or) return storedEntry(v, w);
       const o = optionOf(f, v.term);
-      return { ...entryOf(v.term, or.options[o].widget, v.label, v.readOnly), option: o };
+      return { ...storedEntry(v, or.options[o].widget), option: o };
     });
     // a nested field adds children with its button; radio groups and checkbox lists render
     // from the options, not from the entries
@@ -284,6 +289,10 @@
   const current = $derived(
     Object.fromEntries(Object.entries(entries).map(([id, es]) => [id, es.map((e) => e.term)])),
   );
+  /** The stored value each of those terms started from. */
+  const origins = $derived(
+    Object.fromEntries(Object.entries(entries).map(([id, es]) => [id, es.map((e) => e.from)])),
+  );
   /** The fields the form shows by key: the root's, and those of reachable children. */
   const liveFields = $derived.by(() => {
     const out: [string, Field][] = selected.map((f) => [f.id, f]);
@@ -326,7 +335,9 @@
     return out;
   });
   const problemCount = $derived(Object.values(problems).reduce((n, p) => n + p.length, 0));
-  const changes = $derived(model ? changeSet(model, current, nodes) : { changes: [], expect: {} });
+  const changes = $derived(
+    model ? changeSet(model, current, nodes, origins) : { changes: [], expect: {} },
+  );
   /** A new instance's save writes its type even when no field has a value. */
   const nChanges = $derived(changeCount(changes) + (cls ? 1 : 0));
   const changeKey = $derived(JSON.stringify(changes));
@@ -610,11 +621,12 @@
     if (!conflicts.length) conflicts = null;
   }
 
-  /** Whether a field can take a new nested child: a template fits its `sh:node` shapes. */
+  /** Whether a field can take a new nested child: it can grow and a template fits its `sh:node` shapes. */
   function canAdd(f: Field) {
     return (
       editable &&
       f.editable &&
+      f.addable !== false &&
       nestedField(f) &&
       !!model?.templates?.some((t) => templateFits(t, f))
     );

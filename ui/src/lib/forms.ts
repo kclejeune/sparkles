@@ -75,6 +75,8 @@ export type FormValue = {
   graph: string | null;
   label?: string;
   readOnly?: boolean;
+  /** Why a read-only value cannot change, when its graph is not the reason. */
+  reason?: 'complex-path';
   /** The members of an `rdf:List` value of a list field, in order. */
   items?: FormValue[];
 };
@@ -105,6 +107,11 @@ export type FormField = {
   sources: string[];
   values: FormValue[];
   truncated?: boolean;
+  /**
+   * `false` when a change adds no more values than it removes: the path ends at several
+   * places, so each new value takes the place of a removed one.
+   */
+  addable?: boolean;
 };
 
 /** The fields of a nested node: a pooled child, or the template of a new one. */
@@ -120,7 +127,6 @@ export type NestedNode = NodeModel & {
   anchors: { parent: string; field: string; graph: string | null; inverse: boolean }[];
 };
 
-/** The empty form of a new child under a field whose `sh:node` shapes are `shapes`. */
 /** The empty form of a new child under a field whose `constraints.node` is `node`. */
 export type NestedTemplate = NodeModel & { node: string[] };
 
@@ -173,11 +179,17 @@ export const REASONS: Record<ReadOnlyReason, string> = {
   readOnly: 'The shape marks this field read-only (dash:readOnly).',
   protected: 'You do not have permission to change this property.',
   graph: 'New values would go to a graph you cannot write to.',
-  'complex-path': "This field's path is too complex to edit in a form.",
+  'complex-path': "This field's path does not lead to a single statement to change.",
   'too-many': 'This field has more values than a form can list.',
   list: 'This field does not hold exactly one well-formed list.',
   state: 'This form shows a past state, or you do not have permission to save.',
 };
+
+/** The words beside one read-only value of an editable field. */
+export const valueReason = (v: { reason?: FormValue['reason'] }): string =>
+  v.reason === 'complex-path'
+    ? 'reached by more than one statement, or by one that leads to other values too'
+    : 'in a graph you cannot write to';
 
 const DASH = 'http://datashapes.org/dash#';
 
@@ -313,7 +325,12 @@ function boundText(t: Term): string {
 
 /** A field with only the value constraints `c`: one option, or a list's members. */
 export function valueField(f: FormField, c: Constraints, widget: Widget): FormField {
-  return { ...f, widget, constraints: { ...c, minCount: undefined, maxCount: undefined } };
+  return {
+    ...f,
+    widget,
+    addable: undefined,
+    constraints: { ...c, minCount: undefined, maxCount: undefined },
+  };
 }
 
 /** The pseudo-fields of a field's options, which check and edit one value each. */
@@ -428,6 +445,14 @@ export function checkField(f: FormField, values: (Term | null)[]): Problem[] {
       index: null,
       message: c.maxCount === 1 ? 'takes one value' : `takes at most ${c.maxCount} values`,
     });
+  if (f.addable === false) {
+    const d = diffValues(
+      f.values.map((v) => v.term),
+      present.map(({ v }) => v),
+    );
+    if (d.add.length > d.remove.length)
+      out.push({ index: null, message: 'takes a new value only in place of an existing one' });
+  }
   if (c.uniqueLang) {
     const seen = new Set<string>();
     for (const { v } of present) {
@@ -476,8 +501,12 @@ export type Entry = {
   label?: string;
   /** the timezone of a date-time value, which the input does not show */
   zone?: string;
-  /** the value sits in a graph the person cannot write, so it is shown and kept */
+  /** the value cannot change, so it is shown and kept */
   readOnly?: boolean;
+  /** why it cannot, when its graph is not the reason */
+  reason?: FormValue['reason'];
+  /** the stored value the entry started from, which an edit of it replaces */
+  from?: Term;
   /** the option of an `sh:or` or `sh:xone` field the value takes */
   option?: number;
 };
@@ -511,6 +540,13 @@ export function entryOf(
     ...(readOnly ? { readOnly } : {}),
   };
 }
+
+/** The entry of a stored value, which remembers the value that an edit replaces. */
+export const storedEntry = (v: FormValue, widget: Widget): Entry => ({
+  ...entryOf(v.term, widget, v.label, v.readOnly),
+  from: v.term,
+  ...(v.reason ? { reason: v.reason } : {}),
+});
 
 /** The offset of the browser's timezone at a local date-time, as `+hh:mm` or `Z`. */
 export function localZone(text: string): string {
@@ -636,6 +672,31 @@ export function diffValues(loaded: Term[], current: Term[]): { remove: Term[]; a
 }
 
 /**
+ * Order a change so that each added value stands at the position of the removed value it
+ * replaces. `origins` has the stored value that each of the `current` values started
+ * from. The other values follow in their order.
+ */
+export function pairReplacements(
+  d: { remove: Term[]; add: Term[] },
+  current: (Term | null)[],
+  origins: (Term | undefined)[],
+): { remove: Term[]; add: Term[] } {
+  const remove = [...d.remove];
+  const add = [...d.add];
+  const paired: { remove: Term[]; add: Term[] } = { remove: [], add: [] };
+  current.forEach((t, i) => {
+    const from = origins[i];
+    if (!t || !from) return;
+    const r = remove.findIndex((x) => sameTerm(x, from));
+    const a = add.findIndex((x) => sameTerm(x, t));
+    if (r < 0 || a < 0) return;
+    paired.remove.push(...remove.splice(r, 1));
+    paired.add.push(...add.splice(a, 1));
+  });
+  return { remove: [...paired.remove, ...remove], add: [...paired.add, ...add] };
+}
+
+/**
  * A change to one field: values to remove and to add, or for a list field the members
  * its list takes (`list`).
  */
@@ -662,18 +723,24 @@ export type ChangeSet = {
 /** The state key of a field: its id on the root, `{node} {id}` on a nested node. */
 export const fieldKey = (node: string | null, id: string) => (node ? `${node} ${id}` : id);
 
+/** Whether a field's path is a sequence, an alternative or repeated, by its id. */
+export const complexPath = (f: Pick<FormField, 'id'>) =>
+  /[/|*+?]/.test(f.id.replace(/<[^<>]*>/g, ''));
+
 /** The changes of one node's fields, read from `current` by their keys. */
 function fieldChanges(
   fields: FormField[],
   node: string | null,
   current: Record<string, (Term | null)[]>,
   loadedToo: boolean,
+  origins: Record<string, (Term | undefined)[]>,
 ): { changes: FieldChange[]; expect: Record<string, Term[]> } {
   const changes: FieldChange[] = [];
   const expect: Record<string, Term[]> = {};
   for (const f of fields) {
     if (!f.editable) continue;
-    const now = (current[fieldKey(node, f.id)] ?? []).filter((t): t is Term => t !== null);
+    const key = fieldKey(node, f.id);
+    const now = (current[key] ?? []).filter((t): t is Term => t !== null);
     if (f.constraints.list) {
       const loaded = listItems(f).map((v) => v.term);
       const same = loaded.length === now.length && loaded.every((t, i) => sameTerm(t, now[i]));
@@ -685,7 +752,10 @@ function fieldChanges(
     const loaded = f.values.map((v) => v.term);
     const d = diffValues(loaded, now);
     if (!d.remove.length && !d.add.length) continue;
-    changes.push({ field: f.id, ...d });
+    changes.push({
+      field: f.id,
+      ...(f.addable === false ? pairReplacements(d, current[key] ?? [], origins[key] ?? []) : d),
+    });
     if (loadedToo) expect[f.id] = distinct(loaded);
   }
   return { changes, expect };
@@ -734,7 +804,8 @@ export function reachable(
  * writes every value the form shows again under new nodes. A person who keeps their own
  * values of a field whose child another commit removed gets the whole child back, not
  * only the fields they changed. `null` when the form cannot rebuild the children whole:
- * a value it cannot write (a read-only field or a value in another graph), a node
+ * a value it cannot write (a read-only field, a value in another graph or one behind a
+ * complex path, whose steps in between went with the child), a node
  * reached twice (a cycle or a shared node), or a node that a node outside them also
  * holds through another field than `edge`, the field whose conflict is resolved.
  */
@@ -754,7 +825,8 @@ export function detachLost(
     closure.add(key);
     for (const f of n.fields) {
       const now = current[fieldKey(key, f.id)] ?? [];
-      if ((!f.editable && f.values.length) || f.values.some((v) => v.readOnly)) return null;
+      if (((!f.editable || complexPath(f)) && f.values.length) || f.values.some((v) => v.readOnly))
+        return null;
       if (!f.constraints.node?.length) continue;
       for (const t of now)
         if (t?.type === 'bnode' && nodes[t.value] && !nodes[t.value].isNew) queue.push(t.value);
@@ -789,21 +861,23 @@ export const nestedField = (f: FormField) =>
 /**
  * The change set of a form: the changed editable fields and their loaded values, and the
  * changes of the nested children still reachable from the root through the current
- * values, with the entries of the nodes on the way to a changed or new one.
+ * values, with the entries of the nodes on the way to a changed or new one. `origins`
+ * has the stored value each current value started from, by the same keys.
  */
 export function changeSet(
   model: FormModel,
   current: Record<string, (Term | null)[]>,
   nodes: Record<string, FormNode> = {},
+  origins: Record<string, (Term | undefined)[]> = {},
 ): ChangeSet {
-  const root = fieldChanges(model.fields, null, current, true);
+  const root = fieldChanges(model.fields, null, current, true, origins);
   const nested: NodeChange[] = [];
   // the reachable nodes, with the edge each was reached through
   const reached = reachable(model, current, nodes);
   const entries = new Map<string, NodeChange>();
   const needed = new Set<string>();
   for (const r of reached) {
-    const c = fieldChanges(r.node.fields, r.node.key, current, !r.node.isNew);
+    const c = fieldChanges(r.node.fields, r.node.key, current, !r.node.isNew, origins);
     const e: NodeChange = {
       node: r.node.term,
       ...(r.parent ? { parent: nodes[r.parent].term } : {}),

@@ -20,7 +20,8 @@ Checks discover shape-dependent targets beyond two hops and refuse incomplete ad
 * [Capabilities and limits](../../visualization/README.md#web-ui).
 
 Forms expose node-level alternatives and show values from blank-named graphs
-read-only. Roadmap items 613 and 615 track complex nested paths and the remaining
-target-node expression producers. [C29](../C29-bounded-view-preparation/README.md) supplies the controlled physical
+read-only. Values of sequence, alternative and repeated paths are edited where the path
+names one triple, and checks complete for shapes whose targets and queries read the data
+within the discovery allowance. [C29](../C29-bounded-view-preparation/README.md) supplies the controlled physical
 readers shared across guarded reads and form preparation. Ordinary SHACL validation has its
 own supported language and resource contract.

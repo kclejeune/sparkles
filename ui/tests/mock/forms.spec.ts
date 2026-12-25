@@ -295,6 +295,58 @@ test('a value in a graph the person cannot write is shown read-only', async ({ p
   await expect(offices.getByRole('button', { name: /Add Offices/ })).toBeEnabled();
 });
 
+test('a field through a sequence path edits the triple each value names', async ({
+  page,
+  request,
+}) => {
+  await update(
+    request,
+    `INSERT DATA {
+      ex:hub a ex:Person ; rdfs:label "Hub Person"@en ; ex:worksFor ex:andes ;
+        ex:knows ex:spokeA , ex:spokeB , ex:spokeC .
+      ex:spokeA a ex:Person ; rdfs:label "Spoke A"@en ; ex:email "a@old.example" , "all@old.example" .
+      ex:spokeB a ex:Person ; rdfs:label "Spoke B"@en ; ex:email "b@old.example" , "all@old.example" .
+      ex:spokeC a ex:Person ; rdfs:label "Spoke C"@en ; ex:email "c@old.example" .
+      ex:lone a ex:Person ; rdfs:label "Lone Person"@en ; ex:worksFor ex:andes ; ex:knows ex:spokeC .
+    }`,
+  );
+  const form = await openEdit(page, 'hub');
+  const emails = form.locator('.ff', { hasText: 'Contact emails' });
+  // the value that two contacts share names no single triple
+  await expect(emails.locator('.ro-value')).toContainText('all@old.example');
+  await expect(emails.locator('.ro-value')).toContainText('reached by more than one statement');
+  // three contacts have no single place for a new value
+  const add = emails.getByRole('button', { name: '+ Add Contact emails' });
+  await expect(add).toHaveCount(0);
+  const values = () =>
+    emails.locator('input').evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
+  expect((await values()).sort()).toEqual(['a@old.example', 'b@old.example', 'c@old.example']);
+  // drop the first value and edit the last: the new value goes to the last one's contact
+  const [first, , last] = await values();
+  await emails.getByRole('button', { name: 'Remove Contact emails 1' }).click();
+  await expect(add).toBeVisible();
+  await emails.locator('input').last().fill('new@example.org');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByText(/^Saved commit/)).toBeVisible();
+  const spoke = (v: string) => `spoke${v[0].toUpperCase()}`;
+  const r = await request.get(`/${DS}/sparql`, {
+    params: {
+      query: `SELECT ?s ?e { ?s <${W}email> ?e FILTER(STRSTARTS(STR(?s), "${W}spoke")) }`,
+    },
+    headers: { Accept: 'application/sparql-results+json' },
+  });
+  const rows = (await r.json()).results.bindings.map(
+    (b: { s: { value: string }; e: { value: string } }) =>
+      `${b.s.value.slice(W.length)} ${b.e.value}`,
+  );
+  expect(rows).toContain(`${spoke(last)} new@example.org`);
+  expect(rows).not.toContain(`${spoke(first)} ${first}`);
+  expect(rows).toHaveLength(4);
+  // a path with one end takes new values
+  const lone = await openEdit(page, 'lone');
+  await expect(lone.getByRole('button', { name: '+ Add Contact emails' })).toBeVisible();
+});
+
 test('the fields wait while a save is in flight', async ({ page }) => {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));

@@ -98,7 +98,7 @@ This page consolidates the current technical and operational boundaries across a
 
 ## Web workbench
 
-- Forms support up to 500 targets with no separate SHACL heap cap, handle node-level `sh:or`/`sh:xone` subforms and blank graph names, and pair with combined SHACL and ShEx guard editing, while graph-reading target filters, blank-node lists, and complex nested paths remain excluded.
+- Forms support up to 500 targets with no separate SHACL heap cap, handle node-level `sh:or`/`sh:xone` subforms and blank graph names, and pair with combined SHACL and ShEx guard editing, while blank-node lists and values that no single triple of a complex path holds stay read-only.
 - The ontology editor supports server IRI reservations on `main`, inferred frames beyond 256 axioms within server budgets, and up to 1,000 rows per frame part; renames skip triple terms and **Why?** may return no proof for classified parents.
 - Locality modules are available over HTTP, in the CLI and in Rust. Ask and GraphRAG do not ground on them, and the bindings and MCP have no module operation (item 1731).
 - Only the query page's results table reads read receipts, and a result that the browser cuts at its own limit shows none. Other pages report the commit and staleness in their own ways.
