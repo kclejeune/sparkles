@@ -2,7 +2,7 @@
 
 use crate::blob::Hasher;
 use crate::chunking::{self, Boundaries, Chunker};
-use crate::layout::{blob_key, valid_backup_name};
+use crate::layout::{self, blob_key, valid_backup_name};
 use crate::lock::LockGuard;
 use crate::repo::{is_not_found, parse_time, read_only, sort_newest_first};
 use crate::security::Security;
@@ -13,6 +13,7 @@ use crate::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
+use object_store::path::Path as Key;
 use object_store::{ObjectStoreExt, PutPayload};
 use sparkles_core::formats::READABLE_INDEX_FORMATS;
 use sparkles_core::task::counted;
@@ -145,7 +146,8 @@ impl Repository {
         let mut manifests = Vec::new();
         if names.is_empty() {
             // A corrupt manifest may be part of the requested selection.
-            for entry in self.scan_manifests().await?.0 {
+            let scan = Ctl::with_cancel(ctl.cancel.clone());
+            for entry in self.scan_manifests_with(&scan).await?.0 {
                 manifests.push(entry.manifest?);
             }
         } else {
@@ -175,10 +177,8 @@ impl Repository {
             added_bytes: 0,
             added_blobs: 0,
         };
-        // The backups to copy are counted before the first of them is copied.
         ctl.report(0.0, "selecting backups");
         let mut selected = Vec::new();
-        let mut total = 0u64;
         for source in manifests {
             ctl.check()?;
             if options.dataset.as_ref().is_some_and(|dataset| {
@@ -194,17 +194,27 @@ impl Repository {
                     continue;
                 }
             }
-            let existing = find_manifest(destination, &source.name).await;
-            total += u64::from(matches!(existing, Ok(None)));
-            // A backup whose destination cannot be read ends the copy in its turn, after
-            // the ones before it.
-            selected.push((source, existing));
+            selected.push(source);
+        }
+        // The backups to copy are counted from the names that the destination lists. Its
+        // manifests are read one at a time below, so that they are never all in memory.
+        let mut total = 0;
+        if ctl.progress.is_some() {
+            let mut absent: HashSet<&str> = selected.iter().map(|m| m.name.as_str()).collect();
+            let mut listed = destination.store.list(Some(&Key::from(layout::BACKUPS)));
+            while let Some(meta) = listed.try_next().await? {
+                ctl.check()?;
+                if let Some(name) = layout::backup_name_of(&meta.location) {
+                    absent.remove(name);
+                }
+            }
+            total = absent.len() as u64;
         }
         let mut done = 0u64;
-        for (source, existing) in selected {
+        for source in selected {
             ctl.check()?;
             check_manifest(self, &source, ctl)?;
-            if let Some(existing) = existing? {
+            if let Some(existing) = find_manifest(destination, &source.name).await? {
                 verify_existing(
                     destination,
                     &source,
@@ -220,7 +230,7 @@ impl Repository {
             let mut copied = (*source).clone();
             transfer.until = destination.retention_deadline(guards.1)?;
             ctl.report(
-                done as f32 / total as f32,
+                done as f32 / total.max(1) as f32,
                 &counted("copying", done, total, "backups"),
             );
             done += 1;
