@@ -389,5 +389,10 @@ fn probe_plans_survive_cold_warm_and_evicted_blocks() {
         2 * BLOCK_ROWS + 2
     );
     assert_eq!(plan(&two).1, 4.0);
-    assert!((1..=2).all(|b| !snap.cache.has_cols(index, b, 1)));
+    // The blocks' predicate is constant, so the probe holds no column of it for a block.
+    assert!(
+        snap.cache.held_parts(&[index])[0]
+            .iter()
+            .all(|&(_, _, mask)| mask & 1 == 0)
+    );
 }

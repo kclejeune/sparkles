@@ -916,6 +916,8 @@ pub(crate) fn decode_frame_with_scratch(
         )));
     }
     if raw.len() < size {
+        // a plain resize may double the buffer, which each reading thread then keeps
+        raw.reserve_exact(size - raw.len());
         raw.resize(size, 0);
     }
     let raw = &mut raw[..size];
@@ -1957,6 +1959,7 @@ impl PermIndex {
             return missing;
         }
         if let Some(data) = self.data.as_ref() {
+            let mask = self.varying(b, mask);
             for c in (0..4).filter(|c| mask & (1 << c) != 0) {
                 if let Ok((off, len)) = self.frames_span(b, c, s0, s1) {
                     will_need(IoFile::of_perm(self.perm), data, off, len);
@@ -2003,6 +2006,7 @@ impl PermIndex {
     /// Ask the kernel for the frames of segment `s` of block `b` in the columns of `mask`.
     pub(crate) fn hint_segment(&self, b: usize, s: usize, mask: ColMask) {
         if let Some(data) = self.data.as_ref().filter(|_| io_hints()) {
+            let mask = self.varying(b, mask);
             for c in (0..4).filter(|c| mask & (1 << c) != 0) {
                 if let Ok((off, len)) = self.frames_span(b, c, s, s + 1) {
                     will_need(IoFile::of_perm(self.perm), data, off, len);
@@ -2105,10 +2109,30 @@ impl PermIndex {
         true
     }
 
+    /// The value of column `c` of block `b` when its first and last keys prove that every
+    /// row holds the same one. Keys are sorted, so a column is constant when the two keys
+    /// agree on it and on every column before it. Most blocks of `pso` and `pos` hold one
+    /// predicate. Small blocks are left out, since their columns cost little.
+    #[inline]
+    fn constant(&self, b: usize, c: usize) -> Option<u64> {
+        let m = self.blocks.get(b)?;
+        (self.layer.is_none() && m.rows as usize >= CONSTANT_ROWS && m.first[..=c] == m.last[..=c])
+            .then(|| m.first[c])
+    }
+
+    /// The columns of `mask` that a reader of block `b` takes from the file. The cache
+    /// makes the others from the block's keys, see [`constant`](Self::constant).
+    #[inline]
+    fn varying(&self, b: usize, mask: ColMask) -> ColMask {
+        (0..4)
+            .filter(|&c| mask & (1 << c) != 0 && self.constant(b, c).is_none())
+            .fold(0, |m, c| m | 1 << c)
+    }
+
     /// The bytes of the file that hold the columns in `mask` of block `b` (and the columns
-    /// between them): `[from, to)`.
+    /// between them): `[from, to)`. Columns that hold one value are not read.
     fn span(&self, b: usize, mask: ColMask) -> Option<(usize, usize)> {
-        let mask = mask & ALL_COLS;
+        let mask = self.varying(b, mask);
         let m = self.blocks.get(b)?;
         if mask == 0 {
             return None;
@@ -2258,6 +2282,14 @@ type ColumnCache = quick_cache::sync::Cache<ColumnKey, Col, BlockWeighter>;
 
 /// Zero denotes the whole column. Individual segments are numbered from one.
 const WHOLE: u32 = 0;
+
+/// The segment field of a column that holds one value throughout. Its key is the value
+/// and the number of rows in place of the index and the block, so that every block and
+/// segment with that value and length shares one entry of a namespace.
+const CONSTANT: u32 = u32::MAX;
+
+/// The rows a block needs before its constant columns are shared.
+const CONSTANT_ROWS: usize = BLOCK_ROWS / 2;
 
 /// The decoded-column storage that stores can share. A server holds one for all its
 /// datasets, and each store reads through its own [`BlockCache`] view of it.
@@ -2438,24 +2470,49 @@ impl BlockCache {
     }
 
     /// The key of column `c` of block `b`, whole (`seg` [`WHOLE`]) or of segment
-    /// `seg - 1`.
+    /// `seg - 1`, or the shared key of a column with one value (see [`CONSTANT`]).
     #[inline]
     fn key(&self, idx: &PermIndex, b: usize, c: usize, seg: u32) -> ColumnKey {
+        if let Some(value) = idx.constant(b, c) {
+            let rows = if seg == WHOLE {
+                idx.blocks[b].rows as usize
+            } else {
+                let (from, to) = idx.segment_rows(b, seg as usize - 1);
+                to - from
+            };
+            return (value, rows, CONSTANT, self.ns << 8);
+        }
         let (uid, b) = idx.identity(b);
         (uid, b, seg, self.ns << 8 | c as u32)
     }
 
+    /// Make the column of `key`, a [`CONSTANT`] one the cache lacks, and keep it. This
+    /// reads nothing from the index, but counts as a miss.
+    fn make_constant(&self, key: ColumnKey) -> Col {
+        debug_assert_eq!(key.2, CONSTANT);
+        self.misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.keep(key, Col::from(vec![key.0; key.1]))
+    }
+
     /// Whether the cache holds the first column of `mask` of block `b` whole, one lookup
-    /// that tells a reader of a few rows to use the whole columns.
+    /// that tells a reader of a few rows to use the whole columns. A constant column says
+    /// nothing about the block, so the first varying one stands for the mask.
     #[inline]
     pub(crate) fn holds_whole(&self, idx: &PermIndex, b: usize, mask: ColMask) -> bool {
-        let c = (mask & ALL_COLS).trailing_zeros() as usize;
-        c < 4 && self.cache.peek(&self.key(idx, b, c, WHOLE)).is_some()
+        let mask = mask & ALL_COLS;
+        let c = idx.varying(b, mask).trailing_zeros() as usize;
+        if c >= 4 {
+            return mask != 0;
+        }
+        self.cache.peek(&self.key(idx, b, c, WHOLE)).is_some()
     }
 
     /// Whether the columns in `mask` of segment `s` of block `b` are in the cache, as the
-    /// segment or in the whole column, without counting a hit or miss.
+    /// segment or in the whole column, without counting a hit or miss. A constant column
+    /// needs no read, so it counts as held.
     pub(crate) fn has_segment(&self, idx: &PermIndex, b: usize, s: usize, mask: ColMask) -> bool {
+        let mask = idx.varying(b, mask);
         (0..4).all(|c| {
             mask & (1 << c) == 0
                 || self
@@ -2511,6 +2568,10 @@ impl BlockCache {
             if let Some(v) = self.cache.get(&key) {
                 hits += 1;
                 *col = v;
+                continue;
+            }
+            if key.2 == CONSTANT {
+                *col = self.make_constant(key);
                 continue;
             }
             if let Some(whole) = self.cache.get(&self.key(idx, b, c, WHOLE)) {
@@ -2646,6 +2707,7 @@ impl BlockCache {
                     hits += 1;
                     v
                 }
+                None if key.2 == CONSTANT => self.make_constant(key),
                 None => {
                     self.misses
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2675,18 +2737,33 @@ impl BlockCache {
 
     /// A block with the columns in `mask` if the cache holds all of them decoded, counting
     /// a hit for each, and nothing otherwise (no miss, no hit, no decode). A pass uses it
-    /// to skip its read-ahead bookkeeping for warm blocks.
+    /// to skip its read-ahead bookkeeping for warm blocks. A constant column is made when
+    /// absent, since it needs no read.
     pub fn get_cols_cached(&self, idx: &PermIndex, b: usize, mask: ColMask) -> Option<Block> {
         let mut cols: [Col; 4] = std::array::from_fn(|_| empty_col());
         let mut found = 0u64;
+        let mut absent: [Option<ColumnKey>; 4] = [None; 4];
         for (c, col) in cols.iter_mut().enumerate() {
             if mask & (1 << c) == 0 {
                 continue;
             }
             #[cfg(test)]
             self.evict_on_get(idx, b, c);
-            *col = self.cache.get(&self.key(idx, b, c, WHOLE))?;
-            found += 1;
+            let key = self.key(idx, b, c, WHOLE);
+            match self.cache.get(&key) {
+                Some(v) => {
+                    *col = v;
+                    found += 1;
+                }
+                None if key.2 == CONSTANT => absent[c] = Some(key),
+                None => return None,
+            }
+        }
+        // made only once the columns that need a read are known to be held
+        for (col, key) in cols.iter_mut().zip(absent) {
+            if let Some(key) = key {
+                *col = self.make_constant(key);
+            }
         }
         self.hits
             .fetch_add(found, std::sync::atomic::Ordering::Relaxed);
@@ -2746,18 +2823,20 @@ impl BlockCache {
 
     #[cfg(test)]
     pub(crate) fn evict_column(&self, idx: &PermIndex, b: usize, c: u8) {
-        assert!(
-            self.cache
-                .remove(&self.key(idx, b, c as usize, WHOLE))
-                .is_some()
-        );
+        let key = self.key(idx, b, c as usize, WHOLE);
+        // the entry of a constant column belongs to other blocks too
+        if key.2 != CONSTANT {
+            assert!(self.cache.remove(&key).is_some());
+        }
     }
 
     /// Whether the columns in `mask` of block `b` are decoded in the cache, without
-    /// decoding them or counting a hit or miss.
+    /// decoding them or counting a hit or miss. A constant column needs no read, so it
+    /// counts as held.
     pub fn has_cols(&self, idx: &PermIndex, b: usize, mask: ColMask) -> bool {
         #[cfg(test)]
         HAS_COLS_CALLS.with(|n| n.set(n.get() + 1));
+        let mask = idx.varying(b, mask);
         (0..4)
             .all(|c| mask & (1 << c) == 0 || self.cache.peek(&self.key(idx, b, c, WHOLE)).is_some())
     }
@@ -2793,12 +2872,13 @@ impl BlockCache {
     /// The decoded parts of the blocks of `perms` that this view holds, for a prewarm
     /// list (spec X07 §7): per permutation, `(block, part, mask)` in block order, where
     /// part 0 stands for whole columns, part `s + 1` for segment `s`, and `mask` holds
-    /// the columns the cache has of that part.
+    /// the columns the cache has of that part. Constant columns belong to no one block
+    /// and need no read, so the list leaves them out.
     pub(crate) fn held_parts(&self, perms: &[&PermIndex]) -> Vec<Vec<(u32, u32, ColMask)>> {
         let mut held: Vec<std::collections::BTreeMap<(u32, u32), ColMask>> =
             vec![Default::default(); perms.len()];
         for ((uid, b, part, c), _) in self.cache.iter() {
-            if c >> 8 != self.ns {
+            if c >> 8 != self.ns || part == CONSTANT {
                 continue;
             }
             if let Some(i) = perms.iter().position(|p| p.uid == uid) {
@@ -2862,6 +2942,7 @@ pub(crate) struct WarmColumns<'a> {
 
 impl WarmColumns<'_> {
     pub(crate) fn add(&mut self, b: usize, mask: ColMask) {
+        let mask = self.idx.varying(b, mask);
         for c in 0..4u8 {
             if mask & (1 << c) == 0
                 || self
@@ -3380,6 +3461,13 @@ impl PermIndex {
                 *output = cached;
                 continue;
             }
+            if cache_key.2 == CONSTANT {
+                *output = Col::from(vec![cache_key.0; rows]);
+                if cache.admit_wide(output) {
+                    let _ = cache.cache.try_insert(cache_key, output.clone());
+                }
+                continue;
+            }
             if let Some(view) = &self.layer {
                 let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
                 *output = view
@@ -3699,6 +3787,16 @@ impl PermIndex {
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
                 *output = cached;
+                continue;
+            }
+            if cache_key.2 == CONSTANT {
+                cache
+                    .misses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *output = Col::from(vec![cache_key.0; rows]);
+                if cache.admit_wide(output) {
+                    let _ = cache.cache.try_insert(cache_key, output.clone());
+                }
                 continue;
             }
             if let Ok(Some(whole)) = cache.cache.try_get(&cache.key(self, b, column, WHOLE)) {
@@ -5734,6 +5832,146 @@ mod tests {
         cache.get_cols(&idx, 1, 0b1).unwrap();
         assert!(!idx.prefetch(&cache, 1, 0b1));
         assert!(idx.prefetch(&cache, 1, 0b11));
+    }
+
+    /// Two and a half blocks of predicate 5 and then predicate 9: blocks 0 and 1 hold 5
+    /// alone, block 2 holds both, block 3 holds 9 alone and block 4 is a short tail of 9.
+    fn two_predicates() -> (tempfile::TempDir, PermIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = PermWriter::create(dir.path(), Perm::Pso).unwrap();
+        for i in 0..4 * BLOCK_ROWS + 3000 {
+            let p = if i < 2 * BLOCK_ROWS + BLOCK_ROWS / 2 {
+                5
+            } else {
+                9
+            };
+            writer.push([p, i as u64, i as u64 % 13, 0]).unwrap();
+        }
+        writer.finish(dir.path(), Perm::Pso).unwrap();
+        let idx = PermIndex::open(dir.path(), Perm::Pso).unwrap();
+        assert_eq!(idx.blocks.len(), 5);
+        (dir, idx)
+    }
+
+    #[test]
+    fn blocks_of_one_predicate_share_its_column() {
+        let (_dir, idx) = two_predicates();
+        let cache = BlockCache::new(64 << 20);
+        let blocks: Vec<Block> = (0..5)
+            .map(|b| cache.get_cols(&idx, b, ALL_COLS).unwrap())
+            .collect();
+        for (b, block) in blocks.iter().enumerate() {
+            for c in 0..4 {
+                assert_eq!(&*block.cols[c], &*idx.decode_col(b, c).unwrap(), "{b} {c}");
+            }
+        }
+        let same = |a: usize, b: usize| Arc::ptr_eq(&blocks[a].cols[0].0, &blocks[b].cols[0].0);
+        assert!(same(0, 1));
+        assert!(!same(0, 3) && !same(3, 4));
+        // twenty columns, of which blocks 0 and 1 share one
+        assert_eq!(cache.entries(), 19);
+        let column = BLOCK_ROWS as u64 * 8;
+        assert_eq!(cache.bytes(), idx.rows * 32 - column);
+
+        // the segments of both blocks share one entry too
+        let cache = BlockCache::new(64 << 20);
+        for b in 0..2 {
+            for s in 0..idx.segs.count(b) {
+                let part = cache.get_segment(&idx, b, s, 0b11, true).unwrap();
+                for c in 0..2 {
+                    let want = idx.decode_segment(b, c, s, false).unwrap();
+                    assert_eq!(&*part.cols[c], &*want, "{b} {s} {c}");
+                }
+            }
+        }
+        assert_eq!(cache.entries(), 1 + 2 * idx.segs.count(0));
+    }
+
+    #[test]
+    fn a_constant_column_counts_as_held_and_belongs_to_no_block() {
+        let (_dir, idx) = two_predicates();
+        let shared = SharedBlocks::new(64 << 20);
+        let (a, b) = (
+            BlockCache::attach(&shared, 1),
+            BlockCache::attach(&shared, 2),
+        );
+        assert!(a.has_cols(&idx, 0, 1) && a.has_segment(&idx, 0, 0, 1));
+        assert!(!a.has_cols(&idx, 2, 1) && !a.has_segment(&idx, 2, 0, 1));
+        // the small tail block keeps a column of its own
+        assert!(!a.has_cols(&idx, 4, 1));
+        // the predicate alone says nothing about the block
+        a.get_cols(&idx, 0, 1).unwrap();
+        assert!(!a.holds_whole(&idx, 1, 0b11));
+        assert!(a.get_cols_cached(&idx, 1, 0b11).is_none());
+        assert_eq!(a.held_parts(&[&idx]), [vec![]]);
+        a.get_cols(&idx, 1, 0b10).unwrap();
+        assert!(a.holds_whole(&idx, 1, 0b11));
+        let block = a.get_cols_cached(&idx, 1, 0b11).unwrap();
+        assert_eq!(&*block.cols[0], &*idx.decode_col(1, 0).unwrap());
+        assert_eq!(a.held_parts(&[&idx]), [vec![(1, WHOLE, 0b10)]]);
+        // another namespace pays for its own entry
+        b.get_cols(&idx, 0, 1).unwrap();
+        assert_eq!((a.entries(), b.entries()), (2, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_constant_column_is_never_asked_of_the_kernel() {
+        let (_dir, idx) = two_predicates();
+        let cache = BlockCache::new(64 << 20);
+        let trace = idx.trace_hints();
+        idx.prefetch(&cache, 0, 0b11);
+        idx.prefetch_segments(&cache, 0, (0, 2), 0b11);
+        cache.get_segment(&idx, 0, 3, 0b11, true).unwrap();
+        cache.get_cols(&idx, 0, 0b11).unwrap();
+        let (off, len) = idx.column_span(0, idx.physical_column(0));
+        let spans = trace.spans();
+        assert!(
+            spans.iter().all(|&(a, z)| z <= off || a >= off + len),
+            "{spans:?} reach into {off}+{len}"
+        );
+        assert_eq!(spans.is_empty(), !io_hints());
+    }
+
+    #[test]
+    fn budgeted_probes_share_a_constant_column() {
+        let (_dir, idx) = two_predicates();
+        let cache = BlockCache::new(64 << 20);
+        let options = crate::history::HistoryOptions::default();
+        let limit = crate::history::ReadLimit {
+            options: &options,
+            memory: Some(1 << 20),
+            held: 0,
+        };
+        for i in [7, BLOCK_ROWS as u64 + 7] {
+            let key = [5, i, i % 13, 0];
+            assert!(idx.contains_with(&cache, &key, &limit, 0).unwrap());
+            assert!(
+                !idx.contains_with(&cache, &[5, i, 99, 0], &limit, 0)
+                    .unwrap()
+            );
+        }
+        // one segment of each block, whose predicate is one entry
+        assert_eq!(cache.entries(), 7);
+    }
+
+    /// A reading thread keeps one buffer of varints, no larger than the largest frame it
+    /// has read, whatever the order of the frames.
+    #[test]
+    fn reader_scratch_grows_to_the_largest_frame_and_no_further() {
+        let mut raw = Vec::new();
+        let mut largest = 0;
+        for rows in [SEG_ROWS, SEG_ROWS + 1, 100, BLOCK_ROWS / 2 + 1, BLOCK_ROWS] {
+            let values: Vec<u64> = (0..rows as u64).map(|i| i.wrapping_mul(1 << 57)).collect();
+            let mut varints = Vec::new();
+            let frame = encode_column(&values, &mut varints);
+            largest = largest.max(varints.len());
+            let mut out = vec![0; rows];
+            decode_frame_with_scratch(&frame, &mut out, &mut raw).unwrap();
+            assert_eq!(out, values);
+            assert_eq!(raw.capacity(), largest);
+        }
+        assert!(raw.capacity() <= BLOCK_ROWS * 10);
     }
 
     #[test]
