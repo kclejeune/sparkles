@@ -1265,6 +1265,8 @@ export async function schema(
 
 export type QueryOptions = {
   onQueryId?: (id: string) => void;
+  /** The id the read asks the server to use, before it is sent. It needs `onQueryId`. */
+  onRequestId?: (id: string) => void;
   preview?: Preview;
   /** Repeated SPARQL protocol dataset selectors, in request order. */
   defaultGraphUris?: readonly string[];
@@ -1403,12 +1405,17 @@ export async function queryWithReplay(
   const expected = stored ? input.digest : undefined;
   const requestedVersion = stored ? input.version : undefined;
   const requestedSelector = requestedAt && canonicalSelector(requestedAt);
+  const newRequestId = () =>
+    opts.onQueryId && typeof globalThis.crypto?.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : undefined;
   const post = (
     suffix: string,
     accept: string,
     signal?: AbortSignal,
     maxBytes?: number,
     definition = expected,
+    requestId: string | undefined = newRequestId(),
   ) =>
     request(
       path + suffix,
@@ -1417,9 +1424,7 @@ export async function queryWithReplay(
         headers: {
           'Content-Type': contentType,
           Accept: accept,
-          ...(opts.onQueryId && typeof globalThis.crypto?.randomUUID === 'function'
-            ? { 'X-Request-Id': crypto.randomUUID() }
-            : {}),
+          ...(requestId ? { 'X-Request-Id': requestId } : {}),
           ...(definition ? { 'Sparkles-Query-Digest': definition } : {}),
           ...(stored && input.owner ? { 'Sparkles-Query-Owner': input.owner } : {}),
         },
@@ -1432,11 +1437,15 @@ export async function queryWithReplay(
     requestedVersion != null
       ? params + (params ? '&' : '?') + 'version=' + requestedVersion
       : params;
+  const requestId = newRequestId();
+  if (requestId) opts.onRequestId?.(requestId);
   const res = await post(
     suffix,
     SPARKLES_JSON,
     opts.signal,
     opts.maxResponseBytes ?? opts.preview?.bytes,
+    expected,
+    requestId,
   );
   const queryId = res.headers.get('Sparkles-Query-Id');
   if (queryId) opts.onQueryId?.(queryId);

@@ -2,6 +2,8 @@
   import { onDestroy, untrack } from 'svelte';
   import { json, errorMessage } from '$lib/api';
   import { retryKey } from '$lib/dataset-operations';
+  import { listRunning, type RunningQuery } from '$lib/running-queries';
+  import RunningQueryProgress from './RunningQueryProgress.svelte';
   import ViewsPanel from './ViewsPanel.svelte';
   let {
     name,
@@ -26,14 +28,6 @@
     attempts: number;
     possibleDuplicate: boolean;
   };
-  type Running = {
-    id: string;
-    registration: string;
-    principal: string;
-    branch: string;
-    elapsedMs: number;
-    state: string;
-  };
   const enc = encodeURIComponent;
   const root = $derived('/$/jobs/' + enc(name));
   let tab = $state(''),
@@ -41,7 +35,7 @@
     busy = $state(false);
   let jobs = $state<Run[]>([]),
     deliveries = $state<Delivery[]>([]),
-    queries = $state<Running[]>([]);
+    queries = $state<RunningQuery[]>([]);
   let cursor = $state<number>(),
     more = $state(false),
     detail = $state<Run>();
@@ -54,7 +48,7 @@
     error = '';
     try {
       if (tab === 'Running queries') {
-        const rows = await json<Running[]>('/$/running?dataset=' + enc(name), opts);
+        const rows = await listRunning(name, c.signal);
         if (!c.signal.aborted) queries = rows;
       } else if (tab === 'Jobs') {
         const page = await json<{ runs: Run[]; nextCursor?: number }>(
@@ -159,7 +153,8 @@
       {#each queries as q (q.registration)}
         <div class="row">
           <code>{q.id}</code>
-          {q.principal} · {q.branch} · {q.elapsedMs} ms · {q.state}
+          {q.principal} · {q.branch} · {q.state}
+          <RunningQueryProgress query={q} />
           <button
             class="btn sm"
             disabled={busy || q.state === 'cancelling'}

@@ -14,6 +14,8 @@
   import { commitParent, receiptSummary } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
   import type { TimeFailure } from '$lib/timeline';
+  import { poll } from '$lib/poll';
+  import { runningQuery, type RunningQuery } from '$lib/running-queries';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
   import {
     CHANGE_FILTERS,
@@ -86,6 +88,7 @@
   import PlanProfile from '$components/PlanProfile.svelte';
   import PlanView from '$components/PlanView.svelte';
   import ResultMap from '$components/ResultMap.svelte';
+  import RunningQueryProgress from '$components/RunningQueryProgress.svelte';
   import Modal from '$components/Modal.svelte';
   import LiveQuery from '$components/LiveQuery.svelte';
   import ReviewedWrite from '$components/ReviewedWrite.svelte';
@@ -233,6 +236,8 @@
     selection?: TimeChange;
     /** The target and selectors of the read that owns the running request. */
     pendingRead?: { target: string; selection: TimeChange };
+    /** The id of the running read, which the server lists it under. */
+    requestId?: string;
     /** A background refusal, reported once when this outcome is selected. */
     notice?: TimeFailure;
     /** The row limit (`send`) the query ran with, for pinned reasoning comparisons. */
@@ -2316,6 +2321,9 @@
           const i = progress.push({ rows: 0, bytes: 0 }) - 1;
           return api.queryWithReplay(target, stored ?? text, {
             ...o,
+            onRequestId(id) {
+              if (i === 0 && owns()) outcomes[tabId].requestId = id;
+            },
             onQueryId(id) {
               if (i === 0 && owns()) outcomes[tabId].queryId = id;
             },
@@ -3530,6 +3538,35 @@
     return () => clearInterval(t);
   });
 
+  // What the server reports about a read that runs for longer than a second.
+  let serverProgress = $state<RunningQuery>();
+  $effect(() => {
+    const running = outcome?.status === 'running' ? outcome : undefined;
+    const id = running?.requestId;
+    const target = running?.pendingRead?.target;
+    if (!id || !target) return;
+    const controller = new AbortController();
+    const poller = poll(
+      async () => {
+        try {
+          const q = await runningQuery(target, id, controller.signal);
+          if (!controller.signal.aborted) serverProgress = q;
+          return true;
+        } catch {
+          // The progress is an extra: an older server or a refusal shows none.
+          poller.stop();
+          if (!controller.signal.aborted) serverProgress = undefined;
+        }
+      },
+      { interval: 1000, immediate: false },
+    );
+    return () => {
+      poller.stop();
+      controller.abort();
+      serverProgress = undefined;
+    };
+  });
+
   // the command palette (ROADMAP item 631): this page's commands and branches
   useCommands(() => [
     {
@@ -4694,6 +4731,9 @@
                   outcome.progress.bytes,
                 )}{/if}</span
             >
+            {#if serverProgress}<span class="faint"
+                ><RunningQueryProgress query={serverProgress} /></span
+              >{/if}
           {:else if timing && outcome.view !== 'explain'}
             <div class="timing" title="Server-side timing">
               <div class="tbar">
