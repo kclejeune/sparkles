@@ -595,6 +595,9 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
                 Ok(scan) => {
                     head = scan["head"].clone();
                     target = scan["target"].clone();
+                    if scan["truncated"] == true {
+                        out["truncated"] = true.into();
+                    }
                     left.retain(|g| {
                         let Some(why) = kept(&scan, g) else {
                             return true;

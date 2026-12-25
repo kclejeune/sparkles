@@ -262,6 +262,35 @@ mod tests {
         );
     }
 
+    /// A value that is a blank node or a triple term is looked up in the graphs outside
+    /// `graphs` like any other.
+    #[test]
+    fn a_reviewed_blank_node_or_triple_term_counts_as_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("memory.json"),
+            r#"{"format": 1, "agentGraphs": ["urn:agent/*"]}"#,
+        )
+        .unwrap();
+        let facts =
+            r#"<urn:a> rdfs:label "Ada" ; <urn:p> _:b ; <urn:q> <<( <urn:x> <urn:y> _:b )>> ."#;
+        ds.update(&format!(
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            INSERT DATA {{ GRAPH <urn:kb> {{ {facts} }} GRAPH <urn:agent/n> {{ {facts} }} }}"
+        ))
+        .unwrap();
+        let out = link(
+            &ds,
+            json!({"mentions": [{"text": "Ada"}], "graphs": ["urn:agent/n"]}),
+        );
+        assert_eq!(
+            coverage(&out, "<urn:a>"),
+            &json!({"facts": 3, "graphs": 1, "review": "reviewed"}),
+            "{out:#}"
+        );
+    }
+
     #[test]
     fn review_states_follow_agent_graphs_and_branches() {
         let dir = tempfile::tempdir().unwrap();
