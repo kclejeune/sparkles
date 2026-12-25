@@ -1,10 +1,31 @@
 import { ApiError } from './api';
 type Head = { branch: string; branchId: string; seq: number };
+/** One check of a suite's report, as the gate ran it on the merge candidate. */
+export type GateCheckResult = {
+  check: string;
+  /** The check's class in `urn:x-sparkles:checks#`, such as `QueryCheck`. */
+  type?: string;
+  severity?: string;
+  status: string;
+  blocks: boolean;
+  findings?: number;
+  code?: string | null;
+  messages?: string[];
+  notes?: { severity: string; code: string; count: number; message: string }[];
+};
+export type GateSuiteVerdict = {
+  suite: string;
+  blocked: string[];
+  error?: string | null;
+  passed: boolean;
+  revision?: string;
+  report?: { results?: GateCheckResult[]; error?: string };
+};
 export type GateVerdict = {
   passed: boolean;
   source: Head;
   target: Head;
-  suites: { suite: string; blocked: string[]; error?: string; passed: boolean }[];
+  suites: GateSuiteVerdict[];
   /** The override that admits a verdict which did not pass. `passed` stays false. */
   overridden?: { principal: string; reason: string; checks: string[] } | null;
 };

@@ -9,6 +9,7 @@ import { fmtBytes, fmtInt } from './format';
 import { branchPath, MAIN, splitTarget } from './branches';
 import { downloadFormats, resultLength } from './query-result';
 import type { CommitGraphPage } from './commit-graph';
+import type { GateVerdict } from './merge-gate';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
 import { confirmedUpload, mappingPart, tableParams, type UploadDestination } from './upload';
 
@@ -2711,8 +2712,8 @@ export type MergeOutcome = {
   cells?: ConflictCell[];
   entailmentsUnavailable?: string;
   previewOutcome?: string;
-  /** The verdict of the target's required gate suites, when it has any. */
-  gate?: import('./merge-gate').GateVerdict | null;
+  /** The verdict of the target's required gate suites, when the candidate was judged. */
+  gate?: GateVerdict | null;
 };
 
 /** `GET /$/merge/{ds}?source=&target=`: what merging would do. It never writes. */
@@ -4187,6 +4188,10 @@ export type StoredQuery = Omit<StoredDefinition, 'query'> & {
   kind?: QueryType | 'UPDATE';
   mcp: boolean;
   version: StoredVersion;
+  /** `dataset` (the default) for every reader, `private` for its owner and the admins. */
+  visibility?: 'dataset' | 'private';
+  /** The owner of a private definition, such as `user:bob`. */
+  owner?: string;
 };
 
 export async function storedQueries(ds: string, signal?: AbortSignal): Promise<StoredQuery[]> {
