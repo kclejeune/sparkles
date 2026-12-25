@@ -852,7 +852,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | GET    | `/$/aggregate-errors/{ds}`   | *Extension.* How the dataset's aggregates read errors. See [Aggregate errors](#aggregate-errors). |
 | PUT    | `/$/aggregate-errors/{ds}`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
 | DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
-| GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries. The dataset filter is optional. Server administrators see all callers. |
+| GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries as [`RunningQuery`](#running-queries) objects. The dataset filter is optional. Server administrators see all callers. |
 | GET    | `/$/running/{id}`             | Returns one active query by its `Sparkles-Query-Id`. An unknown or inaccessible query returns `404`. |
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
@@ -966,6 +966,51 @@ type Task = {
 };
 ```
 
+**Task slots.** At most `sparkles serve --max-tasks` background tasks run at once (default
+4, `0` for no limit). Background tasks are compaction, clones, reasoning, full-text and
+spatial index builds, and N-Quads backups. The others wait as `queued`, in start order,
+and can be cancelled while they wait. Clones also have a limit of their own,
+`--max-clones` (default 2). A clone held back by it waits, and a freed slot goes to the
+first waiting task that may run. Backup repository tasks (`backup-*` kinds) wait for
+their own `--backup-max-tasks` slots instead. Starting a task while 1000 already wait
+returns `503`. The task list keeps every queued and running task and the 200 most recent
+finished ones. An automatic compaction starts only when a slot is free, and never waits as
+`queued`.
+
+### Running queries
+
+```ts
+type RunningQuery = {
+  id: string;               // the Sparkles-Query-Id of its response
+  registration: string;     // selects one query when several share an id
+  dataset: string; branch: string; principal: string;
+  startedAt: string; elapsedMs: number;
+  state: "running" | "cancelling";
+  phase: "planning" | "executing" | "sorting" | "aggregating" | "streaming";
+  rowsEmitted: number;
+  memoryBytes: number;
+  memoryLimitBytes?: number; // absent without a memory limit
+  timeoutMs?: number;        // absent without a timeout
+};
+```
+
+`GET /$/running`, `GET /$/running/{id}` and the `202` of a cancellation use this form. It
+never carries the text of the query or its bindings.
+
+- `phase` is what the executor is doing. `sorting` and `aggregating` cover the reading of
+  the input as well as the work on it, and the phase returns to the one before when the
+  operator is done. `streaming` begins with the first batch of results.
+- `rowsEmitted` counts the solutions of a `SELECT` or `ASK`, and the triples or quads of a
+  `CONSTRUCT` or `DESCRIBE`, that the executor has handed to the response. It grows by
+  whole batches and stays at 0 while a sort or a grouping reads its input.
+- `memoryBytes` is the memory charged to the query at its last resource check, so it can
+  trail the current figure.
+- `elapsedMs` counts from the request. The timeout covers execution and pauses while the
+  query waits for its client, so `elapsedMs` can pass `timeoutMs`.
+
+The counters are read one by one while the query runs, so two of them can come from
+different moments.
+
 A query response carries its cancellation ID in `Sparkles-Query-Id`. A unique
 `X-Request-Id` lets an authenticated caller request cancellation before response
 headers arrive. If the same caller reuses a request ID while the first query is
@@ -978,17 +1023,6 @@ callers have no private inventory. Different principals and different token scop
 can use the same ID independently. If an administrator sees several matches,
 inspection and cancellation return `409`. Include `?registration=` from the list
 to select one execution. The optional `?principal=` filter also narrows the matches.
-
-**Task slots.** At most `sparkles serve --max-tasks` background tasks run at once (default
-4, `0` for no limit). Background tasks are compaction, clones, reasoning, full-text and
-spatial index builds, and N-Quads backups. The others wait as `queued`, in start order,
-and can be cancelled while they wait. Clones also have a limit of their own,
-`--max-clones` (default 2). A clone held back by it waits, and a freed slot goes to the
-first waiting task that may run. Backup repository tasks (`backup-*` kinds) wait for
-their own `--backup-max-tasks` slots instead. Starting a task while 1000 already wait
-returns `503`. The task list keeps every queued and running task and the 200 most recent
-finished ones. An automatic compaction starts only when a slot is free, and never waits as
-`queued`.
 
 ### Load progress
 

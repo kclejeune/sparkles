@@ -42,7 +42,7 @@ which are sent as `--user` sends them.
 
 Global flags appear before or after the subcommand and apply only to commands that open a
 store or run `serve`. File-only and remote commands (`auth`, `check`, `fmt`, `lint`,
-`lsp`, `openapi`, `ping`) ignore them.
+`lsp`, `openapi`, `ping`, `running`, `tasks`) ignore them.
 
 | Flag | Default | Scope and behaviour |
 |---|---|---|
@@ -85,7 +85,46 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 | `stats` | Print quad counts, generation metadata and disk use. | `--loc PATH`, `--patterns`, `--branch NAME`. | Local lock. |
 | `replication` | `status`, `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`. | `--server URL --dataset NAME`; offline `--loc PATH` (`status`, `promote`). | HTTP; `status --loc` read-only; `promote --loc` locks. |
 | `notify` | Inspect notification delivery or send test events. | `--server URL`. | Remote HTTP. |
+| `running` | List the queries a server is running, or cancel one (`list`, `cancel`). | `--server URL`, `--dataset NAME`, `--format table\|json`, `--watch`, `--interval 2`, `--quiet`. | Remote HTTP. |
+| `tasks` | List, follow or cancel background tasks (`list`, `show`, `cancel`). | `--server URL`, `--dataset NAME`, `--active`, `--format table\|json`, `--watch`, `--interval 2`, `--quiet`. | Remote HTTP. |
 | `config` | Convert or check Fuseki `config.ttl` / `shiro.ini` (`import fuseki`, `check fuseki`). | `PATH...`, `--out DIR`, `--check`, `--force`, `--shiro`, `--passwd`, `--format text\|json`. | Read-only; no lock. |
+
+### Running queries and tasks
+
+`running` and `tasks` list by default, so `sparkles running --watch` and
+`sparkles running list --watch` are the same command. Both show what the caller may see,
+which is every query and task for a server administrator. The options of a list follow
+`list` when it is written out.
+
+```bash
+sparkles running --dataset wiki --watch
+sparkles running cancel 0c2f6d1e
+sparkles tasks --active
+sparkles tasks show 7 --watch
+sparkles tasks cancel 7
+```
+
+`running` prints the id, dataset, branch, principal, state, elapsed time, phase, rows and
+memory of each query. Time and memory appear against the query's timeout and memory limit
+when it has them. The text of a query is never shown. `running cancel ID` stops a query at
+its next resource check. When several queries use one id, `--registration KEY` or
+`--principal NAME` selects one, and `running --format json` lists the registrations.
+
+`tasks` prints the id, kind, dataset, state, phase, progress, estimated time left, elapsed
+time and whether the task accepts cancellation. A column shows a dash when the server does
+not report its value, and the phase falls back to the task's message.
+`tasks show ID --watch` follows a task until it ends, then prints it. It exits with status
+1 when the task failed or was cancelled. `tasks cancel ID` exits with status 1 when the
+task is unknown, has ended or does not accept cancellation.
+
+`--watch` asks the server again every `--interval` seconds, from 0.1 to 3600. On a
+terminal each table replaces the one before. Otherwise the tables follow one another, and
+`--format json` writes one line for each refresh of a list.
+
+Watching draws its progress on standard error, and only when that is a terminal. A list
+gets a line with the time of its last refresh, and `tasks show --watch` keeps one line with
+a progress bar. `-q` or `--quiet` suppresses both, while results and errors are still
+printed.
 
 ## Data, queries, and updates
 

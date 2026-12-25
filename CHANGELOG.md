@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Progress of running queries
+
+- `GET /$/running` reports each query's `phase`, `rowsEmitted` and `memoryBytes`, with
+  `memoryLimitBytes` and `timeoutMs` when it has those limits. The query's text is still
+  never kept or shown. The web console's dataset page shows the figures beside
+  **Cancel query**, and the Query page shows them for a read that runs longer than a second.
+- Added `sparkles running` to list the queries of a server, with `--watch`, and to cancel
+  one.
+- Added `sparkles tasks` to list background tasks, follow one with a progress bar and
+  cancel one. `-q` or `--quiet` keeps the progress of either command off standard error.
+- In Rust, `QueryOptions::telemetry` takes a `QueryTelemetry` that another thread can read
+  while the query runs.
+
 ### GraphQL mutations
 
 - **Generated GraphQL mutations.** A GraphQL configuration with `mutations` has `createT`,

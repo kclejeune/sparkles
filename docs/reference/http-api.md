@@ -70,6 +70,7 @@ Long-running routes return a task ID tracked under `/$/tasks`.
 | `/$/quota/{ds}` | `GET`, `PUT`, `DELETE` | `read` / `server-admin` | Inspect, override or reset storage quota. |
 | `/$/settings/{ds}`, `/$/settings/{ds}/{kind}`, `/$/server/settings/{kind}` | `GET`, `PUT`, `PATCH`, `DELETE` | `read` / `admin` / `server-admin` | Manage layered dataset and server settings. |
 | `/$/server/secrets`, `/$/server/secrets/{name}` | `GET`, `PUT`, `DELETE` | `server-admin` | List, seal or delete runtime model secrets. |
+| `/$/running`, `/$/running/{id}` | `GET`, `DELETE` | `any caller` | List running queries with their live progress, or cancel one. |
 | `/$/tasks`, `/$/tasks/{id}` | `GET`, `DELETE` | `any caller` | List, inspect or cancel background tasks. |
 | `/$/views/{ds}`, `/$/views/{ds}/{name}`, `/$/views/{ds}/{name}/rebuild` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage and rebuild incremental views. |
 | `/$/format`, `/$/lint` | `POST` | `any caller` | Format or lint SPARQL and RDF documents. |

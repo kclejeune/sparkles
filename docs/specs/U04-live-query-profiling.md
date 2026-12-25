@@ -518,8 +518,12 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 The dataset page polls `/$/running` and cancels an execution by ID and registration.
 The query page sends a request ID and reads the server's `Sparkles-Query-Id`.
-The registry omits query text. Item 27 retains live operator progress, hotspots
-and verified rewrites. Phase 4,
+The registry omits query text. Each entry reports its phase, the rows handed to the
+response, the memory charged at its last resource check, and its timeout and memory limit.
+The driver stores them in relaxed atomics at the resource check, around a pull of a sort or
+grouping operator and at the end of an output batch, and never per row. The dataset page,
+the query page and `sparkles running` show them. These are figures of the whole query.
+Item 27 retains live progress per operator, hotspots and verified rewrites. Phase 4,
 item 102, shipped on 2026-10-23.
 
 ### Phase 4 (2026-10-23)

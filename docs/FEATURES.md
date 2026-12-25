@@ -192,6 +192,9 @@ locked text. **Build a query** opens it from a class of the
 [Explore overview](USAGE.md#the-explore-overview).
 
 The dataset page manages views, running queries, durable jobs and validation guards.
+Running queries show their phase, rows, and time and memory against their limits, here, in
+[`sparkles running`](reference/cli.md#running-queries-and-tasks) and in the
+[HTTP API](API.md#running-queries). `sparkles tasks` follows and cancels background tasks.
 Large restricted views count against [read-view preparation limits](server/README.md#read-view-preparation-limits).
 
 ## Libraries and integrations
