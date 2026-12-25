@@ -277,17 +277,18 @@ impl<'a> Processor<'a> {
     /// [`Processor::check_depth`] does, and counts a step for each value.
     pub(super) fn containers(&self, value: &Value) -> Result<usize> {
         match value {
-            Value::Array(a) => self.nested(|| self.around(a.len(), a.iter())),
-            Value::Object(m) => self.nested(|| self.around(m.len(), m.values())),
+            Value::Array(a) => self.nested(|| self.around(a.iter())),
+            Value::Object(m) => self.nested(|| self.around(m.values())),
             _ => Ok(0),
         }
     }
 
-    /// One more than what the deepest of `count` values nests.
-    fn around<'v>(&self, count: usize, values: impl Iterator<Item = &'v Value>) -> Result<usize> {
-        self.step(count as u64)?;
+    /// One more than what the deepest of `values` nests. Each value is a step of its own, so
+    /// that a long array of scalars also polls for cancellation as it goes.
+    fn around<'v>(&self, values: impl Iterator<Item = &'v Value>) -> Result<usize> {
         let mut deepest = 0;
         for value in values {
+            self.step(1)?;
             deepest = deepest.max(self.containers(value)?);
         }
         Ok(deepest + 1)

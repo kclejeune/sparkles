@@ -449,23 +449,25 @@ mod security {
     #[test]
     fn a_json_literal_in_rdf_counts_steps_and_can_be_cancelled() {
         let json = NamedNode::new(format!("{RDF}JSON")).unwrap();
-        let text = format!("[{}[]]", "[],".repeat(5000));
-        let literal = Literal::new_typed_literal(text, json);
-        let quads = [quad("http://a.test/", "http://p.test/", literal)];
-        assert!(from_rdf(&quads, &options()).is_ok());
-        let mut few = options();
-        few.limits.max_steps = 1000;
-        assert!(is_limit(from_rdf(&quads, &few)));
-        // the caller gives up while the literal is being looked at
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let cancelled = Options {
-            cancel: Some(Arc::new(move || {
-                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
-            })),
-            ..options()
-        };
-        let error = from_rdf(&quads, &cancelled).unwrap_err();
-        assert!(matches!(error, JsonLdError::Cancelled), "{error}");
+        for item in ["[]", "1"] {
+            let text = format!("[{}{item}]", format!("{item},").repeat(5000));
+            let literal = Literal::new_typed_literal(text, json.clone());
+            let quads = [quad("http://a.test/", "http://p.test/", literal)];
+            assert!(from_rdf(&quads, &options()).is_ok());
+            let mut few = options();
+            few.limits.max_steps = 1000;
+            assert!(is_limit(from_rdf(&quads, &few)), "{item}");
+            // the caller gives up while the literal is being looked at
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let cancelled = Options {
+                cancel: Some(Arc::new(move || {
+                    polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
+                })),
+                ..options()
+            };
+            let error = from_rdf(&quads, &cancelled).unwrap_err();
+            assert!(matches!(error, JsonLdError::Cancelled), "{item}: {error}");
+        }
     }
 
     #[test]
