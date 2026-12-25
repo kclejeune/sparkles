@@ -2196,16 +2196,16 @@ impl Dataset {
 
     /// Whether each quad is in the dataset, in the order given. Every answer is read
     /// from one snapshot, so the answers describe one state of the dataset, and a
-    /// binding crosses into the engine once for the whole batch.
+    /// binding crosses into the engine once for the whole batch. The quads' ids are
+    /// collected first, so that a batch reads each index block once
+    /// ([`Snapshot::contains_all`]), which takes about 80 bytes for each quad.
     pub fn contains_all<'a>(
         &self,
         quads: impl IntoIterator<Item = QuadRef<'a>>,
     ) -> Result<Vec<bool>> {
         let snap = self.inner.store.snapshot();
-        quads
-            .into_iter()
-            .map(|q| crate::embed::contains_quad_in(&snap, q))
-            .collect()
+        let ids: Vec<_> = quads.into_iter().map(|q| quad_ids(&snap, q)).collect();
+        snap.contains_all(&ids)
     }
 
     /// Number of quads in the dataset.

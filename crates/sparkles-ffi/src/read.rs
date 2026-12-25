@@ -81,6 +81,12 @@ pub(crate) enum Slot {
     Term(usize),
 }
 
+/// What [`Probes`] makes of one pattern: its answer, or the one quad to look up for it.
+enum Answer {
+    Known(bool),
+    Quad([Id; 4]),
+}
+
 /// The terms a batch of probes has given so far, with the id of each one that a probe
 /// has looked up, so that a term shared by many quads of the batch is looked up once.
 struct Probes<'a> {
@@ -96,8 +102,8 @@ impl Probes<'_> {
         *self.ids[term].get_or_insert_with(|| term_id_in(self.snap, self.terms[term].as_ref()))
     }
 
-    /// Whether one pattern of the batch matches a quad.
-    fn contains(&mut self, [g, s, p, o]: [Slot; 4]) -> FfiResult<bool> {
+    /// Whether one pattern of the batch matches a quad, or the quad that decides it.
+    fn answer(&mut self, [g, s, p, o]: [Slot; 4]) -> FfiResult<Answer> {
         // A quad whose four terms are given is looked up by its ids, without a copy of
         // its terms. It is the lookup that `contains_in` makes for such a pattern, except
         // where the default graph is read as the union of the named graphs.
@@ -125,12 +131,12 @@ impl Probes<'_> {
             };
             // a term that the snapshot does not know is in no quad
             let (Some(g), Some(s)) = (graph, self.id(s)) else {
-                return Ok(false);
+                return Ok(Answer::Known(false));
             };
             let (Some(p), Some(o)) = (self.id(p), self.id(o)) else {
-                return Ok(false);
+                return Ok(Answer::Known(false));
             };
-            return Ok(self.snap.contains(&[s, p, o, g])?);
+            return Ok(Answer::Quad([s, p, o, g]));
         }
         let item = |slot: Slot| match slot {
             Slot::None => Item::None,
@@ -139,8 +145,8 @@ impl Probes<'_> {
             Slot::Term(i) => Item::Term(self.terms[i].clone()),
         };
         match pattern_of(item(g), item(s), item(p), item(o)) {
-            Some(pattern) => Ok(contains_in(self.snap, &pattern)?),
-            None => Ok(false),
+            Some(pattern) => Ok(Answer::Known(contains_in(self.snap, &pattern)?)),
+            None => Ok(Answer::Known(false)),
         }
     }
 }
@@ -588,7 +594,8 @@ impl SnapReader<'_> {
     /// match, in the order of the batch. The batch holds the patterns one after another,
     /// four items each as [`decode_pattern`] reads them, and a term may repeat an earlier
     /// term of the batch, so a batch of quads sends each shared IRI once. Each answer is
-    /// what [`contains`](Self::contains) gives for the pattern alone.
+    /// what [`contains`](Self::contains) gives for the pattern alone. The patterns that
+    /// give all four terms are looked up together, in the order of the index.
     pub fn contains_all(&self, batch: &[u8]) -> FfiResult<Vec<u8>> {
         self.labels.with(|resolve, _| {
             let mut r = Reader::new(batch, resolve);
@@ -598,6 +605,7 @@ impl SnapReader<'_> {
                 ids: Vec::new(),
             };
             let mut found = Vec::new();
+            let mut quads = Vec::new();
             while !r.at_end() {
                 let mut slots = [Slot::None; 4];
                 for slot in &mut slots {
@@ -613,7 +621,15 @@ impl SnapReader<'_> {
                         Indexed::Repeat(i) => Slot::Term(i),
                     };
                 }
-                found.push(u8::from(probes.contains(slots)?));
+                let (known, quad) = match probes.answer(slots)? {
+                    Answer::Known(known) => (known, None),
+                    Answer::Quad(quad) => (false, Some(quad)),
+                };
+                found.push(u8::from(known));
+                quads.push(quad);
+            }
+            for (found, hit) in found.iter_mut().zip(self.snap.contains_all(&quads)?) {
+                *found |= u8::from(hit);
             }
             Ok(found)
         })

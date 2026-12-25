@@ -129,7 +129,7 @@ pub fn contains_quad_in(snap: &Snapshot, quad: oxrdf::QuadRef<'_>) -> Result<boo
 
 /// The id of a term on `snap`, or `None` when the snapshot does not know the term, as a
 /// pattern read looks it up. A binding that probes many quads in one call looks each
-/// distinct term up once and passes the ids to [`Snapshot::contains`].
+/// distinct term up once and passes the ids to [`Snapshot::contains_all`].
 pub fn term_id_in(snap: &Snapshot, term: oxrdf::TermRef<'_>) -> Option<Id> {
     crate::lookup::term_id(snap, term)
 }

@@ -210,6 +210,17 @@ pub struct Request {
     cells: Cells,
 }
 
+/// How the presence of one row's quad in a snapshot is found out.
+enum Probe {
+    /// By looking up these ids.
+    Quad([Id; 4]),
+    /// Not at all: the snapshot does not know one of the terms.
+    Absent,
+    /// By the general pattern match: the row has a blank node or triple term, or reads the
+    /// default graph as the union of the named graphs.
+    Pattern,
+}
+
 /// The most cells a request keeps inline. A request of one quad, such as a `has()` probe
 /// or a single write, then allocates only its vector of handles, as before the requests
 /// shared their terms, and finds repeated terms without a table.
@@ -616,29 +627,44 @@ impl Request {
 
     /// Whether `snap` has the quad of each row, as a bit array: bit `r % 32` of word
     /// `r / 32` is set when row `r` is there. A row that needs the general pattern match
-    /// is answered by it.
+    /// is answered by it, and the others are looked up together, in the order of the index.
     pub fn contains_all(&self, snap: &Arc<Snapshot>, epoch: u64) -> Result<Vec<u32>> {
         let mut found = vec![0u32; self.rows.div_ceil(32)];
+        let mut quads = Vec::new();
         for r in 0..self.rows {
-            let there = match self.contains(r, snap, epoch)? {
-                Some(there) => there,
-                None => sparkles::embed::contains_in(snap, &self.pattern(r)?)?,
-            };
+            quads.push(match self.probe(r, snap, epoch)? {
+                Probe::Quad(ids) => Some(ids),
+                Probe::Absent => None,
+                Probe::Pattern => {
+                    let there = sparkles::embed::contains_in(snap, &self.pattern(r)?)?;
+                    found[r / 32] |= u32::from(there) << (r % 32);
+                    None
+                }
+            });
+        }
+        for (r, there) in snap.contains_all(&quads)?.into_iter().enumerate() {
             found[r / 32] |= u32::from(there) << (r % 32);
         }
         Ok(found)
     }
 
     /// Whether `snap` has the quad of row `r`, looked up through the kept ids where they
-    /// are valid. Returns `None` when the lookup needs the general pattern match: a
-    /// blank node or triple term, or the default graph read as the union of the named
-    /// graphs.
+    /// are valid. Returns `None` when the lookup needs the general pattern match.
     pub fn contains(&self, r: usize, snap: &Snapshot, epoch: u64) -> Result<Option<bool>> {
+        match self.probe(r, snap, epoch)? {
+            Probe::Quad(ids) => snap.contains(&ids).map(Some),
+            Probe::Absent => Ok(Some(false)),
+            Probe::Pattern => Ok(None),
+        }
+    }
+
+    /// The lookup that tells whether `snap` has the quad of row `r`.
+    fn probe(&self, r: usize, snap: &Snapshot, epoch: u64) -> Result<Probe> {
         let hs = self.quad_handles(r)?;
         if hs.iter().any(|h| !h.keep)
             || (snap.union_default_graph && matches!(hs[3].cell, Cell::DefaultGraph))
         {
-            return Ok(None);
+            return Ok(Probe::Pattern);
         }
         let stamp = Stamp {
             uid: snap.generation.uid,
@@ -649,12 +675,12 @@ impl Request {
             *id = match h.cached(stamp) {
                 // a term that a transaction added after this snapshot is not in it
                 Some(id) if id.tag() == Tag::Delta && id.payload() >= snap.dvocab_len => {
-                    return Ok(Some(false));
+                    return Ok(Probe::Absent);
                 }
                 Some(id) => id,
                 None => {
                     if h.known_absent(stamp, snap.dvocab_len) {
-                        return Ok(Some(false));
+                        return Ok(Probe::Absent);
                     }
                     let found = match &h.cell {
                         Cell::DefaultGraph => Some(Id::DEFAULT_GRAPH),
@@ -662,13 +688,13 @@ impl Request {
                     };
                     let Some(id) = found else {
                         h.remember_absent(stamp, snap.dvocab_len);
-                        return Ok(Some(false));
+                        return Ok(Probe::Absent);
                     };
                     h.remember(stamp, id);
                     id
                 }
             };
         }
-        snap.contains(&ids).map(Some)
+        Ok(Probe::Quad(ids))
     }
 }

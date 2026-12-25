@@ -64,6 +64,7 @@ fn op(buf: &mut Vec<u8>, add: bool, g: Option<&Term>, s: &Term, p: &Term, o: &Te
 
 /// A pattern: `None` items are wildcards; the graph is any, the default, the union or a
 /// term.
+#[derive(Clone, Copy)]
 enum G<'a> {
     Any,
     Default,
@@ -466,6 +467,11 @@ fn contains_all_answers_each_pattern_as_contains_does() {
         ]
     );
     assert_eq!(ds.contains_all(Vec::new()).unwrap(), Vec::<u8>::new());
+    // enough quads that the lookups are sorted, between patterns that are not looked up
+    assert_eq!(
+        ds.contains_all(probes(&patterns.repeat(8))).unwrap(),
+        expected.repeat(8)
+    );
 
     // a read transaction answers from its snapshot, and a write transaction from its view
     let rt = ds.begin_read();

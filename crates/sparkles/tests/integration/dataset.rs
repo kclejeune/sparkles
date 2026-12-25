@@ -121,6 +121,9 @@ fn contains_all_answers_each_quad_as_contains_does() {
         ds.contains_all(quads.iter().map(|q| q.as_ref())).unwrap(),
         one_by_one
     );
+    // a batch long enough to be looked up in the order of the index
+    let long = (0..20).flat_map(|_| quads.iter().map(|q| q.as_ref()));
+    assert_eq!(ds.contains_all(long).unwrap(), one_by_one.repeat(20));
     assert_eq!(one_by_one.iter().filter(|found| **found).count(), 6);
     assert!(one_by_one[..3].iter().all(|found| *found));
     assert_eq!(
