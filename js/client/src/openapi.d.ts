@@ -7124,6 +7124,7 @@ export interface components {
              * @example revert
              * @example cherry-pick
              * @example graphrag
+             * @example view
              * @example unknown
              */
             kind: string;
