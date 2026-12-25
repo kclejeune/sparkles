@@ -194,6 +194,13 @@
   `/$/tasks` as `load` tasks, also while they wait for another writer. Tasks have the new optional fields `phase` and `estimatedRemainingMs`.
 - The web console shows the percentage, the phase and the predicted remaining time of an
   upload while the server loads it, and in its task lists.
+- A load of several files reports each file. `sparkles load` draws a bar for up to eight
+  files above the bar of the load on a terminal and counts the rest, and its log lines count
+  the files that are parsed. The `detail` of a `load` task has the new optional members
+  `files`, `fileCount` and `filesDone`, with the name, state, bytes, quads and predicted
+  remaining time of each file. The **Upload data** panel shows a bar for each file.
+- `LoadProgress::files` holds a `task::LoadFile` for each source of a load. A load that
+  fails because of one source makes a last report in which that source is `Failed`.
 - Added `WriteOptions::load_progress`, `task::LoadObserver`, `Store::load_with_control` and
   `Dataset::load_sources_with_control` to the Rust API. Code that builds `WriteOptions` with
   every field named must set the new field.
