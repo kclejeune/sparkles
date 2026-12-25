@@ -12,7 +12,7 @@ use sparkles::io::{RdfFormat, Source};
 use sparkles::store::tier::{SegmentBackend, SegmentTier};
 use sparkles::store::{CompactOptions, PartialMode, Store, StoreOptions};
 use sparkles_runtime::state::{AppState, Dataset, DbType, Task, task_state, tests::HookPoint};
-use sparkles_runtime::tiering::{TASK, Tiering, status_json, tick};
+use sparkles_runtime::tiering::{TASK, Tiering, cancel, status_json, tick};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -359,6 +359,48 @@ async fn a_pass_with_more_transfers_than_slots_queues_none() {
     tick(&f.st, Instant::now());
     finish(&f.st).await;
     assert_eq!(status(&f.app, waiting).await["state"], "idle");
+}
+
+#[tokio::test]
+async fn a_restore_cancels_a_transfer_that_starts_as_it_reserves() {
+    let f = server(|_, _| {});
+    f.bucket.hold.store(true, SeqCst);
+    let restore = Arc::new(Mutex::new(None));
+    let hook = {
+        let (st, restore) = (f.st.clone(), restore.clone());
+        move || {
+            let (reserved, seen) = std::sync::mpsc::channel();
+            *restore.lock().unwrap() = Some(std::thread::spawn(move || {
+                let reservation = st.reserve_restore("p", "restore-1").unwrap();
+                reserved.send(()).unwrap();
+                cancel(&st, "p");
+                reservation
+            }));
+            seen.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+    };
+    f.st.lifecycle_hooks
+        .set(HookPoint::TieringAdmission, "p", hook);
+    tick(&f.st, Instant::now());
+    let running = restore.lock().unwrap().take().unwrap();
+    let reservation = running.join().unwrap();
+    let listed = transfers(&f.st);
+    assert_eq!(listed.len(), 1);
+    assert!(
+        listed[0].cancel.load(SeqCst),
+        "the restore missed the transfer"
+    );
+    f.bucket.hold.store(false, SeqCst);
+    finish(&f.st).await;
+    assert_eq!(transfers(&f.st)[0].state, task_state::CANCELLED);
+    let j = status(&f.app, "/$/tiering/p").await;
+    assert_eq!(j["tieredRanges"], 0, "{j}");
+    // The next passes see the reservation, also after the wait that follows a cancellation.
+    tick(&f.st, Instant::now() + Duration::from_secs(7200));
+    assert_eq!(transfers(&f.st).len(), 1);
+    let j = status(&f.app, "/$/tiering/p").await;
+    assert_eq!(j["deferred"], "restore", "{j}");
+    drop(reservation);
 }
 
 #[tokio::test]

@@ -15,6 +15,8 @@ pub enum HookPoint {
     RenameCleanup,
     /// The scheduler of segment transfers looks at a dataset or branch.
     TieringPass,
+    /// The scheduler has decided to start a transfer and has not started it.
+    TieringAdmission,
     #[cfg(feature = "otel")]
     WaitingForRename,
     #[cfg(all(feature = "backup", feature = "otel"))]

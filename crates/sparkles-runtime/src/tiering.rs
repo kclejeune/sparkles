@@ -145,7 +145,6 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
         return;
     }
     let datasets = st.datasets_and_branches();
-    let mut start = Vec::new();
     {
         let mut states = st.tiering.states.lock();
         let active: HashSet<String> = {
@@ -210,20 +209,20 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
             }
             s.deferred = deferral(st, ds, &name, running);
             if s.deferred.is_none() {
-                running += 1;
+                #[cfg(any(test, feature = "failpoints"))]
+                st.lifecycle_hooks
+                    .run(crate::state::tests::HookPoint::TieringAdmission, &name);
+                // The task is listed before the lock is released. A restore reserves the
+                // dataset first and then takes the lock in `cancel`, so it finds the task
+                // unless the check above saw the reservation.
                 let id = st.next_task_id();
-                // known before the task starts, so that its end finds the state
-                s.task = Some(id.clone());
-                start.push((key, name, id, ds.clone()));
+                if start_transfer(st, &name, id.clone(), ds.clone()) {
+                    running += 1;
+                    s.task = Some(id);
+                } else {
+                    s.deferred = Some(no_slot());
+                }
             }
-        }
-    }
-    for (key, name, id, ds) in start {
-        if !start_transfer(st, &name, id, ds)
-            && let Some(s) = st.tiering.states.lock().get_mut(&key)
-        {
-            s.task = None;
-            s.deferred = Some(no_slot());
         }
     }
 }
@@ -239,7 +238,7 @@ pub fn spawn(st: Arc<AppState>) {
 }
 
 /// Start the transfer as task `id`, unless another task took the last slot since the pass
-/// looked.
+/// looked. The caller holds the states, which the end of the transfer waits for.
 fn start_transfer(st: &Arc<AppState>, name: &str, id: String, ds: Arc<Dataset>) -> bool {
     let state = st.clone();
     let task = id.clone();
@@ -337,7 +336,8 @@ fn record(
 }
 
 /// Cancel the running transfers of dataset `name` and its branches (an in-place restore
-/// needs the dataset to itself).
+/// needs the dataset to itself). A caller that has reserved the dataset gets no transfer
+/// after this.
 #[cfg_attr(not(any(test, feature = "backup")), allow(dead_code))]
 pub fn cancel(st: &AppState, name: &str) {
     let running: Vec<String> = {
