@@ -585,6 +585,7 @@ async fn access_decides_what_can_be_watched_and_listed() {
                     entity: "urn:a".into(),
                     scope: Scope::Entity,
                     depth: None,
+                    mail_own: None,
                     head: s.head(),
                 },
                 Utc::now(),
@@ -653,6 +654,7 @@ fn new_watch(s: &Srv, graph: &str, entity: &str) -> NewWatch {
         entity: entity.into(),
         scope: Scope::Entity,
         depth: None,
+        mail_own: None,
         head: s.head(),
     }
 }
@@ -991,6 +993,48 @@ async fn a_batch_is_mailed_to_its_owner_alone() {
         !d.contains(&format!("\"commit\": {}", third - 1)),
         "own commit mailed: {d}"
     );
+}
+
+#[tokio::test]
+async fn a_watch_can_ask_for_mail_about_its_owners_own_commits() {
+    let mut s = server();
+    mailing(&s, 9).await;
+    let body = |entity: &str, own: Option<bool>| {
+        let mut b = json!({"dataset": "ds", "graph": G, "entity": entity});
+        if let Some(o) = own {
+            b["mailOwn"] = json!(o);
+        }
+        b
+    };
+    let a = s.watch("bob", body("urn:a", Some(true))).await;
+    assert_eq!(a["mailOwn"], true);
+    let b = s.watch("bob", body("urn:b", None)).await;
+    assert_eq!(b["mailOwn"], false);
+    let saved = std::fs::read_to_string(s.st.data_dir.join(FILE)).unwrap();
+    assert!(saved.contains("\"format\": 3"), "{saved}");
+    let id = a["id"].as_str().unwrap().to_string();
+    s.update("bob", "main", &label("urn:a", "A")).await;
+    let own = s.head();
+    s.update("bob", "main", &label("urn:b", "B")).await;
+    s.follow().await;
+    let batch = s.st.watches.batches.waiting().pop().unwrap();
+    assert_eq!(batch.refs, vec![(id.clone(), own)]);
+    let (env, _) = build(&s, &batch, Utc::now()).unwrap();
+    assert_eq!(env["data"]["watches"][0]["commits"][0]["commit"], own);
+    // the same watch without the option is answered as it is
+    let (st, v) = s
+        .call("POST", "/$/watches", "bob", body("urn:a", None))
+        .await;
+    assert_eq!((st, &v["mailOwn"]), (StatusCode::OK, &json!(true)));
+    // and with it changed, which also holds for the mail that waits
+    let (st, v) = s
+        .call("POST", "/$/watches", "bob", body("urn:a", Some(false)))
+        .await;
+    assert_eq!((st, &v["mailOwn"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(v["id"], id.as_str());
+    assert!(build(&s, &batch, Utc::now()).is_err());
+    let saved = std::fs::read_to_string(s.st.data_dir.join(FILE)).unwrap();
+    assert!(saved.contains("\"format\": 1"), "{saved}");
 }
 
 #[tokio::test]

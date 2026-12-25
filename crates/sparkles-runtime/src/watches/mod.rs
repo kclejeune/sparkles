@@ -258,6 +258,9 @@ pub struct Watch {
     /// for a subtree, the most levels below the entity that count (`None`: all)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
+    /// the owner's own commits are mailed like those of others
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail_own: bool,
     pub created: String,
     /// the head when the watch was made: only later commits match
     pub since: u64,
@@ -278,6 +281,12 @@ impl Watch {
     /// The matches after `seen`.
     pub fn unread(&self) -> usize {
         self.matches.iter().filter(|m| m.commit > self.seen).count()
+    }
+
+    /// Whether match `m` is one to mail: a commit of someone else, or the owner's own
+    /// when the watch asks for those too.
+    pub fn mails(&self, m: &Match) -> bool {
+        !m.own || self.mail_own
     }
 }
 
@@ -455,6 +464,9 @@ pub struct NewWatch {
     pub entity: String,
     pub scope: Scope,
     pub depth: Option<u32>,
+    /// whether the owner's own commits are mailed; `None` leaves a watch that exists as
+    /// it is and is `false` for a new one
+    pub mail_own: Option<bool>,
     /// the branch's head now
     pub head: u64,
 }
@@ -607,7 +619,8 @@ impl Watches {
         o
     }
 
-    /// Create a watch, or answer the same watch of the same owner (`false`: it existed).
+    /// Create a watch, or answer the same watch of the same owner (`false`: it existed),
+    /// with `mail_own` changed to what `n` asks for.
     pub fn create(
         &self,
         st: &AppState,
@@ -632,7 +645,7 @@ impl Watches {
                 owner.take_vouched(&w.owner);
             }
             let owner = &owner;
-            if let Some(w) = b.watches.iter().find(|w| {
+            if let Some(w) = b.watches.iter_mut().find(|w| {
                 w.owner.same(owner)
                     && w.dataset == n.dataset
                     && w.branch_id == n.branch_id
@@ -641,6 +654,7 @@ impl Watches {
                     && w.scope == n.scope
                     && w.depth == n.depth
             }) {
+                w.mail_own = n.mail_own.unwrap_or(w.mail_own);
                 return Ok((w.clone(), false));
             }
             if b.watches.iter().filter(|w| w.owner.same(owner)).count() >= MAX_PER_OWNER {
@@ -663,6 +677,7 @@ impl Watches {
                 entity: n.entity,
                 scope: n.scope,
                 depth: n.depth,
+                mail_own: n.mail_own.unwrap_or(false),
                 created: now_text(now),
                 since: n.head,
                 seen: n.head,
@@ -814,7 +829,7 @@ impl Watches {
                 if m.commit <= w.since || w.matches.iter().any(|x| x.commit == m.commit) {
                     continue;
                 }
-                if !m.own {
+                if w.mails(&m) {
                     told.push((w.owner.clone(), w.dataset.clone(), w.id.clone(), m.commit));
                 }
                 let at = w.matches.partition_point(|x| x.commit < m.commit);
@@ -909,19 +924,33 @@ pub fn install(st: &Arc<AppState>) {
 mod tests {
     use super::*;
 
+    fn format(watch: serde_json::Value) -> u64 {
+        let body = serde_json::json!({ "cursors": {}, "watches": [watch] });
+        let bytes = sparkles::formats::settings_to_vec(FILE, &body).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["format"].as_u64().unwrap()
+    }
+
     /// Releases before the kind `cert` read format 1 and would call the file corrupt.
     #[test]
     fn a_certificate_owner_needs_format_two() {
-        let format = |kind| {
-            let owner = Owner::named(kind, "jane");
-            let body = serde_json::json!({ "cursors": {}, "watches": [{ "owner": owner }] });
-            let bytes = sparkles::formats::settings_to_vec(FILE, &body).unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            v["format"].as_u64().unwrap()
+        let owned = |kind| format(serde_json::json!({ "owner": Owner::named(kind, "jane") }));
+        assert_eq!(owned(Kind::User), 1);
+        assert_eq!(owned(Kind::Cert), 2);
+        let newer = parse(br#"{"format": 4}"#).err().unwrap();
+        assert!(newer.contains("format 4"), "{newer}");
+    }
+
+    /// Releases before format 3 would drop these members at their next write.
+    #[test]
+    fn what_older_releases_would_lose_needs_format_three() {
+        let owner = serde_json::json!({ "kind": "cert", "name": "jane" });
+        let with = |k: &str, v: serde_json::Value| {
+            let mut w = serde_json::json!({ "owner": owner, "scope": "subtree" });
+            w[k] = v;
+            format(w)
         };
-        assert_eq!(format(Kind::User), 1);
-        assert_eq!(format(Kind::Cert), 2);
-        let newer = parse(br#"{"format": 3}"#).err().unwrap();
-        assert!(newer.contains("format 3"), "{newer}");
+        assert_eq!(with("mailOwn", true.into()), 3);
+        assert_eq!(with("mailOwn", false.into()), 2);
     }
 }

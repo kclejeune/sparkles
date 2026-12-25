@@ -1,6 +1,7 @@
 //! Mail to the owners of watches (spec U12, C21's `entity.changed`).
 //!
-//! The follower hands each new match that the owner did not make to [`Batches::add`].
+//! The follower hands each new match to [`Batches::add`], leaving out the owner's own
+//! commits unless the watch asks for mail about them.
 //! The first match of an owner in a dataset opens a window of `watches.batchSecs`, and
 //! at its close [`flush`] queues one delivery per email channel that a server
 //! administrator marked `watchers`. A delivery holds only references: the owner, the
@@ -240,7 +241,7 @@ pub fn build(
         }
         let mut ms: Vec<&Match> = commits
             .iter()
-            .filter_map(|c| w.matches.iter().find(|m| m.commit == *c && !m.own))
+            .filter_map(|c| w.matches.iter().find(|m| m.commit == *c && w.mails(m)))
             .collect();
         if ms.is_empty() {
             continue;

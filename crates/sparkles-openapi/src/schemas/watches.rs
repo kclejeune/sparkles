@@ -11,6 +11,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"entity": iri(),
         "scope": string_enum(&["entity", "subtree"]) => "`entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. The default is `entity`.",
         "depth": int_range(1, 1000) => "For a subtree, the most levels below the entity that count.",
+        "mailOwn": boolean() => "Also mail the matches of the caller's own commits. A new watch does not when it is absent, and a watch that exists keeps what it has.",
     }};
     put_obj! { put, "Watch", "A watch of the caller's.", "watches" => {
         *"id": string(),
@@ -20,6 +21,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"entity": iri(),
         *"scope": string_enum(&["entity", "subtree"]),
         "depth": int(),
+        *"mailOwn": boolean() => "Matches of the caller's own commits are mailed too.",
         *"created": string(),
         *"since": int() => "The head when the watch was made. Only later commits match.",
         *"seen": int() => "The last commit marked as read.",

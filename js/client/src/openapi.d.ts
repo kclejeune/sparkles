@@ -4501,7 +4501,7 @@ export interface paths {
         put?: never;
         /**
          * Watch an entity
-         * @description Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and is refused with `409` and `watch-unsupported-protections` while triple protections limit what the caller reads in the dataset. The same watch made again is answered with `200`. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
+         * @description Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and is refused with `409` and `watch-unsupported-protections` while triple protections limit what the caller reads in the dataset. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
          */
         post: operations["createWatch"];
         delete?: never;
@@ -17026,6 +17026,8 @@ export interface components {
             id: string;
             /** @description The newest matched commit. */
             latest?: number;
+            /** @description Matches of the caller's own commits are mailed too. */
+            mailOwn: boolean;
             /** @description Older matches were dropped, since a watch keeps 200. */
             overflow: boolean;
             /** @enum {string} */
@@ -17050,6 +17052,8 @@ export interface components {
             entity: string;
             /** @description The graph's IRI. Absent, or `default`, names the default graph. */
             graph?: string;
+            /** @description Also mail the matches of the caller's own commits. A new watch does not when it is absent, and a watch that exists keeps what it has. */
+            mailOwn?: boolean;
             /**
              * @description `entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. The default is `entity`.
              * @enum {string}

@@ -97,6 +97,7 @@ pub fn watch_json(w: &Watch) -> Value {
         "branch": w.branch,
         "entity": w.entity,
         "scope": w.scope,
+        "mailOwn": w.mail_own,
         "created": w.created,
         "since": w.since,
         "seen": w.seen,
@@ -153,7 +154,7 @@ async fn list(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     dataset: String,
     #[serde(default)]
@@ -166,6 +167,9 @@ struct CreateBody {
     scope: Option<Scope>,
     #[serde(default)]
     depth: Option<u32>,
+    /// mail the owner's own commits too; absent leaves an existing watch as it is
+    #[serde(default)]
+    mail_own: Option<bool>,
 }
 
 async fn create(
@@ -246,6 +250,7 @@ async fn create(
             entity: b.entity,
             scope,
             depth: b.depth,
+            mail_own: b.mail_own,
             head: ds.store.snapshot().commit,
         };
         let (w, made) = st
