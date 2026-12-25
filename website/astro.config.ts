@@ -55,8 +55,15 @@ export default defineConfig({
   // Leave ```mermaid fences unhighlighted, so the mermaidFence() plugin below
   // receives them as plain code blocks. Astro's highlighter replaces each block
   // it highlights before user plugins see it.
+  // Alias TriG to Shiki's Turtle grammar; Astro deep-merges `langAlias` with
+  // Nimbus's built-in defaults (`curl`, `console`, `shellsession`).
   markdown: {
     syntaxHighlight: { type: "shiki", excludeLangs: ["mermaid"] },
+    shikiConfig: {
+      langAlias: {
+        trig: "turtle",
+      },
+    },
   },
   prefetch: {
     prefetchAll: true,
