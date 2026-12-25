@@ -1557,6 +1557,167 @@ mod crashes {
         assert!(ds.store().source_holds().unwrap().is_empty());
     }
 
+    fn held(ds: &Dataset) -> std::collections::BTreeSet<Uuid> {
+        let holds = ds.store().source_holds().unwrap();
+        holds.iter().map(|h| h.id).collect()
+    }
+
+    #[test]
+    fn a_recovery_stopped_between_frames_leaves_no_hold_of_an_ended_run() {
+        for reopen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            // records of this size put a few of the ten runs into each frame
+            let long = |who: &str| {
+                Caller::admin(NamedNode::new_unchecked(format!(
+                    "urn:x-sparkles:principal:{who}-{}",
+                    "p".repeat(500_000)
+                )))
+            };
+            let mut exhausted = Vec::new();
+            let mut retryable = std::collections::BTreeSet::new();
+            {
+                let ds = Dataset::open(dir.path()).unwrap();
+                ds.update("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
+                    .unwrap();
+                let mut s = settings();
+                let once = s.definitions.get_mut("collect").unwrap();
+                once.concurrency = 10;
+                let mut again = once.clone();
+                once.attempts = 1;
+                again.attempts = 3;
+                s.definitions.insert("again".into(), again);
+                ds.jobs().configure(&s).unwrap();
+                for k in 0..10 {
+                    let mut sub = held_submission(&ds, &format!("k{k}"));
+                    if k < 2 {
+                        sub.definition = "again".into();
+                    }
+                    let run = ds.jobs().submit(&sub, &long("s")).unwrap().run;
+                    if k < 2 {
+                        retryable.insert(run);
+                    } else {
+                        exhausted.push(run);
+                    }
+                    claim(&ds, &long("w"));
+                }
+            }
+            let mut ds = Dataset::open(dir.path()).unwrap();
+            assert_eq!(held(&ds).len(), 10);
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let cancel = cancel.clone();
+                once_at(&ds, "jobs-recovery-frame", move || {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                });
+            }
+            let stop = crate::guard::WriteOptions {
+                cancel: Some(cancel),
+                ..Default::default()
+            };
+            let r = ds.jobs().recover_under(&stop);
+            assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+            ds.store().set_failpoint("jobs-recovery-frame", None);
+            // the first frame ended some runs and left others leased
+            let state = |ds: &Dataset, run: &Uuid| {
+                let view = ds.jobs().get(*run, &admin()).unwrap();
+                view.unwrap().state
+            };
+            let ended = exhausted
+                .iter()
+                .filter(|run| state(&ds, run) == State::Failed)
+                .count();
+            assert!(0 < ended && ended < exhausted.len(), "{ended}");
+            if reopen {
+                drop(ds);
+                ds = Dataset::open(dir.path()).unwrap();
+            }
+            assert!(ds.jobs().recover().unwrap().installed);
+            assert!(exhausted.iter().all(|run| state(&ds, run) == State::Failed));
+            assert!(
+                retryable
+                    .iter()
+                    .all(|run| state(&ds, run) == State::RetryWait)
+            );
+            assert_eq!(held(&ds), retryable, "reopened: {reopen}");
+        }
+    }
+
+    #[test]
+    fn a_publication_in_progress_does_not_hold_a_stopped_recovery() {
+        for reopen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let w = worker("w");
+            let c = {
+                let ds = Dataset::open(dir.path()).unwrap();
+                ds.update("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
+                    .unwrap();
+                let mut s = settings();
+                s.definitions.get_mut("collect").unwrap().attempts = 1;
+                ds.jobs().configure(&s).unwrap();
+                ds.jobs()
+                    .submit(&held_submission(&ds, "k1"), &admin())
+                    .unwrap();
+                claim(&ds, &w)
+            };
+            let mut ds = Dataset::open(dir.path()).unwrap();
+            let guard = ds
+                .store()
+                .hold_publication(OwnerKind::Jobs, c.run, &c.inputs)
+                .unwrap();
+            let mut p = publication(Uuid::new_v4(), 1);
+            p.deadline = Some(Instant::now() + Duration::from_secs(2));
+            let start = Instant::now();
+            let r = ds.jobs().publish(c.run, &c.token, &p, &w);
+            assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+            assert!(start.elapsed() < Duration::from_secs(30));
+            let view = ds.jobs().get(c.run, &admin()).unwrap().unwrap();
+            assert_eq!(view.state, State::Failed);
+            // later operations do not wait for the publication either
+            assert!(ds.jobs().claim(&[], &w).unwrap().is_none());
+            assert_eq!(held(&ds).len(), 1);
+            drop(guard);
+            if reopen {
+                drop(ds);
+                ds = Dataset::open(dir.path()).unwrap();
+            }
+            ds.jobs().recover().unwrap();
+            assert!(held(&ds).is_empty(), "reopened: {reopen}");
+        }
+    }
+
+    #[test]
+    fn a_committed_publication_returns_while_another_keeps_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
+            .unwrap();
+        configured(&ds);
+        let w = worker("w");
+        ds.jobs()
+            .submit(&held_submission(&ds, "k1"), &admin())
+            .unwrap();
+        let c = claim(&ds, &w);
+        let guard = ds
+            .store()
+            .hold_publication(OwnerKind::Jobs, c.run, &c.inputs)
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut p = publication(Uuid::new_v4(), 1);
+        p.stop = Some(stop.clone());
+        // the stop arrives after the commit
+        once_at(&ds, "holds-release-waiting", move || {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let receipt = ds.jobs().publish(c.run, &c.token, &p, &w).unwrap();
+        ds.store().set_failpoint("holds-release-waiting", None);
+        assert!(!receipt.replayed);
+        assert!(has(&ds, 1));
+        assert_eq!(held(&ds).len(), 1);
+        drop(guard);
+        assert!(ds.jobs().claim(&[], &w).unwrap().is_none());
+        assert!(held(&ds).is_empty());
+    }
+
     #[test]
     fn reconciliation_cannot_drop_the_hold_of_a_submission_that_commits() {
         let dir = tempfile::tempdir().unwrap();

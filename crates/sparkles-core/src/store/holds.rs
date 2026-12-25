@@ -367,9 +367,66 @@ impl Store {
     /// collected. Unknown ids and holds of other owners are ignored, so a retried
     /// release succeeds.
     pub fn release_holds(&self, owner: OwnerKind, ids: &[uuid::Uuid]) -> Result<Vec<uuid::Uuid>> {
+        self.release_holds_with(owner, ids, &WriteOptions::default())
+    }
+
+    /// [`Store::release_holds`] under the caller's deadline, cancellation and lock-wait
+    /// policy. A stop while it waits for a publication or for another change of the holds
+    /// releases nothing, so the release can be repeated.
+    #[doc(hidden)]
+    pub fn release_holds_with(
+        &self,
+        owner: OwnerKind,
+        ids: &[uuid::Uuid],
+        options: &WriteOptions,
+    ) -> Result<Vec<uuid::Uuid>> {
         self.holds_main()?;
-        let _family = self.shared_family(&Default::default())?;
-        self.release_where(|r| r.hold.owner == owner && ids.contains(&r.hold.id))
+        let _family = self.shared_family(options)?;
+        self.failpoint("holds-release-waiting");
+        let publishing = self.lock_publishing(options)?;
+        let state = super::branching::controlled_lock(&self.family.holds.state, options)?;
+        self.release_locked(publishing, state, (), options, |r| {
+            r.hold.owner == owner && ids.contains(&r.hold.id)
+        })
+    }
+
+    /// The ids of the local holds of `owner`, waited for under the controls of `options`.
+    #[doc(hidden)]
+    pub fn hold_ids_with(
+        &self,
+        owner: OwnerKind,
+        options: &WriteOptions,
+    ) -> Result<Vec<uuid::Uuid>> {
+        self.holds_main()?;
+        match &*super::branching::controlled_lock(&self.family.holds.state, options)? {
+            HoldsState::Ready(records) => Ok(records
+                .values()
+                .filter(|r| r.hold.owner == owner && r.for_dataset.is_none())
+                .map(|r| r.hold.id)
+                .collect()),
+            HoldsState::Unavailable(reason) => Err(holds::unavailable(reason)),
+        }
+    }
+
+    /// The exclusive publication lock, waited for under the controls of `options`.
+    fn lock_publishing(
+        &self,
+        options: &WriteOptions,
+    ) -> Result<parking_lot::RwLockWriteGuard<'_, ()>> {
+        let lock = &self.family.holds.publishing;
+        if options.no_wait {
+            return lock.try_write().ok_or(Error::WriterBusy);
+        }
+        if options.cancel.is_none() && options.cancellation.is_none() && options.deadline.is_none()
+        {
+            return Ok(lock.write());
+        }
+        loop {
+            options.check()?;
+            if let Some(guard) = lock.try_write_for(std::time::Duration::from_millis(10)) {
+                return Ok(guard);
+            }
+        }
     }
 
     /// Pin a writer whose snapshot includes every commit that could survive reopening.
@@ -469,7 +526,7 @@ impl Store {
             };
             publishing
         } else {
-            self.family.holds.publishing.write()
+            self.lock_publishing(options)?
         };
         let mut confirmed = BTreeMap::new();
         let mut guards = G::default();
@@ -491,16 +548,9 @@ impl Store {
         })
     }
 
-    /// Release the holds `which` selects.
-    fn release_where(&self, which: impl Fn(&Record) -> bool) -> Result<Vec<uuid::Uuid>> {
-        self.failpoint("holds-release-waiting");
-        let publishing = self.family.holds.publishing.write();
-        let state = self.family.holds.state.lock();
-        self.release_locked(publishing, state, (), &WriteOptions::default(), which)
-    }
-
-    /// [`Store::release_where`] under the exclusive publication lock `publishing`,
-    /// which is released once the holds are installed, before any collection.
+    /// Release the holds `which` selects under the exclusive publication lock
+    /// `publishing`, which is released once the holds are installed, before any
+    /// collection.
     fn release_locked(
         &self,
         publishing: parking_lot::RwLockWriteGuard<'_, ()>,

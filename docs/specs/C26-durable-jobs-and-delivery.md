@@ -590,7 +590,9 @@ revives a recorded deadline of a version it wrote.
 Input commits are pinned by a source hold under the run's id before the submission frame
 is written, as the evidence profile pins its references. A crash between the hold and the
 frame leaves an orphan that the hold reconciliation releases after its grace period, and
-the hold is released when the run reaches a terminal state.
+the hold is released when the run reaches a terminal state. A release that a stop or a
+crash prevented is repeated from the ledger, by a later operation of the process or by
+the recovery of the next open.
 
 A checkpoint writes the whole control state to `control.bin` under the writer lock, so no
 frame is written while it runs. It writes a temporary file, synchronizes it, renames it

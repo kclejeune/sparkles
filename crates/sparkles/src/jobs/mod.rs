@@ -77,6 +77,9 @@ pub struct Runtime {
     epoch: uuid::Uuid,
     installed: AtomicBool,
     installing: parking_lot::Mutex<()>,
+    /// Whether runs that ended may still have their source holds: at every open, and
+    /// after a caller's stop ended the wait to release one.
+    ended_holds: AtomicBool,
     index: parking_lot::Mutex<index::Index>,
     // Take this before any store writer. A Git effect takes the exclusive
     // side, then checks the live token under it and keeps it through publish.
@@ -109,6 +112,7 @@ impl Default for Runtime {
             epoch: uuid::Uuid::new_v4(),
             installed: AtomicBool::new(false),
             installing: parking_lot::Mutex::new(()),
+            ended_holds: AtomicBool::new(true),
             index: Default::default(),
             effect_gate: Default::default(),
             leases: parking_lot::Mutex::new(HashMap::new()),

@@ -24,6 +24,7 @@ use sparkles_core::jobs::{
     backoff_ms, canonical_json, digest_hex, new_token, operation_id, token_matches,
 };
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 /// The most runs one recovery frame pauses and one recovery request resumes.
@@ -888,6 +889,11 @@ fn wait_under<G>(
     }
 }
 
+/// Whether an operation gave up waiting because its caller's controls ended the wait.
+fn stopped(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::Timeout | Error::WriterBusy)
+}
+
 impl Jobs {
     pub(super) fn begin<'s>(
         &'s self,
@@ -983,10 +989,16 @@ impl Jobs {
 
     /// [`recover`](Self::recover) under the cancellation flag and deadline of `stop`,
     /// which every wait and every frame of the recovery reads. The frames committed
-    /// before a stop stay, and the next recovery continues after them.
-    fn recover_under(&self, stop: &WriteOptions) -> Result<Recovered> {
+    /// before a stop stay, and the next recovery continues after them. The holds of the
+    /// runs that ended are found in the ledger, so a stop, a crash or a publication in
+    /// progress only defers their release to a later operation or open.
+    pub(super) fn recover_under(&self, stop: &WriteOptions) -> Result<Recovered> {
         let rt = self.runtime();
         if rt.installed() {
+            self.release_ended_holds(&WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            });
             return Ok(Recovered {
                 epoch: rt.epoch(),
                 installed: false,
@@ -1010,7 +1022,6 @@ impl Jobs {
         self.pause_restored(stop)?;
         let now = now_ms();
         let mut interrupted = Vec::new();
-        let mut ended = Vec::new();
         // The interrupted leases go into frames of at most FRAME_BUDGET bytes, and the
         // epoch into the last one. A crash between them leaves the epoch of an earlier
         // process, which this process's recovery replaces.
@@ -1025,7 +1036,9 @@ impl Jobs {
             )?;
             let mut l = Ledger::new(&base);
             if l.epoch()? == Some(rt.epoch()) {
+                drop(t);
                 rt.mark_installed();
+                self.release_ended_holds(stop);
                 return Ok(Recovered {
                     epoch: rt.epoch(),
                     installed: false,
@@ -1063,9 +1076,6 @@ impl Jobs {
                 self.transition(&mut ch, &run, state, next, reason);
                 bytes += staged_bytes(&mut ch, &run, Some(&attempt));
                 rt.revoke_through(run.id, run.version + 1);
-                if state.terminal() {
-                    ended.push(run.id);
-                }
                 interrupted.push(run.id);
             }
             full |= super::outbox::interrupt_leases(&mut t, &base, rt.epoch(), now)?;
@@ -1080,11 +1090,11 @@ impl Jobs {
             if !full {
                 break;
             }
+            self.ds.store().failpoint("jobs-recovery-frame");
         }
         drop(self.index(self.published()?.as_ref())?);
         rt.mark_installed();
-        // A run that waits to retry still needs its pinned inputs.
-        self.release_holds_of(&ended);
+        self.release_ended_holds(stop);
         Ok(Recovered {
             epoch: rt.epoch(),
             installed: true,
@@ -1370,6 +1380,65 @@ impl Jobs {
         }
         if let Err(e) = self.ds.store().release_holds(OwnerKind::Jobs, ended) {
             tracing::warn!(target: "sparkles::jobs", "the source holds of ended runs were not released: {e}");
+        }
+    }
+
+    /// Release the source holds of the runs that the ledger records as ended, if some may
+    /// be left. A run that waits to retry still needs its pinned inputs. When `stop` ends
+    /// the wait, a later operation releases them.
+    fn release_ended_holds(&self, stop: &WriteOptions) {
+        let pending = &self.runtime().ended_holds;
+        if !pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let release = || -> Result<()> {
+            let store = self.ds.store();
+            let held = store.hold_ids_with(OwnerKind::Jobs, stop)?;
+            if held.is_empty() {
+                return Ok(());
+            }
+            let state = self.published()?;
+            let mut l = Ledger::new(&state);
+            let mut ended = Vec::new();
+            for id in held {
+                if l.run_header(id)?.is_some_and(|run| run.state.terminal()) {
+                    ended.push(id);
+                }
+            }
+            if !ended.is_empty() {
+                store.release_holds_with(OwnerKind::Jobs, &ended, stop)?;
+            }
+            Ok(())
+        };
+        match release() {
+            Ok(()) => {}
+            Err(e) if stopped(&e) => pending.store(true, Ordering::Release),
+            Err(e) => {
+                tracing::warn!(target: "sparkles::jobs", "the source holds of ended runs were not released: {e}");
+            }
+        }
+    }
+
+    /// Release the source hold of `run`, which a commit just ended. The commit stands, so
+    /// a stop only defers the release.
+    fn release_hold_under(&self, run: Uuid, stop: &WriteOptions) {
+        match self
+            .ds
+            .store()
+            .release_holds_with(OwnerKind::Jobs, &[run], stop)
+        {
+            Ok(_) => {}
+            Err(e) if stopped(&e) => {
+                self.runtime().ended_holds.store(true, Ordering::Release);
+                // the stop may have come while nothing was in the way
+                self.release_ended_holds(&WriteOptions {
+                    no_wait: true,
+                    ..Default::default()
+                });
+            }
+            Err(e) => {
+                tracing::warn!(target: "sparkles::jobs", "the source hold of run {run} was not released: {e}");
+            }
         }
     }
 
@@ -2758,7 +2827,7 @@ impl Jobs {
         ds.store().failpoint("jobs-published");
         self.runtime().revoke_through(run.id, run.version + 1);
         if !run.inputs.is_empty() {
-            self.maybe_release_hold(run.id);
+            self.release_hold_under(run.id, &stop);
         }
         Ok(Published {
             run: run.id,
