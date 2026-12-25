@@ -1,7 +1,8 @@
 <script lang="ts">
   // A small CodeMirror editor for a Turtle or SHACLC document (the SHACL shapes graph): the
   // SPARQL tokenizer highlights it (the two share their terms), with undo history, the
-  // error line of a syntax error, lint marks, and Shift+Alt+F to format.
+  // error line of a syntax error, lint marks, and Shift+Alt+F to format. The Mappings page
+  // also edits YAML and JSON in it.
   import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
   import {
     defaultKeymap,
@@ -20,12 +21,14 @@
   import { editorTheme } from '$lib/editor-theme';
   import { lintView, setLintDiagnostics } from '$lib/lint-view';
   import { errorField, highlightError, sparqlHighlight, sparqlLanguage } from '$lib/sparql-lang';
+  import { yamlLanguage } from '$lib/yaml-lang';
 
   let {
     value,
     onchange,
     onformat,
     label,
+    syntax = 'turtle',
   }: {
     value: string;
     onchange: (value: string) => void;
@@ -33,6 +36,8 @@
     onformat?: () => void;
     /** The accessible name of the text box. */
     label: string;
+    /** How the text is highlighted, fixed while the editor is mounted. */
+    syntax?: 'turtle' | 'yaml';
   } = $props();
 
   let host: HTMLDivElement;
@@ -62,7 +67,7 @@
         ...historyKeymap,
         indentWithTab,
       ]),
-      sparqlLanguage,
+      syntax === 'yaml' ? yamlLanguage : sparqlLanguage,
       syntaxHighlighting(sparqlHighlight),
       errorField,
       lintView(),

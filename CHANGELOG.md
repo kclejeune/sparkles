@@ -113,6 +113,14 @@
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.
 
+### Mappings page
+
+- Added a **Mappings** page to the web console's Workbench. It lists, creates, edits and
+  deletes stored mappings, opens older versions, and runs a mapping on a chosen branch. A run
+  needs a preview first and is refused when the branch has moved since the preview.
+- The page shows the last run with its warnings and the earlier runs that the branch's commits
+  record.
+
 ### DESCRIBE callbacks and parallel LATERAL
 
 - Added DESCRIBE callbacks to the libraries. Python queries take a callable as `describe`,

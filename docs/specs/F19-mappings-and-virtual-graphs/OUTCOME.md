@@ -25,7 +25,7 @@ The recorded dates and measurements below describe their original delivery stage
 Stored HTTP writes enter the task queue when the caller can follow the task. The
 request waits ten seconds before returning a task. Short runs also appear in the
 queue. Progress covers conversion, loading and recording the counts. PostgreSQL and
-DuckDB sources and the mappings page remain under items 230 and 233. Virtual graphs
+DuckDB sources remain under item 230. Virtual graphs
 are item 43.
 
 A mapping task records the identity of the caller that started it and a key of what
@@ -42,6 +42,15 @@ where the authority fence and the branch metadata gate keep them unchanged until
 commit is published. The task records the same rename epoch, so a branch that was renamed
 away and back also ends the starter's access to the task.
 
+* **Web UI.** The Mappings page of section 8 is a page of the Workbench,
+  `/ui/workbench/mappings`, and not a tab of the dataset's settings, because it needs the
+  editor's room and a branch selector. It lists the mappings, edits them in Turtle and YAML
+  modes, and always previews a run before it commits. The run names the previewed version and
+  sends the previewed head in `If-Match`. The catalogue keeps one `lastRun`, so the page reads
+  earlier runs from the commit messages `mapping NAME (version V)` of the selected branch, and
+  appends a note to that message instead of replacing it. Runs with another message and runs
+  without a commit are missing from that list. The code is `ui/src/lib/mappings.ts`,
+  `mapping-run.svelte.ts` and `mappings-page.svelte.ts`, with Vitest tests beside them.
 * **Engine.** `crates/sparkles-mapping/src/mapping/` holds the model of §3.1 (`model.rs`),
   the R2RML, rml.io and RML-Core reader (`rdf.rs`), the YARRRML translator
   (`yarrrml.rs`, over `yaml-rust2`), R2RML string templates with the IRI-safe encoding

@@ -1,11 +1,11 @@
 ---
-description: Browser workspaces for OWL 2 ontology authoring, DL Query, term browsing, SKOS thesauri, visual SHACL shape editing and nested forms.
+description: Browser workspaces for OWL 2 ontology authoring, DL Query, term browsing, SKOS thesauri, visual SHACL shape editing, stored mappings and nested forms.
 ---
 
 # Ontology and shape workbench
 
 Sparkles separates read-focused term pages in **Browse** from tree-and-frame editors in
-**Workbench** (Ontology, Thesaurus, SHACL shapes) and shape-driven forms ([UI tour](ui-tour.md)).
+**Workbench** (Ontology, Thesaurus, SHACL shapes, Mappings) and shape-driven forms ([UI tour](ui-tour.md)).
 
 ## Browse and the Workbench
 
@@ -19,6 +19,7 @@ Virtualized trees use one ARIA tab stop, sticky ancestor headers and **Show more
 | `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind`, `iri`, `view=usage`, `tab=dlquery\|header\|history\|review`) |
 | `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view`, `tab=history\|validation`) |
 | `/ui/workbench/shapes?ds=NAME` | Visual SHACL shape editor on the selected branch and shapes graph |
+| `/ui/workbench/mappings?ds=NAME` | Stored mappings (`name` opens one, `branch` is where a run writes) |
 
 ## Ontology editor
 
@@ -96,6 +97,29 @@ commit**, validates up to 100 targets (5 s deadline) and caps at 5,000 triples a
 preserving unrecognized RDF in **Additional RDF**.
 
 ![Visual SHACL Employer shape showing worksFor path and Targets](../images/shape-editor.png)
+
+## Stored mappings
+
+**Mappings** (`/ui/workbench/mappings`) lists the dataset's
+[stored mappings](../API.md#stored-mappings) with their kind, version, sources and last run.
+Every branch of the dataset shares them. The editor highlights R2RML and RML as Turtle,
+YARRRML as YAML, CSVW metadata as JSON and CONSTRUCT templates as SPARQL. Storing or deleting
+a mapping needs `admin` access. A save replaces only the version that was opened, so an edit
+never overwrites a version stored in the meantime. An older version opens in the editor as a
+draft of the current one.
+
+A run takes one file for each file name in the mapping, and further files such as CSVW
+descriptions. **Preview the run** makes a dry run on the selected branch and shows how many
+quads it would add and remove, with the first 50 changes. **Run and commit** becomes available
+after a preview, uses the previewed version and inputs, and is refused when the branch has moved
+since. Any changed input needs a new preview. A run that takes longer than ten seconds shows
+its task and can be cancelled before it commits.
+
+**Run history** shows the counts and warnings of the last run on any branch. It also lists the
+runs that the selected branch's commits record, and scans 200 commits at a time.
+
+The rail shows the Workbench to callers with write access. A reader can open the address
+directly and sees the mappings without the controls that store or run them.
 
 ## Nested forms, lists and alternatives
 

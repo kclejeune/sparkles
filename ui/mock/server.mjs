@@ -42,6 +42,7 @@ import { handleNotifications } from './notifications.mjs';
 import { handleWatches, recordWatchMatches } from './watches.mjs';
 import { handleAsk, isAdmin, ORG_MEMORY, ORG_PREFIXES, orgTrig, whoamiFor } from './memory.mjs';
 import { handleAssistant } from './assistant.mjs';
+import { handleMappings } from './mappings.mjs';
 import { handleFacets } from './facets.mjs';
 import { handleGraphrag } from './graphrag.mjs';
 import { handleAlgo, rewriteService } from './algo.mjs';
@@ -2742,6 +2743,25 @@ const server = http.createServer(async (req, res) => {
         readBody,
         datasets,
         headSeq: (d) => headCommit(d).seq,
+      })
+    )
+      return;
+    // stored mappings and their runs (mock/mappings.mjs)
+    if (
+      await handleMappings(req, res, url, seg, {
+        ox,
+        datasets,
+        send,
+        fail,
+        readBody,
+        isAdmin,
+        parseMultipart,
+        asksDryRun,
+        ifMatchFails,
+        quadSet,
+        headCommit,
+        commitHeaders,
+        commitWrite,
       })
     )
       return;

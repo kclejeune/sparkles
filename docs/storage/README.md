@@ -142,7 +142,7 @@ from 11.4 ms to 3.3 ms and `star-join` from 78 ms to 33 ms. See
 ### Loading data
 
 - **Bulk loader:** `sparkles load` reads [RDF formats](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams, choosing delta staging or bulk rebuild by input size and restrictions.
-- **Tabular and RML mappings:** imports CSV/TSV (default keys, W3C CSVW 270/270 passing, Tarql) and R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)). JSON mappings keep exact numeric lexical forms, and long stored writes expose progress and cancellation through [the task API](../API.md#stored-mappings), also to a caller limited to some graphs.
+- **Tabular and RML mappings:** imports CSV/TSV (default keys, W3C CSVW 270/270 passing, Tarql) and R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)). JSON mappings keep exact numeric lexical forms, and long stored writes expose progress and cancellation through [the task API](../API.md#stored-mappings), also to a caller limited to some graphs. The web UI's [Mappings page](../visualization/ontology-workbench.md#stored-mappings) edits and runs stored mappings.
 
 ```sh
 sparkles load --loc ./data/org dataset.nq.zst

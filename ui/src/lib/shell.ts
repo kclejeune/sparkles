@@ -31,6 +31,7 @@ const CARRIES_DATASET = new Set([
   '/workbench/ontology',
   '/workbench/thesaurus',
   '/workbench/shapes',
+  '/workbench/mappings',
   '/workbench/change-requests',
   '/similar',
   '/similar/map',
@@ -55,6 +56,7 @@ export const WORKBENCH_PAGES: NavLink[] = [
   { href: '/workbench/ontology', label: 'Ontology', icon: 'tree' },
   { href: '/workbench/thesaurus', label: 'Thesaurus', icon: 'layers' },
   { href: '/workbench/shapes', label: 'SHACL shapes', icon: 'check' },
+  { href: '/workbench/mappings', label: 'Mappings', icon: 'swap' },
   { href: '/workbench/change-requests', label: 'Change requests', icon: 'merge' },
 ];
 
@@ -134,6 +136,7 @@ export function navLink(
         '/workbench/ontology',
         '/workbench/shapes',
         '/workbench/thesaurus',
+        '/workbench/mappings',
       ].includes(href)
     )
       link += '&branch=' + encodeURIComponent(branch);

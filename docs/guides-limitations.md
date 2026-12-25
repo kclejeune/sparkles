@@ -24,7 +24,8 @@ This page consolidates the current technical and operational boundaries across a
 - Backups and persistent or in-memory clones restore views suspended.
 - Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
-- Function maps support every SPARQL 1.1 function except `EXISTS`, and SPARQL 1.2 functions need a CONSTRUCT template. Virtual graphs, PostgreSQL, DuckDB and a mappings page remain open.
+- Function maps support every SPARQL 1.1 function except `EXISTS`, and SPARQL 1.2 functions need a CONSTRUCT template. Virtual graphs, PostgreSQL and DuckDB remain open.
+- The server keeps only the last run of a stored mapping. The run history on the Mappings page comes from the commit messages of the selected branch, so it omits runs that changed nothing or that set their own message.
 - CSVW checks support strict failure and warning modes (`--csvw-errors warn`, `csvwErrors`). Template lookups keep stored blank nodes in every loader that has them, and the Node.js and JVM bindings have no table loader.
 - Sparkles omits openCypher, [JSON query languages](specs/C24-json-query-languages.md), and standalone Datalog `?-` queries, while `sparkles queries` manages stored queries locally and remotely via `--server`.
 
