@@ -789,10 +789,17 @@ impl Forms {
             (None, None) => None,
         };
         vopts.deadline = limits.deadline;
-        // a caller limited to some graphs: decide the targets without the others
+        // a caller limited to some graphs: decide the targets without the others, in the
+        // data graph and in the queries of the shapes
+        vopts.graphs.clone_from(&access);
         if let Some(a) = access.as_deref()
             && !a.reads_all()
         {
+            if !a.read.default_graph() {
+                vopts
+                    .exclude_graphs
+                    .push(crate::sparql::ctx::DEFAULT_GRAPH_IRI.into());
+            }
             limits.read.scan_graph_ids(snap, |g| {
                 limits.read.with_iri(snap, g, |iri| {
                     if let Some(iri) = iri

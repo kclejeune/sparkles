@@ -306,6 +306,26 @@ fn indirect_query_dependencies_reach_the_changed_focus_nodes_only() {
 }
 
 #[test]
+fn an_exists_of_a_joined_group_reads_more_than_the_nodes_of_the_other_operand() {
+    // the inner group decides its EXISTS before the join gives ?x a value, so any
+    // <urn:q> triple brings a result for every target
+    let shapes = query_shape(
+        "sh:targetSubjectsOf <urn:p>",
+        "SELECT $this WHERE { $this <urn:p> ?x . \
+         { $this <urn:flag> ?f FILTER EXISTS { ?x <urn:q> ?v } } }",
+    );
+    assert_eq!(
+        edited(
+            "<urn:a> <urn:p> <urn:x> ; <urn:flag> 1 . <urn:b> <urn:p> <urn:y> ; <urn:flag> 1 .",
+            &shapes,
+            &[],
+            &["<urn:z> <urn:q> <urn:v>"],
+        ),
+        ["<urn:a>", "<urn:b>"]
+    );
+}
+
+#[test]
 fn a_query_joined_through_a_filter_revalidates_the_actual_targets() {
     // no triple pattern connects the two parts, so every actual target is checked again
     let shapes = query_shape(

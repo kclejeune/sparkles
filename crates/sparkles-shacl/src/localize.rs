@@ -19,20 +19,27 @@
 //! ones. A variable bound only by one branch of a `UNION`, or only inside an
 //! `OPTIONAL`, does not anchor the patterns after it, because a solution may leave it
 //! unbound.
+//!
+//! SPARQL evaluates the operands of a join on their own. A triple pattern of one operand
+//! can still be anchored by a variable of the other, since only the solutions that agree
+//! on it are kept. `EXISTS`, `OPTIONAL` and `BIND` decide something before the join, when
+//! a variable that only the other operand binds has no value yet, so the names that their
+//! own group binds and the pre-bound ones are the only variables that anchor them.
 
 use crate::incremental::analysis_control as admission;
 use crate::incremental::{Dir, Fallback};
 use crate::path::PropertyPath;
 use crate::vocab::rdf;
 use oxrdf::NamedNode;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::Query;
 use spargebra::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
 };
-use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use spargebra::term::{BlankNode, NamedNodePattern, TermPattern, TriplePattern};
 use sparkles_core::sparql::arqpf::{self, PfKind};
 use sparkles_core::sparql::patternplan;
+use std::borrow::Cow;
 
 /// Ways to reach one node of a query past which it is not localized.
 pub(crate) const MAX_PREFIXES: usize = 16;
@@ -73,6 +80,17 @@ type Prefixes = Vec<Vec<PropertyPath>>;
 /// variable predicate, so no path leads to it.
 type Reach = FxHashMap<String, Option<Prefixes>>;
 
+/// The variables that every solution of a group binds.
+type Bound = FxHashSet<String>;
+
+/// What the analysis of a group found.
+struct Found {
+    /// the nodes reached, those of the patterns joined before the group included
+    reach: Reach,
+    bound: Bound,
+    reads: Vec<Read>,
+}
+
 /// Deeper patterns and paths of a controlled analysis are not localized.
 const MAX_CONTROLLED_DEPTH: usize = 64;
 
@@ -112,8 +130,8 @@ pub(crate) fn reads_controlled(
         let prefix = admission::prefix(prefix, control)?;
         reach.insert(format!("?{v}"), Some(vec![prefix]));
     }
-    let mut out = match analyze(gp, &reach, control, 0) {
-        Ok((_, out)) => out,
+    let mut out = match analyze(gp, &reach, &reach, control, 0) {
+        Ok(found) => found.reads,
         Err(Stop::Global) => return Ok(None),
         Err(Stop::Refused(f)) => return Err(f),
     };
@@ -155,6 +173,32 @@ fn copy_prefixes(
         admission::admit_prefix(p, control)?;
     }
     Ok(Some(prefixes.clone()))
+}
+
+/// Whether the node `k` has the value `reach` gives it while a group that binds `bound` is
+/// evaluated on its own: a constant, a pre-bound variable or one of the group.
+fn visible(k: &str, base: &Reach, bound: &Bound) -> bool {
+    !k.starts_with('?') || base.contains_key(k) || bound.contains(k)
+}
+
+/// The part of `reach` that is [`visible`] to a group.
+fn scoped<'r>(
+    reach: &'r Reach,
+    base: &Reach,
+    bound: &Bound,
+    control: &mut Control<'_>,
+) -> Result<Cow<'r, Reach>, Fallback> {
+    if reach.keys().all(|k| visible(k, base, bound)) {
+        return Ok(Cow::Borrowed(reach));
+    }
+    let mut out = Reach::default();
+    for (k, prefixes) in reach {
+        admission::charge(control)?;
+        if visible(k, base, bound) {
+            out.insert(k.clone(), copy_prefixes(prefixes, control)?);
+        }
+    }
+    Ok(Cow::Owned(out))
 }
 
 fn copy_reach(reach: &Reach, control: &mut Control<'_>) -> Result<Reach, Fallback> {
@@ -338,7 +382,7 @@ fn extend(
 }
 
 /// Reach the edges of a basic graph pattern from `reach`, every one of them.
-fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<(Reach, Vec<Read>)> {
+fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<Found> {
     let mut reach = copy_reach(reach, control)?;
     let mut out = Vec::new();
     let mut done = vec![false; edges.len()];
@@ -397,7 +441,135 @@ fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<(Reach, Ve
     {
         return Err(Stop::Global);
     }
-    Ok((reach, out))
+    let bound = edges
+        .iter()
+        .flat_map(|e| [&e.a, &e.b])
+        .filter(|k| k.starts_with('?'))
+        .cloned()
+        .collect();
+    Ok(Found {
+        reach,
+        bound,
+        reads: out,
+    })
+}
+
+/// Charge the copy of a term.
+fn admit_term(t: &TermPattern, control: &mut Control<'_>) -> Result<(), Fallback> {
+    admission::charge(control)?;
+    match t {
+        TermPattern::NamedNode(n) => admission::admit_iri(n, control),
+        TermPattern::Literal(l) => {
+            for _ in 0..l.value().len().div_ceil(128) {
+                admission::charge(control)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A call of a property function, with the terms of the patterns it was written as.
+struct Call<'p> {
+    kind: PfKind,
+    subject: &'p TermPattern,
+    objects: Vec<&'p TermPattern>,
+}
+
+/// The most elements of a list argument, as the query engine takes them.
+const MAX_ARGUMENTS: usize = 64;
+
+/// The patterns that spell one cell of a list argument.
+#[derive(Default)]
+struct Cell {
+    first: Option<usize>,
+    rest: Option<usize>,
+    /// more than one pattern gives an element or a next cell
+    repeated: bool,
+}
+
+/// The calls of a basic graph pattern and its other patterns, without the cells of the
+/// calls' list arguments. It borrows every term, and each element of a list is charged for
+/// every call that takes the list.
+fn take_calls<'p>(
+    patterns: &'p [TriplePattern],
+    control: &mut Control<'_>,
+) -> R<(Vec<Call<'p>>, Vec<&'p TriplePattern>)> {
+    let kind = |t: &TriplePattern| match &t.predicate {
+        NamedNodePattern::NamedNode(p) => PfKind::of(p.as_str()),
+        NamedNodePattern::Variable(_) => None,
+    };
+    if !patterns.iter().any(|t| kind(t).is_some()) {
+        return Ok((Vec::new(), patterns.iter().collect()));
+    }
+    let mut lists: FxHashMap<&BlankNode, Cell> = FxHashMap::default();
+    for (i, t) in patterns.iter().enumerate() {
+        admission::charge(control)?;
+        let (TermPattern::BlankNode(b), NamedNodePattern::NamedNode(p)) =
+            (&t.subject, &t.predicate)
+        else {
+            continue;
+        };
+        let first = *p == rdf::FIRST;
+        if first || *p == rdf::REST {
+            let cell = lists.entry(b).or_default();
+            let slot = if first {
+                &mut cell.first
+            } else {
+                &mut cell.rest
+            };
+            cell.repeated |= slot.replace(i).is_some();
+        }
+    }
+    let mut used = vec![false; patterns.len()];
+    let mut arguments = |t: &'p TermPattern, used: &mut [bool]| -> R<Vec<&'p TermPattern>> {
+        let mut at = match t {
+            TermPattern::BlankNode(b) if lists.get(b).is_some_and(|c| c.first.is_some()) => b,
+            t => return Ok(vec![t]),
+        };
+        let mut out = Vec::new();
+        loop {
+            admission::charge(control)?;
+            let Some(&Cell {
+                first: Some(first),
+                rest: Some(rest),
+                repeated: false,
+            }) = lists.get(at)
+            else {
+                return Err(Stop::Global);
+            };
+            used[first] = true;
+            used[rest] = true;
+            out.push(&patterns[first].object);
+            match &patterns[rest].object {
+                TermPattern::NamedNode(n) if *n == rdf::NIL => return Ok(out),
+                TermPattern::BlankNode(next) if out.len() < MAX_ARGUMENTS => at = next,
+                _ => return Err(Stop::Global),
+            }
+        }
+    };
+    let mut calls = Vec::new();
+    for (i, t) in patterns.iter().enumerate() {
+        let Some(kind) = kind(t) else {
+            continue;
+        };
+        used[i] = true;
+        let [subject] = arguments(&t.subject, &mut used)?[..] else {
+            return Err(Stop::Global);
+        };
+        calls.push(Call {
+            kind,
+            subject,
+            objects: arguments(&t.object, &mut used)?,
+        });
+    }
+    let rest = patterns
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| !**used)
+        .map(|(t, _)| t)
+        .collect();
+    Ok((calls, rest))
 }
 
 /// The edges of a basic graph pattern of a controlled analysis, and the variables that
@@ -410,29 +582,25 @@ fn computed_edges(
 ) -> R<(Vec<Edge>, Vec<String>)> {
     for t in patterns {
         for term in [&t.subject, &t.object] {
-            admission::charge(control)?;
-            match term {
-                TermPattern::NamedNode(n) => admission::admit_iri(n, control)?,
-                TermPattern::Literal(l) => {
-                    for _ in 0..l.value().len().div_ceil(128) {
-                        admission::charge(control)?;
-                    }
-                }
-                _ => {}
-            }
+            admit_term(term, control)?;
         }
         if let NamedNodePattern::NamedNode(n) = &t.predicate {
             admission::admit_iri(n, control)?;
         }
     }
     // the list arguments of a call are syntax, not patterns over the graph
-    let (calls, rest) = arqpf::take_calls(patterns).map_err(|_| Stop::Global)?;
+    let (calls, rest) = take_calls(patterns, control)?;
     let mut edges = Vec::new();
     let mut values = Vec::new();
     for call in &calls {
-        admission::charge(control)?;
-        let subject = key(&call.subject)?;
-        let objects = call.object.iter().map(key).collect::<R<Vec<_>>>()?;
+        admit_term(call.subject, control)?;
+        let subject = key(call.subject)?;
+        let mut objects = Vec::with_capacity(call.objects.len());
+        for t in &call.objects {
+            // calls can share a list, so its elements are copied more than once
+            admit_term(t, control)?;
+            objects.push(key(t)?);
+        }
         let any = |b: &str| Edge {
             forward_only: true,
             ..Edge::new(subject.clone(), b.to_string(), None)
@@ -458,16 +626,10 @@ fn computed_edges(
             }),
             // the type and the numbered members of a container are its own edges
             (PfKind::Container(_) | PfKind::RdfsMember, [m]) => edges.push(any(m)),
-            (
-                PfKind::StrSplit
-                | PfKind::Concat
-                | PfKind::Str
-                | PfKind::SplitIri
-                | PfKind::Assign
-                | PfKind::BNode
-                | PfKind::Version,
-                _,
-            ) => {
+            // a call with another number of arguments is an error, which validation reports
+            (PfKind::Concat, _)
+            | (PfKind::StrSplit | PfKind::SplitIri, [_, _])
+            | (PfKind::Str | PfKind::Assign | PfKind::BNode | PfKind::Version, [_]) => {
                 values.push(subject);
                 values.extend(objects);
             }
@@ -526,22 +688,28 @@ fn both(l: &Reach, r: &Reach, control: &mut Control<'_>) -> R<Reach> {
 fn ordered(
     a: &GraphPattern,
     b: &GraphPattern,
+    base: &Reach,
     reach: &Reach,
     control: &mut Control<'_>,
     depth: usize,
-) -> R<(Reach, Vec<Read>)> {
-    let (r1, mut d1) = analyze(a, reach, control, depth)?;
-    let (r2, d2) = analyze(b, &r1, control, depth)?;
-    d1.extend(d2);
-    Ok((r2, d1))
+) -> R<Found> {
+    let mut a = analyze(a, base, reach, control, depth)?;
+    let b = analyze(b, base, &a.reach, control, depth)?;
+    a.bound.extend(b.bound);
+    a.reads.extend(b.reads);
+    a.reach = b.reach;
+    Ok(a)
 }
 
+/// Analyze a group. `base` has the pre-bound variables, which have their value everywhere,
+/// and `reach` also the nodes of the patterns that the group is joined with.
 fn analyze(
     gp: &GraphPattern,
+    base: &Reach,
     reach: &Reach,
     control: &mut Control<'_>,
     depth: usize,
-) -> R<(Reach, Vec<Read>)> {
+) -> R<Found> {
     use GraphPattern as G;
     admission::charge(control)?;
     if control.is_some() && depth > MAX_CONTROLLED_DEPTH {
@@ -551,12 +719,12 @@ fn analyze(
     match gp {
         G::Bgp { patterns } if control.is_some() => {
             let (edges, values) = computed_edges(patterns, control)?;
-            let (mut reach, out) = bgp(&edges, reach, control)?;
+            let mut out = bgp(&edges, reach, control)?;
             // a computed value is bound, but no path leads to it
             for v in values {
-                reach.entry(v).or_insert(None);
+                out.reach.entry(v).or_insert(None);
             }
-            Ok((reach, out))
+            Ok(out)
         }
         G::Bgp { patterns } => {
             if patterns.iter().any(|triple| {
@@ -587,8 +755,8 @@ fn analyze(
             let edge = path_edge(subject, path, object, control)?;
             bgp(&[edge], reach, control)
         }
-        G::Join { left, right } => match ordered(left, right, reach, control, next) {
-            Err(Stop::Global) => ordered(right, left, reach, control, next),
+        G::Join { left, right } => match ordered(left, right, base, reach, control, next) {
+            Err(Stop::Global) => ordered(right, left, base, reach, control, next),
             r => r,
         },
         G::LeftJoin {
@@ -596,60 +764,76 @@ fn analyze(
             right,
             expression,
         } => {
-            let (r1, mut d) = analyze(left, reach, control, next)?;
-            let (r2, d2) = analyze(right, &r1, control, next)?;
-            d.extend(d2);
+            let mut out = analyze(left, base, reach, control, next)?;
+            let anchors = scoped(&out.reach, base, &out.bound, control)?;
+            let mut optional = analyze(right, base, &anchors, control, next)?;
+            drop(anchors);
+            out.reads.append(&mut optional.reads);
             if let Some(e) = expression {
-                exists(e, &r2, &mut d, control, next)?;
+                optional.bound.extend(out.bound.iter().cloned());
+                exists(e, base, &optional, &mut out.reads, control, next)?;
             }
             // the optional part may leave its variables unbound
-            Ok((r1, d))
+            Ok(out)
         }
         G::Filter { expr, inner } => {
-            let (r, mut d) = analyze(inner, reach, control, next)?;
-            exists(expr, &r, &mut d, control, next)?;
-            Ok((r, d))
+            let mut out = analyze(inner, base, reach, control, next)?;
+            let mut reads = std::mem::take(&mut out.reads);
+            exists(expr, base, &out, &mut reads, control, next)?;
+            Ok(Found { reads, ..out })
         }
         G::Union { left, right } => {
-            let (r1, mut d) = analyze(left, reach, control, next)?;
-            let (r2, d2) = analyze(right, reach, control, next)?;
-            d.extend(d2);
-            Ok((both(&r1, &r2, control)?, d))
+            let mut l = analyze(left, base, reach, control, next)?;
+            let r = analyze(right, base, reach, control, next)?;
+            l.reads.extend(r.reads);
+            l.bound.retain(|v| r.bound.contains(v));
+            Ok(Found {
+                reach: both(&l.reach, &r.reach, control)?,
+                ..l
+            })
         }
         G::Extend {
             inner,
             variable,
             expression,
         } => {
-            let (mut r, mut d) = analyze(inner, reach, control, next)?;
-            exists(expression, &r, &mut d, control, next)?;
-            if let Expression::Variable(v) = expression
-                && let Some(p) = r.get(&format!("?{}", v.as_str()))
-            {
-                let p = copy_prefixes(p, control)?;
-                r.insert(format!("?{}", variable.as_str()), p);
+            let mut out = analyze(inner, base, reach, control, next)?;
+            let mut reads = std::mem::take(&mut out.reads);
+            exists(expression, base, &out, &mut reads, control, next)?;
+            if let Expression::Variable(v) = expression {
+                let from = format!("?{}", v.as_str());
+                if visible(&from, base, &out.bound)
+                    && let Some(p) = out.reach.get(&from)
+                {
+                    let p = copy_prefixes(p, control)?;
+                    let to = format!("?{}", variable.as_str());
+                    out.bound.insert(to.clone());
+                    out.reach.insert(to, p);
+                }
             }
-            Ok((r, d))
+            Ok(Found { reads, ..out })
         }
         G::OrderBy { inner, expression } => {
-            let (r, mut d) = analyze(inner, reach, control, next)?;
+            let mut out = analyze(inner, base, reach, control, next)?;
+            let mut reads = std::mem::take(&mut out.reads);
             for e in expression {
                 let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = e;
-                exists(e, &r, &mut d, control, next)?;
+                exists(e, base, &out, &mut reads, control, next)?;
             }
-            Ok((r, d))
+            Ok(Found { reads, ..out })
         }
         G::Group {
             inner,
             variables,
             aggregates,
         } => {
-            let (r, mut d) = analyze(inner, reach, control, next)?;
+            let mut out = analyze(inner, base, reach, control, next)?;
+            let mut reads = std::mem::take(&mut out.reads);
             for (_, a) in aggregates {
                 match a {
                     AggregateExpression::CountSolutions { .. } => {}
                     AggregateExpression::FunctionCall { expr, .. } => {
-                        exists(expr, &r, &mut d, control, next)?
+                        exists(expr, base, &out, &mut reads, control, next)?
                     }
                     // ARQ's AGG with other than one argument, and FOLD, whose order is
                     // its own
@@ -660,15 +844,23 @@ fn analyze(
             }
             // only the grouping variables stay in scope
             let mut kept = Reach::default();
+            let mut bound = Bound::default();
             for v in variables {
                 let k = format!("?{}", v.as_str());
-                if let Some(p) = r.get(&k) {
+                if visible(&k, base, &out.bound)
+                    && let Some(p) = out.reach.get(&k)
+                {
                     let p = copy_prefixes(p, control)?;
+                    bound.insert(k.clone());
                     kept.insert(k, p);
                 }
             }
             kept.extend(copy_reach(reach, control)?);
-            Ok((kept, d))
+            Ok(Found {
+                reach: kept,
+                bound,
+                reads,
+            })
         }
         // subqueries, other graphs, inline data and MINUS
         #[allow(unreachable_patterns)]
@@ -676,10 +868,12 @@ fn analyze(
     }
 }
 
-/// The reads of the `EXISTS` patterns of an expression, anchored by `reach`.
+/// The reads of the `EXISTS` patterns of an expression over the solutions of `group`,
+/// anchored by the nodes that have a value there.
 fn exists(
     e: &Expression,
-    reach: &Reach,
+    base: &Reach,
+    group: &Found,
     out: &mut Vec<Read>,
     control: &mut Control<'_>,
     depth: usize,
@@ -693,8 +887,8 @@ fn exists(
     match e {
         E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => Ok(()),
         E::Exists(p) => {
-            let (_, d) = analyze(p, reach, control, next)?;
-            out.extend(d);
+            let anchors = scoped(&group.reach, base, &group.bound, control)?;
+            out.extend(analyze(p, base, &anchors, control, next)?.reads);
             Ok(())
         }
         E::Or(a, b)
@@ -709,23 +903,25 @@ fn exists(
         | E::Subtract(a, b)
         | E::Multiply(a, b)
         | E::Divide(a, b) => {
-            exists(a, reach, out, control, next)?;
-            exists(b, reach, out, control, next)
+            exists(a, base, group, out, control, next)?;
+            exists(b, base, group, out, control, next)
         }
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => exists(a, reach, out, control, next),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => {
+            exists(a, base, group, out, control, next)
+        }
         E::In(a, xs) => {
-            exists(a, reach, out, control, next)?;
+            exists(a, base, group, out, control, next)?;
             xs.iter()
-                .try_for_each(|x| exists(x, reach, out, control, next))
+                .try_for_each(|x| exists(x, base, group, out, control, next))
         }
         E::If(a, b, c) => {
-            exists(a, reach, out, control, next)?;
-            exists(b, reach, out, control, next)?;
-            exists(c, reach, out, control, next)
+            exists(a, base, group, out, control, next)?;
+            exists(b, base, group, out, control, next)?;
+            exists(c, base, group, out, control, next)
         }
         E::Coalesce(xs) | E::FunctionCall(_, xs) => xs
             .iter()
-            .try_for_each(|x| exists(x, reach, out, control, next)),
+            .try_for_each(|x| exists(x, base, group, out, control, next)),
     }
 }
 
@@ -816,8 +1012,19 @@ mod tests {
             // no path reaches ?o over a variable predicate
             "SELECT $this WHERE { $this ?p ?o . ?o ex:r ?z }",
             "SELECT $this WHERE { $this !ex:p/ex:q ?o }",
+            // ?x has no value yet where the inner group decides its EXISTS, OPTIONAL or BIND
+            "SELECT $this WHERE { $this ex:p ?x . { $this ex:flag ?f FILTER EXISTS { ?x ex:q ?v } } }",
+            "SELECT $this WHERE { $this ex:p ?x . { $this ex:flag ?f OPTIONAL { ?x ex:q ?v } } }",
+            "SELECT $this WHERE { $this ex:p ?x . { $this ex:flag ?f BIND(?x AS ?y) } ?y ex:q ?v }",
         ] {
             assert!(reads_of(text).is_none(), "{text}");
+        }
+        // the inner group binds ?x itself, and a joined pattern is anchored from outside
+        for text in [
+            "SELECT $this WHERE { $this ex:p ?x . { $this ex:flag ?x FILTER EXISTS { ?x ex:q ?v } } }",
+            "SELECT $this WHERE { $this ex:p ?x . { ?x ex:flag ?f FILTER EXISTS { $this ex:q ?v } } }",
+        ] {
+            assert!(reads_of(text).is_some(), "{text}");
         }
         // both branches bind ?x
         assert!(

@@ -886,3 +886,51 @@ fn forms_check_shapes_whose_target_expressions_are_static_or_read_the_data() {
     );
     assert_eq!(ds.snapshot().commit, before.commit);
 }
+
+#[test]
+fn data_reading_targets_keep_to_the_graphs_the_caller_reads() {
+    use sparkles::access::{GraphAccess, GraphRule, Graphs};
+    use sparkles::sparql::QueryOptions;
+    use std::sync::Arc;
+    let (ds, settings) = dataset();
+    ds.update(&format!(
+        "PREFIX ex: <{EX}> INSERT DATA {{ GRAPH <urn:hidden> {{ ex:source ex:targets ex:alice }} }}"
+    ))
+    .unwrap();
+    add_check_shape(
+        &ds,
+        "ex:Named a sh:NodeShape ; sh:targetNode [ sh:select \"SELECT ?t WHERE { GRAPH <urn:hidden> { ?s <http://example.org/targets> ?t } }\" ] ; sh:property [ sh:path ex:name ] . \
+         ex:Any a sh:NodeShape ; sh:targetNode [ sh:select \"SELECT ?t WHERE { GRAPH ?g { ?s <http://example.org/targets> ?t } }\" ] ; sh:property [ sh:path ex:name ] . \
+         ex:Plain a sh:NodeShape ; sh:targetSubjectsOf ex:nickname ; sh:property [ sh:path ex:name ] .",
+    );
+    let shapes_for = |graphs: &[&str]| {
+        let opts = QueryOptions {
+            graphs: Some(Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new(graphs, &[])),
+                Graphs::All,
+            ))),
+            ..Default::default()
+        };
+        let request = FormRequest::new(ex("alice"), settings.clone());
+        let model = ds.forms().model(&request, &opts).unwrap();
+        let json = serde_json::to_value(model).unwrap();
+        ["Named", "Any", "Plain"].map(|s| {
+            let nodes = json["shapes"]["nodeShapes"].as_array().unwrap();
+            nodes.contains(&json!(ex(s)))
+        })
+    };
+    assert_eq!(
+        shapes_for(&["default", "urn:shapes", "urn:hidden"]),
+        [true, true, true]
+    );
+    assert_eq!(
+        shapes_for(&["default", "urn:shapes"]),
+        [false, false, true],
+        "a target query read a graph the caller cannot read"
+    );
+    // a caller without the default graph gets no targets from it either
+    assert_eq!(
+        shapes_for(&["urn:shapes", "urn:hidden"]),
+        [true, true, false]
+    );
+}

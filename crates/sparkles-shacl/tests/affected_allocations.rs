@@ -333,3 +333,55 @@ fn dependency_analysis_admits_a_large_single_predicate_before_cloning() {
         "large analyzer predicate cloned before admission: {total}"
     );
 }
+
+#[test]
+fn property_function_analysis_does_not_copy_the_patterns_before_each_call() {
+    let _serial = MEASURE_LOCK.lock().unwrap();
+    let store = Store::in_memory(StoreOptions::default());
+    let mut patterns = String::new();
+    for n in 0..400 {
+        patterns.push_str(&format!("$this <urn:p> ?list{n} . "));
+    }
+    for n in 0..400 {
+        patterns.push_str(&format!(
+            "?list{n} <http://jena.apache.org/ARQ/list#member> ?member{n} . "
+        ));
+    }
+    let shapes = Shapes::parse(&format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetNode <urn:focus> ; sh:sparql [ sh:select \"SELECT $this WHERE {{ {patterns} }}\" ] ."
+    ), RdfFormat::Turtle, None).unwrap();
+    let snapshot = store.snapshot();
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    // The allowance admits every pattern once, and not the reads of every call. A copy of
+    // the patterns before each call would hold 160,000 terms outside the allowance.
+    let (result, largest, total, _, _) = measure(|| {
+        validate_affected(
+            &snapshot,
+            &snapshot,
+            &shapes,
+            &[],
+            &[],
+            &opts,
+            AffectedLimits {
+                additional_focus: 500,
+                work: 8_000,
+            },
+        )
+    });
+    let error = result.expect_err("the reads of 400 calls need more than the allowance");
+    assert!(
+        matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(_))
+        ),
+        "{error:#}"
+    );
+    eprintln!("affected_calls_allocation={{\"largest\":{largest},\"total\":{total}}}");
+    assert!(
+        total < 8 * 1024 * 1024,
+        "the analysis copied patterns before admission: largest={largest}, total={total}"
+    );
+}

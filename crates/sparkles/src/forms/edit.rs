@@ -1279,7 +1279,8 @@ impl Built {
         object: &Term,
         graph: Option<&str>,
     ) -> Result<()> {
-        if graph.is_some_and(|g| self.vopts.exclude_graphs.iter().any(|x| x == g)) {
+        let name = graph.unwrap_or(crate::sparql::ctx::DEFAULT_GRAPH_IRI);
+        if self.vopts.exclude_graphs.iter().any(|x| x == name) {
             return Ok(());
         }
         let selected = match self.vopts.data_graph.as_deref() {

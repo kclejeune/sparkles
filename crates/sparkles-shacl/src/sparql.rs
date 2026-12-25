@@ -1475,6 +1475,7 @@ impl Engine<'_> {
                         .min(),
                     max_rows_produced: opts.max_rows_produced,
                     work: opts.work.clone(),
+                    graphs: self.graphs.clone(),
                     ..Default::default()
                 },
                 self.query_memory_parent.clone(),
@@ -1490,6 +1491,7 @@ impl Engine<'_> {
                 ctx.mem_limit = ctx.mem_limit.min(m);
             }
             ctx.dataset.default = Some(self.data.sel.ids(&self.data.snap)?);
+            sparkles_core::sparql::restrict_ctx(&mut ctx, self.graphs.as_ref())?;
             ctx
         };
         Ok(ctx)

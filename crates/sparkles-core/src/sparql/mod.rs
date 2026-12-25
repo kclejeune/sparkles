@@ -1748,8 +1748,11 @@ fn resolve_selector_graphs(ctx: &mut Ctx, graphs: &GraphSel) -> Result<Vec<Id>> 
 }
 
 /// Prepare an embedded query on the caller's physical validation data. Its selected
-/// graph IDs form the default dataset, while named graph access remains unchanged.
-/// The returned context retains the admission for that dataset.
+/// graph IDs form the default dataset, less those that `graphs` of `controls` does not
+/// read, and `GRAPH` reaches the named graphs that `graphs` reads (`None`: all of them).
+/// The policy must be bound to the snapshot of `data`, which already leaves out the
+/// triples its protections hide. The returned context retains the admission for that
+/// dataset.
 pub fn validation_query_context(
     data: &crate::validation::DataGraph,
     controls: QueryOptions,
@@ -1763,6 +1766,7 @@ pub fn validation_query_context_with_parent(
     controls: QueryOptions,
     parent: Option<sparkles_budget::ParentHandle>,
 ) -> Result<Ctx> {
+    let graphs = controls.graphs;
     let opts = QueryOptions {
         deadline: controls.deadline,
         cancel: controls.cancel,
@@ -1795,7 +1799,8 @@ pub fn validation_query_context_with_parent(
         ctx.rows_produced = work;
     }
     ctx.dataset.default = Some(resolve_selector_graphs(&mut ctx, &data.sel)?);
-    restrict_source_ctx(&mut ctx, access.as_ref())?;
+    // the view above reads the snapshot as it is, and the caller's grants narrow it here
+    restrict_source_ctx(&mut ctx, graphs.as_ref().or(access.as_ref()))?;
     Ok(ctx)
 }
 

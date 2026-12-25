@@ -62,6 +62,11 @@ pub struct ValidateOptions {
     pub query_memory: Option<u64>,
     /// Admission shared by queries embedded in an enclosing rules run.
     pub query_memory_parent: Option<sparkles_budget::ParentHandle>,
+    /// The graphs that queries embedded in the shapes may read, `GRAPH` included (`None`:
+    /// every graph). The policy must be bound to the validated snapshot, which already
+    /// leaves out the triples it hides. It does not narrow the data graph itself, which
+    /// [`exclude_graphs`](Self::exclude_graphs) does.
+    pub graphs: Option<Arc<sparkles_core::access::GraphAccess>>,
 }
 
 /// The default of [`ValidateOptions::max_expr_work`].
@@ -97,6 +102,7 @@ impl Default for ValidateOptions {
             max_expr_work: DEFAULT_MAX_EXPR_WORK,
             query_memory: None,
             query_memory_parent: None,
+            graphs: None,
         }
     }
 }
@@ -587,6 +593,8 @@ pub(crate) struct Engine<'a> {
     pub query_memory: Option<u64>,
     pub query_limits: Option<sparkles_core::sparql::QueryOptions>,
     pub query_memory_parent: Option<sparkles_budget::ParentHandle>,
+    /// the graphs embedded queries may read ([`ValidateOptions::graphs`])
+    pub graphs: Option<Arc<sparkles_core::access::GraphAccess>>,
     report_bytes: Option<sparkles_core::validation::ReportBytes>,
     /// results collected so far (checked against `max_results`)
     collected: AtomicUsize,
@@ -756,6 +764,7 @@ impl<'a> Engine<'a> {
             query_memory: opts.query_memory,
             query_limits: None,
             query_memory_parent: opts.query_memory_parent.clone(),
+            graphs: opts.graphs.clone(),
             report_bytes: None,
             collected: AtomicUsize::new(0),
             query_calls: Default::default(),

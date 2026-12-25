@@ -99,6 +99,30 @@ fn validation_query_context_admits_physical_ids_and_retains_their_credit() {
 }
 
 #[test]
+fn validation_query_context_keeps_the_grants_of_its_caller() {
+    use crate::sparql::ctx::UNION_GRAPH_IRI;
+    use crate::validation::DataGraph;
+    let snap = store().snapshot();
+    let id = |iri: &str| snap.lookup_iri(iri).unwrap();
+    let all = DataGraph::new(snap.clone(), Some(UNION_GRAPH_IRI), &[], &[]).unwrap();
+    let ctx = validation_query_context(
+        &all,
+        QueryOptions {
+            graphs: Some(Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new(["urn:allowed"], &[])),
+                Graphs::none(),
+            ))),
+            ..opts()
+        },
+    )
+    .unwrap();
+    let allowed = [id("urn:allowed")];
+    assert_eq!(ctx.dataset.default.as_deref(), Some(&allowed[..]));
+    assert_eq!(ctx.dataset.named.as_deref(), Some(&allowed[..]));
+    assert!(ctx.graphs.is_some());
+}
+
+#[test]
 fn prepared_query_retains_genuine_source_credit_and_releases_on_final_result() {
     let store = store();
     let preparation = Preparation::new(Control::none(), 2 << 20).unwrap();
