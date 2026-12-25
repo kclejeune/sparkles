@@ -162,6 +162,18 @@ describe('followLoad', () => {
     stop();
   });
 
+  it('ignores a task of another load that has the id of its own', async () => {
+    // A restarted server numbers its tasks from the start.
+    vi.spyOn(api, 'listTasks')
+      .mockResolvedValueOnce([load(0.2)])
+      .mockResolvedValue([load(0.7, { dataset: 'other' }, { requestId: 'r2' })]);
+    const seen = vi.fn();
+    const stop = followLoad(mine, seen);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(seen).toHaveBeenCalledExactlyOnceWith(load(0.2));
+    stop();
+  });
+
   it('follows none of several matching tasks, even when one of them is left', async () => {
     const other = load(0.7, { id: '2' });
     const list = vi

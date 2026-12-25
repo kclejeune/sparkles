@@ -666,12 +666,19 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
+    use std::sync::Mutex;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    /// Held from `ptsname`, whose answer is in storage that all its callers share, until
+    /// the name has been used.
+    static PTSNAME: Mutex<()> = Mutex::new(());
+
     // A terminal for stderr.
-    // SAFETY: the calls take a descriptor that this test owns, and `name` outlives the
-    // open. `ptsname` is not called by another thread of this test process.
+    let names = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the calls take a descriptor that this test owns. Only this function calls
+    // `ptsname` in this test process, and the lock keeps another thread from replacing
+    // `name` before it is opened.
     let (terminal, slave) = unsafe {
         let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
@@ -684,6 +691,7 @@ fn interrupted_load(signal: libc::c_int, suspended: bool) -> String {
         assert!(slave >= 0, "{}", std::io::Error::last_os_error());
         (terminal, OwnedFd::from_raw_fd(slave))
     };
+    drop(names);
 
     struct Running(std::process::Child);
     impl Drop for Running {

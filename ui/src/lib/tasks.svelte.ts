@@ -160,7 +160,8 @@ export function followLoad(load: LoadRequest, fn: (t: api.Task) => void): () => 
         if (found.length === 0) return;
         id = found.length === 1 ? found[0].id : null;
       }
-      const task = list.find((t) => t.id === id);
+      // A restarted server gives out the same ids again.
+      const task = list.find((t) => t.id === id && isLoad(t, load));
       if (task && taskActive(task)) fn(task);
     });
   }, LOAD_LISTED_MS);
