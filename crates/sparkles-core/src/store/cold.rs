@@ -809,10 +809,13 @@ fn retain_meta<C: crate::budgeted::BudgetControl>(
             .checked_add(why.capacity() as u64)
             .ok_or_else(|| budget.exhausted())?;
     }
-    if meta.directory.is_some() {
-        return Ok(loaded.value);
+    // The parse admission ends here for every layout. A partitioned generation keeps
+    // its directory as well, which is far smaller than the admission of its JSON.
+    let meta = retain_parse(loaded, retained, budget)?;
+    if let Some(directory) = &meta.directory {
+        directory.charge_retained(budget)?;
     }
-    retain_parse(loaded, retained, budget)
+    Ok(meta)
 }
 
 fn retain_stats<C: crate::budgeted::BudgetControl>(
@@ -1287,6 +1290,51 @@ mod tests {
             assert_eq!(budget.used(), 0);
             assert_eq!(before, durable_bytes(dir.path()));
         }
+    }
+
+    #[test]
+    fn a_cold_partitioned_generation_retains_its_directory_and_not_its_parse_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::Store::open(&root.path().join("db"), crate::store::partitioned_options())
+                .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1, \"value\" . <urn:b> <urn:p> <urn:a> }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        let dir = store.snapshot().generation.dir.clone().unwrap();
+        drop(store);
+
+        let options = HistoryOptions::default();
+        let limit = ReadLimit {
+            options: &options,
+            memory: Some(16 << 20),
+            held: 0,
+        };
+        let mut budget = ColdBudget::new(limit).unwrap();
+        let loaded =
+            super::super::Generation::open_sealed_with(&dir, "gen-0001", None, &mut budget)
+                .unwrap();
+        assert_eq!(loaded.charge, loaded.value.cold_bytes);
+        assert_eq!(loaded.charge, budget.used());
+
+        let mut owned = ColdBudget::new(limit).unwrap();
+        let directory = loaded.value.meta.directory.as_ref().unwrap();
+        directory.charge_retained(&mut owned).unwrap();
+        assert!(loaded.charge > owned.used());
+        let parse =
+            std::fs::metadata(dir.join("meta.json")).unwrap().len() * JSON_PARSE_BYTES_PER_INPUT;
+        assert!(
+            loaded.charge < parse,
+            "{} bytes stay charged for a generation whose metadata parse admits {parse}",
+            loaded.charge
+        );
+        drop(loaded.value);
+        budget.release(loaded.charge);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
