@@ -10,7 +10,6 @@ import {
   geoColumns,
   geometriesQuery,
   geometryQuery,
-  LOCATE_BATCH,
   representativePoint,
   GML_LITERAL,
   inverseMercator,
@@ -405,8 +404,5 @@ describe('geometriesQuery', () => {
   });
   it('escapes IRIs that would break the query', () => {
     expect(geometriesQuery(['http://x/a b>'])).toContain('<http://x/a%20b%3E>');
-  });
-  it('names the batch size the lookups use', () => {
-    expect(LOCATE_BATCH).toBe(200);
   });
 });

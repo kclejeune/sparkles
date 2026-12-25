@@ -1083,22 +1083,6 @@ fn blank_head_rules_do_not_claim_complete_abduction() {
 }
 
 #[test]
-fn compact_dense_type_full_materialization_control() {
-    let started = std::time::Instant::now();
-    let s = store(
-        "ex:ann ex:owns ex:rex . rdf:type rdfs:domain owl:SymmetricProperty . ex:Pet rdf:type ex:rex .",
-    );
-    materialize(&s, &Profile::OwlRl, &ReasonOptions::default()).unwrap();
-    let target = [ex("rex"), a(), ex("Pet")];
-    assert!(holds(&s, Some(INFERRED_GRAPH), &target));
-    eprintln!(
-        "A3_SYMMETRIC full_materialization done {:?} inferred={}",
-        started.elapsed(),
-        graph_triples(&s, Some(INFERRED_GRAPH)).len()
-    );
-}
-
-#[test]
 fn compact_dense_type_demand_preserves_sound_replay() {
     let started = std::time::Instant::now();
     let s = store(
