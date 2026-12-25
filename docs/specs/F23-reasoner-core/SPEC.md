@@ -627,8 +627,7 @@ checked for the order of derivation once, since a stage's copies can have list h
 the source rules lack. A guarded operator whose guard admits `rdf:first` or `rdf:rest`
 gives its rule back. A run that derives list cells its rules read kills its own rows and
 runs again without operators, and the session's later runs use joins. Explanation sessions,
-the compact strategy and lowered programs that read lists again keep the joins, and
-`SPARKLES_DEMAND_CLOSURES=0` turns the operators off. The operators emit the pairs of every
+the compact strategy and lowered programs that read lists again keep the joins. The operators emit the pairs of every
 value the copy's magic rules ask for, as the joins do, and not only the pairs of the query's
 own values, which roadmap item 1222 covers.
 
