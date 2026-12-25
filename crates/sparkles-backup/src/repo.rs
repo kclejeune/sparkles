@@ -580,7 +580,7 @@ fn fs_store(_: &RepoConfig) -> Result<Arc<dyn ObjectStore>> {
 }
 
 #[cfg(feature = "s3")]
-fn s3_builder(
+pub(crate) fn s3_builder(
     cfg: &RepoConfig,
     outbound: Option<&OutboundPolicy>,
 ) -> Result<object_store::aws::AmazonS3Builder> {
@@ -745,7 +745,7 @@ fn cloud_store(
     not(any(feature = "s3", feature = "gcs", feature = "azure")),
     allow(dead_code)
 )]
-fn prefixed(store: Arc<dyn ObjectStore>, prefix: Option<&str>) -> Arc<dyn ObjectStore> {
+pub(crate) fn prefixed(store: Arc<dyn ObjectStore>, prefix: Option<&str>) -> Arc<dyn ObjectStore> {
     match prefix
         .map(|p| p.trim_matches('/'))
         .filter(|p| !p.is_empty())

@@ -141,6 +141,8 @@ struct Backend {
     blob_gets: usize,
     extensions: usize,
     immutable_deletes: usize,
+    /// An access key the service no longer accepts.
+    refused_access: Option<String>,
 }
 
 #[derive(Default)]
@@ -176,6 +178,11 @@ impl Backend {
         headers: HashMap<String, String>,
         body: Vec<u8>,
     ) -> Response {
+        if let Some(access) = &self.refused_access
+            && headers["authorization"].contains(&format!("Credential={access}/"))
+        {
+            return Response::xml(403, "<Error><Code>InvalidAccessKeyId</Code></Error>".into());
+        }
         let clock = Utc::now()
             + chrono::Duration::hours(self.clock_offset_hours)
             + chrono::Duration::minutes(self.clock_offset_minutes);

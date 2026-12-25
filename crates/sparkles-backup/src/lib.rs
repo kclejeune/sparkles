@@ -44,6 +44,8 @@ pub mod restore;
 pub mod run;
 pub mod seal;
 mod security;
+#[cfg(feature = "s3")]
+mod segments;
 mod storage;
 pub mod throttle;
 pub mod types;
@@ -55,6 +57,8 @@ pub use error::{BackupError, Code, Result};
 pub use object_store;
 pub use repo::Repository;
 pub use seal::{KeyMemory, SEALED_SECRET_PREFIX, SecretSealer};
+#[cfg(feature = "s3")]
+pub use segments::S3SegmentBackend;
 #[cfg(feature = "s3")]
 pub use storage::ProtectedVersions;
 pub use storage::{ObjectLock, ObjectLockMode, S3WritePolicy, StorageClass};

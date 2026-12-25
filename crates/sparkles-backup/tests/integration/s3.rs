@@ -104,3 +104,50 @@ async fn s3_semantics() {
         .collect();
     assert_eq!(names, ["b2"]);
 }
+
+/// The segment backend against a real service. The bucket named by
+/// `SPARKLES_TEST_S3_VERSIONED_BUCKET` must have versioning enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn segment_objects_keep_their_versions() {
+    use sparkles_core::store::tier::SegmentBackend;
+    use std::io::Read;
+    let Ok(bucket) = std::env::var("SPARKLES_TEST_S3_VERSIONED_BUCKET") else {
+        eprintln!("SPARKLES_TEST_S3_VERSIONED_BUCKET is not set: skipped");
+        return;
+    };
+    let prefix = uuid::Uuid::new_v4().to_string();
+    let Some(cfg) = s3_config("tier", &prefix) else {
+        eprintln!("SPARKLES_TEST_S3_ENDPOINT is not set: skipped");
+        return;
+    };
+    let cfg = RepoConfig {
+        bucket: Some(bucket),
+        ..cfg
+    };
+    tokio::task::spawn_blocking(move || {
+        let backend = sparkles_backup::S3SegmentBackend::open(uuid::Uuid::new_v4(), &cfg).unwrap();
+        let data = vec![7u8; (3 << 20) + 5];
+        let key = "v1/objects/test";
+        let version = backend
+            .create(key, data.len() as u64, &mut &data[..])
+            .unwrap();
+        let again = backend
+            .create(key, data.len() as u64, &mut &data[..])
+            .unwrap();
+        assert_eq!(version, again);
+        let mut found = Vec::new();
+        backend
+            .get(key, &version)
+            .unwrap()
+            .read_to_end(&mut found)
+            .unwrap();
+        assert!(found == data);
+        assert!(
+            backend
+                .get(key, "00000000-0000-0000-0000-000000000000")
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
