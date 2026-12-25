@@ -267,7 +267,18 @@ impl Catalog {
                         .map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?;
                     // a newer format is Unsupported, a malformed one is not
                     sparkles_core::formats::check_settings(FILE, &v)?;
-                    serde_json::from_value(v).map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?
+                    let doc: FileDoc = serde_json::from_value(v)
+                        .map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?;
+                    // a release that reads only format 1 would refuse or drop them
+                    if doc.format < 2
+                        && let Some(v) = doc.versions.iter().find(|v| v.config.mutations.is_some())
+                    {
+                        return Err(Error::Invalid(format!(
+                            "{FILE}: version {} has mutations, which format {} does not hold",
+                            v.version.version, doc.format
+                        )));
+                    }
+                    doc
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
                 Err(e) => return Err(e.into()),
@@ -325,21 +336,40 @@ impl Catalog {
     /// The compiled current configuration (`None`: none is installed). It is compiled
     /// once per version.
     pub fn compiled(&self) -> Result<Option<Arc<Compiled>>> {
-        let Some(cur) = self.get(None) else {
-            return Ok(None);
-        };
-        if let Some(c) = self.compiled.read().as_ref()
-            && c.version == cur.version.version
-        {
-            return Ok(Some(c.clone()));
+        loop {
+            let cur = {
+                let doc = self.doc.read();
+                let Some(cur) = doc.versions.last() else {
+                    return Ok(None);
+                };
+                // a change replaces the cache while it holds `doc`, so what is cached
+                // here belongs to `cur`
+                if let Some(c) = self.compiled.read().as_ref() {
+                    return Ok(Some(c.clone()));
+                }
+                cur.clone()
+            };
+            let c = Arc::new(
+                Compiled::new(cur.config, cur.version.version, &|_, _, _| true)
+                    .map_err(|e| Error::Invalid(e.message()))?
+                    .0,
+            );
+            if self.publish(&cur.version, &c) {
+                return Ok(Some(c));
+            }
         }
-        let c = Arc::new(
-            Compiled::new(cur.config, cur.version.version, &|_, _, _| true)
-                .map_err(|e| Error::Invalid(e.message()))?
-                .0,
-        );
-        *self.compiled.write() = Some(c.clone());
-        Ok(Some(c))
+    }
+
+    /// Cache the compiled form of `version`, unless the configuration changed while it
+    /// was compiled. A version number alone does not tell, since a configuration installed
+    /// after a delete is version 1 again.
+    fn publish(&self, version: &Version, c: &Arc<Compiled>) -> bool {
+        let doc = self.doc.read();
+        let current = doc.versions.last().is_some_and(|s| s.version == *version);
+        if current {
+            *self.compiled.write() = Some(c.clone());
+        }
+        current
     }
 
     fn save(&self, doc: &FileDoc) -> Result<()> {
@@ -488,5 +518,85 @@ impl Catalog {
         *doc = next;
         *self.compiled.write() = None;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(field: &str, mutations: bool) -> Config {
+        let mut c = Config::new(format!(
+            "extend schema @rdf(vocab: \"http://example.org/\") type Org {{ {field}: String }}"
+        ));
+        c.mutations = mutations.then(Mutations::default);
+        c
+    }
+
+    fn put(cat: &Catalog, c: Config) -> Saved {
+        cat.put(c, Change::default(), &|_, _, _| true)
+            .unwrap_or_else(|e| panic!("{}", e.message()))
+            .0
+    }
+
+    #[test]
+    fn a_schema_compiled_before_a_reinstall_is_not_cached() {
+        let cat = Catalog::open(None).unwrap();
+        // a reader compiles version 1, and the configuration is replaced meanwhile
+        let old = put(&cat, config("name", true));
+        assert!(old.compiled.api_sdl.contains("type Mutation"));
+        cat.delete(None).unwrap();
+        assert!(!cat.publish(&old.stored.version, &old.compiled));
+        assert!(cat.compiled().unwrap().is_none());
+        let new = put(&cat, config("name", false));
+        assert_eq!(new.stored.version.version, old.stored.version.version);
+        assert!(!cat.publish(&old.stored.version, &old.compiled));
+        let c = cat.compiled().unwrap().unwrap();
+        assert!(!c.api_sdl.contains("type Mutation"));
+        // an evicted schema is compiled again and cached
+        *cat.compiled.write() = None;
+        let c = cat.compiled().unwrap().unwrap();
+        assert!(!c.api_sdl.contains("type Mutation"));
+        assert!(Arc::ptr_eq(&c, &cat.compiled().unwrap().unwrap()));
+    }
+
+    #[test]
+    fn the_format_marker_covers_every_kept_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let cat = Catalog::open(Some(dir.path())).unwrap();
+        put(&cat, config("name", true));
+        put(&cat, config("name", false));
+        // an older version with mutations keeps format 2
+        let doc = read();
+        assert_eq!(doc["format"], 2);
+        assert!(Catalog::open(Some(dir.path())).is_ok());
+        for (format, unsupported) in [(1, false), (FORMAT + 1, true)] {
+            let mut doc = doc.clone();
+            doc["format"] = format.into();
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let e = Catalog::open(Some(dir.path())).err().expect("a refusal");
+            assert_eq!(matches!(e, Error::Unsupported(_)), unsupported, "{e}");
+            // the broken file serves no schema and takes no change
+            let cat = Catalog::open_or_broken(Some(dir.path()));
+            assert!(cat.compiled().unwrap().is_none());
+            assert!(cat.delete(None).is_err());
+            assert_eq!(read()["format"], format);
+        }
+        std::fs::write(&path, doc.to_string()).unwrap();
+        // format 1 returns once the last version with mutations is no longer kept
+        let cat = Catalog::open(Some(dir.path())).unwrap();
+        for i in 0..MAX_VERSIONS {
+            assert_eq!(read()["format"], 2, "after {i} more versions");
+            put(&cat, config(&format!("f{i}"), false));
+            if i + 2 >= MAX_VERSIONS {
+                break;
+            }
+        }
+        assert_eq!(read()["format"], 1);
+        assert!(Catalog::open(Some(dir.path())).is_ok());
     }
 }
