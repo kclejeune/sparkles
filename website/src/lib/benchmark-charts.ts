@@ -213,24 +213,40 @@ export function parseLeadingNumber(cell: string): number {
   return Number(match[0]);
 }
 
+const PLAIN_DECIMAL_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/;
+const SCI_NOTATION_TOKEN_RE = /^[+-]?(?:\d+\.?|\d*\.\d+)[eE][+-]?\d+$/;
+const NON_FINITE_TOKEN_RE = /^[+-]?(?:nan|infinity|inf)$/i;
+
 /**
  * Parse a strictly positive finite plain-decimal measurement (e.g. a latency).
- * Rejects non-finite tokens (NaN, Infinity), scientific notation (1e-3, 2.5E+2),
- * and zero or negative values instead of silently truncating or accepting 0.
+ * Validates the entire measurement token (stripping only explicit unit, `±`,
+ * footnote, and parenthetical suffixes) so malformed values such as `1.e-3 s`,
+ * `6.4.5`, `1e-3 ± 11.2`, `0 ± 11.2`, `-5 ms`, `NaN`, and `-Infinity` are
+ * rejected cleanly.
  */
 export function parsePositivePlainDecimal(cell: string, context = "latency"): number {
-  const cleaned = cell.replace(/,/g, "").replace(/−/g, "-").trim();
-  if (/^[+-]?(?:nan|infinity|inf)(?:$|[\s),a-zA-Zµμ/])/i.test(cleaned)) {
+  const normalized = cell.replace(/−/g, "-").trim();
+  if (!normalized) {
+    throw new Error(`benchmark-charts: empty ${context} cell`);
+  }
+  const withoutTrailing = normalized
+    .replace(/\s*[†‡§¶*]+$/g, "")
+    .replace(/\s*\([^)]*\)\s*$/g, "")
+    .replace(/\s*[†‡§¶*]+$/g, "")
+    .replace(/\s*±\s*[+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:ns|µs|μs|us|ms|s))?(?:\s*[†‡§¶*]*)?$/i, "")
+    .replace(/\s*(?:ns|µs|μs|us|ms|s|%|×)$/i, "")
+    .trim();
+
+  if (NON_FINITE_TOKEN_RE.test(withoutTrailing)) {
     throw new Error(`benchmark-charts: invalid non-finite ${context} "${cell}"`);
   }
-  const token = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(cleaned);
-  if (!token) {
-    throw new Error(`benchmark-charts: could not parse ${context} from cell "${cell}"`);
-  }
-  if (/[eE][+-]?\d+$/.test(token[0])) {
+  if (SCI_NOTATION_TOKEN_RE.test(withoutTrailing)) {
     throw new Error(`benchmark-charts: unsupported scientific notation ${context} "${cell}"`);
   }
-  const val = Number(token[0]);
+  if (!PLAIN_DECIMAL_TOKEN_RE.test(withoutTrailing)) {
+    throw new Error(`benchmark-charts: invalid plain-decimal ${context} "${cell}"`);
+  }
+  const val = Number(withoutTrailing.replace(/,/g, ""));
   if (!Number.isFinite(val)) {
     throw new Error(`benchmark-charts: invalid non-finite ${context} "${cell}"`);
   }
@@ -243,21 +259,29 @@ export function parsePositivePlainDecimal(cell: string, context = "latency"): nu
 /** Parse a latency cell into milliseconds (supports ns, µs, ms, s). */
 export function parseTimeMs(cell: string): number {
   const val = parsePositivePlainDecimal(cell, "latency");
-  if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) return val / 1_000_000;
-  if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) return val / 1000;
-  if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) return val;
-  if (/(?:^|[\s\d])s(?:$|[^a-z])/i.test(cell)) return val * 1000;
-  return val;
+  let result = val;
+  if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) result = val / 1_000_000;
+  else if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) result = val / 1000;
+  else if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) result = val;
+  else if (/(?:^|[\s\d])s(?:$|[^a-z])/i.test(cell)) result = val * 1000;
+  if (!Number.isFinite(result) || result <= 0) {
+    throw new Error(`benchmark-charts: converted latency out of finite positive range for "${cell}"`);
+  }
+  return result;
 }
 
 /** Parse a short latency cell into microseconds (supports ns, µs, ms, s). */
 export function parseTimeUs(cell: string): number {
   const val = parsePositivePlainDecimal(cell, "latency");
-  if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) return val / 1000;
-  if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) return val;
-  if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) return val * 1000;
-  if (/(?:^|[\s\d])s(?:$|[^a-z])/i.test(cell)) return val * 1_000_000;
-  return val;
+  let result = val;
+  if (/(?:^|[\s\d])ns(?:$|[^a-z])/i.test(cell)) result = val / 1000;
+  else if (/(?:^|[\s\d])(?:µs|μs|us)(?:$|[^a-z])/i.test(cell)) result = val;
+  else if (/(?:^|[\s\d])ms(?:$|[^a-z])/i.test(cell)) result = val * 1000;
+  else if (/(?:^|[\s\d])s(?:$|[^a-z])/i.test(cell)) result = val * 1_000_000;
+  if (!Number.isFinite(result) || result <= 0) {
+    throw new Error(`benchmark-charts: converted latency out of finite positive range for "${cell}"`);
+  }
+  return result;
 }
 
 /** Parse a fraction like "213/245 (86.9%)", "151/186 (7 packs)" or "24/27". */
@@ -571,10 +595,12 @@ function cell(row: readonly string[], idx: number): string {
   return val;
 }
 
-const MISSING_CELL_RE = /^(—|-|error|timeout|wrong answer|OOM|unavailable|killed|not run|deferred|n\/a|ran out of memory)/i;
+const MISSING_CELL_RE =
+  /^(?:(?:—|–|-)(?:\s*[†‡§¶*]*$)|(?:error|timeout|wrong answer|OOM|unavailable|killed|not run|deferred|n\/a|ran out of memory)\b)/i;
 
 function isMissingCell(raw: string): boolean {
-  return !raw || MISSING_CELL_RE.test(raw);
+  const trimmed = raw.trim();
+  return !trimmed || MISSING_CELL_RE.test(trimmed);
 }
 
 function formatMissingCell(raw: string): string {
@@ -1041,16 +1067,16 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       { label: "Oxigraph", col: /^oxigraph/i },
       { label: "TDB2", col: /jena/i },
     ],
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtSec,
     "lower",
   );
-  const loadDbpBars = engineBarsFromRow(bulkTable, loadDbpRow, THREE_ENGINES, parseLeadingNumber, fmtSec, "lower");
+  const loadDbpBars = engineBarsFromRow(bulkTable, loadDbpRow, THREE_ENGINES, parsePositivePlainDecimal, fmtSec, "lower");
 
   const watdivTables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
   const watdivCat = requireTable(watdivTables, (t) => t.headers[0] === "category", "watdiv category");
   const watdivAllRow = requireRow(watdivCat, (r) => /all templates/i.test(r[0] ?? ""), "watdiv all templates");
-  const watdivBars = engineBarsFromRow(watdivCat, watdivAllRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+  const watdivBars = engineBarsFromRow(watdivCat, watdivAllRow, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
 
   const synthTables = readDocTables(docsDir, "benchmarks/synthetic/RESULTS.md");
   const synth10m = requireTable(synthTables, (t) => /10\.5M triples/i.test(t.heading), "synthetic 10.5M");
@@ -1060,7 +1086,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const reasonTables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
   const lubmTable = requireTable(reasonTables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
   const lubmQ2Row = requireRow(lubmTable, (r) => r[0] === "q2", "LUBM q2");
-  const lubmQ2Bars = engineBarsFromRow(lubmTable, lubmQ2Row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+  const lubmQ2Bars = engineBarsFromRow(lubmTable, lubmQ2Row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
 
   const nemoTable = requireTable(reasonTables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
   const nemoProfileCol = colIndex(nemoTable, /^Profile$/i);
@@ -1069,9 +1095,9 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
     (r) => r[0] === "LUBM(100)" && /owl-rl/i.test(r[nemoProfileCol] ?? ""),
     "Nemo LUBM(100) owl-rl",
   );
-  const nemoVal = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /^Nemo$/)));
-  const sp1Val = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 1 thread/i)));
-  const sp20Val = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 20 threads/i)));
+  const nemoVal = parsePositivePlainDecimal(cell(nemoLubm100, colIndex(nemoTable, /^Nemo$/)));
+  const sp1Val = parsePositivePlainDecimal(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 1 thread/i)));
+  const sp20Val = parsePositivePlainDecimal(cell(nemoLubm100, colIndex(nemoTable, /Sparkles, 20 threads/i)));
   const nemoBars = sortBars(
     [
       { label: "Sparkles (20T)", value: sp20Val, display: fmtSec(sp20Val), highlight: true },
@@ -1110,7 +1136,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       { label: "Whelk", col: /^Whelk$/ },
       { label: "HermiT", col: /^HermiT$/ },
     ],
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtSec,
     "lower",
   );
@@ -1210,7 +1236,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
     bsbmBiTable,
     requireRow(bsbmBiTable, (r) => r[0] === "q1", "Overview BSBM BI q1"),
     FIVE_ENGINES,
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -1221,7 +1247,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
     sp2bTable,
     requireRow(sp2bTable, (r) => r[0] === "q2", "Overview SP2Bench q2"),
     FIVE_ENGINES,
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -1236,7 +1262,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       { label: "QLever", col: /^qlever 10\.5M$/i },
       { label: "Fuseki (Lucene)", col: /^jena-fuseki 10\.5M$/i },
     ],
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -1245,18 +1271,18 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const vecTable = requireTable(vecTables, (t) => t.headers[0] === "Search", "Overview vector");
   const vecP50Col = colIndex(vecTable, /^p50/i);
   const vecRecallCol = colIndex(vecTable, /Recall@10/i);
-  const vecExactMs = parseLeadingNumber(cell(requireRow(vecTable, (r) => /^Exact$/i.test(r[0] ?? ""), "Overview vector exact"), vecP50Col));
+  const vecExactMs = parsePositivePlainDecimal(cell(requireRow(vecTable, (r) => /^Exact$/i.test(r[0] ?? ""), "Overview vector exact"), vecP50Col));
   const vecEf64Row = requireRow(vecTable, (r) => /ef=64\b/.test(r[0] ?? ""), "Overview vector ef=64");
-  const vecEf64Ms = parseLeadingNumber(cell(vecEf64Row, vecP50Col));
+  const vecEf64Ms = parsePositivePlainDecimal(cell(vecEf64Row, vecP50Col));
   const vecEf64Recall = parseLeadingNumber(cell(vecEf64Row, vecRecallCol)) * 100;
-  const vecEf32Ms = parseLeadingNumber(cell(requireRow(vecTable, (r) => /ef=32\b/.test(r[0] ?? ""), "Overview vector ef=32"), vecP50Col));
+  const vecEf32Ms = parsePositivePlainDecimal(cell(requireRow(vecTable, (r) => /ef=32\b/.test(r[0] ?? ""), "Overview vector ef=32"), vecP50Col));
 
   const spatialTables = readDocTables(docsDir, "benchmarks/spatial/RESULTS.md");
   const spatialTable = requireTable(spatialTables, (t) => t.headers[0] === "query", "Overview spatial");
   const spatialKnnRow = requireRow(spatialTable, (r) => r[0] === "geo-q7-knn", "Overview geo-q7-knn");
-  const spatialKnnWith = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /with the index/i)));
-  const spatialKnnWithout = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /^without/i)));
-  const spatialKnnRewritesOff = parseLeadingNumber(cell(spatialKnnRow, colIndex(spatialTable, /rewrites off/i)));
+  const spatialKnnWith = parsePositivePlainDecimal(cell(spatialKnnRow, colIndex(spatialTable, /with the index/i)));
+  const spatialKnnWithout = parsePositivePlainDecimal(cell(spatialKnnRow, colIndex(spatialTable, /^without/i)));
+  const spatialKnnRewritesOff = parsePositivePlainDecimal(cell(spatialKnnRow, colIndex(spatialTable, /rewrites off/i)));
   const spatialKnnSpeedup = cell(spatialKnnRow, colIndex(spatialTable, /^speedup$/i));
 
   const bindTables = readDocTables(docsDir, "benchmarks/bindings/RESULTS.md");
@@ -1270,7 +1296,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       { label: "pyoxigraph", col: /^pyoxigraph$/i },
       { label: "rdflib Memory", col: /rdflib Memory/i },
     ],
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -1620,9 +1646,9 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
     const expRow = requireRow(table, (r) => r[0] === "export-500k", `${scaleLabel} export-500k`);
 
     const tputBars = engineBarsFromRow(table, tputRow, FIVE_ENGINES, parseLeadingNumber, fmtQps, "higher");
-    const starBars = engineBarsFromRow(table, starRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
-    const orderBars = engineBarsFromRow(table, orderRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
-    const expBars = engineBarsFromRow(table, expRow, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const starBars = engineBarsFromRow(table, starRow, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
+    const orderBars = engineBarsFromRow(table, orderRow, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
+    const expBars = engineBarsFromRow(table, expRow, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
 
     const spTput = tputBars.find((b) => b.highlight)!;
     const spStar = starBars.find((b) => b.highlight)!;
@@ -1683,8 +1709,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
   const ncSorted = sortBars(
     noCurlTable.rows.map((r) => {
       const q = cell(r, 0);
-      const v1m = parseLeadingNumber(cell(r, nc1mCol));
-      const v10m = parseLeadingNumber(cell(r, nc10mCol));
+      const v1m = parsePositivePlainDecimal(cell(r, nc1mCol));
+      const v10m = parsePositivePlainDecimal(cell(r, nc10mCol));
       return { label: q, detail: `1.05M: ${fmtMs(v1m)}`, value: v10m, display: fmtMs(v10m) };
     }),
     "lower",
@@ -1702,8 +1728,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
   const coldFlureeBars: BenchmarkBar[] = sortBars(
     coldFlureeTable.rows.map((r) => {
       const q = cell(r, 0);
-      const sp = parseLeadingNumber(cell(r, cfSpCol));
-      const fl = parseLeadingNumber(cell(r, cfFlCol));
+      const sp = parsePositivePlainDecimal(cell(r, cfSpCol));
+      const fl = parsePositivePlainDecimal(cell(r, cfFlCol));
       const spd = fl / sp;
       return {
         label: q,
@@ -1725,8 +1751,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
   const coldOxBars: BenchmarkBar[] = sortBars(
     coldOxTable.rows.map((r) => {
       const q = cell(r, 0);
-      const ox = parseLeadingNumber(cell(r, coxOx10Col));
-      const sp = parseLeadingNumber(cell(r, coxSp10Col));
+      const ox = parsePositivePlainDecimal(cell(r, coxOx10Col));
+      const sp = parsePositivePlainDecimal(cell(r, coxSp10Col));
       const spd = ox / sp;
       return {
         label: q,
@@ -1748,8 +1774,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
   const prewarmBars: BenchmarkBar[] = sortBars(
     prewarmTable.rows.map((r) => {
       const q = cell(r, 0);
-      const off = parseLeadingNumber(cell(r, pwOff10Col));
-      const on = parseLeadingNumber(cell(r, pwOn10Col));
+      const off = parsePositivePlainDecimal(cell(r, pwOff10Col));
+      const on = parsePositivePlainDecimal(cell(r, pwOn10Col));
       const spd = off / on;
       return {
         label: q,
@@ -1944,7 +1970,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
     includeSecond = false,
   ): BenchmarkChart => {
     const row = requireRow(catTable, (r) => match.test(r[0] ?? ""), title);
-    const bars = engineBarsFromRow(catTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const bars = engineBarsFromRow(catTable, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     return {
@@ -1964,7 +1990,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
     const bars: BenchmarkBar[] = sortBars(
       rows.map((row) => {
         const tpl = cell(row, 0);
-        const engineBars = engineBarsFromRow(tplTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+        const engineBars = engineBarsFromRow(tplTable, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
         const sp = engineBars.find((b) => b.highlight)!;
         const bestPeer = engineBars.find((b) => !b.highlight && !b.missing)!;
         return {
@@ -1991,7 +2017,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
 
   const makeTplEngines = (id: string, tpl: string, title: string, desc: string): BenchmarkChart => {
     const row = requireRow(tplTable, (r) => r[0] === tpl, `WatDiv ${tpl}`);
-    const bars = engineBarsFromRow(tplTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const bars = engineBarsFromRow(tplTable, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     return {
@@ -2051,7 +2077,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
     isCaution = false,
   ): BenchmarkChart => {
     const row = requireRow(table, (r) => r[0] === q, `sp2b ${q}`);
-    const bars = engineBarsFromRow(table, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const bars = engineBarsFromRow(table, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     const badge = peerBadge(bars, "lower") ?? "Only engine completing";
@@ -2121,7 +2147,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
   const bulkTable = requireTable(loadingTables, (t) => /bulk loading/i.test(t.heading), "loading bulk");
   const dbpLoadRow = requireRow(bulkTable, (r) => /^DBpedia, 1\.24B lines, time/i.test(r[0] ?? ""), "DBpedia 1.24B load");
   const dbpRssRow = requireRow(bulkTable, (r) => /^DBpedia, peak RSS/i.test(r[0] ?? ""), "DBpedia 1.24B load RSS");
-  const dbpLoadBars = engineBarsFromRow(bulkTable, dbpLoadRow, THREE_ENGINES, parseLeadingNumber, fmtSec, "lower");
+  const dbpLoadBars = engineBarsFromRow(bulkTable, dbpLoadRow, THREE_ENGINES, parsePositivePlainDecimal, fmtSec, "lower");
   const dbpLoadRssBars = engineBarsFromRow(bulkTable, dbpRssRow, THREE_ENGINES, parseLeadingNumber, fmtMiB, "lower");
 
   const fullWarm = requireTable(tables, (t) => /1\.24 billion/i.test(t.heading) && t.headers[0] === "query", "DBpedia 1.24B warm");
@@ -2140,7 +2166,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
     isCaution = false,
   ): BenchmarkChart => {
     const row = requireRow(table, (r) => r[0] === q, `DBpedia 1.24B ${q}`);
-    const bars = engineBarsFromRow(table, row, THREE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const bars = engineBarsFromRow(table, row, THREE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     return {
@@ -2169,8 +2195,8 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
   const numColWarmBars: BenchmarkBar[] = sortBars(
     numColTable.rows.map((r) => {
       const q = cell(r, 0);
-      const w = parseLeadingNumber(cell(r, ncWarmWith));
-      const wo = parseLeadingNumber(cell(r, ncWarmWithout));
+      const w = parsePositivePlainDecimal(cell(r, ncWarmWith));
+      const wo = parsePositivePlainDecimal(cell(r, ncWarmWithout));
       const spd = wo / w;
       return { label: q, detail: `${fmtMs(wo)} → ${fmtMs(w)}`, value: spd, display: `${fmtRatio(spd)} faster` };
     }),
@@ -2179,8 +2205,8 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
   const numColColdBars: BenchmarkBar[] = sortBars(
     numColTable.rows.map((r) => {
       const q = cell(r, 0);
-      const w = parseLeadingNumber(cell(r, ncColdWith));
-      const wo = parseLeadingNumber(cell(r, ncColdWithout));
+      const w = parsePositivePlainDecimal(cell(r, ncColdWith));
+      const wo = parsePositivePlainDecimal(cell(r, ncColdWithout));
       const spd = wo / w;
       return { label: q, detail: `${fmtMs(wo)} → ${fmtMs(w)}`, value: spd, display: `${fmtRatio(spd)} faster` };
     }),
@@ -2198,7 +2224,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
     { label: "Fluree", col: /^Fluree$/i },
     { label: "TDB2", col: /^TDB2$/i },
   ] as const;
-  const sliceLoadBars = engineBarsFromRow(slice50mLoad, sliceLoadRow, sliceLoadCols, parseLeadingNumber, fmtSec, "lower");
+  const sliceLoadBars = engineBarsFromRow(slice50mLoad, sliceLoadRow, sliceLoadCols, parsePositivePlainDecimal, fmtSec, "lower");
   const sliceRssBars = engineBarsFromRow(slice50mLoad, sliceRssRow, sliceLoadCols, parseLeadingNumber, fmtMiB, "lower");
   const sliceSizeBars = engineBarsFromRow(
     slice50mLoad,
@@ -2233,12 +2259,12 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
 
   const sliceWarm = requireTable(tables, (t) => /50M slice/i.test(t.heading) && /Sparkles warm/i.test(t.headers[1] ?? ""), "DBpedia 50M warm");
   const sliceCold = requireTable(tables, (t) => /50M slice/i.test(t.heading) && /Sparkles cold/i.test(t.headers[1] ?? ""), "DBpedia 50M cold");
-  const cc50mBars = engineBarsFromRow(sliceWarm, requireRow(sliceWarm, (r) => r[0] === "class-counts", "50M class-counts"), FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+  const cc50mBars = engineBarsFromRow(sliceWarm, requireRow(sliceWarm, (r) => r[0] === "class-counts", "50M class-counts"), FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
   const top50mBars = engineBarsFromRow(
     sliceWarm,
     requireRow(sliceWarm, (r) => r[0] === "top-linked", "50M top-linked"),
     FIVE_ENGINES.filter((e) => e.label !== "Oxigraph"),
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -2246,16 +2272,16 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
     sliceWarm,
     requireRow(sliceWarm, (r) => /^births-by-decade\b/.test(r[0] ?? ""), "50M births-by-decade"),
     FIVE_ENGINES,
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
-  const cc50mColdBars = engineBarsFromRow(sliceCold, requireRow(sliceCold, (r) => r[0] === "class-counts", "50M cold class-counts"), FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+  const cc50mColdBars = engineBarsFromRow(sliceCold, requireRow(sliceCold, (r) => r[0] === "class-counts", "50M cold class-counts"), FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
   const top50mColdBars = engineBarsFromRow(
     sliceCold,
     requireRow(sliceCold, (r) => r[0] === "top-linked", "50M cold top-linked"),
     FIVE_ENGINES.filter((e) => e.label !== "Oxigraph"),
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtMs,
     "lower",
   );
@@ -2477,7 +2503,7 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
         excludedPeers.push(e.label);
         continue;
       }
-      const value = parseLeadingNumber(raw);
+      const value = parsePositivePlainDecimal(raw);
       bars.push({ label: e.label, value, display: fmtMs(value), ...(e.highlight ? { highlight: true } : {}) });
     }
     const sorted = sortBars(bars, "lower");
@@ -2604,9 +2630,9 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       (r) => r[0] === input && r[nemoProfileCol]?.toLowerCase() === profile.toLowerCase(),
       `${input} ${profile}`,
     );
-    const nemo = parseLeadingNumber(cell(row, colIndex(nemoTable, /^Nemo$/)));
-    const sp1 = parseLeadingNumber(cell(row, colIndex(nemoTable, /Sparkles, 1 thread/i)));
-    const sp20 = parseLeadingNumber(cell(row, colIndex(nemoTable, /Sparkles, 20 threads/i)));
+    const nemo = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /^Nemo$/)));
+    const sp1 = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /Sparkles, 1 thread/i)));
+    const sp20 = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /Sparkles, 20 threads/i)));
     const bars = sortBars(
       [
         { label: "Sparkles (20T)", value: sp20, display: fmtSec(sp20), highlight: true },
@@ -2628,10 +2654,10 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
 
   const makeQl = (id: string, pattern: RegExp, title: string, caption: string): BenchmarkChart => {
     const row = requireRow(qlTable, (r) => pattern.test(r[0] ?? ""), `QL ${title}`);
-    const spTotal = parseLeadingNumber(cell(row, colIndex(qlTable, /^Sparkles total/i)));
-    const onTotal = parseLeadingNumber(cell(row, colIndex(qlTable, /^Ontop total/i)));
-    const spMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Sparkles median/i)));
-    const onMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Ontop median/i)));
+    const spTotal = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Sparkles total/i)));
+    const onTotal = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Ontop total/i)));
+    const spMed = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Sparkles median/i)));
+    const onMed = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Ontop median/i)));
     const bars = sortBars(
       [
         { label: "Sparkles QL", value: spTotal, display: fmtSec(spTotal), highlight: true },
@@ -2655,7 +2681,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
 
   const makeLubmQ = (id: string, q: string, title: string): BenchmarkChart => {
     const row = requireRow(lubmTable, (r) => r[0] === q, `LUBM ${q}`);
-    const bars = engineBarsFromRow(lubmTable, row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
+    const bars = engineBarsFromRow(lubmTable, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     return {
@@ -2701,8 +2727,8 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
 
   const makeQlMedian = (id: string, pattern: RegExp, title: string, caption: string): BenchmarkChart => {
     const row = requireRow(qlTable, (r) => pattern.test(r[0] ?? ""), `QL median ${title}`);
-    const spMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Sparkles median/i)));
-    const onMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Ontop median/i)));
+    const spMed = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Sparkles median/i)));
+    const onMed = parsePositivePlainDecimal(cell(row, colIndex(qlTable, /^Ontop median/i)));
     const bars = sortBars(
       [
         { label: "Sparkles QL", value: spMed, display: fmtMs(spMed), highlight: true },
@@ -2764,7 +2790,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
   const o2bOpsBars: BenchmarkBar[] = sortBars(
     o2bOpsTable.rows.map((r) => {
       const q = cell(r, 0);
-      const sec = parseLeadingNumber(cell(r, colIndex(o2bOpsTable, /^Operators$/i)));
+      const sec = parsePositivePlainDecimal(cell(r, colIndex(o2bOpsTable, /^Operators$/i)));
       const rss = cell(r, colIndex(o2bOpsTable, /peak RSS/i));
       const rowsCnt = cell(r, colIndex(o2bOpsTable, /^Rows$/i));
       return {
@@ -2793,10 +2819,10 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
   const qtRdfsBars: BenchmarkBar[] = sortBars(
     qtimeTable.rows.map((r) => {
       const q = cell(r, 0);
-      const cached = parseLeadingNumber(cell(r, qtRdfsCacCol));
-      const mat = parseLeadingNumber(cell(r, qtRdfsMatCol));
-      const dem = parseLeadingNumber(cell(r, qtRdfsDemCol));
-      const onRead = parseLeadingNumber(cell(r, qtRdfsReadCol));
+      const cached = parsePositivePlainDecimal(cell(r, qtRdfsCacCol));
+      const mat = parsePositivePlainDecimal(cell(r, qtRdfsMatCol));
+      const dem = parsePositivePlainDecimal(cell(r, qtRdfsDemCol));
+      const onRead = parsePositivePlainDecimal(cell(r, qtRdfsReadCol));
       return {
         label: q,
         detail: `mat ${fmtMs(mat)} · on-read ${fmtMs(onRead)} · uncached ${fmtMs(dem)}`,
@@ -2810,8 +2836,8 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
   const qtOwlRlBars: BenchmarkBar[] = sortBars(
     qtimeTable.rows.map((r) => {
       const q = cell(r, 0);
-      const mat = parseLeadingNumber(cell(r, qtRlMatCol));
-      const dem = parseLeadingNumber(cell(r, qtRlDemCol));
+      const mat = parsePositivePlainDecimal(cell(r, qtRlMatCol));
+      const dem = parsePositivePlainDecimal(cell(r, qtRlDemCol));
       return {
         label: q,
         detail: `on-demand ${fmtMs(dem)}`,
@@ -2834,8 +2860,8 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
   const reuseBars: BenchmarkBar[] = sortBars(
     reuseTable.rows.map((r) => {
       const q = cell(r, 0);
-      const unrel = parseLeadingNumber(cell(r, ruUnrelCol));
-      const rel = parseLeadingNumber(cell(r, ruRelCol));
+      const unrel = parsePositivePlainDecimal(cell(r, ruUnrelCol));
+      const rel = parsePositivePlainDecimal(cell(r, ruRelCol));
       return {
         label: q,
         detail: `relevant commit ${fmtMs(rel)} · ${cell(r, ruTablesCol)} tables`,
@@ -3065,8 +3091,8 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
     if (idx === -1 || !elkTable.rows[idx + 1]) throw new Error(`benchmark-charts: missing 8T row for ${label}`);
     const row = elkTable.rows[idx + 1]!;
     return [
-      parseLeadingNumber(cell(row, colIndex(elkTable, /^Classifier$/))),
-      parseLeadingNumber(cell(row, colIndex(elkTable, /^ELK$/))),
+      parsePositivePlainDecimal(cell(row, colIndex(elkTable, /^Classifier$/))),
+      parsePositivePlainDecimal(cell(row, colIndex(elkTable, /^ELK$/))),
     ];
   };
 
@@ -3107,8 +3133,8 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
     { label: "HermiT", col: /^HermiT$/ },
   ] as const;
 
-  const goRefBars = engineBarsFromRow(refGo, refGoRow, refCols5, parseLeadingNumber, fmtSec, "lower");
-  const chebiRefBars = engineBarsFromRow(refGo, refChebiRow, refCols5, parseLeadingNumber, fmtSec, "lower");
+  const goRefBars = engineBarsFromRow(refGo, refGoRow, refCols5, parsePositivePlainDecimal, fmtSec, "lower");
+  const chebiRefBars = engineBarsFromRow(refGo, refChebiRow, refCols5, parsePositivePlainDecimal, fmtSec, "lower");
   const oreRefBars = engineBarsFromRow(
     refOre,
     refOre868,
@@ -3119,7 +3145,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
       { label: "Whelk", col: /^Whelk$/ },
       { label: "HermiT", col: /^HermiT$/ },
     ],
-    parseLeadingNumber,
+    parsePositivePlainDecimal,
     fmtSec,
     "lower",
   );
@@ -3131,12 +3157,12 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
   const goTimeCol = colIndex(robotTable, /^GO time$/);
   const chebiTimeCol = colIndex(robotTable, /^ChEBI lite time$/);
 
-  const robotGoVal = parseLeadingNumber(cell(robotRow, goTimeCol));
-  const spReasonGo = parseLeadingNumber(cell(spReasonRow, goTimeCol));
-  const spClassifyGo = parseLeadingNumber(cell(spClassifyRow, goTimeCol));
-  const robotChebiVal = parseLeadingNumber(cell(robotRow, chebiTimeCol));
-  const spReasonChebi = parseLeadingNumber(cell(spReasonRow, chebiTimeCol));
-  const spClassifyChebi = parseLeadingNumber(cell(spClassifyRow, chebiTimeCol));
+  const robotGoVal = parsePositivePlainDecimal(cell(robotRow, goTimeCol));
+  const spReasonGo = parsePositivePlainDecimal(cell(spReasonRow, goTimeCol));
+  const spClassifyGo = parsePositivePlainDecimal(cell(spClassifyRow, goTimeCol));
+  const robotChebiVal = parsePositivePlainDecimal(cell(robotRow, chebiTimeCol));
+  const spReasonChebi = parsePositivePlainDecimal(cell(spReasonRow, chebiTimeCol));
+  const spClassifyChebi = parsePositivePlainDecimal(cell(spClassifyRow, chebiTimeCol));
 
   const robotGoBars: BenchmarkBar[] = [
     { label: "sparkles classify", value: spClassifyGo, display: fmtSec(spClassifyGo), highlight: true, note: "taxonomy" },
@@ -3183,7 +3209,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
   const matGoBars: BenchmarkBar[] = sortBars(
     matTable.rows.map((r) => {
       const label = cell(r, 0).replace(/^sparkles ontology /i, "");
-      const s = parseLeadingNumber(cell(r, matGoCol));
+      const s = parsePositivePlainDecimal(cell(r, matGoCol));
       return { label, value: s, display: fmtSec(s) };
     }),
     "lower",
@@ -3193,7 +3219,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
       .filter((r) => !isMissingCell(cell(r, matChebiCol)))
       .map((r) => {
         const label = cell(r, 0).replace(/^sparkles ontology /i, "");
-        const s = parseLeadingNumber(cell(r, matChebiCol));
+        const s = parsePositivePlainDecimal(cell(r, matChebiCol));
         return { label, value: s, display: fmtSec(s) };
       }),
     "lower",
@@ -3209,7 +3235,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
     fileClsTable.rows.map((r) => {
       if (cell(r, 0)) lastFileLabel = cell(r, 0);
       const thr = cell(r, 1);
-      const sec = parseLeadingNumber(cell(r, 2));
+      const sec = parsePositivePlainDecimal(cell(r, 2));
       const rss = parseLeadingNumber(cell(r, 3));
       return {
         label: `${lastFileLabel} (${thr}T)`,
@@ -3240,8 +3266,14 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
     which: "fresh" | "edit",
   ): BenchmarkChart => {
     const row = requireRow(incrElkNoCov, (r) => casePattern.test(r[0] ?? "") && r[1] === threads, `Incr EL ${title}`);
-    const spVal = parseLeadingNumber(cell(row, which === "fresh" ? spFreshCol : spEditCol));
-    const elkVal = parseLeadingNumber(cell(row, which === "fresh" ? elkFreshCol : elkEditCol));
+    const spVal = parsePositivePlainDecimal(
+      cell(row, which === "fresh" ? spFreshCol : spEditCol).split("/")[0]!,
+      `Incr EL ${title} Sparkles`,
+    );
+    const elkVal = parsePositivePlainDecimal(
+      cell(row, which === "fresh" ? elkFreshCol : elkEditCol).split("/")[0]!,
+      `Incr EL ${title} ELK`,
+    );
     const bars = sortBars(
       [
         { label: "Sparkles", value: spVal, display: fmtDurationMs(spVal), highlight: true, note: "--no-coverage" },
@@ -3945,7 +3977,7 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
 
     return queries.map(({ q, title, desc }) => {
       const row = requireRow(ft, (r) => r[0] === q, `full-text ${q}`);
-      const bars = engineBarsFromRow(ft, row, cols, parseLeadingNumber, fmtMs, "lower");
+      const bars = engineBarsFromRow(ft, row, cols, parsePositivePlainDecimal, fmtMs, "lower");
       const sp = bars.find((b) => b.highlight)!;
       const barScale = autoScale(bars);
       return {
@@ -4028,8 +4060,8 @@ function buildEntitySearchCharts(docsDir: string): BenchmarkChartSection {
   const g0 = parseTimeMs(cell(go0, p50Col));
   const g1 = parseTimeMs(cell(go1, p50Col));
   const g2 = parseTimeMs(cell(go2, p50Col));
-  const chebiBuild = parseLeadingNumber(cell(chebiIdx, buildCol));
-  const goBuild = parseLeadingNumber(cell(goIdx, buildCol));
+  const chebiBuild = parsePositivePlainDecimal(cell(chebiIdx, buildCol));
+  const goBuild = parsePositivePlainDecimal(cell(goIdx, buildCol));
   const chebiEst = parseLeadingNumber(cell(chebiIdx, estCol));
   const goEst = parseLeadingNumber(cell(goIdx, estCol));
   const chebiMem = parseLeadingNumber(cell(chebiIdx, resCol));
@@ -4171,9 +4203,9 @@ function buildVectorCharts(docsDir: string): BenchmarkChartSection {
 
   for (const row of vt.rows) {
     const label = cell(row, 0);
-    const mean = parseLeadingNumber(cell(row, meanCol));
-    const p50 = parseLeadingNumber(cell(row, p50Col));
-    const p99 = parseLeadingNumber(cell(row, p99Col));
+    const mean = parsePositivePlainDecimal(cell(row, meanCol));
+    const p50 = parsePositivePlainDecimal(cell(row, p50Col));
+    const p99 = parsePositivePlainDecimal(cell(row, p99Col));
     const recall = parseLeadingNumber(cell(row, recallCol)) * 100;
     const isHnsw64 = /ef=64\b/.test(label);
     const isEfAtLeast32 = /ef=(?:32|64|128|256)\b/.test(label);
@@ -4267,14 +4299,14 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
     const withCell = cell(row, withCol);
     const withoutCell = cell(row, withoutCol);
     const rewritesOffCell = cell(row, rewritesOffCol);
-    const w = parseLeadingNumber(withCell);
-    const wo = parseLeadingNumber(withoutCell);
+    const w = parsePositivePlainDecimal(withCell);
+    const wo = parsePositivePlainDecimal(withoutCell);
     const publishedSpeedup = cell(row, speedupCol).trim();
     const bars: BenchmarkBar[] = [
       { label: "With spatial index", value: w, display: `${withCell} ms`, highlight: true },
     ];
     if (!isMissingCell(rewritesOffCell)) {
-      bars.push({ label: "Rewrites off", value: parseLeadingNumber(rewritesOffCell), display: `${rewritesOffCell} ms` });
+      bars.push({ label: "Rewrites off", value: parsePositivePlainDecimal(rewritesOffCell), display: `${rewritesOffCell} ms` });
     }
     bars.push({ label: "Without index", value: wo, display: `${withoutCell} ms` });
     const sorted = sortBars(bars, "lower");
@@ -4416,16 +4448,16 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const med1mCol = colIndex(pathTable, /1\.05M median/i);
   const min10mCol = colIndex(pathTable, /10\.5M min/i);
   const med10mCol = colIndex(pathTable, /10\.5M median/i);
-  const askPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ask-pair", "ask-pair"), med10mCol));
-  const psPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair", "ps-pair"), med10mCol));
-  const psAll = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-all", "ps-pair-all"), med10mCol));
-  const psBoth = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
+  const askPair = parsePositivePlainDecimal(cell(requireRow(pathTable, (r) => r[0] === "ask-pair", "ask-pair"), med10mCol));
+  const psPair = parsePositivePlainDecimal(cell(requireRow(pathTable, (r) => r[0] === "ps-pair", "ps-pair"), med10mCol));
+  const psAll = parsePositivePlainDecimal(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-all", "ps-pair-all"), med10mCol));
+  const psBoth = parsePositivePlainDecimal(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
 
   const allPaths10mBars: BenchmarkBar[] = sortBars(
     pathTable.rows.map((r) => {
       const q = cell(r, 0);
-      const min = parseLeadingNumber(cell(r, min10mCol));
-      const med = parseLeadingNumber(cell(r, med10mCol));
+      const min = parsePositivePlainDecimal(cell(r, min10mCol));
+      const med = parsePositivePlainDecimal(cell(r, med10mCol));
       return {
         label: q,
         detail: `min ${fmtMs(min)}`,
@@ -4439,8 +4471,8 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const allPaths1mBars: BenchmarkBar[] = sortBars(
     pathTable.rows.map((r) => {
       const q = cell(r, 0);
-      const min = parseLeadingNumber(cell(r, min1mCol));
-      const med = parseLeadingNumber(cell(r, med1mCol));
+      const min = parsePositivePlainDecimal(cell(r, min1mCol));
+      const med = parsePositivePlainDecimal(cell(r, med1mCol));
       return {
         label: q,
         detail: `min ${fmtMs(min)}`,
@@ -4456,7 +4488,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
     weightedTable.rows.map((r) => {
       const q = cell(r, 0);
       const weights = cell(r, 1);
-      const ms = parseLeadingNumber(cell(r, bothEndsCol));
+      const ms = parsePositivePlainDecimal(cell(r, bothEndsCol));
       const shortQ = /path:both/.test(q)
         ? "ps-pair (both)"
         : /k5/.test(q)
@@ -4483,7 +4515,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
     algoTable.rows
       .filter((r) => cell(r, threadsCol) === "4")
       .map((r) => {
-        const val = parseLeadingNumber(cell(r, timeCol));
+        const val = parsePositivePlainDecimal(cell(r, timeCol));
         const label = cell(r, 0).replace(/, 20 iterations/i, " (20)");
         return { label, detail: `range ${cell(r, rangeCol)} ms`, value: val, display: fmtMs(val) };
       }),
@@ -4497,7 +4529,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
     algoTable.rows
       .filter((r) => cell(r, threadsCol) === "1")
       .map((r) => {
-        const val = parseLeadingNumber(cell(r, timeCol));
+        const val = parsePositivePlainDecimal(cell(r, timeCol));
         const label = cell(r, 0).replace(/, 20 iterations/i, " (20)");
         return { label, detail: `range ${cell(r, rangeCol)} ms`, value: val, display: fmtMs(val) };
       }),
@@ -4512,9 +4544,9 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
       .filter((r) => cell(r, threadsCol) === "1")
       .map((r) => {
         const name = cell(r, 0);
-        const t1 = parseLeadingNumber(cell(r, timeCol));
+        const t1 = parsePositivePlainDecimal(cell(r, timeCol));
         const r4 = requireRow(algoTable, (x) => x[0] === name && x[threadsCol] === "4", `${name} 4T`);
-        const t4 = parseLeadingNumber(cell(r4, timeCol));
+        const t4 = parsePositivePlainDecimal(cell(r4, timeCol));
         const spd = t1 / t4;
         return {
           label: name.replace(/, 20 iterations/i, " (20)"),
@@ -4526,16 +4558,16 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
     "higher",
   ).map((b, i) => ({ ...b, highlight: i === 0 }));
 
-  const pr1 = parseLeadingNumber(
+  const pr1 = parsePositivePlainDecimal(
     cell(requireRow(algoTable, (r) => /PageRank/i.test(r[0] ?? "") && r[1] === "1", "PR 1T"), timeCol),
   );
-  const pr4 = parseLeadingNumber(
+  const pr4 = parsePositivePlainDecimal(
     cell(requireRow(algoTable, (r) => /PageRank/i.test(r[0] ?? "") && r[1] === "4", "PR 4T"), timeCol),
   );
-  const lp1 = parseLeadingNumber(
+  const lp1 = parsePositivePlainDecimal(
     cell(requireRow(algoTable, (r) => /Label propagation/i.test(r[0] ?? "") && r[1] === "1", "LP 1T"), timeCol),
   );
-  const lp4 = parseLeadingNumber(
+  const lp4 = parsePositivePlainDecimal(
     cell(requireRow(algoTable, (r) => /Label propagation/i.test(r[0] ?? "") && r[1] === "4", "LP 4T"), timeCol),
   );
 
@@ -4671,7 +4703,14 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
 
   const makeLoad = (id: string, rowPattern: RegExp, title: string, subtitle: string, isRss = false): BenchmarkChart => {
     const row = requireRow(bulk, (r) => rowPattern.test(r[0] ?? ""), title);
-    const bars = engineBarsFromRow(bulk, row, loadCols, parseLeadingNumber, isRss ? fmtMiB : fmtSec, "lower");
+    const bars = engineBarsFromRow(
+      bulk,
+      row,
+      loadCols,
+      isRss ? parseLeadingNumber : parsePositivePlainDecimal,
+      isRss ? fmtMiB : fmtSec,
+      "lower",
+    );
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     const badge = peerBadge(bars, "lower");
@@ -4693,14 +4732,14 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const partCol = colIndex(compact, /Partial build/i);
   const fullCol = colIndex(compact, /Full build/i);
   const blocksCol = colIndex(compact, /Blocks rewritten/i);
-  const part1k = parseLeadingNumber(cell(c1k, partCol));
-  const full1k = parseLeadingNumber(cell(c1k, fullCol));
+  const part1k = parsePositivePlainDecimal(cell(c1k, partCol));
+  const full1k = parsePositivePlainDecimal(cell(c1k, fullCol));
 
   const compactAllBars: BenchmarkBar[] = sortBars(
     compact.rows.map((r) => {
       const delta = cell(r, 0);
-      const p = parseLeadingNumber(cell(r, partCol));
-      const f = parseLeadingNumber(cell(r, fullCol));
+      const p = parsePositivePlainDecimal(cell(r, partCol));
+      const f = parsePositivePlainDecimal(cell(r, fullCol));
       return {
         label: delta,
         detail: `${cell(r, blocksCol)}/2,254 blocks · ${fmtRatio(f / p)} faster than full (${fmtSec(f)})`,
@@ -4713,7 +4752,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
 
   const secCol = colIndex(comp, /^Seconds$/i);
   const compBars: BenchmarkBar[] = comp.rows.map((r) => {
-    const val = parseLeadingNumber(cell(r, secCol));
+    const val = parsePositivePlainDecimal(cell(r, secCol));
     const label = cell(r, 0);
     return { label, value: val, display: fmtSec(val), highlight: label === "zstd-3" };
   });
@@ -4741,7 +4780,11 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const idxAllBars: BenchmarkBar[] = sortBars(
     idxBuilds.rows.map((r) => {
       const label = cell(r, 0).replace(/,\s*in-process example/i, "");
-      const sec = parseLeadingNumber(cell(r, 1));
+      const leadMatch = /^([^\s]+)\s*s(?=$|[\s.,(;])/i.exec(cell(r, 1).trim());
+      if (!leadMatch) {
+        throw new Error(`benchmark-charts: could not parse index build time from "${cell(r, 1)}"`);
+      }
+      const sec = parsePositivePlainDecimal(leadMatch[1]!, `index build ${label}`);
       return {
         label,
         ...(cell(r, 2) && cell(r, 2) !== "—" ? { detail: cell(r, 2) } : {}),
@@ -4755,7 +4798,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const jenaSynBars: BenchmarkBar[] = sortBars(
     jenaSyn.rows.map((r) => {
       const label = cell(r, 0);
-      const sec = parseLeadingNumber(cell(r, 1));
+      const sec = parsePositivePlainDecimal(cell(r, 1));
       const rss = cell(r, 2);
       return {
         label,
@@ -4791,7 +4834,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const mapBars: BenchmarkBar[] = sortBars(
     mapTable.rows.map((r) => {
       const label = cell(r, 0);
-      const sec = parseLeadingNumber(cell(r, 1));
+      const sec = parsePositivePlainDecimal(cell(r, 1));
       return { label, note: `${cell(r, 2)} peak`, value: sec, display: fmtSec(sec) };
     }),
     "lower",
@@ -4804,8 +4847,8 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const bulkSparqlBars: BenchmarkBar[] = sortBars(
     bulkLoadTable.rows.map((r) => {
       const mode = cell(r, 0);
-      const bulkS = parseLeadingNumber(cell(r, blBulkCol));
-      const txS = parseLeadingNumber(cell(r, blTxCol));
+      const bulkS = parsePositivePlainDecimal(cell(r, blBulkCol));
+      const txS = parsePositivePlainDecimal(cell(r, blTxCol));
       return {
         label: mode,
         detail: `vs tx ${fmtSec(txS)} (${fmtRatio(txS / bulkS)} faster) · RSS ${cell(r, blBulkRssCol)} vs ${cell(r, blTxRssCol)}`,
@@ -5002,9 +5045,9 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   const serialBars: BenchmarkBar[] = sortBars(
     serialTable.rows.map((r) => {
       const label = cell(r, 0);
-      const sp = parseLeadingNumber(cell(r, serSpMedCol));
-      const p90 = parseLeadingNumber(cell(r, serSpP90Col));
-      const ox = parseLeadingNumber(cell(r, serOxMedCol));
+      const sp = parsePositivePlainDecimal(cell(r, serSpMedCol));
+      const p90 = parsePositivePlainDecimal(cell(r, serSpP90Col));
+      const ox = parsePositivePlainDecimal(cell(r, serOxMedCol));
       return {
         label,
         detail: `p90 ${fmtMs(p90)} · unsynced Oxigraph ${fmtMs(ox)}`,
@@ -5031,8 +5074,8 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   const gc4Grp = parseLeadingNumber(cell(gc4Row, grp10mCol));
 
   const gcLat16 = requireRow(gcLat, (r) => /Sixteen writers/i.test(r[0] ?? ""), "16 writers gc lat");
-  const latOrd = parseLeadingNumber(cell(gcLat16, colIndex(gcLat, /10\.5M ordinary/i)));
-  const latGrp = parseLeadingNumber(cell(gcLat16, colIndex(gcLat, /10\.5M group commit/i)));
+  const latOrd = parsePositivePlainDecimal(cell(gcLat16, colIndex(gcLat, /10\.5M ordinary/i)).split("/")[0]!, "group commit ordinary latency");
+  const latGrp = parsePositivePlainDecimal(cell(gcLat16, colIndex(gcLat, /10\.5M group commit/i)).split("/")[0]!, "group commit grouped latency");
 
   // Indexed group commit 4 writers (6 cells)
   const idxOrdCol = colIndex(idx4w, /^Ordinary tx\/s$/i);
@@ -5100,8 +5143,8 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   const pathViewBars: BenchmarkBar[] = sortBars(
     pathViews.rows.map((r) => {
       const view = cell(r, 0);
-      const qMs = parseLeadingNumber(cell(r, pvQueryCol));
-      const pMs = parseLeadingNumber(cell(r, pvPassCol));
+      const qMs = parsePositivePlainDecimal(cell(r, pvQueryCol));
+      const pMs = parsePositivePlainDecimal(cell(r, pvPassCol));
       const spd = qMs / pMs;
       return {
         label: view,
@@ -5158,7 +5201,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
     provTable.rows
       .filter((r) => r[0] === "team-sizes" || r[0] === "team-ages")
       .map((r) => {
-        const ms = parseLeadingNumber(cell(r, prPassCol));
+        const ms = parsePositivePlainDecimal(cell(r, prPassCol));
         return {
           label: `${cell(r, 0)} · ${cell(r, prProvCol)}`,
           detail: `${cell(r, prStateCol)} MiB state`,
@@ -5436,7 +5479,14 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
   ): BenchmarkChart => {
     const row = requireRow(table, (r) => rowPattern.test(r[0] ?? ""), title);
     const fmt = unit === "mib" ? fmtMiB : unit === "s" ? fmtSec : fmtMs;
-    const bars = engineBarsFromRow(table, row, cols, parseLeadingNumber, fmt, "lower");
+    const bars = engineBarsFromRow(
+      table,
+      row,
+      cols,
+      unit === "mib" ? parseLeadingNumber : parsePositivePlainDecimal,
+      fmt,
+      "lower",
+    );
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
     const badge = peerBadge(bars, "lower");
@@ -5456,7 +5506,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
   };
 
   const starRow = requireRow(jvm, (r) => /^star-lookup$/i.test(r[0] ?? ""), "JVM star-lookup");
-  const jvmStarBars = engineBarsFromRow(jvm, starRow, jvmCols, parseLeadingNumber, fmtMs, "lower");
+  const jvmStarBars = engineBarsFromRow(jvm, starRow, jvmCols, parsePositivePlainDecimal, fmtMs, "lower");
   const spDisk = jvmStarBars.find((b) => b.label === "Sparkles (disk)")!;
   const jvmStarChart: BenchmarkChart = {
     id: "bind-jvm-star",
@@ -5472,9 +5522,9 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
   const jvmOpsBars: BenchmarkBar[] = sortBars(
     jvmOps.rows.map((r) => {
       const op = cell(r, 0);
-      const spUs = parseLeadingNumber(cell(r, 1));
-      const tdbUs = parseLeadingNumber(cell(r, 2));
-      const timUs = parseLeadingNumber(cell(r, 3));
+      const spUs = parsePositivePlainDecimal(cell(r, 1));
+      const tdbUs = parsePositivePlainDecimal(cell(r, 2));
+      const timUs = parsePositivePlainDecimal(cell(r, 3));
       return {
         label: op,
         detail: `TDB2 ${fmtUs(tdbUs)} · TIM ${fmtUs(timUs)}`,
@@ -6374,7 +6424,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
 
   const cacheLatBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
     const label = cell(r, 0);
-    const ms = parseLeadingNumber(cell(r, colIndex(cacheTable, /Sum of 28/i)));
+    const ms = parsePositivePlainDecimal(cell(r, colIndex(cacheTable, /Sum of 28/i)));
     return { label, value: ms, display: fmtMs(ms), highlight: /256 MiB/i.test(label) };
   });
   const cacheRssBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
@@ -6394,7 +6444,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
 
   const backupBars: BenchmarkBar[] = backupTable.rows.map((r) => {
     const label = cell(r, 0);
-    const sec = parseLeadingNumber(cell(r, 1));
+    const sec = parsePositivePlainDecimal(cell(r, 1));
     const size = cell(r, 2);
     return { label: `${label} (${size})`, value: sec, display: fmtSec(sec), highlight: /zstd/i.test(label) };
   });
@@ -6410,7 +6460,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
     if (cell(r, 0)) currentResp = cell(r, 0);
     const enc = cell(r, hcEncCol);
     const ratio = parseLeadingNumber(cell(r, hcRatioCol));
-    const wall = parseLeadingNumber(cell(r, hcWallCol));
+    const wall = parsePositivePlainDecimal(cell(r, hcWallCol));
     const bar: BenchmarkBar = {
       label: `${enc} (${ratio.toFixed(1)}×)`,
       value: wall,
@@ -6465,9 +6515,9 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   const spill64Bars: BenchmarkBar[] = sortBars(
     spill64Table.rows.map((r) => {
       const label = cell(r, 0).split(",")[0]!.trim();
-      const eag = parseLeadingNumber(cell(r, sp64Eag1));
-      const cur1 = parseLeadingNumber(cell(r, sp64Cur1));
-      const cur8 = parseLeadingNumber(cell(r, sp64Cur8));
+      const eag = parsePositivePlainDecimal(cell(r, sp64Eag1));
+      const cur1 = parsePositivePlainDecimal(cell(r, sp64Cur1));
+      const cur8 = parsePositivePlainDecimal(cell(r, sp64Cur8));
       return {
         label,
         detail: `eager 1T ${fmtMs(eag)} · spill 8T ${fmtMs(cur8)}`,
@@ -6486,7 +6536,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   const spillBndBars: BenchmarkBar[] = sortBars(
     spillBndTable.rows.map((r) => {
       const label = cell(r, 0).split(",")[0]!.trim();
-      const m4 = parseLeadingNumber(cell(r, sb4Col));
+      const m4 = parsePositivePlainDecimal(cell(r, sb4Col));
       return {
         label,
         detail: `eager ${cell(r, sbEagCol)} ms · 16 MiB ${cell(r, sb16Col)} ms · wrote ${cell(r, sbWroteCol)}`,

@@ -789,21 +789,30 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(parsePositivePlainDecimal("0.006 ms"), 0.006);
     assert.equal(parsePositivePlainDecimal("6,117"), 6117);
 
-    for (const badZeroNeg of ["0", "0 s", "0.000 ms", "-1.2 ms", "−3.4 s"]) {
+    for (const badZeroNeg of ["0", "0 s", "0.000 ms", "0 ± 11.2", "-1.2 ms", "-5 ms", "−3.4 s"]) {
       assert.throws(() => parsePositivePlainDecimal(badZeroNeg), /non-positive/i);
       assert.throws(() => parseTimeMs(badZeroNeg), /non-positive/i);
       assert.throws(() => parseTimeUs(badZeroNeg), /non-positive/i);
     }
-    for (const badNonFinite of ["NaN", "NaN s", "Infinity", "Infinity ms", "-Infinity s"]) {
+    for (const badNonFinite of ["NaN", "NaN s", "Infinity", "Infinity ms", "-Infinity", "-Infinity s"]) {
       assert.throws(() => parsePositivePlainDecimal(badNonFinite), /non-finite/i);
       assert.throws(() => parseTimeMs(badNonFinite), /non-finite/i);
     }
-    for (const badSci of ["1e-3 s", "2.5E+2 ms", "1e3", "1.5e-03"]) {
+    for (const badSci of ["1e-3 s", "1.e-3 s", "1e-3 ± 11.2", "2.5E+2 ms", "1e3", "1.5e-03"]) {
       assert.throws(() => parsePositivePlainDecimal(badSci), /scientific notation/i);
       assert.throws(() => parseTimeMs(badSci), /scientific notation/i);
     }
+    for (const badMalformed of ["6.4.5", "1.2.3 ms", "abc 12 ms", "12 ms extra"]) {
+      assert.throws(() => parsePositivePlainDecimal(badMalformed), /invalid plain-decimal/i);
+      assert.throws(() => parseTimeMs(badMalformed), /invalid plain-decimal/i);
+    }
+    // Post-conversion overflow/underflow must be rejected cleanly.
+    assert.throws(() => parseTimeMs(`${"9".repeat(308)} s`), /out of finite positive range/i);
+    assert.throws(() => parseTimeUs(`${"9".repeat(305)} s`), /out of finite positive range/i);
+    assert.throws(() => parseTimeMs(`0.${"0".repeat(322)}1 ns`), /out of finite positive range/i);
 
-    // End-to-end rejection on GraphRAG latency table & web-ui-scale run records.
+    // End-to-end rejection on GraphRAG, web-ui-scale, SP2Bench, and spatial tables
+    // (verifying negative numbers & -Infinity are NOT swallowed by missing-cell matching).
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-latency-val-"));
     try {
       const tmpDocs = path.join(tmpRoot, "docs");
@@ -815,22 +824,53 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const nlRel = "benchmarks/natural-language/RESULTS.md";
       const uiTablesRel = "benchmarks/web-ui-scale/runs/2026-11-04-stanley-4ab93ecb-a199a8ae/tables.md";
       const uiWallyRel = "benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt";
-      copyDoc(nlRel);
-      copyDoc(uiTablesRel);
-      copyDoc(uiWallyRel);
+      const sp2bRel = "benchmarks/sp2bench/RESULTS.md";
+      const spatialRel = "benchmarks/spatial/RESULTS.md";
+      for (const rel of [nlRel, uiTablesRel, uiWallyRel, sp2bRel, spatialRel]) copyDoc(rel);
 
       const nlPath = path.join(tmpDocs, nlRel);
       const origNl = fs.readFileSync(nlPath, "utf8");
       for (const [bad, pattern] of [
         ["0 s", /non-positive/i],
         ["1e-3 s", /scientific notation/i],
+        ["1.e-3 s", /scientific notation/i],
         ["NaN s", /non-finite/i],
+        ["-Infinity", /non-finite/i],
       ] as const) {
         fs.writeFileSync(nlPath, origNl.replace("| 17.5 s |", `| ${bad} |`));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/natural-language", tmpDocs), pattern);
       }
       fs.writeFileSync(nlPath, origNl);
+
+      const sp2bPath = path.join(tmpDocs, sp2bRel);
+      const origSp2b = fs.readFileSync(sp2bPath, "utf8");
+      for (const [bad, pattern] of [
+        ["1e-3 ± 11.2", /scientific notation/i],
+        ["0 ± 11.2", /non-positive/i],
+        ["-5 ms", /non-positive/i],
+        ["-Infinity", /non-finite/i],
+        ["6.4.5", /invalid plain-decimal/i],
+      ] as const) {
+        fs.writeFileSync(sp2bPath, origSp2b.replace("**771.6 ± 11.2**", bad));
+        invalidateBenchmarkCharts();
+        assert.throws(() => getBenchmarkCharts("benchmarks/sp2bench", tmpDocs), pattern);
+      }
+      fs.writeFileSync(sp2bPath, origSp2b);
+
+      const spatialPath = path.join(tmpDocs, spatialRel);
+      const origSpatial = fs.readFileSync(spatialPath, "utf8");
+      for (const [bad, pattern] of [
+        ["-5 ms", /non-positive/i],
+        ["-Infinity", /non-finite/i],
+        ["1.e-3", /scientific notation/i],
+        ["6.4.5", /invalid plain-decimal/i],
+      ] as const) {
+        fs.writeFileSync(spatialPath, origSpatial.replace("304.2 ± 43.1", bad));
+        invalidateBenchmarkCharts();
+        assert.throws(() => getBenchmarkCharts("benchmarks/spatial", tmpDocs), pattern);
+      }
+      fs.writeFileSync(spatialPath, origSpatial);
 
       const uiTablesPath = path.join(tmpDocs, uiTablesRel);
       const origTables = fs.readFileSync(uiTablesPath, "utf8");
