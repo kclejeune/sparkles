@@ -1099,14 +1099,15 @@ the code `no-progress`.
 
 `outcome` is that of the response. It is `ok` when the whole answer was written, also for
 an `ASK` or a `send` limit that needed only some of the rows, and `budget` when the
-response went over its size limit. A query that was cancelled is `cancelled`, and so is one
-whose client went away before it had read the whole answer, also when the query itself had
-finished. A streamed answer that its reader leaves unread past the idle or transfer limit
-is `timeout`, and its end is published at that moment, although the connection may stay
-open. An answer that the server sends whole, with a `Content-Length`, counts as
-written once it is handed to the connection. The outcome and the counts of an ended query
-do not change. Its `phase` and `rowsEmitted` are those of its end, and its `memoryBytes`
-is 0.
+response went over its size limit. A query answered in a [JSON-LD form](#json-ld-forms)
+ends when that document is made, so a failure to make it decides the outcome. A query that
+was cancelled is `cancelled`, and so is one whose client went away before it had read the
+whole answer, also when the query itself had finished. A streamed answer that its reader
+leaves unread past the idle or transfer limit is `timeout`, and its end is published at
+that moment, although the connection may stay open. An answer that the server sends whole,
+with a `Content-Length`, counts as written once it is handed to the connection. The
+outcome and the counts of an ended query do not change. Its `phase` and `rowsEmitted` are
+those of its end, and its `memoryBytes` is 0.
 
 The planned tree and the counts of the operators are charged to the query's memory budget,
 so a query that has no room for them fails with `budget-exceeded`. Operators that the

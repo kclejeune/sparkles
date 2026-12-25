@@ -290,4 +290,39 @@ async fn the_budgets_of_the_request_hold_for_the_form() {
         let r = small_query(&s, &format!("jsonld=expand&{budget}")).await;
         assert_eq!(r.status, StatusCode::OK, "{budget}: {}", r.text());
     }
+    // the live progress of the query ends as the response does, although its own answer
+    // was complete in each case
+    let invalid = "jsonld=compact&jsonld-context=%7B%22a%22%3A1%7D";
+    let (full, bad) = (StatusCode::INSUFFICIENT_STORAGE, StatusCode::BAD_REQUEST);
+    for (n, (params, status, outcome)) in [
+        (form.to_owned(), StatusCode::OK, "ok"),
+        (format!("{form}&max-result-mb=1"), full, "budget"),
+        (format!("{form}&memory-mb=1"), full, "budget"),
+        (invalid.to_owned(), bad, "error"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for execution in ["auto", "streaming"] {
+            let id = format!("form-{execution}-{n}");
+            let uri = format!("/ds/sparql?{params}&execution={execution}");
+            let kind = Some("application/sparql-query");
+            let mut watched = req("POST", &uri, kind, SMALL);
+            let headers = watched.headers_mut();
+            headers.insert("sparkles-progress", "true".parse().unwrap());
+            headers.insert("x-request-id", id.parse().unwrap());
+            let r = send(&s.app, watched).await;
+            assert_eq!(r.status, status, "{id}: {}", r.text());
+            let r = get_accept(
+                &s.app,
+                &format!("/$/running/{id}"),
+                Some("application/json"),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{id}: {}", r.text());
+            let end = r.json();
+            assert_eq!(end["state"], "ended", "{id}: {end:#}");
+            assert_eq!(end["outcome"], outcome, "{id}: {end:#}");
+        }
+    }
 }

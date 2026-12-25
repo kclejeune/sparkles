@@ -8,13 +8,17 @@
 //! `serve --jsonld-context` registers. The server fetches none.
 
 use super::*;
+use axum::body::BodyDataStream;
 use axum::extract::{MatchedPath, Request};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use sparkles::jsonld::{self, ContextLoader, Form, JsonLdError, Options};
+use sparkles::sparql::progress::Outcome;
 use sparkles_runtime::linked_data::MemoryCharge;
+use sparkles_runtime::state::running::Rewrite;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const MEDIA: &str = "application/ld+json";
@@ -298,8 +302,14 @@ pub(super) async fn forms(State(st): St, mut req: Request, next: Next) -> Respon
     // the tags and dates of the plain document do not describe this one
     headers.remove(header::IF_NONE_MATCH);
     headers.remove(header::IF_MODIFIED_SINCE);
-    let response = next.run(req).await;
-    if response.status() != StatusCode::OK || !is_jsonld(response.headers()) {
+    // the live progress of a query ends with the document, not with the answer it is made of
+    let query = Rewrite::default();
+    let response = query.run(next.run(req)).await;
+    let made = response.status() == StatusCode::OK && is_jsonld(response.headers());
+    if head || !made {
+        query.release();
+    }
+    if !made {
         return response;
     }
     let limits = response.extensions().get::<ResponseLimits>().copied();
@@ -308,9 +318,28 @@ pub(super) async fn forms(State(st): St, mut req: Request, next: Next) -> Respon
         result_bytes: st.limits.max_result_bytes,
         timeout,
     });
-    match rewrite(&st, selection, response, head, limits).await {
-        Ok(response) => response,
-        Err(e) => with_timeout(e, Some(limits.timeout)).into_response(),
+    match rewrite(&st, selection, response, head, limits, &query).await {
+        Ok(response) => {
+            query.answered(None);
+            response
+        }
+        Err(e) => {
+            query.answered(Some(outcome(&e)));
+            with_timeout(e, Some(limits.timeout)).into_response()
+        }
+    }
+}
+
+/// How a query ended whose response is `error`.
+fn outcome(error: &ApiError) -> Outcome {
+    if error.status() == StatusCode::REQUEST_TIMEOUT {
+        Outcome::Timeout
+    } else if error.1["budget"].is_string() {
+        Outcome::Budget
+    } else if error.1["code"] == "cancelled" {
+        Outcome::Cancelled
+    } else {
+        Outcome::Error
     }
 }
 
@@ -320,6 +349,7 @@ async fn rewrite(
     response: Response,
     head: bool,
     limits: ResponseLimits,
+    query: &Rewrite,
 ) -> ApiResult {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(header::ETAG);
@@ -342,8 +372,14 @@ async fn rewrite(
         limits.memory_bytes,
     );
     let limit = limits.result_bytes;
-    let text = read_whole(body, limit, &mut memory).await?;
+    let mut body = body.into_data_stream();
+    let text = read_whole(&mut body, limit, &mut memory)
+        .await
+        // told while the body is there, since its drop would cancel the query
+        .inspect_err(|e| query.answered(Some(outcome(e))))?;
+    drop(body);
     let (cancel, _guard) = cancel_on_drop();
+    let cancelled = query.cancel();
     let loader = st.jsonld_contexts.clone();
     let bytes = blocking(move || {
         let workspace = Arc::new(Mutex::new(Workspace {
@@ -354,7 +390,11 @@ async fn rewrite(
         let options = Options {
             loader,
             cancel: Some(Arc::new(move || {
-                cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline
+                cancel.load(Ordering::Relaxed)
+                    || cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                    || Instant::now() >= deadline
             })),
             memory: Some(Arc::new({
                 let workspace = workspace.clone();
@@ -395,11 +435,10 @@ const PREFIX: usize = 1 << 10;
 
 /// The whole body, charged to the request as it arrives.
 async fn read_whole(
-    body: axum::body::Body,
+    stream: &mut BodyDataStream,
     limit: Option<u64>,
     memory: &mut MemoryCharge,
 ) -> ApiResult<Vec<u8>> {
-    let mut stream = body.into_data_stream();
     let mut text = Vec::new();
     while let Some(chunk) = stream.next().await {
         // nothing was sent yet, so a query that fails late still answers with its status

@@ -166,6 +166,8 @@ pub struct Registration {
     watched: Option<Weak<Query>>,
     /// What aborts the transfer of a watched query's answer.
     abort: Option<StreamAbort>,
+    /// The layer that writes a watched query's answer in another form, and so ends it.
+    rewrite: Option<Arc<Mutex<Rewritten>>>,
     /// Whether the client still waits for something, so that a drop means that it went
     /// away.
     waiting: bool,
@@ -182,6 +184,112 @@ impl Drop for Gone<'_> {
         if let Some(registration) = self.0 {
             registration.gone();
         }
+    }
+}
+
+tokio::task_local! {
+    /// The rewrite of the response that the handler in this task makes.
+    static REWRITE: Arc<Mutex<Rewritten>>;
+}
+
+/// The answer that a layer around the handler reads whole and writes in another form. The
+/// response is then the layer's, so a watched query stays active after its own answer was
+/// read and ends as the layer says. A drop without a word means that the client went away.
+#[derive(Default)]
+pub struct Rewrite(Arc<Mutex<Rewritten>>);
+
+#[derive(Default)]
+struct Rewritten {
+    query: Option<Followed>,
+    /// The cancellation of the query, which its registration left here when its answer was
+    /// read. It stays unset, so that a caller can still cancel the rewrite.
+    parked: Option<CancelOnDrop>,
+    /// The layer has settled the end, or has left it to the registration.
+    settled: bool,
+}
+
+struct Followed {
+    registry: Arc<RunningQueries>,
+    key: (String, String),
+    query: Weak<Query>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Rewrite {
+    /// Run the handler whose query this follows.
+    pub async fn run<T>(&self, handler: impl Future<Output = T>) -> T {
+        REWRITE.scope(self.0.clone(), handler).await
+    }
+
+    /// The flag that cancels the followed query, and with it the rewrite.
+    pub fn cancel(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.0.lock().query.as_ref()?.cancel.clone())
+    }
+
+    /// The answer goes to the client as the handler made it, so its body ends the query.
+    pub fn release(&self) {
+        let (query, parked) = self.settle();
+        if parked.is_some()
+            && let Some(query) = query
+        {
+            query.end(|_| ());
+        }
+    }
+
+    /// The whole answer is written, or failed with the outcome `failure`. Call this before
+    /// the body of a failed answer is dropped, which looks like a client that went away.
+    pub fn answered(&self, failure: Option<Outcome>) {
+        // the parked cancellation goes after the end, which reads its flag
+        let (query, _parked) = self.settle();
+        if let Some(query) = query {
+            query.end(|progress| {
+                if let Some(outcome) = failure {
+                    progress.seal_failed(outcome);
+                }
+            });
+        }
+    }
+
+    /// Take what is left to end. Only the first call returns the query.
+    fn settle(&self) -> (Option<Followed>, Option<CancelOnDrop>) {
+        let mut state = self.0.lock();
+        state.settled = true;
+        (state.query.take(), state.parked.take())
+    }
+}
+
+impl Drop for Rewrite {
+    fn drop(&mut self) {
+        let (query, _parked) = self.settle();
+        if let Some(query) = query {
+            query.cancel.store(true, Ordering::Relaxed);
+            query.end(|progress| progress.seal(true, true));
+        }
+    }
+}
+
+impl Rewritten {
+    /// Follow the watched query of the request. A later one of the same request, which has
+    /// no answer of its own, is not followed.
+    fn follow(&mut self, query: Followed) -> bool {
+        let free = !self.settled && self.query.is_none();
+        if free {
+            self.query = Some(query);
+        }
+        free
+    }
+}
+
+impl Followed {
+    /// End the query after `settle`, unless its body or the abort of its transfer did.
+    fn end(self, settle: impl FnOnce(&Progress)) {
+        let Some(query) = self.query.upgrade() else {
+            return;
+        };
+        if let Some(watch) = &query.watch {
+            settle(&watch.progress);
+        }
+        self.registry.end(&self.key, &query);
     }
 }
 
@@ -253,6 +361,20 @@ impl Registration {
         }
     }
 
+    /// Leave the end to the layer that rewrites the answer, if one still does.
+    fn park(&mut self) -> bool {
+        let Some(rewrite) = &self.rewrite else {
+            return false;
+        };
+        let mut state = rewrite.lock();
+        if state.settled {
+            return false;
+        }
+        let unset = CancelOnDrop(Arc::default());
+        state.parked = Some(std::mem::replace(&mut self.disconnect, unset));
+        true
+    }
+
     /// The client went away before it had the whole answer.
     fn gone(&self) {
         self.disconnect.0.store(true, Ordering::Relaxed);
@@ -271,6 +393,8 @@ impl Drop for Registration {
         }
         if self.waiting {
             self.gone();
+        } else if self.park() {
+            return;
         }
         match &self.watched {
             // the registry lets go of it only after its end
@@ -360,11 +484,23 @@ impl RunningQueries {
         });
         let watched = query.watch.is_some().then(|| Arc::downgrade(&query));
         entries.insert(key.clone(), query);
+        drop(entries);
+        let rewrite = watched.as_ref().and_then(|query| {
+            let rewrite = REWRITE.try_with(Arc::clone).ok()?;
+            let followed = rewrite.lock().follow(Followed {
+                registry: self.clone(),
+                key: key.clone(),
+                query: query.clone(),
+                cancel: disconnect.0.clone(),
+            });
+            followed.then_some(rewrite)
+        });
         Registration {
             registry: self.clone(),
             key,
             watched,
             abort: None,
+            rewrite,
             waiting: false,
             disconnect,
         }
@@ -473,6 +609,7 @@ mod tests {
             key,
             watched: Some(Arc::downgrade(&query)),
             abort: None,
+            rewrite: None,
             waiting: false,
             disconnect: CancelOnDrop(cancel),
         };
@@ -718,6 +855,94 @@ mod tests {
                 stop.store(true, Ordering::Relaxed);
             });
             assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        }
+    }
+
+    /// A registered query whose answer a layer rewrites.
+    fn rewritten(
+        registry: &Arc<RunningQueries>,
+        id: &str,
+    ) -> (Rewrite, Registration, Arc<Progress>) {
+        let (mut registration, progress) = registered(registry, id);
+        let rewrite = Rewrite::default();
+        assert!(rewrite.0.lock().follow(Followed {
+            registry: registry.clone(),
+            key: registration.key.clone(),
+            query: registration.watched.clone().unwrap(),
+            cancel: registration.disconnect.0.clone(),
+        }));
+        registration.rewrite = Some(rewrite.0.clone());
+        progress.conclude(Outcome::Ok);
+        registration.answering();
+        (rewrite, registration, progress)
+    }
+
+    #[test]
+    fn a_rewritten_answer_ends_its_query_as_the_rewrite_ends() {
+        let registry = Arc::new(RunningQueries::default());
+        for (id, failure, outcome) in [
+            ("written", None, Outcome::Ok),
+            ("large", Some(Outcome::Budget), Outcome::Budget),
+        ] {
+            let (rewrite, mut body, progress) = rewritten(&registry, id);
+            body.answered(None);
+            drop(body);
+            // the query is still active, and nobody cancelled it
+            assert_eq!(registry.entries.lock().len(), 1, "{id}");
+            assert!(!rewrite.cancel().unwrap().load(Ordering::Relaxed), "{id}");
+            rewrite.answered(failure);
+            drop(rewrite);
+            assert!(registry.entries.lock().is_empty(), "{id}");
+            assert_eq!(progress.snapshot().outcome, Some(outcome), "{id}");
+        }
+        // one that fails while it reads the answer cancels the producer after the end
+        let (rewrite, body, progress) = rewritten(&registry, "unread");
+        let cancel = rewrite.cancel().unwrap();
+        rewrite.answered(Some(Outcome::Budget));
+        assert!(!cancel.load(Ordering::Relaxed));
+        drop(body);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Budget));
+        assert_eq!(ids(&registry.ended.lock()), ["written", "large", "unread"]);
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_a_rewrite_cancels_its_query() {
+        let registry = Arc::new(RunningQueries::default());
+        for read in [false, true] {
+            let (rewrite, mut body, progress) = rewritten(&registry, "left");
+            let cancel = rewrite.cancel().unwrap();
+            if read {
+                body.answered(None);
+            }
+            drop(body);
+            assert_eq!(registry.entries.lock().is_empty(), !read);
+            drop(rewrite);
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(registry.entries.lock().is_empty());
+            assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_rewritten_ends_its_query_with_its_body() {
+        let registry = Arc::new(RunningQueries::default());
+        // the body is dropped before and after the layer lets go of it
+        for before in [true, false] {
+            let (rewrite, mut body, progress) = rewritten(&registry, "plain");
+            body.answered(None);
+            if before {
+                drop(body);
+                rewrite.release();
+            } else {
+                rewrite.release();
+                assert_eq!(registry.entries.lock().len(), 1);
+                drop(rewrite);
+                assert_eq!(registry.entries.lock().len(), 1);
+                drop(body);
+            }
+            assert!(registry.entries.lock().is_empty());
+            assert_eq!(progress.snapshot().outcome, Some(Outcome::Ok));
         }
     }
 
