@@ -523,6 +523,24 @@ mod security {
             let error = compact(&absolute, &json!({}), &cancelled(after)).unwrap_err();
             assert!(matches!(error, JsonLdError::Cancelled), "{error}");
         }
+        // a base with the long path, which polls some 390 times each time it is walked: two
+        // splits and a comparison for the first, and for the second a split, the `../` of
+        // each segment and the resolution of both
+        let base = format!("http://b.test/{path}");
+        for (id, relative, after) in [
+            (format!("{base}?q"), "?q".to_string(), 1000),
+            ("http://b.test/x".into(), "../".repeat(100_000) + "x", 1400),
+        ] {
+            let with_base = |options: Options| Options {
+                base: Some(base.clone()),
+                ..options
+            };
+            let input = node(id);
+            let result = compact(&input, &json!({}), &with_base(options())).unwrap();
+            assert_eq!(result["@id"], relative);
+            let error = compact(&input, &json!({}), &with_base(cancelled(after))).unwrap_err();
+            assert!(matches!(error, JsonLdError::Cancelled), "{error}");
+        }
     }
 
     #[test]

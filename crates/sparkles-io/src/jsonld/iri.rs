@@ -184,23 +184,29 @@ fn try_relativize(p: &Processor<'_>, base: &str, iri: &str) -> Result<Option<Str
     let to = walk.split(target.path())?;
     // the last segment stays unless a query or fragment follows it
     let keep = usize::from(suffix.is_empty());
-    let mut common = from
-        .iter()
-        .zip(&to)
-        .take_while(|(a, b)| a == b)
-        .count()
-        .min(to.len().saturating_sub(keep));
+    // the common segments, and their length with the slash after each
+    let (mut common, mut shared) = (0_usize, 0_usize);
+    for (a, b) in from.iter().zip(&to[..to.len() - keep]) {
+        walk.segment()?;
+        if a != b {
+            break;
+        }
+        common += 1;
+        shared += b.len() + 1;
+    }
     // a fragment alone also keeps the base's query, so spell the path out instead
     if common == from.len() && base.query().is_some() && target.query().is_none() {
-        common = common.saturating_sub(1);
+        common -= 1;
+        shared -= to[common].len() + 1;
     }
     let up = (from.len() - common).saturating_sub(1);
-    // the path after the common segments and their slashes
-    let shared: usize = to[..common].iter().map(|segment| segment.len() + 1).sum();
     let path = target.path().get(shared..).unwrap_or_default();
     // one allocation, with room for a `./`
     let mut out = String::with_capacity(3 * up + path.len() + suffix.len() + 2);
-    (0..up).for_each(|_| out.push_str("../"));
+    for _ in 0..up {
+        walk.segment()?;
+        out.push_str("../");
+    }
     out.push_str(path);
     out.push_str(suffix);
     if out.is_empty() {
