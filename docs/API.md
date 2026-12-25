@@ -9371,7 +9371,10 @@ and one that finds the memory in use past the admission wait gets `503`, or a fa
 For a restricted caller the pool also pays for the view, which is its mask, its policy and
 the set of graphs it reads. Its projection takes a grant of its own from the start, and
 every refusal for lack of memory is the same `507` without a size, since the sizes would
-tell how much the view hides.
+tell how much the view hides. The wait for that grant ends at the request's `timeout`,
+which answers `408`. Kept projections leave the pool room for the initial grant of a
+request, 16 MiB or the query memory limit when that is lower. A pool with no room beside
+it keeps no projection and refuses one with `507`.
 A kept projection then holds a grant for its own bytes until it is dropped and its last
 reader is done, and a projection the pool or the limit cannot hold is refused with
 `507`. An index replaced under the same name with another predicate, dimension or

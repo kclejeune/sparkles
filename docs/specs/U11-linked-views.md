@@ -749,7 +749,11 @@ An index that is missing, still being built or without a readable vector gives o
 same `404`. The view is prepared under a `Preparation` with a pool grant of its own, which
 admits the bound policy, the mask, the set of readable graphs, the view's key, the set of
 deleted vectors and the computation before each is allocated. The projection retains the
-credit of what it keeps, and the grant returns to the pool when the last reader drops it. A
+credit of what it keeps, the text of the cache's key included, and the grant returns to the
+pool when the last reader drops it. Kept projections, of views or of the whole dataset, stay
+within the pool less one initial grant, so that they never lock out the request that would
+evict them. A pool no larger than an initial grant therefore keeps none and answers `507`.
+The wait for a view's grant is bounded by the request's deadline, which answers `408`. A
 refusal for lack of memory is one `507` that names no size, because hidden quads count among
 the bytes. The preparation's cancellation and deadline stop the guards, the mask, the
 counting of the rows and their collection. The evidence configuration is pinned with the head

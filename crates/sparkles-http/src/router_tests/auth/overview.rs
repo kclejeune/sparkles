@@ -578,10 +578,22 @@ async fn the_memory_pool_pays_for_restricted_projections() {
         assert_eq!(pool.granted(), 0);
     }
 
-    // the admission grant takes the whole of the smaller pool, and the projection fits
-    for size in [8 << 20, 64 << 20] {
-        let (_dir, st, app) = build(200, size);
-        let pool = st.catalog.pool().unwrap().clone();
+    // an admission takes the whole of this pool, so a kept projection would lock every
+    // later request out: it is refused, and the next query runs
+    let (_dir, st, app) = build(200, 8 << 20);
+    let pool = st.catalog.pool().unwrap().clone();
+    let r = projection(&app, "oga", "POST", "").await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert_eq!(pool.granted(), 0);
+    let ask = "/ov/sparql?query=ASK%7B%7D";
+    let r = call(&app, "GET", ask, &[("authorization", &b("oga"))], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // this pool has one granule beside an admission, which keeps the projection while
+    // queries, reads of the projection and its replacement are admitted
+    let (_dir, st, app) = build(200, 20 << 20);
+    let pool = st.catalog.pool().unwrap().clone();
+    for _ in 0..2 {
         let r = projection(&app, "oga", "POST", "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert!(pool.granted() >= r.json()["bytes"].as_u64().unwrap());
@@ -590,19 +602,19 @@ async fn the_memory_pool_pays_for_restricted_projections() {
             "{}",
             pool.granted()
         );
-        if size == 8 << 20 {
-            // what is left of the pool admits no further query
-            continue;
-        }
-        auth_test_support::load_rdf(
-            &st.get("ov").unwrap().store,
-            "<http://ex/ga> { <http://ex/v1> a <http://ex/Thing> . }",
-            oxrdfio::RdfFormat::TriG,
-        );
+        let r = call(&app, "GET", ask, &[("authorization", &b("oga"))], "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         let r = projection(&app, "oga", "GET", "").await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-        assert_eq!(pool.granted(), 0);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
+    auth_test_support::load_rdf(
+        &st.get("ov").unwrap().store,
+        "<http://ex/ga> { <http://ex/v1> a <http://ex/Thing> . }",
+        oxrdfio::RdfFormat::TriG,
+    );
+    let r = projection(&app, "oga", "GET", "").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(pool.granted(), 0);
 }
 
 /// A restricted caller's projection is answered only at the commit it read, since a later

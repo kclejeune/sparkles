@@ -602,11 +602,28 @@ async fn the_memory_pool_pays_for_projections() {
     );
 }
 
-/// A small neighbour layout runs in a small pool: its task does not need a grant beside the
-/// request's admission grant.
+/// A layout whose admission takes the whole pool is not kept, since it would lock every
+/// later request out, and its task gives the memory back.
+#[tokio::test]
+async fn a_layout_leaves_room_for_the_next_admission() {
+    let s = server_with(20, DbType::Mem, Some(16 << 20)).await;
+    let pool = s.state.catalog.pool().unwrap().clone();
+    let uri = "/$/vector/d/e/projection?method=neighbours";
+    let (st, j) = json_of(&s.app, post(uri, "")).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{j}");
+    let t = wait_task(&s.app, j["id"].as_str().unwrap()).await;
+    assert_eq!(t["state"], "failed", "{t}");
+    assert_eq!(pool.granted(), 0);
+    let (st, j) = json_of(&s.app, get("/d/sparql?query=ASK%7B%7D")).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+}
+
+/// A neighbour layout runs in a small pool: its task does not need a grant beside the
+/// request's admission grant, which would not fit.
 #[tokio::test]
 async fn a_small_layout_runs_in_a_small_pool() {
-    let s = server_with(20, DbType::Mem, Some(16 << 20)).await;
+    // about 2,000 vectors need two granules, and the pool has one beside an admission
+    let s = server_with(667, DbType::Mem, Some(20 << 20)).await;
     let (st, j) = json_of(
         &s.app,
         post("/$/vector/d/e/projection?method=neighbours", ""),
@@ -615,6 +632,8 @@ async fn a_small_layout_runs_in_a_small_pool() {
     assert_eq!(st, StatusCode::ACCEPTED, "{j}");
     let t = wait_task(&s.app, j["id"].as_str().unwrap()).await;
     assert_eq!(t["state"], "done", "{t}");
+    let (st, j) = json_of(&s.app, get("/$/vector/d/e/projection?limit=1")).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
 }
 
 /// The PCA's workspaces grow with the dimension, so one vector of 16,384 dimensions needs

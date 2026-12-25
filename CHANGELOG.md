@@ -132,6 +132,9 @@
   without a size.
 - The memory a projection is admitted for now includes the set of deleted vectors, and
   cancelling one also stops the counting and the reading of its rows.
+- Kept projections now leave the query memory pool room for the initial grant of a request.
+  A pool no larger than that grant, 16 MiB by default, keeps no projection and answers `507`,
+  where a kept neighbour layout used to block every later query.
 - Added `projection_for` to the Rust library, which projects the vectors that a
   `GraphAccess` reads under the controls and the allowance of a `Preparation`.
 

@@ -55,6 +55,22 @@ pub const KEEP_BYTES: u64 = 1 << 30;
 pub fn keep_bytes() -> u64 {
     crate::server_memory::default_projection_keep_bytes()
 }
+
+/// The byte ceiling for kept projections of this server. Within the query memory pool it
+/// leaves room for the initial grant of a request, since kept projections hold their
+/// memory until a request replaces or drops them. Zero, when an initial grant takes the
+/// whole pool, keeps none.
+fn keep_limit(st: &crate::state::AppState) -> u64 {
+    let Some(pool) = st.catalog.pool() else {
+        return keep_bytes();
+    };
+    // the pool grants whole granules
+    let granule = sparkles::sparql::pool::GRANULE;
+    let initial = crate::server_memory::initial_grant(st, pool)
+        .div_ceil(granule)
+        .saturating_mul(granule);
+    keep_bytes().min(pool.capacity().saturating_sub(initial))
+}
 /// The media type of the binary points format.
 pub const POINTS_TYPE: &str = "application/x-sparkles-points";
 /// The binary format's magic and version: a reader refuses any other.
@@ -68,8 +84,8 @@ struct Key {
     index: String,
     method: ProjectionMethod,
     /// the key of the view the projection was computed for, or `None` when it covers the
-    /// whole dataset
-    view: Option<String>,
+    /// whole dataset. The projection holds the text and its credit.
+    view: Option<Arc<str>>,
 }
 
 /// A kept projection with the pool grant that pays for it. Readers hold the `Arc`, so the
@@ -143,7 +159,7 @@ fn key_of(
     ds: &crate::state::Dataset,
     index: &str,
     method: ProjectionMethod,
-    view: Option<&str>,
+    view: Option<&Arc<str>>,
 ) -> Key {
     Key {
         // a branch store's own id is its branch's
@@ -152,7 +168,7 @@ fn key_of(
         name: ds.name.clone(),
         index: index.to_string(),
         method,
-        view: view.map(str::to_string),
+        view: view.cloned(),
     }
 }
 
@@ -228,7 +244,8 @@ fn view_error(e: sparkles::Error) -> crate::http::ApiError {
 /// The controls and the memory of a view's projection. Its grant is separate from the
 /// request's, since the kept projection holds the credit after the request ends. The
 /// request's admission grant is trimmed to what it uses first, so that a small pool can
-/// hold both, and the new one then waits in the pool's queue as an admission does.
+/// hold both, and the new one then waits in the pool's queue as an admission does, until
+/// the request's deadline at the latest.
 fn view_preparation(
     st: &crate::state::AppState,
     request: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
@@ -241,8 +258,19 @@ fn view_preparation(
         request.trim_to_used();
     }
     let initial = crate::server_memory::initial_grant(st, pool);
-    let cancel = ctl.cancel.clone();
-    let grant = pool.admit_blocking(initial, st.admission.wait, || cancel.is_cancelled())?;
+    ctl.check()?;
+    let wait = ctl.deadline.map_or(st.admission.wait, |deadline| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        left.min(st.admission.wait)
+    });
+    let grant = match pool.admit_blocking(initial, wait, || ctl.cancel.is_cancelled()) {
+        Ok(grant) => grant,
+        Err(refused) => {
+            // a wait that the deadline ended is a timeout, not a lack of memory
+            ctl.check()?;
+            return Err(refused);
+        }
+    };
     Preparation::with_grant(ctl, u64::MAX, Arc::new(grant))
 }
 
@@ -259,7 +287,7 @@ fn keep(
     let bytes = p.held_bytes();
     // the configuration of the build the projection read, not the status before it
     let fingerprint = print_of(&p.predicate, p.dimension, p.metric);
-    let limit = keep_bytes();
+    let limit = keep_limit(st);
     if bytes > limit {
         return Err(match &key.view {
             None => too_big(bytes, limit),
@@ -285,6 +313,10 @@ fn keep(
         }
         None => reserve(st, bytes, "the projection")?,
     };
+    // an idle grant holds no more than the projection, which is what the limit counts
+    if let Some(grant) = &grant {
+        grant.trim_to_used();
+    }
     let held = Arc::new(Held {
         projection: p,
         fingerprint,
@@ -924,4 +956,72 @@ fn points_binary(
         }
     }
     ([(header::CONTENT_TYPE, POINTS_TYPE)], out).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn state(dir: &std::path::Path, pool: u64) -> crate::state::AppState {
+        crate::state::AppState::with_memory(
+            dir,
+            Default::default(),
+            Duration::from_secs(30),
+            Some(pool),
+        )
+        .unwrap()
+    }
+
+    /// The wait for a view's own grant ends with the request's deadline as a timeout, and
+    /// with the admission wait as a refusal for memory.
+    #[test]
+    fn a_view_waits_for_its_grant_no_longer_than_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(dir.path(), 8 << 20);
+        st.admission.wait = Duration::from_secs(60);
+        let pool = st.catalog.pool().unwrap().clone();
+        let busy = pool.try_grant(8 << 20).unwrap();
+        let started = Instant::now();
+        let ctl = sparkles::task::Control {
+            deadline: Some(started + Duration::from_millis(50)),
+            ..Default::default()
+        };
+        let late = view_preparation(&st, None, ctl).err().unwrap();
+        assert!(matches!(late, sparkles::Error::Timeout), "{late:?}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            view_error(late).into_response().status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+
+        st.admission.wait = Duration::ZERO;
+        let ctl = sparkles::task::Control {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let refused = view_preparation(&st, None, ctl).err().unwrap();
+        assert_eq!(
+            view_error(refused).into_response().status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert_eq!(pool.stats().waiting, 0);
+        drop(busy);
+        assert_eq!(pool.granted(), 0);
+    }
+
+    /// Kept projections leave the pool room for the initial grant of a request.
+    #[test]
+    fn kept_projections_leave_room_for_an_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        for (pool, limit) in [(8u64 << 20, 0), (16 << 20, 0), (20 << 20, 4 << 20)] {
+            assert_eq!(
+                keep_limit(&state(&dir.path().join(pool.to_string()), pool)),
+                limit
+            );
+        }
+        let mut st = state(&dir.path().join("small"), 8 << 20);
+        st.limits.query_memory_bytes = Some(1 << 20);
+        assert_eq!(keep_limit(&st), 4 << 20);
+    }
 }

@@ -25,7 +25,7 @@
 
 use super::index::Segment;
 use super::{Metric, from_key};
-use crate::access::preparation::Map;
+use crate::access::preparation::{CONTEXT_BYTES, Map};
 use crate::access::triples::controlled::{bound_read_identity, read_identity};
 use crate::access::{GraphAccess, Preparation, PreparedView, Reservation};
 use crate::error::{Error, Result};
@@ -120,8 +120,8 @@ pub struct Readable {
 struct View {
     /// the readable graph ids, the default graph's among them, or `None` for every graph
     graphs: Option<FxHashMap<u64, ()>>,
-    /// the key of the view (see [`view_key`])
-    key: String,
+    /// the key of the view (see [`view_key`]), whose text a cache can share
+    key: Arc<str>,
     /// the bound policy and the mask, which own their credit
     prepared: PreparedView,
     /// the credit of `graphs` and `key`
@@ -142,7 +142,11 @@ impl Readable {
         let prepared = access.masked_controlled_read_only(head, preparation)?;
         let bound = prepared.access();
         let (key, key_held) = read_identity(bound, head, preparation)?;
-        held.merge(key_held);
+        // the counters of the shared text, and its padding
+        held.merge(preparation.reserve(key.len() as u64 + 32)?);
+        let shared: Arc<str> = key.as_str().into();
+        drop(key);
+        drop(key_held);
         let snap = prepared.snapshot_arc();
         let graphs = if bound.reads_all() {
             None
@@ -168,7 +172,7 @@ impl Readable {
         };
         let view = View {
             graphs,
-            key,
+            key: shared,
             prepared,
             held,
         };
@@ -194,11 +198,12 @@ impl Readable {
         self.view.is_some()
     }
 
-    /// The bytes held for the view: its policy, its mask, its graph set and its key.
+    /// The bytes held for the view: its policy, its mask, its graph set, its key and the
+    /// preparation that its credit keeps.
     fn held_bytes(&self) -> u64 {
-        self.view
-            .as_ref()
-            .map_or(0, |view| view.prepared.held_bytes() + view.held.bytes())
+        self.view.as_ref().map_or(0, |view| {
+            CONTEXT_BYTES + view.prepared.held_bytes() + view.held.bytes()
+        })
     }
 
     /// Keep `points`, the credit of the projection's own bytes, as long as the projection.
@@ -366,8 +371,10 @@ impl Projection {
 
     /// The key of the view it was computed for (see [`view_key`]), or `None` when it
     /// covers the whole dataset.
-    pub fn view(&self) -> Option<&str> {
-        self.readable.view.as_ref().map(|view| view.key.as_str())
+    /// A cache that keys by it shares the text, whose bytes
+    /// [`held_bytes`](Self::held_bytes) counts.
+    pub fn view(&self) -> Option<&Arc<str>> {
+        self.readable.view.as_ref().map(|view| &view.key)
     }
 
     /// The point of `subject`, if it has one.
@@ -1224,12 +1231,11 @@ mod tests {
 
         // the same pool holds the projection of a view of one graph
         let preparation = prepare();
-        let context = preparation.used();
         let access = reads("urn:ga");
         let projection = of_view(&store, &access, &preparation).unwrap();
         assert_eq!(projection.vectors, 2);
         assert!(projection.held_bytes() > projection.bytes());
-        assert_eq!(preparation.used(), context + projection.held_bytes());
+        assert_eq!(preparation.used(), projection.held_bytes());
         // the credit outlives the preparation, and every clone shares it
         drop(preparation);
         let clone = projection.clone();
@@ -1256,7 +1262,7 @@ mod tests {
         let projection = of_view(&store, &access, &preparation).unwrap();
         let head = store.snapshot();
         let (key, _held) = view_key(&access, &head, &preparation).unwrap();
-        assert_eq!(projection.view(), Some(key.as_str()));
+        assert_eq!(projection.view().map(|key| &**key), Some(key.as_str()));
         let (other, _held) = view_key(&reads("urn:gb"), &head, &preparation).unwrap();
         assert_ne!(key, other);
     }

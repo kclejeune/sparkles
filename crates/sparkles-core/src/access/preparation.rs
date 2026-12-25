@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-const CONTEXT_BYTES: u64 = 256;
+pub(crate) const CONTEXT_BYTES: u64 = 256;
 // Conservative backing for the sealed parent, two boxed callbacks and retained
 // shallow preparation handles. Admit before constructing those allocations.
 const PARENT_BYTES: u64 = 512;
