@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena
 
+import io.github.kclejeune.sparkles.jena.engine.DescribeSparkles
 import org.apache.jena.atlas.iterator.Iter
 import org.apache.jena.datatypes.xsd.XSDDatatype
 import org.apache.jena.graph.Node
@@ -13,12 +14,16 @@ import org.apache.jena.query.QueryExecution
 import org.apache.jena.query.QueryParseException
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.query.TxnType
+import org.apache.jena.rdf.model.Model
 import org.apache.jena.rdf.model.ModelFactory
+import org.apache.jena.rdf.model.Resource
 import org.apache.jena.riot.Lang
 import org.apache.jena.riot.RDFDataMgr
 import org.apache.jena.sparql.JenaTransactionException
 import org.apache.jena.sparql.core.Quad
 import org.apache.jena.sparql.core.Transactional.Promote
+import org.apache.jena.sparql.core.describe.DescribeHandler
+import org.apache.jena.sparql.core.describe.DescribeHandlerRegistry
 import org.apache.jena.sparql.exec.QueryExec
 import org.apache.jena.sparql.exec.UpdateExec
 import org.apache.jena.sparql.expr.NodeValue
@@ -165,6 +170,36 @@ class AcceptanceTest {
                 val g = QueryExec.dataset(d).query("DESCRIBE <http://example/b>").describe()
                 assertEquals(1, g.size())
             }
+        }
+    }
+
+    /** An application's handler runs on a Sparkles dataset whether it was registered before or after Sparkles. */
+    @Test
+    fun a5_application_describe_handlers() {
+        class Marks(private val predicate: String) : DescribeHandler {
+            private var model: Model? = null
+            override fun start(accumulateResultModel: Model, qContext: Context) { model = accumulateResultModel }
+            override fun describe(resource: Resource) {
+                model!!.add(resource, model!!.createProperty(predicate), "marked")
+            }
+            override fun finish() {}
+        }
+        val registry = DescribeHandlerRegistry.get()
+        val saved = registry.handlers().asSequence().toList()
+        try {
+            registry.add { Marks("http://example/before") }
+            DescribeSparkles.register()
+            registry.add { Marks("http://example/after") }
+            val dsg = memory()
+            dsg.load(ByteArrayInputStream("<http://example/b> <http://example/q> 1 .".toByteArray()), Lang.TTL)
+            Txn.executeRead(dsg) {
+                val g = QueryExec.dataset(dsg).query("DESCRIBE <http://example/b>").describe()
+                val predicates = g.find().asSequence().map { it.predicate.uri.substringAfterLast('/') }.toSet()
+                assertEquals(setOf("q", "before", "after"), predicates)
+            }
+        } finally {
+            registry.clear()
+            saved.forEach { registry.add(it) }
         }
     }
 

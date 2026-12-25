@@ -13,13 +13,18 @@ import org.apache.jena.rdf.model.Model
 import org.apache.jena.rdf.model.Resource
 import org.apache.jena.sparql.ARQConstants
 import org.apache.jena.sparql.core.Var
+import org.apache.jena.sparql.core.describe.DescribeBNodeClosure
 import org.apache.jena.sparql.core.describe.DescribeHandler
 import org.apache.jena.sparql.core.describe.DescribeHandlerRegistry
 import org.apache.jena.sparql.engine.binding.BindingBuilder
 import org.apache.jena.sparql.util.Context
 import org.apache.jena.sparql.util.Symbol
 
-/** Keeps the existing Jena handlers for other datasets and batches Sparkles descriptions. */
+/**
+ * Batches Sparkles descriptions and keeps the handlers that Jena's registry already held.
+ * Other datasets use all of them. A Sparkles dataset replaces Jena's default handler, which
+ * its own description covers, and runs an application's handlers beside that description.
+ */
 internal object DescribeSparkles {
     private val selection = Symbol.create("urn:x-sparkles:describe-dataset")
     private data class Selection(val defaultGraphs: List<String>, val namedGraphs: List<String>)
@@ -51,18 +56,17 @@ internal object DescribeSparkles {
                     this.model = model
                     this.context = context
                     dataset = context.get<Any>(ARQConstants.sysCurrentDataset) as? DatasetGraphSparkles
-                    if (dataset == null) {
-                        delegates = originals.map { it.create() }
-                        delegates.forEach { it.start(model, context) }
-                    }
+                    delegates = originals.map { it.create() }
+                        .filter { dataset == null || it !is DescribeBNodeClosure }
+                    delegates.forEach { it.start(model, context) }
                 }
                 override fun describe(resource: Resource) {
-                    if (dataset == null) delegates.forEach { it.describe(resource) }
-                    else resources.add(resource.asNode())
+                    delegates.forEach { it.describe(resource) }
+                    if (dataset != null) resources.add(resource.asNode())
                 }
                 override fun finish() {
-                    val ds = dataset
-                    if (ds == null) { delegates.forEach { it.finish() }; return }
+                    delegates.forEach { it.finish() }
+                    val ds = dataset ?: return
                     if (resources.isEmpty()) return
                     val ctx = context!!
                     val at = ctx.get<Any>(Sparkles.RESOLVED_AT) ?: ctx.get<Any>(Sparkles.AT)
