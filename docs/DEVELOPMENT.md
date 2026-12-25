@@ -1402,7 +1402,7 @@ manual **compatibility-features** input.
 | Doctests | The workspace's doctests, which nextest does not run. They build in parallel with the test archive, so the test jobs do not wait for them. |
 | Test | Each part has its own shards, which start as soon as that part's archive is ready and split its tests by count. The `timing` job runs the `timing` group of `.config/nextest.toml`, which needs a machine to itself. |
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
-| CI result | Fails the run when a job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. |
+| CI result | Fails the run when an ordinary job that had to run was skipped, failed or was cancelled, since GitHub counts a skipped job as a success. When a change cannot affect the Rust jobs, it expects them to be skipped. The jobs that only a manual run can add, which are Features and the other platforms, report their own results. |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, compiling and testing the split server crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-server` and, when MCP features are selected, `sparkles-mcp` and `sparkles-assist`) with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
 The unit tests of `sparkles-core` and of `sparkles-owl` each compile as one crate for minutes
@@ -1441,8 +1441,10 @@ vendors and Oxigraph's JSON-LD documents with `scripts/fetch-test-suites.sh`, so
 conformance tests run in CI as they do on a machine with the sibling checkouts. Raising
 the pinned commits in that script may need updates to the known-failure lists.
 
-A change only to the UI, the JavaScript packages, the README or the specs runs the checks
-job alone, which a first job decides with `dorny/paths-filter`. Changes only to the
+A change only to the UI, the JavaScript packages, the README or the specs skips the Rust
+jobs. The Changes job decides this with `dorny/paths-filter`, and Checks and CI result still
+run. A manual run and a push that compares with an accepted base, described below, run every
+ordinary job whatever changed. Changes only to the
 benchmark records, the images, the Kotlin sources or the binding workflows do not start
 `ci.yml`. On `main` a running CI check finishes and a newer push replaces the one queued
 behind it, while the binding workflows keep both running and queued checks. The run of that
