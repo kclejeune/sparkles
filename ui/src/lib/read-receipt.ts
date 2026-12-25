@@ -189,11 +189,24 @@ export function answeredState(
   return 'ready';
 }
 
-/** The outcome of a read that the server answered with `value` as its receipt. */
+/** What the answer says of itself outside its receipt. */
+export type AnswerIdentity = {
+  /** The commit in the answer's metadata, when it has one. */
+  commit?: number | null;
+  /** The answer's headers and metadata contradict each other or the request. */
+  conflict?: boolean;
+};
+
+/**
+ * The outcome of a read that the server answered with `value` as its receipt. A receipt
+ * that names another commit than its `answer` describes another read, whether or not the
+ * scope follows the head.
+ */
 export function answeredRead(
   value: unknown,
   scope: ReadScope,
   head: number | null = null,
+  answer: AnswerIdentity = {},
 ): ReadOutcome {
   let receipt: ReadReceiptV1;
   try {
@@ -208,6 +221,16 @@ export function answeredRead(
     return {
       state: 'unavailable',
       reason: 'The answer came from another dataset, branch or commit.',
+    };
+  if (answer.commit != null && answer.commit !== receipt.commit)
+    return {
+      state: 'unavailable',
+      reason: `The receipt names commit ${fmtInt(receipt.commit)}, but the answer was read at commit ${fmtInt(answer.commit)}.`,
+    };
+  if (answer.conflict)
+    return {
+      state: 'unavailable',
+      reason: 'The server sent conflicting information about what it read.',
     };
   return { state: answeredState(receipt, scope, head), receipt };
 }

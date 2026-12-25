@@ -7,6 +7,7 @@
     receiptFacts,
     receiptFileName,
     stateReason,
+    type AnswerIdentity,
     type ReadScope,
   } from '$lib/read-receipt';
   import { toasts } from '$lib/app.svelte';
@@ -17,6 +18,7 @@
     value,
     scope,
     head = null,
+    answer = {},
     open = $bindable(false),
   }: {
     /** The receipt as the server sent it. */
@@ -25,10 +27,12 @@
     scope: ReadScope;
     /** The branch's newest known commit. */
     head?: number | null;
+    /** What the answer says of itself outside the receipt, which has to agree with it. */
+    answer?: AnswerIdentity;
     open?: boolean;
   } = $props();
 
-  const read = $derived(answeredRead(value, scope, head));
+  const read = $derived(answeredRead(value, scope, head, answer));
   const receipt = $derived('receipt' in read ? read.receipt : null);
   const label = $derived(READ_STATE_LABELS[read.state]);
   const reason = $derived('receipt' in read ? stateReason(read.state, read.receipt) : read.reason);

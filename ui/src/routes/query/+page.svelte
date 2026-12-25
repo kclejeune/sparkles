@@ -194,6 +194,8 @@
     result?: api.SparklesResult;
     replay?: api.QueryReplay;
     identityConflict?: boolean;
+    /** The conflict is in the shown answer, and not only in the one it is compared with. */
+    answerConflict?: boolean;
     execution?: api.QueryOptions['execution'];
     progress?: Progress;
     storedName?: string;
@@ -2347,6 +2349,7 @@
           result,
           replay,
           identityConflict,
+          answerConflict: current.identityConflict,
           execution,
           storedName: stored?.name,
           ...(base && base.queryType === result.queryType
@@ -4686,6 +4689,7 @@
                 outcome.branch ? { branchId: meta.datasetId } : { datasetId: meta.datasetId },
               )}
               head={outcome.branch ? null : (receiptHead ?? null)}
+              answer={{ commit: meta.commit, conflict: outcome.answerConflict }}
             />
           {/if}
           {#if outcome.result?.at?.historical && outcome.view !== 'explain'}

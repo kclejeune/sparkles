@@ -97,6 +97,32 @@ describe('answeredRead', () => {
     expect(state(receipt({ branch: 'dev' }), 'uni@dev')).toBe('ready');
   });
 
+  it('refuses a receipt of another commit than the answer names', () => {
+    const answered = (commit?: number | null, head: number | null = null) =>
+      answeredRead(receipt(), readScope('uni'), head, { commit });
+    expect(answered(42).state).toBe('ready');
+    // an answer without a commit contradicts nothing
+    expect(answered().state).toBe('ready');
+    expect(answered(null).state).toBe('ready');
+    // the commit is checked apart from the head, which only makes an answer stale
+    expect(answered(42, 43).state).toBe('stale');
+    for (const head of [null, 42, 43])
+      expect(answered(43, head)).toEqual({
+        state: 'unavailable',
+        reason: 'The receipt names commit 42, but the answer was read at commit 43.',
+      });
+  });
+
+  it('refuses the receipt of an answer whose identity conflicts', () => {
+    const answered = (conflict?: boolean) =>
+      answeredRead(receipt(), readScope('uni'), null, { commit: 42, conflict });
+    expect(answered(false).state).toBe('ready');
+    expect(answered(true)).toEqual({
+      state: 'unavailable',
+      reason: 'The server sent conflicting information about what it read.',
+    });
+  });
+
   it.each(['datasetId', 'branchId'] as const)('refuses a contradictory %s', (key) => {
     const [a, b] = ['3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa', '8a0f2d14-51c6-4c0b-8f0e-2f6f0f9b7c31'];
     const scope = readScope('uni', null, { [key]: a });

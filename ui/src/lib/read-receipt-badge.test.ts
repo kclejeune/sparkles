@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import ReadReceiptBadge from './components/ReadReceiptBadge.svelte';
-import { readScope } from './read-receipt';
+import { readScope, type AnswerIdentity } from './read-receipt';
 
 const receipt = {
   version: 1,
@@ -13,8 +13,10 @@ const receipt = {
   completionStatus: 'complete',
   caps: { rows: 10 },
 };
-const body = (value: unknown, props: { head?: number; open?: boolean } = {}) =>
-  render(ReadReceiptBadge, { props: { value, scope: readScope('uni'), ...props } }).body;
+const body = (
+  value: unknown,
+  props: { head?: number; open?: boolean; answer?: AnswerIdentity } = {},
+) => render(ReadReceiptBadge, { props: { value, scope: readScope('uni'), ...props } }).body;
 
 describe('ReadReceiptBadge', () => {
   it('names the state of the read', () => {
@@ -39,5 +41,9 @@ describe('ReadReceiptBadge', () => {
     expect(later).toContain('version 2');
     expect(later).not.toContain('<dl');
     expect(body({ ...receipt, dataset: 'other' })).toContain('data-state="unavailable"');
+    const mismatched = body(receipt, { open: true, answer: { commit: 43 } });
+    expect(mismatched).toContain('data-state="unavailable"');
+    expect(mismatched).toContain('read at commit 43');
+    expect(mismatched).not.toContain('<dl');
   });
 });
