@@ -672,8 +672,10 @@ The translation follows these rules.
   value per relationship, as §2.4 defines. `?k` holds the reifier and the triple, so
   uniqueness inequalities, written `!sameTerm(?k1, ?k2)`, `DISTINCT`, grouping and
   `count(DISTINCT k)` stay correct when one reifier has several triples. An inequality can
-  compare the reifiers and endpoints directly and leave the terms unbuilt. When the view
-  has no `rdf:reifies` triples,
+  compare the reifiers, endpoints and predicates directly and leave the terms unbuilt. It
+  can omit the predicates only when both types are proven equal, because one reifier can
+  have two triples that differ in the predicate alone. When the view has no `rdf:reifies`
+  triples,
   the compiler leaves both out and binds `?k` to the triple term. When the relationship
   has no variable, no property map and its multiplicity cannot show, as under `DISTINCT`
   or in a pattern predicate, it leaves out the lookup as well.
@@ -1157,6 +1159,9 @@ ex:carol ex:WORKS_FOR ex:acme ~ ex:job2 {| ex:role "Advisor" |} .
   r.role` returns three rows with three different identifiers, and two of them have the role
   `"Engineer"`. `RETURN count(DISTINCT r)` returns 3. Each identifier passed back as
   `WHERE elementId(r) = $id` returns its own row only.
+  `MATCH (a:Person)-[r]->(b:Company)<-[s]-(a) RETURN count(*)` returns 6, the ordered pairs
+  of different relationships among the three. Two of the pairs share the reifier and both
+  endpoints and differ only in the type.
 - **A21. A reifier as a node.** With the data of A20, `MATCH (n {role: 'Engineer'}) RETURN
   elementId(n)` returns `http://example.org/job1`, which equals none of the identifiers of
   A20. `MATCH ()-[r]->() WHERE elementId(r) = $id` with that value returns no rows, and

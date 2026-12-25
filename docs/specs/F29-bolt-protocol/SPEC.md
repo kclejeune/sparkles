@@ -507,6 +507,7 @@ fields for the per-request budget overrides, and the bridge invents none.
 
 Time is wall-clock time from the `RUN` or `BEGIN`, including the client's pauses.
 
+* `tx_timeout` is a number of milliseconds.
 * An auto-commit query has the server's `--timeout`. A `tx_timeout` in the `RUN` replaces it.
 * A transaction has the `tx_timeout` of its `BEGIN` as its deadline, or `--max-timeout`
   without one. Each of its queries also has the `--timeout` deadline, cut short by the
@@ -634,7 +635,8 @@ F01's notifications map to status objects in the same way.
 | `unknown-name` for a label, type or key | `01N50`, `01N51`, `01N52` | `WARNING` |
 | `multi-valued-property`, `path-multiplicity`, `hint-ignored`, `value-as-string` | `03N42` | `INFORMATION` |
 
-The final `SUCCESS` of every result has exactly one outcome status in `statuses`.
+On Bolt 5.6 and later, the final `SUCCESS` of every result has exactly one outcome status in
+`statuses`. Bolt 5.4 has `notifications` instead and reports no outcome status (§2.4).
 
 | Outcome | GQLSTATUS |
 |---|---|
@@ -772,6 +774,8 @@ The examples use the data of [F01 §14](../F01-cypher.md#14-acceptance-examples)
   - The stored integer `9223372036854775808` arrives as a string with `value-as-string`.
   - `Bytes`, the offsets +14:01, -18:00 and +01:00:30, and a duration of one month and -1 day
     each fail with a `TypeError` that names the parameter.
+  - A driver that cannot encode one of these invalid values is replaced for that value by a
+    recorded raw message, sent to the server over a plain Bolt connection.
 - **B6. Streaming.** `PULL {n: 2}` on a four-row result returns two records and
   `has_more: true`. After the first `PULL {n: 1000}` of a ten-million-row scan, server memory
   stays within the cursor's budget while the client waits. `DISCARD {n: -1}` then returns
@@ -802,15 +806,19 @@ The examples use the data of [F01 §14](../F01-cypher.md#14-acceptance-examples)
   extra, missing or reordered summary fails it. `/$/running` does not list the query after the
   last `SUCCESS`, and a new `RUN` on the connection works.
 
-  A client sends five requests while a long aggregation has produced no row:
+  The first case interrupts an aggregation that has produced no row. The client reads the
+  `SUCCESS` of the first `RUN` before it sends the next three requests. It sends the `RESET`
+  only after the test backend has signalled that the first `PULL` is executing. The backend's
+  cursor then blocks until it is cancelled, so the `PULL` cannot finish first:
 
   ```
   C: RUN "MATCH (a)-->(b)-->(c) RETURN count(*) AS n" {} {}
+  S: SUCCESS {"fields": ["n"], ...}
   C: PULL {"n": -1}
   C: RUN "RETURN 1 AS x" {} {}
   C: PULL {"n": -1}
+     (the backend signals that the first PULL is executing)
   C: RESET
-  S: SUCCESS {"fields": ["n"], ...}
   S: IGNORED
   S: IGNORED
   S: IGNORED
