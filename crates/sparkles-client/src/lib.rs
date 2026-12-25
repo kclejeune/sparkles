@@ -64,7 +64,8 @@
 //! of each route and hold a request until the server would admit it, or fail with
 //! [`Error::RateLimited`] when that takes too long. Under the policy a write is repeated
 //! after the refusal of Sparkles' own limiter, which answers before it starts a request.
-//! Any other `429` to a write still needs the diagnostic described above.
+//! Any other `429` to a write, and any to a plain endpoint or [`Client::call_json`], still
+//! needs the diagnostic described above.
 //!
 //! ```no_run
 //! use sparkles_client::{Client, RateLimitPolicy};

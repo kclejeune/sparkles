@@ -4725,6 +4725,9 @@ The API checks protect the current HTTP and CLI contracts alongside the
 earlier development baseline. They also check Rust facade exports, library
 operation mappings and mapped Python, Node and JVM signatures.
 
+`sparkles_client::Error` has the new variant `RateLimited` for a request that was held back
+and not sent. A `match` on it without a wildcard needs a new arm.
+
 The dataset settings routes can return the settings kind `backup`. Clients that match a
 closed set of kinds must accept it.
 

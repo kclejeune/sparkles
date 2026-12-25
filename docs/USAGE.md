@@ -8812,13 +8812,17 @@ a wait, and `no_retry()` still sends a call only once.
 
 With `proactive`, the client also remembers the `RateLimit` and `RateLimit-Policy` fields
 of each method and path, shared by its clones. It holds a request until the server would
-admit it. When that takes longer than the deadline or `max_wait` allows, the call fails
-with `Error::RateLimited` before anything is sent. The server counts every client of a
-principal, so a request can still be refused and is then retried.
+admit it. Past a reset it sends one request per refill interval until an answer reports
+what is left, since the fields do not tell the burst. When that takes longer than the
+deadline or `max_wait` allows, the call fails with `Error::RateLimited` before anything is
+sent. The server counts every client of a principal, so a request can still be refused and
+is then retried.
 
 Under the policy a write is also repeated after a refusal by the server's own limiter,
-which answers before it starts the request. Its JSON body names `limitClass`, `reason` and
-`retryAfterSeconds`. A `429` from a proxy does not permit a second write.
+which answers before it starts the request. The reply has to match that refusal exactly, in
+its members, its limit class and its `Retry-After`. Any other `429`, such as one from a
+proxy, and any `429` from a plain SPARQL endpoint or to `call_json` still needs
+`"writeOutcome": "not-committed"`.
 
 ### Blocking
 

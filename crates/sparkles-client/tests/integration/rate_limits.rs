@@ -81,10 +81,10 @@ fn reactive() -> RateLimitPolicy {
 }
 
 const ONE_SECOND: Fields = &[("retry-after", "1")];
+const NONE: Fields = &[];
 const NOW: Fields = &[("retry-after", "0")];
 const LONG: Fields = &[("retry-after", "30")];
-const LIMITER: &str =
-    r#"{"error":"too many","limitClass":"update","reason":"rate","retryAfterSeconds":0}"#;
+const LIMITER: &str = r#"{"error":"too many update requests: retry in 0 s","limitClass":"update","reason":"rate","retryAfterSeconds":0,"requestId":"r1"}"#;
 
 #[tokio::test]
 async fn a_429_waits_for_retry_after() {
@@ -198,9 +198,33 @@ async fn a_write_is_repeated_only_after_the_limiter_refused_it() {
     assert_eq!(ds.update(update).await.unwrap_err().status(), Some(400));
     assert_eq!(mock.hits(), 2);
 
-    let (base, mock) = start(vec![(429, NOW, r#"{"error":"proxy"}"#), STOP]).await;
-    let ds = client(&base, reactive()).dataset("ds");
-    assert_eq!(ds.update(update).await.unwrap_err().status(), Some(429));
+    const PROXY: &str = r#"{"error":"proxy"}"#;
+    const CLASS: &str =
+        r#"{"error":"slow","limitClass":"proxy","reason":"rate","retryAfterSeconds":0}"#;
+    const NULL: &str = r#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":0,"writeOutcome":null}"#;
+    for (fields, body) in [
+        (NOW, PROXY),
+        (NOW, CLASS),
+        (NOW, NULL),
+        (ONE_SECOND, LIMITER),
+        (NONE, LIMITER),
+    ] {
+        let (base, mock) = start(vec![(429, fields, body), STOP]).await;
+        let ds = client(&base, reactive()).dataset("ds");
+        let error = ds.update(update).await.unwrap_err();
+        assert_eq!(error.status(), Some(429), "{fields:?} {body}");
+        assert_eq!(mock.hits(), 1, "{fields:?} {body}");
+    }
+
+    // a plain endpoint has no Sparkles contract
+    let (base, mock) = start(vec![(429, NOW, LIMITER), STOP]).await;
+    let endpoint = client(&base, reactive())
+        .endpoint(format!("{base}/ds/sparql"))
+        .unwrap()
+        .with_update_url(format!("{base}/ds/update"))
+        .unwrap();
+    let error = endpoint.update(update).await.unwrap_err();
+    assert_eq!(error.status(), Some(429));
     assert_eq!(mock.hits(), 1);
 
     // a client without the policy keeps the strict rule

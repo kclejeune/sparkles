@@ -927,25 +927,33 @@ fn write_refused(bytes: &[u8]) -> bool {
     })
 }
 
-/// Whether a `429` body is the one Sparkles' limiter answers before it starts a request. It
-/// names no write outcome, so only a client with a rate limit policy takes it as leave to
-/// repeat a write.
-fn limiter_refused(bytes: &[u8]) -> bool {
+/// Whether a `429` is exactly the refusal of Sparkles' limiter, which answers before it
+/// starts a request. The body names no write outcome, so any other or missing member, or a
+/// `Retry-After` that disagrees with it, leaves the outcome unproven. Only a client with a
+/// rate limit policy asks, and only for Sparkles operations.
+fn limiter_refused(headers: &HeaderMap, bytes: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Limited<'a> {
+        error: String,
         limit_class: &'a str,
         reason: &'a str,
-        retry_after_seconds: Option<u64>,
-        write_outcome: Option<serde::de::IgnoredAny>,
-        retryable: Option<bool>,
+        retry_after_seconds: u64,
+        /// Added to every error body for a caller who can see it.
+        #[serde(rename = "requestId")]
+        _request_id: Option<serde::de::IgnoredAny>,
     }
+    let mut delays = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let (Some(delay), None) = (delays.next(), delays.next()) else {
+        return false;
+    };
     serde_json::from_slice::<Limited>(bytes).is_ok_and(|limited| {
-        !limited.limit_class.is_empty()
-            && matches!(limited.reason, "rate" | "failures")
-            && limited.retry_after_seconds.is_some()
-            && limited.write_outcome.is_none()
-            && limited.retryable != Some(false)
+        !limited.error.is_empty()
+            && matches!(
+                (limited.reason, limited.limit_class),
+                ("rate", "auth" | "query" | "update" | "admin") | ("failures", "preauth")
+            )
+            && delay.as_bytes() == limited.retry_after_seconds.to_string().as_bytes()
     })
 }
 
@@ -956,6 +964,7 @@ async fn status_error(
     deadline: Option<Duration>,
     limiter: bool,
 ) -> Result<Box<StatusError>> {
+    let limiter = limiter && r.op.is_some();
     const MAX_DIAGNOSTIC: usize = 64 * 1024;
     let status = resp.status();
     let url = resp.url().to_string();
@@ -1017,7 +1026,7 @@ async fn status_error(
             || (!truncated
                 && body.is_object()
                 && json_diagnostic(&headers)
-                && (write_refused(&bytes) || (limiter && limiter_refused(&bytes)))));
+                && (write_refused(&bytes) || (limiter && limiter_refused(&headers, &bytes)))));
     let status = status.as_u16();
     let message = (!r.safe && matches!(status, 301 | 302 | 303 | 307 | 308))
         .then(|| "refusing to redirect a write".to_owned())
@@ -1089,21 +1098,43 @@ async fn an_interrupted_refusal_cannot_authorize_a_write() {
 }
 
 #[test]
-fn only_the_limiter_body_shows_a_write_was_not_started() {
-    assert!(limiter_refused(
-        br#"{"error":"slow","limitClass":"update","reason":"rate","retryAfterSeconds":1}"#
-    ));
+fn only_the_limiter_reply_shows_a_write_was_not_started() {
+    let one = HeaderMap::from_iter([(reqwest::header::RETRY_AFTER, HeaderValue::from_static("1"))]);
+    let body = |class: &str, reason: &str, rest: &str| {
+        format!(
+            r#"{{"error":"slow","limitClass":"{class}","reason":"{reason}","retryAfterSeconds":1{rest}}}"#
+        )
+    };
+    let exact = body("update", "rate", "");
     for body in [
-        r#"{"limitClass":"update","reason":"rate"}"#,
-        r#"{"limitClass":"update","reason":"mint","retryAfterSeconds":1}"#,
-        r#"{"limitClass":"update","reason":"rate","retryAfterSeconds":1,"retryable":false}"#,
-        r#"{"limitClass":"update","reason":"rate","retryAfterSeconds":1,"writeOutcome":"unknown"}"#,
-        r#"{"limitClass":"a","limitClass":"b","reason":"rate","retryAfterSeconds":1}"#,
-        r#"{"error":"slow down"}"#,
-        "",
+        exact.clone(),
+        body("preauth", "failures", ""),
+        body("update", "rate", r#","requestId":"r1""#),
     ] {
-        assert!(!limiter_refused(body.as_bytes()), "{body}");
+        assert!(limiter_refused(&one, body.as_bytes()), "{body}");
     }
+    for body in [
+        body("proxy", "rate", ""),
+        body("preauth", "rate", ""),
+        body("update", "failures", ""),
+        body("update", "mint", ""),
+        body("update", "rate", r#","writeOutcome":null"#),
+        body("update", "rate", r#","writeOutcome":"unknown""#),
+        body("update", "rate", r#","retryable":false"#),
+        body("update", "rate", r#","limitClass":"update""#),
+        exact.replace(r#""error":"slow","#, ""),
+        exact.replace(r#""slow""#, r#""""#),
+        exact.replace(r#","retryAfterSeconds":1"#, ""),
+        exact.replace(":1}", ":2}"),
+        r#"{"error":"slow down"}"#.to_owned(),
+        String::new(),
+    ] {
+        assert!(!limiter_refused(&one, body.as_bytes()), "{body}");
+    }
+    assert!(!limiter_refused(&HeaderMap::new(), exact.as_bytes()));
+    let mut two = one;
+    two.append(reqwest::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    assert!(!limiter_refused(&two, exact.as_bytes()));
 }
 
 /// Base64 for the Basic header, without a dependency.

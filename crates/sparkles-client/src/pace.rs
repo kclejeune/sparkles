@@ -102,31 +102,41 @@ struct Pacer {
     limits: HashMap<LimitKey, Limit>,
 }
 
-/// The requests a limit admits: `tokens` at `from` and one more after each `refill`, until
-/// it is full again.
+/// The most limits remembered for one route. A server applies a few to a request.
+const MAX_PER_ROUTE: usize = 16;
+
+/// The time between requests past a reset when the server gave no quota to compute it from.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The requests a limit admits: `tokens` at `from` and one more after each refill of its
+/// quota, until `reset`. The fields do not tell the burst, so past the reset one request
+/// goes out per refill until an answer reports what is left.
 #[derive(Debug)]
 struct Limit {
     tokens: u64,
     from: Instant,
-    full: Instant,
+    reset: Instant,
     quota: Option<Quota>,
-    /// Requests sent since the server reported these numbers.
+    /// Requests sent since these numbers were set.
     sent: u64,
 }
 
 impl Limit {
-    /// Count from the whole quota once the limit is full again. Without a quota the server
-    /// decides from then on.
+    /// Past the reset, keep what was reported and not sent, or one request to learn the
+    /// new state with. Nothing accumulates while the client is idle.
     fn renew(&mut self, now: Instant) {
-        if now < self.full {
+        if now < self.reset {
             return;
         }
-        if let Some(quota) = &self.quota
-            && let Some(full) = now.checked_add(quota.window)
-        {
-            self.tokens = quota.requests;
+        let interval = self
+            .quota
+            .as_ref()
+            .and_then(Quota::refill)
+            .unwrap_or(PROBE_INTERVAL);
+        if let Some(reset) = now.checked_add(interval) {
+            self.tokens = self.tokens.saturating_sub(self.sent).max(1);
             self.from = now;
-            self.full = full;
+            self.reset = reset;
             self.sent = 0;
         }
     }
@@ -141,7 +151,7 @@ impl Limit {
                 .as_ref()
                 .and_then(Quota::refill)
                 .and_then(|refill| self.from.checked_add(refill.checked_mul(missing)?))
-                .map_or(self.full, |at| at.min(self.full))
+                .map_or(self.reset, |at| at.min(self.reset))
         };
         ready.saturating_duration_since(now)
     }
@@ -182,34 +192,30 @@ impl Pacer {
             policy,
             remaining,
             reset,
-        } in reported
+        } in reported.into_iter().take(MAX_PER_ROUTE)
         {
             let quota = quotas.iter().find(|q| q.policy == policy).cloned();
-            let full = now.checked_add(reset);
+            let reset = now.checked_add(reset);
             let limit = if refused && remaining == 0 {
-                // The server says when one request is admitted again, not when the limit
-                // is full.
+                // The server says when it admits one request again.
                 let Some(from) =
-                    retry::retry_after(headers).map_or(full, |delay| now.checked_add(delay))
+                    retry::retry_after(headers).map_or(reset, |delay| now.checked_add(delay))
                 else {
                     continue;
                 };
                 Limit {
                     tokens: 1,
                     from,
-                    full: quota
-                        .as_ref()
-                        .and_then(|q| from.checked_add(q.window))
-                        .unwrap_or(from),
+                    reset: from,
                     quota,
                     sent: 0,
                 }
             } else {
-                let Some(full) = full else { continue };
+                let Some(reset) = reset else { continue };
                 Limit {
                     tokens: remaining,
                     from: now,
-                    full,
+                    reset,
                     quota,
                     sent: 0,
                 }
@@ -224,13 +230,17 @@ impl Pacer {
             let limit = Limit {
                 tokens: 1,
                 from,
-                full: from,
+                reset: from,
                 quota: None,
                 sent: 0,
             };
             seen.push(((route.origin.clone(), route.target.clone()), limit));
         }
         if seen.is_empty() {
+            // An answer without limits ends the pacing of its route.
+            if !refused {
+                self.routes.remove(route);
+            }
             return;
         }
         if self.limits.len() + seen.len() > MAX_ENTRIES || self.routes.len() >= MAX_ENTRIES {
@@ -375,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_limit_admits_its_quota_again() {
+    fn a_reset_admits_one_request_until_the_server_reports() {
         let mut pacer = Pacer::default();
         let now = Instant::now();
         let spent = headers(&[
@@ -383,13 +393,62 @@ mod tests {
             ("ratelimit-policy", "\"q\";q=2;w=4"),
         ]);
         pacer.observe(&route("/a"), false, &spent, now);
-        let full = now + 4 * SECOND;
-        assert_eq!(pacer.admit(&route("/a"), full), Ok(()));
-        assert_eq!(pacer.admit(&route("/a"), full), Ok(()));
+        let reset = now + 4 * SECOND;
+        assert_eq!(pacer.admit(&route("/a"), reset), Ok(()));
         assert_eq!(
-            pacer.admit(&route("/a"), full),
+            pacer.admit(&route("/a"), reset),
             Err(("q".into(), 2 * SECOND))
         );
+        let fresh = headers(&[
+            ("ratelimit", "\"q\";r=1;t=2"),
+            ("ratelimit-policy", "\"q\";q=2;w=4"),
+        ]);
+        pacer.observe(&route("/a"), false, &fresh, reset);
+        assert_eq!(pacer.admit(&route("/a"), reset), Ok(()));
+    }
+
+    #[test]
+    fn a_burst_below_the_quota_is_not_exceeded() {
+        // `10/min,burst=1`: the quota does not show the burst
+        const POLICY: (&str, &str) = ("ratelimit-policy", "\"q\";q=10;w=60");
+        let now = Instant::now();
+        for (refused, fields) in [
+            (false, headers(&[("ratelimit", "\"q\";r=0;t=6"), POLICY])),
+            (
+                true,
+                headers(&[("retry-after", "6"), ("ratelimit", "\"q\";r=0;t=6"), POLICY]),
+            ),
+        ] {
+            let mut pacer = Pacer::default();
+            pacer.observe(&route("/a"), refused, &fields, now);
+            assert!(pacer.admit(&route("/a"), now + 5 * SECOND).is_err());
+            // one at a time, right after the reset and after a long idle time
+            for idle in [6u32, 600] {
+                let then = now + idle * SECOND;
+                assert_eq!(pacer.admit(&route("/a"), then), Ok(()), "{idle}");
+                for _ in 0..10 {
+                    assert_eq!(
+                        pacer.admit(&route("/a"), then),
+                        Err(("q".into(), 6 * SECOND)),
+                        "{idle}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_without_limits_ends_the_pacing() {
+        let mut pacer = Pacer::default();
+        let now = Instant::now();
+        pacer.observe(&route("/a"), true, &headers(&[("retry-after", "3")]), now);
+        let then = now + 3 * SECOND;
+        assert_eq!(pacer.admit(&route("/a"), then), Ok(()));
+        assert!(pacer.admit(&route("/a"), then).is_err());
+        pacer.observe(&route("/a"), false, &HeaderMap::new(), then);
+        for _ in 0..5 {
+            assert_eq!(pacer.admit(&route("/a"), then), Ok(()));
+        }
     }
 
     #[test]
@@ -402,5 +461,20 @@ mod tests {
         }
         assert!(pacer.routes.len() <= MAX_ENTRIES);
         assert!(pacer.limits.len() <= MAX_ENTRIES);
+
+        // one answer that names more limits than the whole table holds
+        let mut pacer = Pacer::default();
+        let many: Vec<String> = (0..2 * MAX_ENTRIES)
+            .map(|n| format!("\"p{n}\";r=0;t=9"))
+            .collect();
+        let mut fields = HeaderMap::new();
+        fields.insert(
+            "ratelimit",
+            HeaderValue::from_str(&many.join(", ")).unwrap(),
+        );
+        pacer.observe(&route("/a"), false, &fields, now);
+        assert_eq!(pacer.limits.len(), MAX_PER_ROUTE);
+        assert_eq!(pacer.routes[&route("/a")].len(), MAX_PER_ROUTE);
+        assert!(pacer.admit(&route("/a"), now).is_err());
     }
 }
