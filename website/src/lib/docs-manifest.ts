@@ -107,7 +107,7 @@ const LEARN: TopSection = {
   icon: "ph:graduation-cap",
   summary: "Learn RDF, SPARQL and OWL, then find a use case.",
   pages: [
-    page("learn/index", "Learn the Semantic Web", "learn/README.md"),
+    page("learn/index", "Introduction to the Semantic Web", "learn/README.md"),
     page("learn/rdf-graphs", "RDF graphs", "learn/rdf-graphs.md"),
     page("learn/sparql", "SPARQL", "learn/sparql.md"),
     page("learn/ontologies-and-reasoning", "Ontologies and reasoning", "learn/ontologies-and-reasoning.md"),

@@ -1,18 +1,39 @@
 ---
-description: RDF 1.2 graphs, SPARQL queries, OWL 2 reasoning, and SHACL validation taught through a local Sparkles workflow and five worked use cases.
+description: Introduction to knowledge graphs, global identifiers, RDF, SPARQL, OWL reasoning, and shape validation for readers with a math or computer science background.
 ---
 
-# The Semantic Web with Sparkles
+# Introduction to the Semantic Web
 
-A semantic graph stores entities and labeled relationships as atomic triples using global
-identifiers (IRIs). Independent feeds merge without foreign-key reconciliation, shared
-vocabularies store meaning beside the data, and logical rules turn domain policy into
-checked deductions and structural validation.
+A knowledge graph represents a domain as a set of directed, typed edges between entities
+and literal values. Unlike a relational database with fixed tables or a vector index over
+opaque text chunks, every node and edge type in a Semantic Web graph carries a global
+identifier, and the domain's rules sit beside the data in the same graph format.
 
-## Semantic Web stack
+## Knowledge graphs and global identity
 
-RDF, SPARQL, RDFS, OWL, and SHACL are W3C Recommendations, and ShEx is a W3C Community
-Group specification.
+Formally, a Semantic Web graph is a set of triples `(subject, predicate, object)`.
+Subjects and predicates are global identifiers called IRIs (Internationalized Resource
+Identifiers), while objects are IRIs, unnamed nodes, or typed literals such as strings,
+numbers, and dates.
+
+Representing data as IRI-labeled triples changes how datasets merge, evolve, and answer
+queries:
+
+- **Schema-free merging:** independent datasets that name the same entity with the same
+  IRI merge by set union, without reconciling local auto-increment keys or maintaining
+  join tables.
+- **Explicit typed relationships:** predicates are first-class identifiers with their own
+  types and hierarchies. Variable-depth paths and transitive chains compose directly in
+  queries without hand-written recursive joins or denormalized caches.
+- **Exact identity beside unstructured text:** vector indexes rank similar passages by
+  embedding distance, whereas a typed graph preserves exact entity identity, provenance,
+  and logical constraints that a query engine evaluates deterministically.
+
+## The Semantic Web stack
+
+The W3C Semantic Web specifications layer four capabilities over this single graph model:
+RDF for data representation, SPARQL for querying and updates, RDFS and OWL for formal
+vocabularies and reasoning, and SHACL or ShEx for structural validation.
 
 ```mermaid
 flowchart TD
@@ -26,55 +47,30 @@ flowchart TD
     derived --> shapes
 ```
 
-- **RDF:** stores statements as directed edges with global identifiers, named graphs, and
-  RDF 1.2 statement annotations for provenance.
-- **SPARQL:** matches graph patterns, follows variable-depth property paths, updates
-  atomically, and reads historical commits in Sparkles.
-- **RDFS and OWL:** store domain rules as triples beside the data so Sparkles derives
-  implied facts deterministically, prints step-by-step proofs, and exits non-zero when
-  `--check` finds a contradiction.
-- **SHACL and ShEx:** check closed-world structural contracts, report failing nodes and
-  paths, and block invalid writes when configured as a write guard.
+- **RDF graphs:** encode statements as directed triples with global IRIs, partition
+  sources into named graphs, and attach provenance or edge metadata directly to statements
+  with RDF 1.2 triple terms and reifiers.
+- **SPARQL:** matches graph patterns with logical variables, traverses variable-depth
+  property paths, computes aggregates, constructs new graphs, and applies atomic updates.
+- **RDFS and OWL:** store class hierarchies, property chains, equivalences, and
+  disjointness axioms as triples beside the asserted data. Under open-world semantics, a
+  deterministic reasoner computes entailed facts with inspectable derivations and flags
+  logical contradictions.
+- **SHACL and ShEx:** apply closed-world structural contracts over a graph, verifying that
+  concrete records carry required properties, datatypes, and cardinalities.
 
-## Lessons
+## Chapter map
 
-All three lessons run locally against the `sparkles` binary with no server or language
-model. Together they build one operations graph (`ops-memory`) where a service catalog, a
-telemetry alias, and OWL policy rules reveal a hidden personally identifiable information
-(PII) dependency and flag a conflicting auto-deploy claim. See
-[source build](../get-started/install.md#source-build) to install the CLI.
+The lessons below develop each layer from first principles on a shared operations graph,
+and the use cases apply the same stack across five engineering domains:
 
-1. **[RDF graphs](rdf-graphs.md):** triples, global IRIs, Turtle prefixes, RDF 1.2 term
-   kinds, statement annotations, named graphs, common predicates, and the vocabulary stack.
-2. **[SPARQL](sparql.md):** triple patterns, filters, optional edges, unions, property
-   paths, named graphs, aggregates, `CONSTRUCT`, `DESCRIBE`, atomic updates, snapshots, and
-   search extensions.
-3. **[Ontologies and reasoning](ontologies-and-reasoning.md):** OWL policy axioms,
-   materialization, proof trees, contradiction checks, SHACL validation, and reasoning
-   profiles (RDFS, OWL 2 RL/EL/QL/DL, and DL-safe SWRL).
-
-## Worked use cases
-
-Each [use case](../use-cases/README.md) pairs an architecture diagram with runnable
-commands:
-
-- **[Cited agent memory](../use-cases/agent-memory.md):** per-source named graphs, PROV-O
-  reifiers, and claim supersession.
-- **[Document QA with GraphRAG](../use-cases/document-qa-graphrag.md):** span-cited claims,
-  community summaries, and graph-level grants.
-- **[Software operations](../use-cases/software-operations.md):** transitive dependency
-  triage, branch patches, and pre-patch snapshots.
-- **[Biomedical ontology curation](../use-cases/biomedical-ontology.md):** OWL 2
-  classification, DL Query, unsatisfiability proofs, and SHACL release gates.
-- **[Geospatial networks](../use-cases/geospatial-network.md):** Hilbert R-tree spatial
-  lookups combined with weighted shortest-path search.
-
-## Next steps
-
-- **[First dataset over HTTP](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui):**
-  run a local server and load graphs over the Graph Store Protocol.
-- **[Web UI tour](../visualization/ui-tour.md):** inspect the query editor, graph explorer,
-  and ontology workbench.
-- **[Core concepts](../CONCEPTS.md):** datasets, commits, branches, and on-disk indexes.
-- **[AI and agents](../ai/README.md#mcp-server):** scoped MCP tools, cited agent memory,
-  and grounded question answering.
+- **[RDF graphs](rdf-graphs.md):** triples, global IRIs, Turtle shorthand, typed literals,
+  RDF 1.2 statement annotations, named graphs, and standard vocabularies.
+- **[SPARQL](sparql.md):** triple patterns, joins, filters, optional edges, property
+  paths, named graphs, aggregates, graph construction, and atomic updates.
+- **[Ontologies and reasoning](ontologies-and-reasoning.md):** vocabularies and OWL
+  axioms, deterministic inference, proof trees, contradiction detection, open-world
+  reasoning versus closed-world SHACL validation, and reasoning profiles.
+- **[Use cases](../use-cases/README.md):** applied graph models for agent memory,
+  document QA with GraphRAG, software operations, biomedical ontologies, and geospatial
+  networks.
