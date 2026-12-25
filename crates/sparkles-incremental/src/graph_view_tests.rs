@@ -605,50 +605,125 @@ fn a_cancellation_during_the_write_publishes_nothing() {
 }
 
 /// A cancellation that arrives after the commit, before the view shows it, waits for the
-/// round and leaves the built view running.
+/// round and leaves the built view running, also when the mode changes in between.
 #[test]
 fn a_cancellation_after_the_commit_keeps_the_view() {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
-    let dir = tempfile::tempdir().unwrap();
-    let s = open(dir.path());
-    upd(&s, THREE);
-    let rt = runtime(&s, dir.path());
-    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
-    let seen = Arc::new(Mutex::new(None));
-    let (slot, target) = (seen.clone(), rt.clone());
-    s.set_failpoint(
-        "view-graph-committed",
-        Some(Arc::new(move |_| {
-            let (done, answer) = mpsc::channel();
-            let target = target.clone();
-            std::thread::spawn(move || {
-                let _ = done.send(target.cancel_build("pairs", None).unwrap());
-            });
-            let early = answer.recv_timeout(Duration::from_millis(200)).ok();
-            *slot.lock().unwrap() = Some((early, answer));
-        })),
-    );
-    rt.round(&s);
-    s.set_failpoint("view-graph-committed", None);
-    let (early, answer) = seen.lock().unwrap().take().expect("the round committed");
-    assert_eq!(early, None, "the cancellation waits for the round");
-    assert!(!answer.recv_timeout(Duration::from_secs(30)).unwrap());
-    // the view does not count its own commit until the next round
-    let head = s.head_commit().seq;
-    let info = rt.get(&s, "pairs").unwrap();
-    assert!(
-        matches!(info.state, ViewState::Behind { commits: 1 }),
-        "{:?}",
-        info.state
-    );
-    assert_eq!(info.output_commit, Some(head));
-    rt.round(&s);
-    assert_eq!(s.head_commit().seq, head);
-    let info = rt.get(&s, "pairs").unwrap();
-    assert!(matches!(info.state, ViewState::Current), "{:?}", info.state);
-    assert_eq!(triples(&s, OUT).len(), 3);
-    rt.close(&s);
+    for (mode, named) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("mode change {mode}, cancelled by name {named}");
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        let build = rt
+            .put_build(&s, "pairs", ViewDef::graph(PAIRS), |_| Ok(()))
+            .unwrap()
+            .1;
+        let seen = Arc::new(Mutex::new(None));
+        let (slot, target, token) = (seen.clone(), rt.clone(), build.clone());
+        s.set_failpoint(
+            "view-graph-committed",
+            Some(Arc::new(move |_| {
+                if mode {
+                    target.mode_changed();
+                }
+                let (done, answer) = mpsc::channel();
+                let (target, token) = (target.clone(), token.clone());
+                std::thread::spawn(move || {
+                    let build = (!named).then_some(&token);
+                    let _ = done.send(target.cancel_build("pairs", build).unwrap());
+                });
+                let early = answer.recv_timeout(Duration::from_millis(200)).ok();
+                *slot.lock().unwrap() = Some((early, answer));
+            })),
+        );
+        rt.round(&s);
+        s.set_failpoint("view-graph-committed", None);
+        let (early, answer) = seen.lock().unwrap().take().expect("the round committed");
+        assert_eq!(early, None, "{what}: the cancellation waits for the round");
+        assert!(
+            !answer.recv_timeout(Duration::from_secs(30)).unwrap(),
+            "{what}"
+        );
+        let head = s.head_commit().seq;
+        let end = rt
+            .wait_build("pairs", &build, Duration::from_secs(5), &|| Ok(()))
+            .unwrap();
+        assert_eq!(end.state, ViewState::Current, "{what}");
+        assert_eq!(end.output_commit, Some(head), "{what}");
+        let info = rt.get(&s, "pairs").unwrap();
+        assert_eq!(info.output_commit, Some(head), "{what}");
+        if !mode {
+            // the view does not count its own commit until the next round
+            assert_eq!(info.state, ViewState::Behind { commits: 1 });
+        }
+        rt.round(&s);
+        assert_eq!(s.head_commit().seq, head, "{what}");
+        let info = rt.get(&s, "pairs").unwrap();
+        assert_eq!(info.state, ViewState::Current, "{what}");
+        assert_eq!(triples(&s, OUT).len(), 3, "{what}");
+        rt.close(&s);
+    }
+}
+
+/// A rebuild that arrives after the commit, before the view shows it, waits for the round,
+/// so the committed evaluation keeps its result and the view its output commit.
+#[test]
+fn a_rebuild_after_the_commit_keeps_the_former_result() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    for mode in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        let first = rt
+            .put_build(&s, "pairs", ViewDef::graph(PAIRS), |_| Ok(()))
+            .unwrap()
+            .1;
+        let seen = Arc::new(Mutex::new(None));
+        let (slot, target) = (seen.clone(), rt.clone());
+        s.set_failpoint(
+            "view-graph-committed",
+            Some(Arc::new(move |_| {
+                if mode {
+                    target.mode_changed();
+                }
+                let (done, answer) = mpsc::channel();
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let _ = done.send(target.rebuild_build("pairs", |_| Ok(())).unwrap());
+                });
+                let early = answer.recv_timeout(Duration::from_millis(200)).is_ok();
+                *slot.lock().unwrap() = Some((early, answer));
+            })),
+        );
+        rt.round(&s);
+        s.set_failpoint("view-graph-committed", None);
+        let (early, answer) = seen.lock().unwrap().take().expect("the round committed");
+        assert!(!early, "the rebuild waits for the round");
+        let second = answer.recv_timeout(Duration::from_secs(30)).unwrap();
+        let head = s.head_commit().seq;
+        let end = |build| {
+            rt.wait_build("pairs", build, Duration::from_secs(5), &|| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(end(&first).state, ViewState::Current);
+        assert_eq!(end(&first).output_commit, Some(head));
+        let info = rt.get(&s, "pairs").unwrap();
+        assert_eq!(info.state, ViewState::Building);
+        assert_eq!(info.output_commit, Some(head));
+        rt.round(&s);
+        assert_eq!(end(&second).state, ViewState::Current);
+        assert_eq!(
+            s.head_commit().seq,
+            head,
+            "the graph holds the result already"
+        );
+        assert_eq!(triples(&s, OUT).len(), 3);
+        rt.close(&s);
+    }
 }
 
 /// A replacement keeps the former graph reserved until the new definition is durable. A

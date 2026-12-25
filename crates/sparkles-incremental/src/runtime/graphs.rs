@@ -171,6 +171,8 @@ impl Change {
 struct Pending {
     name: String,
     revision: Arc<()>,
+    /// the evaluation whose result this is
+    build: ViewBuild,
     graph: String,
     declassified: bool,
     cell: Arc<Cell>,
@@ -428,7 +430,7 @@ impl Runtime {
                 let e = reg.view(name)?;
                 // a build that ended goes on no more, also while the view is evaluated
                 // again under another mode
-                let asked = build.is_none_or(|b| b.is(&e.build) && b.ended().is_none());
+                let asked = e.build.ended().is_none() && build.is_none_or(|b| b.is(&e.build));
                 (self.info(name, e, 0, &reg), asked)
             };
             let building = info.state == ViewState::Building && asked;
@@ -489,7 +491,7 @@ impl Runtime {
                     if seq.is_some() {
                         store.failpoint("view-graph-committed");
                     }
-                    self.record_outputs(pending, seq);
+                    self.record_outputs(pending, seq, committing.is_some());
                     // a cancellation that waited now finds the views built
                     drop(committing);
                     return seq.is_some();
@@ -576,6 +578,7 @@ impl Runtime {
         struct Candidate {
             name: String,
             revision: Arc<()>,
+            build: ViewBuild,
             graph: String,
             declassified: bool,
             cell: Arc<Cell>,
@@ -603,6 +606,7 @@ impl Runtime {
                     Some(Candidate {
                         name: name.clone(),
                         revision: e.revision.clone(),
+                        build: e.build.clone(),
                         graph,
                         declassified: e.def.declassifies(),
                         cell,
@@ -665,6 +669,7 @@ impl Runtime {
                 Ok(change) => out.push(Pending {
                     name: c.name,
                     revision: c.revision,
+                    build: c.build,
                     graph: c.graph,
                     declassified: c.declassified,
                     cell: c.cell,
@@ -800,10 +805,15 @@ impl Runtime {
         }
     }
 
-    /// Remember what each graph holds now.
-    fn record_outputs(&self, pending: Vec<Pending>, seq: Option<u64>) {
+    /// Remember what each graph holds now, and that the evaluations that wrote them have
+    /// ended. With `committed`, cancellations and rebuilds have waited since before the
+    /// commit, so a changed graph is its build's result whatever happened to the view.
+    fn record_outputs(&self, pending: Vec<Pending>, seq: Option<u64>, committed: bool) {
         let mut reg = self.reg.lock();
         for p in &pending {
+            if committed && p.change.is_some() {
+                self.end_written(&reg, p, seq);
+            }
             let Some(e) = reg
                 .views
                 .get_mut(&p.name)
@@ -827,11 +837,29 @@ impl Runtime {
             if p.changed && seq.is_some() {
                 e.output.commit = seq;
             }
+            self.end_written(&reg, p, seq);
         }
-        self.settle_builds(&reg);
         drop(reg);
         // the leases return their credit after the registry is unlocked
         drop(pending);
+    }
+
+    /// Record that the build of `p` ended with its graph written, unless it ended before.
+    /// The mode of the view can have changed since, which starts no other build.
+    fn end_written(&self, reg: &Registry, p: &Pending, seq: Option<u64>) {
+        if p.build.ended().is_some() {
+            return;
+        }
+        let Some(e) = reg.views.get(&p.name) else {
+            return;
+        };
+        let mut info = self.info(&p.name, e, 0, reg);
+        info.state = ViewState::Current;
+        info.commit = Some(p.at);
+        if p.changed && seq.is_some() {
+            info.output_commit = seq;
+        }
+        p.build.end(info);
     }
 
     /// Remove view `name` and its state, and with `drop_graph` the triples of its output

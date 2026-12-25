@@ -356,9 +356,19 @@ impl Runtime {
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<ViewBuild> {
         self.main_only()?;
-        let mut reg = self.reg.lock();
-        let e = reg.views.get_mut(name).ok_or_else(|| not_found(name))?;
-        authorize(&e.def)?;
+        let _operation = Operation::enter();
+        let mut reg = loop {
+            let reg = self.reg.lock();
+            let e = reg.view(name)?;
+            authorize(&e.def)?;
+            if !(e.def.is_graph() && self.committing.load(Ordering::Acquire)) {
+                break reg;
+            }
+            // the round that commits the graph records its result first
+            drop(reg);
+            drop(self.publish.lock());
+        };
+        let e = reg.views.get_mut(name).expect("found above");
         // a resumed view's definition is written as it runs, durably, before the
         // suspension is lifted
         if e.paused && e.failed.is_some() {
@@ -705,14 +715,18 @@ impl Runtime {
                 if snapshot.is_some() || e.cell.is_none() {
                     let head = snapshot.as_ref().map_or(0, |i| i.applied);
                     let info = self.info_from_snapshot(name, e, head, &reg, snapshot);
-                    if build.is_some() && info.state != ViewState::Building {
+                    // the round that commits the graph records the result itself
+                    let committing = build.is_some()
+                        && info.output_graph.is_some()
+                        && self.committing.load(Ordering::Acquire);
+                    if build.is_some() && !committing && info.state != ViewState::Building {
                         e.build.end(info.clone());
                     }
                     #[cfg(test)]
                     if let Some(hook) = self.wait_info_hook.lock().clone() {
                         hook();
                     }
-                    Some(info)
+                    (!committing).then_some(info)
                 } else {
                     None
                 }
