@@ -834,7 +834,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     }
   });
 
-  test("rejects zero/non-positive latencies and supports positive sub-millisecond medians", () => {
+  test("rejects zero, negative, scientific-notation, and non-finite latencies while supporting positive sub-millisecond medians", () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-dotplot-domain-"));
     try {
       const tmpDocs = path.join(tmpRoot, "docs");
@@ -850,6 +850,24 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       fs.writeFileSync(path.join(recDir, "RECORDS.md"), realRecords.replace("| contains | 4.133 |", "| contains | -1.250 |"));
       assert.throws(() => buildSyntheticDotPlotChart("1.05m", tmpDocs), /non-positive/i);
 
+      // Scientific/exponent notation must be rejected rather than silently truncating to 0 ms.
+      for (const badSci of ["1e-3", "2.5E+2"]) {
+        fs.writeFileSync(
+          path.join(recDir, "RECORDS.md"),
+          realRecords.replace("| contains | 4.133 |", `| contains | ${badSci} |`),
+        );
+        assert.throws(() => buildSyntheticDotPlotChart("1.05m", tmpDocs), /scientific notation/i);
+      }
+
+      // Non-finite numeric tokens (NaN / Infinity) must be rejected explicitly.
+      for (const badNonFinite of ["NaN", "Infinity", "-Infinity"]) {
+        fs.writeFileSync(
+          path.join(recDir, "RECORDS.md"),
+          realRecords.replace("| contains | 4.133 |", `| contains | ${badNonFinite} |`),
+        );
+        assert.throws(() => buildSyntheticDotPlotChart("1.05m", tmpDocs), /non-finite/i);
+      }
+
       // Positive sub-millisecond latency produces a finite negative decade minPower.
       fs.writeFileSync(path.join(recDir, "RECORDS.md"), realRecords.replace("| contains | 4.133 |", "| contains | 0.250 |"));
       const subMs = buildSyntheticDotPlotChart("1.05m", tmpDocs);
@@ -861,6 +879,65 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       const pos = logDotPositionPercent(containsSp.value!, subMs.minPower, subMs.maxPower);
       assert.ok(Number.isFinite(pos) && pos > 0 && pos < 20, `expected sub-ms dot in first decade, got ${pos}`);
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("getInlineChart and getBenchmarkCharts detect updated source files automatically without manual cache invalidation", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-mtime-cache-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      const copyDoc = (rel: string) => {
+        const dest = path.join(tmpDocs, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
+      };
+      for (const rel of [
+        "BENCHMARKS.md",
+        "reasoning/optimizations.md",
+        "benchmarks/synthetic/RESULTS.md",
+        "benchmarks/synthetic/RECORDS.md",
+        "benchmarks/reasoning/RESULTS.md",
+        "benchmarks/el-classification/RESULTS.md",
+      ]) {
+        copyDoc(rel);
+      }
+
+      // Prime both caches, then modify RECORDS.md on disk WITHOUT calling invalidateBenchmarkCharts().
+      const initialInline = getInlineChart("synthetic-1.05m-warm", tmpDocs);
+      assert.equal(initialInline.kind, "dotplot");
+      assert.equal(
+        initialInline.chart.rows.find((r) => r.query === "contains")!.points.find((p) => p.seriesId === "sparkles")!.display,
+        "4.133 ms",
+      );
+      const initialDeck = getBenchmarkCharts("benchmarks/synthetic", tmpDocs)!;
+      assert.equal(
+        initialDeck.tabs![1]!.dotPlots![0]!.rows.find((r) => r.query === "contains")!.points.find((p) => p.seriesId === "sparkles")!.display,
+        "4.133 ms",
+      );
+
+      const recordsFile = path.join(tmpDocs, "benchmarks/synthetic/RECORDS.md");
+      fs.writeFileSync(
+        recordsFile,
+        fs.readFileSync(recordsFile, "utf8").replace("| contains | 4.133 |", "| contains | 4.8888 |"),
+      );
+      // Advance mtime explicitly in case filesystem timestamp granularity matches the initial write.
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(recordsFile, future, future);
+
+      const refreshedInline = getInlineChart("synthetic-1.05m-warm", tmpDocs);
+      assert.equal(refreshedInline.kind, "dotplot");
+      assert.equal(
+        refreshedInline.chart.rows.find((r) => r.query === "contains")!.points.find((p) => p.seriesId === "sparkles")!.display,
+        "4.8888 ms",
+      );
+      const refreshedDeck = getBenchmarkCharts("benchmarks/synthetic", tmpDocs)!;
+      assert.equal(
+        refreshedDeck.tabs![1]!.dotPlots![0]!.rows.find((r) => r.query === "contains")!.points.find((p) => p.seriesId === "sparkles")!.display,
+        "4.8888 ms",
+      );
+    } finally {
+      invalidateBenchmarkCharts();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

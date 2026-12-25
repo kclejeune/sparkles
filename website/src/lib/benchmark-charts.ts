@@ -393,9 +393,47 @@ function sortBars(bars: readonly BenchmarkBar[], direction: MetricDirection): Be
   });
 }
 
+let activeFileTracker: Set<string> | null = null;
+
+function readChartText(fullPath: string): string {
+  activeFileTracker?.add(fullPath);
+  return fs.readFileSync(fullPath, "utf8");
+}
+
+function isDevMode(): boolean {
+  return Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+}
+
+function statFilesStamp(files: readonly string[]): string {
+  return files
+    .map((file) => {
+      try {
+        const st = fs.statSync(file);
+        return `${file}:${st.mtimeMs}:${st.size}`;
+      } catch {
+        return `${file}:missing`;
+      }
+    })
+    .join("|");
+}
+
+function trackChartBuild<T>(build: () => T): { value: T; files: string[]; stamp: string } {
+  const prev = activeFileTracker;
+  const files = new Set<string>();
+  activeFileTracker = files;
+  try {
+    const value = build();
+    const list = [...files];
+    if (prev) for (const f of list) prev.add(f);
+    return { value, files: list, stamp: statFilesStamp(list) };
+  } finally {
+    activeFileTracker = prev;
+  }
+}
+
 function readDocTables(docsDir: string, relPath: string): ParsedTable[] {
   const fullPath = path.join(docsDir, relPath);
-  return parseMarkdownTables(fs.readFileSync(fullPath, "utf8"));
+  return parseMarkdownTables(readChartText(fullPath));
 }
 
 function requireTable(
@@ -557,14 +595,14 @@ interface NativeDlData {
 
 function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedTable[]): NativeDlData {
   const fullPath = path.join(docsDir, "benchmarks/el-classification/RESULTS.md");
-  const raw = fs.readFileSync(fullPath, "utf8");
+  const raw = readChartText(fullPath);
   const tables = preParsedTables ?? parseMarkdownTables(raw);
 
   const hornRecordPath = path.join(
     docsDir,
     "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
   );
-  const hornRecord = JSON.parse(fs.readFileSync(hornRecordPath, "utf8")) as {
+  const hornRecord = JSON.parse(readChartText(hornRecordPath)) as {
     results: Record<
       string,
       {
@@ -586,7 +624,7 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     docsDir,
     "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json",
   );
-  const hermitRecord = JSON.parse(fs.readFileSync(hermitRecordPath, "utf8")) as {
+  const hermitRecord = JSON.parse(readChartText(hermitRecordPath)) as {
     results: Record<string, { status: string; median_classify_ms?: number }>;
   };
   const completedKeys = Object.entries(hermitRecord.results)
@@ -873,7 +911,7 @@ function readForgeDlSummary(docsDir: string): ForgeDlSummary {
     docsDir,
     "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json",
   );
-  return JSON.parse(fs.readFileSync(fullPath, "utf8")) as ForgeDlSummary;
+  return JSON.parse(readChartText(fullPath)) as ForgeDlSummary;
 }
 
 function readForgeUnifiedSummary(docsDir: string): ForgeUnifiedSummary {
@@ -881,7 +919,7 @@ function readForgeUnifiedSummary(docsDir: string): ForgeUnifiedSummary {
     docsDir,
     "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json",
   );
-  return JSON.parse(fs.readFileSync(fullPath, "utf8")) as ForgeUnifiedSummary;
+  return JSON.parse(readChartText(fullPath)) as ForgeUnifiedSummary;
 }
 
 /** Build charts for `/benchmarks/` overview from `loading`, `watdiv`, `dbpedia`, `synthetic`, `reasoning`, `el-classification`, `memory`. */
@@ -3365,7 +3403,13 @@ const SYNTHETIC_DOT_SERIES: readonly DotPlotSeries[] = [
 ];
 
 function fmtExactMs(raw: string): string {
+  if (!/^\d+(?:\.\d+)?$/.test(raw)) {
+    throw new Error(`benchmark-charts: fmtExactMs requires plain non-negative decimal input, got "${raw}"`);
+  }
   const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new Error(`benchmark-charts: non-finite latency "${raw}"`);
+  }
   const dot = raw.indexOf(".");
   const decimals = dot === -1 ? 0 : raw.length - dot - 1;
   return `${num.toLocaleString("en-US", {
@@ -3457,7 +3501,7 @@ export function buildSyntheticDotPlotChart(
   const resolvedDir = docsDir ?? resolveDefaultDocsDir();
   const includeLinks = options.includeLinks ?? true;
   const recordsPath = path.join(resolvedDir, "benchmarks/synthetic/RECORDS.md");
-  const raw = fs.readFileSync(recordsPath, "utf8");
+  const raw = readChartText(recordsPath);
 
   const sectionRe = new RegExp(`^## ${scale.replace(".", "\\.")}\\r?\\n([\\s\\S]*?)(?=^## |$(?!\\n))`, "m");
   const sectionMatch = sectionRe.exec(raw);
@@ -3495,7 +3539,17 @@ export function buildSyntheticDotPlotChart(
 
     for (const s of SYNTHETIC_DOT_SERIES) {
       const rawCell = cell(row, colByEngine.get(s.id)!).trim();
-      if (/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(rawCell)) {
+      if (/^[+-]?(?:nan|infinity|inf)$/i.test(rawCell)) {
+        throw new Error(
+          `benchmark-charts: invalid non-finite latency "${rawCell}" for synthetic ${scale} ${query}/${s.id}`,
+        );
+      }
+      if (/^[+-]?\d+(?:\.\d+)?e[+-]?\d+$/i.test(rawCell)) {
+        throw new Error(
+          `benchmark-charts: unsupported scientific notation latency "${rawCell}" for synthetic ${scale} ${query}/${s.id}`,
+        );
+      }
+      if (/^[+-]?\d+(?:\.\d+)?$/.test(rawCell)) {
         const value = Number(rawCell);
         if (!Number.isFinite(value) || value <= 0) {
           throw new Error(
@@ -3510,7 +3564,7 @@ export function buildSyntheticDotPlotChart(
           seriesId: s.id,
           label: s.label,
           value,
-          display: fmtExactMs(rawCell),
+          display: fmtExactMs(rawCell.replace(/^\+/, "")),
         });
       } else {
         points.push({
@@ -3595,8 +3649,8 @@ export function buildOwlReasoningImpactChart(
 ): BenchmarkChart {
   const resolvedDir = docsDir ?? resolveDefaultDocsDir();
   const includeLinks = options.includeLinks ?? true;
-  const benchmarksMd = fs.readFileSync(path.join(resolvedDir, "BENCHMARKS.md"), "utf8");
-  const optimizationsMd = fs.readFileSync(path.join(resolvedDir, "reasoning/optimizations.md"), "utf8");
+  const benchmarksMd = readChartText(path.join(resolvedDir, "BENCHMARKS.md"));
+  const optimizationsMd = readChartText(path.join(resolvedDir, "reasoning/optimizations.md"));
   const reasoningTables = readDocTables(resolvedDir, "benchmarks/reasoning/RESULTS.md");
   const elTables = readDocTables(resolvedDir, "benchmarks/el-classification/RESULTS.md");
 
@@ -3759,7 +3813,13 @@ export type InlineChart =
   | { readonly kind: "dotplot"; readonly chart: DotPlotChart }
   | { readonly kind: "bar"; readonly chart: BenchmarkChart };
 
-const inlineChartCache = new Map<string, InlineChart>();
+interface CachedChartEntry<T> {
+  readonly value: T;
+  readonly files: readonly string[];
+  readonly stamp: string;
+}
+
+const inlineChartCache = new Map<string, CachedChartEntry<InlineChart>>();
 
 /** Build one inline replacement chart by its id (`synthetic-10.5m-warm`, `synthetic-1.05m-warm`, `owl-reasoning-impact`). */
 export function getInlineChart(
@@ -3770,19 +3830,23 @@ export function getInlineChart(
   const resolvedDir = docsDir ?? resolveDefaultDocsDir();
   const includeLinks = options.includeLinks ?? true;
   const key = `${resolvedDir}::${chartId}::${includeLinks ? "links" : "nolinks"}`;
-  const cached = inlineChartCache.get(key);
-  if (cached) return cached;
 
-  let built: InlineChart;
-  if (chartId === "synthetic-10.5m-warm") {
-    built = { kind: "dotplot", chart: buildSyntheticDotPlotChart("10.5m", resolvedDir, { includeLinks }) };
-  } else if (chartId === "synthetic-1.05m-warm") {
-    built = { kind: "dotplot", chart: buildSyntheticDotPlotChart("1.05m", resolvedDir, { includeLinks }) };
-  } else {
-    built = { kind: "bar", chart: buildOwlReasoningImpactChart(resolvedDir, { includeLinks }) };
+  if (!isDevMode()) {
+    const cached = inlineChartCache.get(key);
+    if (cached && statFilesStamp(cached.files) === cached.stamp) return cached.value;
   }
-  inlineChartCache.set(key, built);
-  return built;
+
+  const entry = trackChartBuild<InlineChart>(() => {
+    if (chartId === "synthetic-10.5m-warm") {
+      return { kind: "dotplot", chart: buildSyntheticDotPlotChart("10.5m", resolvedDir, { includeLinks }) };
+    }
+    if (chartId === "synthetic-1.05m-warm") {
+      return { kind: "dotplot", chart: buildSyntheticDotPlotChart("1.05m", resolvedDir, { includeLinks }) };
+    }
+    return { kind: "bar", chart: buildOwlReasoningImpactChart(resolvedDir, { includeLinks }) };
+  });
+  if (!isDevMode()) inlineChartCache.set(key, entry);
+  return entry.value;
 }
 
 /**
@@ -3794,7 +3858,7 @@ export function logDotPositionPercent(value: number, minPower: number, maxPower:
   return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
 }
 
-const cache = new Map<string, BenchmarkChartSection>();
+const cache = new Map<string, CachedChartEntry<BenchmarkChartSection>>();
 
 export function invalidateBenchmarkCharts() {
   cache.clear();
@@ -3823,11 +3887,13 @@ export function getBenchmarkCharts(entryId: string, docsDir?: string): Benchmark
   if (!builder) return undefined;
   const resolvedDir = docsDir ?? resolveDefaultDocsDir();
   const key = `${resolvedDir}::${entryId}`;
-  const cached = cache.get(key);
-  if (cached) return cached;
-  const built = builder(resolvedDir);
-  cache.set(key, built);
-  return built;
+  if (!isDevMode()) {
+    const cached = cache.get(key);
+    if (cached && statFilesStamp(cached.files) === cached.stamp) return cached.value;
+  }
+  const entry = trackChartBuild(() => builder(resolvedDir));
+  if (!isDevMode()) cache.set(key, entry);
+  return entry.value;
 }
 
 /**
