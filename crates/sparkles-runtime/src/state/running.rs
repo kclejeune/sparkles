@@ -7,9 +7,9 @@ use crate::auth::{Endpoint, Level, Principal, ServerPerm, on_branch};
 use crate::http::StreamAbort;
 use crate::obs::CancelOnDrop;
 use sparkles::sparql::progress::{Outcome, Progress};
-use sparkles::sparql::{QueryOptions, QueryTelemetry};
+use sparkles::sparql::{QueryOptions, QueryPhase, QueryTelemetry};
 use std::collections::VecDeque;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -50,9 +50,32 @@ pub struct Query {
     pub watch: Option<Watch>,
 }
 
+/// The figures of the whole query, as its executor reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Figures {
+    pub phase: QueryPhase,
+    pub rows_emitted: u64,
+    pub memory_bytes: u64,
+}
+
+impl Query {
+    /// The figures now, or those at the end of a watched query that has ended.
+    pub fn figures(&self) -> Figures {
+        let last = self.watch.as_ref().and_then(|watch| watch.last.get());
+        last.copied().unwrap_or_else(|| Figures {
+            phase: self.telemetry.phase(),
+            rows_emitted: self.telemetry.rows_emitted(),
+            memory_bytes: self.telemetry.memory_bytes(),
+        })
+    }
+}
+
 /// The progress of a query, and what its caller could read when it was sent.
 pub struct Watch {
     pub progress: Arc<Progress>,
+    /// The figures at the end, set before the end is published. A producer that finds its
+    /// reader gone can still report to the telemetry while it unwinds.
+    last: OnceLock<Figures>,
     ended: watch::Sender<bool>,
     /// Whether the response or the abort of its transfer has begun to publish the end.
     ending: AtomicBool,
@@ -65,6 +88,7 @@ impl Watch {
     fn new(p: &Principal, target: &str, progress: Arc<Progress>) -> Self {
         Self {
             progress,
+            last: OnceLock::new(),
             ended: watch::Sender::new(false),
             ending: AtomicBool::new(false),
             epoch: p.access_epoch(),
@@ -268,7 +292,11 @@ impl RunningQueries {
         if watch.ending.swap(true, Ordering::Relaxed) {
             return;
         }
-        // the outcome is final before a reader can see the end
+        // the figures and the outcome are final before a reader can see the end
+        let _ = watch.last.set(Figures {
+            memory_bytes: 0,
+            ..query.figures()
+        });
         watch
             .progress
             .seal(false, query.cancel.load(Ordering::Relaxed));
@@ -691,6 +719,34 @@ mod tests {
             });
             assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
         }
+    }
+
+    #[test]
+    fn an_ended_query_keeps_the_figures_of_its_end() {
+        let registry = Arc::new(RunningQueries::default());
+        let (registration, _) = registered(&registry, "gone");
+        let query = registration.watched.as_ref().unwrap().upgrade().unwrap();
+        let telemetry = query.telemetry.clone();
+        telemetry.set_phase(QueryPhase::Sorting);
+        telemetry.set_rows_emitted(3);
+        telemetry.set_memory_bytes(4096);
+        let running = Figures {
+            phase: QueryPhase::Sorting,
+            rows_emitted: 3,
+            memory_bytes: 4096,
+        };
+        assert_eq!(query.figures(), running);
+        drop(registration);
+        // the producer unwinds after the end
+        telemetry.set_phase(QueryPhase::Streaming);
+        telemetry.set_rows_emitted(5);
+        telemetry.set_memory_bytes(8192);
+        assert_eq!(ids(&registry.ended.lock()), ["gone"]);
+        let ended = Figures {
+            memory_bytes: 0,
+            ..running
+        };
+        assert_eq!(query.figures(), ended);
     }
 
     fn ids(ended: &Ended) -> Vec<&str> {

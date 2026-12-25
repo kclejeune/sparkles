@@ -37,14 +37,15 @@ pub(super) fn requested(headers: &HeaderMap) -> ApiResult<Option<Arc<Progress>>>
 }
 
 fn snapshot(q: &Query) -> J {
+    let figures = q.figures();
     let mut j = json!({
         "registration": q.registration,
         "id": q.id, "dataset": q.dataset, "branch": q.branch, "principal": q.principal,
         "startedAt": q.started_at, "elapsedMs": q.started.elapsed().as_millis(),
         "state": if q.cancel.load(Ordering::Relaxed) { "cancelling" } else { "running" },
-        "phase": q.telemetry.phase().as_str(),
-        "rowsEmitted": q.telemetry.rows_emitted(),
-        "memoryBytes": q.telemetry.memory_bytes(),
+        "phase": figures.phase.as_str(),
+        "rowsEmitted": figures.rows_emitted,
+        "memoryBytes": figures.memory_bytes,
     });
     if let Some(limit) = q.memory_limit {
         j["memoryLimitBytes"] = limit.into();
@@ -67,13 +68,14 @@ fn detailed(q: &Query, watch: &Watch) -> ApiResult {
         #[serde(flatten)]
         progress: ProgressSnapshot,
     }
+    // read first, so that an entry with the state `ended` has the final figures
+    let ended = *watch.ended().borrow();
     let mut query = snapshot(q);
     if let Some(fields) = query.as_object_mut() {
         // the progress has the time the query took, once it has ended
         fields.remove("elapsedMs");
-        if *watch.ended().borrow() {
+        if ended {
             fields.insert("state".into(), "ended".into());
-            fields.insert("memoryBytes".into(), 0.into());
         }
     }
     let progress = watch.progress.snapshot();

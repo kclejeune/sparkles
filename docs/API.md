@@ -1105,7 +1105,8 @@ finished. A streamed answer that its reader leaves unread past the idle or trans
 is `timeout`, and its end is published at that moment, although the connection may stay
 open. An answer that the server sends whole, with a `Content-Length`, counts as
 written once it is handed to the connection. The outcome and the counts of an ended query
-do not change.
+do not change. Its `phase` and `rowsEmitted` are those of its end, and its `memoryBytes`
+is 0.
 
 The planned tree and the counts of the operators are charged to the query's memory budget,
 so a query that has no room for them fails with `budget-exceeded`. Operators that the
