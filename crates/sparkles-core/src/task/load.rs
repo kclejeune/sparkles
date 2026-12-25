@@ -4,8 +4,12 @@
 //! encoder writes, a few MiB of input that a parser takes and a batch of rows that goes
 //! into the index. A report is delivered at most every 200 ms except when a phase
 //! starts, so an observer needs no throttling of its own to stay cheap.
+//!
+//! A load of several sources also reports each of them as a [`LoadFile`]. The sources of a
+//! bulk load can be parsed at the same time.
 
 use super::Progress;
+use crate::error::Error;
 use crate::io::{Source, SourceData};
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
@@ -87,6 +91,80 @@ impl std::fmt::Display for LoadPhase {
     }
 }
 
+/// How far one source of a load is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LoadFileState {
+    /// The source waits for its turn.
+    #[default]
+    Pending,
+    /// The source is read and parsed.
+    Parsing,
+    /// The source was parsed to its end. The load can still have other phases to go
+    /// through, and its data is visible only once the whole load is done.
+    Done,
+    /// The source could not be read or parsed, which ends the load.
+    Failed,
+}
+
+impl LoadFileState {
+    /// The lowercase name of the state, such as `parsing`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoadFileState::Pending => "pending",
+            LoadFileState::Parsing => "parsing",
+            LoadFileState::Done => "done",
+            LoadFileState::Failed => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for LoadFileState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One source of a load at one moment.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct LoadFile {
+    /// The [`name`](Source::name) of the source, which can be a path.
+    pub name: Arc<str>,
+    pub state: LoadFileState,
+    /// The bytes taken so far, as stored, so before decompression.
+    pub bytes: u64,
+    /// The stored size, or `None` for a stream.
+    pub total_bytes: Option<u64>,
+    /// The quads encoded so far, duplicates included. A bulk load counts them in batches,
+    /// so the count can lag behind the bytes until the source is done.
+    pub quads: u64,
+    /// The predicted time until the source is parsed, on the same terms as
+    /// [`LoadProgress::estimated_remaining`].
+    pub estimated_remaining: Option<Duration>,
+}
+
+impl LoadFile {
+    /// The part of the source that was read, in `[0, 1]`. It is `None` for a stream that
+    /// has not ended.
+    pub fn fraction(&self) -> Option<f32> {
+        if self.state == LoadFileState::Done {
+            return Some(1.0);
+        }
+        self.total_bytes
+            .map(|total| (self.bytes as f64 / total.max(1) as f64).min(1.0) as f32)
+    }
+
+    /// [`estimated_remaining`](Self::estimated_remaining) in whole milliseconds.
+    pub fn estimated_remaining_ms(&self) -> Option<u64> {
+        self.estimated_remaining.map(millis)
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The state of a load at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -107,13 +185,38 @@ pub struct LoadProgress {
     /// The predicted time to the end of the load. It is `None` while the size of the
     /// input is not known, in the first second and below 2% done.
     pub estimated_remaining: Option<Duration>,
+    /// The sources of the load in their order. It is empty for a load without sources,
+    /// such as one that a mapping generates.
+    pub files: Vec<LoadFile>,
 }
 
 impl LoadProgress {
     /// [`estimated_remaining`](Self::estimated_remaining) in whole milliseconds.
     pub fn estimated_remaining_ms(&self) -> Option<u64> {
-        self.estimated_remaining
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        self.estimated_remaining.map(millis)
+    }
+
+    /// The number of [`files`](Self::files) in `state`.
+    pub fn count_files(&self, state: LoadFileState) -> usize {
+        self.files.iter().filter(|f| f.state == state).count()
+    }
+
+    /// At most `max` of the [`files`](Self::files), in their order. Failed files are kept
+    /// first, then those being parsed, those that wait and those that are done.
+    pub fn shown_files(&self, max: usize) -> Vec<&LoadFile> {
+        if self.files.len() <= max {
+            return self.files.iter().collect();
+        }
+        let mut shown: Vec<usize> = (0..self.files.len()).collect();
+        shown.sort_by_key(|&i| match self.files[i].state {
+            LoadFileState::Failed => 0,
+            LoadFileState::Parsing => 1,
+            LoadFileState::Pending => 2,
+            LoadFileState::Done => 3,
+        });
+        shown.truncate(max);
+        shown.sort_unstable();
+        shown.into_iter().map(|i| &self.files[i]).collect()
     }
 
     /// The phase and the number of quads, such as `indexing · 1.2M quads`. The names of
@@ -170,16 +273,16 @@ impl LoadObserver {
         self.tracker.as_ref()
     }
 
-    /// The observer of one load of `total` bytes, and its tracker. `None` when this one is
-    /// a step of a load that is already tracked.
+    /// The observer of one load of `input`, and its tracker. `None` when this one is a step
+    /// of a load that is already tracked.
     pub(crate) fn start(
         &self,
-        total: impl FnOnce() -> Option<u64>,
+        input: impl FnOnce() -> LoadInput,
     ) -> Option<(LoadObserver, Arc<LoadTracker>)> {
         if self.tracker.is_some() {
             return None;
         }
-        let tracker = Arc::new(LoadTracker::new(self.f.clone(), total()));
+        let tracker = Arc::new(LoadTracker::new(self.f.clone(), input()));
         let observer = LoadObserver {
             f: self.f.clone(),
             tracker: Some(tracker.clone()),
@@ -208,11 +311,85 @@ fn stored_len(src: &Source) -> Option<u64> {
     }
 }
 
-/// The stored size of all `sources`, unless one is a stream.
-pub(crate) fn total_bytes(sources: &[Source]) -> Option<u64> {
-    sources
-        .iter()
-        .try_fold(0u64, |n, s| n.checked_add(stored_len(s)?))
+/// What a load reads. The default is a load without sources, whose size is not known.
+#[derive(Default)]
+pub(crate) struct LoadInput {
+    /// the stored size of all sources, unless one is a stream
+    total: Option<u64>,
+    /// the address of the first source
+    first: usize,
+    files: Vec<FileMeter>,
+}
+
+impl LoadInput {
+    /// The input of a load of `sources`, which stay borrowed until the load returns.
+    pub(crate) fn of(sources: &[Source]) -> LoadInput {
+        let files: Vec<_> = sources
+            .iter()
+            .map(|s| FileMeter {
+                name: s.name.as_str().into(),
+                total: stored_len(s),
+                ..Default::default()
+            })
+            .collect();
+        LoadInput {
+            total: files.iter().try_fold(0u64, |n, f| n.checked_add(f.total?)),
+            first: sources.as_ptr().addr(),
+            files,
+        }
+    }
+}
+
+/// The counters of one source.
+#[derive(Default)]
+struct FileMeter {
+    name: Arc<str>,
+    total: Option<u64>,
+    /// the state, and how long after the start of the load the parsing began
+    stage: Mutex<(LoadFileState, Duration)>,
+    /// the bytes taken from a file or a buffer
+    bytes: AtomicU64,
+    /// the bytes taken from a stream, which a restart keeps
+    streamed: AtomicU64,
+    quads: AtomicU64,
+}
+
+impl FileMeter {
+    fn state(&self) -> LoadFileState {
+        self.stage.lock().0
+    }
+
+    fn end(&self, state: LoadFileState) {
+        self.stage.lock().0 = state;
+    }
+
+    fn restart(&self) {
+        *self.stage.lock() = Default::default();
+        self.bytes.store(0, Ordering::Relaxed);
+        self.quads.store(0, Ordering::Relaxed);
+    }
+
+    /// The source after `elapsed` of its load.
+    fn show(&self, elapsed: Duration, eta: &mut Eta) -> LoadFile {
+        let (state, began) = *self.stage.lock();
+        let bytes = self.bytes.load(Ordering::Relaxed) + self.streamed.load(Ordering::Relaxed);
+        let estimated_remaining = self
+            .total
+            .filter(|&total| state == LoadFileState::Parsing && total > 0)
+            .and_then(|total| {
+                let elapsed = elapsed.saturating_sub(began).as_secs_f64();
+                eta.update(elapsed, bytes as f64 / total as f64)
+            })
+            .and_then(|s| Duration::try_from_secs_f64(s).ok());
+        LoadFile {
+            name: self.name.clone(),
+            state,
+            bytes,
+            total_bytes: self.total,
+            quads: self.quads.load(Ordering::Relaxed),
+            estimated_remaining,
+        }
+    }
 }
 
 /// The time left, smoothed so that one fast or slow batch does not move it much.
@@ -250,6 +427,8 @@ struct State {
     split: Option<f64>,
     reported: Instant,
     eta: Eta,
+    /// the estimate of each source
+    file_etas: Vec<Eta>,
     /// the load has returned, so nothing more is reported
     ended: bool,
 }
@@ -270,6 +449,9 @@ pub(crate) struct LoadTracker {
     f: ObserveFn,
     started: Instant,
     total: Option<u64>,
+    /// the address of the first source
+    first: usize,
+    files: Vec<FileMeter>,
     /// the bytes taken from files and buffers
     bytes: AtomicU64,
     /// The bytes taken from streams. A stream is read once, partly before the load's path
@@ -286,12 +468,15 @@ pub(crate) struct LoadTracker {
 }
 
 impl LoadTracker {
-    fn new(f: ObserveFn, total: Option<u64>) -> LoadTracker {
+    fn new(f: ObserveFn, input: LoadInput) -> LoadTracker {
         let started = Instant::now();
+        let file_etas = input.files.iter().map(|_| Eta::default()).collect();
         LoadTracker {
             f,
             started,
-            total,
+            total: input.total,
+            first: input.first,
+            files: input.files,
             bytes: AtomicU64::new(0),
             streamed: AtomicU64::new(0),
             quads: AtomicU64::new(0),
@@ -306,9 +491,18 @@ impl LoadTracker {
                 split: None,
                 reported: started,
                 eta: Eta::default(),
+                file_etas,
                 ended: false,
             }),
         }
+    }
+
+    /// The position of `src` among the sources of the load. It is found by address, since
+    /// two sources can have the same name, and is `None` for any other source.
+    pub(crate) fn file(&self, src: &Source) -> Option<usize> {
+        let offset = std::ptr::from_ref(src).addr().checked_sub(self.first)?;
+        let i = offset / size_of::<Source>();
+        (i < self.files.len()).then_some(i)
     }
 
     /// Start `phase` and report it. A phase that has passed is not entered again.
@@ -339,8 +533,23 @@ impl LoadTracker {
         self.end();
     }
 
+    /// The load has failed. This is reported when a source is the reason, so that an
+    /// observer can tell which one it was.
+    pub(crate) fn fail(&self) {
+        if self
+            .files
+            .iter()
+            .any(|f| f.state() == LoadFileState::Failed)
+        {
+            let state = self.state.lock();
+            let (phase, fraction) = (state.phase, state.fraction);
+            self.report(state, phase, fraction);
+        }
+        self.end();
+    }
+
     /// The load has returned.
-    pub(crate) fn end(&self) {
+    fn end(&self) {
         self.state.lock().ended = true;
     }
 
@@ -361,6 +570,10 @@ impl LoadTracker {
         let quads = self.quads.swap(0, Ordering::Relaxed);
         let mut state = self.state.lock();
         state.split = None;
+        for (file, eta) in self.files.iter().zip(&mut state.file_etas) {
+            file.restart();
+            *eta = Eta::default();
+        }
         if bytes == 0 && quads == 0 {
             return;
         }
@@ -384,6 +597,12 @@ impl LoadTracker {
             .total
             .and_then(|_| state.eta.update(elapsed.as_secs_f64(), fraction))
             .and_then(|s| Duration::try_from_secs_f64(s).ok());
+        let files = self
+            .files
+            .iter()
+            .zip(&mut state.file_etas)
+            .map(|(file, eta)| file.show(elapsed, eta))
+            .collect();
         (self.f)(&LoadProgress {
             phase,
             fraction: fraction as f32,
@@ -392,6 +611,7 @@ impl LoadTracker {
             quads: self.quads.load(Ordering::Relaxed),
             elapsed,
             estimated_remaining,
+            files,
         });
     }
 
@@ -416,8 +636,11 @@ impl LoadTracker {
         self.take(&self.bytes, n);
     }
 
-    /// `n` more stored bytes were taken from a stream.
-    pub(crate) fn streamed(&self, n: u64) {
+    /// `n` more stored bytes were taken from a stream, the source at `file`.
+    pub(crate) fn streamed(&self, n: u64, file: Option<usize>) {
+        if let Some(file) = file {
+            self.files[file].streamed.fetch_add(n, Ordering::Relaxed);
+        }
         self.take(&self.streamed, n);
     }
 
@@ -428,12 +651,15 @@ impl LoadTracker {
         }
     }
 
-    /// `n` more quads were encoded.
-    pub(crate) fn encoded(&self, n: u64) {
+    /// `n` more quads were encoded, from the source at `file` when they have one.
+    pub(crate) fn encoded(&self, n: u64, file: Option<usize>) {
         if self.copying.load(Ordering::Relaxed) {
             self.copied.fetch_add(n, Ordering::Relaxed);
         } else {
             self.quads.fetch_add(n, Ordering::Relaxed);
+            if let Some(file) = file {
+                self.files[file].quads.fetch_add(n, Ordering::Relaxed);
+            }
         }
         self.step(LoadPhase::Parsing, self.parsed());
     }
@@ -469,9 +695,17 @@ impl LoadTracker {
 
     /// Meter the bytes of `src` while it is parsed.
     pub(crate) fn document(&self, src: &Source) -> DocumentMeter<'_> {
+        let file = self.file(src).map(|i| &self.files[i]);
+        if let Some(file) = file {
+            *file.stage.lock() = (LoadFileState::Parsing, self.started.elapsed());
+        }
         DocumentMeter {
             tracker: self,
-            len: self.total.and_then(|_| stored_len(src)),
+            file,
+            len: match file {
+                Some(file) => file.total,
+                None => self.total.and_then(|_| stored_len(src)),
+            },
             counts: !matches!(&src.data, SourceData::Reader(r) if r.metered()),
             seen: AtomicU64::new(0),
             finished: false,
@@ -479,10 +713,12 @@ impl LoadTracker {
     }
 }
 
-/// Counts the bytes of one document, up to its stored size. The count is taken back when
-/// the document is dropped before [`finish`](Self::finish), since its load failed.
+/// Counts the bytes of one document, up to its stored size. The count of the load is taken
+/// back when the document is dropped before [`finish`](Self::finish), since its load
+/// failed. The document's own count still shows how far it was read.
 pub(crate) struct DocumentMeter<'a> {
     tracker: &'a LoadTracker,
+    file: Option<&'a FileMeter>,
     len: Option<u64>,
     /// false for a stream that counts its raw bytes itself
     counts: bool,
@@ -503,18 +739,39 @@ impl DocumentMeter<'_> {
             None => n,
         };
         if n > 0 {
-            self.tracker.read(n);
+            self.take(n);
         }
+    }
+
+    fn take(&self, n: u64) {
+        if let Some(file) = self.file {
+            file.bytes.fetch_add(n, Ordering::Relaxed);
+        }
+        self.tracker.read(n);
     }
 
     /// The document was parsed to its end.
     pub(crate) fn finish(mut self) {
         self.finished = true;
+        if let Some(file) = self.file {
+            file.end(LoadFileState::Done);
+        }
         if let Some(len) = self.len {
             let rest = len.saturating_sub(self.seen.load(Ordering::Relaxed));
             if rest > 0 {
-                self.tracker.read(rest);
+                self.take(rest);
             }
+        }
+    }
+
+    /// The parsing ended with `error`. A cancelled or late load says nothing about the
+    /// document, and neither does a refusal of its quads, which stops the parser with
+    /// [`Error::Cancelled`].
+    pub(crate) fn fail(self, error: &Error) {
+        if let Some(file) = self.file
+            && !matches!(error, Error::Cancelled | Error::Timeout)
+        {
+            file.end(LoadFileState::Failed);
         }
     }
 }
@@ -538,8 +795,165 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let to = seen.clone();
         let observer = LoadObserver::new(move |p| to.lock().push(p.clone()));
-        let (_, tracker) = observer.start(|| total).unwrap();
+        let input = LoadInput {
+            total,
+            ..Default::default()
+        };
+        let (_, tracker) = observer.start(|| input).unwrap();
         (tracker, seen)
+    }
+
+    fn recorded_sources(sources: &[Source]) -> (Arc<LoadTracker>, Arc<Mutex<Vec<LoadProgress>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let to = seen.clone();
+        let observer = LoadObserver::new(move |p| to.lock().push(p.clone()));
+        let (_, tracker) = observer.start(|| LoadInput::of(sources)).unwrap();
+        (tracker, seen)
+    }
+
+    fn named(name: &str, len: usize) -> Source {
+        let mut src = Source::from_bytes(vec![0; len], RdfFormat::NTriples, None);
+        src.name = name.into();
+        src
+    }
+
+    fn states(p: &LoadProgress) -> Vec<&'static str> {
+        p.files.iter().map(|f| f.state.as_str()).collect()
+    }
+
+    #[test]
+    fn each_source_has_its_own_counts() {
+        // Two sources can have the same name.
+        let sources = [named("a.nt", 100), named("a.nt", 300), named("c.nt", 0)];
+        let (t, seen) = recorded_sources(&sources);
+        let last = || seen.lock().last().unwrap().clone();
+        t.begin(LoadPhase::Parsing);
+        assert_eq!(states(&last()), ["pending"; 3]);
+
+        let first = t.document(&sources[0]);
+        first.read(40);
+        let second = t.document(&sources[1]);
+        second.read(5000);
+        t.encoded(7, t.file(&sources[1]));
+        t.begin(LoadPhase::Parsing);
+        let p = last();
+        assert_eq!(states(&p), ["parsing", "parsing", "pending"]);
+        let counts: Vec<_> = p
+            .files
+            .iter()
+            .map(|f| (f.bytes, f.total_bytes, f.quads))
+            .collect();
+        assert_eq!(
+            counts,
+            [(40, Some(100), 0), (300, Some(300), 7), (0, Some(0), 0)]
+        );
+        assert_eq!((p.bytes, p.total_bytes, p.quads), (340, Some(400), 7));
+
+        first.finish();
+        second.finish();
+        t.document(&sources[2]).finish();
+        t.done();
+        let p = last();
+        assert_eq!(states(&p), ["done"; 3]);
+        assert_eq!(p.count_files(LoadFileState::Done), 3);
+        assert!(p.files.iter().all(|f| f.fraction() == Some(1.0)));
+        assert!(p.files.iter().all(|f| Some(f.bytes) == f.total_bytes));
+
+        // A source of another slice is none of the load's.
+        let other = named("a.nt", 100);
+        assert_eq!(t.file(&other), None);
+    }
+
+    #[test]
+    fn a_source_that_fails_is_reported_and_one_that_is_cancelled_is_not() {
+        let sources = [named("a.nt", 100), named("b.nt", 100)];
+        for (error, end) in [
+            (Error::invalid("syntax"), Some("failed")),
+            (Error::Cancelled, None),
+            (Error::Timeout, None),
+        ] {
+            let (t, seen) = recorded_sources(&sources);
+            t.begin(LoadPhase::Parsing);
+            let document = t.document(&sources[0]);
+            document.read(60);
+            document.fail(&error);
+            t.fail();
+            t.begin(LoadPhase::Writing);
+            let seen = seen.lock();
+            assert_eq!(seen.len(), if end.is_some() { 2 } else { 1 });
+            if let Some(end) = end {
+                assert_eq!(states(&seen[1]), [end, "pending"]);
+                // The load gives the bytes back, and the source shows how far it came.
+                assert_eq!((seen[1].bytes, seen[1].files[0].bytes), (0, 60));
+                assert_eq!(seen[1].phase, LoadPhase::Parsing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_reads_every_source_again_but_keeps_a_stream() {
+        let sources = [
+            named("a.nt", 100),
+            Source::from_reader(std::io::empty(), RdfFormat::NTriples, None),
+        ];
+        let (t, seen) = recorded_sources(&sources);
+        t.document(&sources[0]).finish();
+        t.encoded(5, t.file(&sources[0]));
+        t.streamed(30, t.file(&sources[1]));
+        t.restart();
+        let p = seen.lock().last().unwrap().clone();
+        assert_eq!(states(&p), ["pending", "pending"]);
+        assert_eq!((p.files[0].bytes, p.files[0].quads), (0, 0));
+        assert_eq!((p.files[1].bytes, p.files[1].total_bytes), (30, None));
+        assert_eq!(p.files[1].fraction(), None);
+        assert_eq!(p.total_bytes, None);
+    }
+
+    #[test]
+    fn the_estimate_of_a_source_starts_with_its_parsing() {
+        let file = FileMeter {
+            total: Some(100),
+            ..Default::default()
+        };
+        let mut eta = Eta::default();
+        file.bytes.store(50, Ordering::Relaxed);
+        let mut left = |secs| {
+            file.show(Duration::from_secs(secs), &mut eta)
+                .estimated_remaining
+        };
+        assert_eq!(left(20), None);
+        *file.stage.lock() = (LoadFileState::Parsing, Duration::from_secs(20));
+        assert_eq!(left(20), None);
+        assert_eq!(left(30), Some(Duration::from_secs(10)));
+        file.end(LoadFileState::Done);
+        assert_eq!(left(31), None);
+    }
+
+    #[test]
+    fn a_short_list_keeps_the_files_that_matter() {
+        use LoadFileState::{Done, Failed, Parsing, Pending};
+        let mut p = LoadProgress::default();
+        for (i, state) in [Done, Parsing, Done, Pending, Failed, Pending]
+            .into_iter()
+            .enumerate()
+        {
+            p.files.push(LoadFile {
+                name: i.to_string().into(),
+                state,
+                ..Default::default()
+            });
+        }
+        let names = |max| -> Vec<String> {
+            p.shown_files(max)
+                .iter()
+                .map(|f| f.name.to_string())
+                .collect()
+        };
+        assert_eq!(names(6), ["0", "1", "2", "3", "4", "5"]);
+        assert_eq!(names(5), ["0", "1", "3", "4", "5"]);
+        assert_eq!(names(3), ["1", "3", "4"]);
+        assert_eq!(names(1), ["4"]);
+        assert!(names(0).is_empty());
     }
 
     #[test]
@@ -617,10 +1031,11 @@ mod tests {
     #[test]
     fn a_stream_has_no_total_and_no_estimate() {
         let bytes = Source::from_bytes(vec![0; 7], RdfFormat::NTriples, None);
-        assert_eq!(total_bytes(std::slice::from_ref(&bytes)), Some(7));
-        assert_eq!(total_bytes(&[]), Some(0));
+        let total = |sources: &[Source]| LoadInput::of(sources).total;
+        assert_eq!(total(std::slice::from_ref(&bytes)), Some(7));
+        assert_eq!(total(&[]), Some(0));
         let stream = Source::from_reader(std::io::empty(), RdfFormat::NTriples, None);
-        assert_eq!(total_bytes(&[bytes, stream]), None);
+        assert_eq!(total(&[bytes, stream]), None);
 
         let (t, seen) = recorded(None);
         t.read(5 << 20);
@@ -633,16 +1048,16 @@ mod tests {
     #[test]
     fn a_restart_keeps_the_bytes_of_streams_and_an_ended_load_is_silent() {
         let (t, seen) = recorded(None);
-        t.streamed(10);
+        t.streamed(10, None);
         t.read(5);
         t.restart();
-        t.streamed(20);
+        t.streamed(20, None);
         t.begin(LoadPhase::Writing);
         assert_eq!(seen.lock().last().unwrap().bytes, 30);
         t.end();
         let before = seen.lock().len();
         std::thread::sleep(EVERY);
-        t.streamed(5 << 20);
+        t.streamed(5 << 20, None);
         t.begin(LoadPhase::Writing);
         t.done();
         assert_eq!(seen.lock().len(), before);
@@ -671,11 +1086,11 @@ mod tests {
     fn copied_quads_are_work_but_not_loaded_quads() {
         let (t, _) = recorded(Some(800));
         t.copying(10);
-        t.encoded(5);
+        t.encoded(5, None);
         assert_eq!(t.parsed(), 0.25);
         t.copied();
         assert_eq!(t.parsed(), 0.5);
-        t.encoded(3);
+        t.encoded(3, None);
         assert_eq!(t.quads.load(Ordering::Relaxed), 3);
         assert_eq!(t.parsed(), 0.5);
     }
@@ -694,7 +1109,7 @@ mod tests {
     #[test]
     fn an_empty_input_has_no_fraction_to_divide_by() {
         let (t, seen) = recorded(Some(0));
-        t.encoded(0);
+        t.encoded(0, None);
         assert_eq!(t.parsed(), 0.0);
         t.done();
         assert_eq!(seen.lock().last().unwrap().fraction, 1.0);

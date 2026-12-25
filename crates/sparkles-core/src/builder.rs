@@ -1285,6 +1285,7 @@ impl Builder {
         });
         let scope = Arc::new(scope);
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
+        let file = self.load.as_deref().and_then(|load| load.file(src));
         let document = self.load.as_deref().map(|load| load.document(src));
         let read = document.as_ref().map(|d| move |n: u64| d.read(n));
         let on_read = read
@@ -1299,6 +1300,7 @@ impl Builder {
                 // error, discard any incomplete batch without retrying I/O.
                 let mut encoder = self.encoder(scope.clone());
                 encoder.flush_on_drop = false;
+                encoder.file = file;
                 encoder
             },
             sink_err: Arc::clone(&sink_err),
@@ -1313,6 +1315,9 @@ impl Builder {
             Err(e) => {
                 if let Some(se) = sink_err.lock().take() {
                     return Err(AddSourceError::Sink(se));
+                }
+                if let Some(document) = document {
+                    document.fail(&e);
                 }
                 self.record_failure(&e);
                 Err(AddSourceError::Source(e))
@@ -1392,6 +1397,7 @@ impl Builder {
             keybuf: Vec::with_capacity(128),
             iri_buf: Vec::new(),
             taken: 0,
+            file: None,
             flush_on_drop: true,
             last: Default::default(),
             tapped: Vec::new(),
@@ -1403,13 +1409,15 @@ impl Builder {
     /// local id replaced by the rank of its key. The hot keys of the batch (see
     /// [`hotkeys`]) are left out of the partial vocabulary. They are numbered after the
     /// ranks in the order of their hot ids, and the list of their hot ids is written
-    /// instead. `order` and `rank` are buffers kept by the encoder.
+    /// instead. `order` and `rank` are buffers kept by the encoder. The quads count for
+    /// the source at `file` of the load.
     fn write_batch(
         &self,
         keys: &KeySet,
         quads: &QuadBuf,
         order: &mut Vec<u32>,
         rank: &mut Vec<u32>,
+        file: Option<usize>,
     ) -> Result<()> {
         if quads.is_empty() {
             return Ok(());
@@ -1486,7 +1494,7 @@ impl Builder {
             })
             .map_err(|_| Error::invalid("bulk input count overflow"))?;
         if let Some(load) = &self.load {
-            load.encoded(quads.len() as u64);
+            load.encoded(quads.len() as u64, file);
         }
         if quads.named_graphs() {
             self.named_graphs.store(true, Ordering::Relaxed);
@@ -2630,6 +2638,8 @@ pub struct Encoder<'b> {
     iri_buf: Vec<u8>,
     /// quads taken, for the [`InterruptFn`] calls
     taken: u64,
+    /// the position of the document among the sources of a tracked load
+    file: Option<usize>,
     flush_on_drop: bool,
     /// the last subject and predicate IRIs and their batch-local ids: N-Triples files
     /// usually repeat them on consecutive lines
@@ -3060,8 +3070,13 @@ impl Encoder<'_> {
         self.tap_keys.clear();
         let written = self.b.workers.get().and_then(|pool| {
             pool.install(|| {
-                self.b
-                    .write_batch(&self.keys, &self.quads, &mut self.order, &mut self.rank)
+                self.b.write_batch(
+                    &self.keys,
+                    &self.quads,
+                    &mut self.order,
+                    &mut self.rank,
+                    self.file,
+                )
             })
         });
         // the next batch reuses the memory of this one, and its local ids start over

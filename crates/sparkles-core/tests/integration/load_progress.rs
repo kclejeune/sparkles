@@ -3,7 +3,9 @@ use sparkles_core::commit::CommitKind;
 use sparkles_core::guard::WriteOptions;
 use sparkles_core::io::{ParseMode, RdfFormat, Source};
 use sparkles_core::store::{ReplaceTarget, Store, StoreOptions};
-use sparkles_core::task::{Control, LoadObserver, LoadPhase, LoadProgress, Progress};
+use sparkles_core::task::{
+    Control, LoadFileState, LoadObserver, LoadPhase, LoadProgress, Progress,
+};
 use sparkles_core::{Error, Result};
 use std::sync::{Arc, Mutex};
 
@@ -250,6 +252,80 @@ fn a_transactional_load_only_parses_and_writes() {
     assert_eq!(seen.lock().unwrap().last().unwrap().quads, 20);
 }
 
+/// Three sources that differ in size, of which two share a name.
+fn three_files() -> [Source; 3] {
+    [("a.nt", 0, 3000), ("b.nt", 3000, 10), ("a.nt", 4000, 500)].map(|(name, from, n)| {
+        let mut src = source(triples(from, n));
+        src.name = name.into();
+        src
+    })
+}
+
+#[test]
+fn every_way_of_loading_reports_each_file() {
+    let sizes = three_files().map(|s| match s.data {
+        sparkles_core::io::SourceData::Bytes(b) => b.len() as u64,
+        _ => unreachable!(),
+    });
+    for bulk in [true, false] {
+        for filled in [true, false] {
+            for replace in [true, false] {
+                let what = format!("bulk={bulk} filled={filled} replace={replace}");
+                let store = store(bulk);
+                if filled {
+                    store.load(&[source(triples(9000, 50))]).unwrap();
+                }
+                let (opts, seen) = observed();
+                let sources = three_files();
+                if replace {
+                    store
+                        .replace_with(ReplaceTarget::All, &sources, CommitKind::GspPut, &opts)
+                        .unwrap();
+                } else {
+                    store.load_with(&sources, CommitKind::Load, &opts).unwrap();
+                }
+                phases(&seen);
+                let seen = seen.lock().unwrap();
+                assert!(
+                    seen[0]
+                        .files
+                        .iter()
+                        .all(|f| f.state == LoadFileState::Pending)
+                );
+                for p in seen.iter() {
+                    let names: Vec<_> = p.files.iter().map(|f| &*f.name).collect();
+                    assert_eq!(names, ["a.nt", "b.nt", "a.nt"], "{what}");
+                    if p.phase > LoadPhase::Parsing {
+                        assert_eq!(p.count_files(LoadFileState::Done), 3, "{what}");
+                    }
+                }
+                let last = &seen.last().unwrap().files;
+                assert_eq!([0, 1, 2].map(|i| last[i].quads), [3000, 10, 500], "{what}");
+                assert_eq!([0, 1, 2].map(|i| last[i].bytes), sizes, "{what}");
+                assert_eq!([0, 1, 2].map(|i| last[i].total_bytes), sizes.map(Some));
+                assert!(last.iter().all(|f| f.estimated_remaining.is_none()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_fails_is_named_by_the_last_report() {
+    for bulk in [true, false] {
+        let mut sources = three_files();
+        sources[1].data = sparkles_core::io::SourceData::Bytes(b"<urn:s> <urn:p> .\n".to_vec());
+        let (opts, seen) = observed();
+        store(bulk)
+            .load_with(&sources, CommitKind::Load, &opts)
+            .unwrap_err();
+        let seen = seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_ne!(last.phase, LoadPhase::Done);
+        assert_eq!(last.files[1].state, LoadFileState::Failed, "bulk={bulk}");
+        assert_eq!(last.count_files(LoadFileState::Failed), 1);
+    }
+}
+
 #[test]
 fn a_replace_reports_like_a_load() {
     for bulk in [true, false] {
@@ -326,6 +402,7 @@ fn a_mapped_load_reports_without_a_size() {
     phases(&seen);
     let last = seen.lock().unwrap().last().unwrap().clone();
     assert_eq!((last.quads, last.total_bytes), (3000, None));
+    assert!(last.files.is_empty());
 }
 
 #[test]

@@ -10214,7 +10214,9 @@ impl Store {
             ));
         }
         // The producer has no size, so there is no fraction before it ends.
-        o.track_load(|| None, |o| self.load_mapped(graph, o, produce))
+        o.track_load(crate::task::LoadInput::default, |o| {
+            self.load_mapped(graph, o, produce)
+        })
     }
 
     fn load_mapped(
@@ -10403,7 +10405,7 @@ impl Store {
             }
         }
         o.track_load(
-            || crate::task::total_bytes(sources),
+            || crate::task::LoadInput::of(sources),
             |o| self.load_graph_tracked(sources, o, replace, graph, resolve),
         )
     }
@@ -10430,9 +10432,12 @@ impl Store {
             }
             let mut runs = (replace || bulk_add).then(SortedQuadSpooler::with_defaults);
             let mut parsed = 0usize;
+            // the parsed quads that the tracker knows of
+            let mut counted = 0usize;
             let mut keys = 0usize;
             for source in sources {
                 o.check()?;
+                let file = tracker.and_then(|t| t.file(source));
                 let mut labels = std::collections::HashMap::new();
                 crate::io::parse_source_tracked(source, tracker, |q| {
                     o.check()?;
@@ -10440,9 +10445,10 @@ impl Store {
                         .checked_add(1)
                         .ok_or_else(|| Error::invalid("load input count overflow"))?;
                     if let Some(t) = tracker
-                        && parsed.is_multiple_of(TRACK_QUADS)
+                        && parsed - counted >= TRACK_QUADS
                     {
-                        t.encoded(TRACK_QUADS as u64);
+                        t.encoded((parsed - counted) as u64, file);
+                        counted = parsed;
                     }
                     keys = keys
                         .checked_add(parsed_quad_reifier_keys(&q))
@@ -10496,9 +10502,12 @@ impl Store {
                     }
                     Ok(())
                 })?;
+                if let Some(t) = tracker {
+                    t.encoded((parsed - counted) as u64, file);
+                    counted = parsed;
+                }
             }
             if let Some(t) = tracker {
-                t.encoded((parsed % TRACK_QUADS) as u64);
                 // Runs can still go through a rebuild, which reports its own phases.
                 if runs.is_none() {
                     t.begin(LoadPhase::Writing);
@@ -10588,7 +10597,7 @@ impl Store {
             .iter()
             .all(|s| matches!(s.data, crate::io::SourceData::File(_)));
         o.track_load(
-            || crate::task::total_bytes(sources),
+            || crate::task::LoadInput::of(sources),
             |o| {
                 let plan = self
                     .source_plan(entry, sources, o, false)
@@ -10702,6 +10711,8 @@ impl Store {
         let mut stored = std::collections::HashSet::new();
         let mut prefixes = BTreeMap::new();
         let mut parsed = 0usize;
+        // the parsed quads that the tracker knows of
+        let mut counted = 0usize;
         let mut parsed_reifier_keys = 0usize;
         let mut early = None;
         // a refusal to take the writer lock returns as it is, as it did before staging
@@ -10740,6 +10751,7 @@ impl Store {
             for (n, s) in sources.iter().enumerate() {
                 o.check().map_err(SparqlLoadError::Store)?;
                 labels.push(std::collections::HashMap::new());
+                let file = tracker.and_then(|t| t.file(s));
                 let mut sink_err: Option<Error> = None;
                 let res = crate::io::parse_source_tracked(s, tracker, |mut q| {
                     let step = (|| -> Result<()> {
@@ -10762,9 +10774,10 @@ impl Store {
                             o.check()?;
                         }
                         if let Some(t) = tracker
-                            && parsed.is_multiple_of(TRACK_QUADS)
+                            && parsed - counted >= TRACK_QUADS
                         {
-                            t.encoded(TRACK_QUADS as u64);
+                            t.encoded((parsed - counted) as u64, file);
+                            counted = parsed;
                         }
                         let stage = if txn.is_none() {
                             crate::preview::RefusalStage::Prepare
@@ -10824,6 +10837,10 @@ impl Store {
                     }
                 };
                 prefixes.extend(p);
+                if let Some(t) = tracker {
+                    t.encoded((parsed - counted) as u64, file);
+                    counted = parsed;
+                }
             }
             if txn.is_none() || !staged.is_empty() {
                 open(&mut txn, &mut staged, &mut labels, &staged_sources)
@@ -10858,7 +10875,6 @@ impl Store {
             return Err(self.classify_refusal_after_drain(is_source, error, o));
         }
         if let Some(t) = tracker {
-            t.encoded((parsed % TRACK_QUADS) as u64);
             t.begin(LoadPhase::Writing);
         }
         let mut txn = txn.expect("the writer lock is taken before the commit");
@@ -10995,7 +11011,7 @@ impl Store {
             }
         }
         o.track_load(
-            || crate::task::total_bytes(sources),
+            || crate::task::LoadInput::of(sources),
             |o| self.replace_tracked(target, sources, kind, o, hook, declared_prefixes),
         )
     }
@@ -11034,7 +11050,7 @@ impl Store {
             };
             quads.retain(|q| !s.skip_dump_record(q));
             if let Some(t) = tracker {
-                t.encoded(quads.len() as u64);
+                t.encoded(quads.len() as u64, t.file(s));
             }
             prefixes.extend(p);
             let mut labels = std::collections::HashMap::new();
@@ -15879,15 +15895,10 @@ fn control_streams(sources: &[Source], o: &crate::guard::WriteOptions) -> Result
     for s in sources {
         if let crate::io::SourceData::Reader(r) = &s.data {
             if r.decoded() {
-                crate::io::decode_reader_source(
-                    r,
-                    crate::codec::Codec::None,
-                    s.max_decompressed,
-                    o,
-                )?;
+                crate::io::decode_reader_source(s, r, crate::codec::Codec::None, o)?;
             } else {
                 r.read_ahead(crate::codec::Codec::MAGIC_LEN, &|| o.check())?;
-                crate::io::decode_reader_source(r, s.codec()?, s.max_decompressed, o)?;
+                crate::io::decode_reader_source(s, r, s.codec()?, o)?;
             }
         }
     }

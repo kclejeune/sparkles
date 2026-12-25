@@ -348,18 +348,18 @@ impl WriteOptions {
         self.load_progress.as_ref()?.tracker()
     }
 
-    /// Run `load` with options that track it as one load of `total` bytes, when these
-    /// options observe loads. A load that runs as a step of a tracked one is not tracked
+    /// Run `load` with options that track it as one load of `input`, when these options
+    /// observe loads. A load that runs as a step of a tracked one is not tracked
     /// on its own.
     pub(crate) fn track_load<T, E>(
         &self,
-        total: impl FnOnce() -> Option<u64>,
+        input: impl FnOnce() -> crate::task::LoadInput,
         load: impl FnOnce(&WriteOptions) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
         let Some(observer) = &self.load_progress else {
             return load(self);
         };
-        let Some((observer, tracker)) = observer.start(total) else {
+        let Some((observer, tracker)) = observer.start(input) else {
             return load(self);
         };
         let tracked = WriteOptions {
@@ -371,7 +371,7 @@ impl WriteOptions {
         match result {
             Ok(_) => tracker.done(),
             // A stream that the caller still holds must not report after the failure.
-            Err(_) => tracker.end(),
+            Err(_) => tracker.fail(),
         }
         result
     }

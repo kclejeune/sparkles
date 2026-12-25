@@ -12,12 +12,13 @@
 //! [`Progress::as_fn`].
 //!
 //! A load reports more than a fraction. Its [`LoadObserver`] receives a [`LoadProgress`]
-//! with the phase, the counts and the predicted time remaining.
+//! with the phase, the counts, the predicted time remaining and a [`LoadFile`] for each
+//! source.
 
 mod load;
 
-pub use load::{LoadObserver, LoadPhase, LoadProgress, human_count};
-pub(crate) use load::{LoadTracker, total_bytes};
+pub use load::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count};
+pub(crate) use load::{LoadInput, LoadTracker};
 
 use crate::error::{Error, Result};
 use std::sync::Arc;

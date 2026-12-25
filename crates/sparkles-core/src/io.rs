@@ -193,23 +193,24 @@ impl Source {
     }
 }
 
-/// Put the decompressing reader of `codec` in front of `reader`, checking `controls`
-/// before every read of the raw stream. The raw bytes count for the load that `controls`
-/// track.
+/// Put the decompressing reader of `codec` in front of `reader`, the stream of `src`,
+/// checking `controls` before every read of the raw stream. The raw bytes count for the
+/// load that `controls` track.
 pub(crate) fn decode_reader_source(
+    src: &Source,
     reader: &ReaderSource,
     codec: Codec,
-    max_decompressed: Option<u64>,
     controls: &crate::guard::WriteOptions,
 ) -> Result<()> {
     if let Some(tracker) = controls.load_tracker() {
+        let file = tracker.file(src);
         let tracker = tracker.clone();
-        reader.meter(Arc::new(move |n| tracker.streamed(n)));
+        reader.meter(Arc::new(move |n| tracker.streamed(n, file)));
     }
     let controls = controls.clone();
     let check: sparkles_io::io::CheckFn =
         Arc::new(move || controls.check().map_err(std::io::Error::other));
-    Ok(reader.decode_with_check(codec.to_io(), max_decompressed, check)?)
+    Ok(reader.decode_with_check(codec.to_io(), src.max_decompressed, check)?)
 }
 
 /// The compression of a stream, detected like [`Source::codec`] (magic bytes, then the
@@ -350,9 +351,12 @@ fn tracked<T>(
     if document.counts() {
         input.on_read = Some(&on_read);
     }
-    let parsed = parse(&input)?;
-    document.finish();
-    Ok(parsed)
+    let parsed = parse(&input);
+    match &parsed {
+        Ok(_) => document.finish(),
+        Err(e) => document.fail(e),
+    }
+    parsed
 }
 
 /// Parse a borrowed, already-decoded RDF stream with the strict reader and nesting

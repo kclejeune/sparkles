@@ -1082,6 +1082,7 @@ impl Store {
         let mut counted = 0usize;
         for s in sources {
             o.check().map_err(SparqlLoadError::Store)?;
+            let file = tracker.and_then(|t| t.file(s));
             let mut labels = std::collections::HashMap::new();
             let mut sink_err: Option<Error> = None;
             let mut batch = Vec::new();
@@ -1092,7 +1093,7 @@ impl Store {
                     if let Some(t) = tracker
                         && staged - counted >= TRACK_QUADS
                     {
-                        t.encoded((staged - counted) as u64);
+                        t.encoded((staged - counted) as u64, file);
                         counted = staged;
                     }
                     if (stage.rows.len() + batch.len()).is_multiple_of(INTERRUPT_EVERY as usize) {
@@ -1182,7 +1183,7 @@ impl Store {
             })?;
             prefixes.extend(p);
             if let Some(t) = tracker {
-                t.encoded((stage.rows.len() - counted) as u64);
+                t.encoded((stage.rows.len() - counted) as u64, file);
                 counted = stage.rows.len();
             }
         }
