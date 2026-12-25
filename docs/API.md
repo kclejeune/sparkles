@@ -16140,9 +16140,11 @@ has claims only in the timeline of its current state.
 Entries come in recorded order, or by the earliest start of their validity with
 `order: "valid"`. Every matching record is ranked, and the newest `limit` entries are kept.
 Entries without a time in the chosen order count as the oldest, and so do recorded times
-without a timezone. `truncated` is true when older entries were left out, or when the lookup
-of the facts that revise the listed ones reached its bound of 5,000 rows. A timeline that
-needs more than its memory budget fails with `507`.
+without a timezone. Times are compared at their full precision, below a millisecond too.
+`truncated` is true when older entries were left out, or when the lookup
+of the facts that revise the listed ones reached its bound of 5,000 rows. A timeline fails
+with `507` when it needs more than its memory budget, which allows 64 MiB for the claims
+that are kept while they are ranked.
 
 ### Episodes
 
@@ -16182,9 +16184,10 @@ repeated call writes nothing and answers the first receipt with `replayed: true`
 message, `ifHead` and `dryRun` do not take part in that key. When the dataset's
 [redaction](#memory-settings) covers every write, an episode that holds a secret fails
 with `secret-detected` before anything is stored. The check covers every value of the call,
-and the IRIs, literals and language tags again as they are stored, after prefixes and
-escapes are resolved. An episode whose records would exceed the 24 MiB limit of a proposal
-fails with `413` and the code `too-large`. Each fact repeats its author, so a long author
+and the values that are stored in another form again: the IRIs, literals and language tags
+after prefixes and escapes are resolved, the times trimmed and in UTC, and the message
+trimmed. An episode whose proposal would exceed 24 MiB as JSON fails with `413` and the
+code `too-large`. Each fact repeats its author, so a long author
 IRI counts once per fact.
 
 **`POST /{ds}/recall`** runs `recall` in its JSON format, for the memory browser of the
