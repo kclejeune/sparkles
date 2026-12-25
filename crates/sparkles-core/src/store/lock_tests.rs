@@ -354,11 +354,11 @@ fn a_forked_child_dropping_the_guard_keeps_the_parents_lock() {
         // without running destructors or atexit handlers.
         unsafe { libc::_exit(0) };
     }
-    let mut status = 0;
-    // SAFETY: `child` is a valid child PID returned by `fork` and `&mut status` is a
-    // valid writable pointer to a `c_int`.
-    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    let child = rustix::process::Pid::from_raw(child).unwrap();
+    let (_, status) = rustix::process::waitpid(Some(child), rustix::process::WaitOptions::empty())
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_status(), Some(0));
     assert!(
         matches!(lock_database(dir.path()), Err(Error::Locked { .. })),
         "a forked child's drop released the parent's database lock"

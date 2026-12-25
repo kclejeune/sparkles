@@ -1631,11 +1631,8 @@ fn partial_compaction_at_scale() {
                 copy_dir(&base, &run);
                 // the copy's dirty pages would otherwise be written back while the
                 // compaction syncs its files
-                // SAFETY: sync has no preconditions
                 #[cfg(unix)]
-                unsafe {
-                    libc::sync()
-                };
+                rustix::fs::sync();
                 let s = Store::open(&run, crate::store::flat_options()).unwrap();
                 let mut seed = 0x5eed_u64 + size;
                 let mut rnd = |m: u64| {

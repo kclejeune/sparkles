@@ -149,37 +149,22 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "text"))]
     mod linux {
+        use rustix::thread::{CpuSet, Pid, sched_getaffinity, sched_setaffinity};
+
         /// Run the calling thread only on `cpus`.
         pub fn pin(cpus: &[usize]) {
-            // SAFETY: CPU_SET writes within the zeroed set, and sched_setaffinity reads
-            // size_of::<cpu_set_t>() bytes of it.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                for &c in cpus {
-                    libc::CPU_SET(c, &mut set);
-                }
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            let mut set = CpuSet::new();
+            for &c in cpus {
+                set.set(c);
             }
+            let _ = sched_setaffinity(None, &set);
         }
 
         /// The CPUs the thread `tid` of this process may run on, or the calling thread's
         /// for 0.
         pub fn cpus(tid: i32) -> Option<Vec<usize>> {
-            // SAFETY: a zeroed cpu_set_t is an empty set, and sched_getaffinity writes at
-            // most size_of::<cpu_set_t>() bytes into it.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                if libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
-                    != 0
-                {
-                    return None;
-                }
-                Some(
-                    (0..libc::CPU_SETSIZE as usize)
-                        .filter(|&c| libc::CPU_ISSET(c, &set))
-                        .collect(),
-                )
-            }
+            let set = sched_getaffinity(Pid::from_raw(tid)).ok()?;
+            Some((0..CpuSet::MAX_CPU).filter(|&c| set.is_set(c)).collect())
         }
 
         /// The ids of this process's threads.

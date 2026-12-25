@@ -1120,8 +1120,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn numeric_expected_page(at: usize, len: usize) -> std::collections::BTreeSet<usize> {
         // Independent SPKVNUM4 byte layout and system page size, not locate().
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let ps = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let ps = rustix::param::page_size();
         (at / ps..(at + len).div_ceil(ps)).collect()
     }
 
@@ -1411,44 +1410,27 @@ pub(crate) mod tests {
         if numeric_profile_child("cold_numeric_value_is_observed_before_load") {
             return;
         }
-        use std::os::fd::AsRawFd;
         let (dir, num) = numeric_profile_fixture();
         let Bytes::Map(map) = &num.bytes else {
             panic!("owned mapped fixture")
         };
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let ps = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let ps = rustix::param::page_size();
         let id = 16001;
         let at = numeric_value_offset(id) / ps * ps;
         assert!(at >= ps && at + ps < map.len());
         let file = File::open(dir.path().join(FILE)).unwrap();
         file.sync_all().unwrap();
-        // SAFETY: the live private mapping is immutable. These operations affect only
-        // its owned pages/PTEs, and never truncate or scan the mapped bytes.
-        unsafe {
-            assert_eq!(
-                libc::madvise(map.as_ptr().cast_mut().cast(), map.len(), libc::MADV_RANDOM),
-                0
-            );
-            assert_eq!(
-                libc::madvise(
-                    map.as_ptr().cast_mut().cast(),
-                    map.len(),
-                    libc::MADV_DONTNEED
-                ),
-                0
-            );
-            assert_eq!(
-                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED),
-                0
-            );
-        }
+        map.advise(memmap2::Advice::Random).unwrap();
+        // SAFETY: the read-only mapping shares its pages with the page cache, and the file
+        // is never written again, so a dropped page reads back with the same bytes.
+        unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) }.unwrap();
+        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
         let resident = || {
             let mut state = 0u8;
-            // SAFETY: at is a page-aligned offset inside this live owned mapping;
-            // state supplies the one initialized output byte for one page.
-            let rc =
-                unsafe { libc::mincore(map.as_ptr().add(at).cast_mut().cast(), ps, &mut state) };
+            let page = map[at..].as_ptr().cast_mut().cast();
+            // SAFETY: page is a page-aligned address in this live owned mapping, with a
+            // whole page after it. state supplies the one output byte for that page.
+            let rc = unsafe { libc::mincore(page, ps, &mut state) };
             assert_eq!(rc, 0);
             state & 1
         };

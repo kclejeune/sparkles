@@ -1529,6 +1529,8 @@ fn background_oracle_requires_a_fresh_transaction_in_one_successful_sync() {
 fn direct_io_available(dir: &Path) -> bool {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     const BLOCK: usize = 4096;
+    #[repr(align(4096))]
+    struct Block([u8; BLOCK]);
     let probe = dir.join("direct-probe");
     let ok = (|| {
         let f = std::fs::OpenOptions::new()
@@ -1538,18 +1540,10 @@ fn direct_io_available(dir: &Path) -> bool {
             .custom_flags(libc::O_DIRECT | libc::O_DSYNC)
             .open(&probe)
             .ok()?;
-        let layout = std::alloc::Layout::from_size_align(BLOCK, BLOCK).unwrap();
-        // SAFETY: the layout has a nonzero size, and the block is freed below
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `ptr` holds BLOCK zeroed bytes that nothing else uses
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, BLOCK) };
+        let mut block = Box::new(Block([0; BLOCK]));
+        let buf = &mut block.0;
         buf[0] = 1;
         let ok = f.write_at(buf, 0).ok() == Some(BLOCK) && f.read_at(buf, 0).ok() == Some(BLOCK);
-        // SAFETY: allocated above with the same layout
-        unsafe { std::alloc::dealloc(ptr, layout) };
         ok.then_some(())
     })()
     .is_some();

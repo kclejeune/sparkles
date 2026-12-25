@@ -23,6 +23,7 @@
 //! or less, and the test fails when it cannot open one. It builds on Linux only.
 #![cfg(target_os = "linux")]
 
+use rustix::time::ClockId;
 use sparkles_core::builder::{BuildOptions, VocabCodec};
 use sparkles_core::history::{At, HistoryOptions};
 use sparkles_core::io::{RdfFormat, Source};
@@ -295,13 +296,8 @@ impl Out {
 const OTHER_THREADS_US: u64 = 20_000;
 
 /// A CPU-time clock in microseconds.
-fn cpu_us(clock: libc::clockid_t) -> i64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid clock id and a pointer to a live timespec.
-    assert_eq!(unsafe { libc::clock_gettime(clock, &mut t) }, 0);
+fn cpu_us(clock: ClockId) -> i64 {
+    let t = rustix::time::clock_gettime(clock);
     t.tv_sec * 1_000_000 + t.tv_nsec / 1000
 }
 
@@ -311,8 +307,8 @@ fn cpu_us(clock: libc::clockid_t) -> i64 {
 /// difference is off only by the calling thread's time between the two reads, which is
 /// signed; `us_since` clamps an interval at zero.
 fn other_thread_us() -> i64 {
-    let process = cpu_us(libc::CLOCK_PROCESS_CPUTIME_ID);
-    process - cpu_us(libc::CLOCK_THREAD_CPUTIME_ID)
+    let process = cpu_us(ClockId::ProcessCPUTime);
+    process - cpu_us(ClockId::ThreadCPUTime)
 }
 
 /// Wait until the process's other threads have used less than 0.1 ms of CPU time in 50 ms,
@@ -900,9 +896,9 @@ fn joined_threads_count_as_other_threads() {
     let before = other_thread_us();
     std::thread::spawn(|| {
         // 300 ms of this thread's own CPU time, however busy the machine is
-        let start = cpu_us(libc::CLOCK_THREAD_CPUTIME_ID);
+        let start = cpu_us(ClockId::ThreadCPUTime);
         let mut x = 0u64;
-        while cpu_us(libc::CLOCK_THREAD_CPUTIME_ID) - start < 300_000 {
+        while cpu_us(ClockId::ThreadCPUTime) - start < 300_000 {
             x = std::hint::black_box(x.wrapping_add(1));
         }
     })

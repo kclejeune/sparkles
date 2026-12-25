@@ -4791,7 +4791,6 @@ mod tests {
         if isolated_vocab_profile("cold_offset_is_observed_before_lookup") {
             return;
         }
-        use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let keys = profile_keys(dir.path(), 65536);
         let vocab = Vocab::open(dir.path()).unwrap();
@@ -4804,30 +4803,11 @@ mod tests {
         assert!(at >= page && at + page < offsets.len());
         let file = File::open(dir.path().join("vocab.off")).unwrap();
         file.sync_all().unwrap();
-        // SAFETY: the whole mapping is an owned immutable test file. DONTNEED drops
-        // only its PTEs; fadvise then requests eviction only of this file's pages.
-        unsafe {
-            assert_eq!(
-                libc::madvise(
-                    offsets.as_ptr().cast_mut().cast(),
-                    offsets.len(),
-                    libc::MADV_RANDOM
-                ),
-                0
-            );
-            assert_eq!(
-                libc::madvise(
-                    offsets.as_ptr().cast_mut().cast(),
-                    offsets.len(),
-                    libc::MADV_DONTNEED
-                ),
-                0
-            );
-            assert_eq!(
-                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED),
-                0
-            );
-        }
+        offsets.advise(memmap2::Advice::Random).unwrap();
+        // SAFETY: the read-only mapping shares its pages with the page cache, and the file
+        // is never written again, so a dropped page reads back with the same bytes.
+        unsafe { offsets.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) }.unwrap();
+        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
         let resident = || {
             let mut state = 0u8;
             // SAFETY: at is a page-aligned offset inside the live mapping and state

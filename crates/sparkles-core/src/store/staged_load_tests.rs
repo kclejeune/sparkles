@@ -1424,14 +1424,11 @@ fn a_stage_marker_must_be_a_small_regular_file() {
     let linked = stage("linked");
     std::os::unix::fs::symlink(&valid, linked.join(staged_load::STAGE_MARKER)).unwrap();
     let fifo = stage("fifo");
-    let c = std::ffi::CString::new(
-        fifo.join(staged_load::STAGE_MARKER)
-            .as_os_str()
-            .as_encoded_bytes(),
+    nix::unistd::mkfifo(
+        &fifo.join(staged_load::STAGE_MARKER),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
     )
     .unwrap();
-    // SAFETY: `c` is a NUL-terminated path that outlives the call.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let large = stage("large");
     let mut big = staged_load::marker_bytes(id);
     big.extend(std::iter::repeat_n(b'\n', 1 << 20));
