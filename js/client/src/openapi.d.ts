@@ -3568,7 +3568,10 @@ export interface paths {
     };
     "/$/running/{id}": {
         parameters: EmptyParameters;
-        /** Inspect a running query */
+        /**
+         * Inspect a running query
+         * @description One active query of the caller, or of anyone for a server administrator. A query that was sent with `Sparkles-Progress: true` also has its plan, the counts of its operators and the operators that take the most time, and stays readable for 60 seconds after its end with `state: "ended"`. `Accept: text/event-stream` follows such a query. A `plan` event holds the planned tree, a `progress` event every 250 ms holds the operators that changed, and an `end` event holds the outcome, every operator and the executed plan. An `error` event with code `access-changed` ends the stream of a caller who lost access. The stream waits up to 5 seconds for a query that has not arrived, and answers `409` with code `no-progress` for a query without the header.
+         */
         get: operations["getRunningQuery"];
         put?: never;
         post?: never;
@@ -13082,6 +13085,34 @@ export interface components {
             warnings: string[];
             warningsTruncated: boolean;
         };
+        /** @description What one operator of a query has done so far. */
+        OperatorProgress: {
+            /** @description The batches it has handed to its parent. */
+            batches: number;
+            /** @description The processor time of the thread that ran the operator itself. */
+            cpuMs?: number;
+            /** @description How much of its index range a scan has read, from 0 to 1. */
+            fraction?: number;
+            /** @description The operator's path in the plan, such as `0.1.2`. */
+            id: string;
+            /** @description The query memory it holds. */
+            memoryBytes?: number;
+            memoryPeakBytes?: number;
+            /** @description How many times its estimate its rows are, once that is 10. */
+            overEstimate?: number;
+            /** @description The rows it has produced. */
+            rows: number;
+            /** @description The time spent in the operator itself. */
+            selfMs: number;
+            /** @description The bytes it wrote to spill files. */
+            spilledBytes?: number;
+            /** @description When it was first asked for a row, since the query started. */
+            startedMs?: number;
+            /** @enum {string} */
+            state: "waiting" | "running" | "done" | "skipped";
+            /** @description The time spent in the operator and those below it. */
+            totalMs: number;
+        };
         /** @description What applying an RDF Patch did. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`. */
         PatchResult: {
             /** @description A `TA` row aborted the patch, and nothing was applied. */
@@ -13446,6 +13477,16 @@ export interface components {
         /** @description Keys whose current version differs from the inventory. */
         ProtectedVisibility: {
             shadowedObjects: string[];
+        };
+        /** @description An operator that takes a large part of a query's time. */
+        QueryHotspot: {
+            /** @description Whether the share is over one half. */
+            hot: boolean;
+            id: string;
+            operator: string;
+            selfMs: number;
+            /** @description Its part of the time of all operators so far, from 0 to 1. */
+            share: number;
         };
         /** @description The dataset's query-time reasoning setting: the mode of a query that names none, the profile and rules that derive on demand, the input graphs, the budget of a derivation and the policy for a stale materialization. */
         QueryReasoningSetting: {
@@ -14793,30 +14834,49 @@ export interface components {
             /** @enum {string} */
             status: "ok" | "unavailable";
         };
-        /** @description One active query. */
+        /** @description One active query. The members from `plan` on belong to a query that was sent with `Sparkles-Progress: true` and are absent from the list. */
         RunningQuery: {
             branch: string;
             dataset: string;
             elapsedMs: number;
+            /** @description At most five operators, the one with the most time of its own first. */
+            hotspots?: components["schemas"]["QueryHotspot"][];
             /** @description The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope. */
             id: string;
             /** @description Bytes charged to the budget of the whole query, including the graph view that its access policy prepared, at its last resource check. */
             memoryBytes: number;
             /** @description The query's memory budget. Absent when it has none. */
             memoryLimitBytes?: number;
+            /** @description The operators, each before those below it. */
+            nodes?: components["schemas"]["OperatorProgress"][];
+            /** @description The part of the query memory that the operators hold. */
+            operatorMemoryBytes?: number;
+            /**
+             * @description How the query ended.
+             * @enum {string}
+             */
+            outcome?: "ok" | "cancelled" | "timeout" | "budget" | "error";
             /**
              * @description What the query is doing now.
              * @enum {string}
              */
             phase: "planning" | "executing" | "sorting" | "aggregating" | "streaming";
+            /** @description The planned tree while the query runs, and the executed one afterwards. */
+            plan?: components["schemas"]["CursorPlan"];
             principal: string;
             /** @description A server-issued identifier for this particular execution. */
             registration: string;
             /** @description Solutions, or triples of a graph query, that the executor has handed to the response so far. */
             rowsEmitted: number;
+            /** @description The solutions or triples handed to the response. */
+            rowsSent?: number;
+            spilledBytes?: number;
             startedAt: string;
-            /** @enum {string} */
-            state: "running" | "cancelling";
+            /**
+             * @description `ended` for a query with progress, for 60 seconds after its end.
+             * @enum {string}
+             */
+            state: "running" | "cancelling" | "ended";
             /** @description The query's timeout. Absent when it has none. It counts from the start of execution and excludes time spent waiting for the client, so elapsedMs can exceed it. */
             timeoutMs?: number;
         };
@@ -30316,13 +30376,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The active query. */
+            /** @description The query, or its events. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["RunningQuery"];
+                    "text/event-stream": string;
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -33977,6 +34038,8 @@ export interface operations {
                 default?: components["parameters"]["gspDefault"];
             };
             header?: {
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
@@ -34210,6 +34273,8 @@ export interface operations {
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
                 "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
@@ -36709,6 +36774,8 @@ export interface operations {
                 "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
             };
             path: {
                 /** @description The dataset name. */
@@ -36834,6 +36901,8 @@ export interface operations {
                 "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
@@ -37007,6 +37076,8 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
@@ -37107,6 +37178,8 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
@@ -37457,6 +37530,8 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */
@@ -37557,6 +37632,8 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
                 /** @description Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`. */

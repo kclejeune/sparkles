@@ -26663,6 +26663,79 @@
         ],
         "type": "object"
       },
+      "OperatorProgress": {
+        "description": "What one operator of a query has done so far.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-query-progress"
+        },
+        "properties": {
+          "batches": {
+            "description": "The batches it has handed to its parent.",
+            "type": "integer"
+          },
+          "cpuMs": {
+            "description": "The processor time of the thread that ran the operator itself.",
+            "type": "number"
+          },
+          "fraction": {
+            "description": "How much of its index range a scan has read, from 0 to 1.",
+            "type": "number"
+          },
+          "id": {
+            "description": "The operator's path in the plan, such as `0.1.2`.",
+            "type": "string"
+          },
+          "memoryBytes": {
+            "description": "The query memory it holds.",
+            "type": "integer"
+          },
+          "memoryPeakBytes": {
+            "type": "integer"
+          },
+          "overEstimate": {
+            "description": "How many times its estimate its rows are, once that is 10.",
+            "type": "number"
+          },
+          "rows": {
+            "description": "The rows it has produced.",
+            "type": "integer"
+          },
+          "selfMs": {
+            "description": "The time spent in the operator itself.",
+            "type": "number"
+          },
+          "spilledBytes": {
+            "description": "The bytes it wrote to spill files.",
+            "type": "integer"
+          },
+          "startedMs": {
+            "description": "When it was first asked for a row, since the query started.",
+            "type": "number"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "running",
+              "done",
+              "skipped"
+            ],
+            "type": "string"
+          },
+          "totalMs": {
+            "description": "The time spent in the operator and those below it.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "rows",
+          "batches",
+          "selfMs",
+          "totalMs"
+        ],
+        "type": "object"
+      },
       "PatchResult": {
         "additionalProperties": true,
         "description": "What applying an RDF Patch did. With `receipt=true` or `Accept: application/x-sparkles+json` the body also has the members of a `Receipt`.",
@@ -27795,6 +27868,39 @@
         },
         "required": [
           "shadowedObjects"
+        ],
+        "type": "object"
+      },
+      "QueryHotspot": {
+        "description": "An operator that takes a large part of a query's time.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-query-progress"
+        },
+        "properties": {
+          "hot": {
+            "description": "Whether the share is over one half.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "operator": {
+            "type": "string"
+          },
+          "selfMs": {
+            "type": "number"
+          },
+          "share": {
+            "description": "Its part of the time of all operators so far, from 0 to 1.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "operator",
+          "selfMs",
+          "share",
+          "hot"
         ],
         "type": "object"
       },
@@ -32257,7 +32363,7 @@
         "type": "object"
       },
       "RunningQuery": {
-        "description": "One active query.",
+        "description": "One active query. The members from `plan` on belong to a query that was sent with `Sparkles-Progress: true` and are absent from the list.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -32271,6 +32377,13 @@
           "elapsedMs": {
             "type": "integer"
           },
+          "hotspots": {
+            "description": "At most five operators, the one with the most time of its own first.",
+            "items": {
+              "$ref": "#/components/schemas/QueryHotspot"
+            },
+            "type": "array"
+          },
           "id": {
             "description": "The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope.",
             "type": "string"
@@ -32283,6 +32396,28 @@
             "description": "The query's memory budget. Absent when it has none.",
             "type": "integer"
           },
+          "nodes": {
+            "description": "The operators, each before those below it.",
+            "items": {
+              "$ref": "#/components/schemas/OperatorProgress"
+            },
+            "type": "array"
+          },
+          "operatorMemoryBytes": {
+            "description": "The part of the query memory that the operators hold.",
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "How the query ended.",
+            "enum": [
+              "ok",
+              "cancelled",
+              "timeout",
+              "budget",
+              "error"
+            ],
+            "type": "string"
+          },
           "phase": {
             "description": "What the query is doing now.",
             "enum": [
@@ -32293,6 +32428,10 @@
               "streaming"
             ],
             "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/CursorPlan",
+            "description": "The planned tree while the query runs, and the executed one afterwards."
           },
           "principal": {
             "type": "string"
@@ -32305,13 +32444,22 @@
             "description": "Solutions, or triples of a graph query, that the executor has handed to the response so far.",
             "type": "integer"
           },
+          "rowsSent": {
+            "description": "The solutions or triples handed to the response.",
+            "type": "integer"
+          },
+          "spilledBytes": {
+            "type": "integer"
+          },
           "startedAt": {
             "type": "string"
           },
           "state": {
+            "description": "`ended` for a query with progress, for 60 seconds after its end.",
             "enum": [
               "running",
-              "cancelling"
+              "cancelling",
+              "ended"
             ],
             "type": "string"
           },
@@ -70725,8 +70873,9 @@
         "x-sparkles-permission": "any caller"
       },
       "get": {
+        "description": "One active query of the caller, or of anyone for a server administrator. A query that was sent with `Sparkles-Progress: true` also has its plan, the counts of its operators and the operators that take the most time, and stays readable for 60 seconds after its end with `state: \"ended\"`. `Accept: text/event-stream` follows such a query. A `plan` event holds the planned tree, a `progress` event every 250 ms holds the operators that changed, and an `end` event holds the outcome, every operator and the executed plan. An `error` event with code `access-changed` ends the stream of a caller who lost access. The stream waits up to 5 seconds for a query that has not arrived, and answers `409` with code `no-progress` for a query without the header.",
         "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-query-progress"
         },
         "operationId": "getRunningQuery",
         "parameters": [
@@ -70757,9 +70906,14 @@
                 "schema": {
                   "$ref": "#/components/schemas/RunningQuery"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "The active query."
+            "description": "The query, or its events."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -79229,6 +79383,14 @@
             }
           },
           {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Set false to omit RDFS on read, including DESCRIBE results.",
             "in": "query",
             "name": "rdfs",
@@ -79637,6 +79799,14 @@
                   "type": "string"
                 }
               ]
+            }
+          },
+          {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -85742,6 +85912,14 @@
             }
           },
           {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/timeout"
           },
           {
@@ -85942,6 +86120,14 @@
             "name": "Sparkles-Query-Owner",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -86390,6 +86576,14 @@
             }
           },
           {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Set false to omit RDFS on read, including DESCRIBE results.",
             "in": "query",
             "name": "rdfs",
@@ -86566,6 +86760,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "description": "Set false to omit RDFS on read, including DESCRIBE results.",
@@ -87442,6 +87644,14 @@
             }
           },
           {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Set false to omit RDFS on read, including DESCRIBE results.",
             "in": "query",
             "name": "rdfs",
@@ -87618,6 +87828,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+            "in": "header",
+            "name": "Sparkles-Progress",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "description": "Set false to omit RDFS on read, including DESCRIBE results.",
