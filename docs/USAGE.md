@@ -744,8 +744,7 @@ client disconnects.
 
 These requests run on the receiving thread:
 
-- A query whose previous run of the same kind took under 10 ms and returned a complete
-  answer.
+- A query that the server remembers as quick from an earlier run of the same kind.
 - The first run of a query on an idle server, when no other request is in flight and none
   has ended in the last 10 ms. The query must have a timeout, and its text must not contain
   `SERVICE` or a Unicode escape. This saves about 1.8 ms.
@@ -758,9 +757,11 @@ Other queries and updates run on the pool. Queries that read a past state with `
 one is quick.
 
 The server keeps this history separately for each combination of dataset, branch, query text,
-bindings, inference settings, response format and `send` limit. A slow, failed or incomplete
-run sends the next run of that combination to the pool. The server remembers up to 4,096
-combinations and clears the whole record when another arrives.
+bindings, inference settings, response format and `send` limit. Only a complete response that
+took under 10 ms marks a combination as quick. A slow or failed run sends the next run to the
+pool. A response that `send` stops early does not count as quick, but it leaves an earlier
+quick result in place. The server remembers up to 4,096 combinations and clears the whole
+record when another arrives.
 
 ### Threads on hybrid processors
 
@@ -826,7 +827,9 @@ query sizes below are upper limits, and the automatic values can be lower on a s
 | Automatic query pool | half the memory left after caches | the same, at most 2048 MiB |
 
 The automatic budget for one query also cannot exceed the query pool. With the pool turned
-off, it cannot exceed half the available memory.
+off, it cannot exceed half the available memory. The budget is never set below 1 MiB, even when
+the pool has zero capacity. Admission is a separate check, so such a pool still refuses every
+query that needs memory.
 
 The block cache matters most when the working set is larger than it. The 10.5M-triple
 benchmark touched about 378 MiB of blocks and ran at the same speed with 256 MiB as with
