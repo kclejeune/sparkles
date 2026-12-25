@@ -13,6 +13,7 @@ use crate::{http, outbound, rdfs, tools};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use sparkles::sparql::QueryExecution;
+use sparkles::sparql::progress::{Progress, ProgressSnapshot};
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::sparql::{QueryKind, QueryOptions};
 use sparkles::store::{Store, StoreOptions};
@@ -58,6 +59,11 @@ pub struct QueryArgs {
     /// Print the executed plan and timing after the results
     #[arg(long)]
     pub time: bool,
+    /// Profile the query's operators: report the slowest one every second while the query
+    /// runs, then print each operator's rows, time, processor time, memory and spilled
+    /// bytes, all on stderr (needs a local query)
+    #[arg(long, conflicts_with_all = ["explain", "live"])]
+    pub progress: bool,
     #[arg(long)]
     pub timeout: Option<f64>,
     /// Query a past state: N, commit:N, time:<RFC 3339>, snapshot:NAME (needs --loc)
@@ -147,6 +153,7 @@ pub fn run(
         explain,
         live,
         time,
+        progress,
         timeout,
         at,
         memory_mb,
@@ -204,6 +211,11 @@ pub fn run(
             cli_target::exit_on_usage(remote_query_flags.validate(live))?;
             if plan_format.is_some() {
                 bail!("--plan-format requires a local query");
+            }
+            if progress {
+                bail!(
+                    "--progress requires a local query. A server reports the progress of a query sent with Sparkles-Progress: true at /$/running/{{id}}"
+                );
             }
             if live && !matches!(fmt.as_str(), "jsonl" | "json" | "text") {
                 bail!("--live requires --results text, json or jsonl");
@@ -315,9 +327,11 @@ pub fn run(
             Some(m) => Some(m.parse()?),
             None => defaults.aggregate_errors,
         },
+        progress: progress.then(sparkles::sparql::progress::Progress::new),
         ..defaults
     };
     ds.select_describe_handler(&mut qopts);
+    let _progress = qopts.progress.clone().map(ProgressReport::start);
     let qopts = query_reasoning_options(
         &ds,
         qopts,
@@ -446,6 +460,91 @@ fn write_document(
         QueryExecution::Select(_) => bail!("--jsonld-mode requires a CONSTRUCT or DESCRIBE query"),
     }
     document.finish(out)
+}
+
+/// Prints a query's progress on stderr while it runs, and its operators once it is
+/// dropped, also when the query failed.
+struct ProgressReport {
+    progress: Arc<Progress>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    printer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressReport {
+    fn start(progress: Arc<Progress>) -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let running = progress.clone();
+        let printer = std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            while stopped.recv_timeout(Duration::from_secs(1)) == Err(Timeout) {
+                let now = running.snapshot();
+                if now.outcome.is_some() {
+                    continue;
+                }
+                let slowest = now.hotspots.first().map_or_else(String::new, |h| {
+                    format!(" · {} {} {:.0}%", h.id, h.operator, h.share * 100.0)
+                });
+                eprintln!(
+                    "running {:.1} s · {} rows{slowest}",
+                    now.elapsed_ms as f64 / 1000.0,
+                    now.rows_sent
+                );
+            }
+        });
+        Self {
+            progress,
+            stop: Some(stop),
+            printer: Some(printer),
+        }
+    }
+}
+
+impl Drop for ProgressReport {
+    fn drop(&mut self) {
+        self.stop = None;
+        if let Some(printer) = self.printer.take() {
+            let _ = printer.join();
+        }
+        let _ = write_progress(&self.progress.snapshot(), &mut io::stderr().lock());
+    }
+}
+
+/// The operators of a query as a table, indented as its plan, with the rank of the slowest.
+fn write_progress(progress: &ProgressSnapshot, out: &mut impl Write) -> io::Result<()> {
+    if progress.nodes.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "\n{:<40} {:>12} {:>10} {:>10} {:>12} {:>12}  state",
+        "operator", "rows", "self ms", "cpu ms", "peak bytes", "spilled"
+    )?;
+    let shown = |value: Option<u64>| value.map_or_else(|| "-".into(), |v| v.to_string());
+    for node in &progress.nodes {
+        let level = node.id.matches('.').count();
+        let name = format!("{:1$}{2}", "", level.min(16) * 2, node.operator);
+        write!(
+            out,
+            "{name:<40} {:>12} {:>10.2} {:>10} {:>12} {:>12}  {}",
+            node.rows,
+            node.self_ms,
+            node.cpu_ms
+                .map_or_else(|| "-".into(), |ms| format!("{ms:.2}")),
+            shown(node.memory_peak_bytes),
+            shown(node.spilled_bytes),
+            node.state.as_str(),
+        )?;
+        if let Some(rank) = progress.hotspots.iter().position(|h| h.id == node.id) {
+            let spot = &progress.hotspots[rank];
+            let mark = if spot.hot { "● " } else { "" };
+            write!(out, "  {mark}#{} {:.0}%", rank + 1, spot.share * 100.0)?;
+        }
+        if let Some(ratio) = node.over_estimate {
+            write!(out, "  ⚠ ×{ratio:.0} the estimate")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn write_answer(

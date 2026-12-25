@@ -74,6 +74,59 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
 }
 
 #[test]
+fn progress_profiles_a_local_query_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data.ttl");
+    std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
+    let data = data.to_str().unwrap();
+    // the filter waits 700 ms for each row, so the query runs over the first report
+    let slow = "SELECT ?s { ?s <urn:p> ?o FILTER(<http://jena.apache.org/ARQ/function#wait>(700)) } ORDER BY ?s";
+    let args = [
+        "query",
+        "--data",
+        data,
+        "--results",
+        "csv",
+        "--progress",
+        slow,
+    ];
+    let out = common::expect_ok(common::cli().args(args), &args);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let plain = ["query", "--data", data, "--results", "csv", slow];
+    assert_eq!(common::stdout(&out), run(&plain), "the answer is unchanged");
+    assert!(stderr.contains("running 1.0 s · 0 rows"), "{stderr}");
+    let table: Vec<&str> = stderr
+        .lines()
+        .skip_while(|l| !l.starts_with("operator"))
+        .collect();
+    assert!(table.len() >= 3, "{stderr}");
+    // the root returned both rows, and the filter took the time
+    assert_eq!(table[1].split_whitespace().nth(1), Some("2"), "{stderr}");
+    let hot: Vec<_> = table.iter().filter(|l| l.contains("● #1")).collect();
+    assert_eq!(hot.len(), 1, "{stderr}");
+
+    let both = ["query", "--data", data, "--progress", "--explain", SELECT];
+    let out = common::cli().args(both).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let remote = [
+        "query",
+        "--server",
+        "http://127.0.0.1:9",
+        "--dataset",
+        "ds",
+        "--progress",
+        SELECT,
+    ];
+    let out = common::cli().args(remote).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--progress requires a local query"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn explain_never_executes_query_or_service() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data.ttl");
