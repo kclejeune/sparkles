@@ -39,11 +39,12 @@ completed scale measurements recorded in the [benchmark reports](BENCHMARKS.md).
 
 ## Delivery priorities
 
-Remaining v1 exit work covers quiet Intel timing confirmations across Waves D,
-E and `F4`/`F8`, hosted package and server publication (`58`, `59`),
-post-publication API compatibility checks (`60`), installed-artifact recovery
-and full Demo 2.4 (`452`), and narrow `F1` and `F2` follow-ups. Earlier checks
-carry their evidence forward so release verification tests only open gaps.
+Remaining pre-0.1.0 release work covers quiet Intel timing confirmations across
+Waves D, E and F, hosted package and server publication (58, 59),
+post-publication API compatibility checks (60), installed-artifact recovery and
+full Demo 2.4 (452), narrow F1 and F2 follow-ups, and the expanded pre-0.1.0
+queue below. Earlier checks carry their evidence forward so release
+verification tests only open gaps.
 
 ### Wave D. Core database and standards completeness
 
@@ -73,30 +74,79 @@ including large predicates and short WatDiv `F`/`C` queries).
 
 ### Wave F. Bindings parity, web UI and operational completion
 
-Remaining Wave F work closes narrow `F1` and `F2` follow-ups (worker and CLI
-analysis handles, CLI and C gate controls, sorted batch probe timing, streaming `SERVICE` and mapping gaps, cross-server clone
-cancellation and qualification, Node.js `DESCRIBE` callbacks and parallel `LATERAL`
-measurements, remaining write previews and in-memory clone validation and
-stored queries), verifies hosted package and server publications including the
-`windows-storage` CI job (`58`, `59`), completes post-publication compatibility
-checks (`60`), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
-installed releases (`F8`), runs quiet Intel startup and ontology preview checks
-(`657`, `707`, `736`, Cell 12) and refreshes published benchmark tables after
-final Forge runs finish. The
+Remaining Wave F work closes narrow F1 and F2 follow-ups (worker and CLI
+analysis handles, CLI and C gate controls, sorted batch probe timing, Phase 1
+mapping gaps, cross-server clone cancellation and qualification, Node.js
+`DESCRIBE` callbacks and parallel `LATERAL` measurements, remaining write
+previews and in-memory clone validation and stored queries), verifies hosted
+package and server publications including the `windows-storage` CI job (58,
+59), completes post-publication compatibility checks (60), reruns multi-dataset
+recovery and Demos 2.1 and 2.4 against installed releases (F8), runs quiet
+Intel startup and ontology preview checks (657, 707, 736, Cell 12) and
+refreshes published benchmark tables after final quiet Intel runs finish. The
 [Workbench](visualization/ontology-workbench.md#ontology-review) covers
 single-branch ontology review alongside ranked entity search, branch write
 grants and paged thesaurus trees.
 [Wave F workstreams and release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)
 
+### Pre-0.1.0 expanded release queue
+
+Before tagging 0.1.0, Sparkles completes six additional release streams
+promoted from later tiers and newly scoped operational work.
+
+- **Storage default:** switch default store creation to Format 7 on Unix and
+  Format 6 on non-Unix while preserving backward-compatible reads and explicit
+  overrides, confirmed on quiet Intel hardware (1772).
+- **Progress, ETA and live observability:** add bulk-load progress, ETA and
+  per-file multi-bar reporting across core, the `/$/tasks` endpoint, CLI
+  standard error in normal and quiet mode, and the Web UI (1773); expose live
+  in-flight query telemetry alongside `sparkles running` and `sparkles tasks`
+  CLI subcommands (1774); and unify progress, ETA and quiet-mode bars across
+  indexing, compaction, reasoning, OWL classification, backup, snapshot, clone,
+  dump, graph algorithms and view builds (1775).
+- **Competitive benchmark wins:** close OWL 2 RL reasoning RAM parity with Nemo
+  0.10.1 (845, 862, 864), Node.js 500k export and tiny embedded binding lookups
+  across Node, Python and the JVM (33, 329), large OWL 2 EL removals and exact
+  self-restriction invalidation against ELK (1365, 1259), 16-reader resident
+  memory below QLever (40, 88), cold-read metadata residency and 1.24B DBpedia
+  outlink prefetch against Fluree and QLever (1776 with 572), and executor fast
+  paths covering filter-only hash join key sets, ID-decided `FILTER`
+  comparisons, first-rows inner hash joins and parallel partitioned grouping
+  (852, 855, 947, 1066).
+- **Operational completeness and polish:** close small operational defects and
+  browser CI gaps (1758, 1759, 1760, 1761, 1765, 1770, 1165, 936, 1158), ship
+  asynchronous graph views (420), multi-threaded RDF/XML loading (669), typed
+  `sparkles-client` admin routes with automatic 429 retry pacing (47), and
+  SPARQL/ARQ completeness for grouped `EXISTS`, shortest property paths and
+  streaming `SERVICE SILENT` and `loop:` execution (1777).
+- **Product, AI, ontology and web workbench:** ship live query profiling and
+  verified rewrites (27), guarded stored updates (1331), governed metrics
+  (1328), OWL-to-SHACL write guards (1330), agent memory ergonomics and
+  compiled briefs (1332), semantic conservativity gates (1730), syntactic
+  locality modules (1731), zero-copy projection export (1334), watch extensions
+  (806, 807, 808, 821), and Web Workbench completions covering the GraphQL
+  Playground UI, reasoning-aware Ask and facets, Mappings UI, validation
+  overlays on schema diagrams, and Leiden coloring and restricted-caller
+  projections on the embedding map (1778, 233, 120, 140, 142).
+- **Security, authentication and tiered operations:** deliver CNSA 2.0 hybrid
+  and full post-quantum TLS 1.3 defaults without NSA-deprecated defaults or
+  recommendations, native CAC/PIV/YubiKey X.509 principal mapping with policy
+  OID/EKU checks, CRL revocation and opt-in CLI PKCS#11 URI support (63),
+  hybrid post-quantum, full post-quantum and classical encryption with CNSA
+  2.0-aligned defaults (65), and X17 tiered-segment server configuration,
+  transfer scheduling and S3 storage integration (1764).
+
+[Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
+
 ### Wave G. Evidence-gated breadth and distributed operation
 
-Defer high-effort breadth, multi-quarter engine rewrites and long-tail
-optimizations until v1 workloads demonstrate demand. Wave G retains deferred
-work across replication and two-way Git remotes, virtual graphs, fragment
-composition, commit-time views, full native OWL 2 DL
-tableau search and outlier tuning, desktop and heavy UI expansion, multimodal
-and local model runtimes, additional query languages, extra comparators and
-demos, and post-merge optimization backlogs, alongside the deferred tail phases
+High-effort breadth, multi-quarter engine rewrites and long-tail optimizations
+stay deferred until post-0.1.0 workloads demonstrate demand. Wave G retains
+deferred work across replication and two-way Git remotes, virtual graphs,
+fragment composition, commit-time views, full native OWL 2 DL tableau search
+and outlier tuning, desktop and heavy UI expansion, multimodal and local model
+runtimes, additional query languages, extra comparators and demos, and
+post-merge optimization backlogs, alongside the remaining deferred tail phases
 of narrowed v1 umbrellas.
 [Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
