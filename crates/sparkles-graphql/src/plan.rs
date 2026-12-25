@@ -778,7 +778,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Take the filter on `ty` out of a field's arguments. Its query copies its values
-    /// into terms, which are charged here as well.
+    /// into terms and expands its prefixed names, which is charged here as well.
     fn filter(
         &self,
         ty: &str,
@@ -789,7 +789,8 @@ impl<'a> Planner<'a> {
             None | Some(J::Null) => return Ok(None),
             Some(v) => v,
         };
-        (self.charge)(2 * json_size(&v)).map_err(GqlError::from_engine)?;
+        let compiled = json_size(&v) + algebra::filter_growth(&self.c.mapping, ty, &v);
+        (self.charge)(2 * compiled).map_err(GqlError::from_engine)?;
         algebra::check_filter(&self.c.mapping, ty, &v).map_err(|e| e.at(location(f, self.doc)))?;
         Ok(Some(v))
     }

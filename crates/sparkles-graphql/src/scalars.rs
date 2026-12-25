@@ -384,6 +384,29 @@ pub fn input_term(v: &J, scalar: Scalar, prefixes: &[(String, String)]) -> Resul
     }
 }
 
+/// The namespace and the local part of a prefixed name of the schema's prefixes.
+fn prefixed<'a>(s: &'a str, prefixes: &'a [(String, String)]) -> Option<(&'a str, &'a str)> {
+    let (p, local) = s.split_once(':')?;
+    if local.starts_with("//") {
+        return None;
+    }
+    let (_, ns) = prefixes.iter().find(|(n, _)| n == p)?;
+    Some((ns.as_str(), local))
+}
+
+/// An id without the blanks and the angle brackets around it.
+fn bare_id(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('<')
+        .and_then(|x| x.strip_suffix('>'))
+        .unwrap_or(t)
+}
+
+/// The bytes that [`parse_id`] adds to the text of `s`: the namespace of a prefixed name.
+pub fn id_growth(s: &str, prefixes: &[(String, String)]) -> u64 {
+    prefixed(bare_id(s), prefixes).map_or(0, |(ns, _)| ns.len() as u64)
+}
+
 /// An `ID` argument (§4.2): an absolute IRI, a prefixed name of the schema's prefixes,
 /// or a stored blank node label (`_:b…`).
 pub fn parse_id(s: &str, prefixes: &[(String, String)]) -> Result<Term, String> {
@@ -393,14 +416,8 @@ pub fn parse_id(s: &str, prefixes: &[(String, String)]) -> Result<Term, String> 
             .map(Term::BlankNode)
             .map_err(|_| format!("'{s}' is not a blank node label"));
     }
-    let t = t
-        .strip_prefix('<')
-        .and_then(|x| x.strip_suffix('>'))
-        .unwrap_or(t);
-    if let Some((p, local)) = t.split_once(':')
-        && !local.starts_with("//")
-        && let Some((_, ns)) = prefixes.iter().find(|(n, _)| n == p)
-    {
+    let t = bare_id(t);
+    if let Some((ns, local)) = prefixed(t, prefixes) {
         return NamedNode::new(format!("{ns}{local}"))
             .map(Term::NamedNode)
             .map_err(|e| format!("'{s}' is not an IRI: {e}"));
@@ -520,6 +537,15 @@ mod tests {
             parse_id("ex:a", &p).unwrap(),
             Term::NamedNode(NamedNode::new_unchecked("http://example.org/a"))
         );
+        for (id, growth) in [
+            ("ex:a", p[0].1.len() as u64),
+            (" <ex:a> ", p[0].1.len() as u64),
+            ("http://x.org/a", 0),
+            ("_:b12", 0),
+            ("nope", 0),
+        ] {
+            assert_eq!(id_growth(id, &p), growth, "{id}");
+        }
         assert!(parse_id("nope", &p).is_err());
         assert!(parse_id("_:b12", &p).is_ok());
         assert!(parse_id("http://x.org/a", &p).is_ok());

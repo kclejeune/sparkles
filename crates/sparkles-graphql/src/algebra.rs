@@ -5,9 +5,9 @@
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, Mapping, Target};
 use crate::plan::{Group, GroupKind, OrderKey};
-use crate::scalars::{RDF_TYPE, RDFS_SUBCLASS_OF, Scalar, input_term};
+use crate::scalars::{RDF_TYPE, RDFS_SUBCLASS_OF, Scalar, id_growth, input_term};
 use oxrdf::{Literal, NamedNode, Term, Variable};
-use serde_json::{Map, Value as J};
+use serde_json::Value as J;
 use spargebra::Query;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression as E, Function, GraphPattern as P,
@@ -224,6 +224,62 @@ fn op_expr(
     }))
 }
 
+/// The items of an input list. GraphQL takes a single value where a list is expected.
+pub fn items(v: &J) -> &[J] {
+    v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice)
+}
+
+/// The bytes that the term of a value for `target` takes beyond the text of the value: the
+/// namespace of a prefixed name, or the IRI of an enum value.
+pub fn term_growth(m: &Mapping, target: &Target, v: &J) -> u64 {
+    let id = |v: &J| v.as_str().map_or(0, |s| id_growth(s, &m.prefixes));
+    match target {
+        Target::Enum(e) => v
+            .as_str()
+            .and_then(|name| m.enum_(e)?.iri(name))
+            .map_or(0, |i| i.as_str().len() as u64),
+        Target::Object(_) | Target::Scalar(Scalar::Iri | Scalar::Id) => id(v),
+        Target::Scalar(Scalar::RdfTerm) => match v.get("kind").and_then(J::as_str) {
+            Some("LITERAL") => 0,
+            _ => v.get("value").map_or(0, id),
+        },
+        Target::Scalar(_) => 0,
+    }
+}
+
+/// The bytes of the IRIs in the compiled form of a filter that its values do not spell
+/// out: those that [`term_growth`] counts, and the predicates of its fields.
+pub fn filter_growth(m: &Mapping, ty: &str, flt: &J) -> u64 {
+    let (Some(obj), Some(t)) = (flt.as_object(), m.ty(ty)) else {
+        return 0;
+    };
+    let values = |target: &Target, ops: &J| -> u64 {
+        ops.as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+            .flat_map(items)
+            .map(|v| term_growth(m, target, v))
+            .sum()
+    };
+    obj.iter()
+        .map(|(k, v)| match k.as_str() {
+            "and" | "or" => items(v)
+                .iter()
+                .map(|f| filter_growth(m, ty, f))
+                .sum::<u64>(),
+            "not" => filter_growth(m, ty, v),
+            "id" => values(&Target::Scalar(Scalar::Id), v),
+            name => t.field(name).map_or(0, |f| {
+                let inner = match &f.target {
+                    Target::Object(target) => filter_growth(m, target, v),
+                    target => values(target, v),
+                };
+                f.predicate.as_str().len() as u64 + inner
+            }),
+        })
+        .sum()
+}
+
 /// What a filter compiles to: patterns joined to the node's pattern (the fields of a
 /// top-level `and`, where "some value satisfies" is a join) and expressions.
 #[derive(Default)]
@@ -252,13 +308,13 @@ pub fn compile_filter(
         }
         match k.as_str() {
             "and" => {
-                for f in v.as_array().into_iter().flatten() {
+                for f in items(v) {
                     compile_filter(m, ty, f, n, fresh, top, out)?;
                 }
             }
             "or" => {
                 let mut alts = Vec::new();
-                for f in v.as_array().into_iter().flatten() {
+                for f in items(v) {
                     alts.push(filter_expr(m, ty, f, n, fresh)?);
                 }
                 out.exprs.push(or_all(alts));

@@ -12,7 +12,7 @@ use crate::config::WriteGraph;
 use crate::error::{Code, GqlError};
 use crate::mapping::{FieldMap, Mapping, Target};
 use crate::plan::{self, Plan, Planner};
-use crate::scalars::{Scalar, id_of, input_term, parse_id};
+use crate::scalars::{Scalar, id_growth, id_of, input_term, parse_id};
 use crate::{Compiled, Options, Outcome, Request, Response};
 use apollo_compiler::collections::{HashSet, IndexSet};
 use apollo_compiler::executable::Operation;
@@ -363,17 +363,12 @@ fn changes(
         }
         let terms = |v: &J| -> Result<Values, Failure> {
             let mut out = Values::default();
-            // GraphQL takes a single value where a list is expected
-            for (i, v) in v
-                .as_array()
-                .map_or(std::slice::from_ref(v), Vec::as_slice)
-                .iter()
-                .enumerate()
-            {
+            for (i, v) in algebra::items(v).iter().enumerate() {
                 poll(i, w)?;
                 // the term exists before it is known to be a new one
                 let room = held.memory.hold();
-                room.add(plan::json_size(v).saturating_add(2 * size_of::<Term>() as u64))?;
+                let text = plan::json_size(v) + algebra::term_growth(m, &f.target, v);
+                room.add(text + 2 * size_of::<Term>() as u64)?;
                 let t = term(m, f, v).map_err(|e| bad(format!("{ty}.{name}: {e}")))?;
                 if !out.contains(&t) {
                     held.add(size(&t))?;
@@ -514,7 +509,8 @@ fn prepare<'a>(
                 None | Some(J::Null) => Ok(None),
                 Some(J::String(s)) => {
                     // the step, the plan and the answer to a delete each have a copy
-                    steps_held.add(4 * (s.len() as u64 + 2 * size_of::<Term>() as u64))?;
+                    let text = s.len() as u64 + id_growth(s, &m.prefixes);
+                    steps_held.add(4 * (text + 2 * size_of::<Term>() as u64))?;
                     Ok(Some(parse_id(s, &m.prefixes).map_err(|e| fail(bad(e)))?))
                 }
                 Some(v) => Err(fail(bad(format!("{v} is not an id, which is a string"))).into()),

@@ -211,6 +211,18 @@ fn filters_and_orders() {
         json!([{ "name": "Bob" }]),
         "{b:#}"
     );
+    // a single object stands for a list of one
+    for op in ["and", "or"] {
+        let q = format!(
+            r#"{{ allPerson(filter: {{ {op}: {{ name: {{ eq: "Bob" }} }} }}) {{ nodes {{ name }} }} }}"#
+        );
+        let b = run(&c, &s, &q);
+        assert_eq!(
+            data(&b)["allPerson"]["nodes"],
+            json!([{ "name": "Bob" }]),
+            "{b:#}"
+        );
+    }
     let b = run(
         &c,
         &s,
@@ -1138,6 +1150,61 @@ fn every_use_of_a_variable_counts_against_the_memory() {
 }
 
 #[test]
+fn expanded_iris_count_against_the_memory() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::{BudgetKind, Error};
+    // ids of a few bytes that expand to 32 KiB
+    let long = format!("http://example.org/{}/", "x".repeat(1 << 15));
+    let sdl = SDL.replacen(
+        "@prefix(name: \"ex\"",
+        &format!("@prefix(name: \"long\", iri: \"{long}\") @prefix(name: \"ex\""),
+        1,
+    );
+    let (c, s) = (writable(&sdl), store());
+    let head = s.snapshot().commit;
+    let grant = Arc::new(QueryPool::new(1 << 30).empty_grant());
+    let mut opts = Options::default();
+    opts.query.max_memory_bytes = Some(4 << 20);
+    opts.query.grant = Some(grant.clone());
+    let run = |body: &str| {
+        let req = Request {
+            query: format!("mutation {{ {body} }}"),
+            ..Default::default()
+        };
+        mutate(&c, &s, &req, &opts, Default::default())
+    };
+    let ids = |n: usize| {
+        let ids: Vec<String> = (0..n).map(|i| format!("\"long:{i}\"")).collect();
+        ids.join(", ")
+    };
+    let filter = |n: usize| {
+        format!(
+            r#"createPerson(input: {{ id: "ex:n" }}) {{ knows(filter: {{ id: {{ in: [{}] }} }}) {{ id }} }}"#,
+            ids(n)
+        )
+    };
+    let roots: String = (0..40)
+        .map(|i| format!(r#"c{i}: createPerson(input: {{ id: "long:{i}" }}) {{ id }} "#))
+        .collect();
+    let links = format!(
+        r#"updatePerson(id: "ex:p1", input: {{ knows: {{ add: [{}] }} }}) {{ id }}"#,
+        ids(200)
+    );
+    for body in [filter(200), roots, links] {
+        match run(&body) {
+            Err(Error::BudgetExceeded(b)) => assert_eq!(b.kind, BudgetKind::Memory),
+            r => panic!("{:?}", r.map(|r| codes(&r.body))),
+        }
+        assert_eq!(s.snapshot().commit, head);
+        assert_eq!(grant.used(), 0);
+    }
+    // a few fit
+    let r = run(&filter(2)).unwrap();
+    assert!(r.receipt.is_some_and(|r| r.committed));
+    assert_eq!(grant.used(), 0);
+}
+
+#[test]
 fn invalid_filters_are_refused_before_the_write() {
     let (c, s) = (writable(SDL), store());
     for filter in [
@@ -1146,6 +1213,10 @@ fn invalid_filters_are_refused_before_the_write() {
         "{ not: { id: { eq: 5 } } }",
         "{ or: [{ name: { eq: \"Bob\" } }, { knows: { id: { eq: 5 } } }] }",
         r#"{ worksFor: { population: { gt: "many" } } }"#,
+        // a single object stands for a list of one
+        "{ and: { id: { eq: 5 } } }",
+        "{ or: { id: { eq: 5 } } }",
+        "{ not: { and: { knows: { or: { id: { eq: 5 } } } } } }",
     ] {
         for q in [
             format!(
