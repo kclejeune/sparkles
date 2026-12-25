@@ -452,6 +452,8 @@ pub(crate) struct Compiler<'a> {
     /// the parameters already converted, and the lists of `range()` already built
     converted: HashMap<String, Const>,
     ranges: Vec<((i128, i128, usize), Const)>,
+    /// the milliseconds that every `timestamp()` of the query returns
+    now: i64,
     used: HashSet<String>,
     anonymous: usize,
     branches: u64,
@@ -486,6 +488,9 @@ pub fn compile(
         embedded: 0,
         converted: HashMap::new(),
         ranges: Vec::new(),
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
         used: HashSet::new(),
         anonymous: 0,
         branches: 1,

@@ -566,7 +566,7 @@ An untyped variable-length pattern, `-[*1..3]->`, uses every predicate except
 | Strings | `toUpper`, `toLower`, `trim`, `lTrim`, `rTrim`, `substring`, `left`, `right`, `replace`, `reverse`, `size`, `toString`, `split` | `substring` is zero-based. `split` returns a list and is final-`RETURN` only in Phase 1. |
 | Numbers | `abs`, `ceil`, `floor`, `round`, `sign`, `rand`, `sqrt`, `exp`, `log`, `log10`, `e`, `pi`, the trigonometric functions, `toInteger`, `toFloat`, `toBoolean` | Conversions return null for input they cannot convert, as in Cypher. |
 | Paths | `length()`, `nodes()`, `relationships()` | `length()` is a constant per expansion branch. |
-| Time | `timestamp()` | Constructors and arithmetic for temporal values are Phase 2. |
+| Time | `timestamp()` | Every `timestamp()` of one query returns the same time. Constructors and arithmetic for temporal values are Phase 2. |
 | RDF | `lang(x)`, `datatype(x)`, `iri(n)` | Sparkles extensions. `iri(n)` returns a node's IRI, and null for a blank node. |
 
 `elementId()` of a node is its IRI, or its blank-node label `_:b…`, which identifies the

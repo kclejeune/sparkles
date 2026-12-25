@@ -932,10 +932,7 @@ impl Compiler<'_> {
             }
             "timestamp" => {
                 need(args.is_empty())?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                return Ok(Ex::new(alg::integer(now), Ty::Int, true));
+                return Ok(Ex::new(alg::integer(self.now), Ty::Int, true));
             }
             "split" => {
                 need(args.len() == 2)?;
