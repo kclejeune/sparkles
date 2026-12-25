@@ -163,7 +163,9 @@ version it was opened on. A draft takes the shapes graph, or the graph, classes,
 instances, support and materialized inferences of §3.5. A mutation's preview reads with the
 reasoning that its commit sends. Documents, variables and unsaved configurations are kept
 per caller, dataset and branch, so another account in the same browser does not see them. A
-mutation whose reply is lost or unreadable is reported as possibly committed. Five choices differ from §14.2.
+question to remove the configuration closes when the caller or the target changes. A
+mutation whose reply is lost, is unreadable or has a gateway's status (502 or 504) is
+reported as possibly committed. Five choices differ from §14.2.
 
 - The document editor has its own highlighter, SDL reader and completion instead of
   `cm6-graphql`, which adds no dependency. It completes from `/{ds}/graphql/schema`, so it

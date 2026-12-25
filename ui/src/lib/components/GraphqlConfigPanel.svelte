@@ -4,6 +4,7 @@
   // and the kept versions. A caller without admin access reads the same page.
   import { fmtRelative } from '$lib/format';
   import { LIMITS } from '$lib/graphql';
+  import type { StoredConfig } from '$lib/graphql-api';
   import type { GraphqlConfigState } from '$lib/graphql-config.svelte';
   import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import GraphqlEditor from './GraphqlEditor.svelte';
@@ -22,7 +23,13 @@
 
   const uid = $props.id();
   let editor: GraphqlEditor | undefined = $state();
-  let removing = $state(false);
+  /** The configuration whose removal is asked about. */
+  let removing = $state.raw<StoredConfig | null>(null);
+  // the question stands only for the configuration on screen and a caller who may remove it
+  const confirming = $derived(canAdmin && removing !== null && removing === ctrl.base);
+  $effect(() => {
+    if (!confirming) removing = null;
+  });
 
   const locked = $derived(!canAdmin || !!ctrl.busy || ctrl.loading);
   const blocked = $derived(ctrl.dirty ? ctrl.checked.error : 'There are no changes to save.');
@@ -32,10 +39,7 @@
     else editor?.showError(ctrl.error?.errors.find((e) => e.line)?.line);
   }
   async function remove() {
-    if (await ctrl.remove()) {
-      removing = false;
-      onchanged();
-    }
+    if (confirming && (await ctrl.remove())) onchanged();
   }
 </script>
 
@@ -285,7 +289,7 @@
             class="btn danger"
             type="button"
             disabled={locked}
-            onclick={() => (removing = true)}>Remove</button
+            onclick={() => (removing = ctrl.base)}>Remove</button
           >
         {/if}
       </form>
@@ -333,12 +337,12 @@
 {/if}
 
 <ConfirmDangerModal
-  open={removing}
+  open={confirming}
   title="Remove the GraphQL configuration"
   confirmLabel="Remove configuration"
   busy={ctrl.busy === 'remove'}
-  error={removing ? (ctrl.error?.message ?? null) : null}
-  onclose={() => (removing = false)}
+  error={confirming ? (ctrl.error?.message ?? null) : null}
+  onclose={() => (removing = null)}
   onconfirm={remove}
 >
   <p>

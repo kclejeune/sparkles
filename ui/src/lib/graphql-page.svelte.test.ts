@@ -179,10 +179,13 @@ describe('running a document', () => {
       () => reply(''),
       () => reply('null'),
       () => reply('<h1>Bad gateway</h1>', 502),
+      () => reply({ errors: [{ message: 'upstream closed' }] }, 502),
+      () => reply({ data: null, errors: [{ message: 'upstream timed out' }] }, 504),
     ];
     for (const a of lost) {
       answer = a;
       expect(await ctrl.run()).toBeNull();
+      expect(ctrl.answer).toBeNull();
       expect(ctrl.failure).toMatch(/may have been committed/);
     }
     // a refusal is certain, and a query commits nothing

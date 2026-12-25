@@ -3,7 +3,7 @@
 // `org` dataset with agent memory (C17 §3.2 reifiers) to browse.
 //
 // The mock runs open, as everyone's admin. A `mock-principal` cookie names a principal
-// instead: `admin` stays an admin, any other name reads every dataset and nothing more.
+// instead: `admin` and `second-admin` stay admins, any other name reads every dataset and nothing more.
 
 import { randomUUID } from 'node:crypto';
 import ox from 'oxigraph';
@@ -118,16 +118,18 @@ export function mockPrincipal(req) {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
+const ADMINS = ['admin', 'second-admin'];
+
 export const isAdmin = (req) => {
   const p = mockPrincipal(req);
-  return p == null || p === 'admin';
+  return p == null || ADMINS.includes(p);
 };
 
 /** `/$/whoami` for a cookie principal, or null to keep the open answer. */
 export function whoamiFor(req, datasetNames) {
   const name = mockPrincipal(req);
   if (name == null) return null;
-  const admin = name === 'admin';
+  const admin = ADMINS.includes(name);
   return {
     authEnabled: true,
     principal: { kind: 'user', name, displayName: name },

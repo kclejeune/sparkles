@@ -87,9 +87,13 @@ function answerOf(status: number, body: unknown, ms: number): GraphqlAnswer {
   };
 }
 
+/** Whether a gateway sent the status, which leaves open what the server did. */
+export const isGatewayStatus = (status: number) => status === 502 || status === 504;
+
 /**
  * Run a document. A request the server refuses with GraphQL errors is an answer too, with
- * its status, so the page shows where they are. Any other failure is thrown.
+ * its status, so the page shows where they are. Any other failure is thrown, and so is a
+ * gateway's, whatever its body: its errors do not say that nothing was committed.
  */
 export async function runGraphql(
   target: string,
@@ -133,7 +137,12 @@ export async function runGraphql(
       });
     return answerOf(res.status, body, ms);
   } catch (e) {
-    if (e instanceof ApiError && Array.isArray(e.body?.errors) && e.body.error === undefined)
+    if (
+      e instanceof ApiError &&
+      !isGatewayStatus(e.status) &&
+      Array.isArray(e.body?.errors) &&
+      e.body.error === undefined
+    )
       return answerOf(e.status, e.body, performance.now() - started);
     throw e;
   }

@@ -173,6 +173,57 @@ test('another account in the same browser sees no draft of the first', async ({
   await expect(variables(page)).toContainText('secret');
 });
 
+test('a question to remove the configuration ends with its caller and its target', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const as = (value: string) =>
+    context.addCookies([{ name: 'mock-principal', value, url: baseURL ?? 'http://localhost' }]);
+  const deletes: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'DELETE') deletes.push(r.url());
+  });
+  const ask = page.getByRole('button', { name: 'Remove', exact: true });
+  const confirm = page.getByRole('button', { name: 'Remove configuration' });
+  await as('admin');
+  await open(page, 'ds=world');
+  await page.getByRole('tab', { name: 'Configuration' }).click();
+  await expect(page).toHaveURL(/tab=config/);
+  // a dataset without a configuration takes the question away, and coming back does not
+  // bring it back. The link stands in for a navigation from outside the dialog.
+  await expect(ask).toBeEnabled();
+  await page.evaluate(() => {
+    const a = document.createElement('a');
+    a.href = '/ui/graphql?ds=foaf&tab=config';
+    a.id = 'elsewhere';
+    document.body.append(a);
+  });
+  await ask.click();
+  await expect(confirm).toBeVisible();
+  await page.evaluate(() => document.getElementById('elsewhere')!.click());
+  await expect(page).toHaveURL(/ds=foaf/);
+  await expect(confirm).toHaveCount(0);
+  await page.goBack();
+  await expect(ask).toBeEnabled();
+  await expect(confirm).toHaveCount(0);
+  // the session ends while the question is open, and another administrator is signed in
+  await ask.click();
+  await as('second-admin');
+  await page.route('**/$/graphql/world*', (r) =>
+    r.request().method() === 'DELETE'
+      ? r.fulfill({ status: 401, json: { error: 'no' } })
+      : r.fallback(),
+  );
+  const who = page.waitForResponse((r) => new URL(r.url()).pathname === '/$/whoami');
+  await confirm.click();
+  expect((await (await who).json()).principal.name).toBe('second-admin');
+  await expect(confirm).toHaveCount(0);
+  await expect(ask).toBeEnabled();
+  await expect(confirm).toHaveCount(0);
+  expect(deletes).toHaveLength(1);
+});
+
 test('a preview reads with the reasoning chosen for the commit', async ({ page }) => {
   await open(page);
   await expect(doc(page)).toContainText('allPerson');

@@ -15,6 +15,7 @@ import {
 import {
   graphqlConfig,
   graphqlSchema,
+  isGatewayStatus,
   runGraphql,
   type GraphqlAnswer,
   type GraphqlRequest,
@@ -48,8 +49,7 @@ const uncertain = (e: unknown) =>
   !(e instanceof ApiError) ||
   e.status === 0 ||
   (e.status >= 200 && e.status < 300) ||
-  e.status === 502 ||
-  e.status === 504;
+  isGatewayStatus(e.status);
 
 export class GraphqlPageState {
   target = $state('');
