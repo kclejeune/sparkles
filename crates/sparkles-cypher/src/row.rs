@@ -12,6 +12,7 @@ use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use sparkles_core::sparql::cypher::list_literal;
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
@@ -340,13 +341,13 @@ const SCALARS: [&str; 17] = [
 ];
 
 /// What a literal is in a language without datatypes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Scalar<'a> {
     Boolean(bool),
     Integer(i64),
     /// the digits of a decimal, or of an integer beyond 64 bits, as a JSON number
-    Number(&'a str),
+    Number(Cow<'a, str>),
     Float(f64),
     /// a string, and the lexical form of every other datatype and of an ill-typed literal
     String(&'a str),
@@ -374,23 +375,30 @@ impl<'a> Scalar<'a> {
                 if let Ok(n) = t.parse::<i64>() {
                     return Scalar::Integer(n);
                 }
-                let digits = t.strip_prefix('+').unwrap_or(t);
-                if is_json_number(digits) {
-                    return Scalar::Number(digits);
-                }
-                if name == "decimal" {
-                    return float(t.parse().ok().filter(|x: &f64| x.is_finite()));
-                }
-                // leading zeros, which JSON does not have
-                let digits = digits.trim_start_matches('0');
-                if is_json_number(digits) {
-                    Scalar::Number(digits)
-                } else {
-                    Scalar::String(text)
-                }
+                Scalar::Number(json_number(t))
             }
         }
     }
+}
+
+/// The digits of a valid decimal or integer as JSON writes them: without a plus sign or
+/// leading zeros, and with a digit on each side of the point.
+fn json_number(t: &str) -> Cow<'_, str> {
+    let t = t.strip_prefix('+').unwrap_or(t);
+    if is_json_number(t) {
+        return Cow::Borrowed(t);
+    }
+    let (sign, digits) = match t.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", t),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        whole => whole,
+    };
+    let point = if fraction.is_empty() { "" } else { "." };
+    Cow::Owned(format!("{sign}{whole}{point}{fraction}"))
 }
 
 /// Whether a text is a number of the JSON grammar.
@@ -406,16 +414,16 @@ fn is_json_number(s: &str) -> bool {
 
 impl Serialize for Scalar<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        match *self {
-            Scalar::Boolean(b) => s.serialize_bool(b),
-            Scalar::Integer(n) => s.serialize_i64(n),
+        match self {
+            Scalar::Boolean(b) => s.serialize_bool(*b),
+            Scalar::Integer(n) => s.serialize_i64(*n),
             Scalar::Number(t) => RawValue::from_string(t.to_string())
                 .map_err(S::Error::custom)?
                 .serialize(s),
-            Scalar::Float(x) if x.is_finite() => s.serialize_f64(x),
+            Scalar::Float(x) if x.is_finite() => s.serialize_f64(*x),
             // JSON has no infinities and no NaN, so those are strings
             Scalar::Float(x) if x.is_nan() => s.serialize_str("NaN"),
-            Scalar::Float(x) => s.serialize_str(if x > 0.0 { "Infinity" } else { "-Infinity" }),
+            Scalar::Float(x) => s.serialize_str(if *x > 0.0 { "Infinity" } else { "-Infinity" }),
             Scalar::String(t) => s.serialize_str(t),
         }
     }
@@ -503,6 +511,23 @@ mod tests {
             typed("0099999999999999999999", xsd::INTEGER),
             "99999999999999999999"
         );
+        for (text, digits) in [
+            ("-009223372036854775809", "-9223372036854775809"),
+            ("+009223372036854775808", "9223372036854775808"),
+            ("-9223372036854775809", "-9223372036854775809"),
+            ("-007", "-7"),
+            ("-000", "0"),
+        ] {
+            assert_eq!(typed(text, xsd::INTEGER), digits, "{text}");
+        }
+        for (text, digits) in [
+            ("-007.50", "-7.50"),
+            ("-.5", "-0.5"),
+            ("5.", "5"),
+            ("0099999999999999999999.25", "99999999999999999999.25"),
+        ] {
+            assert_eq!(typed(text, xsd::DECIMAL), digits, "{text}");
+        }
         // an ill-typed literal is its text
         for (text, t) in [
             ("1.5", xsd::INTEGER),
