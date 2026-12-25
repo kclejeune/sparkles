@@ -10142,6 +10142,7 @@ export interface components {
             branch?: string;
             dryRun?: boolean;
             facts?: {
+                /** @description Confidence in the extraction. */
                 confidence?: number;
                 /** @enum {string} */
                 kind?: "reported" | "observation" | "hypothesis" | "preference";
@@ -36249,7 +36250,9 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             410: components["responses"]["Gone"];
+            422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

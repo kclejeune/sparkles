@@ -902,6 +902,38 @@ async fn ask_auth_graph_visibility_branches_reviewed_only_and_overrides() {
         branch_out.to_string().contains("FeatureBranchTeam"),
         "{branch_out}"
     );
+    // The branch's entities ground the ask although its review state compares the branch
+    // with `main`, which a caller limited to the branch may not read.
+    let feature_only = restricted_principal(
+        "featureonly",
+        "org",
+        Level::Read,
+        None,
+        None,
+        Some(vec!["feature".into()]),
+        false,
+    );
+    for (principal, review) in [(Principal::local(), "proposed"), (feature_only, "reviewed")] {
+        let Outcome::Structured(named) = server
+            .call(
+                "ask",
+                args_map(json!({
+                    "dataset": "org", "branch": "feature", "summary": false,
+                    "question": "What is FeatureBranchTeam?",
+                })),
+                call_for(principal),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected structured ask output");
+        };
+        let candidate = &named["coverage"][0]["candidates"][0];
+        assert_eq!(candidate["label"], "FeatureBranchTeam", "{named}");
+        assert_eq!(candidate["facts"], 2, "{named}");
+        assert_eq!(candidate["review"], review, "{named}");
+    }
     // Caller restricted to `main` branch only cannot ask on `feature`.
     let main_only = restricted_principal(
         "mainonly",

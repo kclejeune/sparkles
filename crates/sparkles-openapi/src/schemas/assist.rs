@@ -544,7 +544,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
             "quote": str_len(1, 1000) => "The passage of `text` that states the fact, occurring once.",
             "kind": string_enum(&["reported", "observation", "hypothesis", "preference"]),
             "polarity": string_enum(&["positive", "negative", "uncertain"]),
-            "confidence": num(),
+            "confidence": num().min(0).max(1) => "Confidence in the extraction.",
             "validFrom": str_len(1, 200) => "An RFC 3339 instant with an offset, or `unbounded`. Any other expression is kept as written and stays unresolved.",
             "validUntil": str_len(1, 200) => "The exclusive end, in the same forms.",
         }).max_items(500),

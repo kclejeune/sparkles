@@ -412,8 +412,10 @@ pub fn ask(
     out["question"] = o.question.clone().into();
     out["attempts"] = Value::Array(std::mem::take(&mut a.attempts));
     out["notes"] = json!(a.notes);
-    // an error reports nothing about the data, whose view the caller may have lost
+    // an error reports nothing about the data, whose view the caller may have lost, and
+    // an answer from community reports did not rest on the entities linked before it
     if out["outcome"] != "error"
+        && out["mode"] != AskMode::Global.as_str()
         && let Some(coverage) = a.coverage.take()
     {
         out["coverage"] = coverage;

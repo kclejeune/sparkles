@@ -17629,6 +17629,9 @@
               "additionalProperties": false,
               "properties": {
                 "confidence": {
+                  "description": "Confidence in the extraction.",
+                  "maximum": 1,
+                  "minimum": 0,
                   "type": "number"
                 },
                 "kind": {
@@ -84607,8 +84610,14 @@
           "410": {
             "$ref": "#/components/responses/Gone"
           },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           },
           "default": {
             "$ref": "#/components/responses/Error"

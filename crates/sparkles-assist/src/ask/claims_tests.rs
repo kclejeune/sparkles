@@ -1483,6 +1483,36 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     assert_eq!(auto_global["resolution"]["policy"], "people");
     assert_eq!(auto_global["reports"][0]["iri"], "urn:r:main");
 
+    // An answer from the reports carries no coverage of the entities linked before the
+    // question was routed. An exact link would have kept the question local.
+    ds.store()
+        .load(&[Source::from_bytes(
+            br#"<http://example.org/resource/zenith> <http://www.w3.org/2000/01/rdf-schema#label> "Zenith Holdings" ."#
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    ds.indexes()
+        .text()
+        .enable(sparkles::text::TextConfig::default())
+        .unwrap();
+    let named = json!({
+        "question": "What are the main themes across Holdings?",
+        "mode": "auto",
+        "reviewPolicy": "main",
+        "matchingPolicy": "people",
+    });
+    let events = ask_sse(&app, named.clone()).await;
+    let ground = &events.iter().find(|(n, _)| n == "ground").unwrap().1;
+    assert!(
+        ground["entities"][0]["candidates"][0]["coverage"].is_object(),
+        "{ground}"
+    );
+    let routed = ask(&app, named).await;
+    assert_eq!(routed["mode"], "global", "{ground} {routed}");
+    assert!(routed.get("coverage").is_none(), "{routed}");
+
     // 3d) SSE `reports` event omits policy/resolution fields when neither request policy is
     //     given (even though urn:r:main records gr:reviewPolicy), and includes them when
     //     policies are requested.

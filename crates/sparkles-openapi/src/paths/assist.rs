@@ -53,7 +53,7 @@ pub(super) fn assist(p: &mut Paths) {
         "The MCP tool `entity_timeline` as the caller, over the caller's view: the reified facts of agent memory and the claims of the protected proposal graphs about one entity, with the time each was recorded kept apart from the time its source says it held. A claim's source, publication time and validity are left out when the caller cannot read its source revision.",
         "EntityTimelineRequest",
         "EntityTimelineResult",
-    ).errors(&[403, 410, 503]));
+    ).errors(&[403, 410, 422, 503, 507]));
     p.add(
         tool(
             "/{ds}/recall",
