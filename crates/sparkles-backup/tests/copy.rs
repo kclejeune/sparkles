@@ -349,3 +349,65 @@ async fn the_progress_of_a_copy_counts_only_the_backups_to_copy() {
         ["copying · 0 of 2 backups", "copying · 1 of 2 backups"]
     );
 }
+
+/// The listing of the destination only counts the backups to copy, so its failure leaves a
+/// copy without a count. A cancellation during the listing still ends the copy.
+#[tokio::test]
+async fn a_failed_count_does_not_fail_a_copy() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (source, _) = memory_repo().await;
+    for name in ["a", "b"] {
+        let files = vec![(
+            "CURRENT",
+            sparkles_backup::FileKind::Meta,
+            b"gen-0001\n".to_vec(),
+        )];
+        source
+            .create(synthetic(files), &opts(name, "ds"))
+            .await
+            .unwrap();
+    }
+    for cancelled in [false, true] {
+        let reports = Reports::default();
+        let ctl = reports.ctl();
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut store = Faulty::new(Arc::new(object_store::memory::InMemory::new()));
+        store.list_hook = Some(Box::new({
+            let (failed, cancel) = (failed.clone(), ctl.cancel.clone());
+            move |prefix: &object_store::path::Path| {
+                if prefix.as_ref() != layout::BACKUPS {
+                    return None;
+                }
+                failed.store(true, Ordering::Relaxed);
+                cancel.store(cancelled, Ordering::Relaxed);
+                Some(generic("503 failed listing"))
+            }
+        }));
+        let target = open_on(Arc::new(store), &memory_config("target")).await;
+        let options = CopyOptions {
+            ctl,
+            ..Default::default()
+        };
+        let result = source.copy_to(&target, &options).await;
+        assert!(failed.load(Ordering::Relaxed));
+        if cancelled {
+            assert_eq!(result.unwrap_err().code(), Code::Cancelled);
+            continue;
+        }
+        assert_eq!(result.unwrap().copied.len(), 2);
+        for name in ["a", "b"] {
+            target.manifest(name).await.unwrap();
+        }
+        assert_eq!(
+            reports.rising(),
+            [
+                "selecting backups",
+                "copying backups",
+                "copying backups",
+                "copy complete"
+            ]
+        );
+    }
+}

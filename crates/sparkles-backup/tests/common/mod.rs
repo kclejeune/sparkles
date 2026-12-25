@@ -144,6 +144,8 @@ pub async fn count(store: &dyn ObjectStore, prefix: &str) -> usize {
 
 /// What a [`Faulty`] store does with a put.
 pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Send + Sync;
+/// What a [`Faulty`] store does with a listing of a prefix.
+pub type ListHook = dyn Fn(&Key) -> Option<object_store::Error> + Send + Sync;
 type Backdate = dyn Fn(RequestOp, &Key) -> chrono::Duration + Send + Sync;
 
 #[derive(Clone, Copy)]
@@ -166,6 +168,8 @@ pub struct Faulty {
     pub overwrite_then_conflict: bool,
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
+    /// may fail a listing
+    pub list_hook: Option<Box<ListHook>>,
     pub ignore_create: bool,
     pub no_create: bool,
     pub precondition: bool,
@@ -182,6 +186,7 @@ impl Faulty {
             backdate: Arc::new(|_, _| chrono::Duration::zero()),
             overwrite_then_conflict: false,
             hook: None,
+            list_hook: None,
             ignore_create: false,
             no_create: false,
             precondition: false,
@@ -309,6 +314,11 @@ impl ObjectStore for Faulty {
     }
 
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(h) = &self.list_hook
+            && let Some(e) = prefix.and_then(|p| h(p))
+        {
+            return Box::pin(futures::stream::once(async { Err(e) }));
+        }
         let backdate = self.backdate.clone();
         Box::pin(self.inner.list(prefix).map(move |result| {
             result.map(|mut meta| {

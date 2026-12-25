@@ -196,20 +196,12 @@ impl Repository {
             }
             selected.push(source);
         }
-        // The backups to copy are counted from the names that the destination lists. Its
-        // manifests are read one at a time below, so that they are never all in memory.
-        let mut total = 0;
-        if ctl.progress.is_some() {
-            let mut absent: HashSet<&str> = selected.iter().map(|m| m.name.as_str()).collect();
-            let mut listed = destination.store.list(Some(&Key::from(layout::BACKUPS)));
-            while let Some(meta) = listed.try_next().await? {
-                ctl.check()?;
-                if let Some(name) = layout::backup_name_of(&meta.location) {
-                    absent.remove(name);
-                }
-            }
-            total = absent.len() as u64;
-        }
+        // The destination's manifests are read one at a time below, so that they are never
+        // all in memory.
+        let total = match ctl.progress {
+            Some(_) => count_absent(destination, &selected, ctl).await?,
+            None => None,
+        };
         let mut done = 0u64;
         for source in selected {
             ctl.check()?;
@@ -229,10 +221,13 @@ impl Repository {
 
             let mut copied = (*source).clone();
             transfer.until = destination.retention_deadline(guards.1)?;
-            ctl.report(
-                done as f32 / total.max(1) as f32,
-                &counted("copying", done, total, "backups"),
-            );
+            match total {
+                Some(total) => ctl.report(
+                    done as f32 / total.max(1) as f32,
+                    &counted("copying", done, total, "backups"),
+                ),
+                None => ctl.report(0.0, "copying backups"),
+            }
             done += 1;
             let mut members = std::mem::take(&mut copied.members);
             for (copied, source) in std::iter::once((&mut copied, source.as_ref()))
@@ -351,6 +346,34 @@ impl Repository {
             }
         }
         Ok(None)
+    }
+}
+
+/// How many of `selected` the destination does not hold yet, by the names it lists. The
+/// count serves only the progress reports, so a listing that fails gives `None` and the
+/// copy goes on. Only cancellation is an error.
+async fn count_absent(
+    destination: &Repository,
+    selected: &[Arc<Manifest>],
+    ctl: &Ctl,
+) -> Result<Option<u64>> {
+    let mut absent: HashSet<&str> = selected.iter().map(|m| m.name.as_str()).collect();
+    let mut listed = destination.store.list(Some(&Key::from(layout::BACKUPS)));
+    loop {
+        let next = listed.try_next().await;
+        ctl.check()?;
+        match next {
+            Ok(Some(meta)) => {
+                if let Some(name) = layout::backup_name_of(&meta.location) {
+                    absent.remove(name);
+                }
+            }
+            Ok(None) => return Ok(Some(absent.len() as u64)),
+            Err(error) => {
+                tracing::debug!(%error, "counting the backups to copy");
+                return Ok(None);
+            }
+        }
     }
 }
 
