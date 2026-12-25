@@ -32,8 +32,11 @@ enum Sel {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Filter {
-    Or(Box<Filter>, Box<Filter>),
-    And(Box<Filter>, Box<Filter>),
+    /// the operands of a chain of `||`, at least two, side by side so that a long chain
+    /// does not nest
+    Or(Vec<Filter>),
+    /// the same for `&&`
+    And(Vec<Filter>),
     Not(Box<Filter>),
     Exists(Path),
     Cmp(Operand, Op, Operand),
@@ -62,6 +65,7 @@ impl Path {
         let mut p = P {
             s: s.as_bytes(),
             i: 0,
+            depth: 0,
             text: s,
         };
         let path = p.path(true)?;
@@ -186,8 +190,8 @@ fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>, numbers: &[Box<str>]) {
 
 fn test(f: &Filter, n: &J, numbers: &[Box<str>]) -> bool {
     match f {
-        Filter::Or(a, b) => test(a, n, numbers) || test(b, n, numbers),
-        Filter::And(a, b) => test(a, n, numbers) && test(b, n, numbers),
+        Filter::Or(l) => l.iter().any(|f| test(f, n, numbers)),
+        Filter::And(l) => l.iter().all(|f| test(f, n, numbers)),
         Filter::Not(a) => !test(a, n, numbers),
         Filter::Exists(p) => !p.select_with_numbers(n, numbers).is_empty(),
         Filter::Cmp(a, op, b) => {
@@ -306,15 +310,26 @@ fn compare(a: Option<Node<'_>>, b: Option<Node<'_>>) -> Option<Ordering> {
     }
 }
 
+/// The deepest nesting of `!`, `(` and filters inside filters. Parsing, testing and
+/// dropping a filter recurse once per level.
+const MAX_FILTER_DEPTH: usize = 64;
+
 struct P<'a> {
     s: &'a [u8],
     i: usize,
+    /// the filter operands being parsed
+    depth: usize,
     text: &'a str,
 }
 
 impl P<'_> {
     fn err(&self, m: &str) -> String {
-        format!("JSONPath {:?}: {m} at position {}", self.text, self.i + 1)
+        // a path from a hostile mapping may be long
+        let (text, more) = match self.text.char_indices().nth(200) {
+            Some((end, _)) => (&self.text[..end], "…"),
+            None => (self.text, ""),
+        };
+        format!("JSONPath {text:?}{more}: {m} at position {}", self.i + 1)
     }
 
     fn ws(&mut self) {
@@ -546,34 +561,51 @@ impl P<'_> {
     }
 
     fn or(&mut self) -> Result<Filter, String> {
-        let mut a = self.and()?;
+        let a = self.and()?;
+        let mut all = Vec::new();
         loop {
             self.ws();
             if self.s[self.i..].starts_with(b"||") {
                 self.i += 2;
-                let b = self.and()?;
-                a = Filter::Or(Box::new(a), Box::new(b));
-            } else {
+                all.push(self.and()?);
+            } else if all.is_empty() {
                 return Ok(a);
+            } else {
+                all.insert(0, a);
+                return Ok(Filter::Or(all));
             }
         }
     }
 
     fn and(&mut self) -> Result<Filter, String> {
-        let mut a = self.unary()?;
+        let a = self.unary()?;
+        let mut all = Vec::new();
         loop {
             self.ws();
             if self.s[self.i..].starts_with(b"&&") {
                 self.i += 2;
-                let b = self.unary()?;
-                a = Filter::And(Box::new(a), Box::new(b));
-            } else {
+                all.push(self.unary()?);
+            } else if all.is_empty() {
                 return Ok(a);
+            } else {
+                all.insert(0, a);
+                return Ok(Filter::And(all));
             }
         }
     }
 
+    /// One operand of a chain. Every recursion of the parser passes through here.
     fn unary(&mut self) -> Result<Filter, String> {
+        if self.depth == MAX_FILTER_DEPTH {
+            return Err(self.err("a filter nests too deeply"));
+        }
+        self.depth += 1;
+        let f = self.unary_inner();
+        self.depth -= 1;
+        f
+    }
+
+    fn unary_inner(&mut self) -> Result<Filter, String> {
         self.ws();
         if self.peek() == Some(b'!') && self.s.get(self.i + 1) != Some(&b'=') {
             self.i += 1;
@@ -689,6 +721,37 @@ mod tests {
             ),
         ] {
             assert_eq!(numeric_order(a, b), Ordering::Equal);
+        }
+    }
+
+    #[test]
+    fn deep_filters_are_refused_and_long_ones_run() {
+        let n = 200_000;
+        for deep in [
+            format!("$[?{}@.a]", "!".repeat(n)),
+            format!("$[?{}@.a{}]", "(".repeat(n), ")".repeat(n)),
+            format!("$[?{}@.a{}]", "@[?".repeat(n), "]".repeat(n)),
+        ] {
+            let e = Path::parse(&deep).unwrap_err();
+            assert!(e.contains("nests too deeply"), "{}", &e[e.len() - 80..]);
+            assert!(e.len() < 1000, "the error repeats the whole path");
+        }
+        let v = json!([{"a": 1}, {"a": 2}]);
+        assert_eq!(
+            sel(
+                &format!("$[?{}@.a == 1{}]", "(".repeat(40), ")".repeat(40)),
+                &v
+            ),
+            vec![json!({"a": 1})]
+        );
+        // a chain is a loop to parse, to test and to drop
+        for (op, want) in [("||", vec![json!({"a": 1})]), ("&&", vec![])] {
+            let long = vec!["@.a == 3"; n].join(op);
+            assert_eq!(
+                sel(&format!("$[?{long} || @.a == 1]"), &v),
+                vec![json!({"a": 1})]
+            );
+            assert_eq!(sel(&format!("$[?@.a == 1 {op} {long}]"), &v), want);
         }
     }
 
