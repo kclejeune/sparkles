@@ -8,6 +8,14 @@ Start with the question you need to answer. If Sparkles is new to you,
 [build the CLI and run a first query](GETTING-STARTED.md) before trying
 an exercise. Each exercise below uses a small local dataset.
 
+## What are RDF, SPARQL and OWL?
+
+[Learn the Semantic Web with Sparkles](learn/README.md) introduces
+[RDF graphs](learn/rdf-graphs.md), [SPARQL](learn/sparql.md) and
+[ontologies and reasoning](learn/ontologies-and-reasoning.md) through an engineering
+operations assistant whose service catalog and live telemetry feed hide a policy conflict.
+It assumes a general math or computer science background and no prior experience with RDF.
+
 ## How does a query read the graph?
 
 [Create a dataset and query it over HTTP](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui)

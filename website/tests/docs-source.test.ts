@@ -369,7 +369,7 @@ describe("link rewriting", () => {
   test("BENCHMARKING.md is published at /benchmarks/methodology/ and linked internally", () => {
     const methodology = DOC_PAGES.find((p) => p.id === "benchmarks/methodology");
     assert.ok(methodology, "benchmarks/methodology must be listed in docs-manifest.ts");
-    assert.equal(methodology.label, "Run the benchmarks");
+    assert.equal(methodology.label, "Running benchmarks");
     assert.deepEqual(methodology.sources, ["BENCHMARKING.md"]);
     assert.equal(routeOf(methodology.id), "/benchmarks/methodology/");
     assert.ok(methodology.description && methodology.description.length > 0);
@@ -514,7 +514,7 @@ describe("joined workload pages", () => {
 });
 
 describe("docsPages presentation deduplication", () => {
-  test("drops a duplicate leading body paragraph matching frontmatter description while keeping prose and links intact", async () => {
+  test("drops a duplicate leading body paragraph matching frontmatter subtitle while keeping prose and links intact", async () => {
     const astro = fs.realpathSync(fileURLToPath(new URL("../node_modules/astro", import.meta.url)));
     const { createSatteriMarkdownProcessor } = await import(
       path.join(astro, "../@astrojs/markdown-satteri/dist/index.js")
@@ -527,7 +527,7 @@ describe("docsPages presentation deduplication", () => {
     const fileURL = pathToFileURL(path.join(DOCS_DIR, "BENCHMARKS.md"));
     const matching = await renderer.render("# Benchmarks\n\nExact description.\n\nBody paragraph.\n", {
       fileURL,
-      frontmatter: { description: "Exact description." },
+      frontmatter: { subtitle: "Exact description." },
     });
     assert.doesNotMatch(matching.code as string, /<h1\b/, "should drop duplicate H1");
     assert.ok(
@@ -539,14 +539,14 @@ describe("docsPages presentation deduplication", () => {
     // Preserves non-matching first paragraphs, paragraphs containing links, and later repeats.
     const nonMatching = await renderer.render("# Title\n\nDifferent intro.\n\nExact description.\n", {
       fileURL,
-      frontmatter: { description: "Exact description." },
+      frontmatter: { subtitle: "Exact description." },
     });
     assert.ok((nonMatching.code as string).includes("<p>Different intro.</p>"));
     assert.ok((nonMatching.code as string).includes("<p>Exact description.</p>"));
 
     const linkedIntro = await renderer.render("# Title\n\n[Exact description.](/benchmarks/)\n", {
       fileURL,
-      frontmatter: { description: "Exact description." },
+      frontmatter: { subtitle: "Exact description." },
     });
     assert.ok((linkedIntro.code as string).includes("<a href=\"/benchmarks/\">Exact description.</a>"));
   });

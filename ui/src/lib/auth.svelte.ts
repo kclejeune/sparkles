@@ -57,6 +57,15 @@ class AuthStore {
     return hasServer(this.who, perm);
   }
 
+  /**
+   * Whether the server confirmed a server admin. `hasServer` also says yes while the caller
+   * is unknown, so a control that changes the server asks this instead. An empty answer to
+   * `whoami` leaves `who` undefined, which confirms nothing.
+   */
+  get serverAdmin() {
+    return !!this.who && this.error === null && this.hasServer('server-admin');
+  }
+
   #first: Promise<void> | null = null;
 
   /** The first load (started now if needed); later calls reuse it. */

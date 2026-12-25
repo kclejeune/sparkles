@@ -4,6 +4,9 @@ description: Check which Sparkles operations the source build supports and which
 
 # Capability matrix
 
+This page is an index of status. The [guides](guides/README.md) explain how to use each
+capability, and the [reference](reference/README.md) gives its options and limits.
+
 ## Capability status
 
 This matrix describes [features](FEATURES.md#status-compatibility-and-gaps) in the

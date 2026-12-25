@@ -15,8 +15,7 @@ manual dispatch, whatever commit that run tested. It prints one line for each, w
 and exits 0 when none failed, 1 when one failed and 2 when `gh` cannot list the runs. A
 cancelled run is not a failure, and a run still in progress is left for the next report.
 A workflow with scheduled runs gets a second line for those alone, because a daily run can
-cover more than a push does, such as CodeQL's Rust analysis, and a push that passes would
-otherwise hide its failure.
+cover more than a push does, and a push that passes would otherwise hide its failure.
 
 It also follows failure streaks. Each report works out, from each workflow's history on
 the branch, the failed runs since its newest run that neither failed nor was cancelled,

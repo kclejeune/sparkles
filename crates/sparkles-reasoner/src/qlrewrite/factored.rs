@@ -741,7 +741,7 @@ fn partition_factors(
     }
 
     // Rule 3: `Atom::Top(T::Var(v))` interacts with any atom mentioning `v` through
-    // `names_individual` elimination and `unnamed_witness`.
+    // `names_individual` elimination and the unnamed-individual branch.
     for (i, cls) in init_closures.iter().enumerate() {
         for &a in cls {
             steps += 1;
@@ -1329,7 +1329,7 @@ fn saturate_coupled_component(
         }
 
         // Step 0: `Atom::Top(T::Var(v))` elimination by `names_individual` in another slot,
-        // and `unnamed_witness` for lone non-distinguished `Top(T::Var(v))`.
+        // and the unnamed-individual branch for lone non-distinguished `Top(T::Var(v))`.
         for s_idx in 0..conj.slots.len() {
             let cs_id = conj.slots[s_idx];
             if !arena.get(cs_id).has_top {
@@ -1399,8 +1399,8 @@ fn saturate_coupled_component(
                         return Ok(None);
                     }
                 }
-                // (b) `unnamed_witness`: `v` is non-distinguished, occurs in only this slot,
-                // and is not referenced in `conj.binds`.
+                // (b) The unnamed-individual branch: `v` is non-distinguished, occurs in only
+                // this slot, and is not referenced in `conj.binds`.
                 if !bgp.vars[v as usize].1
                     && var_slot_count.get(&v).copied().unwrap_or(0) == 1
                     && !conj.binds.iter().any(|&(w, x)| w == v || x == tv)

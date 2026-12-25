@@ -43,7 +43,7 @@ const summaries = new Map([
   ["Candidate Write State", "Validation checks the proposed state before a write can commit."],
   ["UI or HTTP client", "Bindings open the engine in process. Remote clients use the server."],
   ["HTTP, Fuseki, GraphQL", "The server checks identity and access before granting access to graph data."],
-  ["Primary Server (Single Binary)", "The primary supplies backups, replicas, monitoring data and notifications."],
+  ["Primary server", "The primary supplies backups, replicas, monitoring data and notifications."],
   ["participant R as Replica", "A read can wait for the replica to reach the requested commit or time out."],
   ["Documents and Agents", "Documents and agent tools supply evidence for retrieval and answers."],
   ["Source revision and passages", "Review connects a proposed claim to the source passages that support it."],
@@ -56,6 +56,7 @@ const summaries = new Map([
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
   ["Museum sources and passages", "Deterministic source assessment, claim review, valid-time and last-support checks stay separate from optional model-backed retrieval and generation."],
+  ["ops:ledger-db", "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

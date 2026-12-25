@@ -3818,7 +3818,7 @@ mod tests {
         let ready = build_index(&snap, "emb", &cfg, &ctl_ok, &|_| {}).unwrap();
         assert!(matches!(ready, Outcome::Ready(_)));
 
-        // 3) Mapped build path: allow initial `attach_sq8` + `Sq8Table::build` entry
+        // 3) Mapped build path: allow initial `attach_quant` + `Sq8Table::build` entry
         // checks to pass, then trip cancel mid-quantization inside Rayon workers.
         let mapped_polls = AtomicUsize::new(0);
         let cancel_mapped = || mapped_polls.fetch_add(1, Ordering::Relaxed) >= 3;

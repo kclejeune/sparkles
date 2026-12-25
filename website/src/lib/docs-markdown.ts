@@ -66,11 +66,9 @@ function hasInteractiveOrMediaChild(node: HastNode): boolean {
   return false;
 }
 
-function pageDescription(ctx: { data: Record<string, unknown> }, filePath: string): string | undefined {
-  const astroFm = (ctx.data.astro as { frontmatter?: { description?: unknown } } | undefined)?.frontmatter?.description;
-  if (typeof astroFm === "string" && astroFm.trim()) return astroFm;
-  const manifestDesc = docsSite.sourceOf(filePath)?.page.description;
-  return typeof manifestDesc === "string" && manifestDesc.trim() ? manifestDesc : undefined;
+function pageSubtitle(ctx: { data: Record<string, unknown> }): string | undefined {
+  const subtitle = (ctx.data.astro as { frontmatter?: { subtitle?: unknown } } | undefined)?.frontmatter?.subtitle;
+  return typeof subtitle === "string" && subtitle.trim() ? subtitle : undefined;
 }
 
 function tableSubject(table: HastNode, heading: string): string {
@@ -230,9 +228,9 @@ export function docsPages(): HastPluginDefinition {
         if (ctx.data[INTRO_CHECKED]) return;
         ctx.data[INTRO_CHECKED] = true;
         if (el.tagName !== "p" || hasInteractiveOrMediaChild(el)) return;
-        const description = pageDescription(ctx, filePath);
-        if (!description) return;
-        if (normalizeWhitespace(textContent(el)) === normalizeWhitespace(description)) {
+        const subtitle = pageSubtitle(ctx);
+        if (!subtitle) return;
+        if (normalizeWhitespace(textContent(el)) === normalizeWhitespace(subtitle)) {
           ctx.removeNode(node);
         }
       },

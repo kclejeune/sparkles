@@ -5,11 +5,12 @@ import { test } from "node:test";
 import { DOC_PAGES, DOC_SECTIONS } from "../src/lib/docs-manifest.ts";
 import { DOCS_DIR } from "../src/lib/docs-source.ts";
 
-test("visualization/ui-tour is published under Overview after features", () => {
-  const overview = DOC_SECTIONS.find((section) => section.label === "Overview");
-  assert.ok(overview, "Overview section should exist");
-  const ids = overview.pages.map((page) => page.id);
-  assert.deepEqual(ids, ["features", "visualization/ui-tour"]);
+test("visualization/ui-tour is published with the workbench guides", () => {
+  const guides = DOC_SECTIONS.find((section) => section.label === "Guides");
+  const workbench = guides?.groups?.find((group) => group.label === "Workbench & Console");
+  assert.ok(workbench, "Guides should have a Workbench & Console group");
+  assert.equal(workbench.pages[0]?.id, "visualization/ui-tour");
+  assert.equal(workbench.pages[1]?.id, "guides/workbench");
 
   const entry = DOC_PAGES.find((page) => page.id === "visualization/ui-tour");
   assert.ok(entry, "visualization/ui-tour should be in DOC_PAGES");

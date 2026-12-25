@@ -44,8 +44,13 @@ def lines(path):
 
 
 class KoncludeConvertTests(unittest.TestCase):
+    def scratch(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return Path(d.name)
+
     def convert(self, text, suffix, reduce=False, input_text=None):
-        d = Path(tempfile.mkdtemp())
+        d = self.scratch()
         raw = d / f"raw{suffix}"
         raw.write_text(text)
         inp = None
@@ -144,7 +149,7 @@ class KoncludeConvertTests(unittest.TestCase):
         self.assertIn("SubClassOf(<http://example.org/o#B> <http://example.org/o#A>)", got)
 
     def test_the_oracle_reads_the_output(self):
-        d = Path(tempfile.mkdtemp())
+        d = self.scratch()
         (d / "raw.owx").write_text(OWX)
         konclude.convert(str(d / "raw.owx"), str(d / "ref.ofn"))
         ours = [

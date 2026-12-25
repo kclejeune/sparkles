@@ -113,9 +113,6 @@ class CutoffTests(unittest.TestCase):
         self.assertTrue(oracle.check_q7(expected, products_answer(("A", "B", "C"))))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class CaptureTests(unittest.TestCase):
     def run_cli(self, bodies):
         from unittest.mock import patch
@@ -522,3 +519,7 @@ class CaptureTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "unsupported"):
             oracle.parameters(q7_swapped, "q7")
+
+
+if __name__ == "__main__":
+    unittest.main()

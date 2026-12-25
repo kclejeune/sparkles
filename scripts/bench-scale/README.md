@@ -34,6 +34,10 @@ python3 scripts/bench-scale/yago45.py all --scale full --query-mode base --engin
 python3 scripts/bench-scale/scale_classic.py all --suite all --scales 10m,100m --engine sparkles,qlever --dry-run
 ```
 
+`ldbc_snb.py --max-rows-per-table N` caps each table over all of its part files. The cap is
+recorded beside the converted file and in the run's data parameters. `fetch` and `all`
+convert again when it differs, and `run` stops.
+
 Verify every upstream URL with lightweight HTTP HEAD requests:
 
 ```sh

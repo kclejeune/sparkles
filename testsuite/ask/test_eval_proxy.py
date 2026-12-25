@@ -1188,10 +1188,6 @@ class Requests(Base):
         self.assertEqual(post(proxy.token), 200)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 LUNA, TERRA, SOL, SOL_62 = px.OPENAI_MODELS
 CHAT_REPLY = {
     "id": "chatcmpl-x",
@@ -1630,3 +1626,7 @@ class Gemini(Base):
         self.assertNotIn(KEY, decoded["error"]["message"])
         self.assertIn("[REDACTED]", decoded["error"]["message"])
         self.assertNotIn(KEY.encode(), body)
+
+
+if __name__ == "__main__":
+    unittest.main()

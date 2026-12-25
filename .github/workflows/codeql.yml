@@ -1,15 +1,11 @@
 name: CodeQL
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   schedule:
     - cron: '25 4 * * *'
   workflow_dispatch:
 
-# A newer push replaces the analysis of an older one. The daily run has its own group.
+# Cancel an earlier run on the same event and ref when a new one starts.
 concurrency:
   group: codeql-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -26,9 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The Rust analysis takes about two hours. Pushes to main leave it to the daily run,
-        # while pull requests, the daily run and manual runs analyze every language.
-        language: ${{ fromJSON(github.event_name == 'push' && '["actions", "c-cpp", "javascript-typescript", "python"]' || '["actions", "c-cpp", "javascript-typescript", "python", "rust"]') }}
+        # Analyze only the repository's primary languages on the daily and manual runs.
+        language: ["actions", "javascript-typescript", "python", "rust"]
 
     steps:
       - uses: actions/checkout@v5

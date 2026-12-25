@@ -244,6 +244,19 @@ def split_debug(installed, debug, diagnostics, before):
     check_debuglink(link.read_bytes(), debug)
 
 
+def copy_dsym(source, bundle):
+    """Copy a dSYM bundle and give its one symbol file the installed binary's name.
+
+    Cargo links the binary under a name with a hash, such as sparkles-0123456789abcdef, and
+    dsymutil names the symbol file after it. A debugger matches the two by UUID, or by name
+    when the bundle lies beside the binary.
+    """
+    shutil.copytree(source, bundle)
+    symbols = list((bundle / "Contents/Resources/DWARF").iterdir())
+    require(len(symbols) == 1, f"expected one symbol file in the dSYM: {[p.name for p in symbols]}")
+    return symbols[0].rename(symbols[0].with_name(bundle.stem))
+
+
 def archive(tree, destination, epoch):
     with destination.open("wb") as stream, gzip.GzipFile(
         fileobj=stream, mode="wb", filename="", mtime=epoch
@@ -420,9 +433,7 @@ def pack(binary, source, destination, builder, target=TARGET):
             shutil.copyfile(binary.with_suffix(".pdb"), debug)
         else:
             # Cargo's packed split-debuginfo produces the dSYM beside the executable.
-            bundle = debug_tree / "sparkles.dSYM"
-            shutil.copytree(binary.with_suffix(".dSYM"), bundle)
-            debug = bundle / "Contents/Resources/DWARF/sparkles"
+            debug = copy_dsym(binary.with_suffix(".dSYM"), debug_tree / "sparkles.dSYM")
             run(["strip", "-S", installed])
             run(["codesign", "--force", "--sign", "-", installed])
         require(debug.stat().st_size, "missing debug symbols")

@@ -751,8 +751,12 @@ unsafe impl std::alloc::GlobalAlloc for AllocationObserver {
         let _ = DEALLOCATION.try_with(|watch| {
             let (watched, counter, _, count) = watch.get();
             if watched != 0 && watched == pointer as usize {
-                // SAFETY: `Watch` owns a cloned `Preparation` keeping `counter` live and
-                // clears `DEALLOCATION` in `Watch::drop` before dropping `Preparation`.
+                // SAFETY: `counter` is the address of `Preparation::test_used_counter()`, and
+                // every installer keeps that `Preparation` live while its watch is set.
+                // `AllocationWatch` owns a clone and clears `DEALLOCATION` in its `Drop` before
+                // dropping it. The tests in `checked_source_tests.rs` that set `DEALLOCATION`
+                // directly hold a local `Preparation` until the watched allocation is freed,
+                // and the `watch.set` below clears the watch on that first free.
                 let used = unsafe { &*(counter as *const std::sync::atomic::AtomicU64) }
                     .load(Ordering::Relaxed);
                 watch.set((0, counter, used, count + 1));

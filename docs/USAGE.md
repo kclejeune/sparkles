@@ -60,16 +60,16 @@ Set `--port 0` to let the operating system choose the TCP port. The server logs 
 bound address on stderr during startup when INFO logging is enabled. Use `/$/ready` to check when the
 datasets are open.
 
-The server and CLI use [mimalloc](https://github.com/microsoft/mimalloc) as their
-allocator. It comes from the `mimalloc` cargo feature of `sparkles-server`, which is on
-by default. The `sparkles` library leaves the choice of allocator to its embedder. The
-Python extension and the JVM library use mimalloc for their own allocations by default,
-and the Node.js addon uses the system allocator. Once
-no request has been active for one second, `sparkles serve`
-hands free heap memory back to the OS. The interval counts from the end of the last
-request, so requests that keep arriving, even with short gaps, never meet a release. A build with
+The server and CLI use the [mimalloc](https://github.com/microsoft/mimalloc) allocator,
+through the default `mimalloc` Cargo feature of `sparkles-server`. A build with
 `--no-default-features --features reasoning,shacl` uses the system allocator and
-`malloc_trim` instead.
+`malloc_trim` instead. `sparkles serve` returns free heap memory to the operating system
+once no request has been active for one second, so a server that is steadily busy keeps
+its heap.
+
+The `sparkles` library leaves the allocator to the application that embeds it. The Python
+extension and the JVM library use mimalloc for their own allocations by default, and the
+Node.js addon uses the system allocator.
 
 The binary includes EPSG-derived definitions of projected coordinate reference systems,
 so GeoSPARQL literals can name codes such as `EPSG:27700` without a `--geo-crs` file.
@@ -191,31 +191,32 @@ them. A dataset that fails to open leaves the others serving and the server `deg
 and not ready. `--ready-ignore-failed` keeps it ready and `--require-all-datasets` stops
 it instead ([API.md](API.md#startup)).
 
-By default the server opens registered datasets at startup and keeps opened
-datasets and branches resident. `--lazy-open` leaves eligible persistent datasets
-closed until the first authorized request. Startup still opens datasets that
-need configuration or background work. `--require-all-datasets` forces eager
-startup. An idle dataset counts as ready and readiness probes leave it closed.
+By default the server opens registered datasets at startup and keeps them and their branches
+open. Two independent options reduce what idle datasets hold in memory:
 
-`--idle-unload SECONDS` independently enables a periodic check that closes quiet
-branches and then their parent datasets. Active streams, cursors and history
-leases keep their stores open. Jobs, delivery retries and retention timers also
-keep their owners resident, even when the next deadline is far away.
+- `--lazy-open` leaves an eligible persistent dataset closed until its first authorized request.
+  A dataset that needs configuration or background work still opens at startup. An idle dataset
+  counts as ready, and readiness probes leave it closed. `--require-all-datasets` forces eager
+  startup.
+- `--idle-unload SECONDS` periodically closes quiet branches and then their parent datasets. A
+  store stays open while it has active streams, cursors, history leases, jobs, delivery retries
+  or retention timers, even when the next deadline is far away.
 
-Health checks follow one model. A liveness check, and a startup check that only waits
-for the process, use `/$/ping`, so that nothing restarts a server that is still opening
-large datasets or is degraded by one that failed to open. Readiness, which decides
-whether traffic reaches the server, uses `/$/ready`. A script or client that waited for
-`/$/ping` before it sent queries waits for `/$/ready` instead. A server with several
-datasets that should keep serving when one fails sets `--ready-ignore-failed`, and a
-router or monitor that cares about one dataset asks for `/$/ready/{ds}`, which answers
-`503` until that dataset is ready. `/$/ready` returns `503` once shutdown starts on
-SIGINT or SIGTERM. After `--shutdown-grace` seconds the server cancels outstanding requests.
-A write already committing finishes its commit. Check the [shutdown rules](API.md#shutdown)
-and commit history before retrying an interrupted write.
-`/$/metrics` serves Prometheus metrics.
-Every response carries an `X-Request-Id`, and each request is logged once under the
-`sparkles::access` target.
+Each health check has one purpose:
+
+| Check | Use it for |
+|---|---|
+| `/$/ping` | Liveness, and startup checks that only wait for the process. A server that is opening large datasets, or has one that failed to open, still answers. |
+| `/$/ready` | Deciding whether traffic reaches the server, and waiting before a script sends its first query. |
+| `/$/ready/{ds}` | Routers and monitors that depend on one dataset. It also needs the server to be ready, so another dataset that failed to open makes it answer `503` unless `--ready-ignore-failed` is set. |
+
+`/$/ready` returns `503` once shutdown starts on SIGINT or SIGTERM. After `--shutdown-grace`
+seconds the server cancels outstanding requests. A write already committing finishes its
+commit, so check the [shutdown rules](API.md#shutdown) and the commit history before retrying
+an interrupted write.
+
+`/$/metrics` serves Prometheus metrics. Every response carries an `X-Request-Id`, and each
+request is logged once under the `sparkles::access` target.
 
 ### Previewing a write
 
@@ -443,18 +444,13 @@ happens to materialized inferences, and the limits.
 
 ### `serve` options
 
-A flag marked as a global flag below is a store or engine option. It can come before the
-command name, as in `sparkles --cache-mb 512 serve`, or after it, and every command that
-opens a database or runs a server reads it. The help of those commands lists the global
-flags under *Store and engine options*. `sparkles --help` and the help of commands that
-open no database, such as `ping`, `fmt` and `openapi`, leave them out, and those commands
-ignore them.
+Flags marked as global below are store or engine options. They can come before the command
+name, as in `sparkles --cache-mb 512 serve`, or after it, and every command that opens a
+database or runs a server reads them. Commands that open no database, such as `ping`, `fmt`
+and `openapi`, ignore them.
 
-`sparkles serve --help` groups the flags by topic. The fine-grained limits and tuning flags
-come last, under *Advanced: request and response limits*, *Advanced: memory, spill, and
-disk budgets* and *Advanced: concurrency and background work*. `sparkles serve -h` leaves
-those three groups out and lists the common flags only. The grouping changes no flag name,
-so every flag parses as before.
+`sparkles serve -h` lists the common flags. `sparkles serve --help` lists every flag by topic,
+with the fine-grained limits and tuning flags in the *Advanced* groups at the end.
 
 - [Listening and browser access](#listening-and-browser-access) · [Deadlines and execution](#deadlines-and-execution) · [Query memory and spill](#query-memory-and-spill) · [Response and request sizes](#response-and-request-sizes)
 - [Storage and background tasks](#storage-and-background-tasks) · [Formatting and graph algorithms](#formatting-and-graph-algorithms) · [Dataset configuration and spatial indexes](#dataset-configuration-and-spatial-indexes) · [Logging and metrics](#logging-and-metrics)
@@ -517,7 +513,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--query-memory-mb N` | host-scaled, capped at `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
+| `--query-memory-mb N` | host-scaled, capped at `8192` (`small`: capped at `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
 | `--classify-memory-mb N` | `--query-memory-mb` | Maximum memory in MiB for each durable `classify` job (`1..=17592186044415`), admitted through the shared query memory pool. |
 | `--max-ontology-triples N` | `5000000` | Maximum number of triples in an ontology terminology read; larger reads return `507` with code `ontology-size`, and `0` allows only an empty terminology. |
 | `--total-query-memory-mb N` | Half the memory left after caches, up to 2048 MiB on `small` | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
@@ -732,198 +728,212 @@ for the write path.
 ([MCP over HTTP](#over-http)), response compression (`--http-compression`) and the
 schema limits.
 
-A request that exceeds a resource budget before response publication can return `507` and a JSON body naming the budget. The
-outbound total is named `outbound-bytes`. A query can lower its own budgets with the
-`memory-mb`, `spill-mb`, `max-rows`, `max-rows-produced` and `max-result-mb` parameters,
-but never raise them ([API.md](API.md#budgets)). A disconnect can cancel work, but a lost
-response does not prove that a write failed. Check the commit history before retrying. `sparkles query --memory-mb N` applies the
-memory budget on the command line, where there is no limit by default.
+A request that exceeds a resource budget before its response starts can return `507` with a
+JSON body that names the budget, such as `outbound-bytes` for the outbound total. A query can
+lower its own budgets with the `memory-mb`, `spill-mb`, `max-rows`, `max-rows-produced` and
+`max-result-mb` parameters, but cannot raise them ([API.md](API.md#budgets)). On the command
+line there is no memory limit by default, and `sparkles query --memory-mb N` sets one.
 
-Short requests run on the thread that received them rather than on a separate pool, so
-they do not wait for other threads to wake up. These are queries whose previous run with
-the same text took under 10 ms, and updates of up to 64 KiB that only use `INSERT DATA`
-and `DELETE DATA`, on a dataset without write-time validation, when no other write holds
-the dataset. The first run of a query text that the server does not remember runs there
-too when no other request is in flight and none has ended in the last 10 ms, because
-every query has a timeout, the server's 60 s default or its own `timeout`. That saves
-about 1.8 ms on the first request to an idle server. Under steady load a first run uses
-the pool, whose threads are then awake and which was faster there. A query whose text contains `SERVICE` is the exception and starts on the pool.
-Such a request runs to its end even if its client disconnects, though its timeout still
-applies, so a client that abandons a slow query the server has not seen before leaves it
-running until its timeout. Once a run of a text is slow or fails, its later runs use the
-pool, where they stop on a disconnect, until a run of it is quick again. Everything else
-runs on the pool and stops on a disconnect.
+A disconnect can cancel work, but a lost response does not prove that a write failed. Check
+the commit history before retrying.
 
-Every query runs through the one cursor executor, so what the server remembers of a text
-decides only whether its next run starts on the receiving worker or on the pool. The
-server remembers whether the last run of each text was quick, slow or failed, and that
-record does not age. It remembers up to 4,096 texts and forgets all of them at once when
-a new text arrives after that.
+The server runs short requests on the thread that received them, so they do not wait for
+the query pool's threads to wake up. A request on the receiving thread runs to
+its end or its timeout even if the client disconnects. A request on the pool stops when the
+client disconnects.
+
+These requests run on the receiving thread:
+
+- A query that the server remembers as quick from an earlier run of the same kind.
+- The first run of a query on an idle server, when no other request is in flight and none
+  has ended in the last 10 ms. The query must have a timeout, and its text must not contain
+  `SERVICE` or a Unicode escape. This saves about 1.8 ms.
+- An update of up to 64 KiB that uses only `INSERT DATA` and `DELETE DATA`, on a dataset without
+  write-time validation, when no other write holds the dataset.
+
+Other queries and updates run on the pool. Queries that read a past state with `at`, request
+`execution=streaming` or call a graph algorithm always do. A query with another kind of
+`SERVICE` call starts on the pool, and its later runs can move to the receiving thread once
+one is quick.
+
+The server keeps this history separately for each combination of dataset, branch, query text,
+bindings, inference settings, response format and `send` limit. Only a complete response that
+took under 10 ms marks a combination as quick. A slow or failed run sends the next run to the
+pool. A response that `send` stops early does not count as quick, but it leaves an earlier
+quick result in place. The server remembers up to 4,096 combinations and clears the whole
+record when another arrives.
 
 ### Threads on hybrid processors
 
-A request runs its sequential parts on the thread that serves it and its parallel parts
-on the query pool, which by default has a thread per logical CPU. On a processor with
-performance and efficiency cores, a serving thread that waits for the pool often finds
-only an efficiency core free when the pool's work ends, and finishes the request there.
-On Linux, the kernel lists the two kinds of core of an Intel hybrid processor in
-`/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`. When both lists exist
-and the server may run on cores of both kinds, `sparkles serve` automatically runs
-request work on the performance cores, and the query pool leaves one CPU free for every
-four efficiency cores, or part of four. The pool's threads run on every CPU. On a 14-core
-Intel Core i5-13500 (six performance cores of two logical CPUs each and eight
-efficiency cores), the pool has 18 threads, and the third instance of BSBM BI `q3` at 10M
-takes 23 to 24 ms in every server process against 37 to 44 ms without hybrid placement.
+A request runs its sequential parts on the thread that serves it and its parallel parts on
+the query pool, which by default has one thread per logical CPU. On a processor with
+performance and efficiency cores, that arrangement can leave a request finishing on a slow
+core.
 
-The performance cores hold only so many requests at once. Request work runs there while
-at most one request per physical performance core is in flight, counting the request
-itself and every response still being sent, and runs on every CPU when more are. A
-thread moves when it starts a request's work, and only when the load asks for the other
-placement. On that hybrid processor, four readers and a writer get 1,019 reads a
-second against 977 without hybrid placement, and sixteen readers get as many reads and
-writes as with every CPU. The [hybrid placement
-run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md) records the
-measurements. The server logs the split and the request limit at startup.
+On Linux with an Intel hybrid processor, `sparkles serve` places the work itself. It does so
+when the kernel lists both kinds of core, in `/sys/devices/cpu_core/cpus` and
+`/sys/devices/cpu_atom/cpus`, and the server may run on both:
 
-On processors with one kind of core, on hybrid processors whose kernel does not provide
-those two lists, on systems other than Linux, and when the server's CPU affinity holds
-cores of only one kind, every thread runs free across all available CPUs with a pool
-thread per logical CPU. `RAYON_NUM_THREADS` sets the pool's size in either case.
+- Request work runs on the performance cores while at most one request per physical
+  performance core is in flight. The count includes responses still being sent. Above that,
+  request work runs on every CPU.
+- The pool's threads run on every CPU, and the pool leaves one CPU free for every four
+  efficiency cores, or part of four.
+
+The server logs the split and the request limit at startup. `RAYON_NUM_THREADS` sets the pool
+size on any system. In every other case, including other operating systems and a CPU affinity
+that covers one kind of core, all threads run on all available CPUs.
+
+On an Intel Core i5-13500, with six performance and eight efficiency cores, the pool has
+18 threads. The third instance of BSBM BI `q3` at 10M takes 23 to 24 ms with this
+placement and 37 to 44 ms without it. With four readers and a writer the server answers
+1,019 reads a second against 977, and with sixteen readers the rates match. The
+[hybrid placement run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md)
+records the mixed-load measurements.
 
 ### Memory and caches
 
-The server keeps storage caches for all its datasets together. The block cache holds decoded
-index blocks (`--cache-mb`), the result cache holds results of query subtrees
-(`--result-cache-mb`), the SERVICE cache holds remote results (`--service-cache-mb`), and
-the history cache holds materialized past states (`--history-cache-mb`). Their memory
-therefore does not grow with the number of datasets. A dataset that is queried keeps its
-blocks, and one that is idle loses them to the others. `/$/server/memory` shows how much of
-each cache every dataset holds, and `POST /$/cache/clear/{ds}` empties the result and
-SERVICE entries of one dataset only.
+The server shares its caches across all datasets, so their memory does not grow with the
+number of datasets. A dataset in use keeps its entries, and an idle one loses them to the
+others.
 
-A cached query subtree, an algorithm projection and the RDFS schema of a graph source can
-answer a later commit when nothing they read has changed. Reuse covers subtrees whose scans
-all have a constant predicate and whose expressions call no extension function,
-projections of listed predicates, node classes and weights, and the four schema
-predicates in the schema graph. The engine walks the delta between the two commits over
-the graphs the cached value can read, together with graphs first used since when the value
-names particular graphs, and reuses the value when no changed quad can match its scans. A
-value that reads the named graphs does not walk the default graph, and one that reads the
-default graph does not walk the named graphs. The walk stops after 4,096 changed quads in
-those graphs or after 262,144 steps, whichever comes first, and the value is then computed
-again. Masked, historical and uncommitted views, linked branch generations and states
-across a compaction never reuse a value of another commit. A term first used after a value
-was cached counts as a match for every constant of a cached subtree or projection, so the
-first write that introduces a new predicate or graph next to the value's data recomputes
-it once. To prove the next reuse, each cache entry that is noted for reuse keeps the
-graph-first insert and delete key sets of the commit it was last proven for. They share
-their nodes with later deltas, so the extra memory is the nodes that later writes copied,
-which the cache's byte budget does not count. At most 256 result entries per dataset and
-64 projections per process are noted for reuse, so at most that many entries keep these
-sets. A result entry stops being noted when a newer entry of the same subtree replaces it,
-when the 256-entry limit retires it, or when a new generation retires older anchors; a
-projection entry stops being noted when a newer entry of the same projection and generation
-replaces it or when the 64-entry limit retires it. When an entry stops being noted, it
-releases its sets immediately while remaining in the cache for exact-key lookups at the
-commit it was computed at. When the cache evicts or clears an entry, the entry is removed
-and its sets are released as well. While the cache is off no sets are kept.
+| Cache | Holds | Flag |
+|---|---|---|
+| Block cache | Decoded index blocks | `--cache-mb` |
+| Result cache | Results of query subtrees | `--result-cache-mb` |
+| SERVICE cache | Results from remote endpoints | `--service-cache-mb` |
+| History cache | Materialized past states | `--history-cache-mb` |
+| Derived-table cache | Tables from demand reasoning | `--derived-table-cache-mb` |
 
-Demand reasoning has a separate process-wide cache of derived tables, set by
-`--derived-table-cache-mb`. Its default is 256 MiB, or 64 MiB with `--memory-profile
-small`, and zero disables retention. This limit bounds the calibrated retained-table estimate across deduplicated
-shared tables and chunks, spare vector capacity, cache-key strings, hash-table capacity,
-and allocator metadata, and is not RSS. Queries may keep tables alive after eviction,
-which reduces the cache's eviction allowance until those queries finish. Operators with
-the metrics permission see its configured capacity, estimated
-bytes, table count, hits and misses in `/$/stats` and `/$/server/memory`. Other dataset
-readers do not receive those process-wide counters. The host-derived query pool leaves
-out this configured cache beside the storage caches.
+`/$/server/memory` shows the size and use of each cache. It breaks down the block, result and
+SERVICE caches by dataset, and reports the history and derived-table caches for the whole
+server.
+`POST /$/cache/clear/{ds}` empties the result and SERVICE entries of one dataset.
 
-`--memory-profile small` is for hosts with little memory. It shrinks the caches to 256 MiB
-of blocks, 64 MiB of results, 16 MiB of SERVICE results and 128 MiB of history, lowers the
-budget of one query to 1 GiB, and caps the automatic pool at 2 GiB. The default profile keeps the
-block cache at 1 GiB. The 10.5M-triple benchmark touched about 378 MiB of blocks and ran
-at the same speed with 256 MiB as with 1 GiB, but data at the scale of DBpedia touches
-more, and a smaller cache costs speed when the working set no longer fits. Use `small`
-when memory matters more than the last bit of speed, and read the resolved values in the
-log line that `serve` writes at start.
+#### Choosing a memory profile
 
-Both profiles size automatic caches together within a quarter of the startup
-allowance. Sparkles takes the smaller of physical RAM and the remaining memory
-of each visible Linux cgroup ancestor. It resolves mount roots through
-`/proc/self/mountinfo` and checks both `memory.max` and `memory.high` on v2.
-On v1 it checks the memory controller and its hierarchical limit. At each
-finite limit Sparkles subtracts usage less reclaimable inactive file pages.
-It uses `inactive_file` on v2 and prefers `total_inactive_file` on v1.
-For an inherited v1 `hierarchical_memory_limit`, only the visible group's
-`memory.usage_in_bytes` contributes to the working set.
-Missing usage leaves the limit intact. A missing inactive count gives no credit.
-Unlimited groups impose no bound. Without either capacity source the server
-assumes 512 MiB. Explicit cache sizes take priority
-and can exceed the automatic allowance. The remaining caches shrink in proportion
-to their profile sizes, rounded down to whole MiB. A cache can shrink to zero.
+Use `--memory-profile small` on a host with little memory. Flags on the command line override
+the values of either profile, and `serve` logs the resolved values at startup. The cache and
+query sizes below are upper limits, and the automatic values can be lower on a small host.
 
-The server adds the configured vector and spatial generation budgets to the
-cache allowances to size the shared retained pool. All datasets draw from that
-pool. An index that overlaps its predecessor during a rebuild needs room for
-both. The configured index budgets can exceed available physical memory, so
-small deployments should set `--vector-memory-mb` and `--geo-mb` accordingly.
-A cache can skip an insertion under pressure. A spatial index that cannot fit
-falls back to scans. The individual cache and index ceilings still apply.
+| Automatic value | `default` profile | `small` profile |
+|---|---:|---:|
+| Block cache | 1024 MiB | 256 MiB |
+| Result cache | 256 MiB | 64 MiB |
+| SERVICE cache | 64 MiB | 16 MiB |
+| History cache | 512 MiB | 128 MiB |
+| Derived-table cache | 256 MiB | 64 MiB |
+| Memory of one query | at most 8192 MiB | at most 1024 MiB |
+| Automatic query pool | half the memory left after caches | the same, at most 2048 MiB |
 
-`--prewarm` lets a restarted server start with the blocks and pages that the last run
-used. A server started with it writes `prewarm.json` into each persistent dataset's
-database directory at shutdown and every `--prewarm-interval` seconds. The list names the
-decoded blocks of the block cache and the pages of the generation's other files that were
-in the page cache. The next start with `--prewarm` becomes ready as fast as without it,
-then reads the list on one background thread at a lower CPU priority, and logs `prewarm
-of /NAME finished` with what it read and how long it took. It stops when the block
-cache is full or the server shuts down, and it ignores a list that a compaction made
-stale. In local measurements at 10.5M triples with the list from a warm pass, a cold
-`star-lookup` took 3.3 ms instead of 11.4 ms after a 15 ms background read, and time to
-ready stayed at 52 ms. Because prewarm reads data that upcoming queries may never touch,
-it is off by default.
+The automatic budget for one query also cannot exceed the query pool. With the pool turned
+off, it cannot exceed half the available memory. The budget is never set below 1 MiB, even when
+the pool has zero capacity. Admission is a separate check, so such a pool still refuses every
+query that needs memory.
 
-Two steps that `serve` takes by default shorten the first request after a start without
-reading any data. Before the server reports ready, it runs one query that reads nothing
-through its query path on a scratch in-memory dataset, so that the first real query finds
-the parser, the planner, the executor and the result writer ready. That query is not
-logged, counted or visible to clients. A background thread also maps the executable's code
-into memory, so that the first requests do not fault it in page by page. The code stays
-mapped, which adds about 100 MB of shared file pages to the resident set. An idle server
-with one empty dataset measured 122 MB resident with the mapping and 50 MB without it. The
-kernel can drop those pages under memory pressure and fault them in again later.
-Neither step runs outside `serve`, so the embedded library is unaffected.
+The block cache matters most when the working set is larger than it. The 10.5M-triple
+benchmark touched about 378 MiB of blocks and ran at the same speed with 256 MiB as with
+1 GiB, while data at the scale of DBpedia touches more.
 
-The query memory pool bounds what all running queries may hold together, so that sixteen
-queries that each stay within `--query-memory-mb` cannot add up to more than the host has.
-A request that finds the pool full waits up to `--query-admission-wait` seconds and then
-receives `503` with `Retry-After`. The pool costs a few atomic operations per request and
-nothing per row while a query stays inside its grant. The automatic pool takes half the memory left after the configured
-caches. The initial grant is at most 16 MiB and cannot exceed the pool or the
-request limit. When explicit caches exhaust the available memory, the automatic
-pool has zero capacity and refuses positive charges.
-Set `--total-query-memory-mb 0` to turn the pool off.
-A SERVICE call from a query to its own server counts as a request of its own,
-so it can wait while its caller holds memory and then answer `503`. The mechanism is
-described in [API.md](API.md#query-memory-pool).
+#### How cache sizes adapt to the host
 
-Spill, on by default, lets a streamed query that outgrows its memory budget finish by
-writing to disk. A sort without LIMIT writes sorted runs and merges them, and a grouping
-or a DISTINCT keeps what fits and handles the rest in later passes over files
-partitioned by a hash. A hash join partitions both inputs by a hash of the key and joins
-a partition at a time, and a merge join writes a long run of equal keys to a file.
-The same spill rules apply to cursors opened in automatic and streaming modes.
-The files go to `--spill-dir`, have no name while they are written,
-and disappear when the query ends or the process dies. `--spill encrypted` encrypts them
-under keys held only in memory, and `--spill off` keeps query data off the disk. Without
-`--spill`, a spill directory that cannot be used, such as one on tmpfs or on a read-only
-disk, is passed over with a warning and the server runs without spill.
-Explicit `--spill on` or `--spill encrypted` instead stops startup if the directory
-is unusable or on tmpfs or ramfs. With `--spill off` the server leaves it unopened. A sort that spills to a local SSD at
-10.5M triples took 0.72 to 0.85 times the eager time on one thread and 1.9 to 2.2 times
-on eight, holding about 50 MB where an in-memory sort holds 580 MB. The details are in
-[API.md](API.md#disk-spill).
+Both profiles keep the automatic caches together within a quarter of the memory available at
+startup. When the profile sizes do not fit, the caches shrink in proportion, rounded down to
+whole MiB, and a cache can shrink to zero. Explicit cache sizes take priority and can exceed
+this allowance.
+
+The available memory is the smaller of physical RAM and the room left in each Linux cgroup
+that contains the server. Sparkles checks `memory.max` and `memory.high` on cgroup v2 and the
+memory controller's limits on v1. It subtracts current usage from each finite limit and gives
+credit for reclaimable inactive file pages. Without a RAM or cgroup figure, the server assumes
+512 MiB.
+
+The vector and spatial index budgets are added to the cache allowances to size one retained
+pool for all datasets. These budgets can exceed physical memory, so set `--vector-memory-mb`
+and `--geo-mb` on a small host. An index that is being rebuilt needs room for the old and new
+copies. Under pressure a cache can skip an insertion, and a spatial index that does not fit
+falls back to scans.
+
+#### Reuse of cached results after a write
+
+A cached query subtree, algorithm projection or RDFS schema can answer a later commit when no
+quad it reads has changed. To check, the server walks the changes between the two commits in
+the graphs that the cached value reads. It stops after 4,096 changed quads or 262,144 steps and
+computes the value again.
+
+A cached query subtree qualifies when all its scans have a constant predicate and its
+expressions call no extension function. Values are never reused across a compaction, from
+a linked branch generation, or for restricted, historical and uncommitted views. The first
+write that introduces a new predicate or graph beside the value's data causes one
+recomputation.
+
+Entries tracked for reuse keep some extra memory that the cache budgets do not count. It
+consists of the index nodes that later writes copied, for at most 256 result entries per
+dataset and 64 projections per process.
+
+The derived-table cache limits an estimate of retained table memory, not resident memory. A
+running query can keep a table alive after eviction, which reduces the allowance until the
+query ends. Operators with the metrics permission see its size, hits and misses in `/$/stats`
+and `/$/server/memory`. Other dataset readers do not receive these counters.
+
+#### Warming up after a restart
+
+`--prewarm` lets a restarted server read back the blocks and pages that the last run used. The
+server records them in `prewarm.json` in each persistent dataset's directory, at shutdown and
+every `--prewarm-interval` seconds. After the next start is ready, a background thread at lower
+CPU priority reads the list and logs `prewarm of /NAME finished`. It stops when the block cache
+is full, and it ignores a list that a compaction made stale.
+
+At 10.5M triples, a cold `star-lookup` took 3.3 ms after a 15 ms background read and 11.4 ms
+without one, and the time to ready stayed at 52 ms. Prewarming is off by default because it
+can read data that no query needs.
+
+With or without `--prewarm`, `serve` shortens the first request in two ways. It runs one
+query on an empty in-memory dataset before reporting ready, which clients never see in
+logs or metrics. It also maps the executable's code into memory in the background, which
+adds about 100 MB of shared file pages to the resident set. An idle server with one empty
+dataset measured 122 MB with the mapping and 50 MB without it. The kernel can drop those
+pages under memory pressure. The embedded library takes neither step.
+
+#### Query memory pool
+
+The pool limits what all running queries may hold together, so that several queries within
+`--query-memory-mb` cannot exhaust the host between them. A request that finds the pool full
+waits up to `--query-admission-wait` seconds and then receives `503` with `Retry-After`.
+
+The automatic pool takes half the memory left after the configured caches. Each query starts
+with a grant of at most 16 MiB, which cannot exceed the pool or the request's limit. If
+explicit cache sizes use up the available memory, the pool has zero capacity and refuses
+every query that needs memory. `--total-query-memory-mb 0` turns the pool off.
+
+A SERVICE call to this server's own query endpoint runs in process when its IRI names the
+endpoint exactly. It uses the caller's principal, memory grant and deadline, so it does not
+wait for a grant of its own. An exact IRI starts with the configured public base URL, or
+with the scheme, address and port of the bound listener. `localhost`, `127.0.0.1` and
+`[::1]` also match when the listener accepts loopback connections.
+
+Any other name stays an ordinary HTTP request, even if it resolves to this server. So does an
+IRI with a query string or a branch. Such a request is admitted separately and can wait for
+the pool while its caller holds memory, then answer `503`. [API.md](API.md#query-memory-pool)
+describes the pool.
+
+#### Disk spill
+
+Spill lets a streamed query that outgrows its memory budget finish by writing to disk. It is on
+by default and covers sorts without LIMIT, groupings, DISTINCT, hash joins and merge joins with
+long runs of equal keys. The files go to `--spill-dir` without a name and disappear when the
+query ends or the process dies.
+
+| Setting | Behaviour |
+|---|---|
+| No `--spill` flag | Spill is on. If the directory is unusable, for example on tmpfs or a read-only disk, the server warns and runs without spill. |
+| `--spill on` | Startup stops if the directory is unusable or on tmpfs or ramfs. |
+| `--spill encrypted` | As `on`, with files encrypted under keys held only in memory. |
+| `--spill off` | Query data stays off the disk, and the directory is not opened. |
+
+A sort at 10.5M triples that spilled to a local SSD held about 50 MB, against 580 MB in
+memory. It took 0.72 to 0.85 times the in-memory time on one thread and 1.9 to 2.2 times on
+eight. [API.md](API.md#disk-spill) has the details.
 
 ## Publishing linked data
 
@@ -1053,18 +1063,20 @@ option required staging. `--replay-stdin` stages a one-shot stream within
 the same limit and permits [the SDK's write retries](#credentials-retries-and-deadlines).
 An interrupted write may already have committed. Check the log before repeating it.
 
-Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
-`.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
-parses in parallel where it can and streams large compressed documents. A document is
-read into memory whole when its decompressed size is below 128 MiB for Turtle and TriG,
-or below 8 MiB for other syntaxes. Larger documents are parsed from a reader with a
-128 KiB input buffer. `--auto-buffer-bytes BYTES` changes that cutoff, and zero skips
-the size check. The cutoff applies to each source separately, so lower it when several
-loads share a memory budget. Plain Turtle is still parsed from a memory-mapped file, and
-compressed N-Triples and N-Quads are still parsed in bounded parallel blocks. Use
-`--parse-mode streaming` to always parse with a sequential reader, or `--parse-mode
-buffered` to allow a whole decompressed document in RAM. Streaming the parse does not
-reduce the memory that index-building batches or transactional changes need.
+`load` reads gzip, zstd, brotli, LZ4, `.xz` and `.bz2` files. The parse mode decides how much of
+a document is held in memory:
+
+| `--parse-mode` | Behaviour |
+|---|---|
+| `auto` (default) | Parse in parallel where possible. A document is read into memory whole when it is below 128 MiB decompressed for Turtle and TriG, or below 8 MiB for other syntaxes. Larger ones are streamed. |
+| `streaming` | Always parse with a sequential reader. |
+| `buffered` | Allow a whole decompressed document in memory. |
+
+`--auto-buffer-bytes BYTES` changes the cutoff for `auto`, and zero skips the size check. The
+cutoff applies to each source, so lower it when several loads share a memory budget. In
+`auto`, plain Turtle is parsed from a memory-mapped file, and compressed N-Triples and N-Quads
+are parsed in bounded parallel blocks. Streaming the parse does not reduce the memory that
+index building or a transactional change needs.
 
 ```sh
 sparkles load --loc db --parse-mode streaming clusters.rdf.xz
@@ -1083,19 +1095,22 @@ parser is chosen and its limits.
 
 ### Query asserted or derived facts
 
-`sparkles query --loc` runs a query as the server runs one on the dataset. RDFS on read
-follows the database's `rdfs.json`, the materialized inferences of `sparkles infer` are
-part of the default graph while `reasoning.json` records them, and DESCRIBE follows
-`describe.json`. `--rdfs` or `--rdfs-graph` sets RDFS on read for the one query instead.
-`sparkles queries run` follows the same settings. `--reasoning demand` derives the facts
-the query needs from the rules of `--profile`, the last materialization's profile by
-default, or of a Jena rule file given with `--rules`, whose backward rules answer this
-way, and leaves the inferred graph out. `--max-derived` caps the facts it derives, and
-`--explain` shows a `Derive` node for each pattern
-([Query-time reasoning](API.md#query-time-reasoning)). With `--reasoning demand`,
-`DESCRIBE` derives facts as it follows the dataset's description mode, and OWL 2 QL
-rewrites the `WHERE` clause selecting described resources first. `--reasoning false` reads the
-asserted data alone.
+`sparkles query --loc` and `sparkles queries run` use the dataset's own settings, as the server
+does. RDFS on read follows `rdfs.json`, DESCRIBE follows `describe.json`, and the facts that
+`sparkles infer` materialized are part of the default graph while `reasoning.json` records them.
+These options change the inference for one query:
+
+| Option | Effect |
+|---|---|
+| `--rdfs FILE`, `--rdfs-graph` | Set RDFS on read for this query. |
+| `--reasoning demand` | Derive only the facts this query needs, and leave the materialized graph out. |
+| `--profile`, `--rules FILE` | Choose the rules for demand reasoning. The default is the last materialization's profile. A Jena rule file can contain backward rules. |
+| `--max-derived N` | Cap the facts that demand reasoning derives. |
+| `--reasoning false` | Read asserted data only. |
+
+`--explain` shows a `Derive` node for each pattern that demand reasoning answers. `DESCRIBE`
+also derives facts in this mode, and OWL 2 QL first rewrites the `WHERE` clause that selects the
+resources. See [query-time reasoning](API.md#query-time-reasoning).
 
 ```sh
 sparkles query   --loc db --rdfs schema.ttl 'SELECT ?s { ?s ?p ?o } LIMIT 10'   # RDFS on read (--rdfs-graph IRI|default)
@@ -1215,35 +1230,36 @@ commands and servers record digests too. See [API: Commits](API.md#commits).
 
 ### Export and clone a database
 
-`sparkles dump` writes N-Quads by default. `--format`, or the extension of `--out`, picks
-another syntax: TriG, N-Triples, Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF
-Protobuf (`rpb`) or RDF/JSON (`rj`). A compression extension after it, as in
-`dump.ttl.gz`, compresses the output. The dump streams from one snapshot, and Turtle, TriG
-and RDF/XML declare the dataset's prefixes. A triple syntax requires one graph or
-`--merge`. Use `--graph default` for the default graph or `--graph IRI` for a named
-graph. Repeating `--graph` selects several graphs. With `--merge` their triples go
-into the default graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
-dump comes from the server's Graph Store endpoint in the syntax asked for. When the
-endpoint cannot give that subset in that syntax, the command reads selected graphs
-from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
-For separate graph requests, the pinned commit must remain readable until the dump
-finishes. Concurrent writes can expire it when history retention is short, and the
-server then returns `410 Gone`. The `--out` file is written to a temporary file in its
-directory and replaces an existing file only after compression finishes and the file
-is synchronized and closed. The command checks cancellation again before replacement.
-`--max-bytes` bounds the encoded output, including any compression footer. Standard
-output can contain a partial dump on failure. The diagnostic reports confirmed bytes.
+`sparkles dump` writes N-Quads by default, from one snapshot. `--at` dumps a past state.
 
-Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
-`--license-policy warn|enforce`. Warn is the default and writes a warning to standard
-error for data whose catalog licence blocks redistribution. Enforce refuses the
-export. These commands find `resources.json` in the server data directory for
-databases under `DATA/databases/NAME`. For an attached database, give
-`--license-catalog DATA` and, if its name differs from the directory name,
-`--license-dataset NAME`. Offline `sparkles backup policy run` reads the catalog
-from its `--data` directory and applies the policy to each backup it creates.
-A remote dump uses the server's policy and can request
-enforcement from a Sparkles version that supports the licence policy header.
+The syntax comes from `--format` or the extension of `--out`. The choices are TriG, N-Triples,
+Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). A
+further extension such as `.gz` compresses the output. Turtle, TriG and RDF/XML declare the
+dataset's prefixes.
+
+`--graph default` or `--graph IRI` selects a graph, and repeating it selects several. A syntax
+without graph names needs one graph or `--merge`, which writes all selected triples to the
+default graph.
+
+With `--server URL --dataset NAME`, the dump comes from the server's Graph Store endpoint. When
+the endpoint cannot return that selection in that syntax, the command reads N-Triples or
+N-Quads and converts them locally. Separate graph requests are pinned to one commit. If history
+retention is short, concurrent writes can expire that commit and the server returns `410 Gone`.
+
+An `--out` file replaces an existing one only after the new file is complete and synchronized.
+Standard output can contain a partial dump after a failure, and the diagnostic reports the
+bytes confirmed. `--max-bytes` limits the encoded output, including any compression footer.
+
+A dump, backup, `sparkles git export` or `sparkles git write-tree` can check the licences in the
+resource catalog. `--license-policy warn`, the default, prints a warning for data whose licence
+blocks redistribution. `--license-policy enforce` refuses the export.
+
+For databases under `DATA/databases/NAME`, the commands find `resources.json` in the server data
+directory. For an attached database, give `--license-catalog DATA`, and `--license-dataset NAME`
+if its name differs from the directory name. Offline `sparkles backup policy run` applies the
+policy to each backup it creates, using the catalog in its `--data` directory. A remote dump
+uses the server's policy, and can request enforcement from a Sparkles version that supports the
+licence policy header.
 
 ```sh
 sparkles dump    --loc db > dump.nq
@@ -1368,28 +1384,29 @@ sparkles index dict install zh-dict --from dict.txt --license LICENSE
 sparkles index dict list --json
 ```
 
-`sparkles index --help` lists the available index families. For text and spatial
-indexes, `build --loc DB` enables a missing index with default settings and saves
-the configuration. Configuration flags enable or reconfigure the index and build
-it before the command returns. Without configuration flags, `rebuild --loc DB`
-forces a rebuild using the saved configuration, or enables the index with defaults
-if it is missing. With configuration flags, `rebuild` follows the same configuration
-path as `build`. The build and rebuild summaries go to stderr. The `status` operation
-opens the database and prints JSON to stdout. Opening can create a missing database
-and recover pending index state, including promoting pending text settings to
-`text.json`. Spatial status waits for the spatial index before reporting. The
-`disable` operation removes the saved settings and the derived index files.
+The operations below apply to text and spatial indexes. `sparkles index --help` lists the other
+index families.
 
-When a persistent dataset opens and its configured text index is missing or damaged,
-Sparkles rebuilds the index in the background. RDF queries and writes keep working,
-and text queries return `503` until the rebuilt index is ready. The index reports the
-state `rebuilding` or `failed` meanwhile. A disabled index still answers `400`.
-`sparkles index text build --loc DB` without configuration flags completes a pending
-rebuild or retries a failed one. Closing the dataset, disabling text search or changing
-its configuration cancels the background rebuild and waits for its cleanup. If the
-rebuild has already started publishing the new index files, that step finishes before
-the cancellation returns. The native rebuild stops synchronously when cancelled. See
-[Full-text search](API.md#full-text-search).
+| Operation | Effect |
+|---|---|
+| `build` | Enable a missing index with default settings and save the configuration. Configuration flags enable or reconfigure the index and build it before the command returns. |
+| `rebuild` | Rebuild with the saved configuration, or enable the index with defaults if it is missing. With configuration flags it works as `build` does. |
+| `status` | Print JSON on standard output. Spatial status waits for the index first. |
+| `disable` | Remove the saved settings and the index files. |
+
+`status` opens the database, so it can create a missing one and recover pending index state,
+including promoting pending text settings to `text.json`. Build and rebuild summaries go to
+standard error.
+
+When a persistent dataset opens with a missing or damaged text index, Sparkles rebuilds
+the index in the background. RDF queries and writes keep working. Text queries return
+`503` until the index is ready, and its state is `rebuilding` or `failed`. A disabled
+index answers `400`. `sparkles index text build --loc DB` completes a pending rebuild or
+retries a failed one.
+
+Closing the dataset, disabling text search or changing its configuration cancels the rebuild
+and waits for its cleanup. A rebuild that is already publishing its files finishes that step
+first. See [full-text search](API.md#full-text-search).
 
 `sparkles index geo build` reports the existing spatial index after opening the database
 when it is already enabled and no configuration flags are given. Give it the same
@@ -1398,24 +1415,28 @@ the server rebuilds it when it opens the database. The `index geo` operations
 exit 2 in builds without `geo`. The `index text` operations likewise exit 2
 in builds without `text`.
 
-The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
-`sparkles index dict` installs. It requires the `text-cjk-dict` build feature.
-`fetch` downloads a pinned source, checks its SHA-256, compiles it and installs it with
-its license. `ja-dict` uses IPADIC 2.7.0 with the entry
-for `令和` that Lucene adds, `ko-dict` uses mecab-ko-dic 2.0.3, the version that Lucene's
-Nori is built from, and `zh-dict` uses Lucene 9.11.1 SmartCN. Local installation
-accepts a MeCab directory for Japanese and Korean. For Chinese, `--from` accepts
-a Lucene jar, a directory containing `coredict` and `bigramdict` in `.mem` or
-`.txt` format, or a legacy word-frequency file.
-`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8
-Kuromoji user dictionary. For Nori, the command takes `ko-dict` and a UTF-8
-word list. Base installs write `NAME.sdict`, the supplied license and
-`NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
-`$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
-default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. Other commands
-that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
-server keeps each compiled dictionary it uses in memory. A store whose installed
-dictionary has changed rebuilds its text index with the new one when it opens.
+The `ja-dict`, `zh-dict` and `ko-dict` analyzers need dictionaries that `sparkles index dict`
+installs, in a build with the `text-cjk-dict` feature. `fetch` downloads a pinned source, checks
+its SHA-256, compiles it and installs it with its license.
+
+| Dictionary | Source for `fetch` | Accepted by `install --from` |
+|---|---|---|
+| `ja-dict` | IPADIC 2.7.0, with the entry for `令和` that Lucene adds | A MeCab directory |
+| `ko-dict` | mecab-ko-dic 2.0.3, which Lucene's Nori is built from | A MeCab directory |
+| `zh-dict` | Lucene 9.11.1 SmartCN | A Lucene jar, a directory with `coredict` and `bigramdict` in `.mem` or `.txt` format, or a legacy word-frequency file |
+
+`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8 Kuromoji user
+dictionary. For Nori, the command takes `ko-dict` and a UTF-8 word list.
+
+An install writes `NAME.sdict`, the license and `NAME.json` to `--dir`, to `--data DATA` as
+`DATA/text-dicts`, or to `$SPARKLES_TEXT_DICTS`. Commands look for dictionaries in these places:
+
+- `serve` reads `--text-dicts`, which defaults to `DATA/text-dicts`.
+- `index text` reads `--text-dicts` or `$SPARKLES_TEXT_DICTS`.
+- Other commands that open a dataset with such an index read `$SPARKLES_TEXT_DICTS`.
+
+The server keeps each dictionary it uses in memory. When an installed dictionary has changed, a
+store rebuilds its text index the next time it opens.
 
 #### Migrating index configurations to the admin API
 
@@ -1453,18 +1474,18 @@ sparkles index vector embed --loc db
 sparkles index vector reembed --loc db --name docs
 ```
 
-`sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
-for the build. Without `--dim`, the index takes the dimension of the first valid vector
-found in the first 4,096 rows of its predicate; a create on a server also takes it from a
-loaded local embedding model named in `--embed-config` (even before any vectors exist), as
-`PUT /$/vector/{ds}/{name}` does. When no valid vector is found and no loaded server model
-supplies the dimension, pass `--dim`; a local create without `--dim` opens only an
-existing database. A later store open maps the built index from its file. The `rebuild`
-operation rebuilds a named index from RDF, and `drop` removes the named configuration
-and its index files. The `list` operation prints a table, and `status` prints JSON.
+`sparkles index vector create` saves a named index in `vector.json`, builds it and waits for the
+build. `rebuild` rebuilds a named index from RDF, `drop` removes its configuration and files,
+`list` prints a table and `status` prints JSON.
+
+Without `--dim`, `create` takes the dimension from the first valid vector in the first 4,096
+rows of the predicate. On a server it can also take it from a loaded local embedding model named
+in `--embed-config`, even before any vectors exist. Pass `--dim` when neither is available. A
+local `create` without `--dim` opens only an existing database.
+
 With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
-accept `--server URL --dataset NAME` in place of `--loc`. The `embed` operation runs
-only on a local database. See [Vector indexes](API.md#vector-indexes).
+accept `--server URL --dataset NAME` in place of `--loc`. `embed` runs only on a local
+database. See [vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
 admin of the dataset can create, edit, rebuild and drop indexes there. Anyone who can
@@ -1701,17 +1722,21 @@ warning. `iri` and `langtag` show the rules for one value at a time, with the
 components, the RFC 3986 normal form or the canonical case, and `--format json`.
 `/$/validate/iri` returns the same warnings.
 
-`qparse` uses the engine's own parser. Its default output is the query formatted by
-`sparkles fmt`. `--print algebra` prints the SPARQL algebra in SSE, the form of Jena's
-`qparse --print=op`. The operators are spargebra's, which are close to Jena's but not
-the same, and made-up names of aggregates and blank nodes print as `?.0` and `_:b0`.
-`--print plan` prints the physical plan of `query --explain`. It is planned against an
-empty database unless `--loc` or `--data` gives one with real statistics. A syntax
-error exits with status 1. Like Fuseki, `qparse` and `uparse` accept Jena ARQ's syntax
-extensions by default ([API.md](API.md#arq-syntax-extensions)). `--syntax sparql` (or
-Jena's `SPARQL_11` and `SPARQL_12`) rejects them, and `--syntax arq` is the default. In
-SSE, ARQ's forms print as Jena prints them, such as `(assign …)`, `(unfold …)`,
-`(semijoin …)`, `(antijoin …)` and `(fold …)`.
+`qparse` uses the engine's own parser, and a syntax error exits with status 1. `--print` chooses
+the output:
+
+- The default is the query as `sparkles fmt` formats it.
+- `--print algebra` prints the SPARQL algebra in SSE, the form of Jena's
+  `qparse --print=op`. The operators are close to Jena's but not the same, and generated
+  names of aggregates and blank nodes print as `?.0` and `_:b0`.
+- `--print plan` prints the physical plan of `query --explain`. It is planned against an
+  empty database unless `--loc` or `--data` supplies one with real statistics.
+
+Like Fuseki, `qparse` and `uparse` accept
+[Jena ARQ's syntax extensions](API.md#arq-syntax-extensions) by default.
+`--syntax sparql`, or Jena's `SPARQL_11` and `SPARQL_12`, rejects them. In SSE, ARQ's
+forms print as Jena prints them, such as `(assign …)`, `(unfold …)`, `(semijoin …)`,
+`(antijoin …)` and `(fold …)`.
 
 `compare` reads both files into memory and compares them as RDF datasets up to
 blank-node isomorphism. The diff lists quads only in the first file with `<` and quads
@@ -1720,15 +1745,18 @@ group of connected blank nodes at a time, so a change shows only the group it to
 `--merge` ignores graph names, and `-q` prints nothing.
 
 `rsparql` and `rupdate` take any SPARQL 1.1 Protocol endpoint as a full URL, such as a
-Fuseki, QLever or Wikidata endpoint. `query --server` is different, because it names a
-Sparkles server and a dataset and sends the token of `sparkles auth login`. `rsparql`
-sends a query by GET, or as a POST form when it is long or `--post` is given. With
-`--results text`, the default, it prints result sets as a table and graphs as Turtle.
-The other formats are `json`, `xml`, `csv`, `tsv`, and for graphs `ttl`, `nt`, `nq`,
-`trig`, `jsonld` and `rdfxml`. `--header 'Name: value'` and `--user NAME[:PASSWORD]` add
-credentials, which are refused over plain http to a host other than localhost unless
-`--insecure-http` is given. `--default-graph-uri`, `--named-graph-uri` and, for
-`rupdate`, `--using-graph-uri` and `--using-named-graph-uri` set the protocol's dataset.
+Fuseki, QLever or Wikidata endpoint. For a Sparkles server, `query --server` names the
+server and dataset and sends the token of `sparkles auth login`.
+
+`rsparql` sends a query by GET, or as a POST form when it is long or `--post` is given.
+`--results text`, the default, prints result sets as a table and graphs as Turtle. The
+other formats are `json`, `xml`, `csv` and `tsv`, and for graphs `ttl`, `nt`, `nq`,
+`trig`, `jsonld` and `rdfxml`.
+
+`--header 'Name: value'` and `--user NAME[:PASSWORD]` add credentials. They are refused
+over plain HTTP to a host other than localhost unless `--insecure-http` is given.
+`--default-graph-uri` and `--named-graph-uri` set the protocol's dataset, and `rupdate`
+has `--using-graph-uri` and `--using-named-graph-uri`.
 
 `rdfpatch` reads RDF Patch files, or standard input for `-`, and writes their rows back
 in the text form, or in the binary form with `--binary-out`. As Jena's `rdfpatch` does, it
@@ -2420,15 +2448,18 @@ stdin, the fixed text goes to stdout and the remaining findings go to stderr.
 
 The prefix rules apply to SPARQL, Turtle, TriG and SHACLC, and the variable and scope
 rules to SPARQL. The term rules (`iri-space`, the language tag and datatype rules, and
-`deprecated-syntax`) apply to every language. In JSON-LD they read value objects, terms
-with a datatype coercion, and the IRIs of `@id`, `@type` and `@context`. `unmapped-key`
-stays silent for a document without a context, beside a context given by URL, and under
-`@vocab`, because any of them may define the key. Names expand as JSON-LD expands them,
-through the `@vocab` IRI, keyword aliases such as a term for `@value`, and the default
-language. The values of a JSON literal and of a map container are data, so nothing inside
-a JSON literal counts as a context or a term, and a term's own scoped context applies to
-its value. A JSON-LD fix is offered only when the document with that edit expands to the same dataset, so a
-document that names a context by URL gets no fixes and keeps its text.
+`deprecated-syntax`) apply to every language.
+
+In JSON-LD they read value objects, terms with a datatype coercion, and the IRIs of
+`@id`, `@type` and `@context`. `unmapped-key` stays silent for a document without a
+context, beside a context given by URL, and under `@vocab`, because any of them may
+define the key. Names expand as JSON-LD expands them, through the `@vocab` IRI, keyword
+aliases such as a term for `@value`, and the default language. The values of a JSON
+literal and of a map container are data, so nothing inside a JSON literal counts as a
+context or a term, and a term's own scoped context applies to its value.
+
+A JSON-LD fix is offered only when the document with that edit expands to the same
+dataset, so a document that names a context by URL gets no fixes and keeps its text.
 
 In a Turtle, TriG or JSON-LD document, plain string objects of `sh:select`, `sh:ask`,
 `sh:construct` and `sh:update` are linted as SPARQL under all rules above, with diagnostic
@@ -2472,13 +2503,19 @@ the MCP server has a `lint` tool.
 
 ## Automatic compaction
 
-A server compacts each dataset in the background when its delta of updates grows large,
-and writes go on while it does. The default relative trigger starts at 10,000
-quads plus 5% of the base and caps that sum at a million quads. Deletions and
-recent writes lower the threshold toward 10,000. The memory and log triggers
-fire independently at 512 MiB of delta memory and 1 GiB of log data. A delta of at least 10,000 quads is also compacted
-after 5 minutes without a commit, and any change is compacted within a day. The build
-runs on a quarter of the cores at a lower priority, and at most one automatic compaction
+Updates collect in a delta beside the main index. A server merges that delta into new
+index files in the background, and writes continue while it does. A compaction becomes due
+when one of these triggers fires:
+
+| Trigger | Default |
+|---|---|
+| Delta size relative to the base | 10,000 quads plus 5% of the base, up to a million quads. Deletions and recent writes lower the threshold toward 10,000. |
+| Delta memory | 512 MiB |
+| Log data | 1 GiB |
+| Quiet period | 5 minutes without a commit, for a delta of at least 10,000 quads |
+| Age | Any change is compacted within a day. |
+
+The build uses a quarter of the cores at a lower priority, and one automatic compaction
 runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
 compaction waits and the status at `/$/compaction/{ds}`.
 
@@ -2604,14 +2641,14 @@ Use `sparkles backup repo` to manage repositories. The top-level `sparkles repo`
 supports the same subcommands, options, and output. Both require the `backup` build
 feature, which is enabled by default.
 
-In-memory datasets (`--mem`, or `dbType=mem`) are backed up by the server too. They have
-no files on disk, so each backup first writes the dataset's current state to a temporary
-index generation in `<data>/tmp`. That needs about as much free disk space as the
-compacted dataset, on top of the `--min-free-disk-mb` reserve. The copy is removed when
-the upload ends. A backup taken this way restores as a new persistent dataset, with the
-same content, prefixes, validation and index settings. Each server start gives an
-in-memory dataset a new id, and retention keeps `min_count` backups per id. A policy for
-such datasets should therefore set `expire_after` with `min_count = 0` (see
+The server also backs up in-memory datasets (`--mem`, or `dbType=mem`). Each backup first
+writes the dataset's current state to a temporary index in `<data>/tmp`, which needs about
+as much free disk as the compacted dataset on top of the `--min-free-disk-mb` reserve. The
+copy is removed when the upload ends. The backup restores as a new persistent dataset with
+the same content, prefixes, validation and index settings.
+
+An in-memory dataset gets a new id at each server start, and retention keeps `min_count` backups
+per id. Its policy should therefore set `expire_after` with `min_count = 0` (see
 [API.md](API.md#lifecycle-policies)).
 
 `--repo` takes either a name from the backup config file or a URL. The config file is
@@ -2668,21 +2705,27 @@ optional `--no-wait` and `--insecure`) runs `backup create`, `list`, `show`, `re
 `verify` and `delete`, as well as `repo list`, `show`, `test`, `verify`, `copy`, `gc` and
 `locks`, against a running server with saved credentials.
 
-Whole-server and multi-dataset runs publish as one atomic manifest and restore offline
-with `sparkles backup restore-server` (alias `restore-run`) into an absent or empty data
-directory. Restore quarantines backup policies, repository registrations with their
-storage sidecars, notifications, watches, connections, `models.json` and dataset
-`vector.json` embedding settings under `restore-paused/` so startup starts no external
-work; stop the server and move selected files back to their active relative paths to
-resume them. Server runs capture `auth/tokens.json` and sealed files under `secrets/`, while
-excluding `secrets.key` (generated inside `<data>` by default unless `--secrets-key`
-supplies an external key or disables sealing). Operators must keep an independent copy
-of `secrets.key` (or supply `--secrets-key`) alongside operator-managed files outside
-`<data>` (`auth.toml`, `--backup-config` TOML files, `--settings` files and repository
-encryption keys) to recover a server. Passing `--include-history` (`--history`) on a persistent
-`main` dataset includes retained generations, named snapshot pins and `history.json`,
-verifying each generation on restore and resuming retention expiry at the first normal
-open.
+A whole-server or multi-dataset run publishes one atomic manifest.
+`sparkles backup restore-server` (alias `restore-run`) restores it offline into an absent
+or empty data directory.
+
+The restore puts everything that would contact the outside world under `restore-paused/`: backup
+policies, repository registrations and their storage files, notifications, watches, connections,
+`models.json` and the `vector.json` embedding settings of each dataset. To resume one, stop the
+server and move its file back to the active relative path.
+
+A server run captures `auth/tokens.json` and the sealed files under `secrets/`, but not
+`secrets.key`. That key is generated inside `<data>` unless `--secrets-key` supplies an
+external key or disables sealing. Recovering a server also needs these files, so keep
+independent copies:
+
+- `secrets.key`, or the key given to `--secrets-key`
+- files outside `<data>`, such as `auth.toml`, the `--backup-config` and `--settings` files
+- repository encryption keys
+
+`--include-history` (`--history`) on a persistent `main` dataset adds the retained
+generations, named snapshot pins and `history.json`. The restore verifies each generation,
+and retention expiry resumes at the first normal open.
 
 `restore --identity auto|new|keep` picks the dataset id. `auto` keeps the id unless a
 dataset in the target data directory already has it. `--check quick|full|none` picks the
@@ -2761,28 +2804,32 @@ recover a single dataset under a new name and always assign a new ID.
 
 ### Encrypted repositories
 
-The standard CLI and server include encrypted repository support. Repositories stay
-plaintext unless encryption is configured. Linux and Android keep repository keys in
-locked pages excluded from core dumps. On macOS, an encrypted CLI operation first
-sets both process core-dump limits to zero before resolving key inputs. That limit
-cannot be raised again by an unprivileged process and is inherited by child processes.
-Embedded callers explicitly call `sparkles_backup::crypto::prepare_key_memory_for_process`
-or establish the same limits themselves. Generic key constructors refuse an
-unprepared macOS process. Keys are zeroed before their pages are unlocked and unmapped. The CLI and a server
-started with `serve --backup-config FILE` support the same local key providers. The
-HTTP API refuses encryption settings when it registers or updates a repository, so only
-the operator controls keys and the references to them.
+The standard CLI and server support encrypted repositories, and a repository stays
+plaintext unless encryption is configured. The CLI and a server started with
+`serve --backup-config FILE` support the same local key providers. The HTTP API refuses
+encryption settings when it registers or updates a repository, so only the operator
+controls keys and the references to them.
 
-Store keys outside datasets, catalogs and the backup repository. A key file must be a
-regular file owned by the user that runs Sparkles or by root, with no group or other
-permissions. Each local key is exactly 32 raw bytes, 64 hexadecimal characters, or the
-canonical base64 encoding of 32 bytes. The hex and base64 forms may have ASCII
-whitespace around them. Raw input made only of printable ASCII is refused, because a
-typed 32-character password would otherwise become the key. If an existing key is such
-text, give the same bytes in hex instead, for example with `xxd -p -c 64 key`, and the
-existing slots keep opening. A passphrase file holds 1 to 4096 bytes, used exactly as
-written, so a final newline is part of the passphrase. Provider output is limited to
-4096 bytes. Configuration and flags hold references to keys, never the keys themselves.
+Keys are kept out of core dumps and zeroed before their memory is released. Linux and
+Android use locked pages. On macOS, an encrypted CLI operation sets both core-dump limits
+of the process to zero before it reads a key. An unprivileged process cannot raise that
+limit again, and child processes inherit it. Embedded callers on macOS must call
+`sparkles_backup::crypto::prepare_key_memory_for_process` or set the same limits, because
+the key constructors refuse an unprepared process.
+
+Store keys outside datasets, catalogs and the backup repository. Configuration and flags
+hold references to keys, never the keys themselves. A key file must be a regular file
+owned by root or by the user that runs Sparkles, with no group or other permissions.
+
+| Source | Accepted content |
+|---|---|
+| Local key | Exactly 32 raw bytes, 64 hexadecimal characters or the canonical base64 encoding of 32 bytes. ASCII whitespace may surround the hex and base64 forms. |
+| Passphrase file | 1 to 4096 bytes, used exactly as written, so a final newline is part of the passphrase. |
+| Provider output | At most 4096 bytes. |
+
+A raw key made only of printable ASCII is refused, because a typed 32-character password
+would otherwise become the key. If an existing key is such text, give the same bytes in
+hex, for example from `xxd -p -c 64 key`. The existing slots keep opening.
 
 ```sh
 sparkles backup repo add secure --path /srv/backups/secure --encrypt \
@@ -2795,43 +2842,48 @@ sparkles backup repo key remove --repo secure --slot UUID
 sparkles backup repo key retire --repo secure --epoch 1
 ```
 
-Creating an encrypted repository requires two independent keys unless
-`--single-key-ok` accepts one. Keep a recovery key offline. `backup repo key add` wraps
-a key into every readable epoch without adding its reference to the online configuration,
-and it requires `--key-label`. Running the same addition again with the same label and
-key finishes an interrupted addition without creating a duplicate. `backup repo key remove`
-refuses to remove the last available wrap of an epoch. Rotation starts a new
-master-key epoch for new backups, and older backups stay readable. An epoch can be
-retired only when no remaining manifest or blob refers to it, so delete obsolete
-backups and run garbage collection first. Once that check succeeds, retirement goes
-ahead even when offline recovery keys are not available.
+Creating an encrypted repository requires two independent keys, unless `--single-key-ok` accepts
+one. Keep a recovery key offline.
 
-Creation and `backup repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
-(from `$CREDENTIALS_DIRECTORY`), or
-`--key-command-argv '["/absolute/provider","argument"]'`. Sparkles runs the command's
-argv as given, without a shell. The timeout is 10 seconds by default and
-`--key-command-timeout` sets it between 1 and 300 seconds. The command gets no stdin,
-and its stderr is discarded. On a timeout or cancellation, Sparkles kills the
-provider's process group and reaps the provider.
-A provider starts with an empty environment plus `PATH`, `HOME`, `LANG`,
-`XDG_RUNTIME_DIR` and `CREDENTIALS_DIRECTORY` when Sparkles has them, so it never sees
-other repositories' `--key-env` keys or cloud credentials. A provider that needs
-another non-secret setting can take it through `/usr/bin/env NAME=value` in its argv.
-Variables named by `--key-env` stay in the Sparkles process environment after they are
-read. Put secrets in the provider's input source, never in its argv. Credential names are
-simple identifiers and their files must remain inside the credential directory.
+- `backup repo key add` gives a key access to every readable epoch without adding its
+  reference to the online configuration. It requires `--key-label`. Repeating it with the
+  same label and key finishes an interrupted addition without creating a duplicate.
+- `backup repo key remove` refuses to remove the last available key of an epoch.
+- `backup repo key rotate-master` starts a new master-key epoch for new backups. Older
+  backups stay readable.
+- `backup repo key retire` removes an epoch that no remaining manifest or blob uses.
+  Delete obsolete backups and run garbage collection first. It works even when offline
+  recovery keys are not available.
 
-Rotation is protected against rollback. The marker records which key epoch is active,
-and that record is authenticated by the active master key. Each host also remembers
-the newest epoch it has seen for each repository, in memory and in
-`.key-epoch.json` inside the repository's cache directory. After a rotation, a bucket
-writer who holds the old key cannot make Sparkles seal new backups with it again. If a
-whole repository is deliberately restored from an older copy of its bucket, delete that
-file and restart before opening it. Sparkles can open a repository whose marker
-lacks an authentication tag. The next `backup repo key rotate-master` or
-`backup repo key retire` adds the tag. These commands and `backup repo key add`
-use a key slot format that older builds cannot read. A bucket writer can put back
-an older backup under its name without Sparkles detecting the rollback.
+Creation and `backup repo key add` also accept `--key-env VARIABLE`,
+`--key-credential NAME` (from `$CREDENTIALS_DIRECTORY`) or
+`--key-command-argv '["/absolute/provider","argument"]'`. Credential names are simple
+identifiers, and their files must remain inside the credential directory. A variable named
+by `--key-env` stays in the environment of the Sparkles process after it is read.
+
+Sparkles runs a provider command without a shell and with these limits:
+
+- The timeout is 10 seconds, and `--key-command-timeout` sets it between 1 and 300
+  seconds. On a timeout or cancellation, Sparkles kills the provider's process group.
+- The command gets no stdin, and its stderr is discarded.
+- Its environment holds only `PATH`, `HOME`, `LANG`, `XDG_RUNTIME_DIR` and
+  `CREDENTIALS_DIRECTORY`, so it never sees other repositories' keys or cloud credentials.
+  Pass another non-secret setting through `/usr/bin/env NAME=value` in the argv.
+- Secrets belong in the provider's input source, never in its argv.
+
+Rotation is protected against rollback. The repository marker records the active key
+epoch, authenticated by the active master key. Each host also remembers the newest epoch
+it has seen, in memory and in `.key-epoch.json` in the repository's cache directory.
+Someone who can write to the bucket and holds the old key therefore cannot make Sparkles
+seal new backups with it. They can still put back an older backup under its name without
+Sparkles detecting it.
+
+If a whole repository is deliberately restored from an older copy of its bucket, delete
+`.key-epoch.json` and restart before opening it.
+
+Sparkles can open a repository whose marker lacks an authentication tag, and the next
+`backup repo key rotate-master` or `backup repo key retire` adds the tag. These commands and
+`backup repo key add` use a key slot format that older builds cannot read.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2868,30 +2920,27 @@ for cloud KMS, Vault or encrypting the database directory.
 ### Encrypted repositories in the server
 
 With `backup-encryption` enabled, `serve --backup-config FILE` also opens the encrypted
-repositories that the operator defines in that file. Persistent repositories can use
-the same key file, environment variable, systemd credential, passphrase file and
-command providers, all given as references. An encrypted `type = "memory"` repository
-is refused, because it cannot keep its identity and data across a reload or restart.
-The server reads the keys when it first needs a repository, including the background
-checks at startup and after SIGHUP, and then caches the opened repository in protected
-memory. The listener starts without waiting for those checks. Backups, restores,
-verification, garbage collection and scheduled policies all use the cached repository.
-Secret files must stay outside the server's data directory and the repository
-directories. The API refuses an `encryption` field when it registers or updates a
-repository, so key references and key management stay with the operator.
+repositories that the operator defines in that file. Persistent repositories can use the
+same key files, environment variables, systemd credentials, passphrase files and command
+providers. An encrypted `type = "memory"` repository is refused, because it cannot keep
+its identity and data across a reload or restart. Secret files must stay outside the
+server's data directory and the repository directories.
 
-On SIGHUP, the server validates the new configuration before it changes the registry.
-It then drops every opened encrypted repository, even when its key references are the
-same, so send SIGHUP after replacing the contents of a key file or credential. A missing
-or wrong key makes the repository unavailable or locked, and the server never opens a
-plaintext repository in its place. A reload that keeps a repository at the same
-location still checks its registered UUID. Cancelling a backup or scheduled-policy task
-interrupts provider commands and the wait for another task that is opening the same
-repository. Opening the storage backend keeps its own deadlines, and the server checks
-for cancellation before it caches the result. Operations that had already started can
-finish with the repository they opened. Later operations open it with the new
-configuration, and an open that started before the reload is never returned or cached
-for the new entry.
+The server reads a repository's keys when it first needs them, and then caches the opened
+repository in protected memory for backups, restores, verification, garbage collection and
+scheduled policies. Background checks at startup and after SIGHUP also open repositories,
+but the listener does not wait for them.
+
+On SIGHUP, the server validates the new configuration and then drops every opened
+encrypted repository, even when its key references are unchanged. Send SIGHUP after
+replacing the contents of a key file or credential. A missing or wrong key makes the
+repository unavailable or locked, and the server never opens a plaintext repository in its
+place. A repository that stays at the same location still has its registered UUID checked.
+
+Operations that had already started can finish with the repository they opened, and later
+ones use the new configuration. Cancelling a backup or scheduled-policy task interrupts
+provider commands and the wait for another task that is opening the same repository.
+Opening the storage backend keeps its own deadlines.
 
 The Rust registry methods `load` and `replace_config` still accept only plaintext
 repositories. A server integration that needs the trusted encryption references uses
@@ -2900,22 +2949,23 @@ leave those references out.
 
 ## Checking a database
 
-`sparkles check --loc db` verifies a database directory without modifying it. It takes
-no lock, truncates no WAL, repairs no catalog and rebuilds no full-text index, so it can
-run next to a server that holds the database. `--data DIR` checks every database in a
-server's data directory. It leaves out directories whose names start with a dot, which
-hold unfinished clones and the copies that `sparkles migrate` builds or keeps. Each
-check prints one line, `ok`, `warning` or `error`, and lists the file, offset, block,
-row, commit or id of every problem below it. `--format json` prints the same report as
-JSON. The exit status is 0 when everything is clean, 1 when any check found an error,
-and 2 when there are warnings only.
+`sparkles check --loc db` verifies a database directory without modifying it. It takes no
+lock and repairs nothing, so it can run next to a server that holds the database.
+`--data DIR` checks every database in a server's data directory. It leaves out directories
+whose names start with a dot, which hold unfinished clones and the copies that
+`sparkles migrate` builds or keeps.
+
+Each check prints one line, `ok`, `warning` or `error`, and lists the location of every
+problem below it. `--format json` prints the same report as JSON. The exit status is 0
+when everything is clean, 1 when any check found an error and 2 when there are only
+warnings.
 
 | Check | What it verifies |
 |---|---|
 | `layout` | `CURRENT` resolves to a generation. Dataset and commit metadata agree on identity and the prefixes parse. |
 | `generation` | `meta.json` and `stats.json` agree on quad count. The build supports the index format. |
 | `vocabulary` | Keys decode in strictly increasing order. Sizes, permutation IDs, sparse entries and FSST tables agree. |
-| `delta-vocabulary` | Update terms are unique and well formed. The report names the framed or legacy format and remaining preallocation. |
+| `delta-vocabulary` | Update terms are unique and well formed. The report gives the preallocated space that remains. |
 | `perm.spo` … `perm.gspo` | Blocks fit the file, decode to the recorded counts and have the expected boundary keys. IDs are valid and keys strictly increase. |
 | `permutations` | All seven indexes agree on row count and the order-independent hash of their quads. |
 | `wal` | Records, checksums, term IDs and commit sequence agree with the generation. The reader recognizes the log version. |
@@ -2935,9 +2985,9 @@ and 2 when there are warnings only.
   `vocab.idx` must match the offset and first key of each indexed block.
   Both open and check reject a mismatch. Version 2 also verifies the digest
   of all index entries. Version 1 remains readable.
-- The log reports version 0 for a headerless log and 1 for a version 1
-  header. An unsupported header is an error. Trailing zero padding after a
-  commit is [reserved space](#log-space-and-commit-durability).
+- The log check reports the version in the log's header record. A log without a
+  header, from an early build, or with an unsupported version is an error. Trailing
+  zero padding after a commit is [reserved space](#log-space-and-commit-durability).
 - A torn vocabulary tail or damaged final transaction can produce a warning.
   Opening the store can truncate a final transaction with missing terms or
   no records. The catalog can catch up from the log. Losing history before
@@ -2992,105 +3042,108 @@ sparkles migrate --loc db --check --format json
 while a server holds the data directory, and it upgrades the persistent datasets that
 `config.json` registers, or those that `--dataset` names.
 
-`--check` plans without changing anything. It lists each database's `dataset.json`
-versions, the version of every generation's index, log and update vocabulary, whether
-the current build opens the database, and the steps an upgrade would run. It does not finish
-or undo an earlier run, which it reports as `interrupted`. The exit status is 1 when a
-database is outside the window or has an interrupted run, which a server refuses until
-`sparkles migrate` runs without `--check`, and 0 otherwise. The JSON report gives both
-answers, `inWindow` for the formats and `opens` for whether this build opens the
-database now. A generation whose `meta.json` has no usable version is listed as refused,
-and the report goes on with the other generations and databases.
+`--check` plans without changing anything. For each database it lists the versions in
+`dataset.json`, the version of every generation's index, log and update vocabulary,
+whether the current build opens the database, and the steps an upgrade would run. A
+generation whose `meta.json` has no usable version is listed as refused, and the report
+continues.
 
-The format check covers the root of a database and every branch, and a newer settings file of
-a dataset or of one of its branches can prevent opening the database. The informational files
-`origin.json` and `restore.json` are the exception, because a store ignores a newer one
-with a warning. Startup checks the dataset metadata and settings of every active and
-retained branch before it rewrites the root's metadata, and it reads the same branch
-directories as migration planning. Both leave out unpublished `.create-*` directories and
-`.deleting` tombstones, which planning leaves unchanged and which startup's branch
-recovery removes once these checks pass. An incompatible branch refuses its dataset
-before any cleanup, and the other datasets stay available.
+The exit status is 1 when a database is outside the supported versions or has an
+interrupted migration, and 0 otherwise. An interrupted migration is reported as
+`interrupted`, and a server refuses that database until `sparkles migrate` runs without
+`--check`. The JSON report gives `inWindow` for the formats and `opens` for whether this
+build opens the database now.
 
-The command makes the database path absolute before it changes anything. If the path
-contains `..`, the command resolves the existing parent through the filesystem and keeps
-the final database name. This keeps a valid `db/../db` path usable during the swap and
-follows the physical meaning of symlink parents. If an interrupted run made such a path
-unresolvable, recover through the database's stable parent path. Paths without `..`
-still support a missing database and new nested directories.
+The format check covers the root of a database and every branch. An incompatible settings
+file in any active or retained branch refuses the whole dataset before startup changes any
+file, and the other datasets stay available. The informational files `origin.json` and
+`restore.json` are exceptions, since a store ignores a newer one with a warning.
+Unpublished `.create-*` directories and `.deleting` tombstones are left out of the check,
+and startup removes them after it passes.
 
-Without `--check`, the command copies each database that has steps to run into a
-sibling directory named `.migrate-<name>` and runs the steps on the copy. It then checks
-the copy as `sparkles check` does and swaps it in with two renames. The copy needs as much
-free space as the database. It keeps the mode and the owner of every file and directory,
-and a file that a step rewrites keeps those of the file it replaces. The command must
-therefore run as the user that owns the database or as root, and it refuses to start
-otherwise. It also refuses a database directory that its owner cannot write, and a
-database named through a symlink, which the swap would replace with a directory. Run it
-on the directory the link points to. The dataset id, the commit numbers, the commit catalog, the branches and the
-snapshots stay as they were. `--keep-old` keeps the database as it was in
-`.pre-migrate-<version>-<name>`, and without it that directory is removed. The command
-refuses to start while that directory exists, so it never deletes an earlier kept copy.
-A dataset delete does not remove a kept copy either. The command also refuses a database
-that holds a symlink or another entry that is not a regular file or directory, because
-the copy would leave it out. Replace the entry with the files it points to and run again.
+A database path that contains `..` is resolved through the filesystem before anything
+changes, so it follows symlinked parents. If an interrupted run made such a path
+unresolvable, recover through the database's stable parent path.
 
-The command takes the lock file `.migrate.lock-<name>` next to the database, which a
-second `sparkles migrate` and a `--check` of the same database respect. It also takes
-the database's own lock, which a server or any other process that has the database open
-holds, so it fails with a locked error while a server runs on the database. The lock
-file stays in place after the command finishes. A server, or any other open of the
-database, refuses a database with a pending `.migrate-<name>` until `sparkles migrate`
-has run on it again, so a stopped run never leads to an empty database. After it checks
-for a pending migration, startup verifies that its locked file still belongs to the
-current database directory. If a migration replaced that directory while startup was
-taking its lock, the open refuses with a locked error and can be retried.
+Without `--check`, the command copies each database that has steps to run into a sibling
+directory named `.migrate-<name>`, runs the steps on the copy, checks it as
+`sparkles check` does and swaps it in with two renames. The dataset id, commit numbers,
+commit catalog, branches and snapshots do not change.
 
-Until the copy has passed its check and carries a durable mark that says so, any error
-removes the copy and leaves the database as it was. That covers a step that fails, a
-check that finds errors or fails to run, and a mark that cannot be written. If the
-command stops before the swap, the next run removes the copy, and the database is
-unchanged. If it stops between the two renames, the next run renames the checked copy
-into place. A copy without the mark of a passed check is never renamed into place, and
-the command reports it and leaves both directories alone.
+Before a run, make sure of the following:
 
-The mark is versioned and records the exact old sibling directory and whether to keep
-it. Recovery uses that recorded directory even when another release finishes the run, so
-it preserves unrelated kept copies. An unknown or damaged mark, or one with a known field
-given twice, refuses recovery without changing the copies. A bare legacy `keep-old` or
-`remove-old` mark also refuses automatic recovery, because it does not name the original
-old directory. In those cases inspect the sibling copies, then recover through a known
-original location or restore by hand.
+- The disk has as much free space as the database occupies.
+- The command runs as root or as the user that owns the database, because the copy keeps
+  the mode and owner of every file. The owner must be able to write the directory.
+- The path names the database directory itself. A database named through a symlink is
+  refused.
+- The database contains only regular files and directories. The command refuses a symlink
+  or other entry inside it, because the copy would leave it out. Replace the entry with
+  the files it points to.
+- No kept copy from an earlier run exists. `--keep-old` keeps the original in
+  `.pre-migrate-<version>-<name>`, and the command refuses to start while that directory
+  exists. A dataset delete does not remove it. Without `--keep-old` the original is
+  removed after the swap.
+
+The command holds the database's own lock and a second one, `.migrate.lock-<name>`, which
+stays in place afterwards. It therefore fails with a locked error while a server or
+another process has the database open, and two migrations of one database cannot run
+together. A server refuses a database with a pending `.migrate-<name>` until
+`sparkles migrate` has run on it again. If a migration replaces the directory while a
+server is starting, the open fails with a locked error and can be retried.
+
+An interrupted or failed run is safe to repeat:
+
+- Any error before the copy passes its check removes the copy and leaves the database as
+  it was.
+- If the command stops before the swap, the next run removes the copy and the database is
+  unchanged.
+- If it stops between the two renames, the next run moves the checked copy into place. A
+  copy that never passed its check is not moved, and the command reports it and leaves
+  both directories alone.
+
+A checked copy carries a durable mark that names the exact original directory and whether
+to keep it, so recovery preserves unrelated kept copies. An unknown or damaged mark
+refuses recovery without changing the copies. So does a bare `keep-old` or `remove-old`
+mark from an older build, because it does not name the original directory. In those cases,
+inspect the sibling copies and restore by hand.
 
 A backup restore refuses to replace a database while a migration is pending, including
 when the database directory is missing between the two renames. An offline restore also
 checks that its lock belongs to the current database directory before it publishes, and
 refuses a stale lock with `dataset-busy`, leaving both directories intact.
 
-The only migration step rewrites a legacy update vocabulary (`delta.vocab`) in the framed
-format, which the first write to it would also do. A server opens such a database
-without the step.
+This build registers no format upgrade steps. `sparkles migrate` can therefore check a
+database and finish an interrupted migration, but it cannot convert an unsupported format.
 
 A server that finds a dataset in a version it does not read leaves that dataset closed,
-logs why, and serves the others. That covers an index or a log in a newer version, a
-`dataset.json` that needs a later reader, and a settings file such as `describe.json`,
-`rdfs.json` or `assistant.json` with a newer `format`, which a store checks at open before
-it writes any file. The dataset stays registered, `GET /$/server` lists it under
-`refusedDatasets`, and the server reports itself `degraded` and not ready
-([API.md](API.md#startup)). A caller sees the refused datasets it may read, and a server
-administrator sees all of them and alone gets the full reason, which names paths. The
-other callers get a fixed sentence. Once startup is over, `DELETE /$/datasets/{ds}`
-deletes a refused dataset like an open one, removing its directory and freeing its name
-for a new dataset. During startup and shutdown the delete answers `503`. The delete
-answers `409` when the dataset's `dataset.json` does not name the identity that
-`config.json` records, when the row in `config.json` records no identity while the
-directory exists, or when the dataset's path is not a directory. Such a dataset is removed
-by hand while the server is stopped, and the server log names what the delete found. A refused dataset
-cannot be renamed through the API while it is closed. To keep its data, stop the server
-and run `sparkles migrate`, or edit `config.json`. After `sparkles migrate`, or after the
-database is replaced, the next start opens it. A dataset that an interrupted delete,
-rename or restore left closed for recovery is neither deleted nor created again until the
-server restarts and recovers it.
+logs why and serves the others. The cause can be an index, log or `dataset.json`
+version outside the supported range, a settings file such as `describe.json`, `rdfs.json`
+or `assistant.json` with a newer `format`, or an interrupted migration.
+
+The dataset stays registered. `GET /$/server` lists it under `refusedDatasets`, and the
+server reports itself `degraded` and not ready ([API.md](API.md#startup)). A caller sees
+the refused datasets it may read. Only a server administrator gets the full reason, which
+names paths.
+
+To keep the data, stop the server and run `sparkles migrate --check` to find the cause. A
+refused dataset cannot be renamed through the API while it is closed.
+
+| Cause | Recovery |
+|---|---|
+| Interrupted migration | Run `sparkles migrate` without `--check`. The next start opens the dataset if its formats are supported. |
+| Format newer than this build reads | Open the database with the build that wrote it or a later compatible one. |
+| Format older than this build reads | Run `sparkles dump` with a build that reads the database, then `sparkles load` into a fresh database with this build. |
+
+To discard the data, send `DELETE /$/datasets/{ds}` once startup is over, which removes
+the directory and frees the name. The delete answers `503` during startup and shutdown. It
+answers `409` when the directory's identity does not match `config.json`, when
+`config.json` records no identity for an existing directory, or when the path is not a
+directory. Remove such a dataset by hand while the server is stopped, using the details in
+the server log.
+
+A dataset that an interrupted delete, rename or restore left closed can be neither deleted
+nor created again until the server restarts and recovers it.
 
 ## Outbound requests (SERVICE and LOAD)
 
@@ -3599,21 +3652,29 @@ follows every predicate except those of the dataset's `paths` setting, which are
 `rdf:type` and `owl:sameAs` unless an administrator changes them. **only** follows the
 listed predicates instead, and the predicate box suggests those of the schema.
 
-The paths are drawn over the graph one edge at a time, in order of length, with each
-edge labelled by the paths that use it. With reduced motion they appear at once. The list
-under the form describes each path in words, and the keys `1` to `9` show one path, `A`
-shows them all and `Escape` shows them all again before it closes the panel. A shown path
-dims the elements off it, separately from the [shared selection](#arcs-on-the-map), which
-keeps its own dimming, and an element that two of them dim, or a lens legend entry and one
-of them, is dimmer still. Under the inferred-edge [lens](#lenses-on-the-graph) an inferred
-edge on a path keeps its dash and takes the path's colour. The paths are drawn on the graph and not on the map, so opening the
-panel switches Explore's canvas back to the graph, and **Map** and `Shift+M` wait until the
-panel closes. **Open in editor** opens the query in
-the query page, **Add to graph** keeps the paths' nodes in the explored graph, and **Clear**
-removes the overlay. The search reads the commit of `main` that Explore shows. When it reaches
-its limit of a million visited nodes or ten seconds, the panel says so and suggests a
-shorter length, a lower hub limit or fewer predicates. At phone width the panel is a sheet
-at the bottom of the screen that folds to its handle.
+The paths are drawn over the graph one edge at a time, in order of length, with each edge
+labelled by the paths that use it. With reduced motion they appear at once. The list under
+the form describes each path in words.
+
+| Control | Effect |
+|---|---|
+| `1` to `9` | Show one path and dim the elements off it. |
+| `A` | Show all paths. |
+| `Escape` | Show all paths, then close the panel. |
+| **Open in editor** | Open the query in the query page. |
+| **Add to graph** | Keep the paths' nodes in the explored graph. |
+| **Clear** | Remove the overlay. |
+
+A path's dimming is separate from the [shared selection](#arcs-on-the-map), and an element
+dimmed by both is dimmer still. Under the inferred-edge [lens](#lenses-on-the-graph), an
+inferred edge on a path keeps its dash and takes the path's colour. Paths are drawn on the
+graph and not on the map, so opening the panel switches Explore to the graph, and **Map**
+and `Shift+M` wait until it closes. At phone width the panel is a sheet at the bottom of
+the screen.
+
+The search reads the commit of `main` that Explore shows. It stops after a million visited
+nodes or ten seconds, and the panel then suggests a shorter length, a lower hub limit or
+fewer predicates.
 
 **Weight** in the filters orders the paths by a number on the reifiers of their edges
 instead of by their length. When the list is first opened, it asks the dataset for the
@@ -3626,20 +3687,19 @@ the cheapest cost. The default, **none, count edges**, counts the edges as befor
 ### Finding paths on the query page
 
 The same panel opens over a query's graph results, from the **Paths** button of the graph
-toolbar or `Shift+P` while the graph has the focus. A right click or a long press on a node
-of the canvas offers **Paths from here** and **Paths to here**, and in the WebGL view the
-selected node fills **From**. The search reads the state the result was read at, on the
-result's branch, and the header names it. The paths are drawn on the result's own nodes and
-edges where the result has them, with each edge labelled by the paths that use it, and the
-nodes and edges a path needs that the result lacks are added for as long as the paths are
-shown. The WebGL view colours and thickens the path edges, labels the path nodes and draws
-the path numbers at the edges' midpoints, without the step-by-step animation, and it keeps
-its layout and its view while paths are shown and cleared. The keys `1` to `9`, `A` and
-`Escape` work as in Explore, with the focus in the list or on the graph. **Open in editor**
-opens the paths' query in a new tab of the query page, at the result's state. **Add to
-graph** is not offered, because a result graph is the query's answer and not a graph to
-build on. Closing the panel, or running a query again, removes the paths and the nodes
-they added.
+toolbar or `Shift+P` while the graph has the focus. A right click or a long press on a
+node of the canvas offers **Paths from here** and **Paths to here**. In the WebGL view,
+the selected node fills **From**.
+
+The search reads the state and branch the result was read at, and the header names them.
+The paths are drawn on the result's own nodes and edges. Any that the result lacks are
+added while the paths are shown, and closing the panel or running a query again removes
+them. The WebGL view highlights the path without the step-by-step animation and keeps its
+layout.
+
+The keys `1` to `9`, `A` and `Escape` work as in Explore. **Open in editor** opens the
+paths' query in a new tab at the result's state. **Add to graph** is not offered, because
+a result graph is the query's answer and not a graph to build on.
 
 ## Graph algorithms
 
@@ -3749,13 +3809,15 @@ names the parameter that would make it fit.
 An algorithm checks cancellation and the deadline in its loops over nodes, edges and
 heap entries, with at most 128K units of work between two checks. A unit is a node, an
 edge of a row or a heap entry. The one exception is a single row of a node of high
-degree, whose edges most loops read without a check. A sort runs as one step that
-cannot be interrupted. Triangle counting sorts all node indexes by degree, which takes
-time proportional to `n log n` for `n` nodes. Triangle counting, clustering, community
-detection and label propagation also sort one row, the neighbouring communities of one
-community or the labels around one node, and the degree of that row or community bounds
-each of those sorts. Building a projection sorts all of its edge keys. A cancel or
-deadline that arrives inside a sort takes effect when the sort ends.
+degree, whose edges most loops read without a check.
+
+A sort runs as one step that cannot be interrupted. Triangle counting sorts all node
+indexes by degree, which takes time proportional to `n log n` for `n` nodes. Triangle
+counting, clustering, community detection and label propagation also sort one row, the
+neighbouring communities of one community or the labels around one node, and the degree
+of that row or community bounds each of those sorts. Building a projection sorts all of
+its edge keys. A cancel or deadline that arrives inside a sort takes effect when the
+sort ends.
 
 The Rust library, Python and Node.js reach the same runs and projections through the
 dataset's `algorithms` handle. A request is the JSON of the HTTP route as a dict or an
@@ -4027,29 +4089,31 @@ counts the instances of the selected entity's class, or the drawn entities when 
 entity has no single class, and **Count** switches between the two when both apply. The
 counts come from the server for every entity of the set, not only the drawn ones.
 
-The panel opens with the three properties that the most entities of the set have, and
-**+ facet** adds others, up to six. A property whose values are numbers or dates becomes a
-histogram of up to 40 bins of round width, with dates counted by year. Any other property
-becomes a list of its 12 most frequent values, with how many entities have other values or
-none. Dragging across a histogram brushes a range, and so does moving one of the two
-handles under it. A click on a value of a list adds it to the brush or takes it out. Every
-other facet then counts only the entities in the brush, while the brushed facet keeps its
-own counts, showing what a wider brush would add. Faint bars behind a histogram show
-its counts before any other facet was brushed. The line at the bottom says how many of the
-set every brush keeps, and the drawn entities outside the brushes are dimmed through the
-selection, which then reads "selected by the facets". **Apply to query** opens a new query
-for the set with a triple and a `FILTER` per brush.
+The panel opens with the three properties that the most entities of the set have, and **+
+facet** adds others, up to six. Numbers and dates become a histogram of up to 40 bins,
+with dates counted by year. Any other property becomes a list of its 12 most frequent
+values, with counts for other values and none.
+
+Drag across a histogram, or move the handles under it, to brush a range. Click a value in
+a list to add it to the brush or take it out. Every other facet then counts only the
+entities in the brush. The brushed facet keeps its own counts, showing what a wider brush
+would add, and faint bars show the counts before any other facet was brushed.
+
+The line at the bottom says how many of the set every brush keeps. Drawn entities outside
+the brushes are dimmed through the selection, which then reads "selected by the facets".
+**Apply to query** opens a new query for the set with a triple and a `FILTER` per brush.
 
 On the query page, a `SELECT` result has a **Facets** tab. It counts the values of a
-variable of the query in every solution, not only the rows on screen, and **Count the
-values of** chooses the variable. **Apply to query** adds to the editor's query, for each
-brush, a triple that binds the property to a new variable and a `FILTER` over it, such as
-`?person ex:age ?age .` and `FILTER(?age >= 30 && ?age < 45)`, and leaves the rest of the
-text as it was. The filter is the one the server applied, so the query's distinct count of
-the variable equals the panel's count. `Mod+Z` undoes the edit. A query with `LIMIT`,
-`OFFSET`, `GROUP BY` or `HAVING` would count other entities once the filters sit inside its
-`WHERE` group, so **Apply to query** refuses it and says why. The result entities that the
-brushes keep become the selection, so the **Graph** and **Map** tabs dim the others.
+variable in every solution, not only the rows on screen, and **Count the values of**
+chooses the variable. The result entities that the brushes keep become the selection, so
+the **Graph** and **Map** tabs dim the others.
+
+**Apply to query** adds a triple and a `FILTER` to the editor's query for each brush, such
+as `?person ex:age ?age .` and `FILTER(?age >= 30 && ?age < 45)`, and leaves the rest of
+the text as it was. The query's distinct count of the variable then equals the panel's
+count. `Mod+Z` undoes the edit. A query with `LIMIT`, `OFFSET`, `GROUP BY` or `HAVING`
+would count other entities once the filters are inside its `WHERE` group, so **Apply to
+query** refuses it and says why.
 
 With a histogram focused, the arrow keys move a cursor over the bins, `Shift` with an arrow
 brushes from where the cursor was, `Enter` brushes the bin under the cursor, and `Escape`
@@ -4137,32 +4201,39 @@ ex:Person` too. With an empty editor the pane offers **+ Node** and the five cla
 the most instances, and the first edge writes the whole query.
 
 **+ Edge** (`E`, or **Edge from here** in a node's panel) writes a triple pattern from a
-source, a predicate and a target. The predicate picker lists first the predicates that
-instances of the source's class use, then those whose values are instances of the
-target's class, each with its count, then the rest. Typing narrows the list, and a full
-IRI or a prefixed name that the list lacks is accepted as it is. The triple goes into the
-group that holds the source's patterns, after the last part of it the pane edits, and
-also after any locked block that follows and uses a variable the new triple binds. A
-prefixed name whose prefix the query does not declare, but the dataset does, adds its
-`PREFIX` line, and one that neither declares is refused. When the schema cannot be read,
-the pickers say why and take typed names only. The schema and the counts are read at the
-query page's branch and **At** state, under the reader's own view, so a predicate the
-reader cannot see is not listed.
+source, a predicate and a target. The predicate picker lists predicates that instances of
+the source's class use, then those whose values are instances of the target's class, each
+with its count, then the rest. It also accepts a full IRI or a prefixed name that the list
+lacks.
 
-An edge's panel changes its predicate, offers the paths `p+`, `p*`, `p?` and `^p`, and
-takes a typed sequence or alternative such as `ex:a/ex:b`. **Optional** moves the triple
-into `OPTIONAL { … }` or back out of it, and **Delete** removes it from its statement. A
-variable's panel adds a filter (`F`) from a form chosen by the datatypes its values were
-seen with, with ranges for numbers and dates, `CONTAINS`, `STRSTARTS`, `STRENDS` and
-`REGEX` for strings, `LANGMATCHES` for language-tagged strings, and `BOUND`, `isIRI` and
-`isLiteral`. The filter goes after the last triple that binds the variable, and its chip
-opens the same form again to change or delete it. The panel also renames the variable
-everywhere the pane edits. When a locked block uses the variable, the pane shows the
-block and asks whether to rename it there too. **Delete** on a node removes every triple
-that touches it, with the chips left without a bound variable. A locked block is
-deleted only after a confirmation that shows its text. A locked block that uses a
-variable nothing binds any more, for example after its triple was deleted, gets a red
-border and the note "uses ?y, which nothing binds now".
+The triple goes into the group that holds the source's patterns, after the last part of it
+the pane edits and after any following locked block that uses a variable the triple binds.
+If the dataset declares a prefix that the query lacks, the edit adds its `PREFIX` line. A
+prefix that neither declares is refused.
+
+The schema and counts come from the query page's branch and **At** state, under the
+reader's own view, so a predicate the reader cannot see is not listed. When the schema
+cannot be read, the pickers say why and take typed names only.
+
+Selecting an element opens a panel with its edits:
+
+- An edge's panel changes the predicate, offers the paths `p+`, `p*`, `p?` and `^p`, and
+  takes a typed sequence or alternative such as `ex:a/ex:b`. **Optional** moves the triple
+  into `OPTIONAL { … }` or back out, and **Delete** removes it.
+- A variable's panel renames the variable everywhere the pane edits. When a locked block
+  uses the variable, the pane shows the block and asks whether to rename it there too.
+- **Delete** on a node removes every triple that touches it and the filter chips left
+  without a bound variable.
+
+A variable's panel also adds a filter (`F`), and the form depends on the datatypes the
+variable's values were seen with. Numbers and dates get ranges, strings get `CONTAINS`,
+`STRSTARTS`, `STRENDS` and `REGEX`, and language-tagged strings get `LANGMATCHES`.
+`BOUND`, `isIRI` and `isLiteral` are also offered. The filter goes after the last triple
+that binds the variable, and its chip opens the form again to change or delete it.
+
+A locked block is deleted only after a confirmation that shows its text. A locked block
+that uses a variable nothing binds any more gets a red border and the note "uses ?y, which
+nothing binds now".
 
 The strip under the drawing has a checkbox per variable, and the first change turns
 `SELECT *` into the list of variables. It also sets `DISTINCT`, `LIMIT` and `OFFSET`.
@@ -4204,39 +4275,36 @@ and draws nothing.
 ### The plan on the pattern
 
 **Plan on pattern** draws the plan of the query that ran on its pattern. The switch is in
-the toolbar of the Plan tab and in the header of the Pattern tab and the Pattern pane, and
-it is one setting for all three, kept per viewer. With it on, each edge carries the
-estimated and actual rows of the operator that reads its triple pattern, such as
-`est 214 · rows 214`, and grows wider with the logarithm of its rows. An edge whose actual
-rows are over ten times its estimate, or under a tenth of it, turns orange and shows `⚠`
-with the ratio, such as `×1,338` or `÷40`, which is the rule the plan tree uses for its red
-counts. A class under a node shows the numbers of its `?x a C` pattern, and a filter chip
-shows how many rows reached the filter and how many passed it. Each join is a numbered
-badge on the variable it joins on, numbered in the order the plan runs the joins, with its
-operator and rows. A locked block shows the numbers of the operator that evaluates it when
-it is the only block of its kind and the plan has one such operator.
+the toolbar of the Plan tab and in the header of the Pattern tab and the Pattern pane. It
+is one setting for all three, kept per viewer.
 
-**Rows** and **Time** in the bar above the drawing switch between rows and each
-operator's own time, and in time the operator with the largest share is marked `●`. On
-the Pattern tab the plan tree sits beside the drawing. Clicking an edge, a badge or a chip
-selects its operator in the tree, and selecting an operator in the tree lights the edges
-and nodes it reads while the rest fade. Hovering a join badge, or focusing it, lights the
-edges below that join. The panel of a selected element names its operator with its
-numbers. Patterns of the plan that match nothing on the drawing, such as those inside a
-locked block or those the planner rewrote, are listed under **N operators not drawn**, so
-nothing in the plan is hidden. A star join that reads several triples shows its numbers on
-each of their edges and says it is shared.
+| Element | What it shows |
+|---|---|
+| Edge | Estimated and actual rows of the operator that reads the triple pattern, such as `est 214 · rows 214`. It grows wider with the logarithm of its rows. |
+| Orange edge with `⚠` | Actual rows are over ten times the estimate or under a tenth of it, with the ratio, such as `×1,338` or `÷40`. |
+| Class under a node | The numbers of its `?x a C` pattern. |
+| Filter chip | How many rows reached the filter and how many passed it. |
+| Numbered badge | A join on that variable, in the order the plan runs the joins, with its operator and rows. |
+| Locked block | The numbers of its operator, when it is the only block of its kind and the plan has one such operator. |
 
-The numbers come from the plan the page already has, with no further request. An
-**Explain** shows estimates only. The bar names the commit and branch the plan was read
-at. A reader whose view a graph grant limits gets no estimates in plans, so the edges show
+**Rows** and **Time** in the bar above the drawing switch between rows and each operator's
+own time. In **Time**, the operator with the largest share is marked `●`. A star join that
+reads several triples shows its numbers on each of their edges and says it is shared.
+Patterns that match nothing on the drawing, such as those the planner rewrote, are listed
+under **N operators not drawn**.
+
+On the Pattern tab the plan tree sits beside the drawing. Clicking an edge, badge or chip
+selects its operator in the tree, and selecting an operator lights the edges and nodes it
+reads. Hovering over or focusing a join badge lights the edges below that join. With the
+canvas focused, `J` moves through the join badges in plan order and `T` switches between
+rows and time, and a screen reader hears each element's numbers after its description. On
+a phone the tree is the Plan tab, and a tap on an edge opens a sheet whose **Show in
+plan** switches to it.
+
+The numbers come from the plan the page already has, and the bar names its commit and
+branch. An **Explain** shows estimates only. A reader whose view a graph grant limits gets
 actual rows only and no `⚠`. The Pattern pane beside the editor draws the plan only while
-its text is the text that ran, and says so when the text has changed since, while the
-result's Pattern tab always draws the text that ran. With the canvas focused, `J` moves
-through the join badges in plan order and `T` switches between rows and time, and the
-screen reader hears each element's numbers after its description. On a phone the tree is
-the Plan tab, and a tap on an edge opens a sheet whose **Show in plan** switches to the
-tree with the operator selected. Labels shorten there to `214 / 1.2M ⚠`.
+its text is the text that ran. The result's Pattern tab always draws the text that ran.
 
 ## Lenses on the graph
 
@@ -4407,16 +4475,17 @@ to 500 nodes with one in flight, so its cost follows the picture and not the dat
 validates the first 1,500 drawn nodes.
 
 While the lens is on, the **Shapes** picker under the menu's channels chooses where the
-shapes come from. The write-time guard is the
-default, and a ShEx guard validates with its own schema and shape map. A shapes graph of
-the dataset can be named by its IRI. The shapes the Validate panel of the dataset page
-last validated with can be used too, and without a guard they are the default. A node
-with results gets a badge with its count and its worst severity, `✕` for a violation,
-`⚠` for a warning and `ⓘ` for an info. A literal drawn as the value of a result gets the
-same mark. The overlay validates every node the canvas draws, including the nodes the
-path finder adds. The legend groups the nodes by their worst severity, and a click on an
-entry selects its nodes. The canvas's **List** view has a **validation results** column,
-such as "✕ 1 violation".
+shapes come from. The write-time guard is the default, and a ShEx guard validates with
+its own schema and shape map. A shapes graph of the dataset can be named by its IRI. The
+shapes the Validate panel of the dataset page last validated with can be used too, and
+without a guard they are the default.
+
+A node with results gets a badge with its count and its worst severity, `✕` for a
+violation, `⚠` for a warning and `ⓘ` for an info. A literal drawn as the value of a
+result gets the same mark. The overlay validates every node the canvas draws, including
+the nodes the path finder adds. The legend groups the nodes by their worst severity, and
+a click on an entry selects its nodes. The canvas's **List** view has a **validation
+results** column, such as "✕ 1 violation".
 
 A click on a badge opens the node's results, grouped by shape and constraint, with the
 path, the value and the messages. `V` opens the results of the selected node, and
@@ -4471,21 +4540,22 @@ reason beside them (values in unwritable graphs stay read-only inside editable f
 Date-time values preserve their timezone on edit, and new `xsd:dateTimeStamp` values take
 the browser's offset.
 
-A field whose property shape names `sh:node` shows each blank-node value as a nested form
-of that shape, so a SKOS-XL label or an address is edited in place under its resource.
-**Add** under such a field starts a new child from the shape's empty form, and removing a
-child deletes its triples with the edge that points to it. A child that another resource
-or a hidden triple still refers to keeps its triples and loses only the edge. Values that
-appear again through a cycle are shown once, with a note that the node is the same as
-one above. A field with SHACL 1.2 list constraints such as `sh:memberShape` edits its
-`rdf:List` as an ordered list, where each member can move up or down or be removed, and a
-save replaces the stored list with the members in their new order. A field without a
-list gets one when it gains its first member, so the form does not write an empty list.
-A malformed list is read-only. A field whose `sh:or` or `sh:xone` names alternative value shapes offers a
-**Kind of** select for each value, which chooses the alternative whose constraints the
-browser checks and whose widget edits the value. Node-level alternatives with their own
-properties are not offered as a choice, and nested values reached through complex paths
-are read-only.
+The form's fields follow the property shapes:
+
+- A field with `sh:node` shows each blank-node value as a nested form of that shape, so a
+  SKOS-XL label or an address is edited under its resource. **Add** starts a new child
+  from the shape's empty form. Removing a child deletes its triples and the edge to it,
+  unless another resource or a hidden triple still refers to the child, in which case only
+  the edge goes. Values that repeat through a cycle are shown once, with a note.
+- A field with SHACL 1.2 list constraints such as `sh:memberShape` edits its `rdf:List` as
+  an ordered list whose members can move or be removed. A save replaces the stored list. A
+  field without a list gets one with its first member. A malformed list is read-only.
+- A field whose `sh:or` or `sh:xone` names alternative value shapes offers a **Kind of**
+  select for each value, which chooses the constraints the browser checks and the widget
+  that edits the value.
+
+Node-level alternatives with their own properties are not offered as a choice, and nested
+values reached through complex paths are read-only.
 
 A class that a node shape targets gets **New instance** in the schema tab, which opens an
 empty form at `/ui/datasets/{name}/edit?class=…`. The first save mints the resource's IRI
@@ -5145,67 +5215,71 @@ sparkles memory export --sources --to codex --out ~/backup/shop
 sparkles memory forget --harness codex --yes
 ```
 
-The graph of a file is `<base><principal>/<harness>/<project>/memory/<name>`,
-`…/index` for `MEMORY.md`, or `…/instructions/<path>`, where the project is the git
-remote, such as `github.com.acme.shop`. The import registers each file's text as the
-source of its graph, and every fact it writes cites the line it came from. Running
-`import` or `sync` again writes only what changed. An edit registers the new text and
-replaces single values such as the description, adds and retracts links, and moves
-the facts that cite the old text to the place their quote now occurs. A fact whose
-quote is gone is retracted. A moved file changes only its path, and a deleted file's
-facts are retracted while its source keeps its text and the time it went. A file
-renamed with its body unchanged gets a new graph that `dcterms:replaces` the old one,
-and the facts an agent extracted from it move along. The import replaces matches with
-`[redacted:NAME]` in source text, titles and file paths before sending them. Built-in
-patterns and the dataset's `memory.redaction.patterns` always apply, including legacy
-`imports.secretPatterns`. Local patterns come from `--redact-patterns FILE` or
-`memory.toml`. The dataset can also enable entropy and personal data detectors and
-allow specific matches. See [Memory redaction](API.md#memory-redaction) for the settings.
+The graph of a file is `<base><principal>/<harness>/<project>/memory/<name>`, `…/index`
+for `MEMORY.md`, or `…/instructions/<path>`. The project is the git remote, such as
+`github.com.acme.shop`. The import registers each file's text as the source of its graph,
+and every fact it writes cites the line it came from.
 
-By default the CLI also matches exact values of local environment variables whose
-names contain `KEY`, `SECRET`, `TOKEN` or `PASSWORD`. Set `redaction.knownValues` to
-false in the dataset settings to turn off environment matching. To add local values
-explicitly, pass `--redact-known-values FILE` or set
-`known-values = ["path/to/values.txt"]` in `memory.toml`. Each file holds one value per
-line. Blank lines, comments beginning with `#` and values shorter than eight characters
-are skipped. Directory selectors include sources published under either the original or the
-redacted project key, including imports that used a per-run flag. Status and export
-use the caller's own imports. Status matches each source to its stored file path. It
-reports `ambiguous` when several files could own the source or the stored path cannot
-establish ownership. A redaction refusal can also leave ownership uncertain when the
-scanner cannot read a file or follow its instruction imports. If two sources export to the same path, select one
-with its explicit project key. When a file exceeds the redaction budget, sync keeps
-existing sources whose ownership or absence it cannot establish. The next complete
-sync checks the server again before recording deletions.
+Running `import` or `sync` again writes only what changed:
 
-A sync that finds nothing changed since the last one skips listing the sources on the
-server and reconciling them, and it decides this from a local cache under
-`$XDG_STATE_HOME/sparkles/memory`. The sync still connects to the server to read the
-memory settings and resolve the dataset's context, so the server must be reachable. On Unix the cache records each
-file's device, inode, length and modification and status-change times from the read
-that gave its digest, and a file whose metadata still matches is not read again. Any
-write, rename over the file or change of its modification time moves the status-change
-time, so an edit that keeps the length and restores the modification time is still
-read. A file changed within three seconds of its read, and every file on other
-platforms, is read and hashed on the next sync. A change to the redaction patterns or
-known values makes the next sync reconcile every area with the server, since redaction
-can change a memory's key. So does a cached file that the scan no longer lists, such as
-one replaced by a symbolic link. The cache stores a salted fingerprint of the redaction
-policy, except when the policy has known values, since a digest of those values would
-let anyone holding the cache file test guesses of them. Under such a policy every sync
-reads every file and reconciles with the server. A directory or file the scan cannot
-read keeps the sources under it, and a sync deletes them only after a scan that reads
-it. A Codex sync lists the `AGENTS.md` files from the repository root down to the
-working directory, so a sync from the root keeps the files that a sync from a
-subdirectory imported. Such a sync reconciles only the files it listed, so a later sync
-from a subdirectory reconciles that directory's files with the server. A source whose
-stored path names one of the listed files belongs to it even after a new redaction
-pattern moves the file's key within the same project identity. The sync registers the
-new key with the old key's extracted facts and retracts the old key only after the new
-key is published, so a failed publish leaves the old key's facts live. The cached path
-of a file places a source only when the server has no usable stored path. A pattern
-that also changes the project's identity leaves the old key's source in place under
-the old project, and `sparkles memory forget` removes it.
+| Change to a file | Effect on its facts |
+|---|---|
+| Edited | The new text is registered, and single values such as the description are replaced. Facts move to the place their quote now occurs, and a fact whose quote is gone is retracted. |
+| Moved | Only the path changes. |
+| Renamed with its body unchanged | A new graph replaces the old one through `dcterms:replaces`, and facts an agent extracted move along. |
+| Deleted | The facts are retracted. The source keeps its text and the time it went. |
+
+The import replaces matches of secret patterns with `[redacted:NAME]` in source text,
+titles and file paths before it sends them. Built-in patterns and the dataset's
+`memory.redaction.patterns` always apply, including legacy `imports.secretPatterns`. Local
+patterns come from `--redact-patterns FILE` or `memory.toml`. The dataset can also enable
+entropy and personal data detectors and allow specific matches. See
+[memory redaction](API.md#memory-redaction) for the settings.
+
+By default the CLI also matches exact values of local environment variables whose names
+contain `KEY`, `SECRET`, `TOKEN` or `PASSWORD`. Set `redaction.knownValues` to false in
+the dataset settings to turn this off. To add local values, pass
+`--redact-known-values FILE` or set `known-values = ["path/to/values.txt"]` in
+`memory.toml`. Each file holds one value per line. Blank lines, comments beginning with
+`#` and values shorter than eight characters are skipped.
+
+Status and export use the caller's own imports, and directory selectors match the original
+or the redacted project key. Status matches each source to its stored file path. It
+reports `ambiguous` when several files could own the source, when the stored path cannot
+establish ownership, or when the scanner cannot read a file. If two sources export to the
+same path, select one with its explicit project key. When a file exceeds the redaction
+budget, sync keeps the sources it cannot account for until a later complete sync.
+
+#### What a sync reads and removes
+
+A sync always connects to the server, to read the memory settings and resolve the
+dataset's context. A local cache under `$XDG_STATE_HOME/sparkles/memory` tells it when
+nothing has changed since the last sync, and it then skips listing and reconciling the
+sources.
+
+On Unix, a file whose device, inode, length and timestamps match the cache is not read
+again. An edit that keeps the length and restores the modification time is still noticed,
+because it moves the status-change time. A file changed within three seconds of its last
+read, and every file on other platforms, is read again at the next sync.
+
+These cases make a sync reconcile with the server even if no file changed:
+
+- The redaction patterns or known values changed, since redaction can change a memory's
+  key.
+- A cached file is missing from the scan, for example because a symbolic link replaced it.
+- The policy has known values. The cache then stores no fingerprint of the policy, because
+  a digest would let anyone holding the cache file test guesses of those values. Every
+  sync reads every file.
+
+A sync deletes the sources under a directory or file only after a scan that can read it. A
+Codex sync lists the `AGENTS.md` files from the repository root down to the working
+directory and reconciles only those, so a sync from the root keeps what a sync from a
+subdirectory imported.
+
+When a new redaction pattern changes a file's key within the same project, the sync
+publishes the new key with the old key's extracted facts and then retracts the old key. A
+failed publish leaves the old facts live. When a pattern changes the project's identity,
+the old source stays under the old project, and `sparkles memory forget` removes it.
 
 A direct registration under the import base, or in any graph when
 `redaction.everywhere` is true, fails with `secret-detected` when the server detects a
@@ -5269,16 +5343,19 @@ Each session becomes the source of the graph `…/sessions/<id>`, rendered as Ma
 with one `## user` or `## assistant` heading per turn, so recall and full-text search
 can cite a turn. The graph describes the session with its id, branch, model, harness
 version and times, and links each memory file the session wrote to it with
-`prov:wasGeneratedBy`. By default only the text of the user's and the assistant's
-messages is kept. `--transcript-content tools` adds tool calls and the first 2,000
-characters of each tool result, and `--subagents` adds subagent transcripts. Thinking,
-reasoning and attachments are never kept, and every transcript passes the redaction
-step. A session longer than 2 MiB is split at turn boundaries into at most 8 parts.
+`prov:wasGeneratedBy`.
+
+By default only the text of the user's and the assistant's messages is kept.
+`--transcript-content tools` adds tool calls and the first 2,000 characters of each tool
+result, and `--subagents` adds subagent transcripts. Thinking, reasoning and attachments
+are never kept, and every transcript passes the redaction step. A session longer than 2
+MiB is split at turn boundaries into at most 8 parts.
+
 A sync imports at most 32 MiB of transcript text (`--max-transcript-bytes`), skips
 sessions older than `--since` (30 days by default), and skips a session whose last line
 is less than 10 minutes old unless the session's end hook named it. `status` warns about
-Claude Code transcripts that its `cleanupPeriodDays` will delete soon. `setup
---transcripts` adds `--transcripts` to the session end hook.
+Claude Code transcripts that its `cleanupPeriodDays` will delete soon.
+`setup --transcripts` adds `--transcripts` to the session end hook.
 
 Besides Claude Code and Codex, transcript import discovers Gemini CLI
 (`~/.gemini/tmp/<project hash>/chats`, override `GEMINI_CLI_HOME`), Cursor
@@ -5406,16 +5483,19 @@ changes only the fields that still have their built-in default, so a value from 
 settings file, a value set earlier and a locked field stay as they are. Its output lists
 the fields it changed, the fields it left alone with their source, and the providers of
 the `extract` role that will receive document text. `send: "documents"` also lets result
-rows go to the `summarize` providers for summaries, and the output says so. An operator
-who wants no document text to leave the server locks `assistant.send` in the settings
-file, and `memory init` then reports the lock. On NixOS,
+rows go to the `summarize` providers for summaries, and the output says so.
+
+An operator who wants no document text to leave the server locks `assistant.send` in the
+settings file, and `memory init` then reports the lock. On NixOS,
 [`services.sparkles.settings`](#declarative-dataset-settings) declares the settings
-file. In the web UI, the dataset's **Ingest** panel and the memory page's ingest
-settings show the active document recipients. A dataset admin can turn on ingestion
-after confirming the proposed changes and recipients. A changed proposal requires
-another confirmation. A setting from server config or a prior runtime change can
-block enablement, in which case the panel links to that field in **Settings**.
-Turning ingestion off changes only the `ingest` field.
+file.
+
+In the web UI, the dataset's **Ingest** panel and the memory page's ingest settings show
+the active document recipients. A dataset admin can turn on ingestion after confirming
+the proposed changes and recipients. A changed proposal requires another confirmation. A
+setting from server config or a prior runtime change can block enablement, in which case
+the panel links to that field in **Settings**. Turning ingestion off changes only the
+`ingest` field.
 
 The server keeps the fields changed at runtime in `assistant.json` in a persistent
 dataset's database directory. With the
@@ -5681,62 +5761,67 @@ sparkles ask --loc ./data/org org "Which team has the most members?" \
   --model-config models.json --model-secret anthropic=env:ANTHROPIC_API_KEY
 ```
 
-The first argument after the options is the dataset's name and the second the question.
+The first argument after the options is the dataset's name and the second is the question.
 `--data FILE…` asks over files loaded into memory instead of a database, and `--text`
-indexes them for full-text search. Each role starts with the first pair of its list and
-moves to the next pair when the command sees that pair fail, as described under
-[Escalation](#escalation). `--pair ROLE=PROVIDER/MODEL` forces one pair for a role, such
-as `--pair draft=claude/claude-sonnet-5`, and `--try-harder N` starts the draft at the
-pair after position `N`. A role without a list is off, except `repair`, which uses the
-draft list. With `--loc`, the command also reads the dataset's `assistant.json`, so its
-role lists and routing settings apply as they do in the server. The output
-gives the query, the explanation and assumptions, the first rows, the summary and the
-tokens used. `--json` prints one JSON object with every attempt, the result, the
-summary and the usage of each model call, and `--events` prints each step as a JSON line
-as it happens. `--no-run` stops after the check, and `--no-summary` leaves the summary
-out.
+indexes them for full-text search.
 
-`--review-policy POLICY` and `--matching-policy POLICY` apply [evidence claim policies](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)
-with the same checks and JSON output as `POST /{ds}/ask`. Both options
-require a database whose configuration history is activated and refuse `--mode global`,
-unknown policies or wrong policy kinds before any model call. For policy-bearing
-questions, the summary step enforces the dataset's `send`, `sendByProvider` and
-`rowsForSummary` settings even when `--pair summarize=...` is given. With
-`--review-policy`, the summary step sees claim occurrences about the linked entities and
-may cite them as `[c1]`, and the human output prints a `# claims` section below the
-summary. With `--matching-policy`, linked entities expand across the policy's resolution
-map and the human output prints a `# resolution` line. When those human sections use
-compacted IRIs, a `# prefixes` line follows them with the matching namespace bindings. In
-`--json` and `--questions`, `--review-policy` adds `claims` (and `summary.claimCitations`
-when a summary runs) and `--matching-policy` adds `resolution`. In `--events`, those
-members appear on the `summary` event when a summary runs or on a terminal `policy` event
-when no summary runs.
+The output gives the query, the explanation and assumptions, the first rows, the summary
+and the tokens used. `--json` prints one JSON object with every attempt, the result and
+the usage of each model call. `--events` prints each step as a JSON line as it happens.
+`--no-run` stops after the check, and `--no-summary` leaves the summary out.
 
-`--questions FILE` asks every question of a JSON-lines file in place of the question
-argument, or of standard input with `-`. Each line is `{"id", "question",
-"clarification"?, "tryHarder"?, "modelSecrets"?}`, and the command prints one JSON
-result per line with its `id`, in input order. The store and the model configuration
-open once, so caches stay warm across the questions as they do in a running server.
-`--jobs N` asks up to N questions at once. Every other option applies to each question,
-and each keeps its own deadline, token budget and query memory budget. A line that is
-invalid or fails gets its own error result while the rest go on. A line's
-`modelSecrets`, as `NAME=SOURCE` strings, replace the `--model-secret` of the same name
-for that question, and the question still counts against the provider's concurrency,
-request spacing and daily token limits that every other line shares.
+Each role starts with the first provider and model pair of its list and moves to the next
+when that pair fails, as [Escalation](#escalation) describes. `--pair ROLE=PROVIDER/MODEL`
+forces one pair for a role, such as `--pair draft=claude/claude-sonnet-5`, and
+`--try-harder N` starts the draft at the pair after position `N`. A role without a list is
+off, except `repair`, which uses the draft list. With `--loc`, the command also applies
+the role lists and routing in the dataset's `assistant.json`.
 
-When a draft gives no query, or its query still returns no rows after the usual
-repairs, Ask explores the data once. It shows the model further link candidates for the
-question's mentions and the predicates those entities use in either direction, with
-counts, and drafts again. `--no-explore` turns this off. Three more options are off by
-default because they did not raise accuracy measurably in the
-[evaluation](benchmarks/natural-language/RESULTS.md). `--shape-check` repairs once when
-a result does not fit the form of the question, such as several rows for "How many", a
-SELECT for a yes or no question or a count for "Which", and keeps the first answer if
-the repair does not answer. `--drafts N` asks N first drafts and keeps the one whose
-checked, complete result most drafts share, at the cost of N first-draft calls.
-`--type-hints` links each mention with the classes that the words around it name. The
-exploration's sample values and a shape repair's first rows reach the model only when
-the dataset's `send` policy lets the draft and repair providers receive rows.
+`--review-policy POLICY` and `--matching-policy POLICY` apply
+[evidence claim policies](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)
+with the same checks and JSON output as `POST /{ds}/ask`. Both require a database whose
+configuration history is activated. They refuse `--mode global`, unknown policies and
+wrong policy kinds before any model call.
+
+| | `--review-policy` | `--matching-policy` |
+|---|---|---|
+| Effect | The summary sees claims about the linked entities and may cite them as `[c1]`. | Linked entities expand across the policy's resolution map. |
+| Text output | A `# claims` section below the summary | A `# resolution` line |
+| `--json` and `--questions` | `claims`, and `summary.claimCitations` when a summary runs | `resolution` |
+
+In `--events`, the same members appear on the `summary` event, or on a final `policy`
+event when no summary runs. A `# prefixes` line follows text sections that use compacted
+IRIs. The summary step enforces the dataset's `send`, `sendByProvider` and
+`rowsForSummary` settings for these questions, even with `--pair summarize=...`.
+
+`--questions FILE` asks every question of a JSON-lines file, or of standard input with
+`-`. Each line is `{"id", "question", "clarification"?, "tryHarder"?, "modelSecrets"?}`,
+and the command prints one JSON result per line with its `id`, in input order. The store
+and the model configuration open once, so caches stay warm across the questions.
+`--jobs N` asks up to N questions at once.
+
+Every other option applies to each question, and each question keeps its own deadline,
+token budget and query memory budget. An invalid or failed line gets its own error result
+while the rest go on. A line's `modelSecrets`, as `NAME=SOURCE` strings, replace the
+`--model-secret` of the same name for that question. All lines share each provider's
+concurrency, request spacing and daily token limits.
+
+When a draft gives no query, or its query still returns no rows after the usual repairs,
+Ask explores the data once. It shows the model more link candidates for the question's
+mentions and the predicates those entities use, with counts, and drafts again.
+`--no-explore` turns this off.
+
+Three more options are off by default because they did not raise accuracy measurably in the
+[evaluation](benchmarks/natural-language/RESULTS.md).
+
+| Option | Effect |
+|---|---|
+| `--shape-check` | Repair once when a result does not fit the question, such as several rows for "How many". The first answer is kept if the repair does not answer. |
+| `--drafts N` | Ask for N first drafts and keep the one whose checked, complete result most drafts share. This costs N first-draft calls. |
+| `--type-hints` | Link each mention with the classes that the words around it name. |
+
+Sample values from the exploration and first rows from a shape repair reach the model only
+when the dataset's `send` policy lets the draft and repair providers receive rows.
 
 Each query of an Ask runs under a memory budget of 2048 MiB, as in `sparkles mcp`, and
 `--query-memory-mb N` changes it, with `0` for no budget. On a database of more than ten
@@ -6119,21 +6204,21 @@ tab. A provider has a **Remove** button unless the operator locked it or one of 
 fields, and a declared provider removed at runtime is listed with a **Use server config**
 button that brings it back.
 
-The form is built from the `ModelsSettings` schema of the OpenAPI description, so each
-field has the label, help text, bounds and choices that the schema gives it, and a
-provider shows only the fields its protocol takes. Numbers have their units and limits,
-an enum such as the structured output level is a select that lists only the levels the
-protocol offers, and a boolean is a checkbox. The API key field names a secret and shows
-whether a key is stored under that name without showing the key, and **Set key** opens a
-password field for it. **Allowed models** is a list with buttons to add, move and remove
-a model, and it suggests the models that the provider's options, the role lists and the
-providers table name. **Per-model options** has a card per model with a typed field for
-each option, and an empty field shows the value the model inherits from the provider. A
-model that the server's configuration declares cannot be removed at runtime, so its card
-has no working **Remove** button. Extra headers of the openai protocol are rows of name
-and value. Each role list is a row per entry with a provider select, a model field with
-suggestions and the optional caps, and its entries can be moved up and down. A list that
-is not set says whether it falls back to another role's list or leaves the role off.
+The form is built from the `ModelsSettings` schema of the OpenAPI description, so labels,
+help text, limits and choices come from the schema, and a provider shows only the fields
+its protocol takes.
+
+- **API key** names a secret and shows whether a key is stored under that name without
+  showing the key. **Set key** opens a password field for it.
+- **Allowed models** is an ordered list that suggests the models named elsewhere in the
+  configuration.
+- **Per-model options** has a card for each model, and an empty field shows the value
+  inherited from the provider. A model that the server's configuration declares cannot be
+  removed at runtime.
+- Extra headers of the `openai` protocol are rows of name and value.
+- Each role list has a row per entry with a provider, a model and optional caps, and the
+  entries can be moved. A list that is not set says whether it falls back to another
+  role's list or leaves the role off.
 
 Every field is checked as it is edited, and an error shows under the field it concerns,
 such as a temperature above 2, text in a token field or a role entry whose model the
@@ -6141,17 +6226,17 @@ provider's allowed models do not include. **Save** sends nothing while a field h
 error. When the server refuses a save, its answer names the field that fails, and the form
 shows the message under that field as well as above the **Save** button.
 
-**Advanced** shows the runtime layer as JSON, with the form's unsaved changes in it. An
-edit of the JSON shows in the form, and an edit of the form after it keeps what the JSON
-set, so either view can finish a change. Members that the form has no field for stay as
-they are when the form saves, and a member removed from the JSON goes back to the server
+**Advanced** shows the runtime layer as JSON, including the form's unsaved changes. Either
+view can finish a change that the other started. Members that the form has no field for
+stay as they are when it saves, and a member removed from the JSON goes back to the server
 config or the default.
+
 The **API keys** panel lists each secret and whether it is set. **Replace** opens a
 password field, and the key typed there is sent once and is not kept in the page. A
-runtime key over a declared one is marked "overrides server config" and has a **Use
-server config** button, and a key that only exists at runtime has **Remove runtime
-value**. The panel notes whether stored keys are encrypted with a configured key, with a
-key that the server generated beside the data, or kept unencrypted.
+runtime key over a declared one is marked "overrides server config" and has a **Use server
+config** button, and a key that exists only at runtime has **Remove runtime value**. The
+panel notes whether stored keys are encrypted with a configured key, encrypted with a key
+that the server generated beside the data, or kept unencrypted.
 
 `GET /$/server/settings/models` answers the effective configuration with the source of
 each field, as for a dataset's settings. A `PATCH` with `null` for a provider removes
@@ -6435,15 +6520,17 @@ without asking for a confirmation and within `budget.tokensPerDay`.
 
 Reports can read reviewed evidence instead of raw graph content. `graphrag.reviewPolicy`
 names a review policy of the dataset's evidence settings, and the store needs activated
-configuration history. The build then reads the policy's output graph with the projection's
-graphs, and an accepted fact enters a report only when the principal may see the claim
-that supports it. Each finding cites the claims and decisions behind its facts, and the
-report records the policy and its version. Withdrawing or reversing a claim rewrites the
-reports that read it at the next refresh. With `refresh.mode: auto`, a change of the
-policy's decisions, supports or withdrawals, of the evidence configuration or of the
-access policy, and a server start, first run a check of the refresh's plan without any
-model call or commit, and a refresh starts only when a report's input changed. A
-projection that names no graph reads the accepted evidence alone.
+configuration history. The build then reads the policy's output graph with the
+projection's graphs, and an accepted fact enters a report only when the principal may
+see the claim that supports it. Each finding cites the claims and decisions behind its
+facts, and the report records the policy and its version. Withdrawing or reversing a
+claim rewrites the reports that read it at the next refresh.
+
+With `refresh.mode: auto`, a change of the policy's decisions, supports or withdrawals,
+of the evidence configuration or of the access policy, and a server start, first run a
+check of the refresh's plan without any model call or commit, and a refresh starts only
+when a report's input changed. A projection that names no graph reads the accepted
+evidence alone.
 
 ```sh
 sparkles settings set org graphrag.reviewPolicy=main 'graphrag.projection.graphs=[]'
@@ -6680,19 +6767,24 @@ whole page. Use `pull` to keep a successful prefix when a later row fails.
 
 `select_cursor_with(query, &QueryOptions, &CursorOptions)` sets the budgets, the batch
 size and the fallback policy. By default a batch aims for 4,096 rows and 1 MiB of IDs.
-An operator that the cursor cannot run incrementally falls back to eager execution
-when its input is first needed. The fallback shows in the plan and counts against the
-budget. `FallbackPolicy::RejectMaterialization` refuses such plans when the cursor
-opens. Scans, range scans, VALUES, FILTER and BIND without EXISTS, projection, OFFSET,
-LIMIT and UNION run incrementally. Merge joins and eligible OPTIONAL joins resume
-across batches. A hash join keeps its build side in memory, DISTINCT keeps the keys it
-has seen, and an eligible aggregate keeps its group state. Sorting and unsupported
-operators read their whole input first, and the plan marks where they do. Kept state
-and terms the query creates count against the budget. A query that exceeds the budget
-fails, unless `QueryOptions::spill` holds a `sparkles::spill::Spill` opened on a local
-directory. Then a sort without LIMIT, a grouping, a DISTINCT over unordered input and a
-join write what does not fit to disk, as the server does by default. The ordinary
-`query` and `select` calls run eagerly. Cursors inside a native transaction are not supported.
+Operators differ in how much they hold:
+
+| Operators | Behaviour under a cursor |
+|---|---|
+| Scans, range scans, VALUES, FILTER and BIND without EXISTS, projection, OFFSET, LIMIT and UNION | Run incrementally. |
+| Merge joins and eligible OPTIONAL joins | Resume across batches. |
+| Hash joins, DISTINCT and eligible aggregates | Keep their build side, seen keys or group state in memory. |
+| Sorting and unsupported operators | Read their whole input first. The plan marks where they do. |
+
+An operator that cannot run incrementally falls back to eager execution when its input is
+first needed. `FallbackPolicy::RejectMaterialization` refuses such plans when the cursor
+opens.
+
+Kept state and terms the query creates count against the budget, and a query that exceeds
+the budget fails. If `QueryOptions::spill` holds a `sparkles::spill::Spill` opened on a
+local directory, a sort without LIMIT, a grouping, a DISTINCT over unordered input or a
+join writes what does not fit to disk instead. The ordinary `query` and `select` calls run
+eagerly. Cursors inside a native transaction are not supported.
 
 `graph_cursor` and `graph_cursor_with` return batches of decoded quads for CONSTRUCT
 and DESCRIBE. CONSTRUCT reads WHERE solutions incrementally, and the set it uses to drop
@@ -6727,33 +6819,36 @@ the row limit stops a streamed answer, the table shows the rows it received with
 unknown total, since there may be more.
 
 When a client reads a streamed answer slowly, the query pauses once the bounded output
-buffers are full. A disconnect stops the query even while it waits. The query's
-`timeout` counts the time the query itself spends and not the time it waits for the
-client, so a slow reader does not run it out. `--stream-idle-timeout` independently
-limits how long ready response data or its final end can remain unread. It defaults to
-60 seconds and pauses while the engine has no output ready. Progress means that the
-next layer accepts a nonempty uncompressed application chunk, which does not prove the
-remote client has received it. A healthy progressing stream has no total time limit by
-default. `--stream-transfer-timeout` optionally bounds the whole transfer from streamed
-publication, including computation and backpressure, without resetting on progress.
-Both settings accept finite positive seconds. `SPARKLES_STREAM_IDLE_TIMEOUT` and
-`SPARKLES_STREAM_TRANSFER_TIMEOUT` set them through the environment; command-line flags
-win.
+buffers are full. A disconnect stops the query even while it waits. Three separate limits
+apply:
 
-These body limits cover queries, finite Graph Store exports, diff and changes responses.
-They do not alter SSE or inbound request-body timeouts. An expiry aborts the application
-body and asks its producer to stop. The producer's actual grants and query concurrency
-share remain held until its work stops; the server cannot preempt an uncooperative
-callback or kernel I/O. An error after response publication aborts the transfer. The
-status was already `200`, and in a line format such as TSV or N-Triples the rows before
-the cut can be well formed, so only a transfer that finishes successfully is a complete
-answer.
+| Limit | What it measures |
+|---|---|
+| `timeout` | The time the query itself spends. Time spent waiting for the client does not count. |
+| `--stream-idle-timeout` (60 seconds) | How long ready response data, or its final end, remains unread. It pauses while the engine has no output ready. |
+| `--stream-transfer-timeout` (unset) | The whole transfer from the start of the streamed response, including computation and waiting. Progress does not reset it. |
+
+A stream that keeps progressing has no total time limit by default. Progress means that
+the next layer accepted a nonempty uncompressed chunk, which does not prove that the
+remote client received it. Both stream settings accept finite positive seconds.
+`SPARKLES_STREAM_IDLE_TIMEOUT` and `SPARKLES_STREAM_TRANSFER_TIMEOUT` set them through the
+environment, and command-line flags win.
+
+These limits cover queries, finite Graph Store exports, diffs and changes responses. They
+do not alter SSE or the timeouts of inbound request bodies. When a limit expires, the
+server aborts the body and asks the producer to stop. The producer keeps its memory grant
+and its share of query concurrency until its work stops.
+
+An error after the response has started aborts the transfer, although the status was
+already `200`. In a line format such as TSV or N-Triples, the rows before the cut can be
+well formed, so only a transfer that finishes successfully is a complete answer.
 `curl --fail` does not catch this case, but curl exits with an error for a transfer that
 ends early. The Rust client, the CLI, the TypeScript client and the UI report a cut-off
-transfer as an error. With `send=N`, the native metadata reports `stopped` and an
-unknown total when the cursor stops after the first N rows.
-[API.md](API.md#applicationx-sparklesjson-ui-result-format) describes the metadata and
-plan fields.
+transfer as an error.
+
+With `send=N`, the native metadata reports `stopped` and an unknown total when the cursor
+stops after the first N rows. [API.md](API.md#applicationx-sparklesjson-ui-result-format)
+describes the metadata and plan fields.
 
 #### CLI and Rust execution modes
 
@@ -7100,20 +7195,23 @@ cannot start with `.` and cannot be `ui` or `$`. Renaming a persistent dataset f
 while handles to it are open. Otherwise the rename closes the store, moves its
 directory and updates the registry.
 
-A catalog builds one block cache, result cache, SERVICE cache and history cache for all
-the datasets it opens, sized by the cache options of the `StoreOptions` it was created
-with, so its memory does not grow with the number of datasets. `CatalogOptions::memory`
-can size them separately (`CatalogCaches::Sizes`) or give each dataset its own
-(`CatalogCaches::PerDataset`). `MemoryOptions::pool_bytes` adds a query memory pool, the
-estimated bytes that all the catalog's queries and updates may hold together. A query
-that the pool cannot cover fails with `BudgetKind::ServerMemory`, and nothing queues. An
-eager result, a Rust `QueryResult` or a Python or Node result object, keeps its share of
-the pool until it is dropped or collected, so a program that holds many results should
-release them when it is done. A SELECT or ASK result keeps the estimate of its own rows,
-and a CONSTRUCT or DESCRIBE result keeps its query's peak estimate. There is no pool by default. A dataset
-opened on its own keeps its own caches. Python takes `total_query_memory_bytes` in
-`Catalog(...)` and `Catalog.memory(...)`, and Node takes `totalQueryMemoryBytes` in the
-catalog options. The JVM bindings do not expose the pool.
+A catalog shares one block cache, result cache, SERVICE cache and history cache among the
+datasets it opens, so its memory does not grow with their number. The cache options of its
+`StoreOptions` set the sizes. `CatalogOptions::memory` can size them separately
+(`CatalogCaches::Sizes`) or give each dataset its own (`CatalogCaches::PerDataset`). A
+dataset opened on its own keeps its own caches.
+
+`MemoryOptions::pool_bytes` adds a query memory pool, which limits the estimated bytes
+that all the catalog's queries and updates hold together. There is no pool by default. A
+query that the pool cannot cover fails with `BudgetKind::ServerMemory`, and nothing
+queues. Python takes `total_query_memory_bytes` in `Catalog(...)` and
+`Catalog.memory(...)`, and Node.js takes `totalQueryMemoryBytes` in the catalog options.
+The JVM bindings do not expose the pool.
+
+An eager result keeps its share of the pool until it is dropped or collected, so a program
+that holds many results should release them when it is done. A SELECT or ASK result keeps
+the estimate of its own rows, and a CONSTRUCT or DESCRIBE result keeps its query's peak
+estimate.
 
 With the feature `backup`, `catalog.repositories()` manages `backup/repositories.json`.
 Its `list`, `get`, `add`, `update`, `remove` and `open` calls share the configuration
@@ -7439,42 +7537,35 @@ quads come before the input has been read to the end. A syntax error is raised b
 iteration, after the quads that came before it.
 
 `Dataset.load` and `Dataset.replace` read a file object once, as it arrives, in every
-syntax. In automatic and streaming mode they never copy it to a temporary file. Into an
-empty dataset `load` inserts a stream in one transaction if its decompressed bytes
-end within 8 MiB. Longer streams use the bulk loader with its parallel encoders.
-A path uses the file size estimate described under the `sparkles load` command.
-For a dataset that holds data, `load` inserts the stream in one transaction because
-its size is unknown before the read. `replace` reads up to about 20 MB of
-the decompressed stream ahead, and a longer stream goes through the bounded bulk
-replacement instead of being held in memory. The bytes read ahead are parsed afterwards,
-and every read of the raw stream, including the decompressor's own, stops at the write's
-cancellation and deadline. Each read asks the file object for at most 64 KiB, or 64 Ki
-characters of a text-mode file, whose text is encoded as UTF-8. The compression is
-detected from the first bytes of the stream.
+syntax. In automatic and streaming mode they never copy it to a temporary file. The
+compression is detected from the first bytes. Each read asks the file object for at most
+64 KiB, or 64 Ki characters of a text-mode file, whose text is encoded as UTF-8.
 
-N-Triples and N-Quads streams are cut into newline-delimited chunks that are parsed in
-parallel, as compressed files are. Each chunk targets 2 MiB, a line longer than a chunk
-extends it, and a shared in-flight byte cap of at most 64 MiB bounds queued and active
-chunk buffers across the reader and parser workers. A chunk buffer grows from 64 KiB as
-it fills, so a small stream takes a small buffer. A stream in
-another syntax is read ahead up to `auto_buffer_bytes`, and parsed in memory when it ends
-within that allowance or from the stream otherwise. `parse_mode="buffered"` reads the
-whole decoded stream into memory up to `auto_buffer_bytes`, and continues into an
-unnamed temporary file in the system's temporary directory past it, which is removed
-when the parse ends. Only a buffered stream longer than its allowance writes that file.
+| Call | How a stream is written |
+|---|---|
+| `load` into an empty dataset | In one transaction if the decompressed bytes end within 8 MiB, and otherwise through the parallel bulk loader. |
+| `load` into a dataset with data | In one transaction, because the size is unknown before the read. |
+| `replace` | From memory for up to about 20 MB of decompressed data, and otherwise through a bounded bulk replacement. |
+
+A path uses the file size estimate described under the `sparkles load` command.
+
+N-Triples and N-Quads streams are parsed in parallel in chunks of about 2 MiB, and at most
+64 MiB of chunks are in flight at once. A line longer than a chunk extends it.
+
+A stream in another syntax is read ahead up to `auto_buffer_bytes`. If it ends within that
+allowance it is parsed in memory, and otherwise from the stream. `parse_mode="buffered"`
+reads the whole decoded stream into memory up to `auto_buffer_bytes` and continues into an
+unnamed temporary file, which is removed when the parse ends.
 
 An exception that the file object's `read` raises propagates as itself and leaves the
 dataset unchanged. Ctrl-C stops the reading at the next read and raises
-`KeyboardInterrupt`. Right before the store publishes a load or replacement from a file
-object, it waits until the main thread has run the handlers of the signals that arrived,
-so an interrupt at any point before publication changes nothing, whatever decoder read
-the stream. A signal that arrives during publication itself can raise after the commit.
-A signal handler whose function returns lets the load go on. It may read the dataset
-and write other datasets, but a write to the dataset that is loading raises
-`ConflictError` at once, as a write from inside its own transaction does, since the load
-may hold the writer lock while it waits for the handler. The store checks the timeout
-and the cancellation again after the handlers have run. `replace` from a file object also stops for its `cancel` token
-and `timeout`.
+`KeyboardInterrupt`. An interrupt before publication changes nothing, because the store
+runs pending signal handlers and checks the timeout and cancellation just before it
+publishes. A signal that arrives during publication can raise after the commit. `replace`
+from a file object also stops for its `cancel` token and `timeout`.
+
+A signal handler that returns lets the load go on. It may read the dataset and write other
+datasets, but a write to the dataset that is loading raises `ConflictError` at once.
 
 ### Terms
 
@@ -8524,17 +8615,17 @@ reads:
       - ./auth.toml:/etc/sparkles/auth.toml:ro
 ```
 
-The file must be readable by uid 10001, and it should not be readable by others, so
+The file must be readable by uid 10001 and should not be readable by others, so run
 `chown 10001:10001 auth.toml && chmod 600 auth.toml` on the host. With authentication on,
 `ports` can publish the port on every interface, as `"3030:3030"` does. Serve it over
-HTTPS, through a reverse proxy in front of the container or with `--tls-cert` and
-`--tls-key` on mounted files ([TLS](#tls)), because plain HTTP sends passwords and tokens
-in the clear. The image's health check runs `sparkles ping`, which asks for `/$/ready`
-over plain HTTP and then over HTTPS, so it works with `--tls-cert` as well. On the
-loopback address it accepts the server's certificate without checking the name, since
-the certificate names the public host. `SPARKLES_HEALTHCHECK_PORT` sets the port when
-`serve` listens on another one than 3030, and `SPARKLES_HEALTHCHECK_URL` sets the whole
-target, such as `https://127.0.0.1:8443`.
+HTTPS, because plain HTTP sends passwords and tokens in the clear. Use a reverse proxy in
+front of the container, or `--tls-cert` and `--tls-key` on mounted files ([TLS](#tls)).
+
+The image's health check runs `sparkles ping`, which asks for `/$/ready` over plain HTTP
+and then over HTTPS. On the loopback address it accepts the server's certificate without
+checking the name, since the certificate names the public host.
+`SPARKLES_HEALTHCHECK_PORT` sets the port when `serve` listens on another one than 3030.
+`SPARKLES_HEALTHCHECK_URL` sets the whole target, such as `https://127.0.0.1:8443`.
 
 ### Configuring the container
 
@@ -8587,18 +8678,19 @@ Compose rebuilds the image and replaces the container, and the volume keeps the 
 Sparkles is experimental, and its on-disk format may change between commits without a
 migration path, so take a backup before upgrading.
 
-A release refuses a database whose `dataset.json` asks for a later reader
-(`minimumReader`), so an older release never misreads files it does not know. The framed
-update vocabulary needs reader 4, and a write-ahead log with a header record needs
-reader 5. A database that an earlier release wrote opens unchanged. When a release
-opens it for writing, it records itself in `writtenBy` and raises `minimumReader` to 5,
-because the generations it writes from then on start their logs with a header. From
-then on, releases that read only up to reader 4 refuse it. To go back to such a
-release, dump the database with `sparkles dump` and load the dump with the older
-release. A dataset whose graphs a profile manages through `managed.json` needs
-reader 6, so a release that cannot enforce that protection refuses it. A dataset with
-durable source holds in `holds.json` needs reader 7 for the same reason.
-[Upgrading databases](#upgrading-databases) describes the version window and
+Each build reads a range of dataset versions. The `minimumReader` field in `dataset.json`
+names the oldest reader that can open the database, and this build accepts 5 to 20. It
+refuses a higher value because the database needs a newer build. It refuses a lower value,
+or a file without the field, because the database predates the supported formats.
+
+Opening a supported database for writing records the build in `writtenBy` and keeps
+`minimumReader` as it is. Enabling a feature that needs a later reader raises the value,
+such as 6 for graphs managed through `managed.json` and 7 for durable source holds in
+`holds.json`. Builds that do not read the new value then refuse the database.
+
+To move a refused database to this build, or to return to an older build, dump it with
+`sparkles dump` from a build that reads it and load the dump with the target build.
+[Upgrading databases](#upgrading-databases) describes the supported versions and
 `sparkles migrate`.
 
 ### Backing up the container's data
@@ -8698,19 +8790,21 @@ proxy.
 `--public-host` too.
 
 The pod runs as uid 10001 with a read-only root filesystem, no privilege escalation and
-every capability dropped. The server writes only to the data volume and to `/tmp`, which
-is an emptyDir where large request bodies are spooled. `tmp.sizeLimit` bounds it. The
-probes need no credentials. They follow the model of
-[endpoints and operations](#endpoints-and-operations). The startup probe asks for
-`GET /$/ping` every 5 seconds until the process listens, which it does before its
-datasets open. The liveness probe uses `/$/ping` as well, so Kubernetes never restarts a
-server that is still opening datasets or is degraded. The readiness probe uses
-`/$/ready`, so the Service sends requests only once the datasets are open. A server with
-a dataset that failed to open is not ready, so the Service sends it no requests. Add
-`--ready-ignore-failed` to `server.extraArgs` to serve the other datasets anyway.
+every capability dropped. The server writes only to the data volume and to `/tmp`, an
+emptyDir where large request bodies are spooled. `tmp.sizeLimit` bounds it.
+
+The probes need no credentials and follow the model of
+[endpoints and operations](#endpoints-and-operations):
+
+- The startup and liveness probes use `GET /$/ping`, so Kubernetes never restarts a server
+  that is still opening datasets or is degraded. The startup probe runs every 5 seconds.
+- The readiness probe uses `/$/ready`, so the Service sends requests only once the
+  datasets are open. A dataset that failed to open keeps the server unready. Add
+  `--ready-ignore-failed` to `server.extraArgs` to keep routing requests to the others.
+
 `terminationGracePeriodSeconds` (40) must be longer than `server.shutdownGrace` (20), so
-that requests in flight can finish after SIGTERM, and the chart refuses values where it
-is not.
+that requests in flight can finish after SIGTERM. The chart refuses values where it is
+not.
 
 ### Settings, models and secrets
 

@@ -2441,7 +2441,8 @@ impl Bgp<'_> {
     /// An individual atom that adds nothing is left out: one of `_`, of an IRI, or of a
     /// term that another atom names as an individual. The individual atom of a variable
     /// that occurs nowhere else is kept, since each named individual is a solution of its
-    /// own, and [`Bgp::unnamed_witness`] makes the branch of an unnamed one.
+    /// own, and the saturation of its component in [`factored`] makes the branch of an
+    /// unnamed one.
     fn normalize(&self, mut q: Cq) -> Cq {
         if q.atoms.iter().any(|a| matches!(a, Atom::Top(_))) {
             let all = q.atoms.clone();

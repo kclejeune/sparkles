@@ -848,7 +848,7 @@ enum LockId {
     /// Writer mutex of a live, already-cached branch store in `BranchSet::stores`.
     LiveBranchWriter,
     /// Writer mutex of a freshly opened, uncached branch store private to `open_store_with_mode`
-    /// before publication into `BranchSet::stores` (`branching.rs:1338-1341`).
+    /// before publication into `BranchSet::stores`.
     FreshUncachedWriter,
     HoldsState,
     MetadataPublishGate,
@@ -949,9 +949,9 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
     // while blocking on `Lj` (for `i < j`). Non-blocking `try_lock()` calls cannot block and
     // therefore do not add blocking wait-for edges.
     let chains: Vec<(&'static str, Vec<LockId>)> = vec![
-        // `delete_branch_with_checked_id` commit phase (`branching.rs:4442-4623`):
+        // `delete_branch_with_checked_id` commit phase:
         // holds `Table`, acquires `PublishFence`, and while STILL holding `PublishFence`
-        // locks `Stores` (`branching.rs:4596`) to mark open handles retired/deleted!
+        // locks `Stores` to mark open handles retired/deleted!
         (
             "delete_branch_commit",
             vec![
@@ -964,8 +964,8 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
                 Stores,
             ],
         ),
-        // `delete_branch` cleanup phase (`branching.rs:4626-4688`): `Opening` is never taken
-        // while holding `LiveBranchWriter`; `Opening` is dropped before locking `LiveBranchWriter`.
+        // `delete_branch_with_checked_id` cleanup phase: `Opening` is never taken while holding
+        // `LiveBranchWriter`; `Opening` is dropped before locking `LiveBranchWriter`.
         (
             "delete_branch_cleanup_open",
             vec![FamilyGate, Opening, Stores],
@@ -978,7 +978,7 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             "delete_branch_cleanup_sidecar",
             vec![FamilyGate, LiveBranchWriter, SidecarFence],
         ),
-        // `create_branch` (`branching.rs:3712-3825`)
+        // `create_branch_checked`, which calls `BranchSet::refresh_holds` under `Opening`.
         ("create_branch_table", vec![FamilyGate, Opening, Table]),
         (
             "create_branch_refresh_holds",
@@ -988,7 +988,7 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             "create_branch_install_holds",
             vec![FamilyGate, Opening, History],
         ),
-        // `open_store_with_mode` (`branching.rs:1261-1356`):
+        // `open_store_with_mode`:
         // holds `Opening -> Table -> Stores` when caching, or `Opening -> Table ->
         // FreshUncachedWriter` when poisoning a freshly opened, never-published store whose
         // branch was deleted during the cold open.
@@ -997,7 +997,8 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             "open_store_abort_uncached",
             vec![Opening, Table, FreshUncachedWriter],
         ),
-        // `WriteTxn::commit` solo/memory path (`store.rs:10686-10990`, `publish.rs:120-185`):
+        // `WriteTxn::commit` solo/memory path (`WriteTxn::commit_inner`,
+        // `WriteTxn::publish_grouped` with `grouped` unset and `Store::publish_commit`):
         // `PublishFence` and `MetadataPublishGate` drop BEFORE `CommitGuard::committed`.
         (
             "write_txn_solo_fences",
@@ -1016,7 +1017,8 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             "write_txn_solo_group_drive",
             vec![FamilyGate, LiveBranchWriter, PublishFence, GroupVocab],
         ),
-        // `WriteTxn::commit` grouped path (`group.rs:541-557`, `741-755`, `1271-1295`):
+        // `WriteTxn::commit` grouped path (`WriteTxn::publish_grouped`, `Coordinator::enqueue`
+        // and `Coordinator::drive_sealed`):
         // Enqueue releases `LiveBranchWriter` BEFORE `drive_sealed`; `drive_sealed` acquires
         // `PublishFence` BEFORE `GroupVocab`, matching the solo lock order.
         (
@@ -1024,7 +1026,7 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             vec![FamilyGate, LiveBranchWriter, GroupState],
         ),
         ("group_write_prefix", vec![PublishFence, GroupVocab]),
-        // `compact_inner` + `Publication::Switch` (`compaction.rs:1400-1495`, `publish.rs:97-116`):
+        // `compact_inner` + `Publication::Switch` in `Store::publish_committed`:
         // `PublishFence` drops right after `current.store` BEFORE `CommitGuard::rekey`.
         (
             "compact_switch",
@@ -1051,8 +1053,8 @@ fn build_core_lock_graph() -> BTreeMap<LockId, BTreeSet<LockId>> {
             "replication_history",
             vec![FamilyGate, LiveBranchWriter, History],
         ),
-        // `with_sidecar_write_fence` (`branching.rs:2157-2182`): acquires `SidecarFence -> Table`.
-        // `delete_branch` drops `Table` before taking `SidecarFence` (`branching.rs:4620, 4640`).
+        // `with_sidecar_write_fence` acquires `SidecarFence -> Table`.
+        // `delete_branch_with_checked_id` drops `Table` before taking `SidecarFence`.
         ("sidecar_write_fence", vec![SidecarFence, Table]),
         // `CommitGuard::committed` / `CommitGuard::rekey` (runs under `LiveBranchWriter` AFTER
         // dropping `MetadataPublishGate` and `PublishFence`): may read `HoldsState`.

@@ -447,6 +447,9 @@ differ.
 * **Platform and shadowing fallbacks.** Parallel isolation uses Linux `/proc` and `prctl`;
   non-Linux hosts, or discovery/working directories containing files shadowing pre-loaded
   stdlib modules (such as `json.py` or `locale.py`), hand off to serial `unittest discover`.
+* **Direct runs.** `test_main_guard.py` runs `scripts/check-main-guard.py`, which fails when
+  a tracked Python file has a statement after its `if __name__ == "__main__":` block. A
+  direct run would exit in the block and skip the test classes below it.
 
 Every test module in `scripts/bench-tests` must import `git_isolation` first
 (`test_git_isolation.py` enforces this), stripping host `GIT_*` variables and global Git
@@ -655,11 +658,14 @@ Without the `ontology` feature, the ontology HTTP routes remain registered and a
 reasoning and authorization with ontology and MCP disabled, including cached reasoning
 and stored-answer visibility.
 
-`mise run lint:doc-paths` runs both `scripts/check-doc-paths.py --code` (verifying every
+`mise run lint:doc-paths` runs `scripts/check-doc-paths.py --code` (verifying every
 `crates/sparkles…` path cited in the README, `docs/**/*.md`, crate READMEs and Rust source
-comments, expanding `{a,b}` groups and skipping planned paths in its `PLANNED` set) and
+comments, expanding `{a,b}` groups and skipping planned paths in its `PLANNED` set),
 `scripts/check-doc-links.py` (verifying local links, anchors and images on the public
-documentation entry pages).
+documentation entry pages) and `scripts/check-doc-style.py` (checking the pages in its
+`CONFORMING` list against the [style guide](contributing/style-guide.md)). Run
+`python3 scripts/check-doc-style.py --changed` to check the lines a branch adds or edits on
+any other public page.
 
 ### Jena client tests
 
@@ -1356,8 +1362,8 @@ The other GitHub workflows run on GitHub and not in either gate. Among them are 
 tests on several CPython versions and the CI test shards.
 `scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
 with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
-those, so a push that skips CodeQL's Rust analysis does not hide a daily run in which it
-failed. `gate.sh` prints the report before it starts and warns when
+those, so a push or manual run that covers less than a scheduled run does not hide a daily
+failure. `gate.sh` prints the report before it starts and warns when
 a run failed, and `GATE_GITHUB_RUNS=0` skips it. The nightly gate writes it to
 `github-runs.txt` beside its log and copies it to `GITHUB-FAILED` while a run failed. A
 failed run only warns and never changes either gate's exit status. A batch that fixes a

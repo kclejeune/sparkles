@@ -1,6 +1,16 @@
 # Museum catalog tutorial
 
-A museum catalog links `Mira Vale` and `M. Vale` on a branch to catch a misattributed engraving (*Salt Marsh*) before readers see the change. A write-time SHACL guard enforces single-engraver cardinality, cited memory replaces the erroneous credit with provenance, and named snapshots let queries compare the original and corrected answers.
+Linking artist `Mira Vale` (1908–1948) with her signature `M. Vale` pulls *Salt Marsh* — a
+plate engraved in 1952, four years after her death — into her catalog. Fixing that error
+without corrupting single-engraver cardinality, overwriting source provenance, or losing the
+ability to explain yesterday's query answer is the day-two maintenance problem this tutorial
+works through.
+
+Running on a single local Sparkles store without a server, external workflow engine, or
+language model, the walkthrough stages the `Mira Vale` / `M. Vale` identity merge on a
+branch before live readers see it, enforces single-engraver cardinality with a write-time
+SHACL guard, replaces the erroneous credit with cited provenance, and uses named snapshots to
+compare and explain the original and corrected query answers.
 
 ## Branches, write guards and provenance
 
@@ -22,7 +32,7 @@ In the scenario, a museum learns that artist Mira Vale (1908-1948) signed her pl
 ## Load the collection
 
 Sparkles is experimental. Keep the input files so the store can be rebuilt.
-This exercise uses the [Sparkles CLI](../../GETTING-STARTED.md#build-from-source)
+This exercise uses the [Sparkles CLI](../../get-started/install.md#source-build)
 on `PATH`, a POSIX shell, `mktemp`, and `jq`. Start at the repository root and
 run the steps in order in the same shell. Each run uses a fresh temporary
 directory.

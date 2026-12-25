@@ -927,13 +927,14 @@ export const deleteDataset = (ds: string) =>
   json<unknown>(`/$/datasets/${enc(ds)}`, { method: 'DELETE' });
 
 /** `GET /$/stats/{ds}`, of the state `at` selects when given. */
-export const datasetStats = (ds: string, at?: string) =>
-  json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`);
+export const datasetStats = (ds: string, at?: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, { signal, retry });
 
 export const compact = (ds: string) => json<Task>(`/$/compact/${enc(ds)}`, { method: 'POST' });
 
 /** `GET /$/compaction/{ds}`. */
-export const compactionStatus = (ds: string) => json<CompactionStatus>(`/$/compaction/${enc(ds)}`);
+export const compactionStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<CompactionStatus>(`/$/compaction/${enc(ds)}`, { signal, retry, cache: 'no-store' });
 
 /** Replace the dataset's own compaction settings (`PUT /$/compaction/{ds}`). */
 export const setCompaction = (ds: string, own: Partial<CompactionPolicy>) =>
@@ -2596,8 +2597,8 @@ export type BranchList = {
 /**
  * `GET /$/branches/{ds}`: `main` first, then by name.
  */
-export const branches = (ds: string, signal?: AbortSignal) =>
-  json<BranchList>(`/$/branches/${enc(ds)}`, { signal, cache: 'no-store' });
+export const branches = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<BranchList>(`/$/branches/${enc(ds)}`, { signal, retry, cache: 'no-store' });
 
 /**
  * `POST /$/branches/{ds}`: a branch of `from` (default `main`) at `at` (default the head;
@@ -3310,10 +3311,12 @@ export type HistoryStatus = {
   retention: Retention;
   schedules?: PinSchedule[];
   snapshots: number;
+  /** The change log's files, null without one; absent on servers that predate it. */
+  changeLog?: { enabled: boolean; segments: number; bytes: number; maxBytes: number } | null;
 };
 
-export const history = (ds: string, signal?: AbortSignal) =>
-  json<HistoryStatus>(`/$/history/${enc(ds)}`, { signal, cache: 'no-store' });
+export const history = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<HistoryStatus>(`/$/history/${enc(ds)}`, { signal, retry, cache: 'no-store' });
 
 /** `PUT /$/history/{ds}`: the retention window, and the pin schedules when given. */
 export const setHistory = (

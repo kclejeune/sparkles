@@ -827,15 +827,6 @@ public class DatasetGraphSparkles internal constructor(
         inference: InferenceOverrides? = null,
     ): SparklesPreparedQuery = prepare(query.serialize(), query.baseURI, includeInferred, inference)
 
-    // Preserve the primitive Boolean entry points and Kotlin default-argument bridges.
-    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
-    public fun prepare(query: String, baseIri: String? = null, includeInferred: Boolean = false): SparklesPreparedQuery =
-        prepare(query, baseIri, includeInferred, null)
-
-    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
-    public fun prepare(query: org.apache.jena.query.Query, includeInferred: Boolean = false): SparklesPreparedQuery =
-        prepare(query, includeInferred, null)
-
     /**
      * Lightweight point-in-time store, cache, and JVM execution metrics (P04 item 76).
      *

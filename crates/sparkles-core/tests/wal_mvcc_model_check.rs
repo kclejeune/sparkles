@@ -185,7 +185,10 @@ mod wal_bfs {
         AnnotationsAheadOfWal,
     }
 
-    /// Deterministic chained F06 digest matching `change_digest(dataset_id, seq, parent, payload)`.
+    /// Abstract stand-in for `annotations::change_digest`: a 64-bit FNV-1a style hash of the
+    /// sequence, the payload and the parent's digest. Its values are unrelated to the
+    /// engine's SHA-256 digests. The model only needs each digest to depend on its own
+    /// commit and on its parent. Part 3 checks the real digest chain.
     pub fn model_f06_digest(seq: u8, parent: u64, payload: u8) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325 ^ 0x5350_4b4c_4630_3601;
         for b in [
@@ -245,8 +248,8 @@ mod wal_bfs {
         Corrupt(String),
     }
 
-    /// Exact abstract counterpart of `Store::wal_torn_from` (`store.rs:12301`) +
-    /// `wal::probe::commit_at_proves_durable` (`store/wal/probe.rs:84`).
+    /// Abstract counterpart of `wal_torn_from` in `store.rs` and of
+    /// `wal::probe::commit_at_proves_durable`, which it calls.
     ///
     /// When a preceding frame has `FlippedCommitTag`, the next frame's CRC check fails at `at`,
     /// and `commit_at_proves_durable` checks whether `frames[at]` itself is an intact `Complete`
@@ -346,7 +349,7 @@ mod wal_bfs {
         }
     }
 
-    /// Exact model of `Store::open` recovery:
+    /// Abstract model of `Store::open` recovery:
     /// `committed_version_of` -> `replay_wal` -> `wal_torn_from` ->
     /// `catalog_published_beyond_wal` -> `Catalog::open_with_existing` -> `Annotations::open`.
     pub fn recover(img: &DiskImage, bug: WalBugInjection) -> RecoveryOutcome {
@@ -479,8 +482,9 @@ mod wal_bfs {
             truncated_wal = true;
         }
 
-        // 3. P1 durable catalog check BEFORE any WAL truncation or catalog reconciliation (`store.rs:3934`),
-        // unconditionally covering tail damage, clean commit-boundary truncation, and missing WAL!
+        // 3. P1 durable catalog check (`catalog_published_beyond_wal`) BEFORE any WAL truncation
+        // or catalog reconciliation, unconditionally covering tail damage, clean commit-boundary
+        // truncation, and missing WAL!
         if bug != WalBugInjection::IgnoreCatalogOnTailDamage
             && let Some(&pub_seq) = img.catalog_seqs.iter().find(|&&seq| seq > head)
         {
@@ -1313,7 +1317,7 @@ mod mvcc_bfs {
         Ok(mask)
     }
 
-    /// Exact mirror of `HistoryState::owner` (`history.rs:1085`): newest on-disk non-deleted
+    /// Mirrors `HistoryState::owner`: newest on-disk non-deleted
     /// generation (`Current | Retained`) whose range covers `seq`.
     fn history_owner(s: &MvccModelState, seq: u8) -> Option<usize> {
         for (idx, g) in s.gens.iter().enumerate().rev() {
@@ -1352,7 +1356,10 @@ mod mvcc_bfs {
         false
     }
 
-    /// Exact mirror of `HistoryState::needed` (`history.rs:1227-1276`).
+    /// Models how `HistoryState::needed` keeps generations for named pins and the commit
+    /// retention window. The result also contains the current generation, which the engine
+    /// leaves out. Leases, branch, replica and source holds, age-based retention and the
+    /// `max_gens` and `max_bytes` caps are not modeled.
     fn history_needed(s: &MvccModelState, bug: MvccBugInjection) -> BTreeSet<u8> {
         let mut protected: Vec<(u8, u8)> = Vec::new();
         if bug != MvccBugInjection::GcIgnoresNamedPins {

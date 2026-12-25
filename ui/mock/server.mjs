@@ -50,6 +50,7 @@ import { handleReview, INGEST_BRANCH } from './review.mjs';
 import { handleReason } from './reason.mjs';
 import { geoQuery, handleGeo } from './geo.mjs';
 import { handleProjection } from './projection.mjs';
+import { handleReplication } from './replication.mjs';
 import { handleVector, seedVectors, touchPacked, vectorIndexFor } from './vector.mjs';
 import { WORLD, worldTurtle } from './world.mjs';
 import { handleForms } from './forms.mjs';
@@ -2689,6 +2690,8 @@ const server = http.createServer(async (req, res) => {
       })
     )
       return;
+    // replication and the compaction status (mock/replication.mjs)
+    if (await handleReplication(req, res, url, seg, { datasets, send, fail, readBody })) return;
     // branches and merges (mock/branches.mjs)
     if (
       await handleBranches(req, res, url, seg, {

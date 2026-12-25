@@ -73,9 +73,10 @@ in the same change, following the documentation style and review rules in
 
 ## Keeping product documentation useful
 
-Start with the task that changed. The [documentation index](docs/README.md)
-separates tutorials, procedures, explanations and reference material. Give each
-fact one home and link to it from the other guides. When moving a page, update
+Start with the task that changed. The [style guide](docs/contributing/style-guide.md)
+sets the form of a page and provides templates, and the
+[documentation map](docs/contributing/documentation-map.md) says which section owns it.
+Give each fact one home and link to it from the other guides. When moving a page, update
 its callers and preserve useful deep links.
 
 Run affected examples against the build under review from an empty store.
@@ -95,6 +96,7 @@ then verify the rendered site, including its search and Markdown exports.
 Run `mise run test:quickstart` when the README example changes.
 
 ```sh
+python3 scripts/check-doc-style.py --changed
 python3 scripts/check-doc-links.py
 python3 scripts/check-doc-paths.py
 mise run website:check

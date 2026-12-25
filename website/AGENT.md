@@ -64,6 +64,8 @@ Content here.
 ## Section heading
 ```
 
+The `description` is metadata for search results, link previews and agent exports, and the page does not show it. A page shows a line under its title only when its frontmatter sets `subtitle`, which is rare and stays within twelve words.
+
 Rules:
 
 - **Title comes from the `# Heading`.** The loader copies it into the entry's `title`, and the layout renders it, so the site drops the body's own H1. A `title:` in frontmatter overrides it.
@@ -98,9 +100,9 @@ List installable items: `npx @cloudflare/nimbus-docs list`.
 
 ## Sidebar
 
-The manifest drives the sidebar and the six primary destinations. Each group opens its first page. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Benchmarks places the comparison rules before five workload groups and the operator instructions last.
+The manifest drives the sidebar and the three header destinations, Docs, Benchmarks and Compare. `DESTINATIONS` lists the sections of each one, and a page shows only the sections of its own destination in the sidebar and in its previous and next links. Docs has five sections, each opening with a landing page, and `docs/contributing/documentation-map.md` names the pages a section owns. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Benchmarks places the comparison rules before five workload groups and the operator instructions last.
 
-The museum tutorials at `/examples/museum/`, `/examples/museum/ontology-and-validation/`, and `/examples/museum/memory-and-evidence/` publish `docs/examples/museum/README.md`, `ontology-and-validation.md`, and `memory-and-evidence.md`. The six inputs remain repository links. Keep `MUSEUM_TASKS` aligned with the main guide headings. Its ordered steps and quoted catalog list render as cards on the tutorial page. The homepage uses the one-book quickstart from the root README for its CLI and server examples. The homepage measurement and benchmark overview use the WatDiv all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
+The museum tutorials at `/examples/museum/`, `/examples/museum/ontology-and-validation/`, and `/examples/museum/memory-and-evidence/` publish `docs/examples/museum/README.md`, `ontology-and-validation.md`, and `memory-and-evidence.md`. The six inputs remain repository links. Keep `MUSEUM_TASKS` aligned with the main guide headings. Its ordered steps and quoted catalog list render as cards on the tutorial page. The homepage uses the one-book quickstart from the root README for its CLI and server examples. The homepage takes its three figures from the headlines of the overview charts, and its WatDiv figure is the all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
 
 Joined workloads have separate edit links and omit the single-file timestamp. The loader includes chart summaries and values in Markdown and agent exports. For each new Mermaid diagram, add a short accessible description in `src/lib/mermaid-fence.ts`. The original source remains readable without scripts.
 

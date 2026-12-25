@@ -342,24 +342,25 @@ def main():
     out = pathlib.Path(args.out)
     if out.exists():
         raise Invalid("--out must be a new file")
-    scratch = pathlib.Path(tempfile.mkdtemp(prefix="text2sparql-"))
-    files = {
-        "questions": source(args, args.set + "-questions", scratch),
-        "answers": source(args, args.set + "-answers", scratch),
-    }
-    if args.set == "ck25":
-        # The set loads its data from beside the set file, like the demo set.
-        files["dataSource"] = source(args, "ck25-data", scratch)
-        files["dataName"] = out.stem + "-prod-inst.ttl"
-        files["data"] = out.parent / files["dataName"]
-        if files["data"].exists():
-            raise Invalid(f"{files['data']} already exists")
-    result = convert(args, files, scratch)
-    if args.set == "ck25":
-        shutil.copyfile(files["dataSource"], files["data"])
-    with out.open("x") as f:
-        json.dump(result, f, indent=1)
-        f.write("\n")
+    with tempfile.TemporaryDirectory(prefix="text2sparql-") as directory:
+        scratch = pathlib.Path(directory)
+        files = {
+            "questions": source(args, args.set + "-questions", scratch),
+            "answers": source(args, args.set + "-answers", scratch),
+        }
+        if args.set == "ck25":
+            # The set loads its data from beside the set file, like the demo set.
+            files["dataSource"] = source(args, "ck25-data", scratch)
+            files["dataName"] = out.stem + "-prod-inst.ttl"
+            files["data"] = out.parent / files["dataName"]
+            if files["data"].exists():
+                raise Invalid(f"{files['data']} already exists")
+        result = convert(args, files, scratch)
+        if args.set == "ck25":
+            shutil.copyfile(files["dataSource"], files["data"])
+        with out.open("x") as f:
+            json.dump(result, f, indent=1)
+            f.write("\n")
     dropped = {k: v["count"] for k, v in result["dropped"].items()}
     compared = (result["publishedComparison"] or {}).get("counts")
     print(

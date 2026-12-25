@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { DOC_PAGES, MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf, sidebarItems } from "../src/lib/docs-manifest.ts";
+import {
+  DOC_PAGES, DOC_SECTIONS, MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf, sidebarItems, sidebarLabels,
+} from "../src/lib/docs-manifest.ts";
 import { docsSite, DOCS_DIR, GITHUB_REPO, GITHUB_BRANCH } from "../src/lib/docs-source.ts";
 import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/lib/benchmark-charts.ts";
 
 test("primary destinations match the sidebar and identify nested pages without prefix matches", () => {
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
-    ["Overview", "/features/"], ["Get started", "/getting-started/"], ["Guides", "/querying/"],
-    ["Architecture", "/concepts/"], ["Reference", "/reference/cli/"], ["Benchmarks", "/benchmarks/"],
+    ["Docs", "/get-started/"], ["Benchmarks", "/benchmarks/"], ["Compare", "/comparison/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flatten = (items: ReturnType<typeof sidebarItems>): string[] =>
@@ -23,18 +24,41 @@ test("primary destinations match the sidebar and identify nested pages without p
     assert.equal(active[0]!.current, route === active[0]!.href);
     assert.deepEqual(primaryNavigation(route.slice(0, -1)), primaryNavigation(route));
   }
-  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Docs");
   assert.equal(primaryNavigation("/benchmarks/watdiv/").find((link) => link.active)?.label, "Benchmarks");
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
-test("Get started links to the museum tutorial and Web workbench sits under Guides", () => {
+test("the sidebar shows only the sections of the page's destination", () => {
+  const docs = ["Get started", "Learn", "Guides", "Deploy", "Reference"];
+  assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), [...docs, "Benchmarks", "Compare"]);
+  assert.deepEqual([...sidebarLabels("/reference/cli")], docs);
+  assert.deepEqual([...sidebarLabels("/benchmarks/watdiv/")], ["Benchmarks"]);
+  assert.deepEqual([...sidebarLabels("/compare/migration/")], ["Compare"]);
+  assert.deepEqual([...sidebarLabels("/unknown/")], docs);
+});
+
+test("each docs section opens with a landing page that links to its focused pages", () => {
+  for (const section of DOC_SECTIONS.slice(0, 5)) {
+    const [landing, ...pages] = section.pages;
+    assert.ok(landing!.sources[0].endsWith("/README.md"), section.label);
+    // The Learn landing page is a lesson index with an order of its own.
+    if (section.label === "Learn") continue;
+    const text = docsSite.preparePage(landing!).render;
+    const groups = (section.groups ?? []).filter((group) => !group.collapsed).map((group) => group.pages[0]!);
+    for (const { id } of [...pages, ...groups]) {
+      assert.ok(text.includes(`](${routeOf(id)}`), `${section.label} should link to ${routeOf(id)}`);
+    }
+  }
+});
+
+test("the quick start links to the archived museum tutorial and the workbench sits in the docs", () => {
   assert.equal(DOC_PAGES.find(({ id }) => id === "learn"), undefined);
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
   assert.ok(start.render.includes("](/examples/museum/)"));
-  assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Get started" && link.active && !link.current));
-  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Guides");
-  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Guides");
+  assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Docs" && link.active && !link.current));
+  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Docs");
+  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Docs");
 });
 
 test("only the museum guides are published and both versions link the tasks and six repository fixtures", () => {
@@ -74,12 +98,9 @@ test("homepage and benchmark overview select one published WatDiv measurement", 
     "utf8",
   );
   const homepageIds = [
-    "overview-watdiv",
-    "overview-tput-10m",
-    "overview-load-dbpedia",
-    "overview-nemo-lubm100",
     "overview-elk-go",
-    "overview-dl-horn-konclude",
+    "overview-load-dbpedia",
+    "overview-watdiv",
   ];
   for (const id of homepageIds) {
     assert.ok(indexSource.includes(`"${id}"`), `homepage should select ${id}`);
@@ -106,15 +127,14 @@ test("the chart export includes every panel, its scope, measurements and notes",
   }
 });
 
-test("homepage preserves the hero and design principles while leading with museum tasks and separate chart links", () => {
+test("homepage keeps the hero, lists the sections and shows the preview of a change", () => {
   const pagesDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/pages");
   const indexSource = fs.readFileSync(path.join(pagesDir, "index.astro"), "utf8");
   assert.ok(indexSource.includes("Semantic Web,"));
   assert.ok(indexSource.includes("made fabulous"));
-  assert.ok(indexSource.includes("MUSEUM_TASKS"));
-  for (const { anchor } of MUSEUM_TASKS) {
-    assert.ok(indexSource.includes(`"${anchor}"`), `homepage should describe museum task ${anchor}`);
-  }
+  assert.ok(indexSource.includes("designPrinciples.map"));
+  assert.ok(indexSource.includes("DOC_SECTIONS.map"));
+  assert.ok(indexSource.includes("src={ontologyPreviewImg}"));
 
   const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
   assert.match(llmsSource, /WebMCP searches this documentation/);
@@ -126,4 +146,12 @@ test("homepage preserves the hero and design principles while leading with museu
     assert.ok(chart.methodHref, `${chart.id} should link to methods`);
     assert.notEqual(chart.href, chart.methodHref, `${chart.id} methods and results links should be distinct`);
   }
+});
+
+test("sidebar pages use noun phrases, not questions or instructions", () => {
+  // The lesson overview keeps the name of its section.
+  const kept = new Set(["Learn the Semantic Web"]);
+  const lead = /^(?:what|why|how|when|where|which|choose|find|learn|migrate|run|set up|compare|install)\b/i;
+  const labels = DOC_PAGES.map((page) => page.label).filter((label) => lead.test(label) && !kept.has(label));
+  assert.deepEqual(labels, []);
 });

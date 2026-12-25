@@ -54,6 +54,12 @@ Explore opens any resource as an interactive neighbourhood graph alongside its p
 
 ![Explore Facets panel brushing age and employer distributions across drawn resources.](../images/explore-facets.png)
 
+![The Filters panel shows five of six nodes and four of five edges with the student predicate unchecked.](../images/explore-filters.png)
+
+![The group panel beside Logic 101 lists the first 100 of 250 graduate students and offers Draw this page.](../images/explore-group.png)
+
+![The WebGL graph shows Logic 101 and its students with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
+
 ![Resource explorer with the Paths panel listing three shortest foaf:knows paths from Freya Lindqvist to Lukáš Novák across twelve people with numbered edge overlays.](../images/path-finder.png)
 
 ## Reasoning and proofs
@@ -79,6 +85,8 @@ The ontology editor pairs class, property, and individual hierarchies with Manch
 ![The Diff view marks Professor under Employee and Teacher, and its frame lists the explicit restriction and both inferred direct parents.](../images/ontology-diff.png)
 
 ![DL Query tab answering a Manchester class expression beside the Professor frame.](../images/ontology-dl-query.png)
+
+![The object property tree shows head of beneath works for, with Functional checked in the frame.](../images/ontology-properties.png)
 
 ![Ontology editor in Individuals mode showing the asserted individuals tree with Ada Lovelace selected.](../images/ontology-individuals.png)
 

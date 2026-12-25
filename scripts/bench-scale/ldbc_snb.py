@@ -11,6 +11,7 @@ with 10 LDBC SNB BI analytical SPARQL queries.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import gzip
 import io
@@ -25,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_scale_common as common  # noqa: E402
+import data_params  # noqa: E402, from scripts/, which bench_scale_common puts on the path
 
 LDBC_R2_BASE = "https://datasets.ldbcouncil.org/bi-pre-audit"
 LDBC_PARAMS_URL = "https://datasets.ldbcouncil.org/snb-bi/ldbc-snb-bi-parameters-sf1-to-sf30000.zip"
@@ -230,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-rows-per-table",
         type=int,
         default=0,
-        help="optional cap on CSV rows converted per table for quick smoke tests (0 = full table)",
+        help="optional cap on CSV rows converted per table, over all of its part files, for quick smoke tests (0 = full table)",
     )
     return p
 
@@ -338,10 +340,33 @@ def _iter_ldbc_csv_rows(fobj: object, *, compressed: bool):
             raw_stream.close()  # type: ignore[union-attr]
 
 
+def conversion_difference(out_nt_zst: Path, params_out: Path, max_rows: int) -> str | None:
+    """Why the converted file cannot serve a run with this cap, or None when it can."""
+    for path in (out_nt_zst, params_out):
+        if not path.exists():
+            return f"{path.name} is missing"
+    return data_params.difference(conversion_manifest(out_nt_zst), conversion_params(max_rows))
+
+
+def conversion_manifest(out_nt_zst: Path) -> Path:
+    return out_nt_zst.with_name(out_nt_zst.name + ".params.json")
+
+
+def conversion_params(max_rows: int) -> dict[str, int]:
+    return {"max_rows_per_table": max(max_rows, 0)}
+
+
 def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path, max_rows: int, dry_run: bool) -> Path:
-    if out_nt_zst.exists() and params_out.exists() and not dry_run:
-        common.log(f"reusing converted LDBC SNB RDF {out_nt_zst.name}")
-        return out_nt_zst
+    """Convert the archive's CSV tables, at most max_rows rows of each when it is above 0.
+
+    A table's rows count across all of its part files, in archive order, and the sample
+    query parameters come from its first rows. The caller holds the work directory's lock."""
+    if not dry_run and out_nt_zst.exists():
+        reason = conversion_difference(out_nt_zst, params_out, max_rows)
+        if reason is None:
+            common.log(f"reusing converted LDBC SNB RDF {out_nt_zst.name}")
+            return out_nt_zst
+        common.log(f"converting {out_nt_zst.name} again: {reason}")
     if dry_run:
         common.log(f"[dry-run] stream-convert LDBC CSV tables inside {tar_zst.name} -> {out_nt_zst}")
         return out_nt_zst
@@ -356,6 +381,7 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
     sample_meta: dict[str, str] = dict(DEFAULT_PARAMS)
     seen_countries: list[str] = []
     seen_knows_pair = False
+    table_rows: dict[str, int] = {}
     triples = 0
 
     def emit(s: str, p: str, o: str) -> None:
@@ -363,27 +389,31 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
         enc.stdin.write(f"{s} {p} {o} .\n".encode("utf-8"))
         triples += 1
 
+    complete = False
     try:
         with tarfile.open(fileobj=dec.stdout, mode="r|*") as tf:
             for member in tf:
                 if not member.isfile() or not _is_csv_member(member.name):
                     continue
                 table = _table_name_for_member(member.name)
+                if 0 < max_rows <= table_rows.get(table, 0):
+                    continue
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     continue
-                row_n = 0
                 for row in _iter_ldbc_csv_rows(fobj, compressed=member.name.endswith(".csv.gz")):
-                    row_n += 1
+                    row_n = table_rows.get(table, 0) + 1
                     if max_rows > 0 and row_n > max_rows:
                         break
+                    table_rows[table] = row_n
                     if table == "Person":
                         pid = row.get("id", "")
                         if not pid:
                             continue
                         if row_n == 1:
                             sample_meta["personId"] = pid
-                            sample_meta["person1Id"] = pid
+                            if not seen_knows_pair:
+                                sample_meta["person1Id"] = pid
                             if row.get("firstname"):
                                 sample_meta["firstName"] = row["firstname"]
                         elif row_n == 2 and not seen_knows_pair:
@@ -519,19 +549,30 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             emit(_uri(SN, f"pers{p1}"), _uri(SNVOC, "likes"), like_node)
                             pred = "hasPost" if "Post" in table else "hasComment"
                             emit(like_node, _uri(SNVOC, pred), _uri(SN, f"msg{m1}"))
-    finally:
+        # tarfile stops at the end-of-archive marker, and takes a stream that is cut at a
+        # member boundary for a whole archive. The decoder reads its input to the end only
+        # when its output is read to the end, and then its exit status tells the two apart.
+        while dec.stdout.read(1 << 20):
+            pass
         enc.stdin.close()
+        complete = True
+    finally:
         dec.stdout.close()
-        dec.wait()
-        rc = enc.wait()
-        if rc != 0:
+        with contextlib.suppress(BrokenPipeError):
+            enc.stdin.close()
+        dec_rc, enc_rc = dec.wait(), enc.wait()
+        if not complete or dec_rc != 0 or enc_rc != 0:
             part.unlink(missing_ok=True)
-            common.die(f"zstd failed while converting LDBC SNB data (exit {rc})")
+    if dec_rc != 0 or enc_rc != 0:
+        common.die(f"zstd failed while converting LDBC SNB data (decoder exit {dec_rc}, encoder exit {enc_rc})")
 
+    manifest = conversion_manifest(out_nt_zst)
+    manifest.unlink(missing_ok=True)
     part.replace(out_nt_zst)
     params_out.write_text(json.dumps(sample_meta, indent=2) + "\n")
     digest = common.sha256_file(out_nt_zst)
     common.record_checksums(out_nt_zst.parents[1], {str(out_nt_zst.relative_to(out_nt_zst.parents[1])): digest})
+    data_params.write(manifest, conversion_params(max_rows))
     common.log(f"converted LDBC SNB -> {out_nt_zst.name}: {triples:,} triples, sha256={digest[:16]}...")
     return out_nt_zst
 
@@ -711,19 +752,39 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     sf = normalize_sf(args)
+    workdir = common.resolve_workdir("ldbc-snb", f"sf{sf}", args.workdir)
+
+    if args.dry_run:
+        common.log(f"[dry-run] LDBC SNB RDF sf={sf} workload={args.workload} (est_peak_disk≈{SF_EST_GIB[sf]} GiB)")
+        common.log(f"[dry-run] archive_url={SF_URLS[sf]}")
+        common.log(f"[dry-run] params_url={LDBC_PARAMS_URL}")
+        common.log(f"[dry-run] interactive_templates={LDBC_INTERACTIVE_RAW}/ (21 queries) + 10 BI SPARQL queries")
+        return run_action(args, sf, workdir)
+    if not workdir.exists():
+        # Neither action creates the directory to lock it. A fetch can create it from here
+        # on, so clean must not look at it again, while verify only reads.
+        if args.action == "clean":
+            common.log(f"clean: {workdir} does not exist")
+            return 0
+        if args.action == "verify":
+            return run_action(args, sf, workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        # held over the download, the conversion and the run, which all share the directory
+        with data_params.locked(workdir):
+            return run_action(args, sf, workdir)
+    except data_params.Busy as error:
+        common.die(f"{workdir}: {error}")
+
+
+def run_action(args: argparse.Namespace, sf: str, workdir: Path) -> int:
     scale_label = f"sf{sf}"
-    workdir = common.resolve_workdir("ldbc-snb", scale_label, args.workdir)
     archive_url = SF_URLS[sf]
     tar_path = workdir / "download" / f"bi-sf{sf}-composite-merged-fk.tar.zst"
     params_zip = workdir / "download" / "ldbc-snb-bi-parameters-sf1-to-sf30000.zip"
     nt_path = workdir / "data" / f"ldbc-sf{sf}.nt.zst"
-    sample_params = workdir / "data" / "sample-params.json"
-
-    if args.dry_run:
-        common.log(f"[dry-run] LDBC SNB RDF sf={sf} workload={args.workload} (est_peak_disk≈{SF_EST_GIB[sf]} GiB)")
-        common.log(f"[dry-run] archive_url={archive_url}")
-        common.log(f"[dry-run] params_url={LDBC_PARAMS_URL}")
-        common.log(f"[dry-run] interactive_templates={LDBC_INTERACTIVE_RAW}/ (21 queries) + 10 BI SPARQL queries")
+    sample_params = workdir / "data" / f"ldbc-sf{sf}.sample-params.json"
+    cap = conversion_params(args.max_rows_per_table)["max_rows_per_table"]
 
     if args.action == "clean":
         common.clean_workdir(workdir, scope=args.clean_scope, purge_results=args.purge_results, dry_run=args.dry_run)
@@ -750,6 +811,10 @@ def main(argv: list[str] | None = None) -> int:
         materialize_queries(workdir, args.workload, sample_params, dry_run=args.dry_run)
 
     if args.action in ("run", "all"):
+        if not args.dry_run:
+            reason = conversion_difference(nt_path, sample_params, cap)
+            if reason:
+                common.die(f"{nt_path} does not hold the data of this run: {reason}; run `fetch` with the same options")
         queries = materialize_queries(workdir, args.workload, sample_params, dry_run=args.dry_run)
         spec = common.SuiteRunSpec(
             suite="ldbc-snb",
@@ -758,7 +823,7 @@ def main(argv: list[str] | None = None) -> int:
             data_files=[nt_path],
             data_format="nt",
             data_license="Apache-2.0 / LDBC SNB",
-            data_params=f"sf={sf} workload={args.workload}",
+            data_params=f"sf={sf} workload={args.workload}" + (f" max_rows_per_table={cap}" if cap else ""),
             queries=queries,
             qlever_settings={"num-triples-per-batch": 5_000_000},
             license_notes=["LDBC SNB datasets & implementations: Apache-2.0 (LDBC / Graph Data Council)"],

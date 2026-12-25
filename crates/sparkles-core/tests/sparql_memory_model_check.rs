@@ -442,8 +442,8 @@ mod model {
         }
     }
 
-    /// Models `PoolGrant::charge(delta)` against `QueryPool` (`pool.rs:516-599`) for
-    /// either the query's grant or an independent sibling grant.
+    /// Models `PoolGrant::charge(delta)` against `QueryPool` for either the query's
+    /// grant or an independent sibling grant.
     fn pool_grant_charge_pair(
         used: &mut u64,
         granted: &mut u64,
@@ -489,7 +489,7 @@ mod model {
         )
     }
 
-    /// Models `PoolGrant::release(delta)` and `trim_slow` (`pool.rs:560-626`) for
+    /// Models `PoolGrant::release(delta)` and `PoolGrant::trim_slow` for
     /// either the query's grant or an independent sibling grant.
     fn pool_grant_release_pair(
         used: &mut u64,
@@ -532,7 +532,7 @@ mod model {
     }
 
     /// Reclaim idle optional prefetch bytes in cursor mode when a required charge
-    /// would otherwise be refused (`query_memory.rs:1362-1470`).
+    /// would otherwise be refused, as `QueryMemoryLedger::reclaim_idle_prefetch_since` does.
     fn try_reclaim_idle_prefetch<const N: usize>(
         state: &mut LedgerState<N>,
         cfg: &ModelConfig,
@@ -555,8 +555,8 @@ mod model {
     }
 
     /// Admit `bytes` of required (or optional prefetch when `!allow_reclaim`) RAM,
-    /// mirroring `FastMemory::fast_grow`, `QueryMemoryLedger::admit_with_credit`, and
-    /// `Account::reserve_live` (`ctx.rs:1830-1868`, `query_memory.rs:100-116,1511-1518`).
+    /// mirroring `Ctx::fast_grow`, `QueryMemoryLedger::admit_with_credit`, and
+    /// `Account::reserve_live`.
     fn try_admit_ram<const N: usize>(
         state: &mut LedgerState<N>,
         cfg: &ModelConfig,
@@ -716,7 +716,7 @@ mod model {
                     return (next, StepOutcome::Rejected(RefusalKind::Cancelled), false);
                 }
                 // `QueryMemoryLedger::check_output` retries after reclaiming idle prefetch,
-                // and updates `peak` with the final `budget.requested` (`query_memory.rs:2018-2034`).
+                // and updates `peak` with the final `budget.requested`.
                 let mut need = next.live_bytes.saturating_add(bytes);
                 if need > cfg.mem_limit {
                     if try_reclaim_idle_prefetch(&mut next, cfg) {
@@ -917,7 +917,7 @@ mod model {
                 if next.cancelled {
                     return (next, StepOutcome::Rejected(RefusalKind::Cancelled), false);
                 }
-                // Matches `QuerySpill::reserve` (`spill.rs:670-682`):
+                // Matches `QuerySpill::reserve`:
                 // check query exact-byte limit FIRST, then server rounded extent limit.
                 let next_file_bytes = next.disk_file_bytes.saturating_add(frame_bytes);
                 if next_file_bytes > cfg.query_spill_limit_bytes {
@@ -2496,8 +2496,8 @@ fn concrete_cursor_transition_prefetch_reclaim_and_sibling_grant_replay() {
 
     // Part B: Non-granule backing pool limit (`GRANULE + 32 KiB`) where rounded `EAGER_STEP` /
     // `LIVE_STEP` (64 KiB) exceeds the backing ceiling while exact credit (`GRANULE + 20 KiB`)
-    // succeeds via exact fallback in BOTH `FastEager` (`ctx.rs:1853-1858`) and `Cursor`
-    // (`query_memory.rs:106-114`) modes!
+    // succeeds via exact fallback in BOTH `FastEager` (`Ctx::fast_grow`) and `Cursor`
+    // (`Account::reserve_live`) modes!
     {
         let backing_cap = GRANULE + 32 * KIB;
         let pool = QueryPool::new(backing_cap);

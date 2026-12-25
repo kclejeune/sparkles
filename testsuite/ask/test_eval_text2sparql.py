@@ -1,13 +1,16 @@
 """The Text2SPARQL'25 converter on small fixtures and a fake query binary."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import pathlib
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "eval_support"))
@@ -196,6 +199,38 @@ class Convert(unittest.TestCase):
         with self.assertRaises(Invalid):
             t2s.main()
         self.assertFalse((self.root / "set.json").exists())
+
+    def test_the_scratch_directory_is_removed(self):
+        temp = self.root / "tmp"
+        temp.mkdir()
+        scratches = []
+
+        def converted(args, files, scratch):
+            self.assertTrue(scratch.is_dir())
+            scratches.append(scratch)
+            return {"questions": [], "sourceQuestions": 0, "dropped": {},
+                    "goldNormalized": {"count": 0}, "publishedComparison": None}
+
+        def failed(args, files, scratch):
+            scratches.append(scratch)
+            raise Invalid("unreadable")
+
+        argv = ["text2sparql-convert", "--set", "db25", "--out", str(self.root / "set.json")]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(tempfile, "tempdir", str(temp)),
+            mock.patch.object(t2s, "source", lambda args, name, scratch: scratch / name),
+        ):
+            with mock.patch.object(t2s, "convert", failed), self.assertRaises(Invalid):
+                t2s.main()
+            with (
+                mock.patch.object(t2s, "convert", converted),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(t2s.main(), 0)
+        self.assertEqual([s.parent for s in scratches], [temp, temp])
+        self.assertEqual(list(temp.iterdir()), [])
+        self.assertTrue((self.root / "set.json").exists())
 
 
 class Normalize(unittest.TestCase):

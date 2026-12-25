@@ -856,8 +856,9 @@ impl Delta {
     }
 
     /// Lower the statistics of predicate `p` by `n` inserted quads taken out of every
-    /// permutation, as [`remove_inserted_all`](Self::remove_inserted_all) does for the
-    /// quads of one predicate: `subjects` and `objects` are their distinct values.
+    /// permutation, as [`remove_inserted_all_metered`](Self::remove_inserted_all_metered)
+    /// does for the quads of one predicate: `subjects` and `objects` are their distinct
+    /// values.
     /// `check` runs every 1024 values, and its error stops the update before the
     /// statistics change.
     pub(crate) fn forget_removed(

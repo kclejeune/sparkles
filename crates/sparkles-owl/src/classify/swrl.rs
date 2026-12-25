@@ -2923,8 +2923,8 @@ fn is_horn_top_filler(ce: &C) -> bool {
 }
 
 /// Whether `rhs` stays strictly on the right-hand side during Horn normalization so a
-/// bare `∃r.⊤ ⊑ rhs` or `ObjectPropertyDomain(r, rhs)` is rewritten by `horn.rs:4417`'s
-/// domain-to-range rule rather than conjoined with negated RHS parts on the LHS.
+/// bare `∃r.⊤ ⊑ rhs` or `ObjectPropertyDomain(r, rhs)` is rewritten by the domain-to-range
+/// step of `horn::normalize_inner` rather than conjoined with negated RHS parts on the LHS.
 fn is_bare_domain_rhs(rhs: &C) -> bool {
     match rhs {
         C::Class(_)
@@ -2960,12 +2960,12 @@ fn is_bare_domain_rhs(rhs: &C) -> bool {
 ///    may appear in `ObjectHasSelf`, `ObjectMin/Max/ExactCardinality`,
 ///    `FunctionalObjectProperty`, `InverseFunctionalObjectProperty`,
 ///    `IrreflexiveObjectProperty`, `AsymmetricObjectProperty`, or `DisjointObjectProperties`.
-/// 3. **Nested negative `∃r.⊤` / `≥1 r.⊤` soundness**: Horn normalization skips negative
-///    `∃r.⊤` in `horn.rs:4215` and `index.rs:6165` excludes them from chain-selection seeds,
-///    rewriting only bare domain inclusions. If any non-simple role reachable from a
-///    generated chain head (via inverses, super-roles, or further chains) is read by a
-///    non-bare negative `ObjectSomeValuesFrom(r, ⊤)` or `ObjectMinCardinality(1, r, ⊤)`,
-///    path certification must decline and fall through to Stage 4b grounding.
+/// 3. **Nested negative `∃r.⊤` / `≥1 r.⊤` soundness**: `horn::normalize_inner` skips negative
+///    `∃r.⊤` and `index::horn_index` excludes them from chain-selection seeds, rewriting
+///    only bare domain inclusions. If any non-simple role reachable from a generated chain
+///    head (via inverses, super-roles, or further chains) is read by a non-bare negative
+///    `ObjectSomeValuesFrom(r, ⊤)` or `ObjectMinCardinality(1, r, ⊤)`, path certification
+///    must decline and fall through to Stage 4b grounding.
 fn path_axioms_sound_for_owl2_dl<'a>(
     owl_rows: &[&'a K],
     extra_axioms: &'a [K],
@@ -12316,8 +12316,8 @@ mod tests {
 
     #[test]
     fn swrl_p1_nested_negative_existential_thing_entails_hit() {
-        // P1-1: Horn skips negative `∃r.⊤` (horn.rs:4215) and index.rs:6165 excludes it
-        // from chain-selection seeds while only bare `∃r.⊤ ⊑ C` is rewritten to a range.
+        // P1-1: `horn::normalize_inner` skips negative `∃r.⊤` and `index::horn_index` excludes
+        // it from chain-selection seeds while only bare `∃r.⊤ ⊑ C` is rewritten to a range.
         // Path certification must decline when a generated chain head is read by a nested
         // negative `∃r.⊤` (here `A ⊓ ∃r.⊤ ⊑ Hit`) and fall through to derive `Hit(a)`.
         let body = r#"

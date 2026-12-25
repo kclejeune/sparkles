@@ -11,7 +11,9 @@
 #    universities under WORKDIR/data, with no engine and no materialization. Sparkles loads
 #    it into WORKDIR/base.db, and the default graph of that database, WORKDIR/base.nt, is
 #    the input of every run, so both engines read the same terms. Both profiles share the
-#    data, and each writes the rest under WORKDIR/PROFILE.
+#    data, and each writes the rest under WORKDIR/PROFILE. WORKDIR/data-params.json records
+#    the suite and SCALE of the data, and a run with others stops. A run locks WORKDIR
+#    until it ends, and a second run in it stops.
 # 2. Correctness. compare.sh compares the closures triple for triple (the aligned and, for
 #    owl-rl, the core comparison of compare.sh). A difference stops the run.
 # 3. Full materialization. Each of RUNS rounds times Nemo's run of the aligned program on
@@ -61,7 +63,7 @@ INCREMENTAL=${INCREMENTAL:-1}
 INFERRED=urn:x-sparkles:inferred
 
 [ $# -eq 3 ] || {
-  sed -n '2,48p' "$0" >&2
+  sed -n '2,50p' "$0" >&2
   exit 2
 }
 case $PROFILE in owl-rl | rdfs) ;; *)
@@ -211,10 +213,22 @@ cd "$WORK"
 LAST_STATUS=ok
 
 # ------------------------------------------------------------------------------- data
-if [ ! -f data/base.nt ]; then
+exec 9> .data-params.lock
+"$PYTHON" -I "$ROOT/scripts/data_params.py" lock 9 || die "cannot lock $WORK"
+DATA_PARAMS=("suite=$suite" "scale=$scale")
+if [ -f data-params.json ]; then
+  "$PYTHON" -I "$ROOT/scripts/data_params.py" check data-params.json "${DATA_PARAMS[@]}" ||
+    die "$WORK holds other data than $suite($scale); use another workdir"
+fi
+# Data without a record goes through the suite's script again, which reuses its data only
+# when its own gen/params agrees. The copy loaded from unrecorded data is made again.
+if [ ! -f data-params.json ] || [ ! -f data/base.nt ]; then
   log "generating $suite($scale)"
+  [ -f data/gen/params ] || rm -f data/base.nt
   SPARKLES="$SPARKLES" ENGINES="" INFER_PROFILES=" " "$ROOT/scripts/bench-$suite.sh" "$scale" "$WORK/data" > logs/generate.log 2>&1 ||
     die "generating the data failed, see logs/generate.log"
+  rm -rf base.nt base.db
+  "$PYTHON" -I "$ROOT/scripts/data_params.py" write data-params.json "${DATA_PARAMS[@]}"
 fi
 if [ ! -f base.nt ]; then
   rm -rf base.db
