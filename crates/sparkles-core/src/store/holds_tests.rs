@@ -785,13 +785,24 @@ fn unreadable_metadata_never_makes_a_pinned_generation_safe_to_remove() {
         // a file that does not parse, one whose read fails and one that is gone
         std::fs::write(&path, b"{").unwrap();
         let unparsed = report();
+        // a valid file that names another dataset
+        let mut other: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        let key = if file == "dataset.json" {
+            "id"
+        } else {
+            "datasetId"
+        };
+        assert!(other[key].is_string(), "{file}: {other}");
+        other[key] = serde_json::json!(id(99).to_string());
+        std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+        let foreign = report();
         std::fs::remove_file(&path).unwrap();
         let missing = report();
         std::fs::create_dir(&path).unwrap();
         let failed = report();
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, good).unwrap();
-        for text in [unparsed, missing, failed] {
+        for text in [unparsed, foreign, missing, failed] {
             assert!(
                 text.contains("an old generation that a snapshot"),
                 "{file}: {text}"

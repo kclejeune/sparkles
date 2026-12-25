@@ -2268,7 +2268,8 @@ pub(crate) fn scan_generations(
 }
 
 /// [`scan_generations`], failing on a generation numbered from 1 to `known` whose
-/// `commit.json` is missing or cannot be read, since what it holds is then unknown.
+/// `commit.json` is missing, cannot be read or names another dataset, since what it holds
+/// is then unknown.
 fn scan_generations_to(
     root: &Path,
     dataset_id: uuid::Uuid,
@@ -2288,6 +2289,11 @@ fn scan_generations_to(
         let required = (1..=known).contains(&no);
         match commit::read_gen_commit(&e.path()) {
             Ok(Some((id, c, _))) if id == dataset_id => out.push((no, name, c)),
+            Ok(Some((id, _, _))) if required => {
+                return Err(Error::Corrupt(format!(
+                    "{name}/commit.json belongs to dataset {id}, not {dataset_id}"
+                )));
+            }
             Ok(None) if required => {
                 return Err(Error::Corrupt(format!("{name}/commit.json is missing")));
             }
