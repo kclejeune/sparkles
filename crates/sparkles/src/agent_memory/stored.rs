@@ -90,6 +90,27 @@ impl StoredTerms {
     }
 }
 
+/// Add statement `line` to the lines of graph `g` in `body`, which
+/// [`StoredTerms::delete`] or [`StoredTerms::insert`] turns into an operation, and
+/// account for it in `kept` first. The line counts three times, for `body`, the operation
+/// and the final text, and so does the name of a graph that `body` does not have yet.
+pub fn keep_line(
+    kept: &mut Kept,
+    body: &mut BTreeMap<String, String>,
+    g: &NamedNode,
+    line: &str,
+) -> Result<(), Error> {
+    if !body.contains_key(g.as_str()) {
+        let wrapper = graph_block(g, "").len();
+        kept.keep_text(wrapper.saturating_mul(3))?;
+    }
+    kept.keep_text(line.len().saturating_add(1).saturating_mul(3))?;
+    let lines = body.entry(g.as_str().to_string()).or_default();
+    lines.push_str(line);
+    lines.push('\n');
+    Ok(())
+}
+
 /// Whether every blank node in `t` is a stored node, so that a binding can name it. A
 /// node a query minted names nothing in the store.
 fn stored(t: &Term) -> bool {

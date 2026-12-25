@@ -15,7 +15,7 @@ use super::reader::{
 };
 use super::render::{self, Prefixes, Terms};
 use super::span::{Renditions, SpanCheck, check_span};
-use super::stored::StoredTerms;
+use super::stored::{StoredTerms, keep_line};
 use super::write_helpers::{
     check_if_head, dry_run_options, elapsed_ms, number, preview_json, restricted_validation_failed,
     validate_dry_run_changes, validation_json,
@@ -2122,8 +2122,7 @@ struct UpdateMetadata<'a> {
 }
 
 /// The update text of `plan`, which needs the bindings that `stored` collects. Each
-/// statement counts against the memory limit three times, for the lines of its graph,
-/// the operation around them and the final text.
+/// statement counts against the memory limit (see [`keep_line`]).
 fn build_update(
     plan: &Plan,
     asserted: &HashSet<usize>,
@@ -2145,11 +2144,7 @@ fn build_update(
     let act = &plan.activity;
     let mut ins: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |kept: &mut Kept, g: &NamedNode, line: String| -> Result<(), Error> {
-        kept.keep_text(line.len().saturating_mul(3))?;
-        let e = ins.entry(g.as_str().to_string()).or_default();
-        e.push_str(&line);
-        e.push('\n');
-        Ok(())
+        keep_line(kept, &mut ins, g, &line)
     };
     let g = &plan.graph;
     let mut reifiers: Vec<NamedNode> = Vec::with_capacity(plan.facts.len());
@@ -2230,11 +2225,7 @@ fn build_update(
         .chain(plan.retracted.iter().map(|(q, rs)| (q, rs, None)));
     for (q, rs, by) in gone {
         let triple = stored.statement(&q.s, &q.p, &q.o);
-        kept.keep_text(triple.len().saturating_mul(3))?;
-        let _ = writeln!(
-            del.entry(q.g.as_str().to_string()).or_default(),
-            "{triple} ."
-        );
+        keep_line(kept, &mut del, &q.g, &format!("{triple} ."))?;
         let mut olds: Vec<NamedNode> = rs.clone();
         if olds.is_empty() {
             let rf = minter.mint("invalidated", &n.to_string());

@@ -422,3 +422,33 @@ fn a_read_stops_when_the_call_is_cancelled() {
     assert_eq!(seen, 1);
     assert!(matches!(kept.keep(1), Err(Error::Cancelled)));
 }
+
+#[test]
+fn an_update_accounts_for_the_names_of_its_graphs() {
+    use crate::error::{BudgetKind, Error};
+    let (_dir, ds) = dataset("GRAPH <urn:g> { <urn:e> <urn:p> <urn:o> }");
+    let r = reader_with(
+        &ds,
+        crate::sparql::QueryOptions {
+            max_memory_bytes: Some(10_000),
+            ..Default::default()
+        },
+    );
+    let long = reader::iri(&format!("urn:{}", "g".repeat(4000)));
+    let mut kept = r.kept();
+    let mut body = std::collections::BTreeMap::new();
+    // the name stands in the lines, the operation and the final text
+    let e = stored::keep_line(&mut kept, &mut body, &long, "<urn:e> <urn:p> <urn:o> .");
+    assert!(
+        matches!(&e, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+        "{e:?}"
+    );
+    assert!(body.is_empty());
+    // a graph counts once, however many lines it has
+    let g = reader::iri(&format!("urn:{}", "g".repeat(2000)));
+    for i in 0..10 {
+        let line = format!("<urn:e> <urn:p> {i} .");
+        stored::keep_line(&mut kept, &mut body, &g, &line).unwrap();
+    }
+    assert_eq!(body[g.as_str()].lines().count(), 10);
+}
