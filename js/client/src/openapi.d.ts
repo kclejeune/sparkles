@@ -4501,7 +4501,7 @@ export interface paths {
         put?: never;
         /**
          * Watch an entity
-         * @description Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
+         * @description Watches an entity, its asserted subtree or its inferred one, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The `inferred` scope is refused with `409` and `watch-unsupported-scope` unless the caller reads the whole dataset. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.
          */
         post: operations["createWatch"];
         delete?: never;
@@ -17031,12 +17031,12 @@ export interface components {
             /** @description Older matches were dropped, since a watch keeps 200. */
             overflow: boolean;
             /** @enum {string} */
-            scope: "entity" | "subtree";
+            scope: "entity" | "subtree" | "inferred";
             /** @description The last commit marked as read. */
             seen: number;
             /** @description The head when the watch was made. Only later commits match. */
             since: number;
-            /** @description The graph's hierarchy is too large to follow, so the subtree matches only the entity. */
+            /** @description The graph's hierarchy is too large to follow, so its edges are left out and a subtree matches only the entity. */
             truncated: boolean;
             /** @description The matched commits after `seen`. */
             unread: number;
@@ -17046,7 +17046,7 @@ export interface components {
             /** @description The branch, `main` when absent. */
             branch?: string;
             dataset: string;
-            /** @description For a subtree, the most levels below the entity that count. */
+            /** @description For the `subtree` and `inferred` scopes, the most levels below the entity that count. */
             depth?: number;
             /** @description An absolute IRI. */
             entity: string;
@@ -17055,10 +17055,10 @@ export interface components {
             /** @description Also mail the matches of the caller's own commits. A new watch does not when it is absent, and a watch that exists keeps what it has. */
             mailOwn?: boolean;
             /**
-             * @description `entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. The default is `entity`.
+             * @description `entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. `inferred` adds what the kept classification of the graph places below it. The default is `entity`.
              * @enum {string}
              */
-            scope?: "entity" | "subtree";
+            scope?: "entity" | "subtree" | "inferred";
         };
         /** @description The caller's watches on graphs it can read now. */
         WatchList: {
@@ -17083,6 +17083,8 @@ export interface components {
             count: number;
             /** @description `false` when the commit's changes were not listed, such as a bulk load, so it may or may not change the entity. */
             exact: boolean;
+            /** @description Some of the members are below the entity in the kept classification alone. */
+            inferred?: boolean;
             /** @description The watched IRIs the commit's changes named, at most 20 in IRI order. */
             members?: string[];
             /** @description The caller made the commit. */

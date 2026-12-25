@@ -327,6 +327,9 @@ fn commit_json(m: &Match, store: Option<&sparkles::store::Store>) -> Value {
     if m.partial {
         c["partial"] = json!(true);
     }
+    if m.inferred {
+        c["inferred"] = json!(true);
+    }
     if let Some(msg) = store
         .and_then(|s| s.commit_record(m.commit))
         .and_then(|r| r.message)

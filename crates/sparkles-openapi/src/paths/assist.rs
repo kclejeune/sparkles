@@ -840,7 +840,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[403, 503]);
 
         POST "/$/watches" => "createWatch", "Watch an entity"
-            .doc("Watches an entity, or its asserted subtree, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.")
+            .doc("Watches an entity, its asserted subtree or its inferred one, in one graph of a branch. It needs read access to the graph through the history endpoint, and matches only the changes that the caller's triple protections show. It is refused with `409` and `watch-unsupported-protections` while what the caller reads in the dataset depends on its data, as with a protection of classes or patterns. The `inferred` scope is refused with `409` and `watch-unsupported-scope` unless the caller reads the whole dataset. The same watch made again is answered with `200`, and takes `mailOwn` when the request names it. An owner has at most 200 watches and the server at most 20,000, beyond which the answer is `409` with `watch-limit`.")
             .json_req("WatchCreate")
             .created("The new watch.", "Watch")
             .ok("The same watch already existed.", "Watch")

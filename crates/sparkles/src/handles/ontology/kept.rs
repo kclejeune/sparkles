@@ -286,7 +286,9 @@ pub(super) fn cache_parent(
 }
 
 pub(super) mod entailments;
+mod hierarchy;
 pub(super) mod persist;
+pub use hierarchy::{HierarchyGroup, KeptHierarchy};
 pub(super) use persist::{LoadOutcome, SlotKey, SnapshotPin};
 
 /// Acquire independent dataset cache credit before returning the caller's credit.

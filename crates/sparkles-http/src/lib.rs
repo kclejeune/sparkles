@@ -275,6 +275,9 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
 pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildInfo) -> Router {
     #[cfg(feature = "ontology")]
     ontology::warm_search(&state);
+    // a router made again for the same state tells the same
+    #[cfg(feature = "ontology")]
+    let _ = state.watches.import_targets.set(ontology::import_targets);
     sparkles_runtime::obs::register_algo_view_metrics(algo_view_metrics);
     let mcp_mounted = extra.mcp_mounted;
     #[cfg_attr(not(feature = "fmt"), allow(unused_mut))]

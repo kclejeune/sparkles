@@ -1,7 +1,8 @@
 //! Watches on entities (spec U12, roadmap item 619).
 //!
 //! A watch belongs to one identity and names an entity IRI in one graph of one branch
-//! of a dataset, alone (`entity`) or with its asserted subtree (`subtree`). The
+//! of a dataset, alone (`entity`), with its asserted subtree (`subtree`), or with that
+//! subtree and what the kept classification places below the entity (`inferred`). The
 //! follower of [`follow`] reads each branch's commits in order and records, for each
 //! watch, the commits whose net changes name the entity or a member of its subtree as
 //! subject, predicate or object in the watched graph. The owner reads the matches in
@@ -65,6 +66,8 @@ pub enum Scope {
     Entity,
     /// the entity and its asserted subtree
     Subtree,
+    /// the entity, its asserted subtree and what the kept classification places below it
+    Inferred,
 }
 
 /// Whom a watch belongs to: the identity that owns the caller's credentials.
@@ -239,6 +242,10 @@ pub struct Match {
     /// made by the watch's owner
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// some of the members are below the entity in the kept classification alone, so the
+    /// match is shown only to a reader of the whole dataset
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred: bool,
     /// what the owner's triple protections hid in the graph when the match was made, as
     /// [`http::Sight::view`] names it; `None` when they hid nothing there
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +330,11 @@ pub struct Vouch {
     pub pending: bool,
 }
 
+/// Tells the import targets of a dataset (see [`Watches::import_targets`]).
+#[cfg(feature = "ontology")]
+pub type ImportTargetsOf =
+    fn(&AppState, &Arc<crate::state::Dataset>) -> sparkles::handles::ontology::ImportTargets;
+
 /// The watches of the server (`AppState::watches`).
 #[derive(Default)]
 pub struct Watches {
@@ -333,6 +345,10 @@ pub struct Watches {
     vouched: Mutex<std::collections::HashMap<String, Vouch>>,
     /// the matches that wait to be mailed to their owners
     pub batches: deliver::Batches,
+    /// where the imports of an ontology of a dataset resolve, which the ontology routes
+    /// tell and which names a classification kept on disk
+    #[cfg(feature = "ontology")]
+    pub import_targets: std::sync::OnceLock<ImportTargetsOf>,
     /// runs in `create` after the owner's vouched word is read (tests)
     #[cfg(any(test, feature = "failpoints"))]
     #[allow(clippy::type_complexity)]
@@ -958,8 +974,42 @@ mod tests {
         };
         assert_eq!(with("mailOwn", true.into()), 3);
         assert_eq!(with("mailOwn", false.into()), 2);
+        assert_eq!(with("scope", "inferred".into()), 3);
         let hid = serde_json::json!([{ "commit": 1 }, { "commit": 2, "view": "ab" }]);
         assert_eq!(with("matches", hid), 3);
         assert_eq!(with("matches", serde_json::json!([{ "commit": 1 }])), 2);
+    }
+
+    /// A match is shown to a reader that hides no more than was hidden when it was made.
+    #[test]
+    fn a_reader_is_shown_what_it_could_have_matched() {
+        let made = |view: Option<&str>, inferred: bool| Match {
+            commit: 1,
+            time: String::new(),
+            author: None,
+            members: Vec::new(),
+            count: 1,
+            summary: false,
+            partial: false,
+            exact: true,
+            own: false,
+            inferred,
+            view: view.map(str::to_string),
+        };
+        let reader = |view: Option<&str>, everything: bool| http::Sight {
+            rules: None,
+            view: view.map(str::to_string),
+            everything,
+        };
+        let all = [
+            made(None, false),
+            made(None, true),
+            made(Some("a"), false),
+            made(Some("b"), false),
+        ];
+        let shown = |r: http::Sight| all.iter().map(|m| r.shows(m)).collect::<Vec<_>>();
+        assert_eq!(shown(reader(None, true)), [true; 4]);
+        assert_eq!(shown(reader(None, false)), [true, false, true, true]);
+        assert_eq!(shown(reader(Some("a"), false)), [false, false, true, false]);
     }
 }

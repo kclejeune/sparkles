@@ -644,6 +644,87 @@ async fn a_protected_owner_matches_only_the_changes_it_sees() {
     assert!(saved.contains("\"format\": 3"), "{saved}");
 }
 
+/// Dog is below Pet only through the definition of Pet, which a reasoner reads.
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn an_inferred_watch_follows_the_kept_classification() {
+    let mut s = server();
+    let body =
+        |scope: &str| json!({"dataset": "ds", "graph": G, "entity": "urn:Pet", "scope": scope});
+    s.update(
+        "alice",
+        "main",
+        &format!(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#> PREFIX rdfs: <{RDFS}>
+             INSERT DATA {{ GRAPH <{G}> {{
+               <urn:Pet> a owl:Class ; owl:equivalentClass
+                 [ a owl:Restriction ; owl:onProperty <urn:hasOwner> ; owl:someValuesFrom <urn:Person> ] .
+               <urn:hasOwner> a owl:ObjectProperty . <urn:Person> a owl:Class .
+               <urn:Dog> a owl:Class ; rdfs:subClassOf
+                 [ a owl:Restriction ; owl:onProperty <urn:hasOwner> ; owl:someValuesFrom <urn:Person> ] .
+               <urn:Puppy> a owl:Class ; rdfs:subClassOf <urn:Dog> .
+               <urn:Rock> a owl:Class .
+             }} }}"
+        ),
+    )
+    .await;
+    let inferred = s.watch("bob", body("inferred")).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let subtree = s.watch("bob", body("subtree")).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut near = body("inferred");
+    near["depth"] = json!(1);
+    let near = s.watch("bob", near).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // nothing is classified yet, so the asserted hierarchy alone is followed
+    s.update("alice", "main", &label("urn:Dog", "Dog")).await;
+    assert!(s.matched("bob", &inferred).await.is_empty());
+    let (st, v) = s
+        .call(
+            "POST",
+            &format!("/$/ontology/ds/classify?graph={G}"),
+            "alice",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    s.update("alice", "main", &label("urn:Dog", "Hound")).await;
+    let dog = s.head();
+    // the asserted edge under Dog continues the inferred one above it
+    s.update("alice", "main", &label("urn:Puppy", "Puppy"))
+        .await;
+    let puppy = s.head();
+    s.update("alice", "main", &label("urn:Rock", "Rock")).await;
+    let m = s.matched("bob", &inferred).await;
+    assert_eq!(commits(&m), vec![dog, puppy]);
+    assert_eq!(m[0]["members"], json!(["urn:Dog"]));
+    assert_eq!(m[0]["inferred"], true);
+    assert_eq!(commits(&s.matched("bob", &near).await), vec![dog]);
+    assert!(s.matched("bob", &subtree).await.is_empty());
+    // a class placed below the entity by assertion as well is no inference
+    s.update("alice", "main", &sub("urn:Cat", "urn:Pet")).await;
+    let m = s.matched("bob", &inferred).await;
+    assert_eq!(m.len(), 3);
+    assert!(m[2].get("inferred").is_none(), "{}", m[2]);
+    // the classification reads the whole dataset, which erin does not
+    let (st, v) = s
+        .call(
+            "POST",
+            "/$/watches",
+            "erin",
+            json!({"dataset": "ds", "graph": "urn:g:open", "entity": "urn:a", "scope": "inferred"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["code"], "watch-unsupported-scope", "{v}");
+}
+
 #[tokio::test]
 async fn a_match_made_with_more_shown_is_withheld() {
     let mut s = server();
@@ -674,6 +755,7 @@ async fn a_match_made_with_more_shown_is_withheld() {
                 partial: false,
                 exact: true,
                 own: false,
+                inferred: false,
                 view: view.map(str::to_string),
             },
         )

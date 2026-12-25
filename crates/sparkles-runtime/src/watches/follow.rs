@@ -20,12 +20,20 @@
 //! the hidden hierarchy triples out of the view, so a watch matches only what its owner
 //! could read in the change feed. An owner whose protections depend on the data has no
 //! view, as it has no change feed, and its watches match nothing.
+//!
+//! A watch with the scope `inferred` also climbs the classification kept of its graph
+//! when the page is read, joined with the asserted hierarchy, so that a class a reasoner
+//! placed below the entity matches. That classification may be of an earlier or later
+//! commit than those matched, and a commit is not matched again when a newer one is
+//! kept. Only an owner who reads the whole dataset sees it.
 
 use super::http::{Sight, graph_term};
 use super::{MATCH_MEMBERS, MAX_GRAPH_EDGES, Match, Owner, Scope, Watch, now_text};
 use crate::auth::Kind;
 use crate::notify::config::WatchSettings;
 use crate::state::{AppState, Dataset};
+#[cfg(feature = "ontology")]
+use sparkles::handles::ontology::kept::{HierarchyGroup, KeptHierarchy};
 use sparkles::history::{At, HistoryOptions};
 use sparkles::id::Id;
 use sparkles::index::Perm;
@@ -132,7 +140,7 @@ impl Followers {
                 f.sync(ws, version, cursor);
             }
             let before = f.cursor;
-            let out = f.run(st, &ds.store, &main, &name, &bounds);
+            let out = f.run(st, &ds, &main, &name, &bounds);
             let known: BTreeSet<String> = f.watches.iter().map(|w| w.id.clone()).collect();
             let saved = st.watches.record(
                 st,
@@ -340,8 +348,10 @@ struct View {
     hidden: u8,
     /// entity name → the watches whose entity it is
     entities: HashMap<u32, Vec<usize>>,
-    /// the watches with a subtree
+    /// the watches with a subtree, asserted or inferred
     subtrees: Vec<usize>,
+    /// those with an inferred one whose owners may read the kept classification
+    inferred: Vec<usize>,
 }
 
 impl View {
@@ -366,6 +376,8 @@ struct Views {
     by_graph: HashMap<Option<String>, Vec<usize>>,
     /// each watch's view, `None` for an owner who can no longer follow the graph
     of: Vec<Option<usize>>,
+    /// the hierarchy of the classification kept of a graph with an inferred subtree
+    kept: HashMap<Option<String>, KeptHierarchy>,
 }
 
 /// The dataset and branch a follower reads, to authorize the owners on.
@@ -373,10 +385,24 @@ struct On<'a> {
     st: &'a AppState,
     main: &'a Dataset,
     branch: &'a str,
+    /// the branch's own dataset object
+    #[cfg_attr(not(feature = "ontology"), allow(dead_code))]
+    ds: &'a Arc<Dataset>,
 }
 
-/// watch → the names that matched it, and whether a walk stopped at a bound
-type Hits = HashMap<usize, (BTreeSet<u32>, bool)>;
+/// How a commit matched one watch.
+#[derive(Default)]
+struct Hit {
+    /// the names that are the entity or below it in the asserted hierarchy
+    names: BTreeSet<u32>,
+    /// the names that are below it with the kept classification
+    placed: BTreeSet<u32>,
+    /// a walk stopped at a bound
+    partial: bool,
+}
+
+/// watch → how it matched
+type Hits = HashMap<usize, Hit>;
 
 pub struct Follower {
     cursor: u64,
@@ -451,7 +477,7 @@ impl Follower {
         let wanted: BTreeSet<Option<String>> = self
             .watches
             .iter()
-            .filter(|w| w.scope == Scope::Subtree)
+            .filter(|w| w.scope != Scope::Entity)
             .map(|w| w.graph.clone())
             .collect();
         self.graphs.retain(|g, _| wanted.contains(g));
@@ -603,6 +629,7 @@ impl Follower {
             list: Vec::new(),
             by_graph: HashMap::new(),
             of: Vec::with_capacity(self.watches.len()),
+            kept: HashMap::new(),
         };
         // decided once per owner and graph
         let mut known: HashMap<(String, Option<&str>), Option<usize>> = HashMap::new();
@@ -611,10 +638,10 @@ impl Follower {
             let v = *known.entry((w.owner.key(), graph)).or_insert_with(|| {
                 let sight = owner_sight(on.st, &w.owner, on.main, on.branch, graph)?;
                 let same = views.by_graph.entry(w.graph.clone()).or_default();
-                if let Some(&v) = same
-                    .iter()
-                    .find(|&&v| views.list[v].sight.view == sight.view)
-                {
+                if let Some(&v) = same.iter().find(|&&v| {
+                    let s = &views.list[v].sight;
+                    s.view == sight.view && s.everything == sight.everything
+                }) {
                     return Some(v);
                 }
                 let term = graph_term(graph);
@@ -633,17 +660,26 @@ impl Follower {
                     hidden,
                     entities: HashMap::new(),
                     subtrees: Vec::new(),
+                    inferred: Vec::new(),
                 });
                 Some(views.list.len() - 1)
             });
             if let Some(v) = v {
                 let view = &mut views.list[v];
                 view.entities.entry(w.entity).or_default().push(i);
-                if w.scope == Scope::Subtree {
+                if w.scope != Scope::Entity {
                     view.subtrees.push(i);
+                }
+                if w.scope == Scope::Inferred && view.sight.everything {
+                    view.inferred.push(i);
                 }
             }
             views.of.push(v);
+        }
+        for view in views.list.iter().filter(|v| !v.inferred.is_empty()) {
+            if let Some(k) = kept_hierarchy(on, view.graph.as_deref()) {
+                views.kept.insert(view.graph.clone(), k);
+            }
         }
         views
     }
@@ -652,12 +688,18 @@ impl Follower {
     fn run(
         &mut self,
         st: &AppState,
-        store: &Store,
+        ds: &Arc<Dataset>,
         main: &Dataset,
         branch: &str,
         bounds: &WatchSettings,
     ) -> Out {
-        let on = On { st, main, branch };
+        let store: &Store = &ds.store;
+        let on = On {
+            st,
+            main,
+            branch,
+            ds,
+        };
         let dataset = main.name.as_str();
         let fresh = self
             .sub
@@ -738,7 +780,7 @@ impl Follower {
         }
         for w in &self.watches {
             let over =
-                w.scope == Scope::Subtree && self.graphs.get(&w.graph).is_some_and(|h| h.over);
+                w.scope != Scope::Entity && self.graphs.get(&w.graph).is_some_and(|h| h.over);
             out.truncated.insert(w.id.clone(), over);
         }
         out.cursor = self.cursor;
@@ -762,6 +804,7 @@ impl Follower {
                     summary: false,
                     partial: false,
                     exact: false,
+                    inferred: false,
                     view: views.list[v].sight.view.clone(),
                 },
             ));
@@ -815,14 +858,28 @@ impl Follower {
         // the names that the changes each view shows mention
         let mut named: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); views.list.len()];
         let mut hides: HashMap<(usize, Id), bool> = HashMap::new();
+        // (graph, term) looked up in the classification kept of the graph
+        let mut looked: HashSet<(Id, Id)> = HashSet::new();
         for (q, _) in &changes {
-            let Some(vs) = views.by_graph.get(&self.binding.graphs[&q[3]]) else {
+            let g = &self.binding.graphs[&q[3]];
+            let Some(vs) = views.by_graph.get(g) else {
                 continue;
             };
+            let kept = views.kept.get(g);
             let mut ns: [Option<u32>; 3] = [None; 3];
             for (n, &t) in ns.iter_mut().zip(&q[..3]) {
-                if snap.term_kind(t) == TermKind::Iri {
-                    *n = self.name_of(snap, t);
+                if snap.term_kind(t) != TermKind::Iri {
+                    continue;
+                }
+                *n = self.name_of(snap, t);
+                // a class can be in the classification and in no asserted edge
+                if let Some(k) = kept
+                    && n.is_none()
+                    && looked.insert((q[3], t))
+                    && let Some(oxrdf::Term::NamedNode(iri)) = snap.term(t)
+                    && k.groups(iri.as_str()).next().is_some()
+                {
+                    *n = self.intern_id(snap, t);
                 }
             }
             for &v in vs {
@@ -855,9 +912,13 @@ impl Follower {
         let exact = true;
         let mut hits: Vec<_> = hits.into_iter().collect();
         hits.sort_by_key(|(i, _)| *i);
-        for (i, (ns, partial)) in hits {
+        for (i, hit) in hits {
             let w = &self.watches[i];
             let Some(v) = views.of[i] else { continue };
+            let inferred = !hit.placed.is_subset(&hit.names);
+            let partial = hit.partial;
+            let mut ns = hit.names;
+            ns.extend(hit.placed);
             let count = ns.len();
             let summary = count > bounds.large_commit as usize;
             let mut members: Vec<String> = if summary {
@@ -879,6 +940,7 @@ impl Follower {
                     summary,
                     partial,
                     exact,
+                    inferred,
                     view: views.list[v].sight.view.clone(),
                 },
             ));
@@ -901,20 +963,40 @@ impl Follower {
                 // distance 0: the entity itself, for every scope
                 if let Some(ws) = entities.get(&n) {
                     for &i in ws {
-                        hits.entry(i).or_default().0.insert(n);
+                        hits.entry(i).or_default().names.insert(n);
                     }
                 }
-                let Some(h) = h else { continue };
                 if view.subtrees.is_empty() {
                     continue;
                 }
                 let max = bounds.max_ancestors as usize;
+                if let Some(k) = views.kept.get(&view.graph)
+                    && !view.inferred.is_empty()
+                {
+                    let stopped = climb(self.names.iri(n), &self.names, h, k, max, |anc, depth| {
+                        let ws = self.names.get(anc).and_then(|a| entities.get(&a));
+                        for &i in ws.into_iter().flatten() {
+                            let w = &self.watches[i];
+                            if w.scope == Scope::Inferred && w.depth.is_none_or(|d| depth <= d) {
+                                hits.entry(i).or_default().placed.insert(n);
+                            }
+                        }
+                    });
+                    if stopped {
+                        for i in &view.inferred {
+                            if let Some(e) = hits.get_mut(i) {
+                                e.partial = true;
+                            }
+                        }
+                    }
+                }
+                let Some(h) = h else { continue };
                 let stopped = walk(n, h, view.hidden, max, |anc, depth| {
                     if let Some(ws) = entities.get(&anc) {
                         for &i in ws {
                             let w = &self.watches[i];
-                            if w.scope == Scope::Subtree && w.depth.is_none_or(|d| depth <= d) {
-                                hits.entry(i).or_default().0.insert(n);
+                            if w.scope != Scope::Entity && w.depth.is_none_or(|d| depth <= d) {
+                                hits.entry(i).or_default().names.insert(n);
                             }
                         }
                     }
@@ -924,7 +1006,7 @@ impl Follower {
                     // have missed this IRI
                     for &i in &view.subtrees {
                         if let Some(e) = hits.get_mut(&i) {
-                            e.1 = true;
+                            e.partial = true;
                         }
                     }
                 }
@@ -967,6 +1049,116 @@ fn walk(start: u32, h: &Hierarchy, hidden: u8, max: usize, mut f: impl FnMut(u32
         }
     }
     false
+}
+
+/// Where a [`climb`] is.
+enum Step<'a> {
+    Iri(&'a str),
+    Group(HierarchyGroup),
+}
+
+/// Visit the ancestors of `start` in the asserted hierarchy `h` joined with the
+/// classification `kept`, nearest first, with the bounds of [`walk`]. An asserted edge
+/// and a direct edge between two groups of the classification are one level each, and
+/// the names of one group are at the same level.
+fn climb<'a>(
+    start: &'a str,
+    names: &'a Names,
+    h: Option<&'a Hierarchy>,
+    kept: &'a KeptHierarchy,
+    max: usize,
+    mut f: impl FnMut(&'a str, u32),
+) -> bool {
+    let mut iris: HashSet<&str> = HashSet::new();
+    let mut groups: HashSet<HierarchyGroup> = HashSet::new();
+    // steps that stay at a level go to the front and those that leave it to the back,
+    // so the queue is in the order of the levels
+    let mut queue: VecDeque<(Step, u32)> = VecDeque::new();
+    queue.push_back((Step::Iri(start), 0));
+    let (mut visited, mut examined) = (0usize, 0usize);
+    let max_edges = max.saturating_mul(8);
+    while let Some((at, d)) = queue.pop_front() {
+        match at {
+            Step::Iri(iri) => {
+                if !iris.insert(iri) {
+                    continue;
+                }
+                if iri != start {
+                    visited += 1;
+                    if visited > max {
+                        return true;
+                    }
+                    f(iri, d);
+                }
+                let above = h.and_then(|h| h.parents.get(&names.get(iri)?));
+                for &p in above.into_iter().flat_map(BTreeMap::keys) {
+                    examined += 1;
+                    queue.push_back((Step::Iri(names.iri(p)), d + 1));
+                }
+                for g in kept.groups(iri) {
+                    queue.push_front((Step::Group(g), d));
+                }
+            }
+            Step::Group(g) => {
+                if !groups.insert(g) {
+                    continue;
+                }
+                for p in kept.parents(g) {
+                    examined += 1;
+                    queue.push_back((Step::Group(p), d + 1));
+                }
+                for m in kept.members(g).take(max_edges.saturating_add(1)) {
+                    examined += 1;
+                    queue.push_front((Step::Iri(m), d));
+                }
+            }
+        }
+        if examined > max_edges {
+            return true;
+        }
+    }
+    false
+}
+
+/// The hierarchy of the classification kept of `graph`, if there is one.
+#[cfg(feature = "ontology")]
+fn kept_hierarchy(on: &On, graph: Option<&str>) -> Option<KeptHierarchy> {
+    let targets = match on.st.watches.import_targets.get() {
+        Some(f) => f(on.st, on.ds),
+        None => Default::default(),
+    };
+    let handle = on.ds.dataset.ontology();
+    handle.kept_hierarchy(graph, &targets, &Default::default())
+}
+
+#[cfg(not(feature = "ontology"))]
+fn kept_hierarchy(_: &On, _: Option<&str>) -> Option<KeptHierarchy> {
+    None
+}
+
+#[cfg(not(feature = "ontology"))]
+use no_ontology::{HierarchyGroup, KeptHierarchy};
+
+/// A build without the ontology routes keeps no classification.
+#[cfg(not(feature = "ontology"))]
+mod no_ontology {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum HierarchyGroup {}
+    pub enum KeptHierarchy {}
+
+    impl KeptHierarchy {
+        pub fn groups(&self, _: &str) -> std::iter::Empty<HierarchyGroup> {
+            match *self {}
+        }
+
+        pub fn members(&self, _: HierarchyGroup) -> std::iter::Empty<&str> {
+            match *self {}
+        }
+
+        pub fn parents(&self, _: HierarchyGroup) -> std::iter::Empty<HierarchyGroup> {
+            match *self {}
+        }
+    }
 }
 
 /// The hierarchy of graph `g` (the default graph for `None`) in `snap`.

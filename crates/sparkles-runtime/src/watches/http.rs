@@ -8,7 +8,7 @@
 //! graph than they hid when it was made ([`Sight::shows`]).
 
 use super::{Match, NewWatch, Owner, Refusal, Scope, Watch};
-use crate::auth::{Endpoint, Principal};
+use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiError, ApiResult, blocking, err_code};
 use crate::state::{AppState, Dataset};
 use axum::extract::{Path, Query, State};
@@ -24,7 +24,7 @@ type St = State<Arc<AppState>>;
 
 /// The most matches one answer lists.
 const MAX_LIMIT: usize = 200;
-/// The deepest depth limit a subtree watch takes.
+/// The deepest depth limit a watch with a subtree takes.
 const MAX_DEPTH: u32 = 1_000;
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -43,14 +43,25 @@ pub struct Sight {
     pub rules: Option<Arc<TripleRules>>,
     /// a digest of what `rules` hide in the graph, `None` exactly when `rules` is
     pub view: Option<String>,
+    /// the principal reads every quad of the dataset, in queries as in the history, as
+    /// a read of the kept classification needs
+    pub everything: bool,
 }
 
 impl Sight {
     /// Whether a reader with this sight may see `m`: it hides nothing of the graph, or
     /// just what was hidden when the match was made. A match made with more shown may
-    /// tell of a hidden change, so it is withheld.
+    /// tell of a hidden change, so it is withheld, and one that rests on the kept
+    /// classification is shown only to a reader of everything.
     pub fn shows(&self, m: &Match) -> bool {
-        self.view.is_none() || self.view == m.view
+        (self.view.is_none() || self.view == m.view) && (self.everything || !m.inferred)
+    }
+
+    fn of_everything(everything: bool) -> Sight {
+        Sight {
+            everything,
+            ..Default::default()
+        }
     }
 }
 
@@ -77,7 +88,7 @@ pub fn sight(
     graph: Option<&str>,
 ) -> Result<Sight, Blind> {
     if p.is_local() {
-        return Ok(Sight::default());
+        return Ok(Sight::of_everything(true));
     }
     let on = (branch != sparkles::branch::MAIN).then_some(branch);
     let p = p.clone().on_branch(on);
@@ -85,7 +96,10 @@ pub fn sight(
         return Err(Blind::Unreadable);
     }
     let Some(v) = p.view(&main.name, Endpoint::Diff) else {
-        return Ok(Sight::default());
+        return Ok(Sight::of_everything(
+            p.can_at(&main.name, Endpoint::Query, Level::Read)
+                && p.view(&main.name, Endpoint::Query).is_none(),
+        ));
     };
     let term = graph_term(graph);
     if !v.settled().readable(term.as_ref()) {
@@ -99,6 +113,7 @@ pub fn sight(
     Ok(Sight {
         rules: v.triples.clone().filter(|_| key.is_some()),
         view: key.map(|k| crate::resources::recipe::hash(k.as_bytes())),
+        everything: false,
     })
 }
 
@@ -238,10 +253,10 @@ async fn create(
         };
         let scope = b.scope.unwrap_or(Scope::Entity);
         if let Some(d) = b.depth
-            && (scope != Scope::Subtree || !(1..=MAX_DEPTH).contains(&d))
+            && (scope == Scope::Entity || !(1..=MAX_DEPTH).contains(&d))
         {
             return Err(bad(format!(
-                "depth: from 1 to {MAX_DEPTH}, and only for the subtree scope"
+                "depth: from 1 to {MAX_DEPTH}, and only for the subtree and inferred scopes"
             )));
         }
         let branch = b
@@ -282,6 +297,13 @@ async fn create(
                 "watches are not available while what you read in this dataset depends on its data, as with a protection of classes or patterns",
             ),
         })?;
+        if scope == Scope::Inferred && !sight.everything {
+            return Err(err_code(
+                StatusCode::CONFLICT,
+                "watch-unsupported-scope",
+                "the inferred scope follows the kept classification, which needs access to every graph of the dataset without triple protections",
+            ));
+        }
         let n = NewWatch {
             dataset: b.dataset,
             branch,

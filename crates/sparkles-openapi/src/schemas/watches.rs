@@ -9,8 +9,8 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         "branch": string() => "The branch, `main` when absent.",
         "graph": string() => "The graph's IRI. Absent, or `default`, names the default graph.",
         *"entity": iri(),
-        "scope": string_enum(&["entity", "subtree"]) => "`entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. The default is `entity`.",
-        "depth": int_range(1, 1000) => "For a subtree, the most levels below the entity that count.",
+        "scope": string_enum(&["entity", "subtree", "inferred"]) => "`entity` matches commits that name the entity, and `subtree` also those that name a class, property or concept below it in the asserted hierarchy. `inferred` adds what the kept classification of the graph places below it. The default is `entity`.",
+        "depth": int_range(1, 1000) => "For the `subtree` and `inferred` scopes, the most levels below the entity that count.",
         "mailOwn": boolean() => "Also mail the matches of the caller's own commits. A new watch does not when it is absent, and a watch that exists keeps what it has.",
     }};
     put_obj! { put, "Watch", "A watch of the caller's.", "watches" => {
@@ -19,7 +19,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"branch": string() => "The branch's current name. A renamed branch keeps its watches.",
         "graph": string() => "The graph's IRI, absent for the default graph.",
         *"entity": iri(),
-        *"scope": string_enum(&["entity", "subtree"]),
+        *"scope": string_enum(&["entity", "subtree", "inferred"]),
         "depth": int(),
         *"mailOwn": boolean() => "Matches of the caller's own commits are mailed too.",
         *"created": string(),
@@ -28,7 +28,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"unread": int() => "The matched commits after `seen`.",
         "latest": int() => "The newest matched commit.",
         *"overflow": boolean() => "Older matches were dropped, since a watch keeps 200.",
-        *"truncated": boolean() => "The graph's hierarchy is too large to follow, so the subtree matches only the entity.",
+        *"truncated": boolean() => "The graph's hierarchy is too large to follow, so its edges are left out and a subtree matches only the entity.",
     }};
     put_obj! { put, "WatchList", "The caller's watches on graphs it can read now.", "watches" => {
         *"watches": sref_array("Watch"),
@@ -49,6 +49,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         "partial": boolean() => "An ancestor walk stopped at the `maxAncestors` bound, so members may be missing.",
         *"exact": boolean() => "`false` when the commit's changes were not listed, such as a bulk load, so it may or may not change the entity.",
         "own": boolean() => "The caller made the commit.",
+        "inferred": boolean() => "Some of the members are below the entity in the kept classification alone.",
         *"unread": boolean(),
     }};
     put_obj! { put, "WatchMatches", "A page of a watch's matched commits, newest first.", "watches" => {
