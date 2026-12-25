@@ -22,7 +22,7 @@ Pick a focused path to try one part of Sparkles, or follow the [quick start](doc
 
 | Reader | First task | Next step |
 |---|---|---|
-| Ontology curators | Explore the [ontology workbench](docs/visualization/ontology-workbench.md) and [UI tour](docs/visualization/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/reasoning/README.md) and gate merges with [SHACL and ShEx](docs/reasoning/validation.md). |
+| Ontology curators | Tour the [ontology workbench](docs/visualization/ontology-workbench.md) and [UI tour](docs/visualization/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/reasoning/README.md) and gate merges with [SHACL and ShEx](docs/reasoning/validation.md). |
 | Application developers | Follow the [quick start](docs/GETTING-STARTED.md) or run the [local and HTTP quickstart](#getting-started) below, then check [installation options](docs/get-started/install.md). | Configure production servers in [Deploy](docs/deploy/README.md) or embed a library from [language bindings](docs/reference/bindings.md). |
 | AI developers | Connect cited memory and scoped MCP tools in [AI and agents](docs/ai/README.md) and read the [agent memory use case](docs/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
 
@@ -60,8 +60,9 @@ querying, reasoning, and authoring:
   SPARQL graph patterns, retrieval explanations, path and community algorithms, and OGC
   GeoSPARQL.
 - **Grounded AI and GraphRAG:** [MCP tools](docs/ai/README.md#mcp-server) honor dataset
-  grants, record cited provenance in agent memory, trace Ask answers and GraphRAG
-  community reports to commit-pinned sources, and mark stale claims.
+  grants and record cited provenance in agent memory. The workbench traces Ask answers
+  and GraphRAG community reports to their sources and commits, and marks stale answers
+  and reports.
 - **Interactive browser workbench:** [the web UI](docs/guides/workbench.md) combines a
   synchronized visual Pattern pane (covering optional, union, named-graph, and negation
   patterns), query plan overlays, ontology and SKOS editors, SHACL forms, and a
@@ -83,16 +84,17 @@ execution engine.
 
 ## Performance
 
-All published [benchmark reports](docs/BENCHMARKS.md) run on [Forge](docs/benchmarks/reference/README.md)
-(Intel Core i5-13500, 16 GiB RAM):
+The results below come from [Forge](docs/benchmarks/reference/README.md) (Intel Core
+i5-13500, 16 GiB RAM). The [benchmark reports](docs/BENCHMARKS.md) label runs on other
+hosts.
 
 | Workload | Sparkles | Peer comparison (geomean or wall speedup) |
 |---|---|---|
 | [SPARQL over HTTP (WatDiv)](docs/benchmarks/watdiv/RESULTS.md#watdiv) | **4.63 ms** warm geomean (20 templates, 10.97M triples) | **1.5×** faster than Fluree, **2.9×** vs Jena Fuseki, **3.5×** vs Oxigraph, **3.9×** vs QLever (all 5 agreed on all 88 instances). |
 | [Bulk load (DBpedia & 10M–24M)](docs/benchmarks/loading/RESULTS.md#bulk-loading) | **480 s** on [1.24B lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) (6,059 MiB RSS) | **3.5×** faster than QLever and **6.1×** vs Fluree on DBpedia (nearly half the RAM); **8–12×** faster than Jena `tdb2.tdbloader` on 10M–24M suites. |
-| [OWL 2 EL (GO, ChEBI, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI, **599 ms** `ore_ont_868` (8T) | **6.6–9.2×** faster than ELK and **10.6–20.4×** vs Konclude across the three ontologies, using a fraction of the peak RSS. |
-| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** total wall, 552/580 wins) vs Konclude at 4T on 580 common strict completions; **25.73×** geomean (458/458 wins) vs HermiT at 1T on 458 common strict completions. |
-| [OWL 2 RL materialization](docs/benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | **1.68 s** LUBM(10), **21.08 s** LUBM(100) (20T) | **14.5–23.6×** faster than Nemo total wall (**9.7×** vs Nemo reasoning on LUBM(100), 27% less RAM) with identical closures. |
+| [OWL 2 EL (GO, ChEBI, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI, **599 ms** `ore_ont_868` (8T, post-parse) | **6.6–9.2×** faster than ELK and **10.6–20.4×** vs Konclude across the three ontologies, using a fraction of the peak RSS. |
+| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** total wall, 552/580 wins) vs Konclude at 4T on 580 common strict completions; **25.73×** geomean (458/458 wins) vs HermiT (30 s limit) at 1T on 458 common strict completions. |
+| [OWL 2 RL materialization](docs/benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | **0.83 s** OWL2Bench(1), **1.68 s** LUBM(10), **21.08 s** LUBM(100) (20T) | **14.5–23.6×** faster than single-threaded Nemo total wall (**9.7×** vs Nemo reasoning on LUBM(100), 27% less RAM) with identical closures. |
 | [OWL 2 QL query rewriting](docs/benchmarks/owl-rl-ql.md#owl-2-ql-query-answering-against-ontop-550) | **1.25 s** LUBM (14/14), **1.67 s** NPD (26/31 exact) | **25.6×** geomean faster than Ontop on LUBM, **71.4×** on NPD exact matches, and **20.2–39.2×** on OWL2Bench-1/-5. |
 
 Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs);
