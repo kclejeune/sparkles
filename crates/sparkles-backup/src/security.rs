@@ -37,7 +37,7 @@ impl IdHasher {
         match self {
             Self::Plain(h) => h.finish(),
             #[cfg(feature = "encryption")]
-            Self::Sealed(h) => blob::hex((*h).sign().as_ref()),
+            Self::Sealed(h) => crate::crypto::objects::id_hex((*h).sign().as_ref()),
         }
     }
 }
@@ -63,15 +63,22 @@ impl Security {
         }
     }
     pub(crate) fn manifest_encryption(&self) -> Option<serde_json::Value> {
-        self.epoch()
-            .map(|epoch| serde_json::json!({"scheme":"sparkles-repo-v1","epoch":epoch}))
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.sealed {
+            let active = keys.active();
+            return Some(serde_json::json!({"scheme":active.scheme.name(),"epoch":active.epoch}));
+        }
+        None
     }
 
     pub fn id_hasher(&self) -> IdHasher {
         #[cfg(feature = "encryption")]
         if let Some(keys) = &self.sealed {
             return IdHasher::Sealed(Box::new(aws_lc_rs::hmac::Context::with_key(
-                &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, keys.active().id.as_ref()),
+                &aws_lc_rs::hmac::Key::new(
+                    keys.active().scheme.id_algorithm(),
+                    keys.active().id.as_ref(),
+                ),
             )));
         }
         IdHasher::Plain(blob::Hasher::new())
@@ -171,10 +178,16 @@ impl Security {
                     .and_then(|e| e.get("epoch"))
                     .and_then(|e| e.as_u64())
                     != Some(epoch as u64)
+                || manifest
+                    .encryption
+                    .as_ref()
+                    .and_then(|e| e.get("scheme"))
+                    .and_then(|e| e.as_str())
+                    != Some(key.scheme.name())
             {
                 return Err(crate::BackupError::invalid_backup(
                     "encryption",
-                    "manifest identity or epoch does not match envelope",
+                    "manifest identity, epoch or scheme does not match envelope",
                 ));
             }
             return Ok(manifest);

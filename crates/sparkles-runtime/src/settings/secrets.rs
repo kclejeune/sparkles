@@ -167,6 +167,7 @@ mod sealer {
                 key: key.clone(),
             }],
             single_key_ok: true,
+            ..Default::default()
         };
         settings
             .validate()

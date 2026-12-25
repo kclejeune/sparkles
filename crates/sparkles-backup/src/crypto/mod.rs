@@ -5,11 +5,18 @@ mod floor;
 mod manage;
 pub(crate) use crate::seal::{memory, primitive};
 pub(crate) mod objects;
+mod recipients;
 pub(crate) mod repository;
 pub(crate) mod slots;
 pub use crate::seal::{KeyMemory, SEALED_SECRET_PREFIX, SecretSealer};
+pub use recipients::{
+    GeneratedIdentity, MAX_RECIPIENT_KEY_BYTES, Recipient, RecipientSuite, RecoveryIdentity,
+    generate_identity,
+};
 pub(crate) use repository::{KeyState, Snapshot};
-pub use slots::{EncryptionOptions, KeySlotSummary, LocalKey, LocalKeySource, Passphrase};
+pub use slots::{
+    EncryptionOptions, KeyPolicy, KeySlotSummary, LocalKey, LocalKeySource, Passphrase,
+};
 
 /// Prepare this process to hold encrypted-repository keys.
 ///

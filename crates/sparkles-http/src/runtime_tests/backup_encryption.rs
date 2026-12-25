@@ -125,6 +125,7 @@ fn file_settings(path: &Path) -> RepositoryEncryption {
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     }
 }
 fn write_config(path: &Path, repo: &Path, encryption: Option<RepositoryEncryption>) {
@@ -218,7 +219,7 @@ async fn configured_encrypted_server_create_policy_branch_restore_verify_gc_and_
     let marker: Value =
         serde_json::from_slice(&std::fs::read(s.repo.join("sparkles-repo.json")).unwrap()).unwrap();
     assert_eq!(marker["format"], 1);
-    assert_eq!(marker["hash"], "hmac-sha256");
+    assert_eq!(marker["hash"], "hmac-sha384-256");
     assert!(marker["encryption"].is_object());
     let repo_id = s.b().open_repo("enc").await.unwrap().id();
     // A fresh server registry/runtime opens the same persisted encrypted repository.
@@ -354,6 +355,7 @@ async fn late_provider_open_cannot_initialize_cache_or_return_old_generation() {
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     };
     s.reload(Some(settings));
     let b = s.b();
@@ -411,6 +413,7 @@ async fn provider_cancellation_and_forbidden_server_key_locations_do_not_open_re
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     };
     s.reload(Some(settings));
     let b = s.b();
@@ -672,6 +675,7 @@ async fn provider_timeout_is_bounded_and_redacted_without_repository_initializat
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     };
     s.reload(Some(settings));
     let err = tokio::time::timeout(Duration::from_secs(5), s.b().open_repo("enc"))
@@ -706,6 +710,7 @@ fn counted_provider(s: &Fixture, count: &Path, release: &Path) -> RepositoryEncr
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     }
 }
 #[tokio::test]

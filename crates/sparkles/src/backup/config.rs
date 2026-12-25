@@ -135,10 +135,16 @@ pub struct RepoToml {
 }
 
 /// References to online repository key inputs; secrets are never inline.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryEncryption {
     pub keys: Vec<KeyInput>,
+    /// Public keys that initialization and master-key rotation also wrap to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<RecipientInput>,
+    /// The algorithms accepted for the repository and its key slots.
+    #[serde(default, skip_serializing_if = "EncryptionPolicy::is_standard")]
+    pub policy: EncryptionPolicy,
     #[serde(default, skip_serializing_if = "is_false")]
     pub single_key_ok: bool,
 }
@@ -148,6 +154,34 @@ pub struct RepositoryEncryption {
 pub struct KeyInput {
     pub label: String,
     pub key: KeySource,
+}
+
+/// The recipient file of an offline recovery identity. It holds no secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipientInput {
+    pub label: String,
+    pub path: String,
+}
+
+/// Which algorithms a repository handle accepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncryptionPolicy {
+    #[default]
+    #[serde(rename = "standard")]
+    Standard,
+    /// Refuse a recipient suite without a post-quantum part.
+    #[serde(rename = "post-quantum")]
+    PostQuantum,
+    /// Only the algorithms of CNSA 2.0. This limits algorithms and is not a compliance
+    /// claim.
+    #[serde(rename = "cnsa-2.0")]
+    Cnsa2,
+}
+impl EncryptionPolicy {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
 }
 
 /// Operator-controlled locations, not key material. Commands execute an argv directly.
@@ -167,6 +201,10 @@ pub enum KeySource {
     PassphraseFile {
         path: String,
     },
+    /// The private key of a recovery recipient, which opens a repository read-only.
+    IdentityFile {
+        path: String,
+    },
     Command {
         argv: Vec<String>,
         #[serde(default = "command_timeout")]
@@ -178,21 +216,70 @@ fn command_timeout() -> u64 {
 }
 
 impl RepositoryEncryption {
+    /// Whether these references open a repository through recovery identities, which is
+    /// read-only.
+    pub fn recovery_only(&self) -> bool {
+        self.keys
+            .iter()
+            .any(|input| matches!(input.key, KeySource::IdentityFile { .. }))
+    }
+    /// Check that the references can open a repository.
     pub fn validate(&self) -> Result<()> {
-        if self.keys.is_empty() || self.keys.len() > 8 {
+        self.validate_inputs()?;
+        if self.keys.is_empty() {
+            bail!("a recipient opens nothing; encryption also requires a key reference");
+        }
+        if self.recovery_only()
+            && (!self.recipients.is_empty()
+                || !self
+                    .keys
+                    .iter()
+                    .all(|input| matches!(input.key, KeySource::IdentityFile { .. })))
+        {
+            bail!("an identity file cannot be combined with other keys or recipients");
+        }
+        if self.policy == EncryptionPolicy::Cnsa2
+            && self
+                .keys
+                .iter()
+                .any(|input| matches!(input.key, KeySource::PassphraseFile { .. }))
+        {
+            bail!("the cnsa-2.0 key policy refuses a passphrase");
+        }
+        Ok(())
+    }
+    /// Check each reference by itself, as for the one input of a key addition.
+    pub fn validate_inputs(&self) -> Result<()> {
+        if !(1..=8).contains(&(self.keys.len() + self.recipients.len())) {
             bail!("encryption requires 1..8 key references");
         }
         let mut labels = std::collections::HashSet::new();
-        for input in &self.keys {
-            if input.label.is_empty()
-                || input.label.len() > 128
-                || input.label.chars().any(char::is_control)
-                || !labels.insert(&input.label)
+        for label in self
+            .keys
+            .iter()
+            .map(|input| &input.label)
+            .chain(self.recipients.iter().map(|input| &input.label))
+        {
+            if label.is_empty()
+                || label.len() > 128
+                || label.chars().any(char::is_control)
+                || !labels.insert(label)
             {
                 bail!("encryption key labels must be distinct printable names of 1..128 bytes");
             }
+        }
+        if self
+            .recipients
+            .iter()
+            .any(|input| !Path::new(&input.path).is_absolute())
+        {
+            bail!("encryption recipient file must be absolute");
+        }
+        for input in &self.keys {
             match &input.key {
-                KeySource::File { path } | KeySource::PassphraseFile { path }
+                KeySource::File { path }
+                | KeySource::PassphraseFile { path }
+                | KeySource::IdentityFile { path }
                     if !Path::new(path).is_absolute() =>
                 {
                     bail!("encryption key file must be absolute")
@@ -593,6 +680,41 @@ pub fn load(path: &Path) -> Result<ConfigFile> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recipients_policy_and_identities_roundtrip_and_reject_unusable_inputs() {
+        use super::{ConfigFile, EncryptionPolicy};
+        let text = |encryption: &str| {
+            format!(
+                "version = 1\n[repositories.enc]\ntype = \"fs\"\npath = \"/srv/backups\"\n\
+                 [repositories.enc.encryption]\n{encryption}\n"
+            )
+        };
+        let key = r#"{ label = "online", key = { source = "file", path = "/k" } }"#;
+        let phrase = r#"{ label = "phrase", key = { source = "passphrase-file", path = "/p" } }"#;
+        let identity = r#"{ label = "restore", key = { source = "identity-file", path = "/i" } }"#;
+        let recipient = r#"recipients = [{ label = "offline", path = "/r" }]"#;
+        let good = format!("policy = \"cnsa-2.0\"\nkeys = [{key}]\n{recipient}");
+        let file = ConfigFile::parse(&text(&good)).unwrap();
+        let settings = file.repositories["enc"].encryption.as_ref().unwrap();
+        assert_eq!(settings.policy, EncryptionPolicy::Cnsa2);
+        assert_eq!(settings.recipients[0].path, "/r");
+        assert!(!settings.recovery_only());
+        assert_eq!(ConfigFile::parse(&file.to_text().unwrap()).unwrap(), file);
+        let file = ConfigFile::parse(&text(&format!("keys = [{identity}]"))).unwrap();
+        let settings = file.repositories["enc"].encryption.as_ref().unwrap();
+        assert!(settings.recovery_only());
+        for bad in [
+            format!("keys = []\n{recipient}"),
+            format!("keys = [{identity}, {key}]"),
+            format!("keys = [{identity}]\n{recipient}"),
+            format!("policy = \"cnsa-2.0\"\nkeys = [{phrase}]"),
+            format!("policy = \"cnsa-1.0\"\nkeys = [{key}]"),
+            format!("keys = [{key}]\nrecipients = [{{ label = \"online\", path = \"/r\" }}]"),
+            format!("keys = [{key}]\nrecipients = [{{ label = \"offline\", path = \"r\" }}]"),
+        ] {
+            assert!(ConfigFile::parse(&text(&bad)).is_err(), "{bad}");
+        }
+    }
     #[test]
     fn encrypted_references_roundtrip_and_plaintext_projection_refuses_erasure() {
         let text = "version = 1\n[repositories.enc]\ntype = \"fs\"\npath = \"/srv/backups\"\n[repositories.enc.encryption]\nsingle_key_ok = true\nkeys = [{ label = \"online\", key = { source = \"env\", var = \"REPO_KEY\" } }]\n";

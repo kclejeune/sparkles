@@ -9,8 +9,83 @@ use zeroize::Zeroizing;
 pub const MAX_PIECE_BYTES: u64 = 64 << 20;
 pub const MAX_STORED_MANIFEST_BYTES: u64 = 24 << 20;
 
+/// The hash functions and object markings of a repository. A repository keeps the scheme
+/// it was created with, which its marker's descriptor names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    /// `sparkles-repo-v1`: HKDF-SHA256 and HMAC-SHA256. Still read and written for
+    /// repositories that already use it.
+    V1,
+    /// `sparkles-repo-v2`: HKDF-SHA384 and HMAC-SHA384.
+    V2,
+}
+impl Scheme {
+    /// The scheme of new repositories.
+    pub const CURRENT: Self = Self::V2;
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::V1, Self::V2]
+            .into_iter()
+            .find(|scheme| scheme.name() == name)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "sparkles-repo-v1",
+            Self::V2 => "sparkles-repo-v2",
+        }
+    }
+    pub fn kdf(self) -> &'static str {
+        match self {
+            Self::V1 => "hkdf-sha256",
+            Self::V2 => "hkdf-sha384",
+        }
+    }
+    /// The blob id function, which the marker's `hash` repeats. Scheme 2 keeps the first
+    /// 256 bits of the tag, so that ids stay 64 hexadecimal digits.
+    pub fn ids(self) -> &'static str {
+        match self {
+            Self::V1 => "hmac-sha256",
+            Self::V2 => "hmac-sha384-256",
+        }
+    }
+    /// The encryption byte of a blob header.
+    fn blob_byte(self) -> u8 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+    /// The `format` of a sealed manifest envelope.
+    fn envelope_format(self) -> u32 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+    pub fn derive(self, secret: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        match self {
+            Self::V1 => primitive::derive(secret, salt, info),
+            Self::V2 => primitive::derive384(secret, salt, info),
+        }
+    }
+    /// The length of a descriptor tag in hexadecimal digits.
+    pub fn mac_hex(self) -> usize {
+        match self {
+            Self::V1 => 2 * primitive::KEY_BYTES,
+            Self::V2 => 2 * primitive::SHA384_BYTES,
+        }
+    }
+    pub fn id_algorithm(self) -> aws_lc_rs::hmac::Algorithm {
+        match self {
+            Self::V1 => aws_lc_rs::hmac::HMAC_SHA256,
+            Self::V2 => aws_lc_rs::hmac::HMAC_SHA384,
+        }
+    }
+}
+
 /// One epoch's keys; deliberately no Serialize or key-bearing Debug.
 pub(crate) struct EpochKeys {
+    pub scheme: Scheme,
     pub repository: Uuid,
     pub epoch: u32,
     pub master: super::memory::LockedKey,
@@ -23,6 +98,7 @@ pub(crate) struct EpochKeys {
 impl std::fmt::Debug for EpochKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpochKeys")
+            .field("scheme", &self.scheme)
             .field("repository", &self.repository)
             .field("epoch", &self.epoch)
             .finish_non_exhaustive()
@@ -30,29 +106,41 @@ impl std::fmt::Debug for EpochKeys {
 }
 
 impl EpochKeys {
+    /// The keys of an epoch in a repository of the current scheme.
+    #[cfg(test)]
     pub fn new(repository: Uuid, epoch: u32, master: Zeroizing<[u8; 32]>) -> Result<Self> {
+        Self::with_scheme(Scheme::CURRENT, repository, epoch, master)
+    }
+
+    pub fn with_scheme(
+        scheme: Scheme,
+        repository: Uuid,
+        epoch: u32,
+        master: Zeroizing<[u8; 32]>,
+    ) -> Result<Self> {
         if repository.is_nil() || epoch == 0 {
             return Err(invalid("invalid repository identity or epoch"));
         }
         Ok(Self {
+            scheme,
             repository,
             epoch,
-            id: super::memory::LockedKey::new(primitive::derive(
+            id: super::memory::LockedKey::new(scheme.derive(
                 master.as_ref(),
                 &[],
                 b"sparkles/f07/repo/id",
             )?)?,
-            chunker: super::memory::LockedKey::new(primitive::derive(
+            chunker: super::memory::LockedKey::new(scheme.derive(
                 master.as_ref(),
                 &[],
                 b"sparkles/f07/repo/chunker",
             )?)?,
-            blob: super::memory::LockedKey::new(primitive::derive(
+            blob: super::memory::LockedKey::new(scheme.derive(
                 master.as_ref(),
                 &[],
                 b"sparkles/f07/repo/blob",
             )?)?,
-            manifest: super::memory::LockedKey::new(primitive::derive(
+            manifest: super::memory::LockedKey::new(scheme.derive(
                 master.as_ref(),
                 &[],
                 b"sparkles/f07/repo/manifest",
@@ -62,7 +150,8 @@ impl EpochKeys {
     }
 
     pub fn blob_id(&self, plain: &[u8]) -> String {
-        blob::hex(&primitive::mac(self.id.as_ref(), plain))
+        let key = aws_lc_rs::hmac::Key::new(self.scheme.id_algorithm(), self.id.as_ref());
+        id_hex(aws_lc_rs::hmac::sign(&key, plain).as_ref())
     }
 
     pub fn seal_blob(&self, plain: &[u8], compress: bool) -> Result<blob::Encoded> {
@@ -81,13 +170,15 @@ impl EpochKeys {
         let mut header = [0u8; 32];
         header[..4].copy_from_slice(blob::MAGIC);
         header[4] = blob::FORMAT;
-        header[6] = 1;
+        header[6] = self.scheme.blob_byte();
         header[8..12].copy_from_slice(&self.epoch.to_le_bytes());
         header[16..32].copy_from_slice(&salt);
         let mut aad = header.to_vec();
         aad.extend_from_slice(self.repository.as_bytes());
         aad.extend_from_slice(&decode_id(&id)?);
-        let key = primitive::derive(self.blob.as_ref(), &salt, b"sparkles/f07/repo/blob")?;
+        let key = self
+            .scheme
+            .derive(self.blob.as_ref(), &salt, b"sparkles/f07/repo/blob")?;
         let ct = primitive::seal(key.as_ref(), [0; 12], &aad, &inner)?;
         let mut bytes = header.to_vec();
         bytes.extend_from_slice(&ct);
@@ -116,7 +207,7 @@ impl EpochKeys {
         if header[..4] != *blob::MAGIC
             || header[4] != blob::FORMAT
             || header[5] != 0
-            || header[6] != 1
+            || header[6] != self.scheme.blob_byte()
             || header[7] != 0
             || header[12..16] != [0; 4]
             || u32::from_le_bytes(header[8..12].try_into().expect("header checked")) != self.epoch
@@ -126,7 +217,7 @@ impl EpochKeys {
         let mut aad = header.to_vec();
         aad.extend_from_slice(self.repository.as_bytes());
         aad.extend_from_slice(&decode_id(id)?);
-        let key = primitive::derive(
+        let key = self.scheme.derive(
             self.blob.as_ref(),
             &header[16..32],
             b"sparkles/f07/repo/blob",
@@ -182,11 +273,13 @@ impl EpochKeys {
             return Err(invalid("invalid manifest size or name"));
         }
         let salt = primitive::random::<16>()?;
-        let key = primitive::derive(self.manifest.as_ref(), &salt, b"sparkles/f07/repo/manifest")?;
+        let key =
+            self.scheme
+                .derive(self.manifest.as_ref(), &salt, b"sparkles/f07/repo/manifest")?;
         let aad = manifest_aad(self.repository, self.epoch, name);
         let ct = primitive::seal(key.as_ref(), [0; 12], &aad, plain)?;
         serde_json::to_vec(&Envelope {
-            format: 1,
+            format: self.scheme.envelope_format(),
             kind: "sparkles-backup-sealed".into(),
             name: name.into(),
             repository_id: self.repository,
@@ -199,7 +292,8 @@ impl EpochKeys {
 
     pub fn open_manifest(&self, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let envelope = Envelope::parse(bytes)?;
-        if envelope.repository_id != self.repository
+        if envelope.format != self.scheme.envelope_format()
+            || envelope.repository_id != self.repository
             || envelope.epoch != self.epoch
             || envelope.name != name
         {
@@ -215,7 +309,9 @@ impl EpochKeys {
             &envelope.ct,
             layout::MAX_MANIFEST_BYTES as usize + primitive::TAG_BYTES,
         )?;
-        let key = primitive::derive(self.manifest.as_ref(), &salt, b"sparkles/f07/repo/manifest")?;
+        let key =
+            self.scheme
+                .derive(self.manifest.as_ref(), &salt, b"sparkles/f07/repo/manifest")?;
         let plain = primitive::open(
             key.as_ref(),
             [0; 12],
@@ -247,7 +343,7 @@ impl Envelope {
         }
         let value: Self = serde_json::from_slice(bytes)
             .map_err(|_| invalid("invalid encrypted manifest envelope"))?;
-        if value.format != 1
+        if !matches!(value.format, 1 | 2)
             || value.kind != "sparkles-backup-sealed"
             || value.repository_id.is_nil()
             || value.epoch == 0
@@ -257,6 +353,11 @@ impl Envelope {
         }
         Ok(value)
     }
+}
+
+/// The blob id of a keyed hash: the hexadecimal form of its first 256 bits.
+pub(crate) fn id_hex(tag: &[u8]) -> String {
+    blob::hex(&tag[..32])
 }
 
 pub fn stored_blob_limit(plain: u64) -> Result<u64> {
@@ -299,12 +400,14 @@ mod tests {
             let mut aad = header.to_vec();
             aad.extend_from_slice(keys.repository.as_bytes());
             aad.extend_from_slice(&decode_id(&valid.id).unwrap());
-            let key = primitive::derive(
-                keys.blob.as_ref(),
-                &header[16..32],
-                b"sparkles/f07/repo/blob",
-            )
-            .unwrap();
+            let key = keys
+                .scheme
+                .derive(
+                    keys.blob.as_ref(),
+                    &header[16..32],
+                    b"sparkles/f07/repo/blob",
+                )
+                .unwrap();
             let mut bytes = header.to_vec();
             bytes.extend_from_slice(&primitive::seal(key.as_ref(), [0; 12], &aad, inner).unwrap());
             bytes
@@ -346,6 +449,27 @@ mod tests {
             keys.open_blob(&valid.bytes, &valid.id, MAX_PIECE_BYTES + 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn schemes_use_separate_keys_and_markings() {
+        let repository = Uuid::new_v4();
+        let master = || Zeroizing::new([21; 32]);
+        let v1 = EpochKeys::with_scheme(Scheme::V1, repository, 1, master()).unwrap();
+        let v2 = EpochKeys::with_scheme(Scheme::V2, repository, 1, master()).unwrap();
+        assert_ne!(v1.id.as_ref(), v2.id.as_ref());
+        for (keys, other, byte) in [(&v1, &v2, 1), (&v2, &v1, 2)] {
+            let blob = keys.seal_blob(b"piece", false).unwrap();
+            assert_eq!(blob.id.len(), 64);
+            assert_eq!(blob.bytes[6], byte);
+            assert_eq!(keys.open_blob(&blob.bytes, &blob.id, 5).unwrap(), b"piece");
+            assert!(other.open_blob(&blob.bytes, &blob.id, 5).is_err());
+            let sealed = keys.seal_manifest("b", b"{}").unwrap();
+            let format = serde_json::from_slice::<serde_json::Value>(&sealed).unwrap();
+            assert_eq!(format["format"], byte);
+            assert_eq!(keys.open_manifest("b", &sealed).unwrap().as_slice(), b"{}");
+            assert!(other.open_manifest("b", &sealed).is_err());
+        }
     }
 
     #[test]

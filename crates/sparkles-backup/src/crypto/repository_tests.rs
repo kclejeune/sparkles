@@ -112,6 +112,63 @@ async fn initializer_accepts_winner_activity_during_prefix_validation() {
     delayed_initializer_case(Pause::PrefixValidation).await;
 }
 
+#[tokio::test]
+async fn an_initializer_that_cannot_open_the_winner_removes_its_own_intent() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let delayed = Arc::new(DelayedIntent {
+            inner: inner.clone(),
+            pause: Pause::IntentCreate,
+            lists: Default::default(),
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let store: Arc<dyn ObjectStore> = delayed.clone();
+        let cfg = RepoConfig {
+            name: "delayed".into(),
+            kind: crate::RepoType::Memory,
+            conditional_writes: true,
+            ..Default::default()
+        };
+        let env = OpenEnv::default();
+        let loser_keys = KeyState::new(super::super::tests::options(44));
+        let winner_keys = KeyState::new(super::super::tests::options(45));
+        let repository_options = crate::RepositoryOptions::default();
+        let (loser, winner) = tokio::join!(
+            attach_or_init(&store, &cfg, &env, &loser_keys, None, &repository_options),
+            async {
+                delayed.entered.notified().await;
+                let winner =
+                    attach_or_init(&inner, &cfg, &env, &winner_keys, None, &repository_options)
+                        .await
+                        .unwrap();
+                delayed.release.notify_one();
+                winner
+            }
+        );
+        assert_eq!(loser.unwrap_err().code(), Code::WrongRepositoryKey);
+        assert!(inner.head(&Key::from(INIT)).await.is_err());
+        assert_eq!(read_slots(&inner).await.unwrap().len(), 1);
+        let reopened = attach_or_init(&inner, &cfg, &env, &winner_keys, None, &repository_options)
+            .await
+            .unwrap();
+        assert_eq!(reopened.id, winner.id);
+        // An intent for the published repository itself, or one that another caller
+        // wrote, stays.
+        let body = b"another intent".to_vec();
+        for (id, ours) in [(winner.id, body.as_slice()), (Uuid::new_v4(), &b"ours"[..])] {
+            inner
+                .put(&Key::from(INIT), PutPayload::from(body.clone()))
+                .await
+                .unwrap();
+            discard_superseded_intent(&inner, &Key::from(INIT), id, ours).await;
+            assert!(inner.head(&Key::from(INIT)).await.is_ok());
+        }
+    })
+    .await
+    .expect("barrier-controlled initialization did not settle");
+}
+
 async fn delayed_initializer_case(pause: Pause) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -401,8 +458,10 @@ async fn interrupted_initialization_recovers_every_slot_publication_boundary() {
         let id = Uuid::new_v4();
         let keys = EpochKeys::new(id, 1, primitive::random_key().unwrap()).unwrap();
         let mut marker = Marker::new(id, crate::now_rfc3339());
-        marker.hash = "hmac-sha256".into();
-        marker.encryption = Some(serde_json::to_value(Descriptor::new()).unwrap());
+        let mut descriptor = Descriptor::new();
+        descriptor.sign(&keys).unwrap();
+        marker.hash = descriptor.ids.clone();
+        marker.encryption = Some(serde_json::to_value(descriptor).unwrap());
         let slots = options
             .keys
             .iter()

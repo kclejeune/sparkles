@@ -1,12 +1,15 @@
-//! Scheme 1 primitives. Every encrypted object gets fresh salt and its own derived
-//! AES key; the zero nonce is used exactly once under that derived key.
+//! Repository primitives. Every encrypted object gets fresh salt and its own derived
+//! AES key; the zero nonce is used exactly once under that derived key. The SHA-256
+//! functions serve sealed secrets and scheme 1 repositories, and the SHA-384 functions
+//! serve scheme 2 repositories and public-key recipients.
 
 use crate::{BackupError, Code, Result};
-use aws_lc_rs::{aead, hkdf, hmac};
+use aws_lc_rs::{aead, digest, hkdf, hmac};
 use zeroize::Zeroizing;
 
 pub const KEY_BYTES: usize = 32;
 pub const TAG_BYTES: usize = 16;
+pub const SHA384_BYTES: usize = 48;
 
 fn crypto_error() -> BackupError {
     BackupError::new(Code::Internal, "repository cryptography failed")
@@ -34,8 +37,23 @@ pub fn random_key() -> Result<Zeroizing<[u8; KEY_BYTES]>> {
     Ok(bytes)
 }
 
+/// A 256-bit key from HKDF-SHA256.
 pub fn derive(secret: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; KEY_BYTES]>> {
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(secret);
+    derive_with(hkdf::HKDF_SHA256, secret, salt, info)
+}
+
+/// A 256-bit key from HKDF-SHA384.
+pub fn derive384(secret: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; KEY_BYTES]>> {
+    derive_with(hkdf::HKDF_SHA384, secret, salt, info)
+}
+
+fn derive_with(
+    algorithm: hkdf::Algorithm,
+    secret: &[u8],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<[u8; KEY_BYTES]>> {
+    let prk = hkdf::Salt::new(algorithm, salt).extract(secret);
     let context = [info];
     let okm = prk
         .expand(&context, KeyLength)
@@ -55,6 +73,25 @@ pub fn mac(key: &[u8], bytes: &[u8]) -> [u8; KEY_BYTES] {
 /// Constant-time HMAC-SHA256 tag check.
 pub fn mac_verify(key: &[u8], bytes: &[u8], tag: &[u8]) -> bool {
     hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, key), bytes, tag).is_ok()
+}
+
+/// HMAC-SHA384.
+pub fn mac384(key: &[u8], bytes: &[u8]) -> [u8; SHA384_BYTES] {
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA384, key), bytes);
+    let mut out = [0; SHA384_BYTES];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Constant-time HMAC-SHA384 tag check.
+pub fn mac384_verify(key: &[u8], bytes: &[u8], tag: &[u8]) -> bool {
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA384, key), bytes, tag).is_ok()
+}
+
+pub fn sha384(bytes: &[u8]) -> [u8; SHA384_BYTES] {
+    let mut out = [0; SHA384_BYTES];
+    out.copy_from_slice(digest::digest(&digest::SHA384, bytes).as_ref());
+    out
 }
 
 #[cfg(test)]
@@ -187,6 +224,30 @@ mod tests {
         assert_eq!(
             crate::blob::hex(&mac(&[0x0b; 20], b"Hi There")),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn sha384_hmac_rfc4231_and_hkdf_vectors() {
+        assert_eq!(
+            crate::blob::hex(&sha384(b"abc")),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded163\
+             1a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        let tag = mac384(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            crate::blob::hex(&tag),
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec6\
+             82aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+        );
+        assert!(mac384_verify(&[0x0b; 20], b"Hi There", &tag));
+        assert!(!mac384_verify(&[0x0b; 20], b"Hi there", &tag));
+        // The inputs of RFC 5869 test case 1 under SHA-384, computed with OpenSSL.
+        let salt: Vec<_> = (0..13).collect();
+        let info: Vec<_> = (0xf0..=0xf9).collect();
+        assert_eq!(
+            crate::blob::hex(derive384(&[0x0b; 22], &salt, &info).unwrap().as_ref()),
+            "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7"
         );
     }
 

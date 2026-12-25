@@ -1100,3 +1100,225 @@ async fn encrypted_paged_manifest_roundtrip_and_tampering() {
             .is_err()
     );
 }
+
+fn recovery_pair(suite: RecipientSuite, label: &str) -> (Recipient, EncryptionOptions) {
+    let made = generate_identity(suite).unwrap();
+    let recipient = Recipient::parse(label, made.recipient.as_bytes()).unwrap();
+    let identity = RecoveryIdentity::parse(label, &made.identity).unwrap();
+    let recovery = EncryptionOptions {
+        identities: vec![identity],
+        ..Default::default()
+    };
+    (recipient, recovery)
+}
+
+#[tokio::test]
+async fn recovery_identities_restore_every_epoch_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    fixture::make_db(&db);
+    for (n, suite) in RecipientSuite::ALL.into_iter().enumerate() {
+        let store = Arc::new(InMemory::new());
+        let (configured, recovery) = recovery_pair(suite, "configured");
+        let (added, added_recovery) = recovery_pair(suite, "added");
+        let mut opts = options(60);
+        opts.recipients.push(configured);
+        let repo = open(store.clone(), None, &opts).await;
+        backup(&repo, &db, "first").await;
+        let slots = repo
+            .key_add_recipient(&added, &Ctl::default())
+            .await
+            .unwrap();
+        let again = repo
+            .key_add_recipient(&added, &Ctl::default())
+            .await
+            .unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].id, again[0].id);
+        assert_eq!(slots[0].source, "recipient");
+        let (mut other, _) = recovery_pair(suite, "added");
+        assert!(
+            repo.key_add_recipient(&other, &Ctl::default())
+                .await
+                .is_err()
+        );
+        other.label = "\n".into();
+        assert!(
+            repo.key_add_recipient(&other, &Ctl::default())
+                .await
+                .is_err()
+        );
+        // Rotation wraps the new epoch to the configured recipient only.
+        repo.key_rotate(&Ctl::default()).await.unwrap();
+        backup(&repo, &db, "second").await;
+        let error = try_open(store.clone(), None, &added_recovery)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), Code::WrongRepositoryKey);
+
+        let recovered = open(store.clone(), None, &recovery).await;
+        assert!(recovered.readonly());
+        for name in ["first", "second"] {
+            let target = tmp.path().join(format!("restored-{n}-{name}"));
+            recovered
+                .restore(name, &target, &RestoreOptions::default())
+                .await
+                .unwrap();
+            assert!(target.join("CURRENT").exists());
+        }
+        let copied = open(Arc::new(InMemory::new()), None, &options(61)).await;
+        let report = recovered
+            .copy_to(&copied, &crate::CopyOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.copied.len(), 2);
+
+        let source = Source::from_closed_dir(&db).unwrap();
+        let create = CreateOptions {
+            name: "refused".into(),
+            dataset_name: "private".into(),
+            ..Default::default()
+        };
+        assert!(recovered.create(source, &create).await.is_err());
+        assert!(recovered.key_rotate(&Ctl::default()).await.is_err());
+        let key = LocalKey::new("mine", LocalKeySource::File, [62; 32]).unwrap();
+        assert!(recovered.key_add(&key, &Ctl::default()).await.is_err());
+    }
+    // An identity never initializes a repository.
+    let store = Arc::new(InMemory::new());
+    let (_, recovery) = recovery_pair(RecipientSuite::MlKem1024, "alone");
+    assert!(try_open(store.clone(), None, &recovery).await.is_err());
+    assert!(store.list(None).try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn planted_recipient_slots_are_refused_and_never_raise_the_epoch_floor() {
+    let store = Arc::new(InMemory::new());
+    let (recipient, recovery) = recovery_pair(RecipientSuite::MlKem1024, "offline");
+    let mut opts = options(63);
+    opts.recipients.push(recipient.clone());
+    let repo = open(store.clone(), None, &opts).await;
+    let id = repo.id();
+    let good = marker_value(&store).await;
+
+    // Anyone can wrap a master key of their own to the public key. Next to the real
+    // slot it fails for the operator and for the identity.
+    let planted = zeroize::Zeroizing::new([64; 32]);
+    let forged = objects::EpochKeys::new(id, 1, planted).unwrap();
+    let slot = slots::Slot::recipient(&forged, &recipient).unwrap();
+    repository::put_slot(&repo.store, &slot).await.unwrap();
+    assert!(try_open(store.clone(), None, &opts).await.is_err());
+    assert!(try_open(store.clone(), None, &recovery).await.is_err());
+    store.delete(&repository::slot_key(slot.id)).await.unwrap();
+    open(store.clone(), None, &opts).await;
+
+    // A bucket writer can replace the whole repository with one of their own at a later
+    // epoch. The identity cannot tell, but the handle is read-only and the genuine
+    // repository still opens on this host afterwards.
+    let original = repository::read_slots(&repo.store).await.unwrap();
+    let planted = zeroize::Zeroizing::new([65; 32]);
+    let forged = objects::EpochKeys::new(id, 9, planted).unwrap();
+    let mut descriptor = slots::Descriptor::new();
+    descriptor.epochs[0].epoch = 9;
+    descriptor.sign(&forged).unwrap();
+    let mut marker = good.clone();
+    marker["encryption"] = serde_json::to_value(&descriptor).unwrap();
+    for slot in &original {
+        store.delete(&repository::slot_key(slot.id)).await.unwrap();
+    }
+    let slot = slots::Slot::recipient(&forged, &recipient).unwrap();
+    repository::put_slot(&repo.store, &slot).await.unwrap();
+    put_marker(&store, &marker).await;
+    assert!(open(store.clone(), None, &recovery).await.readonly());
+    assert!(try_open(store.clone(), None, &opts).await.is_err());
+    store.delete(&repository::slot_key(slot.id)).await.unwrap();
+    for slot in &original {
+        repository::put_slot(&repo.store, slot).await.unwrap();
+    }
+    put_marker(&store, &good).await;
+    open(store, None, &opts).await;
+}
+
+/// A repository as a release before scheme 2 left it: a scheme 1 marker and one format 2
+/// slot, both from the independent vectors.
+#[tokio::test]
+async fn scheme_1_repositories_keep_working_and_copy_into_scheme_2() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("testdata/recipient-vectors.json")).unwrap();
+    let store = Arc::new(InMemory::new());
+    let id = uuid::Uuid::parse_str(vectors["repository"].as_str().unwrap()).unwrap();
+    let mut marker = layout::Marker::new(id, crate::now_rfc3339());
+    marker.hash = "hmac-sha256".into();
+    marker.encryption = Some(vectors["repositories"][0]["descriptor"].clone());
+    store
+        .put(&layout::marker_key(), PutPayload::from(marker.to_bytes()))
+        .await
+        .unwrap();
+    let slot = &vectors["slots"][0];
+    let slot_id = uuid::Uuid::parse_str(slot["id"].as_str().unwrap()).unwrap();
+    store
+        .put(
+            &repository::slot_key(slot_id),
+            PutPayload::from(serde_json::to_vec(slot).unwrap()),
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    fixture::make_db(&db);
+    let opts = options(0x24);
+    let repo = open(store.clone(), None, &opts).await;
+    backup(&repo, &db, "first").await;
+    let (recipient, recovery) = recovery_pair(RecipientSuite::MlKem1024, "offline");
+    repo.key_add_recipient(&recipient, &Ctl::default())
+        .await
+        .unwrap();
+    open(store.clone(), None, &recovery).await;
+    repo.key_rotate(&Ctl::default()).await.unwrap();
+    backup(&repo, &db, "second").await;
+    let after = marker_value(&store).await;
+    assert_eq!(after["encryption"]["scheme"], "sparkles-repo-v1");
+    assert_eq!(after["hash"], "hmac-sha256");
+    for name in ["first", "second"] {
+        let encryption = repo.manifest(name).await.unwrap().encryption.unwrap();
+        assert_eq!(encryption["scheme"], "sparkles-repo-v1");
+        let target = tmp.path().join(name);
+        repo.restore(name, &target, &RestoreOptions::default())
+            .await
+            .unwrap();
+    }
+
+    let mut strict = opts.clone();
+    strict.policy = KeyPolicy::Cnsa2;
+    let error = try_open(store, None, &strict).await.err().unwrap();
+    assert!(error.to_string().contains("cnsa-2.0"), "{error}");
+    let target = Arc::new(InMemory::new());
+    let copied = open(target.clone(), None, &strict).await;
+    repo.copy_to(&copied, &crate::CopyOptions::default())
+        .await
+        .unwrap();
+    let marker = marker_value(&target).await;
+    assert_eq!(marker["encryption"]["scheme"], "sparkles-repo-v2");
+    assert_eq!(marker["hash"], "hmac-sha384-256");
+    let phrase = Passphrase::new("phrase", b"words".to_vec()).unwrap();
+    assert!(
+        copied
+            .key_add_passphrase(&phrase, &Ctl::default())
+            .await
+            .is_err()
+    );
+    let (hybrid, _) = recovery_pair(RecipientSuite::P384MlKem1024, "hybrid");
+    assert!(
+        copied
+            .key_add_recipient(&hybrid, &Ctl::default())
+            .await
+            .is_err()
+    );
+    let (allowed, _) = recovery_pair(RecipientSuite::MlKem1024, "offline");
+    copied
+        .key_add_recipient(&allowed, &Ctl::default())
+        .await
+        .unwrap();
+}

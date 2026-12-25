@@ -17,7 +17,8 @@
 
 mod remote;
 use crate::backup::config::{
-    self, ConfigFile, ConfiguredRepository, KeyInput, KeySource, RepoToml, RepositoryEncryption,
+    self, ConfigFile, ConfiguredRepository, EncryptionPolicy, KeyInput, KeySource, RecipientInput,
+    RepoToml, RepositoryEncryption,
 };
 use crate::state;
 use anyhow::{Context, Result, anyhow, bail};
@@ -62,6 +63,10 @@ pub struct ConfigArg {
     /// Exact bytes including a final newline.
     #[arg(long, global = true)]
     pub repository_passphrase_file: Vec<PathBuf>,
+    /// The identity file of a recovery recipient. It opens the repository read-only and
+    /// cannot be combined with other key sources.
+    #[arg(long, global = true)]
+    pub repository_identity_file: Vec<PathBuf>,
     /// JSON argv array, executed directly without a shell; references only.
     #[arg(long, global = true)]
     pub repository_key_command_argv: Option<String>,
@@ -85,6 +90,16 @@ pub struct NewKeyArgs {
     /// Exact bytes including a final newline.
     #[arg(long)]
     pub passphrase_file: Vec<PathBuf>,
+    /// The recipient file of an offline recovery identity, which `repo key generate`
+    /// writes (repeatable).
+    #[arg(long)]
+    pub recipient_file: Vec<PathBuf>,
+    /// The algorithms to accept: standard, post-quantum (refuses classical recipients) or
+    /// cnsa-2.0 (only 32-byte keys and ml-kem-1024 recipients)
+    #[arg(long, value_parser = ["standard", "post-quantum", "cnsa-2.0"])]
+    pub key_policy: Option<String>,
+    #[arg(skip)]
+    pub identity_file: Vec<PathBuf>,
     /// JSON argv array; put secrets in the provider, never in argv.
     #[arg(long)]
     pub key_command_argv: Option<String>,
@@ -138,23 +153,45 @@ impl NewKeyArgs {
                 },
             });
         }
-        if keys.is_empty() {
-            if self.key_label.is_some() || self.single_key_ok {
-                bail!("key label/single-key override requires a key source");
+        for (i, path) in self.identity_file.iter().enumerate() {
+            keys.push(KeyInput {
+                label: format!("identity-{}", i + 1),
+                key: KeySource::IdentityFile {
+                    path: std::path::absolute(path)?.to_string_lossy().into_owned(),
+                },
+            });
+        }
+        let mut recipients = Vec::new();
+        for (i, path) in self.recipient_file.iter().enumerate() {
+            recipients.push(RecipientInput {
+                label: format!("recipient-{}", i + 1),
+                path: std::path::absolute(path)?.to_string_lossy().into_owned(),
+            });
+        }
+        if keys.is_empty() && recipients.is_empty() {
+            if self.key_label.is_some() || self.single_key_ok || self.key_policy.is_some() {
+                bail!("key label, key policy and single-key override require a key source");
             }
             return Ok(None);
         }
         if let Some(label) = &self.key_label {
-            if keys.len() != 1 {
-                bail!("--key-label requires exactly one new key source");
+            match (keys.as_mut_slice(), recipients.as_mut_slice()) {
+                ([key], []) => key.label.clone_from(label),
+                ([], [recipient]) => recipient.label.clone_from(label),
+                _ => bail!("--key-label requires exactly one new key source"),
             }
-            keys[0].label = label.clone();
         }
         let settings = RepositoryEncryption {
             keys,
+            recipients,
+            policy: match self.key_policy.as_deref() {
+                Some("post-quantum") => EncryptionPolicy::PostQuantum,
+                Some("cnsa-2.0") => EncryptionPolicy::Cnsa2,
+                _ => EncryptionPolicy::Standard,
+            },
             single_key_ok: self.single_key_ok,
         };
-        settings.validate()?;
+        settings.validate_inputs()?;
         Ok(Some(settings))
     }
 }
@@ -169,8 +206,31 @@ impl ConfigArg {
             key_command_timeout: self.repository_key_command_timeout,
             single_key_ok: self.repository_single_key_ok,
             key_label: self.repository_key_label.clone(),
+            identity_file: self.repository_identity_file.clone(),
+            ..Default::default()
         }
         .references()
+    }
+
+    /// The key references to open a repository with: the overrides given here, or else
+    /// `configured`. Overrides replace the configured keys. The configured policy still
+    /// applies, and so do the configured recipients unless the override is an identity,
+    /// which opens the repository read-only.
+    fn encryption(
+        &self,
+        configured: Option<RepositoryEncryption>,
+    ) -> Result<Option<RepositoryEncryption>> {
+        let Some(mut overrides) = self.keys()? else {
+            return Ok(configured);
+        };
+        if let Some(configured) = configured {
+            overrides.policy = configured.policy;
+            if !overrides.recovery_only() {
+                overrides.recipients = configured.recipients;
+            }
+        }
+        overrides.validate()?;
+        Ok(Some(overrides))
     }
 }
 
@@ -368,6 +428,18 @@ pub enum RepoCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RepoKeyCmd {
+    /// Write a new recovery key pair: an identity file with the private key, to keep
+    /// offline, and a recipient file with the public key. Existing files are never replaced
+    Generate {
+        #[arg(long, value_name = "FILE")]
+        identity_file: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        recipient_file: PathBuf,
+        /// ml-kem-1024 (post-quantum), p384-ml-kem-1024 (hybrid) or p384 (classical, which
+        /// a quantum computer could break)
+        #[arg(long, default_value = "ml-kem-1024", value_parser = ["ml-kem-1024", "p384-ml-kem-1024", "p384"])]
+        suite: String,
+    },
     List {
         #[arg(long)]
         repo: String,
@@ -863,7 +935,7 @@ fn resolve(repo: &str, c: &ConfigArg) -> Result<Registered> {
             options: Default::default(),
             configured: ConfiguredRepository {
                 config: RepoConfig::from_url(URL_REPO_NAME, repo)?,
-                encryption: c.keys()?,
+                encryption: c.encryption(None)?,
             },
         });
     }
@@ -873,9 +945,7 @@ fn resolve(repo: &str, c: &ConfigArg) -> Result<Registered> {
         Some(r) => {
             let mut retained = r.configured(repo)?;
             retained.config = f.resolve_credentials(retained.config)?;
-            if let Some(overrides) = c.keys()? {
-                retained.encryption = Some(overrides);
-            }
+            retained.encryption = c.encryption(retained.encryption.take())?;
             Ok(Registered {
                 configured: retained,
                 options: sparkles_backup::RepositoryOptions::registered(&path, repo)?,
@@ -972,6 +1042,76 @@ fn run_repo_key(_command: RepoKeyCmd, _config: &ConfigArg, _out: &OutputArg) -> 
     bail!("encrypted repository operation requires a build with backup-encryption enabled")
 }
 
+/// Write a new recovery key pair. Only its public fingerprint is printed.
+#[cfg(feature = "backup-encryption")]
+fn generate_recovery_pair(
+    identity_file: &Path,
+    recipient_file: &Path,
+    suite: &str,
+    out: &OutputArg,
+) -> Result<()> {
+    use sparkles_backup::crypto::{RecipientSuite, generate_identity};
+    let suite =
+        RecipientSuite::parse(suite).ok_or_else(|| anyhow!("unknown recipient suite {suite:?}"))?;
+    sparkles_backup::crypto::prepare_key_memory_for_process()?;
+    let pair = generate_identity(suite)?;
+    write_new_file(identity_file, &pair.identity, 0o600)?;
+    if let Err(error) = write_new_file(recipient_file, pair.recipient.as_bytes(), 0o644) {
+        // Nothing is wrapped to this pair yet, so the identity just written is useless.
+        let _ = std::fs::remove_file(identity_file);
+        return Err(error);
+    }
+    if !suite.post_quantum() {
+        eprintln!(
+            "warning: {} is a classical suite; a quantum computer could open backups wrapped to it",
+            suite.as_str()
+        );
+    }
+    if out.is_json() {
+        return print_json(&json!({
+            "suite": suite.as_str(),
+            "kekId": pair.kek_id,
+            "identityFile": identity_file,
+            "recipientFile": recipient_file,
+        }));
+    }
+    println!(
+        "{} · {} · identity {} · recipient {}",
+        pair.kek_id,
+        suite.as_str(),
+        identity_file.display(),
+        recipient_file.display()
+    );
+    Ok(())
+}
+
+/// Create `path` with `mode` and make it durable. An existing file is an error, and a
+/// file that could not be written completely is removed.
+#[cfg(feature = "backup-encryption")]
+fn write_new_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let written = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        state::sync_dir(path.parent().unwrap_or(Path::new(".")))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
 #[cfg(feature = "backup-encryption")]
 fn run_repo_key(command: RepoKeyCmd, config: &ConfigArg, out: &OutputArg) -> Result<()> {
     let new_settings = match &command {
@@ -982,8 +1122,11 @@ fn run_repo_key(command: RepoKeyCmd, config: &ConfigArg, out: &OutputArg) -> Res
             let settings = keys
                 .references()?
                 .ok_or_else(|| anyhow!("a new recovery key source is required"))?;
-            if settings.keys.len() != 1 {
+            if settings.keys.len() + settings.recipients.len() != 1 {
                 bail!("key add accepts exactly one recovery input");
+            }
+            if keys.key_policy.is_some() {
+                bail!("key add uses the repository's configured key policy");
             }
             Some(settings)
         }
@@ -995,11 +1138,17 @@ fn run_repo_key(command: RepoKeyCmd, config: &ConfigArg, out: &OutputArg) -> Res
         | RepoKeyCmd::Remove { repo, .. }
         | RepoKeyCmd::RotateMaster { repo }
         | RepoKeyCmd::Retire { repo, .. } => repo,
+        RepoKeyCmd::Generate {
+            identity_file,
+            recipient_file,
+            suite,
+        } => return generate_recovery_pair(identity_file, recipient_file, suite, out),
     };
     let cfg = resolve(name, config)?;
     let cli = Cli::new()?;
     let repo = cli.open(&cfg, false)?;
     match command {
+        RepoKeyCmd::Generate { .. } => unreachable!("needs no repository"),
         RepoKeyCmd::List { .. } => {
             let slots = cli.block_on(repo.key_list())?;
             if out.is_json() {
@@ -1020,13 +1169,15 @@ fn run_repo_key(command: RepoKeyCmd, config: &ConfigArg, out: &OutputArg) -> Res
             }
             let context = sparkles::backup::keys::KeyContext::from_environment(roots);
             sparkles_backup::crypto::prepare_key_memory_for_process()?;
-            let inputs = cli.block_on(sparkles::backup::keys::resolve(
+            let inputs = cli.block_on(sparkles::backup::keys::resolve_inputs(
                 &settings,
                 &context,
                 &cli.ctl(),
             ))?;
             let added = if let Some(key) = inputs.keys.first() {
                 cli.block_on(repo.key_add(key, &cli.ctl()))?
+            } else if let Some(recipient) = inputs.recipients.first() {
+                cli.block_on(repo.key_add_recipient(recipient, &cli.ctl()))?
             } else {
                 cli.block_on(repo.key_add_passphrase(&inputs.passphrases[0], &cli.ctl()))?
             };
@@ -1107,13 +1258,16 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             out,
         } => {
             let encryption = keys.references()?;
+            if let Some(settings) = &encryption {
+                settings.validate()?;
+            }
             if encrypt != encryption.is_some() {
                 bail!("--encrypt requires key source references; key sources require --encrypt");
             }
             if !no_init
                 && encryption
                     .as_ref()
-                    .is_some_and(|s| s.keys.len() == 1 && !s.single_key_ok)
+                    .is_some_and(|s| s.keys.len() + s.recipients.len() == 1 && !s.single_key_ok)
             {
                 bail!(
                     "initializing with one key requires --single-key-ok or an independent second key source"

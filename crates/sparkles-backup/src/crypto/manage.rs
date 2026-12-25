@@ -3,6 +3,7 @@
 use super::{
     objects::{EpochKeys, MAX_PIECE_BYTES, stored_blob_limit},
     primitive,
+    recipients::Recipient,
     repository::{self},
     slots::{
         self, Descriptor, EncryptionOptions, Epoch, KeySlotSummary, LocalKey, Passphrase, Slot,
@@ -97,7 +98,8 @@ impl Rotation {
                 .as_ref()
                 .ok_or_else(slots::incompatible)?,
         )?;
-        if new.active() <= old.epochs.iter().map(|e| e.epoch).max().unwrap_or(0)
+        if new.scheme != old.scheme
+            || new.active() <= old.epochs.iter().map(|e| e.epoch).max().unwrap_or(0)
             || new.epochs.len() != old.epochs.len() + 1
             || old.epochs.iter().any(|e| {
                 !new.epochs
@@ -379,6 +381,61 @@ async fn recover(
     Ok(true)
 }
 
+/// One input of [`Repository::key_add_input`].
+enum NewKey {
+    Local(LocalKey),
+    Passphrase(Passphrase),
+    Recipient(Recipient),
+}
+impl NewKey {
+    fn label(&self) -> &str {
+        match self {
+            Self::Local(key) => &key.label,
+            Self::Passphrase(key) => &key.label,
+            Self::Recipient(key) => &key.label,
+        }
+    }
+    fn check(&self, policy: slots::KeyPolicy) -> Result<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::Passphrase(_) => policy.check_passphrase(),
+            Self::Recipient(key) => policy.check_suite(key.suite()),
+        }
+    }
+    fn wrap(&self, keys: &EpochKeys) -> Result<Slot> {
+        match self {
+            Self::Local(key) => Slot::local(keys, key),
+            Self::Passphrase(key) => Slot::passphrase(keys, key),
+            Self::Recipient(key) => Slot::recipient(keys, key),
+        }
+    }
+    /// Check that a slot which already has this label wraps `keys` to this input.
+    fn check_prior(&self, repository: Uuid, prior: &Slot, keys: &EpochKeys) -> Result<()> {
+        let mut supplied = EncryptionOptions::default();
+        match self {
+            Self::Local(key) => supplied.keys.push(key.clone()),
+            Self::Passphrase(key) => supplied.passphrases.push(key.clone()),
+            Self::Recipient(key) => {
+                if prior.kek_id != key.kek_id() {
+                    return Err(slots::config(
+                        "key label already exists for a different key",
+                    ));
+                }
+                // The public key cannot open the wrap. The tag shows that a holder of
+                // this master key made it.
+                return prior.check_tag(keys);
+            }
+        }
+        let recovered = prior
+            .open(repository, &supplied)?
+            .ok_or_else(|| slots::config("key label already exists for a different key"))?;
+        if recovered.master.as_ref() != keys.master.as_ref() {
+            return Err(slots::config("key label wraps a different master key"));
+        }
+        Ok(())
+    }
+}
+
 impl Repository {
     fn encryption_options(&self) -> Result<&EncryptionOptions> {
         match &self.key_options {
@@ -455,16 +512,7 @@ impl Repository {
     }
     /// Add an independent recovery key to every readable epoch, without changing IDs.
     pub async fn key_add(&self, key: &LocalKey, ctl: &Ctl) -> Result<Vec<KeySlotSummary>> {
-        self.key_add_input(
-            key.label.clone(),
-            EncryptionOptions {
-                keys: vec![key.clone()],
-                single_key_ok: true,
-                ..Default::default()
-            },
-            ctl,
-        )
-        .await
+        self.key_add_input(NewKey::Local(key.clone()), ctl).await
     }
     /// Add a passphrase recovery slot to every readable epoch. Retries authenticate
     /// existing labels using their stored salt instead of creating duplicate slots.
@@ -473,24 +521,23 @@ impl Repository {
         key: &Passphrase,
         ctl: &Ctl,
     ) -> Result<Vec<KeySlotSummary>> {
-        self.key_add_input(
-            key.label.clone(),
-            EncryptionOptions {
-                passphrases: vec![key.clone()],
-                single_key_ok: true,
-                ..Default::default()
-            },
-            ctl,
-        )
-        .await
+        self.key_add_input(NewKey::Passphrase(key.clone()), ctl)
+            .await
     }
-    async fn key_add_input(
+    /// Wrap every readable epoch to a recipient's public key. A later rotation wraps the
+    /// new epoch only to the recipients that the handle was opened with, so a recipient
+    /// known only from this call must be added again.
+    pub async fn key_add_recipient(
         &self,
-        label: String,
-        supplied: EncryptionOptions,
+        key: &Recipient,
         ctl: &Ctl,
     ) -> Result<Vec<KeySlotSummary>> {
-        supplied.check(false)?;
+        self.key_add_input(NewKey::Recipient(key.clone()), ctl)
+            .await
+    }
+    async fn key_add_input(&self, new: NewKey, ctl: &Ctl) -> Result<Vec<KeySlotSummary>> {
+        slots::check_label(new.label())?;
+        new.check(self.encryption_options()?.policy)?;
         let guard = self.key_guard(LockOperation::KeyAdd, ctl).await?;
         let result = async {
             let snapshot = self.security().await?.sealed.expect("encrypted");
@@ -505,26 +552,16 @@ impl Repository {
                 for keys in snapshot.keys.values() {
                     let prior = existing
                         .iter()
-                        .filter(|slot| slot.label == label && slot.epoch == keys.epoch)
+                        .filter(|slot| slot.label == new.label() && slot.epoch == keys.epoch)
                         .collect::<Vec<_>>();
                     if prior.len() > 1 {
                         return Err(slots::config("duplicate key labels in an epoch"));
                     }
                     if let Some(prior) = prior.first() {
-                        let recovered = prior.open(repository, &supplied)?.ok_or_else(|| {
-                            slots::config("key label already exists for a different key")
-                        })?;
-                        if recovered.master.as_ref() != keys.master.as_ref() {
-                            return Err(slots::config("key label wraps a different master key"));
-                        }
+                        new.check_prior(repository, prior, keys)?;
                         planned.push(((*prior).clone(), false));
                     } else {
-                        let slot = if let Some(key) = supplied.keys.first() {
-                            Slot::local(keys, key)?
-                        } else {
-                            Slot::passphrase(keys, &supplied.passphrases[0])?
-                        };
-                        planned.push((slot, true));
+                        planned.push((new.wrap(keys)?, true));
                     }
                 }
                 Ok(planned)
@@ -603,7 +640,7 @@ impl Repository {
             }
             let snapshot = self.security().await?.sealed.expect("encrypted");
             let existing = repository::read_slots(&self.store).await?;
-            let count = options.keys.len() + options.passphrases.len();
+            let count = options.keys.len() + options.passphrases.len() + options.recipients.len();
             if existing.len() + count > slots::MAX_SLOTS
                 || snapshot.descriptor.epochs.len() >= slots::MAX_SLOTS
             {
@@ -618,7 +655,12 @@ impl Repository {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| slots::config("epoch number exhausted"))?;
-            let keys = EpochKeys::new(self.marker.id, epoch, primitive::random_key()?)?;
+            let keys = EpochKeys::with_scheme(
+                snapshot.descriptor.scheme(),
+                self.marker.id,
+                epoch,
+                primitive::random_key()?,
+            )?;
             let mut descriptor = snapshot.descriptor.clone();
             for old in &mut descriptor.epochs {
                 old.state = "retired".into();

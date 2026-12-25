@@ -1,5 +1,5 @@
 use super::{
-    objects::EpochKeys,
+    objects::{EpochKeys, Scheme},
     primitive,
     slots::{self, Descriptor, EncryptionOptions, MAX_SLOT_BYTES, MAX_SLOTS, Slot},
 };
@@ -137,6 +137,7 @@ pub(super) fn unlock(
     known: &BTreeMap<u32, Arc<EpochKeys>>,
 ) -> Result<Snapshot> {
     options.check(false)?;
+    options.policy.check_scheme(descriptor.scheme())?;
     let epochs: HashSet<_> = descriptor.epochs.iter().map(|epoch| epoch.epoch).collect();
     // A passphrase label wraps at most one slot per epoch, which key addition
     // enforces. Refuse planted duplicates before any Argon2 work, so a writer to the
@@ -146,6 +147,12 @@ pub(super) fn unlock(
         if !epochs.contains(&slot.epoch) {
             return Err(slots::config("key slot refers to an unknown epoch"));
         }
+        if slot.scheme()? != descriptor.scheme() {
+            return Err(slots::config(
+                "key slot belongs to another repository scheme",
+            ));
+        }
+        options.policy.check_slot(slot)?;
         if slot.is_passphrase() && !phrases.insert((slot.epoch, slot.label.as_str())) {
             return Err(slots::config(
                 "several passphrase slots share one label in an epoch",
@@ -188,6 +195,13 @@ pub(super) fn unlock(
         ));
     };
     descriptor.verify(active)?;
+    // Anyone can wrap a key to a recipient's public key, so a holder of the master key
+    // refuses a recipient slot that another holder did not make.
+    for slot in slots {
+        if let Some(key) = keys.get(&slot.epoch) {
+            slot.check_tag(key)?;
+        }
+    }
     Ok(Snapshot { descriptor, keys })
 }
 
@@ -214,6 +228,9 @@ pub(super) async fn wrap_slots(
         }
         for key in &options.passphrases {
             slots.push(Slot::passphrase(&keys, key)?);
+        }
+        for key in &options.recipients {
+            slots.push(Slot::recipient(&keys, key)?);
         }
         Ok(slots)
     })
@@ -284,7 +301,11 @@ pub(crate) async fn open_snapshot(
             ));
         }
         let snapshot = unlock_async(id, descriptor, slots, options, known).await?;
-        super::floor::record(id, dir, &snapshot.descriptor)?;
+        // A recovery identity cannot tell who made the slot it opens, so what it accepts
+        // must not raise the floor that authenticated handles on this host rely on.
+        if !options.recovery_only() {
+            super::floor::record(id, dir, &snapshot.descriptor)?;
+        }
         return Ok(snapshot);
     }
     unreachable!("bounded loop returns")
@@ -357,24 +378,13 @@ pub(crate) async fn attach_or_init(
 ) -> Result<Marker> {
     let options = &keys.options;
     options.check(false)?;
-    let dir = |id: Uuid| env.cache_dir.as_ref().map(|d| d.join(id.to_string()));
     match store.get(&layout::marker_key()).await {
         Ok(got) => {
             if got.meta.size > MAX_SLOT_BYTES as u64 {
                 return Err(slots::incompatible());
             }
             drop(got);
-            let marker = parse_marker(
-                &read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?,
-            )?;
-            if marker.encryption.as_ref().is_none_or(|v| v.is_null()) {
-                return Err(slots::config(
-                    "encryption cannot be enabled on an existing plaintext repository",
-                ));
-            }
-            keys.snapshot(store, marker.id, dir(marker.id).as_deref())
-                .await?;
-            return Ok(marker);
+            return attach_published(store, env, keys).await;
         }
         Err(error) if is_not_found(&error) => {}
         Err(error) => return Err(error.into()),
@@ -400,13 +410,8 @@ pub(crate) async fn attach_or_init(
         .transpose()?;
     if intent.is_none() && store.list(None).try_next().await?.is_some() {
         // Another initializer may publish between our first GET and LIST.
-        if store.head(&layout::marker_key()).await.is_ok() {
-            let marker = parse_marker(
-                &read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?,
-            )?;
-            keys.snapshot(store, marker.id, dir(marker.id).as_deref())
-                .await?;
-            return Ok(marker);
+        if marker_exists(store).await? {
+            return attach_published(store, env, keys).await;
         }
         match read_bounded_optional(store, &intent_key, MAX_INIT_BYTES).await? {
             Some(bytes) => {
@@ -417,14 +422,8 @@ pub(crate) async fn attach_or_init(
             }
             None => {
                 // Publication may finish and remove its intent after the marker probe.
-                if let Some(bytes) =
-                    read_bounded_optional(store, &layout::marker_key(), MAX_SLOT_BYTES as u64)
-                        .await?
-                {
-                    let marker = parse_marker(&bytes)?;
-                    keys.snapshot(store, marker.id, dir(marker.id).as_deref())
-                        .await?;
-                    return Ok(marker);
+                if marker_exists(store).await? {
+                    return attach_published(store, env, keys).await;
                 }
                 return Err(BackupError::new(
                     Code::NotARepository,
@@ -433,16 +432,20 @@ pub(crate) async fn attach_or_init(
             }
         }
     }
+    // The intent this call wrote, which it removes again if another initializer won.
+    let mut created = None;
     if intent.is_none() {
         options.check(true)?;
+        options.policy.check_scheme(Scheme::CURRENT)?;
         let repository = Uuid::new_v4();
-        let master = EpochKeys::new(repository, 1, primitive::random_key()?)?;
+        let master =
+            EpochKeys::with_scheme(Scheme::CURRENT, repository, 1, primitive::random_key()?)?;
         let mut descriptor = Descriptor::new();
         descriptor.sign(&master)?;
         let slots = wrap_slots(Arc::new(master), options).await?;
         let mut marker = Marker::new(repository, crate::now_rfc3339());
         marker.configure(repository_options);
-        marker.hash = "hmac-sha256".into();
+        marker.hash = descriptor.ids.clone();
         marker.encryption = Some(serde_json::to_value(descriptor).expect("serializes"));
         let proposed = Intent {
             format: 1,
@@ -455,12 +458,15 @@ pub(crate) async fn attach_or_init(
         match store
             .put_opts(
                 &intent_key,
-                PutPayload::from(body),
+                PutPayload::from(body.clone()),
                 PutOptions::from(PutMode::Create),
             )
             .await
         {
-            Ok(_) => intent = Some(proposed),
+            Ok(_) => {
+                created = Some((proposed.marker.id, body));
+                intent = Some(proposed);
+            }
             Err(error) if is_already_exists(&error) => {
                 if let Some(bytes) =
                     read_bounded_optional(store, &intent_key, MAX_INIT_BYTES).await?
@@ -470,12 +476,7 @@ pub(crate) async fn attach_or_init(
                             slots::config("invalid concurrent initialization intent")
                         })?);
                 } else {
-                    let marker = parse_marker(
-                        &read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?,
-                    )?;
-                    keys.snapshot(store, marker.id, dir(marker.id).as_deref())
-                        .await?;
-                    return Ok(marker);
+                    return attach_published(store, env, keys).await;
                 }
             }
             Err(error) => return Err(error.into()),
@@ -483,10 +484,15 @@ pub(crate) async fn attach_or_init(
     }
     // An initializer can finish and remove INIT while this caller is wrapping its
     // keys. Creating a fresh intent afterward does not supersede its durable marker.
-    if let Some(winner) =
-        published_initialization_winner(store, cfg, env, keys, native_root).await?
-    {
-        return Ok(winner);
+    match published_initialization_winner(store, cfg, env, keys, native_root).await {
+        Ok(Some(winner)) => return Ok(winner),
+        Ok(None) => {}
+        Err(error) => {
+            if let Some((id, body)) = created {
+                discard_superseded_intent(store, &intent_key, id, &body).await;
+            }
+            return Err(error);
+        }
     }
     let intent = intent.expect("created or recovered");
     if intent.format != 1
@@ -556,16 +562,70 @@ pub(crate) async fn attach_or_init(
         Err(error) if is_already_exists(&error) => {}
         Err(error) => return Err(error.into()),
     }
-    let winner =
-        parse_marker(&read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?)
-            .map_err(|_| slots::incompatible())?;
-    keys.snapshot(store, winner.id, dir(winner.id).as_deref())
-        .await?;
+    let winner = attach_published(store, env, keys).await?;
     if winner.id != intent.marker.id {
         return Err(slots::config("repository initialization identity changed"));
     }
     finalize_initialization(store, &intent_key, cfg, native_root).await?;
     Ok(winner)
+}
+
+async fn marker_exists(store: &Arc<dyn ObjectStore>) -> Result<bool> {
+    match store.head(&layout::marker_key()).await {
+        Ok(_) => Ok(true),
+        Err(error) if is_not_found(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Unlock the repository whose marker is published.
+async fn attach_published(
+    store: &Arc<dyn ObjectStore>,
+    env: &OpenEnv,
+    keys: &KeyState,
+) -> Result<Marker> {
+    let marker =
+        parse_marker(&read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?)?;
+    unlock_published(store, env, keys, &marker).await?;
+    Ok(marker)
+}
+
+async fn unlock_published(
+    store: &Arc<dyn ObjectStore>,
+    env: &OpenEnv,
+    keys: &KeyState,
+    marker: &Marker,
+) -> Result<()> {
+    if marker.encryption.as_ref().is_none_or(|v| v.is_null()) {
+        return Err(slots::config(
+            "encryption cannot be enabled on an existing plaintext repository",
+        ));
+    }
+    let dir = env
+        .cache_dir
+        .as_ref()
+        .map(|d| d.join(marker.id.to_string()));
+    keys.snapshot(store, marker.id, dir.as_deref()).await?;
+    Ok(())
+}
+
+/// Remove the intent this caller wrote for repository `id` after another initializer had
+/// already published another repository's marker, when this caller cannot open that one.
+/// The published marker makes the intent dead, and nobody else would remove it. An intent
+/// that is not this caller's stays. Failures are ignored, since the caller reports why it
+/// could not open the winner.
+async fn discard_superseded_intent(store: &Arc<dyn ObjectStore>, key: &Key, id: Uuid, body: &[u8]) {
+    let published = read_bounded(store, &layout::marker_key(), MAX_SLOT_BYTES as u64)
+        .await
+        .and_then(|bytes| parse_marker(&bytes));
+    if !published.is_ok_and(|marker| marker.id != id) {
+        return;
+    }
+    if let Ok(Some(current)) = read_bounded_optional(store, key, MAX_INIT_BYTES).await
+        && current == body
+    {
+        let _ = store.delete(key).await;
+    }
 }
 
 async fn published_initialization_winner(
@@ -581,16 +641,7 @@ async fn published_initialization_winner(
         return Ok(None);
     };
     let marker = parse_marker(&bytes)?;
-    if marker.encryption.as_ref().is_none_or(|v| v.is_null()) {
-        return Err(slots::config(
-            "encryption cannot be enabled on an existing plaintext repository",
-        ));
-    }
-    let dir = env
-        .cache_dir
-        .as_ref()
-        .map(|d| d.join(marker.id.to_string()));
-    keys.snapshot(store, marker.id, dir.as_deref()).await?;
+    unlock_published(store, env, keys, &marker).await?;
     // Authenticate before removing the intent, and retain the native durability
     // fence without replacing a marker which may already have been rotated.
     finalize_initialization(store, &Key::from(INIT), cfg, native_root).await?;

@@ -679,15 +679,27 @@ pub const BACKUP_BLOB: FileKind = FileKind {
 };
 
 /// The key slots of an encrypted backup repository. Format 2 binds the slot's metadata
-/// into its wrap. Format 1, which bound only the repository, epoch and slot id, is a
-/// pre-release form that follows the same window as databases.
+/// into its wrap. Format 3 also names the repository's scheme and can wrap to a
+/// recipient's public key. Format 1, which bound only the repository, epoch and slot id,
+/// is a pre-release form that follows the same window as databases.
 pub const BACKUP_SLOTS: FileKind = FileKind {
     id: "backup-slots",
     files: "key slots of an encrypted backup repository",
     marker: "`format` of each slot",
     class: Class::Archive,
-    writes: 2,
-    reads: &[2],
+    writes: 3,
+    reads: &[2, 3],
+};
+
+/// The recipient and identity files of a recovery key pair for encrypted repositories.
+/// Operators keep them outside every database and repository.
+pub const BACKUP_RECIPIENTS: FileKind = FileKind {
+    id: "backup-recipients",
+    files: "recipient and identity files for encrypted backup repositories",
+    marker: "first word, `sparkles-recipient/1` or `sparkles-identity/1`",
+    class: Class::Archive,
+    writes: 1,
+    reads: &[1],
 };
 
 /// Outer framing for backup manifests whose JSON exceeds 16 MiB.
@@ -960,6 +972,7 @@ pub const KINDS: &[&FileKind] = &[
     &BACKUP_LAYOUT,
     &BACKUP_BLOB,
     &BACKUP_SLOTS,
+    &BACKUP_RECIPIENTS,
     &BACKUP_MANIFEST,
     &BACKUP_MANIFEST_PAGES,
     &BACKUP_RUN,

@@ -897,6 +897,7 @@ impl Repository {
 
     /// Open or initialize a repository with explicit resolved local key inputs.
     /// Secret provider lookup and operator configuration are owned by the caller.
+    /// Recovery identities open an existing repository read-only.
     #[cfg(feature = "encryption")]
     pub async fn open_encrypted(
         cfg: &RepoConfig,
@@ -916,8 +917,12 @@ impl Repository {
         repository_options: &crate::RepositoryOptions,
     ) -> Result<Repository> {
         options.check(false)?;
+        // A slot opened with a recovery identity does not show who wrote it, so nothing
+        // may be sealed under the key it holds.
+        let mut cfg = cfg.clone();
+        cfg.readonly |= options.recovery_only();
         Self::open_with_keys(
-            cfg,
+            &cfg,
             env,
             repository_options,
             crate::security::KeyOptions::Local(Arc::new(crate::crypto::KeyState::new(

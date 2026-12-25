@@ -408,12 +408,12 @@ impl Marker {
         if self.encryption.as_ref().is_some_and(|e| !e.is_null()) {
             #[cfg(feature = "encryption")]
             {
-                crate::crypto::slots::Descriptor::parse(
+                let descriptor = crate::crypto::slots::Descriptor::parse(
                     self.encryption.as_ref().expect("checked"),
                 )?;
                 if self.id.is_nil()
                     || chrono::DateTime::parse_from_rfc3339(&self.created).is_err()
-                    || self.hash != "hmac-sha256"
+                    || self.hash != descriptor.ids
                     || self.piece_bytes == 0
                     || self.piece_bytes > crate::crypto::objects::MAX_PIECE_BYTES
                 {

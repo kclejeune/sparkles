@@ -5,12 +5,14 @@
 //! inputs into repository keys ([`resolve`]) needs `backup-encryption`.
 use super::config::KeySource;
 #[cfg(feature = "backup-encryption")]
-use super::config::RepositoryEncryption;
+use super::config::{EncryptionPolicy, RepositoryEncryption};
 use anyhow::{Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sparkles_backup::Ctl;
 #[cfg(feature = "backup-encryption")]
-use sparkles_backup::crypto::{EncryptionOptions, LocalKey, LocalKeySource, Passphrase};
+use sparkles_backup::crypto::{
+    EncryptionOptions, KeyPolicy, LocalKey, LocalKeySource, Passphrase, Recipient, RecoveryIdentity,
+};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -21,6 +23,32 @@ use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 const LIMIT: usize = 4096;
+
+/// What a key file may look like: its size and the permission bits it must not have.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct FileRule {
+    limit: usize,
+    refused: u32,
+    refusal: &'static str,
+}
+const SECRET_FILE: FileRule = FileRule {
+    limit: LIMIT,
+    refused: 0o077,
+    refusal: "key file must not be group/world accessible",
+};
+/// An identity file holds an encoded ML-KEM private key, which is larger than 4096 bytes.
+const IDENTITY_FILE: FileRule = FileRule {
+    limit: 16 * 1024,
+    ..SECRET_FILE
+};
+/// A recipient file is public, but whoever can change it chooses who can read backups.
+#[cfg(feature = "backup-encryption")]
+const RECIPIENT_FILE: FileRule = FileRule {
+    limit: 16 * 1024,
+    refused: 0o022,
+    refusal: "recipient file must not be group/world writable",
+};
 
 /// The only environment variables a key command receives. Everything else, such
 /// as other repositories' `env` keys and cloud credentials, is withheld.
@@ -62,6 +90,7 @@ fn read_private(
     context: &KeyContext,
     label: &str,
     required_root: Option<&Path>,
+    rule: FileRule,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let canonical =
         std::fs::canonicalize(path).map_err(|_| unavailable(label, "cannot resolve key file"))?;
@@ -78,20 +107,15 @@ fn read_private(
     let meta = file
         .metadata()
         .map_err(|_| unavailable(label, "cannot inspect key file"))?;
-    if !meta.is_file() || meta.len() > LIMIT as u64 {
-        bail!(
-            "{}",
-            unavailable(label, "key file must be regular and at most 4096 bytes")
-        );
+    if !meta.is_file() || meta.len() > rule.limit as u64 {
+        let reason = format!("key file must be regular and at most {} bytes", rule.limit);
+        bail!("{}", unavailable(label, &reason));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.permissions().mode() & 0o077 != 0 {
-            bail!(
-                "{}",
-                unavailable(label, "key file must not be group/world accessible")
-            );
+        if meta.permissions().mode() & rule.refused != 0 {
+            bail!("{}", unavailable(label, rule.refusal));
         }
         if !owner_allowed(meta.uid(), rustix::process::geteuid().as_raw()) {
             bail!(
@@ -152,12 +176,13 @@ fn read_private(
             );
         }
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
-    file.take((LIMIT + 1) as u64)
+    let mut bytes = Zeroizing::new(Vec::with_capacity(rule.limit + 1));
+    file.take((rule.limit + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| unavailable(label, "cannot read key file"))?;
-    if bytes.len() > LIMIT {
-        bail!("{}", unavailable(label, "key input exceeds 4096 bytes"));
+    if bytes.len() > rule.limit {
+        let reason = format!("key input exceeds {} bytes", rule.limit);
+        bail!("{}", unavailable(label, &reason));
     }
     Ok(bytes)
 }
@@ -418,6 +443,18 @@ async fn command(
     Ok(bytes)
 }
 
+async fn read_file(
+    path: &str,
+    label: &str,
+    context: &KeyContext,
+    rule: FileRule,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let (path, context, owned) = (path.to_owned(), context.clone(), label.to_owned());
+    tokio::task::spawn_blocking(move || read_private(&path, &context, &owned, None, rule))
+        .await
+        .map_err(|_| unavailable(label, "key file worker failed"))?
+}
+
 /// The bytes of the key input `key`, as given: a file that only its owner can read, an
 /// environment variable, a systemd credential or the output of a command.
 async fn read_input(
@@ -427,15 +464,14 @@ async fn read_input(
     ctl: &Ctl,
 ) -> Result<Zeroizing<Vec<u8>>> {
     ctl.check()?;
+    let rule = match key {
+        KeySource::IdentityFile { .. } => IDENTITY_FILE,
+        _ => SECRET_FILE,
+    };
     let bytes = match key {
-        KeySource::File { path } | KeySource::PassphraseFile { path } => {
-            let path = path.clone();
-            let context = context.clone();
-            let owned = label.to_string();
-            tokio::task::spawn_blocking(move || read_private(&path, &context, &owned, None))
-                .await
-                .map_err(|_| unavailable(label, "key file worker failed"))??
-        }
+        KeySource::File { path }
+        | KeySource::PassphraseFile { path }
+        | KeySource::IdentityFile { path } => read_file(path, label, context, rule).await?,
         KeySource::Env { var } => {
             let value = std::env::var_os(var)
                 .ok_or_else(|| unavailable(label, "key environment variable is missing"))?;
@@ -468,7 +504,7 @@ async fn read_input(
             let context = context.clone();
             let owned = label.to_string();
             tokio::task::spawn_blocking(move || {
-                read_private(&path, &context, &owned, Some(&directory))
+                read_private(&path, &context, &owned, Some(&directory), rule)
             })
             .await
             .map_err(|_| unavailable(label, "credential worker failed"))??
@@ -478,19 +514,17 @@ async fn read_input(
         }
     };
     ctl.check()?;
-    if bytes.is_empty() || bytes.len() > LIMIT {
-        bail!(
-            "{}",
-            unavailable(label, "key input must contain 1..4096 bytes")
-        );
+    if bytes.is_empty() || bytes.len() > rule.limit {
+        let reason = format!("key input must contain 1..{} bytes", rule.limit);
+        bail!("{}", unavailable(label, &reason));
     }
     Ok(bytes)
 }
 
 /// The 32-byte key of the input `key`, read once and decoded as raw bytes, 64
-/// hexadecimal digits or canonical base64. A passphrase file is refused, since it is
-/// not a key. Unlike [`resolve`], this works on every platform: the caller decides
-/// where the key is kept.
+/// hexadecimal digits or canonical base64. A passphrase or identity file is refused,
+/// since it is not such a key. Unlike [`resolve`], this works on every platform: the
+/// caller decides where the key is kept.
 pub async fn read_key(
     key: &KeySource,
     label: &str,
@@ -499,6 +533,9 @@ pub async fn read_key(
 ) -> Result<Zeroizing<[u8; 32]>> {
     if matches!(key, KeySource::PassphraseFile { .. }) {
         bail!("{}", unavailable(label, "a passphrase file is not a key"));
+    }
+    if matches!(key, KeySource::IdentityFile { .. }) {
+        bail!("{}", unavailable(label, "an identity file is not a key"));
     }
     let bytes = read_input(key, label, context, ctl).await?;
     decode_key(&bytes, label)
@@ -513,6 +550,18 @@ pub async fn resolve(
     ctl: &Ctl,
 ) -> Result<EncryptionOptions> {
     settings.validate()?;
+    resolve_inputs(settings, context, ctl).await
+}
+
+/// Resolve inputs that need not open a repository by themselves, such as the one input
+/// of a key addition, which can be a recipient's public key.
+#[cfg(feature = "backup-encryption")]
+pub async fn resolve_inputs(
+    settings: &RepositoryEncryption,
+    context: &KeyContext,
+    ctl: &Ctl,
+) -> Result<EncryptionOptions> {
+    settings.validate_inputs()?;
     if !cfg!(any(
         target_os = "linux",
         target_os = "android",
@@ -522,26 +571,41 @@ pub async fn resolve(
     }
     let mut out = EncryptionOptions {
         single_key_ok: settings.single_key_ok,
+        policy: match settings.policy {
+            EncryptionPolicy::Standard => KeyPolicy::Standard,
+            EncryptionPolicy::PostQuantum => KeyPolicy::PostQuantum,
+            EncryptionPolicy::Cnsa2 => KeyPolicy::Cnsa2,
+        },
         ..Default::default()
     };
+    for input in &settings.recipients {
+        ctl.check()?;
+        let bytes = read_file(&input.path, &input.label, context, RECIPIENT_FILE).await?;
+        out.recipients.push(Recipient::parse(&input.label, &bytes)?);
+    }
     for input in &settings.keys {
         let mut bytes = read_input(&input.key, &input.label, context, ctl).await?;
         let source = match &input.key {
-            KeySource::File { .. } | KeySource::PassphraseFile { .. } => LocalKeySource::File,
+            KeySource::PassphraseFile { .. } => {
+                out.passphrases
+                    .push(Passphrase::new(&input.label, std::mem::take(&mut *bytes))?);
+                continue;
+            }
+            KeySource::IdentityFile { .. } => {
+                out.identities
+                    .push(RecoveryIdentity::parse(&input.label, &bytes)?);
+                continue;
+            }
+            KeySource::File { .. } => LocalKeySource::File,
             KeySource::Env { .. } => LocalKeySource::Env,
             KeySource::Credential { .. } => LocalKeySource::Credential,
             KeySource::Command { .. } => LocalKeySource::Command,
         };
-        if matches!(input.key, KeySource::PassphraseFile { .. }) {
-            out.passphrases
-                .push(Passphrase::new(&input.label, std::mem::take(&mut *bytes))?);
-        } else {
-            out.keys.push(LocalKey::new(
-                &input.label,
-                source,
-                decode_key(&bytes, &input.label)?,
-            )?);
-        }
+        out.keys.push(LocalKey::new(
+            &input.label,
+            source,
+            decode_key(&bytes, &input.label)?,
+        )?);
     }
     Ok(out)
 }
@@ -561,6 +625,7 @@ mod tests {
                 key,
             }],
             single_key_ok: true,
+            ..Default::default()
         }
     }
     fn private(path: &Path, bytes: &[u8]) {
@@ -714,6 +779,70 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn recovery_files_resolve_and_enforce_their_permissions() {
+        use super::super::config::RecipientInput;
+        use sparkles_backup::crypto::{RecipientSuite, generate_identity};
+        let tmp = tempfile::tempdir().unwrap();
+        let made = generate_identity(RecipientSuite::P384MlKem1024).unwrap();
+        let (key, identity, recipient) = (
+            tmp.path().join("key"),
+            tmp.path().join("identity"),
+            tmp.path().join("recipient"),
+        );
+        private(&key, &[8; 32]);
+        private(&identity, &made.identity);
+        std::fs::write(&recipient, &made.recipient).unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let mode = |path: &Path, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&recipient, 0o644);
+        let (context, ctl) = (KeyContext::default(), Ctl::default());
+        let mut writer = settings(KeySource::File { path: text(&key) });
+        writer.policy = EncryptionPolicy::PostQuantum;
+        writer.recipients.push(RecipientInput {
+            label: "offline".into(),
+            path: text(&recipient),
+        });
+        let options = resolve(&writer, &context, &ctl).await.unwrap();
+        assert_eq!(options.recipients[0].kek_id(), made.kek_id);
+        assert_eq!(options.policy, KeyPolicy::PostQuantum);
+        options.check(true).unwrap();
+        writer.policy = EncryptionPolicy::Cnsa2;
+        let options = resolve(&writer, &context, &ctl).await.unwrap();
+        assert!(options.check(true).is_err());
+
+        let reader = settings(KeySource::IdentityFile {
+            path: text(&identity),
+        });
+        let options = resolve(&reader, &context, &ctl).await.unwrap();
+        assert!(options.recovery_only());
+        assert_eq!(options.identities[0].kek_id(), made.kek_id);
+        let source = &reader.keys[0].key;
+        assert!(read_key(source, "test", &context, &ctl).await.is_err());
+
+        // A public key alone serves a key addition only.
+        let mut alone = writer.clone();
+        alone.keys.clear();
+        assert!(resolve(&alone, &context, &ctl).await.is_err());
+        let options = resolve_inputs(&alone, &context, &ctl).await.unwrap();
+        assert_eq!(options.recipients.len(), 1);
+
+        mode(&recipient, 0o664);
+        let error = resolve(&writer, &context, &ctl).await.unwrap_err();
+        assert!(error.to_string().contains("writable"), "{error}");
+        mode(&identity, 0o640);
+        assert!(resolve(&reader, &context, &ctl).await.is_err());
+        // An identity in place of a recipient is refused without showing it.
+        mode(&identity, 0o600);
+        writer.recipients[0].path = text(&identity);
+        let error = resolve(&writer, &context, &ctl).await.unwrap_err();
+        let secret = std::str::from_utf8(&made.identity).unwrap();
+        let secret = secret.trim_end().rsplit(' ').next().unwrap();
+        assert!(!format!("{error:?}").contains(secret));
     }
     #[tokio::test]
     async fn passphrase_file_preserves_a_final_newline_and_is_not_a_local_key() {

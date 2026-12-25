@@ -184,7 +184,10 @@ pub(crate) fn validate_controlled(
     if let Some(encryption) = m.encryption.as_ref().filter(|e| !e.is_null()) {
         #[cfg(feature = "encryption")]
         let supported = encryption.as_object().is_some_and(|e| e.len() == 2)
-            && encryption.get("scheme").and_then(|e| e.as_str()) == Some("sparkles-repo-v1")
+            && encryption
+                .get("scheme")
+                .and_then(|e| e.as_str())
+                .is_some_and(|name| crate::crypto::objects::Scheme::parse(name).is_some())
             && encryption
                 .get("epoch")
                 .and_then(|e| e.as_u64())

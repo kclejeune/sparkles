@@ -383,6 +383,139 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     }
 }
 
+#[test]
+#[cfg(all(
+    feature = "backup-encryption",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let key = h.join("online-key");
+    private_key(&key, &[63; 32]);
+    let generate = |suite: &str, code: i32| {
+        let (identity, recipient) = (
+            h.join(format!("{suite}.identity")),
+            h.join(format!("{suite}.recipient")),
+        );
+        let output = expect(
+            h,
+            &[
+                "repo",
+                "key",
+                "generate",
+                "--identity-file",
+                s(&identity),
+                "--recipient-file",
+                s(&recipient),
+                "--suite",
+                suite,
+                "--json",
+            ],
+            code,
+        );
+        (identity, recipient, output)
+    };
+    let (identity, recipient, output) = generate("ml-kem-1024", 0);
+    let made = json_of(&output);
+    assert_eq!(made["suite"], "ml-kem-1024");
+    let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let identity_text = std::fs::read_to_string(&identity).unwrap();
+    let secret = identity_text.trim_end().rsplit(' ').next().unwrap();
+    assert!(!stdout(&output).contains(secret) && !stderr(&output).contains(secret));
+    // A second run never replaces an identity.
+    generate("ml-kem-1024", 1);
+    assert_eq!(std::fs::read_to_string(&identity).unwrap(), identity_text);
+    let (_, classical, output) = generate("p384", 0);
+    assert!(stderr(&output).contains("quantum"));
+
+    let repo = h.join("encrypted");
+    let add = |recipient: &Path, code: i32| {
+        expect(
+            h,
+            &[
+                "repo",
+                "add",
+                "enc",
+                "--path",
+                s(&repo),
+                "--encrypt",
+                "--key-file",
+                s(&key),
+                "--recipient-file",
+                s(recipient),
+                "--key-policy",
+                "cnsa-2.0",
+            ],
+            code,
+        )
+    };
+    let refused = add(&classical, 1);
+    assert!(
+        stderr(&refused).contains("cnsa-2.0"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!repo.join("sparkles-repo.json").exists());
+    add(&recipient, 0);
+    let slots = json_of(&expect(
+        h,
+        &["repo", "key", "list", "--repo", "enc", "--json"],
+        0,
+    ));
+    let slots = slots["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert!(slots.iter().any(|slot| slot["kekId"] == made["kekId"]));
+    // The policy in the config file also governs later slots.
+    let added = expect(
+        h,
+        &[
+            "repo",
+            "key",
+            "add",
+            "--repo",
+            "enc",
+            "--recipient-file",
+            s(&classical),
+            "--key-label",
+            "classical",
+        ],
+        1,
+    );
+    assert!(stderr(&added).contains("cnsa-2.0"), "{}", stderr(&added));
+    let db = database(h);
+    let create = [
+        "backup", "create", "--loc", &db, "--repo", "enc", "--name", "b1",
+    ];
+    expect(h, &create, 0);
+    expect(h, &["repo", "key", "rotate-master", "--repo", "enc"], 0);
+
+    std::fs::remove_file(&key).unwrap();
+    let with_identity = ["--repository-identity-file", s(&identity)];
+    let restored = h.join("restored");
+    let restore = [
+        "backup",
+        "restore",
+        "--repo",
+        "enc",
+        "b1",
+        "--to",
+        s(&restored),
+    ];
+    expect(h, &[&restore[..], &with_identity].concat(), 0);
+    assert_eq!(count(h, &restored), 2);
+    let rotate = ["repo", "key", "rotate-master", "--repo", "enc"];
+    for command in [&create[..], &rotate[..]] {
+        let refused = expect(h, &[command, &with_identity].concat(), 1);
+        assert!(!stderr(&refused).contains(secret));
+    }
+    let config = std::fs::read_to_string(h.join("config/sparkles/backup.toml")).unwrap();
+    assert!(config.contains("cnsa-2.0"));
+    assert!(!config.contains(secret));
+}
+
 /// The binary with its home, config and cache directories inside `home`.
 #[test]
 #[cfg(all(
@@ -1891,6 +2024,7 @@ fn encrypted_policy_config(
             key: source,
         }],
         single_key_ok: true,
+        ..Default::default()
     });
     file.repositories.insert("enc".into(), table);
     let policy: sparkles::backup::PolicyConfig = serde_json::from_value(serde_json::json!({
@@ -2036,6 +2170,7 @@ fn encrypted_offline_policy_roundtrip_epochs_retention_and_selected_only_inputs(
             },
         }],
         single_key_ok: true,
+        ..Default::default()
     });
     file.repositories.insert("unused".into(), unused);
     std::fs::write(&config, file.to_text().unwrap()).unwrap();

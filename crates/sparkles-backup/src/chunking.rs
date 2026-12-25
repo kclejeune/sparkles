@@ -1,6 +1,8 @@
 //! Opt-in FastCDC for immutable vocabulary files (F11 §6).
 
 use crate::{BackupError, Result};
+#[cfg(feature = "encryption")]
+use aws_lc_rs::hkdf::HKDF_SHA384;
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use serde::{Deserialize, Serialize};
 use sparkles_core::store::{CapturedFile, FileKind};
@@ -111,13 +113,17 @@ pub(crate) fn gear(
     security: &crate::security::Security,
 ) -> Result<Zeroizing<[u64; 256]>> {
     let mut seed: &[u8] = repository.as_bytes();
+    let mut algorithm = HKDF_SHA256;
     #[cfg(feature = "encryption")]
     if let Some(keys) = &security.sealed {
         seed = keys.active().chunker.as_ref();
+        if keys.active().scheme == crate::crypto::objects::Scheme::V2 {
+            algorithm = HKDF_SHA384;
+        }
     }
     #[cfg(not(feature = "encryption"))]
-    let _ = (&mut seed, security);
-    let salt = Salt::new(HKDF_SHA256, repository.as_bytes());
+    let _ = (&mut seed, &mut algorithm, security);
+    let salt = Salt::new(algorithm, repository.as_bytes());
     let prk = salt.extract(seed);
     let mut bytes = Zeroizing::new([0u8; 256 * 8]);
     prk.expand(&[b"sparkles/f11/fastcdc-2016/1/gear"], GearLength)
