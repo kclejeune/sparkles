@@ -27,6 +27,14 @@ describe('watch helpers', () => {
     expect(w.scopeLabel({ scope: 'inferred', depth: 2 })).toBe('Inferred subtree, 2 levels');
   });
 
+  it('says what a truncated watch still matches', () => {
+    for (const scope of ['entity', 'subtree'] as const)
+      expect(w.truncatedNote({ scope }).label).toBe('entity only');
+    const inferred = w.truncatedNote({ scope: 'inferred' });
+    expect(inferred.label).toBe('entity and classification only');
+    expect(inferred.title).toContain('kept classification');
+  });
+
   it('parses a depth from 1 to 1000 or none', () => {
     expect(w.parseDepth('')).toBeUndefined();
     expect(w.parseDepth(' 2 ')).toBe(2);

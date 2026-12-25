@@ -128,6 +128,26 @@ test('watches the inferred subtree and chooses the mail of own commits', async (
   await expect(commit.getByText('inferred', { exact: true })).toBeVisible();
 });
 
+test('says what a watch with a truncated hierarchy still matches', async ({ page, request }) => {
+  for (const scope of ['subtree', 'inferred'])
+    await request.post('/$/watches', {
+      data: { dataset: 'uni', entity: `${UNI}Professor`, scope },
+    });
+  await page.route('**/$/watches', async (route) => {
+    const answer = await route.fetch();
+    const list = await answer.json();
+    for (const w of list.watches ?? []) w.truncated = true;
+    await route.fulfill({ response: answer, json: list });
+  });
+  await page.goto('/ui/watches');
+  const row = (scope: string) =>
+    page.getByRole('row').filter({ has: page.getByRole('cell', { name: scope, exact: true }) });
+  await expect(row('Subtree').getByText('entity only', { exact: true })).toBeVisible();
+  await expect(
+    row('Inferred subtree').getByText('entity and classification only', { exact: true }),
+  ).toBeVisible();
+});
+
 test('stops watching from the entity frame', async ({ page, request }) => {
   const branch = 'watch-stop';
   await newBranch(request, branch);

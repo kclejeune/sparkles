@@ -139,6 +139,17 @@ export function scopeLabel(w: Pick<Watch, 'scope' | 'depth'>): string {
   return `${name}, ${w.depth} ${w.depth === 1 ? 'level' : 'levels'}`;
 }
 
+/** What a watch still matches when its graph's hierarchy is too large to follow. */
+export function truncatedNote(w: Pick<Watch, 'scope'>): { label: string; title: string } {
+  const title = "The graph's hierarchy is too large to follow, so its edges are left out";
+  return w.scope === 'inferred'
+    ? {
+        label: 'entity and classification only',
+        title: `${title} and only the kept classification places names below the entity`,
+      }
+    : { label: 'entity only', title };
+}
+
 /** The watch among `ws` that covers exactly this entity, graph and branch with this scope. */
 export function findWatch(
   ws: Watch[],
@@ -164,7 +175,8 @@ export function parseDepth(s: string): number | undefined | 'invalid' {
 
 /** What a match lists: its members, "N changes" for a summary, or that it is unverified. */
 export function matchText(m: WatchMatch): string {
-  if (!m.exact) return 'Changes not listed (a bulk commit or a gap), so this may not touch it';
+  if (!m.exact)
+    return 'Changes not listed (a bulk commit, a gap or an unread classification), so this may not touch it';
   if (m.summary) return `${m.count} changes under the watched entity`;
   const shown = m.members ?? [];
   const rest = m.count - shown.length;

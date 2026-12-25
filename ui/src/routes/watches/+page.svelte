@@ -17,6 +17,7 @@
     markSeen,
     matchText,
     scopeLabel,
+    truncatedNote,
     watchMatches,
     type Watch,
     type WatchList,
@@ -155,11 +156,10 @@
                   >{w.entity}</button
                 >
                 {#if w.graph}<div class="faint small mono">{w.graph}</div>{/if}
-                {#if w.truncated}<span
-                    class="badge"
-                    title="The graph's hierarchy is too large to follow, so its edges are left out"
-                    >entity only</span
-                  >{/if}
+                {#if w.truncated}
+                  {@const note = truncatedNote(w)}
+                  <span class="badge" title={note.title}>{note.label}</span>
+                {/if}
                 {#if w.overflow}<span class="badge" title="Only the newest 200 matches are kept"
                     >200+</span
                   >{/if}

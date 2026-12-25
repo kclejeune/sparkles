@@ -28,7 +28,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"unread": int() => "The matched commits after `seen`.",
         "latest": int() => "The newest matched commit.",
         *"overflow": boolean() => "Older matches were dropped, since a watch keeps 200.",
-        *"truncated": boolean() => "The graph's hierarchy is too large to follow, so its edges are left out and a subtree matches only the entity.",
+        *"truncated": boolean() => "The graph's hierarchy is too large to follow, so its edges are left out. A `subtree` watch then matches only the entity, and an `inferred` one also matches what the kept classification places below it.",
     }};
     put_obj! { put, "WatchList", "The caller's watches on graphs it can read now.", "watches" => {
         *"watches": sref_array("Watch"),
@@ -47,7 +47,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         *"count": int() => "How many watched IRIs the commit's changes named.",
         "summary": boolean() => "The commit named more IRIs than the `largeCommit` bound, so it is one entry without members.",
         "partial": boolean() => "An ancestor walk stopped at the `maxAncestors` bound, so members may be missing.",
-        *"exact": boolean() => "`false` when the commit's changes were not listed, such as a bulk load, so it may or may not change the entity.",
+        *"exact": boolean() => "`false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read, so it may or may not change the entity.",
         "own": boolean() => "The caller made the commit.",
         "inferred": boolean() => "Some of the members are below the entity in the kept classification alone.",
         *"unread": boolean(),

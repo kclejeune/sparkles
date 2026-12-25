@@ -17036,7 +17036,7 @@ export interface components {
             seen: number;
             /** @description The head when the watch was made. Only later commits match. */
             since: number;
-            /** @description The graph's hierarchy is too large to follow, so its edges are left out and a subtree matches only the entity. */
+            /** @description The graph's hierarchy is too large to follow, so its edges are left out. A `subtree` watch then matches only the entity, and an `inferred` one also matches what the kept classification places below it. */
             truncated: boolean;
             /** @description The matched commits after `seen`. */
             unread: number;
@@ -17081,7 +17081,7 @@ export interface components {
             commit: number;
             /** @description How many watched IRIs the commit's changes named. */
             count: number;
-            /** @description `false` when the commit's changes were not listed, such as a bulk load, so it may or may not change the entity. */
+            /** @description `false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read, so it may or may not change the entity. */
             exact: boolean;
             /** @description Some of the members are below the entity in the kept classification alone. */
             inferred?: boolean;

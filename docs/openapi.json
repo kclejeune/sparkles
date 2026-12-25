@@ -40078,7 +40078,7 @@
             "type": "integer"
           },
           "truncated": {
-            "description": "The graph's hierarchy is too large to follow, so its edges are left out and a subtree matches only the entity.",
+            "description": "The graph's hierarchy is too large to follow, so its edges are left out. A `subtree` watch then matches only the entity, and an `inferred` one also matches what the kept classification places below it.",
             "type": "boolean"
           },
           "unread": {
@@ -40211,7 +40211,7 @@
             "type": "integer"
           },
           "exact": {
-            "description": "`false` when the commit's changes were not listed, such as a bulk load, so it may or may not change the entity.",
+            "description": "`false` when the commit's changes were not listed, such as a bulk load, or when the kept classification of an `inferred` watch could not be read, so it may or may not change the entity.",
             "type": "boolean"
           },
           "inferred": {
