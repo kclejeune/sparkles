@@ -827,7 +827,7 @@ fn checks_share_target_admission_across_shapes_without_double_charging_the_same_
 }
 
 #[test]
-fn forms_admit_static_target_expressions_and_refuse_unadmitted_data_reading_producers() {
+fn forms_check_shapes_whose_target_expressions_are_static_or_read_the_data() {
     let (ds, settings) = dataset();
     add_check_shape(
         &ds,
@@ -862,26 +862,22 @@ fn forms_admit_static_target_expressions_and_refuse_unadmitted_data_reading_prod
             .fields
             .is_empty()
     );
+    // a data-reading target applies to the resource the data names, and to no other
+    let shapes_of = |focus: &str| model(&ds, &settings, focus)["shapes"]["nodeShapes"].to_string();
+    assert!(shapes_of("alice").contains(&ex("Dynamic")));
+    assert!(!shapes_of("bob").contains(&ex("Dynamic")));
     let before = ds.snapshot();
-    let error = ds
-        .forms()
-        .model(
-            &FormRequest::new(ex("alice"), settings.clone()),
-            &Default::default(),
-        )
-        .expect_err("unadmitted target producers must refuse before form applicability evaluation");
+    let mut change = name_check(settings, "x");
+    change.changes[0].add.clear();
+    let check = ds.forms().check(&change, &Default::default()).unwrap();
+    assert_eq!(check.conforms, Some(false));
     assert!(
-        matches!(error, sparkles::Error::Unsupported(_)),
-        "{error:?}"
-    );
-    assert!(
-        ds.forms()
-            .check(&name_check(settings, "x"), &Default::default())
-            .is_err()
+        check
+            .results
+            .unwrap()
+            .iter()
+            .any(|r| r["sourceConstraintComponent"]["value"]
+                == "http://www.w3.org/ns/shacl#MinCountConstraintComponent"),
     );
     assert_eq!(ds.snapshot().commit, before.commit);
-    assert_eq!(
-        ds.snapshot().lookup_term(&lit("x")),
-        before.lookup_term(&lit("x"))
-    );
 }

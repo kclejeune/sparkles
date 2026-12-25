@@ -128,6 +128,7 @@ impl Engine<'_> {
     fn charge(&self, cx: &mut Cx, n: usize) -> Result<()> {
         cx.expr_work = cx.expr_work.saturating_add(1);
         self.over_budget(cx)?;
+        self.controls.spend(1 + n as u64)?;
         let before = cx.expr_seen;
         cx.expr_seen = before.saturating_add(1 + n as u64);
         if before / EXPR_CHECK_EVERY != cx.expr_seen / EXPR_CHECK_EVERY {
@@ -158,6 +159,7 @@ impl Engine<'_> {
     fn append(&self, cx: &mut Cx, out: &mut Vec<Id>, next: Vec<Id>) -> Result<()> {
         cx.expr_work = cx.expr_work.saturating_add(next.len() as u64);
         self.over_budget(cx)?;
+        self.controls.spend(next.len() as u64)?;
         out.extend(next);
         Ok(())
     }

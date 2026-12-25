@@ -801,17 +801,17 @@ impl Forms {
             )
             .map_err(crate::handles::from_anyhow)?
         } else {
-            // A form build decides applicability before the check's later discovery.
-            // Refuse an unadmitted target-list producer before that first evaluation.
-            sparkles_shacl::incremental::check_target_producers(
+            // A target expression or filter may read the data, so applicability has the
+            // same allowance as the check's later discovery.
+            sparkles_shacl::incremental::shapes_for_node_bounded(
+                read.snap(),
                 &shapes,
+                &focus,
                 &vopts,
                 opts.max_memory_bytes
                     .map_or(100_000, |bytes| (bytes / 128).min(100_000)),
             )
-            .map_err(crate::handles::from_anyhow)?;
-            sparkles_shacl::shapes_for_node(read.snap(), &shapes, &focus, &vopts)
-                .map_err(crate::handles::from_anyhow)?
+            .map_err(crate::handles::from_anyhow)?
         };
         let layout = form_layout_with(&shapes, &node_shapes, &mut || {
             limits.unit().map_err(anyhow::Error::new)

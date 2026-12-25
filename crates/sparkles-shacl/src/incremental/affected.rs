@@ -32,30 +32,41 @@ impl Default for AffectedLimits {
     }
 }
 
-/// Admit target-expression producers before form model construction can evaluate
-/// them to decide field applicability. This performs no data query or target output.
-pub fn check_target_producers(
+/// The shapes whose targets select `node`, in shape order, as
+/// [`shapes_for_node`](crate::shapes_for_node) finds them, with every read counted against
+/// `max_work`. A form decides which fields apply with it before the check runs, so a target
+/// expression or filter that reads too much is refused there and not evaluated in full.
+pub fn shapes_for_node_bounded(
+    snap: &Arc<Snapshot>,
     shapes: &Shapes,
+    node: &Term,
     opts: &ValidateOptions,
     max_work: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<crate::shapes::ShapeId>> {
+    let normalized = deadline_options(opts, std::time::Instant::now());
+    let opts = &normalized;
     let mut work = Work::new(opts, max_work);
-    for shape in &shapes.shapes {
+    let (mut data, ids) = DataGraph::new_checked(
+        snap.clone(),
+        opts.data_graph.as_deref(),
+        &opts.extra_graphs,
+        &opts.exclude_graphs,
+        shapes,
+        || work.check(),
+    )?;
+    let focus = crate::validate::resolve_focus(&mut data, node, shapes);
+    let targets = Targets::new(&data, Engine::new(shapes, &data, ids, opts)?, &work);
+    let mut out = Vec::new();
+    for (si, shape) in shapes.shapes.iter().enumerate() {
         work.charge()?;
-        if shape.deactivated {
-            continue;
-        }
-        for target in &shape.targets {
-            match target {
-                crate::Target::Expr(e) => {
-                    super::targets::static_expression(shapes, *e, 0, &mut work)?
-                }
-                crate::Target::Where(w) => super::targets::local_filter(shapes, *w, 0, &mut work)?,
-                _ => {}
-            }
+        if !shape.targets.is_empty()
+            && !shape.deactivated
+            && targets.contains(si, focus, &mut work)?
+        {
+            out.push(si);
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn deadline_options(opts: &ValidateOptions, start: std::time::Instant) -> ValidateOptions {
@@ -113,12 +124,6 @@ pub fn validate_affected(
     if let Some(e) = failure {
         return Err(e.into());
     }
-    if model.producer_refused {
-        return Err(Error::unsupported(
-            "form query dependency requires an early-bounded localization producer",
-        )
-        .into());
-    }
     let (mut post, ids) = DataGraph::new_checked(
         after.clone(),
         opts.data_graph.as_deref(),
@@ -127,7 +132,7 @@ pub fn validate_affected(
         shapes,
         || work.check(),
     )?;
-    let (pre, _) = DataGraph::new_checked(
+    let (pre, pre_ids) = DataGraph::new_checked(
         before.clone(),
         opts.data_graph.as_deref(),
         &opts.extra_graphs,
@@ -169,8 +174,14 @@ pub fn validate_affected(
         }
     }
     let candidates = bounded::candidates(&model, [&post, &pre], triples, &direct, &mut work)?;
-    let engine = Engine::new(shapes, &post, ids.clone(), opts)?;
-    let targets = Targets::new(&post, &engine);
+    let targets = Targets::new(&post, Engine::new(shapes, &post, ids.clone(), opts)?, &work);
+    // a target that reads the data anywhere is compared between the two states
+    let earlier = if model.dynamic.is_empty() {
+        None
+    } else {
+        let engine = Engine::new(shapes, &pre, pre_ids, opts)?;
+        Some(Targets::new(&pre, engine, &work))
+    };
     let mut extra_seen = FxHashSet::default();
     let mut selections = Vec::new();
     for (si, candidate_nodes) in candidates.into_iter().enumerate() {
@@ -211,6 +222,13 @@ pub fn validate_affected(
             Some(nodes) => {
                 for id in nodes {
                     if targets.contains(si, id, &mut work)? {
+                        admit(id, &mut work)?;
+                    }
+                }
+                if let Some(earlier) = &earlier
+                    && model.dynamic.contains(&si)
+                {
+                    for id in targets.added(earlier, si, &mut work)? {
                         admit(id, &mut work)?;
                     }
                 }
@@ -274,7 +292,12 @@ mod tests {
         let shapes = Shapes::parse("", sparkles_core::io::RdfFormat::Turtle, None).unwrap();
         let snap = store.snapshot();
 
-        check_target_producers(&shapes, &opts, 100).unwrap();
+        let node = Term::NamedNode(oxrdf::NamedNode::new("urn:n").unwrap());
+        assert!(
+            shapes_for_node_bounded(&snap, &shapes, &node, &opts, 100)
+                .unwrap()
+                .is_empty()
+        );
         let report = validate_affected(
             &snap,
             &snap,

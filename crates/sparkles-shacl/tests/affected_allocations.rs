@@ -273,11 +273,12 @@ fn data_reading_target_filters_refuse_before_eager_membership_reads() {
                 },
             )
         });
-        let error = result.expect_err("data-reading target membership needs producer admission");
+        let error =
+            result.expect_err("a target filter past the allowance must not decide membership");
         assert!(
             matches!(
                 error.downcast_ref::<sparkles_core::Error>(),
-                Some(sparkles_core::Error::Unsupported(_))
+                Some(sparkles_core::Error::BudgetExceeded(_))
             ),
             "{error:#}"
         );

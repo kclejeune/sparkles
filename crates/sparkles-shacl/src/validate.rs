@@ -18,7 +18,7 @@ use sparkles_core::store::tier::validation_chunks;
 use sparkles_core::xsd;
 use std::cmp::Ordering;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 /// Validation options.
@@ -126,6 +126,36 @@ pub(crate) fn merge_cancellation(
 pub(crate) struct ValidationControls {
     pub deadline: Option<Instant>,
     pub cancellation: Option<sparkles_core::task::Cancellation>,
+    /// the shared work allowance of a form check's target discovery
+    pub meter: Option<Meter>,
+}
+
+/// A work allowance that an engine shares with the discovery that runs it. Every row a
+/// data read visits, every node an expression produces and every row an embedded query
+/// produces counts against it, so an evaluation stops before it can outgrow the allowance.
+#[derive(Clone)]
+pub(crate) struct Meter {
+    pub used: Arc<AtomicU64>,
+    pub limit: u64,
+}
+
+impl Meter {
+    fn spend(&self, units: u64) -> sparkles_core::Result<()> {
+        let requested = self
+            .used
+            .fetch_add(units, AtomicOrdering::Relaxed)
+            .saturating_add(units);
+        if requested > self.limit {
+            return Err(sparkles_core::Error::BudgetExceeded(
+                sparkles_core::Budget {
+                    kind: sparkles_core::BudgetKind::ValidationWork,
+                    limit: self.limit,
+                    requested,
+                },
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ValidationControls {
@@ -133,14 +163,24 @@ impl ValidationControls {
         Self {
             deadline: normalize_deadline(opts.deadline, opts.timeout, Instant::now()),
             cancellation: merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref()),
+            meter: None,
         }
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.deadline.is_some() || self.cancellation.is_some()
+        self.deadline.is_some() || self.cancellation.is_some() || self.meter.is_some()
+    }
+
+    /// Count `units` of work that no data read has counted.
+    pub(crate) fn spend(&self, units: u64) -> sparkles_core::Result<()> {
+        match &self.meter {
+            Some(meter) => meter.spend(units),
+            None => Ok(()),
+        }
     }
 
     fn check(&self) -> sparkles_core::Result<()> {
+        self.spend(1)?;
         if let Some(cancellation) = &self.cancellation {
             cancellation.check()?;
         }
@@ -722,6 +762,20 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Count every read and evaluation of this engine against `meter`, the work that its
+    /// embedded queries do and the memory they hold included.
+    pub(crate) fn metered(&mut self, meter: Meter) {
+        let memory = meter.limit.saturating_mul(128);
+        self.max_expr_work = self.max_expr_work.min(meter.limit);
+        self.query_memory = Some(self.query_memory.map_or(memory, |m| m.min(memory)));
+        self.query_limits = Some(sparkles_core::sparql::QueryOptions {
+            max_rows_produced: Some(meter.limit),
+            work: Some(meter.used.clone()),
+            ..self.query_limits.take().unwrap_or_default()
+        });
+        self.controls.meter = Some(meter);
+    }
+
     pub(crate) fn check_limits(&self) -> Result<()> {
         self.check_data_scan().map_err(Into::into)
     }
@@ -1275,6 +1329,8 @@ impl<'a> Engine<'a> {
         if let Some(sub) = self.shape_subpaths[si]
             && !self.has_result_cap()
             && self.path_cache.is_enabled()
+            // the cached traversal polls once per block of rows, and a meter counts each
+            && self.controls.meter.is_none()
         {
             return self.eval_subpath(sub, focus);
         }

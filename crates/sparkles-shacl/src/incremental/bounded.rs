@@ -3,12 +3,15 @@
 use super::CPath;
 use crate::ValidateOptions;
 use crate::data::DataGraph;
+use crate::validate::Meter;
 use rustc_hash::FxHashSet;
 use sparkles_core::error::{Budget, BudgetKind, Error, Result};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::store::Chunk;
 use sparkles_core::view_contract::budget::budget_error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// One allowance is shared by all paths, shapes and both snapshots. Every scanned
@@ -42,6 +45,21 @@ impl<'a> Work<'a> {
     /// can require several structural and retention steps.
     pub(crate) fn reverse(opts: &'a ValidateOptions, visits: usize) -> Self {
         Self::new(opts, (visits as u64).saturating_mul(8))
+    }
+
+    /// Run an engine that counts its work on `meter`, starting from what is used so far.
+    pub(super) fn metered<T>(&mut self, meter: &Meter, run: impl FnOnce() -> T) -> T {
+        meter.used.store(self.used, Ordering::Relaxed);
+        let out = run();
+        self.used = meter.used.load(Ordering::Relaxed);
+        out
+    }
+
+    pub(super) fn meter(&self) -> Meter {
+        Meter {
+            used: Arc::new(AtomicU64::new(self.used)),
+            limit: self.limit,
+        }
     }
 
     pub(crate) fn charge(&mut self) -> Result<()> {
@@ -447,6 +465,42 @@ impl Delta {
     }
 }
 
+/// The shapes with a disconnected query pattern that a change matches. Such a change can
+/// alter the result at every target of the shape.
+fn watched(
+    model: &super::Model,
+    changes: &Delta,
+    data: &DataGraph,
+    work: &mut Work<'_>,
+) -> Result<FxHashSet<crate::shapes::ShapeId>> {
+    let mut out = FxHashSet::default();
+    for (name, watches) in &model.watched {
+        work.charge()?;
+        let Some(p) = data.snap.lookup_iri(name.as_str()) else {
+            continue;
+        };
+        let start = changes.rows.partition_point(|row| row[1] < p);
+        for row in changes.rows[start..].iter().take_while(|row| row[1] == p) {
+            for &(si, index) in watches {
+                work.charge()?;
+                let watch = &model.watches[index];
+                let matches = |node: &Option<oxrdf::NamedNode>, id: Id| {
+                    node.as_ref()
+                        .is_none_or(|n| data.snap.lookup_iri(n.as_str()) == Some(id))
+                };
+                if !out.contains(&si)
+                    && matches(&watch.subject, row[0])
+                    && matches(&watch.object, row[2])
+                {
+                    work.charge()?;
+                    out.insert(si);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Conservative candidate roots per localized shape. Global shapes are marked
 /// separately and require complete bounded actual-target admission by the caller.
 /// Both data states use the vocabulary of one writer's before/after snapshots.
@@ -504,12 +558,17 @@ pub(super) fn candidates(
     )?;
     let mut cache = FxHashMap::default();
     let mut selections = Vec::new();
-    for plan in &model.plans {
+    let watched = watched(model, &changes, post, work)?;
+    for (si, plan) in model.plans.iter().enumerate() {
         work.charge()?;
         let Some(Plan::Local(groups)) = plan else {
             selections.push(None);
             continue;
         };
+        if watched.contains(&si) {
+            selections.push(None);
+            continue;
+        }
         let mut nodes = Vec::new();
         let mut seen = FxHashSet::default();
         for group in groups {

@@ -12974,11 +12974,15 @@ discovery returns an error without a partial successful report. Existing violati
 admitted targets remain visible. Globally dependent shapes use their own actual targets
 within that allowance, without validating every unrelated shape.
 
-Forms preflight target-node expression producers before deciding field applicability.
-Graph-free constants, lists, focus variables, basic list operators, conditionals and
-simple aggregates are admitted. Other producers currently return an explicit unsupported
-error. This forms boundary does not change ordinary SHACL validation. Discovery bounds
-cover its target selection and work, not all SHACL heap use or cold index decoding.
+Target-node expressions and the filters of `sh:targetWhere` may read the data. Forms
+evaluate them within the work allowance of the discovery, both to decide which fields apply
+and to find the targets a change selects, and an evaluation that needs more refuses the
+request. SHACL-SPARQL constraints are followed from the changed triples to the resources
+whose results they can change, through joins and through the property functions for lists
+and containers. A shape whose query reads data that no pattern connects to its focus node
+validates all its actual targets within the same allowance. Ordinary SHACL validation has
+no such allowance. Discovery bounds cover target selection and work, not all SHACL heap use
+or cold index decoding.
 
 ### The form model
 

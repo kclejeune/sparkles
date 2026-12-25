@@ -1,195 +1,76 @@
 //! Complete bounded target admission for affected form checks.
+//!
+//! Membership of a node, an instance or a predicate's subject reads one index range, which
+//! the discovery's own visitors charge row by row. A target expression and the filter of
+//! `sh:targetWhere` can read anything, so the engine evaluates them with the discovery's
+//! allowance as its meter. Either the evaluation finishes and its answer is complete, or it
+//! stops with the budget error before it can outgrow the allowance.
 
 use super::bounded::{self, Work};
 use crate::data::DataGraph;
 use crate::nodeeval::Scope;
-use crate::nodeexpr::{Expr, ExprId};
-use crate::shapes::{Candidates, Constraint, ShapeId, Shapes, Target};
-use crate::validate::{Cx, Engine};
-use sparkles_core::error::{Error, Result};
+use crate::nodeexpr::ExprId;
+use crate::shapes::{Candidates, ShapeId, Target};
+use crate::validate::{Cx, Engine, Meter};
+use rustc_hash::FxHashSet;
+use sparkles_core::error::Result;
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use std::rc::Rc;
 
-/// Admit graph-free expression producers before invoking the existing evaluator.
-/// Shared subexpressions count each time, so doubling expressions cannot evade it.
-pub(super) fn static_expression(
-    shapes: &Shapes,
-    e: ExprId,
-    depth: usize,
-    work: &mut Work<'_>,
-) -> Result<()> {
-    work.charge()?;
-    if depth > 64 {
-        return Err(Error::unsupported(
-            "form target expression exceeds bounded discovery depth",
-        ));
-    }
-    let next = depth + 1;
-    match &shapes.exprs[e] {
-        Expr::Const(_) | Expr::Empty | Expr::Var(_) => {}
-        Expr::List(nodes) => {
-            for _ in nodes {
-                work.charge()?;
-            }
-        }
-        Expr::Concat(xs) | Expr::Intersection(xs) => {
-            for &x in xs {
-                static_expression(shapes, x, next, work)?;
-            }
-        }
-        Expr::Distinct(x)
-        | Expr::Exists(x)
-        | Expr::Count(x)
-        | Expr::Min(x)
-        | Expr::Max(x)
-        | Expr::Sum(x)
-        | Expr::Limit { nodes: x, .. }
-        | Expr::Offset { nodes: x, .. } => static_expression(shapes, *x, next, work)?,
-        Expr::Remove { nodes, remove } => {
-            static_expression(shapes, *nodes, next, work)?;
-            static_expression(shapes, *remove, next, work)?;
-        }
-        Expr::If { cond, then, els } => {
-            static_expression(shapes, *cond, next, work)?;
-            for &x in [then, els].into_iter().flatten() {
-                static_expression(shapes, x, next, work)?;
-            }
-        }
-        _ => {
-            return Err(Error::unsupported(
-                "form target expression requires an early-bounded data-reading producer",
-            ));
-        }
-    }
-    Ok(())
-}
+type ExpressionCache = std::collections::BTreeMap<(ShapeId, ExprId), Rc<FxHashSet<Id>>>;
 
-/// Filters that inspect only their input node may use the existing evaluator.
-/// Graph-reading filters need an early-bounded data producer before form admission.
-pub(super) fn local_filter(
-    shapes: &Shapes,
-    shape: ShapeId,
-    depth: usize,
-    work: &mut Work<'_>,
-) -> Result<()> {
-    work.charge()?;
-    if depth > 64 {
-        return Err(Error::unsupported(
-            "form target filter exceeds bounded discovery depth",
-        ));
-    }
-    let shape = &shapes.shapes[shape];
-    if shape.deactivated {
-        return Ok(());
-    }
-    if shape.path.is_some()
-        || shape.values.is_some()
-        || shape.default_value.is_some()
-        || shape.deactivated_expr.is_some()
-    {
-        return Err(Error::unsupported(
-            "form target filter requires an early-bounded data-reading producer",
-        ));
-    }
-    for constraint in &shape.constraints {
-        work.charge()?;
-        match constraint {
-            Constraint::Datatype(_)
-            | Constraint::NodeKind(_)
-            | Constraint::MinCount(_)
-            | Constraint::MaxCount(_)
-            | Constraint::MinExclusive(..)
-            | Constraint::MinInclusive(..)
-            | Constraint::MaxExclusive(..)
-            | Constraint::MaxInclusive(..)
-            | Constraint::MinLength(_)
-            | Constraint::MaxLength(_)
-            | Constraint::Pattern(_)
-            | Constraint::UniqueLang
-            | Constraint::HasValue(_) => {}
-            Constraint::LanguageIn(xs) => {
-                for _ in xs {
-                    work.charge()?;
-                }
-            }
-            Constraint::In(xs) => {
-                for _ in xs {
-                    work.charge()?;
-                }
-            }
-            Constraint::Not(s) | Constraint::Node(s) | Constraint::Property(s) => {
-                local_filter(shapes, *s, depth + 1, work)?
-            }
-            Constraint::And(ss) | Constraint::Or(ss) | Constraint::Xone(ss) => {
-                for &s in ss {
-                    local_filter(shapes, s, depth + 1, work)?;
-                }
-            }
-            _ => {
-                return Err(Error::unsupported(
-                    "form target filter requires an early-bounded data-reading producer",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-type ExpressionCache = std::collections::BTreeMap<(ShapeId, ExprId), Rc<Vec<Id>>>;
-
-pub(super) struct Targets<'a, 'b> {
+pub(super) struct Targets<'a> {
     pub(super) data: &'a DataGraph,
-    pub(super) engine: &'b Engine<'a>,
-    filters: std::cell::RefCell<rustc_hash::FxHashSet<ShapeId>>,
+    engine: Engine<'a>,
+    meter: Meter,
     expressions: std::cell::RefCell<ExpressionCache>,
 }
 
-impl<'a, 'b> Targets<'a, 'b> {
-    pub(super) fn new(data: &'a DataGraph, engine: &'b Engine<'a>) -> Self {
+impl<'a> Targets<'a> {
+    pub(super) fn new(data: &'a DataGraph, mut engine: Engine<'a>, work: &Work<'_>) -> Self {
+        let meter = work.meter();
+        engine.metered(meter.clone());
         Self {
             data,
             engine,
+            meter,
             expressions: Default::default(),
-            filters: Default::default(),
         }
     }
 
+    /// The nodes a target expression computes, with the shape as its focus node.
     fn expression(
         &self,
         e: ExprId,
         shape: ShapeId,
         work: &mut Work<'_>,
-    ) -> anyhow::Result<Rc<Vec<Id>>> {
+    ) -> anyhow::Result<Rc<FxHashSet<Id>>> {
+        work.charge()?;
         if let Some(nodes) = self.expressions.borrow().get(&(shape, e)) {
-            for _ in nodes.iter() {
-                work.charge()?;
-            }
             return Ok(nodes.clone());
         }
-        static_expression(self.engine.shapes, e, 0, work)?;
-        let focus = self.engine.lit_id(&self.engine.shapes.shapes[shape].node);
-        let nodes = self
-            .engine
-            .eval(e, focus, &Scope::default(), &mut Cx::default())?;
-        for _ in &nodes {
+        let nodes = work.metered(&self.meter, || {
+            let focus = self.engine.lit_id(&self.engine.shapes.shapes[shape].node);
+            self.engine
+                .eval(e, focus, &Scope::default(), &mut Cx::default())
+        })?;
+        let mut set = FxHashSet::default();
+        for n in nodes {
             work.charge()?;
+            set.insert(n);
         }
-        let nodes = Rc::new(nodes);
+        let set = Rc::new(set);
         self.expressions
             .borrow_mut()
-            .insert((shape, e), nodes.clone());
-        Ok(nodes)
+            .insert((shape, e), set.clone());
+        Ok(set)
     }
 
-    fn admit_filter(&self, shape: ShapeId, work: &mut Work<'_>) -> Result<()> {
-        work.charge()?;
-        if !self.filters.borrow().contains(&shape) {
-            local_filter(self.engine.shapes, shape, 0, work)?;
-            work.charge()?;
-            self.filters.borrow_mut().insert(shape);
-        }
-        Ok(())
+    fn conforms(&self, shape: ShapeId, node: Id, work: &mut Work<'_>) -> anyhow::Result<bool> {
+        work.metered(&self.meter, || {
+            self.engine.conforms(shape, node, &mut Cx::default())
+        })
     }
 
     fn where_candidates(&self, shape: ShapeId, work: &mut Work<'_>) -> anyhow::Result<Vec<Id>> {
@@ -247,13 +128,11 @@ impl<'a, 'b> Targets<'a, 'b> {
                 }
                 Target::Expr(e) => self.expression(e, shape, work)?.contains(&focus),
                 Target::Where(w) => {
-                    self.admit_filter(w, work)?;
                     let narrowed = !matches!(
                         self.engine.shapes.candidates(w),
                         Candidates::All | Candidates::Terms(_)
                     );
-                    (narrowed || self.is_node(focus, work)?)
-                        && self.engine.conforms(w, focus, &mut Cx::default())?
+                    (narrowed || self.is_node(focus, work)?) && self.conforms(w, focus, work)?
                 }
             };
             if hit {
@@ -298,10 +177,9 @@ impl<'a, 'b> Targets<'a, 'b> {
                     }
                 }
                 Target::Where(w) => {
-                    self.admit_filter(w, work)?;
                     for n in self.where_candidates(w, work)? {
                         work.charge()?;
-                        if self.engine.conforms(w, n, &mut Cx::default())? {
+                        if self.conforms(w, n, work)? {
                             emit(n, work)?;
                         }
                     }
@@ -309,5 +187,39 @@ impl<'a, 'b> Targets<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    /// The targets of a shape that `before` does not select for it: the ones a change adds.
+    /// A term that one state holds and the other computes has two ids, so such ids are
+    /// compared by term.
+    pub(super) fn added(
+        &self,
+        before: &Targets<'_>,
+        shape: ShapeId,
+        work: &mut Work<'_>,
+    ) -> anyhow::Result<Vec<Id>> {
+        let mut known = FxHashSet::default();
+        let mut computed = FxHashSet::default();
+        before.visit_all(shape, work, &mut |n, work| {
+            work.charge()?;
+            if n.tag() == Tag::Local {
+                computed.extend(before.data.term(n));
+            } else {
+                known.insert(n);
+            }
+            Ok(())
+        })?;
+        let mut out = Vec::new();
+        self.visit_all(shape, work, &mut |n, work| {
+            work.charge()?;
+            let held = (n.tag() != Tag::Local && known.contains(&n))
+                || (!computed.is_empty()
+                    && self.data.term(n).is_some_and(|t| computed.contains(&t)));
+            if !held {
+                out.push(n);
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 }

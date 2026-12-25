@@ -27,11 +27,11 @@
 //! close their read paths when the analysis returns to the repeated shape.
 
 mod affected;
-mod analysis_control;
+pub(crate) mod analysis_control;
 pub(crate) mod bounded;
 mod query_reads;
 mod targets;
-pub use affected::{AffectedLimits, check_target_producers, validate_affected};
+pub use affected::{AffectedLimits, shapes_for_node_bounded, validate_affected};
 
 use crate::data::DataGraph;
 use crate::nodeexpr::{Expr, ExprId};
@@ -623,7 +623,9 @@ impl<'a> Changed<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     globals: Vec<(ShapeId, Fallback)>,
-    producer_refused: bool,
+    /// the shapes some of whose targets the analysis for a form check does not localize.
+    /// Such a check compares their targets before and after the change.
+    dynamic: FxHashSet<ShapeId>,
     /// per shape: `None` for shapes that are not validated on their own (no targets, or
     /// deactivated)
     plans: Vec<Option<Plan>>,
@@ -648,7 +650,6 @@ const MAX_DEPS: usize = 4096;
 const MAX_EXPR_STEPS: usize = 100_000;
 
 struct Analyzer<'a, 'c> {
-    producer_refused: bool,
     shapes: &'a Shapes,
     control: Option<&'c mut dyn FnMut() -> Result<(), Fallback>>,
     memo: Vec<Option<Result<Vec<Dep>, Fallback>>>,
@@ -687,30 +688,32 @@ impl Analyzer<'_, '_> {
         query: &spargebra::Query,
         anchors: &[(&str, Vec<PropertyPath>)],
     ) -> Result<Vec<Dep>, Fallback> {
+        if query.dataset().is_some() {
+            return Err(Fallback::Sparql);
+        }
         if self.control.is_none() {
-            if query.dataset().is_some() {
-                return Err(Fallback::Sparql);
-            }
             if let Some(reads) = crate::localize::reads(query, anchors) {
                 return Ok(reads.into_iter().map(Dep::from).collect());
             }
-            return query_reads::split(query, anchors, &mut self.watches);
+            return query_reads::split(query, anchors, &mut self.watches, &mut None);
         }
-        match query_reads::reads(query, anchors, &mut self.control)? {
-            query_reads::Reads::Local(reads) => {
-                let mut out = Vec::new();
-                for read in reads {
-                    self.check()?;
-                    out.push(Dep::from(read));
-                }
-                Ok(out)
+        let reads = match query_reads::reads(query, anchors, &mut self.control)? {
+            query_reads::Reads::Local(reads) => Some(reads),
+            // the query is unrelated to its focus node, so every target is validated
+            query_reads::Reads::Global => return Err(Fallback::Sparql),
+            query_reads::Reads::Indirect => {
+                crate::localize::reads_controlled(query, anchors, &mut self.control)?
             }
-            query_reads::Reads::Global => Err(Fallback::Sparql),
-            query_reads::Reads::Unsupported => {
-                self.producer_refused = true;
-                Err(Fallback::Sparql)
-            }
+        };
+        let Some(reads) = reads else {
+            return query_reads::split(query, anchors, &mut self.watches, &mut self.control);
+        };
+        let mut out = Vec::new();
+        for read in reads {
+            self.check()?;
+            out.push(Dep::from(read));
         }
+        Ok(out)
     }
 
     fn pred(&mut self, t: crate::shapes::Tid) -> Result<Option<NamedNode>, Fallback> {
@@ -1290,7 +1293,6 @@ impl Model {
             }
         }
         let mut a = Analyzer {
-            producer_refused: false,
             shapes,
             control,
             memo: vec![None; n],
@@ -1302,6 +1304,7 @@ impl Model {
             expr_steps: 0,
         };
         let mut plans = vec![None; n];
+        let mut dynamic = FxHashSet::default();
         let mut watched: FxHashMap<_, Vec<_>> = FxHashMap::default();
         // per shape: its class targets, when they are its only read of `rdf:type` at the
         // focus node
@@ -1335,6 +1338,10 @@ impl Model {
                             Target::Expr(e) => {
                                 a.expr_steps = 0;
                                 if let Err(f) = a.expr_deps(e, &None, &None, &mut Vec::new()) {
+                                    if controlled {
+                                        dynamic.insert(si);
+                                        continue;
+                                    }
                                     global = Some(f);
                                     break;
                                 }
@@ -1345,6 +1352,10 @@ impl Model {
                             Target::Where(w) => {
                                 match a.deps(w) {
                                     Ok(d) => deps.extend(d),
+                                    Err(_) if controlled => {
+                                        dynamic.insert(si);
+                                        continue;
+                                    }
                                     Err(f) => {
                                         global = Some(f);
                                         break;
@@ -1475,7 +1486,7 @@ impl Model {
                     _ => None,
                 })
                 .collect(),
-            producer_refused: a.producer_refused,
+            dynamic,
             plans,
             reads,
             uses_classes: a.uses_classes,

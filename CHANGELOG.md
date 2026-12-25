@@ -759,6 +759,15 @@
   `sparkles_shacl::guard::ValidationConfig` and `sparkles_shex::guard::ShexValidationConfig`
   have a new public field `record`.
 
+### Shape-driven forms
+
+- **Data-reading targets and queries in form checks (`615`).** Form models and checks
+  evaluate target expressions and `sh:targetWhere` filters that read the data within the
+  discovery allowance, and follow SHACL-SPARQL dependencies through joins and the
+  list and container property functions. Other computed predicates validate the actual
+  targets of their shape. A check of such shapes is refused only when it needs more than
+  the allowance.
+
 ### Storage formats, Core Horn, Windows and workspace hygiene
 
 - **Opt-in Format 6 and Format 7 storage formats (`W3-O1b`, Readers 18–20).** Added

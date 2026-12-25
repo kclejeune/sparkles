@@ -5,7 +5,7 @@ use oxrdf::NamedNode;
 
 type Control<'a> = Option<&'a mut dyn FnMut() -> Result<(), Fallback>>;
 
-pub(super) fn charge(control: &mut Control<'_>) -> Result<(), Fallback> {
+pub(crate) fn charge(control: &mut Control<'_>) -> Result<(), Fallback> {
     match control {
         Some(check) => check(),
         None => Ok(()),
@@ -14,7 +14,7 @@ pub(super) fn charge(control: &mut Control<'_>) -> Result<(), Fallback> {
 
 /// Lexical copies contribute one work unit per 128-byte chunk. Check each chunk
 /// before cloning, including a single predicate with a very large IRI.
-pub(super) fn admit_iri(iri: &NamedNode, control: &mut Control<'_>) -> Result<(), Fallback> {
+pub(crate) fn admit_iri(iri: &NamedNode, control: &mut Control<'_>) -> Result<(), Fallback> {
     if control.is_none() {
         return Ok(());
     }
@@ -24,7 +24,7 @@ pub(super) fn admit_iri(iri: &NamedNode, control: &mut Control<'_>) -> Result<()
     Ok(())
 }
 
-pub(super) fn admit_path(path: &PropertyPath, control: &mut Control<'_>) -> Result<(), Fallback> {
+pub(crate) fn admit_path(path: &PropertyPath, control: &mut Control<'_>) -> Result<(), Fallback> {
     if control.is_none() {
         return Ok(());
     }
@@ -44,7 +44,7 @@ pub(super) fn admit_path(path: &PropertyPath, control: &mut Control<'_>) -> Resu
     Ok(())
 }
 
-pub(super) fn admit_prefix(
+pub(crate) fn admit_prefix(
     paths: &[PropertyPath],
     control: &mut Control<'_>,
 ) -> Result<(), Fallback> {
@@ -58,7 +58,7 @@ pub(super) fn admit_prefix(
     Ok(())
 }
 
-pub(super) fn prefix(
+pub(crate) fn prefix(
     paths: &[PropertyPath],
     control: &mut Control<'_>,
 ) -> Result<Vec<PropertyPath>, Fallback> {
@@ -66,7 +66,7 @@ pub(super) fn prefix(
     Ok(paths.to_vec())
 }
 
-pub(super) fn pre(
+pub(crate) fn pre(
     paths: &Option<Vec<PropertyPath>>,
     control: &mut Control<'_>,
 ) -> Result<Option<Vec<PropertyPath>>, Fallback> {
@@ -102,7 +102,7 @@ pub(super) fn result(
     }
 }
 
-pub(super) fn nnf(
+pub(crate) fn nnf(
     path: &PropertyPath,
     inverse: bool,
     control: &mut Control<'_>,
@@ -141,7 +141,7 @@ pub(super) fn nnf(
 
 type Step = (Vec<PropertyPath>, NamedNode, Dir);
 
-pub(super) fn steps(path: &PropertyPath, control: &mut Control<'_>) -> Result<Vec<Step>, Fallback> {
+pub(crate) fn steps(path: &PropertyPath, control: &mut Control<'_>) -> Result<Vec<Step>, Fallback> {
     if control.is_none() {
         return Ok(super::steps(path));
     }

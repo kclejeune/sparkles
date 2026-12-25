@@ -14,7 +14,8 @@ type Control<'a> = Option<&'a mut dyn FnMut() -> Result<(), Fallback>>;
 pub(super) enum Reads {
     Local(Vec<Read>),
     Global,
-    Unsupported,
+    /// some pattern is not directly anchored, which the connected analysis decides
+    Indirect,
 }
 
 fn anchor<'a>(
@@ -141,22 +142,11 @@ pub(super) fn reads(
     anchors: &[(&str, Vec<PropertyPath>)],
     control: &mut Control<'_>,
 ) -> Result<Reads, Fallback> {
-    let (Query::Select {
-        pattern, dataset, ..
-    }
-    | Query::Ask {
-        pattern, dataset, ..
-    }
-    | Query::Construct {
-        pattern, dataset, ..
-    }
-    | Query::Describe {
-        pattern, dataset, ..
-    }) = query;
+    let (Query::Select { pattern, .. }
+    | Query::Ask { pattern, .. }
+    | Query::Construct { pattern, .. }
+    | Query::Describe { pattern, .. }) = query;
     charge(control)?;
-    if dataset.is_some() {
-        return Ok(Reads::Unsupported);
-    }
     let mut pattern = pattern;
     loop {
         charge(control)?;
@@ -179,7 +169,7 @@ fn analyze(
 ) -> Result<Reads, Fallback> {
     charge(control)?;
     if depth > 64 {
-        return Ok(Reads::Unsupported);
+        return Ok(Reads::Indirect);
     }
     use GraphPattern as G;
     Ok(match pattern {
@@ -190,7 +180,7 @@ fn analyze(
                 charge(control)?;
                 if matches!(&triple.predicate, NamedNodePattern::NamedNode(p) if crate::predicate_reads::computed(p.as_str()))
                 {
-                    return Ok(Reads::Unsupported);
+                    return Ok(Reads::Indirect);
                 }
                 let (prefix, forward) = if let Some(p) = anchor(&triple.subject, anchors) {
                     (p, true)
@@ -219,7 +209,7 @@ fn analyze(
                 if out.is_empty() {
                     Reads::Global
                 } else {
-                    Reads::Unsupported
+                    Reads::Indirect
                 }
             } else {
                 Reads::Local(out)
@@ -238,7 +228,7 @@ fn analyze(
                 return Ok(Reads::Global);
             };
             let Some(path) = path(expression, control, 0)? else {
-                return Ok(Reads::Unsupported);
+                return Ok(Reads::Indirect);
             };
             let normalized = admission::nnf(&path, !forward, control)?;
             let mut out = Vec::new();
@@ -261,17 +251,16 @@ fn analyze(
             } else if pure(expr, control, 0)? {
                 reads
             } else {
-                Reads::Unsupported
+                Reads::Indirect
             }
         }
-        // These already require global analysis in the ordinary guard. No eager
-        // localization producer is needed to classify their scope.
+        // These already require global analysis in the ordinary guard.
         G::Graph { .. }
         | G::Service { .. }
         | G::Minus { .. }
         | G::Values { .. }
         | G::Project { .. } => Reads::Global,
-        _ => Reads::Unsupported,
+        _ => Reads::Indirect,
     })
 }
 
@@ -290,6 +279,7 @@ pub(super) fn split(
     query: &Query,
     anchors: &[(&str, Vec<PropertyPath>)],
     watches: &mut Vec<Watch>,
+    control: &mut Control<'_>,
 ) -> Result<Vec<super::Dep>, Fallback> {
     let (Query::Select {
         pattern,
@@ -316,11 +306,13 @@ pub(super) fn split(
     let mut stack = vec![(root, anchors)];
     let mut left = super::MAX_DEPS;
     while let Some((g, scope)) = stack.pop() {
+        charge(control)?;
         left = left.checked_sub(1).ok_or(Fallback::Budget)?;
         use GraphPattern as G;
         match g {
             G::Bgp { patterns } => {
                 for t in patterns {
+                    charge(control)?;
                     left = left.checked_sub(1).ok_or(Fallback::Budget)?;
                     let NamedNodePattern::NamedNode(p) = &t.predicate else {
                         return Err(Fallback::Sparql);
@@ -328,14 +320,22 @@ pub(super) fn split(
                     if crate::predicate_reads::computed(p.as_str()) {
                         return Err(Fallback::Sparql);
                     }
+                    // copied into the dependency and into its watch
+                    admission::admit_iri(p, control)?;
+                    admission::admit_iri(p, control)?;
+                    for t in [&t.subject, &t.object] {
+                        if let TermPattern::NamedNode(n) = t {
+                            admission::admit_iri(n, control)?;
+                        }
+                    }
                     let constant = |t: &TermPattern| match t {
                         TermPattern::NamedNode(n) => Some(n.clone()),
                         _ => None,
                     };
                     let (prefix, dir) = if let Some(path) = anchor(&t.subject, scope) {
-                        (path.to_vec(), Dir::Out)
+                        (admission::prefix(path, control)?, Dir::Out)
                     } else if let Some(path) = anchor(&t.object, scope) {
-                        (path.to_vec(), Dir::In)
+                        (admission::prefix(path, control)?, Dir::In)
                     } else {
                         let index = watches.len();
                         watches.push(Watch {
@@ -352,18 +352,21 @@ pub(super) fn split(
                     });
                 }
             }
-            G::Path { path: expr, .. } => match analyze(g, scope, &mut None, 0)? {
+            G::Path { path: expr, .. } => match analyze(g, scope, control, 0)? {
                 Reads::Local(reads) => out.extend(reads.into_iter().map(super::Dep::from)),
-                Reads::Unsupported => return Err(Fallback::Sparql),
+                Reads::Indirect => return Err(Fallback::Sparql),
                 Reads::Global => {
                     // A disconnected zero-length path can gain a node when
                     // any predicate changes. Only watch non-nullable paths.
                     let mut paths = vec![expr];
                     while let Some(e) = paths.pop() {
+                        charge(control)?;
                         left = left.checked_sub(1).ok_or(Fallback::Budget)?;
                         use PropertyPathExpression as P;
                         match e {
                             P::NamedNode(n) if !crate::predicate_reads::computed(n.as_str()) => {
+                                admission::admit_iri(n, control)?;
+                                admission::admit_iri(n, control)?;
                                 let index = watches.len();
                                 watches.push(Watch {
                                     predicate: n.clone(),
@@ -407,7 +410,7 @@ pub(super) fn split(
                             stack.push((sub, scope));
                         }
                     }
-                    e if pure(e, &mut None, 0)? => {}
+                    e if pure(e, control, 0)? => {}
                     _ => return Err(Fallback::Sparql),
                 }
             }
@@ -422,7 +425,7 @@ pub(super) fn split(
                 for (_, a) in aggregates {
                     match a {
                         A::CountSolutions { .. } => {}
-                        A::FunctionCall { expr, .. } if pure(expr, &mut None, 0)? => {}
+                        A::FunctionCall { expr, .. } if pure(expr, control, 0)? => {}
                         _ => return Err(Fallback::Sparql),
                     }
                 }
@@ -460,7 +463,7 @@ mod tests {
                     "SELECT $this WHERE {{ GRAPH <{name}> {{ {body} }} }}"
                 ));
                 assert!(matches!(
-                    split(&query, &[("this", Vec::new())], &mut Vec::new()),
+                    split(&query, &[("this", Vec::new())], &mut Vec::new(), &mut None),
                     Err(Fallback::Sparql)
                 ));
             }
@@ -514,7 +517,7 @@ mod tests {
         assert_eq!(units, 21);
     }
     #[test]
-    fn excessive_query_path_depth_refuses_the_producer_without_broadening_scope() {
+    fn excessive_query_path_depth_is_left_to_the_connected_analysis() {
         let path = std::iter::repeat_n("<urn:p>", 100)
             .collect::<Vec<_>>()
             .join("/");
@@ -522,7 +525,15 @@ mod tests {
         let mut check = || Ok(());
         assert!(matches!(
             reads(&query, &[("this", Vec::new())], &mut Some(&mut check)),
-            Ok(Reads::Unsupported)
+            Ok(Reads::Indirect)
+        ));
+        assert!(matches!(
+            crate::localize::reads_controlled(
+                &query,
+                &[("this", Vec::new())],
+                &mut Some(&mut check)
+            ),
+            Ok(None)
         ));
     }
 }

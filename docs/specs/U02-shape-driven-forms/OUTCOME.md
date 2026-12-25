@@ -86,17 +86,24 @@ The same allowance admits at most 500 additional distinct targets beyond the dir
 touched resources, shared across shapes and both states. Exactly 500 is accepted. The
 next target refuses the check rather than returning a partial conformance report.
 
-Dependency analysis admits owned path normalization, generated prefixes and memo copies before cloning them. Lexical copies charge each 128-byte chunk to the same structural work allowance. SPARQL dependency localization admits directly anchored triples and single path patterns with pure filters. Genuinely global queries still enumerate bounded actual targets. Property functions and potentially computed predicates need their actual read producers. Indirect joins and other unadmitted query-dependency producers refuse the check rather than broadening it to unrelated targets. Streaming predicate and path traversal charges work before retaining new frontier
-entries. Cancellation and one absolute deadline cover discovery and validation. The
+Dependency analysis admits owned path normalization, generated prefixes and memo copies before cloning them. Lexical copies charge each 128-byte chunk to the same structural work allowance. SPARQL
+dependency localization follows joins and property paths from the focus node, and reads
+the property functions for lists and containers as the triples they walk. A
+dependency that it cannot connect to the focus node watches the predicates it reads
+instead. The shape's actual targets are validated within the allowance when a change
+matches a watched pattern, when no pattern connects a query to its focus node, and when a
+query calls a function that reads an index, such as a text search. Streaming predicate and
+path traversal charges work before retaining new frontier entries. Cancellation and one absolute deadline cover discovery and validation. The
 allowance bounds target discovery and its retained state, not the entire SHACL heap or
 the separate validation engine's cold index decoder.
 
-Form applicability checks admit graph-free target-node expressions before evaluating
-their output. Constants, lists, focus variables, basic list operators, conditionals and
-simple aggregates are supported. Data-reading, shape-dependent, custom and SPARQL
-function or query target-node expression producers are refused until early admission
-is implemented. Target filters that inspect only their input node remain available. Graph-reading target filters are refused before ordinary conformance can materialize a property fanout. This boundary also applies when constructing a form model or saving
-through it. It does not remove those expressions from ordinary SHACL validation.
+Target-node expressions and the filters of `sh:targetWhere` run in the validation engine
+with the discovery's allowance as a shared meter. Every row, value and nested query they
+evaluate counts, so an evaluation either finishes with a complete answer or stops with the
+budget error before it outgrows the allowance. The same evaluation decides which fields a
+form model has. When the dependencies of such a target cannot be followed from the change,
+the check computes the targets in the base and the candidate state and validates those the
+change adds. Ordinary SHACL validation and the write guard keep their own contract.
 
 A refused recheck invalidates the browser's previous approval of the same changes.
 With a reject guard, Save requests a new check and sends no save after another refusal.

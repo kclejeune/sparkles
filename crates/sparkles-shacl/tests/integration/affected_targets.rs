@@ -205,25 +205,260 @@ fn genuinely_global_query_dependencies_still_enumerate_actual_targets() {
     assert_eq!(actual.results.len(), 2);
 }
 
-#[test]
-fn unsupported_query_dependency_production_is_incomplete_not_a_global_report() {
-    let (store, shapes, nodes) =
-        query_fixture("SELECT $this WHERE { $this <urn:friend> ?friend . ?friend <urn:bad> true }");
-    let snapshot = store.snapshot();
-    let error = validate_affected(
-        &snapshot,
-        &snapshot,
-        &shapes,
-        &[],
-        &nodes[..1],
-        &ValidateOptions::default(),
-        AffectedLimits::default(),
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// Apply `gone` and `new` (each `subject predicate object` in N-Triples) to `data` and
+/// check the affected report against the full one: it holds only results of the full
+/// report, and all those that the state before the change did not have. Returns the focus
+/// nodes it reports.
+fn edited(data: &str, shapes: &str, gone: &[&str], new: &[&str]) -> Vec<String> {
+    use oxrdf::Quad;
+    use sparkles_core::sparql::{QueryOptions, update};
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            data.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let shapes = Shapes::parse(
+        &format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . \
+             @prefix shnex: <http://www.w3.org/ns/shacl-node-expr#> . {shapes}"
+        ),
+        RdfFormat::Turtle,
+        None,
     )
-    .expect_err("indirect query dependency producers need early admission");
+    .unwrap();
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    let before = store.snapshot();
+    let earlier = rows(&sparkles_shacl::validate(&before, &shapes, &opts).unwrap());
+    let text = format!(
+        "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
+        gone.join(" . "),
+        new.join(" . ")
+    );
+    update::update(&store, &text, &QueryOptions::default()).unwrap();
+    let after = store.snapshot();
+    let changes: Vec<Quad> = [gone, new]
+        .concat()
+        .iter()
+        .map(|t| format!("{t} .").parse().unwrap())
+        .collect();
+    let mut touched: Vec<Term> = changes.iter().map(|q| q.subject.clone().into()).collect();
+    touched.dedup();
+    let full = rows(&sparkles_shacl::validate(&after, &shapes, &opts).unwrap());
+    let actual = rows(
+        &validate_affected(
+            &before,
+            &after,
+            &shapes,
+            &changes,
+            &touched,
+            &opts,
+            AffectedLimits::default(),
+        )
+        .unwrap(),
+    );
+    for r in &actual {
+        assert!(full.contains(r), "{r:?} is not in the full report {full:?}");
+    }
+    for r in &full {
+        assert!(
+            earlier.contains(r) || actual.contains(r),
+            "the change brings {r:?}, which the report misses: {actual:?}"
+        );
+    }
+    let mut focus: Vec<String> = actual.into_iter().map(|r| r.0).collect();
+    focus.dedup();
+    focus
+}
+
+/// A shape on `targets` with a `sh:select` query.
+fn query_shape(targets: &str, query: &str) -> String {
+    format!("<urn:S> a sh:NodeShape ; {targets} ; sh:sparql [ sh:select \"\"\"{query}\"\"\" ] .")
+}
+
+#[test]
+fn indirect_query_dependencies_reach_the_changed_focus_nodes_only() {
+    let shapes = query_shape(
+        "sh:targetSubjectsOf <urn:friend>",
+        "SELECT $this WHERE { $this <urn:friend> ?f . ?f <urn:bad> true }",
+    );
+    let bad = "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    let data = format!(
+        "<urn:a> <urn:friend> <urn:x> . <urn:b> <urn:friend> <urn:y> . <urn:c> <urn:friend> <urn:z> . \
+         <urn:z> <urn:bad> {bad} ."
+    );
+    // `urn:c` was in violation before the change, which does not concern it
+    assert_eq!(
+        edited(&data, &shapes, &[], &[&format!("<urn:x> <urn:bad> {bad}")]),
+        ["<urn:a>"]
+    );
+    assert_eq!(
+        edited(&data, &shapes, &[], &["<urn:b> <urn:friend> <urn:z>"]),
+        ["<urn:b>"]
+    );
+}
+
+#[test]
+fn a_query_joined_through_a_filter_revalidates_the_actual_targets() {
+    // no triple pattern connects the two parts, so every actual target is checked again
+    let shapes = query_shape(
+        "sh:targetSubjectsOf <urn:limit>",
+        "SELECT $this WHERE { $this <urn:limit> ?l . ?o <urn:size> ?s FILTER(?s > ?l) }",
+    );
+    assert_eq!(
+        edited(
+            "<urn:a> <urn:limit> 1 . <urn:b> <urn:limit> 9 .",
+            &shapes,
+            &[],
+            &["<urn:o> <urn:size> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer>"],
+        ),
+        ["<urn:a>"]
+    );
+}
+
+#[test]
+fn property_functions_that_read_the_graph_reach_their_subjects() {
+    let first = format!("<{RDF}first>");
+    let tail = format!(
+        "<urn:h> {first} 1 ; <{RDF}rest> <urn:t> . <urn:t> {first} \"ok\" ; <{RDF}rest> <{RDF}nil> ."
+    );
+    // the head hangs from the focus node, and the edit is in the list's last cell
+    for call in [
+        "?l <http://jena.apache.org/ARQ/list#member> \"bad\"",
+        "?l <http://jena.apache.org/ARQ/list#index> (?i \"bad\")",
+    ] {
+        let shapes = query_shape(
+            "sh:targetSubjectsOf <urn:list>",
+            &format!("SELECT $this WHERE {{ $this <urn:list> ?l . {call} }}"),
+        );
+        assert_eq!(
+            edited(
+                &format!("{tail} <urn:a> <urn:list> <urn:h> . <urn:b> <urn:list> <urn:other> ."),
+                &shapes,
+                &[&format!("<urn:t> {first} \"ok\"")],
+                &[&format!("<urn:t> {first} \"bad\"")],
+            ),
+            ["<urn:a>"],
+            "{call}"
+        );
+    }
+    let member = query_shape(
+        "sh:targetSubjectsOf <urn:bag>",
+        "SELECT $this WHERE { $this <urn:bag> ?b . ?b <http://www.w3.org/2000/01/rdf-schema#member> \"bad\" }",
+    );
+    // a container is a typed resource, so a new member and a new type both bring one
+    let data = format!(
+        "<urn:a> <urn:bag> <urn:g> . <urn:b> <urn:bag> <urn:k> . \
+         <urn:g> a <{RDF}Bag> ; <{RDF}_1> \"ok\" . <urn:k> <{RDF}_1> \"bad\" ."
+    );
+    assert_eq!(
+        edited(
+            &data,
+            &member,
+            &[],
+            &[&format!("<urn:g> <{RDF}_2> \"bad\"")]
+        ),
+        ["<urn:a>"]
+    );
+    assert_eq!(
+        edited(
+            &data,
+            &member,
+            &[],
+            &[&format!("<urn:k> <{RDF}type> <{RDF}Seq>")]
+        ),
+        ["<urn:b>"]
+    );
+}
+
+#[test]
+fn target_expressions_that_read_the_data_find_the_nodes_a_change_selects() {
+    // the targets are the values of `urn:member` at a node, whatever the change touches
+    let shapes = "<urn:S> a sh:NodeShape ; \
+        sh:targetNode [ shnex:pathValues <urn:member> ; shnex:focusNode <urn:team> ] ; \
+        sh:property [ sh:path <urn:name> ; sh:minCount 1 ] .";
+    let data = "<urn:team> <urn:member> <urn:a> , <urn:b> . <urn:a> <urn:name> \"A\" .";
+    assert_eq!(
+        edited(data, shapes, &[], &["<urn:team> <urn:member> <urn:c>"]),
+        ["<urn:c>"],
+        "the new target is checked, and the old violation of `urn:b` is not reported"
+    );
+    assert_eq!(
+        edited(
+            data,
+            shapes,
+            &["<urn:a> <urn:name> \"A\""],
+            &["<urn:a> <urn:nick> \"a\""]
+        ),
+        ["<urn:a>"]
+    );
+}
+
+#[test]
+fn target_filters_that_read_the_data_find_the_nodes_a_change_selects() {
+    let shapes = "<urn:S> a sh:NodeShape ; \
+        sh:targetWhere [ sh:property [ sh:path ( <urn:unit> <urn:active> ) ; sh:hasValue \"yes\" ] ] ; \
+        sh:property [ sh:path <urn:name> ; sh:minCount 1 ] .";
+    let data = "<urn:a> <urn:unit> <urn:u> . <urn:b> <urn:unit> <urn:v> . \
+        <urn:v> <urn:active> \"yes\" . <urn:u> <urn:code> 1 .";
+    // a change to the unit makes `urn:a` a target
+    assert_eq!(
+        edited(data, shapes, &[], &["<urn:u> <urn:active> \"yes\""]),
+        ["<urn:a>"]
+    );
+}
+
+#[test]
+fn applicability_reads_the_data_within_its_allowance() {
+    use sparkles_shacl::incremental::shapes_for_node_bounded;
+    let mut data = String::from("<urn:n> <urn:kind> <urn:K> . ");
+    for n in 0..4_000 {
+        data.push_str(&format!("<urn:n> <urn:many> {n} . "));
+    }
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snapshot = store.snapshot();
+    let node: Term = NamedNode::new("urn:n").unwrap().into();
+    let opts = ValidateOptions::default();
+    let shapes = |filter: &str| {
+        Shapes::parse(
+            &format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> . \
+                 <urn:S> a sh:NodeShape ; sh:targetWhere [ {filter} ] . \
+                 <urn:T> a sh:NodeShape ; sh:targetNode <urn:other> ."
+            ),
+            RdfFormat::Turtle,
+            None,
+        )
+        .unwrap()
+    };
+    let small = shapes("sh:property [ sh:path <urn:kind> ; sh:hasValue <urn:K> ]");
+    let found = shapes_for_node_bounded(&snapshot, &small, &node, &opts, 1_000).unwrap();
+    assert_eq!(
+        found,
+        sparkles_shacl::shapes_for_node(&snapshot, &small, &node, &opts).unwrap()
+    );
+    assert_eq!(found.len(), 1);
+    let large = shapes("sh:property [ sh:path <urn:many> ; sh:minCount 4000 ]");
+    let error = shapes_for_node_bounded(&snapshot, &large, &node, &opts, 1_000)
+        .expect_err("the filter reads more than the allowance");
     assert!(
         matches!(
             error.downcast_ref::<sparkles_core::Error>(),
-            Some(sparkles_core::Error::Unsupported(_))
+            Some(sparkles_core::Error::BudgetExceeded(_))
         ),
         "{error:#}"
     );
@@ -276,7 +511,7 @@ fn graph_reading_property_functions_do_not_miss_a_downstream_list_edit() {
         GraphName::DefaultGraph,
     )];
     let touched = [Term::NamedNode(NamedNode::new("urn:tail").unwrap())];
-    let error = validate_affected(
+    let report = validate_affected(
         &before,
         &after,
         &shapes,
@@ -285,14 +520,8 @@ fn graph_reading_property_functions_do_not_miss_a_downstream_list_edit() {
         &ValidateOptions::default(),
         AffectedLimits::default(),
     )
-    .expect_err("synthetic predicates need their actual graph-read producer");
-    assert!(
-        matches!(
-            error.downcast_ref::<sparkles_core::Error>(),
-            Some(sparkles_core::Error::Unsupported(_))
-        ),
-        "{error:#}"
-    );
+    .unwrap();
+    assert_eq!(rows(&report), rows(&full));
 }
 
 #[test]
