@@ -4135,6 +4135,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/tiering/{ds}": {
+        parameters: EmptyParameters;
+        /**
+         * Get the segment tier status
+         * @description What the server has moved to the segment tier of the dataset's current generation and what it still can, from local files alone. The state of the shared cache is in the answer to a server admin only.
+         */
+        get: operations["getTiering"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/validate/data": {
         parameters: EmptyParameters;
         /**
@@ -16352,6 +16367,63 @@ export interface components {
             /** @enum {string} */
             state: "ready" | "stale" | "rebuilding" | "failed";
             storeSeq: number;
+        };
+        /** @description The transfers of a dataset's index to the segment tier. */
+        TieringStatus: {
+            /**
+             * @description Why no range of the current generation can move, when `state` is `blocked`.
+             * @enum {string}
+             */
+            blocker?: "unconfigured" | "memory" | "format" | "linked" | "runs";
+            /** @description The cache that all datasets share, for a server admin. */
+            cache?: {
+                /** @description The `id` of the backend. */
+                backend: string;
+                /** @description Downloads that ended because every reader left. */
+                cancelled: number;
+                capacityBytes: number;
+                failed: number;
+                files: number;
+                /** @description Downloads begun since the server started. */
+                fills: number;
+                /** @description Room held for running downloads. */
+                reservedBytes: number;
+                usedBytes: number;
+            };
+            /** @description False on a server without `--segment-tier-config`. */
+            configured: boolean;
+            dataset: string;
+            /**
+             * @description Why the transfer waits, when `state` is `deferred`.
+             * @enum {string}
+             */
+            deferred?: "backoff" | "replica" | "restore" | "compaction" | "bulk-load" | "running-limit" | "slots" | "read-only";
+            deferredDetail?: string;
+            /** @description Consecutive failed tries. */
+            failures: number;
+            /** @description The current generation, absent without a segment tier. */
+            generation?: string;
+            /** @description The last transfer since the server started. */
+            last?: {
+                bytes: number;
+                error?: string;
+                finishedAt: string;
+                /** @enum {string} */
+                outcome: "done" | "superseded" | "cancelled" | "failed";
+                ranges: number;
+                seconds: number;
+                startedAt: string;
+            };
+            pendingBytes: number;
+            /** @description Local ranges that can move. */
+            pendingRanges: number;
+            /** @enum {string} */
+            state: "off" | "blocked" | "idle" | "pending" | "deferred" | "running";
+            /** @description The running transfer task. */
+            task?: string;
+            tieredBytes: number;
+            /** @description Ranges whose bytes are in the backend. */
+            tieredRanges: number;
         };
         TokenCreated: components["schemas"]["TokenInfo"] & {
             /** @description The secret, `spk_…`. It appears only in this response. */
@@ -32339,6 +32411,37 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getTiering: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The segment tier status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TieringStatus"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             default: components["responses"]["Error"];
         };
     };

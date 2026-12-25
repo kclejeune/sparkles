@@ -1,5 +1,5 @@
 //! Server-wide bodies described member by member: the JSON metrics snapshot, Fuseki's
-//! statistics, backup file list and validators, and automatic compaction.
+//! statistics, backup file list and validators, automatic compaction and the segment tier.
 
 use super::*;
 
@@ -14,6 +14,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     server_memory(put);
     fuseki(put);
     compaction(put);
+    tiering(put);
 }
 
 fn metrics(put: &mut dyn FnMut(&str, J)) {
@@ -285,5 +286,45 @@ fn compaction(put: &mut dyn FnMut(&str, J)) {
         },
         *"automaticRuns": int(),
         *"failures": int() => "Consecutive failed automatic compactions.",
+    }};
+}
+
+fn tiering(put: &mut dyn FnMut(&str, J)) {
+    put_obj! { put, "TieringStatus", "The transfers of a dataset's index to the segment tier.", "segment-tier" => {
+        *"dataset": string(),
+        *"configured": boolean() => "False on a server without `--segment-tier-config`.",
+        *"state": string_enum(&["off", "blocked", "idle", "pending", "deferred", "running"]),
+        "blocker": string_enum(&["unconfigured", "memory", "format", "linked", "runs"]) => "Why no range of the current generation can move, when `state` is `blocked`.",
+        "deferred": string_enum(&[
+            "backoff", "replica", "restore", "compaction", "bulk-load",
+            "running-limit", "slots", "read-only",
+        ]) => "Why the transfer waits, when `state` is `deferred`.",
+        "deferredDetail": string(),
+        "task": string() => "The running transfer task.",
+        "generation": string() => "The current generation, absent without a segment tier.",
+        *"tieredRanges": int() => "Ranges whose bytes are in the backend.",
+        *"tieredBytes": int(),
+        *"pendingRanges": int() => "Local ranges that can move.",
+        *"pendingBytes": int(),
+        *"failures": int() => "Consecutive failed tries.",
+        "last": obj_schema! {
+            *"startedAt": string(),
+            *"finishedAt": string(),
+            *"seconds": num(),
+            *"outcome": string_enum(&["done", "superseded", "cancelled", "failed"]),
+            *"ranges": int(),
+            *"bytes": int(),
+            "error": string(),
+        } => "The last transfer since the server started.",
+        "cache": obj_schema! {
+            *"backend": string() => "The `id` of the backend.",
+            *"capacityBytes": int(),
+            *"usedBytes": int(),
+            *"reservedBytes": int() => "Room held for running downloads.",
+            *"files": int(),
+            *"fills": int() => "Downloads begun since the server started.",
+            *"cancelled": int() => "Downloads that ended because every reader left.",
+            *"failed": int(),
+        } => "The cache that all datasets share, for a server admin.",
     }};
 }

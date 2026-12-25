@@ -44,6 +44,7 @@ pub fn replace_in_place(
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapReserved, name);
     crate::compaction::cancel(st, name);
+    crate::tiering::cancel(st, name);
     if let Some(f) = st.mcp_hooks().on_restore_cancel {
         f(st, name);
     }

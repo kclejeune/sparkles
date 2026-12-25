@@ -69,6 +69,7 @@ Long-running routes return a task ID tracked under `/$/tasks`.
 | `/$/datasets/{ds}/clone`, `/$/datasets/{ds}/rename` | `POST` | `admin` / `server-admin` | Clone or rename a dataset. |
 | `/$/stats`, `/$/stats/{ds}` | `GET`, `POST` | `any caller` / `read` | Fuseki-compatible server and dataset stats. |
 | `/$/compact/{ds}`, `/$/compaction/{ds}` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Trigger compaction or set auto-compaction thresholds. |
+| `/$/tiering/{ds}` | `GET` | `read` | Segment tier status of a dataset or branch. |
 | `/$/quota/{ds}` | `GET`, `PUT`, `DELETE` | `read` / `server-admin` | Inspect, override or reset storage quota. |
 | `/$/settings/{ds}`, `/$/settings/{ds}/{kind}`, `/$/server/settings/{kind}` | `GET`, `PUT`, `PATCH`, `DELETE` | `read` / `admin` / `server-admin` | Manage layered dataset and server settings. |
 | `/$/server/secrets`, `/$/server/secrets/{name}` | `GET`, `PUT`, `DELETE` | `server-admin` | List, seal or delete runtime model secrets. |

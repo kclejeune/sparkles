@@ -451,6 +451,16 @@ pub struct ServeArgs {
         help_heading = "Datasets and storage"
     )]
     pub backup_config: Option<PathBuf>,
+    /// Keep the cold ranges of `partitioned` datasets in the S3 bucket that this TOML
+    /// file names, behind a local cache (read at startup only)
+    #[cfg(feature = "backup")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "SPARKLES_SEGMENT_TIER_CONFIG",
+        help_heading = "Datasets and storage"
+    )]
+    pub segment_tier_config: Option<PathBuf>,
     #[command(flatten, next_help_heading = "Authentication and access")]
     pub tls: listener::ListenerArgs,
     /// Static peer allowlist (TOML/JSON) mapping leaf SPKI SHA-256 to replication peers
@@ -1032,6 +1042,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         #[cfg(feature = "backup")]
         backup_config,
         #[cfg(feature = "backup")]
+        segment_tier_config,
+        #[cfg(feature = "backup")]
         backup_max_tasks,
         unix_socket,
         watch_config,
@@ -1143,6 +1155,18 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         ui::map_style_origin(url)?;
     }
     let jsonld_contexts = crate::tools::jsonld::local_documents(&jsonld_context)?;
+    #[cfg(feature = "backup")]
+    let segment_tier = match &segment_tier_config {
+        Some(file) => {
+            let config = sparkles::backup::segments::SegmentTierConfig::load(file)?;
+            let tier = config
+                .open(&data)
+                .with_context(|| format!("--segment-tier-config {}", file.display()))?;
+            opts.segment_tier = Some(tier.clone());
+            Some((tier, config.max_transfers))
+        }
+        None => None,
+    };
     // the files `--watch-config` reloads on change, taken before they move: every file
     // that a SIGHUP reads again
     let reloadable: Vec<PathBuf> = [
@@ -1342,6 +1366,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.task_queue.set_max(resolved_max_tasks);
     st.task_queue.set_kind_max("clone", resolved_max_clones);
     st.compaction = auto_compact.state()?;
+    #[cfg(feature = "backup")]
+    if let Some((tier, max_transfers)) = segment_tier {
+        st.tiering = sparkles_runtime::tiering::Tiering::new(tier, max_transfers);
+    }
     let mib = |m: u64| (m > 0).then_some(m << 20);
     st.limits = state::Limits {
         classify_memory_bytes: classify_memory_mb.map(|m| m << 20),

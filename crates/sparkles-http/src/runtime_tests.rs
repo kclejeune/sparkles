@@ -38,5 +38,6 @@ mod settings_evidence;
 mod settings_prefix;
 mod settings_server;
 mod shutdown;
+mod tiering;
 #[cfg(feature = "auth")]
 mod watches;

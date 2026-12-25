@@ -524,6 +524,14 @@ pub(super) fn settings(p: &mut Paths) {
     ] {
         setting(p, route, tag, noun, id, status, body, anchor);
     }
+    p.add(
+        op(GET, "/$/tiering/{ds}", "getTiering", "Datasets", "Get the segment tier status")
+            .doc("What the server has moved to the segment tier of the dataset's current generation and what it still can, from local files alone. The state of the shared cache is in the answer to a server admin only.")
+            .see("segment-tier")
+            .param("branch")
+            .ok("The segment tier status.", "TieringStatus")
+            .errors(&[400, 403, 404]),
+    );
     let language = |o: crate::Op| {
         o.q_enum(
             "language",

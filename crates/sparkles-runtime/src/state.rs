@@ -673,6 +673,9 @@ pub struct AppState {
     /// automatic compaction (`serve --auto-compact-*`) and what is known of each
     /// dataset's compactions
     pub compaction: crate::compaction::AutoCompact,
+    /// the segment tier (`serve --segment-tier-config`) and what is known of each
+    /// dataset's transfers
+    pub tiering: crate::tiering::Tiering,
     /// F10 Phase 2a replication manager (followers, captures, peer roster, metrics)
     pub replication: Arc<crate::replication::ReplicationManager>,
     /// backup repositories and policies (`serve`; `None` for embedded use)
@@ -1529,6 +1532,7 @@ impl AppState {
             reason_max_inferred: DEFAULT_REASON_MAX_INFERRED,
             reason_max_derived: DEFAULT_REASON_MAX_DERIVED,
             compaction: Default::default(),
+            tiering: Default::default(),
             replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
@@ -1619,6 +1623,7 @@ impl AppState {
             reason_max_inferred: DEFAULT_REASON_MAX_INFERRED,
             reason_max_derived: DEFAULT_REASON_MAX_DERIVED,
             compaction: Default::default(),
+            tiering: Default::default(),
             replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
@@ -2522,6 +2527,7 @@ impl AppState {
         let result = result.map(drop);
         // Volatile files are keyed by dataset UUID, which the catalog preserves.
         self.compaction.rename(from, to);
+        self.tiering.rename(from, to);
         if let Some(auto) = &self.auto_reason {
             auto.rename(from, to);
         }

@@ -29,7 +29,7 @@ ROOTS = (
     "RdfsStatus", "RdfsRequest", "InferenceExplainRequest", "Explanation",
     "ValidationStatus", "ValidationConfigRequest", "ShexReport",
     "DatasetSettings", "SettingsKind",
-    "DatasetQuota", "QuotaRequest", "CompactionStatus", "CompactionPolicy",
+    "DatasetQuota", "QuotaRequest", "CompactionStatus", "CompactionPolicy", "TieringStatus",
 )
 
 # Request models with required members, which get a `new` that takes only those.

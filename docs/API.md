@@ -367,6 +367,11 @@ validators (`sparkles_shacl`, `sparkles_shex`).
 | `sparkles_compaction_seconds`, `sparkles_compaction_lock_seconds` | summary (`_sum`, `_count`). The duration of the compactions that published a generation, and how long their switch held the writer lock. | `dataset` |
 | `sparkles_compaction_lock_seconds_max` | gauge. The longest switch since the server started. | `dataset` |
 | `sparkles_compaction_running`, `sparkles_compaction_due` | gauge. A compaction runs, and the policy says one is due. | `dataset` |
+| `sparkles_segment_transfers_total` | counter. Transfers to the [segment tier](#segment-tier) since the server started. The segment families are absent without one. | `dataset`, `outcome` = `done` \| `superseded` \| `cancelled` \| `failed` |
+| `sparkles_segment_transferred_bytes_total` | counter. Bytes of index ranges moved to the segment tier. | `dataset` |
+| `sparkles_segment_cache_capacity_bytes`, `sparkles_segment_cache_bytes` | gauge. The limit of the segment cache and the bytes of the ranges in it. | |
+| `sparkles_segment_cache_fills_total` | counter. Downloads into the segment cache, counted as they begin. | |
+| `sparkles_segment_cache_fill_errors_total` | counter. Downloads that did not finish. `cancelled` counts those whose readers had all left. | `reason` = `cancelled` \| `failed` |
 | `sparkles_geo_rows` | gauge. Rows of the spatial index. | `dataset`, `part` = `base` \| `overlay` \| `tail` |
 | `sparkles_geo_build_seconds` | gauge. Duration of the last build of the index's base. | `dataset` |
 | `sparkles_geo_candidates_total`, `sparkles_geo_refined_total`, `sparkles_geo_matches_total`, `sparkles_geo_rechecked_total` | counter. Summed over the spatial operators of queries, in order: rows the index found, exact geometry tests, rows that passed them, and candidates the index could not place. | `dataset` |
@@ -841,6 +846,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | GET    | `/$/compaction/{ds}`         | *Extension.* `CompactionStatus`: the dataset's automatic compaction, its settings and what it sees. See [Automatic compaction](#automatic-compaction). |
 | PUT    | `/$/compaction/{ds}`         | *Extension.* Replaces the dataset's own compaction settings with the JSON object's. Returns `CompactionStatus`. |
 | DELETE | `/$/compaction/{ds}`         | *Extension.* Removes the dataset's own compaction settings, so the server's apply. Returns `CompactionStatus`. |
+| GET    | `/$/tiering/{ds}`            | *Extension.* `TieringStatus`: what the server has moved of the dataset's index to its segment tier, and what waits. See [Segment tier](#segment-tier). |
 | POST   | `/$/backup/{ds}`             | Writes an N-Quads dump to `<data>/backups/{ds}_{time}.nq.zst` with zstd level 3. A build without zstd writes gzip (`.nq.gz`). `?compression=gzip\|xz\|bzip2\|zstd\|brotli\|lz4\|none` and `?level=N` pick another codec. The extension follows the codec, so `compression=gzip` gives Fuseki's `.nq.gz`. Levels are 0–9 for gzip and xz, 1–9 for bzip2, 1–19 for zstd and 0–11 for brotli. lz4 and none take no level. Any other level is a `400`. Returns a cancellable `Task` whose message gives the size and time. `409` while a backup of the dataset is queued or running. `507` when the data directory's file system has less than `--min-free-disk-mb` free, and the task fails once writing would go below it. zstd uses at most 4 threads (a quarter of the cores). Incremental, deduplicated backups to a file system or S3 are described under [Backup repositories](#backup-repositories). |
 | POST   | `/$/backups/{ds}`            | Fuseki's alias of `/$/backup/{ds}` when the request has no JSON body. A JSON body (an `application/json` content type, or a body that is a JSON object) makes it a backup into a repository instead; see [Backup routes](#backup-routes). |
 | GET/POST | `/$/backups-list`          | Fuseki's list of the N-Quads backups in `<data>/backups`: `{ "backups": [string] }`, file names sorted. A caller without `server-admin` sees the files of the datasets it administers. |
@@ -948,7 +954,7 @@ type Task = {
   id: string;
   kind: "compact" | "backup" | "reason" | "load" | "clone" | "export" | "text-rebuild" | "geo-index"
       | "backup-create" | "backup-restore" | "backup-verify" | "backup-gc" | "backup-policy"
-      | "algo-run" | "algo-view" | …;
+      | "algo-run" | "algo-view" | "tier" | …;
   dataset: string;          // "" for a server-wide task (listed for server admins only)
   target?: string;          // the dataset a clone creates; for backup tasks see Backup repositories
   state: "queued" | "running" | "done" | "failed" | "cancelled";
@@ -1303,6 +1309,57 @@ rewrote, the commits it carried over and how long it held the writer lock. A com
 is cancellable with `DELETE /$/tasks/{id}`. A bulk commit during the build makes it moot,
 and it ends with `abandoned` in its message. An in-place restore cancels a running
 compaction of its dataset.
+
+### Segment tier
+
+A server with [`--segment-tier-config`](USAGE.md#segment-tier) moves the large data files
+of `partitioned` generations to an S3 bucket and reads them through a local cache. A pass
+each second looks for datasets and branches whose current generation still has local
+ranges to move, and starts a cancellable task of kind `tier` for each. Reads and writes go
+on during a transfer. Each range moves on its own, so a cancelled or failed transfer keeps
+what it moved, and the next one continues from there.
+
+A transfer waits for a compaction, a bulk load or a restore of the same dataset, because
+each of them replaces the generation it would read. It waits when the configured number of
+transfers already run or no `--max-tasks` slot is free, and never queues behind other
+tasks. After a failed or cancelled transfer the next one waits a minute, which doubles
+with each failure up to an hour. A replica and a read-only server move no ranges.
+
+`GET /$/tiering/{ds}` needs `read` on the dataset and takes `branch`. It looks at local
+files and never contacts the bucket.
+
+```ts
+type TieringStatus = {
+  dataset: string;
+  configured: boolean;             // false without --segment-tier-config
+  state: "off" | "blocked" | "idle" | "pending" | "deferred" | "running";
+  blocker?: "unconfigured" | "memory" | "format" | "linked" | "runs";
+  deferred?: "backoff" | "replica" | "restore" | "compaction" | "bulk-load" | "running-limit"
+           | "slots" | "read-only";
+  deferredDetail?: string;
+  task?: string;                   // the running transfer task
+  generation?: string;             // the current generation, absent without a segment tier
+  tieredRanges: number; tieredBytes: number;    // in the bucket
+  pendingRanges: number; pendingBytes: number;  // local, and can move
+  failures: number;                // consecutive failed tries
+  last?: { startedAt: string; finishedAt: string; seconds: number;
+           outcome: "done" | "superseded" | "cancelled" | "failed";
+           ranges: number; bytes: number; error?: string };  // since the server started
+  cache?: { backend: string; capacityBytes: number; usedBytes: number; reservedBytes: number;
+            files: number; fills: number; cancelled: number; failed: number };
+};
+```
+
+The state is `blocked` when nothing of the current generation can move. The `blocker` is
+`memory` for an in-memory dataset, `format` for a generation in another index format,
+`linked` for a branch that reads its parent's index and `runs` for an `lsm` generation with
+runs left to merge. A transfer whose generation was replaced meanwhile ends with
+`superseded`, and the new generation gets its own.
+
+The `cache` object describes the cache that all datasets share, so only a caller with
+`server-admin` gets it. Its `backend` is the `id` of the configuration file. `fills`
+counts the downloads as they begin, and `cancelled` those that stopped because every
+query waiting for them had ended.
 
 The request counters behind `FusekiCounters`, which also feed the `fuseki_requests*`
 families of `--metrics-fuseki-names`, are kept while metrics are on. With `--no-metrics`
@@ -6993,7 +7050,7 @@ they must agree, and a request that names two different branches gets `400` with
 `no-such-branch`, the same answer as for a branch that does not exist.
 
 The admin routes `/$/commits`, `/$/snapshots`, `/$/history`, `/$/compaction`,
-`/$/compact`, `/$/stats`, `/$/schema`, `/$/reason`, `/$/validation`,
+`/$/compact`, `/$/tiering`, `/$/stats`, `/$/schema`, `/$/reason`, `/$/validation`,
 `/$/graphql`, `/$/prefixes`, `/$/describe`, `/$/text`, `/$/geo`, `/$/vector`,
 `/$/rdfs`, `/$/cache`, `/$/ontology` and `/$/datasets/{ds}/clone` take `branch` as a
 query parameter. Other admin routes refuse a branch other than `main`.
@@ -14772,7 +14829,7 @@ without the permission is a `403` before any connection or file is opened, even 
 | `/$/algo/{ds}/projections/{name}` | PUT, DELETE | Dataset `admin`. |
 | `/$/metrics` | GET | `metrics` |
 | `/$/datasets` | POST | `server-admin` |
-| `/$/datasets/{ds}`, `/$/stats/{ds}`, `/$/schema/{ds}…`, `/$/queries/{ds}…` (GET), `/$/prefixes/{ds}`, `/$/commits/{ds}…`, `/$/ready/{ds}`, `/$/reason/{ds}` (GET), `/$/reason/{ds}/query` (GET), `/$/reason/{ds}/diagnostics`, `/$/text/{ds}` (GET), `/$/geo/{ds}` (GET), `/$/vector/{ds}`, `/$/vector/{ds}/{name}` (GET), `/$/snapshots/{ds}…` (GET), `/$/history/{ds}` (GET), `/$/validation/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/describe/{ds}` (GET), `/$/quota/{ds}` (GET), `/$/compaction/{ds}` (GET), `/$/graphql/{ds}…` (GET), `/$/cypher/{ds}` (GET), `/{ds}/prefixes` (GET) | GET | `read`. `POST /$/vector/{ds}/{name}/recall` and both methods of `/$/vector/{ds}/{name}/projection` need `read` too. |
+| `/$/datasets/{ds}`, `/$/stats/{ds}`, `/$/schema/{ds}…`, `/$/queries/{ds}…` (GET), `/$/prefixes/{ds}`, `/$/commits/{ds}…`, `/$/ready/{ds}`, `/$/reason/{ds}` (GET), `/$/reason/{ds}/query` (GET), `/$/reason/{ds}/diagnostics`, `/$/text/{ds}` (GET), `/$/geo/{ds}` (GET), `/$/vector/{ds}`, `/$/vector/{ds}/{name}` (GET), `/$/snapshots/{ds}…` (GET), `/$/history/{ds}` (GET), `/$/validation/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/describe/{ds}` (GET), `/$/quota/{ds}` (GET), `/$/compaction/{ds}` (GET), `/$/tiering/{ds}` (GET), `/$/graphql/{ds}…` (GET), `/$/cypher/{ds}` (GET), `/{ds}/prefixes` (GET) | GET | `read`. `POST /$/vector/{ds}/{name}/recall` and both methods of `/$/vector/{ds}/{name}/projection` need `read` too. |
 | `/$/datasets/{ds}` (DELETE), `/$/datasets/{ds}/clone`, `/$/compact/{ds}`, `/$/backup/{ds}`, `/$/cache/clear/{ds}`, `/$/reason/{ds}` (POST, DELETE), `/$/reason/{ds}/auto`, `/$/reason/{ds}/query` (PUT, DELETE), `/$/text/{ds}` (PUT, DELETE), `/$/text/{ds}/rebuild`, `/$/geo/{ds}` (PUT, DELETE), `/$/geo/{ds}/rebuild`, `/$/vector/{ds}/{name}` (PUT, DELETE), `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/snapshots/{ds}` (POST), `/$/snapshots/{ds}/{name}` (DELETE), `/$/history/{ds}` (PUT), `/$/validation/{ds}`, `/$/rdfs/{ds}`, `/$/describe/{ds}`, `/$/compaction/{ds}` and `/$/graphql/{ds}` (PUT, DELETE), `/$/cypher/{ds}` (PUT), `/$/queries/{ds}/{name}` (PUT, DELETE) | | `admin` |
 | `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}` | GET | `read`. A backup of another dataset is `404`. |
 | `/$/backups/{ds}` (POST), `/$/backups/{ds}/{repo}/{backup}` (DELETE), `…/restore`, `…/verify` | | `admin`. A restore also needs it on its target name. |
@@ -14904,7 +14961,7 @@ Routes that report on the whole dataset answer `403` with
 `/$/stats/{ds}`, `/$/reason/{ds}` (GET) and its diagnostics, `/$/text/{ds}`,
 `/$/geo/{ds}` and `/$/vector/{ds}…` status and recall, `/$/backups/{ds}…` (GET),
 `/$/history/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/quota/{ds}` (GET),
-`/$/compaction/{ds}` (GET), `/{ds}/shacl`, `/{ds}/shex` and changes to `/{ds}/prefixes`.
+`/$/compaction/{ds}` (GET), `/$/tiering/{ds}` (GET), `/{ds}/shacl`, `/{ds}/shex` and changes to `/{ds}/prefixes`.
 Other
 responses leave out figures that count every graph:
 

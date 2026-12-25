@@ -180,6 +180,7 @@ impl Managed {
         }
         if !st.read_only {
             crate::compaction::spawn(st.clone());
+            crate::tiering::spawn(st.clone());
             #[cfg(feature = "reasoning")]
             crate::reasoning::spawn_auto_reason(st.clone());
             crate::vector::spawn_embedders(st);

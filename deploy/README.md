@@ -16,8 +16,8 @@ sparkles serve --deployment deploy/deployment.json --dry-run --allow-open-networ
 A document has `version`, `server`, `datasets` and `locked`. Only `version` is
 required. In addition to the [limits](#server-limits), the server fields are
 `host`, `port`, `data`, `watchConfig`, `readOnly`, `readiness`,
-`settings`, `authConfig`, `backupConfig`, `rateLimitConfig`, `replicationConfig`,
-`modelConfig` and `fusekiConfig`. Durations are in seconds. Readiness accepts
+`settings`, `authConfig`, `backupConfig`, `segmentTierConfig`, `rateLimitConfig`,
+`replicationConfig`, `modelConfig` and `fusekiConfig`. Durations are in seconds. Readiness accepts
 `degraded`, `ignoreFailed` or `requireAll`. Relative paths use the working
 directory, as they do on the command line.
 

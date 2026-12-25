@@ -79,7 +79,7 @@ the idle timeout and release execution slots while keeping encoded frames and co
 permits.
 
 Flags for `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`, `--otel`,
-`--load-dir`, `--git-sync-root`, `--backup-config`, `--mcp` and inference caps are listed
+`--load-dir`, `--git-sync-root`, `--backup-config`, `--segment-tier-config`, `--mcp` and inference caps are listed
 in [serve options](../USAGE.md#serve-options).
 
 ## Docker and Compose

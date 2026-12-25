@@ -636,3 +636,58 @@ fn serve_and_ping_without_system_roots() {
         assert!(!failed.status.success(), "{failed:?}");
     }
 }
+
+/// The segment tier opens at startup without a request to its bucket, and a file that
+/// does not parse stops the server.
+#[cfg(feature = "backup")]
+#[test]
+fn a_segment_tier_opens_with_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys.json");
+    std::fs::write(
+        &keys,
+        r#"{"accessKeyId":"test-access","secretAccessKey":"test-secret"}"#,
+    )
+    .unwrap();
+    let id = "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10";
+    let config = dir.path().join("tier.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version = 1\ncache_mb = 64\n[backend]\ntype = \"s3\"\nid = \"{id}\"\n\
+             bucket = \"segments\"\nendpoint = \"http://127.0.0.1:1\"\nallow_http = true\n\
+             credentials = {{ source = \"file\", path = {:?} }}\n",
+            keys.display().to_string()
+        ),
+    )
+    .unwrap();
+    let data = dir.path().join("data");
+    let flag = ["--segment-tier-config", config.to_str().unwrap()];
+    let mut s = start(&data, &flag, &dir.path().join("serve.log"));
+    assert_eq!(settled(&mut s).0, 200);
+    let r = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/$/datasets?dbName=m&dbType=mem", s.base))
+        .send()
+        .unwrap();
+    assert!(r.status().is_success(), "{r:?}");
+    let (code, j) = get(&format!("{}/$/tiering/m", s.base)).unwrap();
+    assert_eq!(code, 200, "{j}");
+    assert_eq!(j["blocker"], "memory", "{j}");
+    assert_eq!(j["cache"]["backend"], id, "{j}");
+    assert!(data.join("segment-cache/cache.json").is_file());
+    drop(s);
+
+    std::fs::write(&config, "version = 1\n").unwrap();
+    let out = common::serve()
+        .arg("--data")
+        .arg(&data)
+        .args(flag)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("tier.toml"), "{err}");
+}

@@ -796,6 +796,7 @@ The [deployment reference](../deploy/README.md#server-limits) lists the fields.
 | `--max-clones N` | CPU-scaled (`1..=4`) | Clones that may run at once, within `--max-tasks`. More clones wait as `queued`, and other tasks still start in free slots. `0` leaves only the limit of `--max-tasks`. |
 | `--no-auto-compact` | | Never compact automatically. `POST /$/compact/{ds}` and `sparkles compact` still work. See [Automatic compaction](#automatic-compaction). |
 | `--backup-config FILE` | | TOML file with the backup repositories, policies, credential sources and the limits on repositories registered through the API. Also `$SPARKLES_BACKUP_CONFIG`. Re-read on SIGHUP, and read-only through the API. |
+| `--segment-tier-config FILE` | | TOML file with the S3 bucket and the local cache for the cold ranges of `partitioned` datasets. Also `$SPARKLES_SEGMENT_TIER_CONFIG`. Read at startup only. See [Segment tier](#segment-tier). |
 | `--backup-max-tasks N` | CPU-scaled (`1..=4`) | Backup, restore, verify and GC tasks that may run at once. More wait as `queued`. |
 
 Low free space returns `507`. Use `sparkles quota` or `/$/quota/{ds}` to
@@ -3076,6 +3077,68 @@ On NixOS, `services.sparkles.replication` exposes `configFile`, `peerRosterFile`
 `tokenFile`, `replicaOf`, `replicate`, `minCommitWaitSeconds`, `holdTtlSeconds`,
 `captureTtlSeconds` and `maxCaptures`, alongside `services.sparkles.tls.clientCaFile`.
 Both `tokenFile` and `configFile` must be absolute paths outside `/nix/store`.
+
+## Segment tier
+
+A server can keep most of each `partitioned` index in an S3 bucket and a bounded part of it
+on local disk. The option takes a TOML file:
+
+```sh
+sparkles serve --data /srv/sparkles --segment-tier-config tier.toml
+```
+
+```toml
+version = 1
+cache_dir = "/var/cache/sparkles/segments"   # <data>/segment-cache by default
+cache_mb = 51200                             # the most the cache may hold, in MiB
+max_transfers = 1                            # datasets that transfer at the same time
+
+[backend]
+type = "s3"
+id = "5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10"  # a UUID of your own, from uuidgen
+bucket = "kg-segments"
+prefix = "prod/sparkles"
+region = "eu-west-1"
+credentials = { source = "file", path = "/run/secrets/sparkles-s3.json" }
+```
+
+The backend also takes `endpoint`, `path_style`, `allow_http`, `sse`, `kms_key_id` and
+`max_concurrency`, with the meaning they have for an S3
+[backup repository](#backup-repositories). Credentials use the same sources except
+`named`, and never appear in the file. The server reads the file at startup, so a change
+needs a restart.
+
+After a compaction or a load publishes a generation, a background task uploads the data
+files of every sort order but SPO, which updates read. Each upload is read back
+and compared by its SHA-256 before the local file goes. The vocabulary, SPO, the
+statistics, the log and the delta stay on local disk. [API.md](API.md#segment-tier)
+describes when a transfer waits and the status at `/$/tiering/{ds}`, which the Storage
+page of the web UI shows.
+
+A query that needs a range which is not in the cache downloads the whole range, checks it
+and maps it like any other index file. Queries that need the same range share one
+download, and it stops when all of them have ended. The first query on a cold range
+therefore waits for the download, and later ones read local files. When
+the cache is full, it drops the ranges it downloaded first. A range in use stays on disk
+until its last reader is done, so the disk can briefly hold more than `cache_mb`. The cache must have room for the largest
+range that a query reads.
+
+**The bucket.** Versioning must be on, because every read names the exact version that the
+server checked. A service that returns no object versions, such as Cloudflare R2, is
+refused at the first upload. The server only creates and reads objects and never deletes
+one, so its credentials need `s3:PutObject`, `s3:GetObject` and `s3:GetObjectVersion`. A
+bucket policy that denies `s3:DeleteObjectVersion`, and no lifecycle rule that expires
+objects or their versions, protects the only copy of a cold range. Objects of old
+generations stay in the bucket. The server holds one range in memory for each running
+transfer, up to the 5 GiB limit of one S3 upload.
+
+**Keeping the setting.** The `id`, the bucket and the prefix name the place of the cold
+ranges, so they must stay the same while any dataset uses them. A dataset with cold ranges
+cannot be read without the option, and one server at a time can use a cache directory.
+The offline commands have no such option, so they do not read a dataset with cold
+ranges ([item 1798](ROADMAP-DETAILS.md#tier-5-backlog)). To leave the tier, make
+a backup through the running server, which includes the cold ranges, and restore it on a
+server without the option. A backup repository does not depend on the bucket.
 
 ## Backup repositories
 

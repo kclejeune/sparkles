@@ -37423,6 +37423,182 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#full-text-search"
         }
       },
+      "TieringStatus": {
+        "description": "The transfers of a dataset's index to the segment tier.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#segment-tier"
+        },
+        "properties": {
+          "blocker": {
+            "description": "Why no range of the current generation can move, when `state` is `blocked`.",
+            "enum": [
+              "unconfigured",
+              "memory",
+              "format",
+              "linked",
+              "runs"
+            ],
+            "type": "string"
+          },
+          "cache": {
+            "description": "The cache that all datasets share, for a server admin.",
+            "properties": {
+              "backend": {
+                "description": "The `id` of the backend.",
+                "type": "string"
+              },
+              "cancelled": {
+                "description": "Downloads that ended because every reader left.",
+                "type": "integer"
+              },
+              "capacityBytes": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "fills": {
+                "description": "Downloads begun since the server started.",
+                "type": "integer"
+              },
+              "reservedBytes": {
+                "description": "Room held for running downloads.",
+                "type": "integer"
+              },
+              "usedBytes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "backend",
+              "capacityBytes",
+              "usedBytes",
+              "reservedBytes",
+              "files",
+              "fills",
+              "cancelled",
+              "failed"
+            ],
+            "type": "object"
+          },
+          "configured": {
+            "description": "False on a server without `--segment-tier-config`.",
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "deferred": {
+            "description": "Why the transfer waits, when `state` is `deferred`.",
+            "enum": [
+              "backoff",
+              "replica",
+              "restore",
+              "compaction",
+              "bulk-load",
+              "running-limit",
+              "slots",
+              "read-only"
+            ],
+            "type": "string"
+          },
+          "deferredDetail": {
+            "type": "string"
+          },
+          "failures": {
+            "description": "Consecutive failed tries.",
+            "type": "integer"
+          },
+          "generation": {
+            "description": "The current generation, absent without a segment tier.",
+            "type": "string"
+          },
+          "last": {
+            "description": "The last transfer since the server started.",
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "error": {
+                "type": "string"
+              },
+              "finishedAt": {
+                "type": "string"
+              },
+              "outcome": {
+                "enum": [
+                  "done",
+                  "superseded",
+                  "cancelled",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "ranges": {
+                "type": "integer"
+              },
+              "seconds": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "startedAt",
+              "finishedAt",
+              "seconds",
+              "outcome",
+              "ranges",
+              "bytes"
+            ],
+            "type": "object"
+          },
+          "pendingBytes": {
+            "type": "integer"
+          },
+          "pendingRanges": {
+            "description": "Local ranges that can move.",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "off",
+              "blocked",
+              "idle",
+              "pending",
+              "deferred",
+              "running"
+            ],
+            "type": "string"
+          },
+          "task": {
+            "description": "The running transfer task.",
+            "type": "string"
+          },
+          "tieredBytes": {
+            "type": "integer"
+          },
+          "tieredRanges": {
+            "description": "Ranges whose bytes are in the backend.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dataset",
+          "configured",
+          "state",
+          "tieredRanges",
+          "tieredBytes",
+          "pendingRanges",
+          "pendingBytes",
+          "failures"
+        ],
+        "type": "object"
+      },
       "TokenCreated": {
         "allOf": [
           {
@@ -75086,6 +75262,55 @@
           "Search"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/tiering/{ds}": {
+      "get": {
+        "description": "What the server has moved to the segment tier of the dataset's current generation and what it still can, from local files alone. The state of the shared cache is in the answer to a server admin only.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#segment-tier"
+        },
+        "operationId": "getTiering",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TieringStatus"
+                }
+              }
+            },
+            "description": "The segment tier status."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get the segment tier status",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "read"
       }
     },
     "/$/validate/data": {

@@ -101,6 +101,7 @@ struct Server {
     settings: Option<PathBuf>,
     auth_config: Option<PathBuf>,
     backup_config: Option<PathBuf>,
+    segment_tier_config: Option<PathBuf>,
     replication_config: Option<PathBuf>,
     rate_limit_config: Option<PathBuf>,
     model_config: Option<PathBuf>,
@@ -327,6 +328,10 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
     #[cfg(feature = "backup")]
     check(&a.backup_config, "backup", &|p| {
         backup::validate_file(&backup::config::load(p)?, &a.data)
+    })?;
+    #[cfg(feature = "backup")]
+    check(&a.segment_tier_config, "segment tier", &|p| {
+        sparkles::backup::segments::SegmentTierConfig::load(p).map(drop)
     })?;
     let limits = ratelimit::Sources {
         file: a.rate_limit_config.clone(),
@@ -610,6 +615,18 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     );
     #[cfg(not(feature = "backup"))]
     ensure!(s.backup_config.is_none(), "backup unavailable");
+    #[cfg(feature = "backup")]
+    layer!(
+        "segmentTierConfig",
+        "segment_tier_config",
+        a.segment_tier_config,
+        s.segment_tier_config.map(Some)
+    );
+    #[cfg(not(feature = "backup"))]
+    ensure!(
+        s.segment_tier_config.is_none(),
+        "segment tier unavailable without backup support"
+    );
     layer!(
         "rateLimitConfig",
         "rate_limit_config",
@@ -819,6 +836,8 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         ("authConfig", &a.auth_config),
         #[cfg(feature = "backup")]
         ("backupConfig", &a.backup_config),
+        #[cfg(feature = "backup")]
+        ("segmentTierConfig", &a.segment_tier_config),
         ("modelConfig", &a.models.model_config),
         ("rateLimitConfig", &a.rate_limit_config),
         ("replicationConfig", &a.replication_config),

@@ -642,6 +642,8 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.merge(fuseki::routes());
     // automatic compaction (`/$/compaction`)
     let app = app.merge(sparkles_runtime::compaction::routes());
+    // transfers to the segment tier (`/$/tiering`)
+    let app = app.merge(sparkles_runtime::tiering::routes());
     // F10 Phase 2a replication (`/$/replication/*`, `/$/health/*`)
     let app = app.merge(sparkles_runtime::replication::routes());
     // vector indexes (`/$/vector`)

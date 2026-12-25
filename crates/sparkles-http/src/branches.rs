@@ -45,6 +45,7 @@ const ADMIN_BRANCH_ROUTES: &[&str] = &[
     "history",
     "compaction",
     "compact",
+    "tiering",
     "stats",
     "schema",
     "graph",

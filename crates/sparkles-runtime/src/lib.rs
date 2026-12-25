@@ -58,6 +58,7 @@ pub mod shutdown;
 pub mod startup;
 pub mod state;
 #[cfg(feature = "tls")]
+pub mod tiering;
 pub mod tls;
 pub mod tools;
 pub mod transport;

@@ -770,6 +770,7 @@ op!(
     DELETE,
     "/$/compaction/{ds}"
 );
+op!(GET_TIERING, "getTiering", GET, "/$/tiering/{ds}");
 
 // the server
 op!(PING, "ping", GET, "/$/ping");
@@ -1196,6 +1197,7 @@ mod tests {
         check::<QuotaRequest>(&doc, "QuotaRequest");
         check::<CompactionStatus>(&doc, "CompactionStatus");
         check::<CompactionPolicy>(&doc, "CompactionPolicy");
+        check::<TieringStatus>(&doc, "TieringStatus");
     }
 
     /// The schema of an operation's first 2xx response: `Name`, or `[Name]` for an array.
@@ -1297,6 +1299,7 @@ mod tests {
             (&GET_COMPACTION, "CompactionStatus"),
             (&SET_COMPACTION, "CompactionStatus"),
             (&DELETE_COMPACTION, "CompactionStatus"),
+            (&GET_TIERING, "TieringStatus"),
         ] {
             assert_eq!(response_schema(&doc, op), schema, "{}", op.id);
         }

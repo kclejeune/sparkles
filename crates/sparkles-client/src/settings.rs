@@ -1,7 +1,8 @@
-//! Typed dataset settings, quotas and compaction policies.
+//! Typed dataset settings, quotas, compaction policies and the segment tier's status.
 
 use crate::admin_types::{
     CompactionPolicy, CompactionStatus, DatasetQuota, DatasetSettings, QuotaRequest, SettingsKind,
+    TieringStatus,
 };
 use crate::client::{CallOptions, Req, call_options};
 use crate::error::Result;
@@ -154,6 +155,12 @@ impl Dataset {
     /// Return the dataset to the server's compaction policy.
     pub async fn clear_compaction(&self, options: &AdminOptions) -> Result<CompactionStatus> {
         self.admin_call(&routes::DELETE_COMPACTION, &[], &options.call)
+            .await
+    }
+
+    /// The transfers of the dataset's index to the segment tier (`GET /$/tiering/{ds}`).
+    pub async fn tiering(&self, options: &AdminOptions) -> Result<TieringStatus> {
+        self.admin_call(&routes::GET_TIERING, &[], &options.call)
             .await
     }
 }

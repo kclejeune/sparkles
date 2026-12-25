@@ -354,6 +354,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/aggregate-errors/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/quota/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/compaction/{ds}", &["GET", "PUT", "DELETE"]),
+    ("/$/tiering/{ds}", &["GET"]),
     // the formatter and the linter (feature `fmt`); `serve --format-endpoint` is checked
     // by the handlers
     ("/$/format", &["POST"]),
@@ -829,6 +830,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/aggregate-errors/{ds}"
         | "/$/quota/{ds}"
         | "/$/compaction/{ds}"
+        | "/$/tiering/{ds}"
         | "/$/graphql/{ds}"
         | "/$/cypher/{ds}"
         | "/{ds}/prefixes"
@@ -1148,7 +1150,8 @@ pub fn whole_dataset(route: &str, method: &Method) -> bool {
         | "/$/history/{ds}"
         | "/$/rdfs/{ds}"
         | "/$/quota/{ds}"
-        | "/$/compaction/{ds}" => get,
+        | "/$/compaction/{ds}"
+        | "/$/tiering/{ds}" => get,
         "/{ds}/prefixes" => !get,
         _ => false,
     }

@@ -1497,6 +1497,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("healthRead", Process),
         server_only!("healthReplica", Process),
         server_only!("getReplicationStatus", Process),
+        server_only!("getTiering", Schedulers),
         server_only!("createReplicationCapture", Process),
         server_only!("deleteReplicationCapture", Process),
         server_only!("getReplicationCapture", Process),

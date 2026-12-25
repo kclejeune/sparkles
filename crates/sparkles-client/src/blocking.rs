@@ -21,7 +21,7 @@ use crate::admin_types::{
     LinkEntitiesRequest, LinkEntitiesResult, MergeRequest, MergeResult, NamedSnapshot, PickRequest,
     QueryReasoningSetting, QuotaRequest, RdfsRequest, RdfsStatus, ReasonRequest, ReasoningStatus,
     RecallRequest, RecallResult, SchemaSummary, SettingsKind, ShexReport, SnapshotList,
-    SnapshotRequest, StoredQuery, StoredQueryList, TextConfig, TextHits, TextStatus,
+    SnapshotRequest, StoredQuery, StoredQueryList, TextConfig, TextHits, TextStatus, TieringStatus,
     ValidationConfigRequest, ValidationStatus, VectorIndexConfig, VectorIndexCreated,
     VectorIndexStatus, VectorStatus,
 };
@@ -826,4 +826,5 @@ mirror! {
     fn compaction(options: &AdminOptions) -> CompactionStatus;
     fn set_compaction(body: &CompactionPolicy, options: &AdminOptions) -> CompactionStatus;
     fn clear_compaction(options: &AdminOptions) -> CompactionStatus;
+    fn tiering(options: &AdminOptions) -> TieringStatus;
 }
