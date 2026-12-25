@@ -101,6 +101,7 @@ mod rdfs_jena;
 mod reasoning_admission;
 mod reifiers_and_in_hash;
 mod replication;
+mod replication_simulation;
 mod retained_native_json;
 mod retained_position_replay;
 mod scan_block_budget;
