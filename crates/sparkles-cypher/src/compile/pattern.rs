@@ -1359,8 +1359,9 @@ impl Compiler<'_> {
                 _ => false,
             });
         }
-        // a value of the rows so far
-        let mut earlier = !b.aggregates();
+        // A value of the rows so far. The condition is tested again after the join, so a
+        // value that would differ then is left to that test alone.
+        let mut earlier = !b.aggregates() && !b.volatile();
         b.walk(&mut |x| {
             earlier &= match &x.kind {
                 Kind::Var(n) => find(&core.scope, n).is_none() && find(&t.scope, n).is_some(),
@@ -1593,16 +1594,18 @@ impl Compiler<'_> {
             }
             let mut one_node = Vec::new();
             for (i, j) in self.pairs(&g.reads)? {
+                self.meter.tick()?;
                 one_node.push(alg::same(alg::var(&nodes[i]), alg::var(&nodes[j])));
             }
-            let Some(one_node) = alg::balanced(one_node, alg::or).map(alg::holds) else {
+            let Some(one_node) = alg::balanced(one_node, alg::or, &mut self.meter)?.map(alg::holds)
+            else {
                 t.filters.extend(alone);
                 continue;
             };
             let together = self.choice(t, g)?;
             let apart = if g.conditions.iter().any(|e| e.volatile()) {
                 // each row evaluates `rand()` in one of the two tests, never in both
-                alg::balanced(alone, alg::and)
+                alg::balanced(alone, alg::and, &mut self.meter)?
             } else {
                 // Conditions that hold together hold apart, so the tests of single
                 // variables stand by themselves, where the planner can move each to the
@@ -1668,6 +1671,7 @@ impl Compiler<'_> {
         // two variables that hold one node choose the same value
         let mut tests = Vec::new();
         for (i, j) in self.pairs(&g.reads)? {
+            self.meter.tick()?;
             let same = |a: &Variable, b: &Variable| alg::same(alg::var(a), alg::var(b));
             tests.push(E::Coalesce(vec![
                 alg::or(
@@ -1683,7 +1687,8 @@ impl Compiler<'_> {
             tests.push(self.condition(t, e)?);
         }
         self.choices.truncate(before);
-        Ok(alg::exists(alg::filter(p, alg::balanced(tests, alg::and))))
+        let test = alg::balanced(tests, alg::and, &mut self.meter)?;
+        Ok(alg::exists(alg::filter(p, test)))
     }
 
     /// The reads of multi-valued properties in a condition.

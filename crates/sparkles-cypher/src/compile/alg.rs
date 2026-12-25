@@ -1,5 +1,7 @@
 //! Short constructors of spargebra's algebra.
 
+use crate::error::Result;
+use crate::meter::Meter;
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{Literal, NamedNode, Variable};
 use spargebra::algebra::{
@@ -86,12 +88,17 @@ pub(crate) fn all(list: impl IntoIterator<Item = E>) -> Option<E> {
 }
 
 /// The expressions under one associative operator, as a tree whose depth is the logarithm
-/// of their number.
-pub(crate) fn balanced(mut list: Vec<E>, join: fn(E, E) -> E) -> Option<E> {
+/// of their number. Joining them stops with the request.
+pub(crate) fn balanced(
+    mut list: Vec<E>,
+    join: fn(E, E) -> E,
+    meter: &mut Meter,
+) -> Result<Option<E>> {
     while list.len() > 1 {
         let mut next = Vec::with_capacity(list.len().div_ceil(2));
         let mut rest = list.into_iter();
         while let Some(a) = rest.next() {
+            meter.tick()?;
             next.push(match rest.next() {
                 Some(b) => join(a, b),
                 None => a,
@@ -99,7 +106,7 @@ pub(crate) fn balanced(mut list: Vec<E>, join: fn(E, E) -> E) -> Option<E> {
         }
         list = next;
     }
-    list.pop()
+    Ok(list.pop())
 }
 
 pub(crate) fn equal(a: E, b: E) -> E {
@@ -259,6 +266,31 @@ pub(crate) fn engine_aggregate(iri: &str) -> AggregateFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::CypherError;
+    use crate::meter::unlimited;
+    use sparkles_core::sparql::QueryOptions;
+    use sparkles_core::sparql::output::OutputBudget;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn joining_expressions_stops_at_a_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let budget = OutputBudget::for_request(store.snapshot(), &opts).unwrap();
+        let mut meter = Meter::new(&budget).unwrap();
+        let list: Vec<E> = (0..5000).map(integer).collect();
+        balanced(list.clone(), or, &mut meter).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            balanced(list, or, &mut meter),
+            Err(CypherError::Engine(sparkles_core::Error::Cancelled))
+        ));
+    }
 
     #[test]
     fn a_balanced_tree_keeps_every_expression_in_order() {
@@ -271,12 +303,17 @@ mod tests {
                 }
             }
         }
-        assert_eq!(balanced(Vec::new(), or), None);
+        let mut meter = unlimited();
+        assert_eq!(balanced(Vec::new(), or, &mut meter).unwrap(), None);
         for n in [1, 2, 3, 7, 4950] {
             let list: Vec<E> = (0..n).map(integer).collect();
             let want: Vec<String> = list.iter().map(E::to_string).collect();
             let mut out = Vec::new();
-            let depth = leaves(&balanced(list, or).unwrap(), 0, &mut out);
+            let depth = leaves(
+                &balanced(list, or, &mut meter).unwrap().unwrap(),
+                0,
+                &mut out,
+            );
             assert_eq!(out, want);
             assert!(depth <= 13, "{n}: {depth}");
         }

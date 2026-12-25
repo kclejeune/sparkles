@@ -1279,23 +1279,35 @@ fn variables_that_hold_one_node_share_its_choice() {
 /// a tree that the engine can walk.
 #[test]
 fn many_variables_that_read_one_property_are_compared_in_a_flat_tree() {
+    // the parser bounds the depth of an expression, so the conjunction is balanced
+    fn all(tests: &[String]) -> String {
+        match tests {
+            [test] => test.clone(),
+            tests => {
+                let (a, b) = tests.split_at(tests.len() / 2);
+                format!("({} AND {})", all(a), all(b))
+            }
+        }
+    }
     let db = db("");
-    let query = |n: usize| {
+    let query = |n: usize, test: &str| {
         let nodes: Vec<String> = (0..n).map(|i| format!("(n{i}:Person)")).collect();
-        let tests: Vec<String> = (0..n)
-            .map(|i| format!("n{i}.name STARTS WITH 'B'"))
-            .collect();
+        let tests: Vec<String> = (0..n).map(|i| format!("n{i}.{test}")).collect();
         format!(
             "MATCH {} WHERE {} RETURN count(*)",
             nodes.join(", "),
-            tests.join(" AND ")
+            all(&tests)
         )
     };
-    db.prepared(&query(100), QueryOptions::default())
+    let name = "name STARTS WITH 'B'";
+    db.prepared(&query(100, name), QueryOptions::default())
         .unwrap()
         .explain()
         .unwrap();
-    let r = db.prepared(&query(300), memory(16 << 20));
+    // the same query without comparisons fits, since a person has one age
+    db.prepared(&query(300, "age > 40"), memory(16 << 20))
+        .unwrap();
+    let r = db.prepared(&query(300, name), memory(16 << 20));
     assert_eq!(stopped(r), Some(BudgetKind::Memory));
 }
 
@@ -1303,10 +1315,27 @@ fn many_variables_that_read_one_property_are_compared_in_a_flat_tree() {
 #[test]
 fn a_random_condition_is_drawn_once() {
     let db = db("");
-    let q = "UNWIND range(1, 4000) AS i MATCH (a:Person)-[:KNOWS*0]->(b) WHERE a.name = 'Alice' AND (b.name = 'never' OR (i > 0 AND rand() < 0.5)) RETURN count(*)";
-    let found = db.rows(q)[0][0].as_u64().unwrap();
-    // two draws would keep 1000 rows, and a deviation of 300 is over nine sigma
-    assert!((1700..=2300).contains(&found), "{found}");
+    for q in [
+        "UNWIND range(1, 4000) AS i MATCH (a:Person)-[:KNOWS*0]->(b) WHERE a.name = 'Alice' AND (b.name = 'never' OR (i > 0 AND rand() < 0.5)) RETURN count(*)",
+        // a join on the value would draw it once more
+        "UNWIND range(1, 4000) AS i MATCH (b:Person) WHERE b.age = 34 AND b.name = CASE WHEN i > 0 AND rand() < 0.5 THEN 'Alice' ELSE 'never' END RETURN count(*)",
+    ] {
+        let found = db.rows(q)[0][0].as_u64().unwrap();
+        // two draws would keep 1000 rows, and a deviation of 300 is over nine sigma
+        assert!((1700..=2300).contains(&found), "{found}: {q}");
+    }
+}
+
+/// The clock moves while a long query is compiled, and its timestamps are one.
+#[test]
+fn a_query_has_one_timestamp() {
+    let db = db("");
+    // building the list takes longer than a tick of the clock
+    let rows = db.rows(
+        "WITH timestamp() AS a, range(1, 1000000) AS l RETURN a, timestamp() AS b, timestamp() - a AS c",
+    );
+    assert!(rows[0][0].is_i64());
+    assert_eq!(rows, [json!([rows[0][0], rows[0][0], 0])]);
 }
 
 /// A join on a property with several values meets each of them.
