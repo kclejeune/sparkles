@@ -526,12 +526,20 @@
   that fails to load in the server's process is refused until a restart, where a second
   attempt used to read uninitialized memory in the ONNX Runtime bindings.
 
-### Read receipt contract
+### Read receipts
 
+- **Read receipts on queries and Graph Store reads (part of C35 Phase 2).** With
+  `receipt=true`, SPARQL queries, stored-query runs and Graph Store reads say which
+  commit, evidence and reasoning an answer came from, whether it is whole and which limits
+  applied. Sparkles JSON carries the receipt as `meta.readReceipt`, and other formats use
+  the `Sparkles-Read-Receipt` header. A streamed answer has no header when its end could
+  still change the receipt.
+- Added `sparkles query --receipt` for remote queries, `read_receipt` options and
+  `ResponseMeta::read_receipt` in the Rust client, and a badge on the web UI's query page
+  that opens, copies and downloads the receipt.
 - **Read receipt envelope version 1 (C35 Phase 1).** Added `sparkles::read_receipt`, the
   OpenAPI schemas `ReadReceiptV1`, `EffectiveReasoning` and `ReadCaps` with their
-  TypeScript client types, and the web UI's shared receipt reader and read states. No
-  route returns a receipt yet (item 1771).
+  TypeScript client types, and the web UI's shared receipt reader and read states.
 
 ### Data quality history
 

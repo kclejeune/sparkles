@@ -2210,6 +2210,26 @@ N` and `--describe-max-depth N`. They apply to a local query, and with `--server
 travel to the server as the request parameters. [API.md](API.md#describe) describes the
 modes and options.
 
+### Read receipts
+
+`sparkles query --server URL --dataset NAME --receipt` prints the
+[read receipt](API.md#read-receipts) of the answer as one line of JSON on standard error,
+after the answer has arrived. The receipt names the commit, the evidence, the reasoning in
+effect, the completion status and the limits. With `--results sparkles` the receipt is
+part of the answer's metadata and nothing is printed on standard error. A server without
+receipts, or a streamed answer that could still be cut, gives a message in its place.
+`--receipt` needs a server and does not apply to `--explain` or `--live`.
+
+```sh
+sparkles query --server http://localhost:3030 --dataset books --receipt \
+  --results csv 'SELECT * { ?s ?p ?o } LIMIT 10' > rows.csv 2> receipt.json
+```
+
+The query page of the web UI asks for a receipt with every query. A badge above the
+results reads **Complete**, **Stale** or **Incomplete**, and opens the receipt with
+**Copy JSON** and **Download receipt**. A receipt for another dataset, branch or commit
+than the page asked for is marked **Not verified**.
+
 ### Aggregate errors
 
 `--aggregate-errors jena|sparkles|spec` chooses how MIN, MAX, AVG and GROUP_CONCAT treat
@@ -9122,7 +9142,9 @@ triples of a CONSTRUCT or DESCRIBE. `select`, `ask` and `construct` expect one f
 return an error for another. Results are parsed as they arrive, and dropping a stream
 closes the connection, which cancels the query on the server. Every result carries
 `meta()`, with the commit it read (`Sparkles-Commit`), the state of an `at` read, the
-entity tag and the rate-limit fields.
+entity tag and the rate-limit fields. `QueryOptions::read_receipt(true)` and
+`ReadOptions::read_receipt(true)` ask for a [read receipt](API.md#read-receipts), which
+`meta().read_receipt` holds as JSON.
 
 Both the async and blocking clients offer `bounded(CursorLimits)` on solutions,
 triples and quads. The resulting cursor supports `pull`, `collect_page`, `retained`

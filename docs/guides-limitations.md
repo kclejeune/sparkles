@@ -14,6 +14,7 @@ This page consolidates the current technical and operational boundaries across a
 - `SERVICE SILENT` without `loop:` returns no row before the endpoint ends its answer, because SPARQL 1.1 replaces a failed call with one empty solution.
 - Exact integer and decimal arithmetic caps at 4,096 digits, non-terminating division keeps 18 digits, and `AVG` rounds repeating quotients to 24 fractional digits.
 - Unprofiled joins use distinct-value estimates.
+- [Read receipts](API.md#read-receipts) cover SPARQL queries, stored-query runs and Graph Store reads. A streamed answer with a row limit or a `SERVICE SILENT` call has a receipt only in Sparkles JSON, and the meaning digest, valid time, invalidation token and signature have no values.
 - Adaptive replanning and general factorized results remain unavailable.
 - Sparkles maintains asynchronous `table` views across branches and inferred data with `view:witness` and `view:why` provenance, while `mode: graph`, `onFailure: reject`, and `declassify: true` return `unsupported-option`.
 - Live queries support SSE and WebSocket (`/{ds}/live/ws`), with view and live-query controls across MCP, Python, Node.js, JVM, and the web UI.
@@ -96,6 +97,7 @@ This page consolidates the current technical and operational boundaries across a
 - Forms support up to 500 targets with no separate SHACL heap cap, handle node-level `sh:or`/`sh:xone` subforms and blank graph names, and pair with combined SHACL and ShEx guard editing, while graph-reading target filters, blank-node lists, and complex nested paths remain excluded.
 - The ontology editor supports server IRI reservations on `main`, inferred frames beyond 256 axioms within server budgets, and up to 1,000 rows per frame part; renames skip triple terms and **Why?** may return no proof for classified parents.
 - Locality modules are available over HTTP, in the CLI and in Rust. Ask and GraphRAG do not ground on them, and the bindings and MCP have no module operation (item 1731).
+- Only the query page's results table reads read receipts, and a result that the browser cuts at its own limit shows none. Other pages report the commit and staleness in their own ways.
 - Non-EL DL Queries copy the ontology in memory.
 - Thesaurus trees page large hierarchies and display cross-dataset mapping labels, while `skosxl:labelRelation` and multi-graph notes or members stay read-only.
 - Derived frames are read-only, while Browse renders structured OWL and collection fields alongside SKOS-XL summaries.

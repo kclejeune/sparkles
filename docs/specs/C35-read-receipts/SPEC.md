@@ -190,6 +190,28 @@ Phase 1 is built.
   `x-sparkles-increasing`, which the contract tests' validator enforces.
 * The shared fixtures run against the Rust type, the schema and the web UI's reader.
 
-No server route returns a receipt and no page uses the read states yet.
-[Item 1771](../../ROADMAP-DETAILS.md#tier-5-backlog) covers both, and the values of the
-reserved members.
+Phase 2 is built for SPARQL queries, stored-query runs and Graph Store reads.
+
+* A request opts in with `receipt=true`, which acceptance criterion 5 allows, so other
+  reads do no receipt work. The cost of a requested receipt has not been measured.
+* The Sparkles JSON format carries the receipt in the metadata after its rows. Other
+  formats carry the `Sparkles-Read-Receipt` header. HTTP trailers were not used, because
+  browsers do not expose them. A streamed answer whose end could still change the
+  completion status has no header, so a receipt never claims more than the server knows.
+* `crates/sparkles-core/src/sparql/evidence.rs` finds the evidence of a query from its
+  algebra and its dataset, before it runs. The evidence therefore describes what the
+  query could read and not which facts a row depends on.
+* The engine records a failure that `SERVICE SILENT` hid, which makes the answer
+  `partial`. `timedOut` is not produced, because a query that runs out of time fails.
+* Callers with restricted grants get no `commitsSince`, and callers who cannot read the
+  inferred graph get no statement about inferences.
+* A materialization that is published while a query opens can make the receipt and the
+  `Sparkles-Inferences` header differ, because each reads the reasoning record once.
+* `sparkles query --receipt` prints the receipt of a remote query on standard error, and
+  the Rust client reads it into `ResponseMeta::read_receipt`.
+* The web UI's query page shows the read state as a badge that opens the receipt, which
+  can be copied and downloaded.
+
+The specification names no verification endpoint, and a receipt without a signature has
+nothing to verify. [Item 1771](../../ROADMAP-DETAILS.md#tier-5-backlog) covers the other
+read routes and pages, the cost measurement and the values of the reserved members.

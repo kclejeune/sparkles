@@ -219,10 +219,11 @@ Node.js dumps and query byte streams take
 [cancellation, deadlines and size limits](../js/engine/README.md#loading-and-exporting-rdf).
 Python also has an [async API](USAGE.md#async-datasets-and-cursors). Python also exports SELECT results as [typed Arrow streams](USAGE.md#arrow-export) for pyarrow, Polars and DuckDB, with native columns where they are exact and N-Triples terms otherwise. The
 [CLI](USAGE.md#load-and-query-rdf) and [Rust client](USAGE.md#graph-store-uploads-and-the-admin-api)
-stream remote loads and patches and return a receipt for each write. The Rust library, the
-TypeScript client and the OpenAPI description share a
-[read receipt](API.md#read-receipts) type for the context of an answer, which no route
-returns yet (item [1771](ROADMAP-DETAILS.md#tier-5-backlog)). The Rust client has
+stream remote loads and patches and return a receipt for each write. SPARQL queries and
+Graph Store reads return a [read receipt](API.md#read-receipts) on request, which names
+the commit, evidence, reasoning and completeness of an answer. The CLI, the Rust client
+and the web UI's query page read it, and item
+[1771](ROADMAP-DETAILS.md#tier-5-backlog) covers the other routes. The Rust client has
 typed calls for change feeds, clones, merges, search, reasoning, validation and settings,
 and can [wait out rate limits](USAGE.md#rate-limits) when asked to. The
 [release workflows](DEVELOPMENT.md#releases) build packages for x64 and arm64 on Linux, macOS

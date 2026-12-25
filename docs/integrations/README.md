@@ -45,7 +45,7 @@ binding falls back to ARQ for functions that only Jena knows. Both HTTP clients 
 SPARQL and Graph Store endpoints plus typed Sparkles admin calls. The Rust client honors
 cancellation, deadlines and `Retry-After` without retrying uncertain writes.
 
-The Rust library, the TypeScript client and the OpenAPI description define one [read receipt](../API.md#read-receipts) type, which records the commit, reasoning, completeness and limits of an answer. No server route returns one, and [item 1771](../ROADMAP-DETAILS.md#tier-5-backlog) tracks that work.
+The Rust library, the TypeScript client and the OpenAPI description define one [read receipt](../API.md#read-receipts) type, which records the commit, reasoning, completeness and limits of an answer. SPARQL queries and Graph Store reads return one with `receipt=true`, and [item 1771](../ROADMAP-DETAILS.md#tier-5-backlog) tracks the other read routes.
 
 The CLI and Rust client share [streaming writes](../USAGE.md#graph-store-uploads-and-the-admin-api).
 Each request carries one RDF document, one multipart upload or one RDF Patch transaction.

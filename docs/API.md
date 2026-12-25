@@ -3626,6 +3626,8 @@ Query parameters beyond the standard protocol:
   that `send` stopped. With `streaming` and `auto`, the query stops after the first n
   rows. `meta.status` is then `stopped`, and `meta.totalRows` is `null` unless the cursor
   had already reached the end. A SPARQL LIMIT ends the query normally.
+* `receipt=true` adds a [read receipt](#read-receipts), which names the commit, the
+  evidence, the reasoning in effect and whether the answer is whole.
 * `reasoning=true|false|materialized|demand|auto` controls inference for the query.
   `true` and `materialized` include materialized inferences, the default when the dataset
   has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read) off for the request,
@@ -4979,8 +4981,8 @@ changes with `409` until the file is fixed or removed.
 bound to `40`. Values come from the query string, from a form body, or from a JSON object
 body (`Content-Type: application/json`), where numbers and booleans may be JSON values.
 `$minAge=40` is the same as `minAge=40`. The run has the request parameters of
-`/{ds}/sparql`: `format`, `timeout`, `reasoning`, `nocache`, `at`, `send` and the budget
-overrides, plus `version` to run an older version. These names, and `query`, `update`,
+`/{ds}/sparql`: `format`, `timeout`, `reasoning`, `nocache`, `at`, `send`, `receipt` and
+the budget overrides, plus `version` to run an older version. These names, and `query`, `update`,
 `output`, `results`, `receipt`, `default-graph-uri`, `named-graph-uri` and
 `aggregate-errors`, are reserved and cannot name a parameter. A request parameter goes
 in the query string or the form body, and one in a JSON body is refused with `400`. The query runs as one sent to `/{ds}/sparql` would, with the
@@ -5729,6 +5731,7 @@ type SparklesResult = {
     plan: PlanNode | CursorPlan;           // eager or streaming operator tree
     memory: { peakBytes: number };         // peak estimated memory of intermediate results
     rowsProduced: number;                  // rows produced by all operators, summed
+    readReceipt?: ReadReceiptV1;           // with receipt=true
   };
 };
 type Term =
@@ -6174,9 +6177,29 @@ digest chains from 32 zero bytes. The exact input is defined in
 ### Read receipts
 
 A read receipt describes what an answer was computed from. The OpenAPI schema
-`ReadReceiptV1` fixes its shape for the engine, the HTTP API and the web UI. No route
-returns a receipt yet, and the response headers above carry the commit and the freshness
-of inferences.
+`ReadReceiptV1` fixes its shape for the engine, the HTTP API and the web UI.
+
+A read asks for its receipt with `receipt=true`. SPARQL queries on `/{ds}`,
+`/{ds}/sparql` and `/{ds}/query`, stored-query runs, and Graph Store `GET` and `HEAD`
+take the parameter. On a write the same parameter adds the
+[commit receipt](#commits). Other read routes return no read receipt.
+
+```sh
+curl -sD - 'http://localhost:3030/uni/sparql?receipt=true' \
+  -H 'Accept: application/sparql-results+json' --data-urlencode 'query=ASK { ?s ?p ?o }'
+```
+
+* A query answered in `application/x-sparkles+json` carries the receipt as
+  `meta.readReceipt`. The metadata follows the rows, so the receipt covers the whole
+  answer.
+* Every other format carries it in the `Sparkles-Read-Receipt` header as JSON in ASCII,
+  with other characters escaped as `\uXXXX`.
+* A header leaves before the rows of a streamed answer. The server leaves the header out
+  when the rest of the answer could still change `completionStatus`, which is the case
+  for a streamed answer with a `send` or DESCRIBE triple limit or a `SERVICE SILENT`
+  call. The Sparkles JSON format always has the receipt.
+* An error, a `304` and an answer with `provenance=why` carry no receipt. A body that is
+  cut after its response started is a failed transfer, and its header describes nothing.
 
 ```ts
 type ReadReceiptV1 = {
@@ -6208,7 +6231,24 @@ absent member is left out and never `null`.
 
 Later releases add optional members only. A client ignores members it does not know and
 refuses a `version` it does not know. The [C35 design](specs/C35-read-receipts/SPEC.md)
-defines each value.
+defines each value. The server fills them in as follows.
+
+* `evidenceSource` is `external` when the query text has a `SERVICE` call to an endpoint,
+  whether or not the call ran. Otherwise it follows the inferences that the read
+  included, even when no row depends on one.
+* `freshness` is `unknown` for materialized inferences of a past state, because their
+  record describes the head. `profile` is `unknown` when the inferred graph has no record.
+* `completionStatus` is `partial` when a `SERVICE SILENT` call failed. It is `truncated`
+  when `send` or a DESCRIBE limit stopped the answer. An answer that ends exactly at the
+  limit can also be `truncated`, since the server does not look for a further row. A
+  timeout is an error, so no answer is `timedOut`.
+* `caps.rows` is the smaller of `send` and the DESCRIBE triple limit. The `max-rows` and
+  `max-rows-produced` budgets limit intermediate work and fail the query, so they are not
+  listed. `caps.bytes` is the result or export size limit, and `caps.timeMs` is the
+  timeout.
+* A caller with a restricted grant gets no `commitsSince`, which would count commits that
+  the grant hides. A caller who may not read the inferred graph gets a receipt that
+  mentions no inferences.
 
 ### The commit timeline
 
