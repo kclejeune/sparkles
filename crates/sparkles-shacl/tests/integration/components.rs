@@ -662,7 +662,6 @@ fn unique_members_false_still_requires_lists() {
     );
 }
 
-// These regression bodies are frozen for the backend consult old-red/repair pair.
 #[test]
 fn authoring_consult_nested_service_is_rejected_while_parsing() {
     let service = "SERVICE <http://127.0.0.1:1/never-contact> { ?s ?p ?o }";

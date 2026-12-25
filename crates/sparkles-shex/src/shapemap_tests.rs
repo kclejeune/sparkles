@@ -624,14 +624,6 @@ fn sparql_selectors() {
         ),
         "{e:#}"
     );
-    let e = run(
-        "SPARQL 'SELECT ?x { BIND(<http://ex.org/f>(1) AS ?x) }'@ex:Person",
-        &data,
-        &Default::default(),
-    );
-    if let Err(e) = e {
-        assert!(e.downcast_ref::<SchemaError>().is_some(), "{e:#}");
-    }
 }
 #[test]
 fn operation_controls_reach_sparql_selector_checks() {

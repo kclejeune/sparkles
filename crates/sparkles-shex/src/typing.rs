@@ -1479,7 +1479,6 @@ impl<'a> Env<'a> {
 
     #[cfg(test)]
     fn with_neigh_cache_bytes(mut self, max_bytes: u64) -> Self {
-        self.neigh_cache = NeighCache::disabled_empty();
         self.neigh_cache = NeighCache::new(max_bytes);
         self
     }
@@ -4263,7 +4262,6 @@ mod tests {
 
     #[test]
     fn parallel_pinned_reader_and_fail_fast_refusal_do_not_fail_mandatory_work() {
-        // Round 2 P2 #3 + Round 3 P2 #1 & P3 #5:
         // (A) Tight-boundary finite-budget parallel test with a 16-shard cache holding a
         //     pinned reader while another worker needs memory credit for mandatory matcher
         //     work: clearing entries alone is insufficient without also dropping the fixed
@@ -4722,7 +4720,6 @@ mod tests {
 
     #[test]
     fn raw_neigh_cache_partial_fifo_eviction_tracks_physical_map_capacity() {
-        // Round 2 P2 #4 + Round 3 P2 #2 + Round 4 P3 #5:
         // (A) Under repeated partial-FIFO evictions, tombstones trigger conservative
         //     old+replacement peak admission even when `len < map.capacity()`.
         // (B) At `len == map.capacity() == 14` with `order.len() < order.capacity()` (so

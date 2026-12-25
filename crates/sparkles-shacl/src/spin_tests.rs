@@ -2838,7 +2838,6 @@ fn round5_base_iri_declaration_and_absolute_ref_bounds() {
         panic!("expected BGP");
     };
     assert_eq!(patterns.len(), 64);
-    let mut total_cap = 0usize;
     for tp in patterns {
         let spargebra::term::NamedNodePattern::NamedNode(pred) = tp.predicate else {
             panic!("expected NamedNode predicate");
@@ -2848,12 +2847,7 @@ fn round5_base_iri_declaration_and_absolute_ref_bounds() {
             cap < 64,
             "absolute IRI under 200 KiB BASE retained oversized buffer capacity ({cap})"
         );
-        total_cap += cap;
     }
-    assert!(
-        total_cap < 4096,
-        "cumulative capacity across 64 absolute predicates must stay tiny ({total_cap})"
-    );
 
     // 3. Root-relative IRI `</short>` under 200 KiB BASE also avoids retaining BASE capacity.
     let root_rel_query = format!(

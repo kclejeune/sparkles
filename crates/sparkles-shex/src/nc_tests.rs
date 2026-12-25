@@ -269,11 +269,6 @@ fn patterns() {
     let p = NcPlan::new(&snap, &[ir]);
     assert!(p.check_term(NcId(0), &plain("ab")).unwrap());
     assert!(compile_pattern("(", None).is_err());
-    assert_eq!(
-        unescape_shexc_pattern(r"a\/bA\.\\/").as_deref(),
-        Some(r"a/bA\.\\/")
-    );
-    assert_eq!(unescape_shexc_pattern(r"\u00"), None);
 }
 
 #[test]

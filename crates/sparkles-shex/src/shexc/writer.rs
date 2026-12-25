@@ -251,8 +251,7 @@ impl W<'_> {
         }
     }
 
-    /// An operand of AND, OR or NOT: parenthesized when compound, or when it is a
-    /// shape with annotations or semantic actions (the inline form has none).
+    /// An operand of AND, OR or NOT: parenthesized when compound.
     fn operand(&self, e: &ShapeExpr, depth: usize, compound: bool) -> String {
         if compound {
             format!("({})", self.expr(e, depth))

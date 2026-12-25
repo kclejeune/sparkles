@@ -45,7 +45,6 @@ pub struct ValidateOptions {
     /// Cancellation sources for this validation.
     pub cancellation: Option<sparkles_core::task::Cancellation>,
     /// Legacy single-flag cancellation source; prefer [`ValidateOptions::cancellation`].
-    /// Retained until downstream callers migrate in S5.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Stop with [`TooManyResults`] once the report would hold more results than this.
     pub max_results: Option<usize>,

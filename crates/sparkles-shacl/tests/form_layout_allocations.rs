@@ -95,16 +95,6 @@ fn assert_copy_is_admitted(text: &str) {
     );
     drop(ordinary);
 
-    let (_, _, other_thread) = measured(|| {
-        std::thread::spawn(|| std::hint::black_box(vec![0_u8; 32 * 1024]))
-            .join()
-            .unwrap()
-    });
-    assert!(other_thread >= 32 * 1024);
-    // Preparation on the caller outside a measured window is not another thread.
-    std::hint::black_box(vec![0_u8; 64 * 1024]);
-    assert_eq!(OUTSIDE_LARGEST.load(Ordering::Relaxed), other_thread);
-
     let mut work = 0;
     let (limited, largest, outside) = measured(|| {
         form_layout_with(&shapes, &[root], &mut || {

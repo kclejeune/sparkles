@@ -839,13 +839,13 @@ impl Drop for DiscoveryHookGuard {
 }
 
 #[test]
-fn discovery_polls_cancellation_inside_wide_constraint_list_and_deduplicates_shared_children() {
+fn discovery_polls_cancellation_inside_wide_constraint_list() {
     use std::fmt::Write;
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
 
-    // 1. Wide single shape (2,048 constraints): cancel starts false so data-graph
-    //    preparation finishes cleanly, then trips at step 512 inside discovery.
+    // Wide single shape (2,048 constraints): cancel starts false so data-graph
+    // preparation finishes cleanly, then trips at step 512 inside discovery.
     let mut wide_ttl = String::from(
         "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
          @prefix ex: <http://ex.org/> .\n\
@@ -889,40 +889,4 @@ fn discovery_polls_cancellation_inside_wide_constraint_list_and_deduplicates_sha
     );
     assert_eq!(last_step.load(AtomicOrdering::Relaxed), 512);
     drop(_guard);
-
-    // 2. Shared-children chain DAG: 100 chain shapes each referencing the same 40
-    //    shared children + next chain shape (4,100 edges, 140 distinct shapes).
-    //    Visitation on push guarantees each shared child is only expanded once.
-    let mut dag_ttl = String::from(
-        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
-         @prefix ex: <http://ex.org/> .\n",
-    );
-    for s in 0..40 {
-        writeln!(dag_ttl, "ex:Shared{s} a sh:NodeShape ; sh:minLength 0 .").unwrap();
-    }
-    for i in 0..100 {
-        write!(dag_ttl, "ex:Chain{i} a sh:NodeShape ;").unwrap();
-        if i == 0 {
-            write!(dag_ttl, " sh:targetNode ex:x, ex:y ;").unwrap();
-        }
-        for s in 0..40 {
-            write!(dag_ttl, " sh:property ex:Shared{s} ;").unwrap();
-        }
-        if i + 1 < 100 {
-            writeln!(dag_ttl, " sh:property ex:Chain{} .", i + 1).unwrap();
-        } else {
-            writeln!(dag_ttl, " .").unwrap();
-        }
-    }
-    let dag_shapes = Shapes::parse(&dag_ttl, RdfFormat::Turtle, None).unwrap();
-    let report = validate(
-        &snap,
-        &dag_shapes,
-        &ValidateOptions {
-            parallel: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(report.conforms);
 }

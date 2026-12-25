@@ -2148,11 +2148,10 @@ fn make_legacy(root: &Path) {
 }
 
 /// The settings a client sends back to keep the stored source: the stored
-/// configuration, a changed report limit, and `format` as the caller chose it (`None`
-/// removes it, so the current format applies as the HTTP handler fills it).
+/// configuration, a changed report limit, and `format` as the caller chose it. `None`
+/// gives the current format, as the HTTP handler fills it.
 fn kept(g: &ShexGuard, format: Option<u32>) -> ShexValidationConfig {
     let mut j = serde_json::to_value(g.config()).unwrap();
-    j.as_object_mut().unwrap().remove("format");
     j["reportLimit"] = 50.into();
     j["format"] = format.unwrap_or(CONFIG_FORMAT).into();
     serde_json::from_value(j).unwrap()

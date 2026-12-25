@@ -400,7 +400,6 @@ pub fn validate_node(
         .ok_or_else(|| anyhow::anyhow!("no result for the node"))
 }
 
-/// Does the schema have semantic actions anywhere?
 impl CompiledSchema {
     /// Whether the compiled schema has semantic actions, including START actions,
     /// referenced shapes, triple constraints and groups.

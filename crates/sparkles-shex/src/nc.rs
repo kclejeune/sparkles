@@ -30,37 +30,6 @@ pub fn compile_pattern(pattern: &str, flags: Option<&str>) -> Result<regex::Rege
         .map_err(|_| format!("invalid pattern /{pattern}/{}", flags.unwrap_or("")))
 }
 
-/// Undo the escapes of a ShExC regular expression (`/…/`): `\/` becomes `/` and
-/// `\uXXXX`/`\UXXXXXXXX` the character; every other escape is the regular expression's
-/// own and is kept. `None` for an invalid `\u` escape.
-pub fn unescape_shexc_pattern(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut it = raw.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('/') => out.push('/'),
-            Some(u @ ('u' | 'U')) => {
-                let n = if u == 'u' { 4 } else { 8 };
-                let hex: String = it.by_ref().take(n).collect();
-                if hex.len() != n {
-                    return None;
-                }
-                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-            }
-            Some(e) => {
-                out.push('\\');
-                out.push(e);
-            }
-            None => out.push('\\'),
-        }
-    }
-    Some(out)
-}
-
 /// A numeric facet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bound {

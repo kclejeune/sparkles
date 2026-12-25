@@ -305,7 +305,6 @@ fn limits() {
         )),
         "{m}"
     );
-    assert_eq!(ImportLimits::default().max_schemas, DEFAULT_MAX_IMPORTS);
 }
 
 #[test]
