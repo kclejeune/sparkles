@@ -5585,7 +5585,8 @@ withdrawal writes depends on the target.
 
 - A source keeps its records. The facts that only it supports are deleted, and the source
   and their reifiers get `prov:invalidatedAtTime`. A source withdrawn earlier does not
-  count as support, and neither do passages of its renditions.
+  count as support, and neither do passages of its registered renditions. A `#char=` IRI
+  outside the recorded length of a rendition counts as a source of its own.
 - A named graph is dropped.
 - A claim is only previewed. `POST /{ds}/claims/withdraw` accepts an expected commit but
   not an expected branch identity, so the page cannot tie the write to the preview.

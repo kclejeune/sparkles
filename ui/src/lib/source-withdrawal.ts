@@ -107,22 +107,45 @@ const iriRef = (value: string) => patchTerm({ type: 'uri', value });
 
 /** The IRI of a citation without the RFC 5147 range of a passage. */
 const passageBase = (v: string) => `REPLACE(STR(${v}), "#char=[0-9]+,[0-9]+$", "")`;
+const passageEnd = (v: string, n: 1 | 2) =>
+  `xsd:integer(REPLACE(STR(${v}), "^.*#char=([0-9]+),([0-9]+)$", "$${n}"))`;
+
+/** A pattern in one graph of the dataset, the default graph included. */
+const anywhere = (pattern: string, id: string) => `
+      { GRAPH ?${id}G { ${pattern} } } UNION { GRAPH <urn:x-arq:DefaultGraph> { ${pattern} } }`;
 
 /**
- * A reifier that cites `source`, or a passage of a rendition recorded as derived from it.
- * The shape of an IRI alone proves nothing: a source may itself have `#char=` in its name.
+ * Holds when `base` is a registered rendition and `cite` is that rendition or a passage
+ * inside its recorded length. As for a recalled citation, the shape of an IRI alone proves
+ * nothing: a source may itself have `#char=` in its name.
  */
+const registered = (
+  cite: string,
+  base: string,
+  id: string,
+) => `{ ${anywhere(`${base} a spk:TextRendition ; spk:length ?${id}Len`, `${id}Meta`)} }
+      FILTER(${cite} = ${base} || (${passageEnd(cite, 1)} < ${passageEnd(cite, 2)}
+        && ${passageEnd(cite, 2)} <= xsd:integer(STR(?${id}Len))))`;
+/** The source of a rendition, which either of the two records. */
+const owns = (source: string, rendition: string, id: string) =>
+  `{ ${anywhere(`${source} spk:rendition ${rendition}`, `${id}Has`)} UNION ${anywhere(
+    `${rendition} prov:wasDerivedFrom ${source}`,
+    `${id}From`,
+  )} }`;
+
+/** A reifier that cites `source`, a rendition of it, or a passage of one. */
 const cites = (v: string, source: string) => `{ ?${v} prov:wasDerivedFrom ${source} } UNION {
-      GRAPH ?${v}CiteG { ?${v}CiteR a spk:TextRendition ; prov:wasDerivedFrom ${source} }
+      ${owns(source, `?${v}CiteR`, `${v}Cite`)}
       ?${v} prov:wasDerivedFrom ?${v}Cite .
       FILTER(${passageBase(`?${v}Cite`)} = STR(?${v}CiteR))
+      ${registered(`?${v}Cite`, `?${v}CiteR`, `${v}Cite`)}
     }`;
 
 /**
  * A reifier that cites `source` and nothing else that still stands. A fact it derives from is
  * not a second source, a source withdrawn earlier supports nothing, and a rendition or a
- * passage of one stands only while another source of that rendition does. A citation with
- * no recorded rendition stands for itself.
+ * passage of one stands only while another source of that rendition does. A citation that is
+ * no registered passage, or whose rendition names no source, stands for itself.
  */
 const solely = (v: string, source: string) => `${cites(v, source)}
     FILTER NOT EXISTS {
@@ -132,9 +155,12 @@ const solely = (v: string, source: string) => `${cites(v, source)}
       FILTER NOT EXISTS { ?${v}Alt rdf:reifies ?${v}Fact }
       FILTER NOT EXISTS { GRAPH ?${v}AltG { ?${v}Alt prov:invalidatedAtTime ?${v}AltAt } }
       FILTER(
-        !EXISTS { GRAPH ?${v}RendG { ?${v}AltR a spk:TextRendition ; prov:wasDerivedFrom ?${v}Doc } }
+        !EXISTS {
+          ${owns(`?${v}Doc`, `?${v}AltR`, `${v}Doc`)}
+          ${registered(`?${v}Alt`, `?${v}AltR`, `${v}Alt`)}
+        }
         || EXISTS {
-          GRAPH ?${v}OwnG { ?${v}AltR prov:wasDerivedFrom ?${v}Own }
+          ${owns(`?${v}Own`, `?${v}AltR`, `${v}Own`)}
           FILTER(?${v}Own != ${source})
           FILTER NOT EXISTS { GRAPH ?${v}OwnAtG { ?${v}Own prov:invalidatedAtTime ?${v}OwnAt } }
         }
@@ -145,6 +171,13 @@ const live = (v: string) => `FILTER NOT EXISTS { ?${v} prov:wasInvalidatedBy ?${
 const otherSupport = (source: string) => `?k rdf:reifies <<( ?s ?p ?o )>> .
     ${live('k')}
     FILTER NOT EXISTS { ${solely('k', source)} }`;
+/** A reifier derived from one that the withdrawal retires, along `path`. */
+const rests = (v: string, source: string, path: string) => `?${v} ${path} ?${v}Base .
+    GRAPH ?${v}BaseG {
+      ?${v}Base rdf:reifies ?${v}BaseFact .
+      ${solely(`${v}Base`, source)}
+      ${live(`${v}Base`)}
+    }`;
 
 /**
  * The update that withdraws a target. A named graph is dropped. A source keeps its records:
@@ -214,7 +247,9 @@ LIMIT ${FACT_LIMIT + 1}`;
 
 /**
  * The current facts that cite a source, and what else supports each one. A copy in another
- * graph counts only when the withdrawal does not delete it too.
+ * graph counts only when the withdrawal does not delete it too. `independent` tells whether
+ * something that remains is not itself derived from a withdrawn fact. It is asked for each
+ * fact, since the list of resting facts is cut.
  */
 export function sourceFactsQuery(iri: string): string {
   const source = iriRef(iri);
@@ -222,7 +257,13 @@ export function sourceFactsQuery(iri: string): string {
         !EXISTS { GRAPH ?h { ?q rdf:reifies <<( ?s ?p ?o )>> . ${solely('q', source)} ${live('q')} } }
         || EXISTS { GRAPH ?h { ${otherSupport(source)} } }
       )`;
-  return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o ?supported ?elsewhere
+  const independent = `${otherSupport(source)} FILTER NOT EXISTS { ${rests('k', source, 'prov:wasDerivedFrom+')} }`;
+  const standsAlone = `${stands}
+      FILTER(
+        !EXISTS { GRAPH ?h { ?x rdf:reifies <<( ?s ?p ?o )>> . ${live('x')} ${rests('x', source, 'prov:wasDerivedFrom+')} } }
+        || EXISTS { GRAPH ?h { ${independent} } }
+      )`;
+  return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o ?supported ?elsewhere ?independent
 WHERE {
   GRAPH ?g {
     ?r rdf:reifies <<( ?s ?p ?o )>> .
@@ -232,24 +273,21 @@ WHERE {
   }
   BIND(EXISTS { GRAPH ?g { ${otherSupport(source)} } } AS ?supported)
   BIND(${elsewhere('?g', stands)} AS ?elsewhere)
+  BIND(EXISTS { GRAPH ?g { ${independent} } } || ${elsewhere('?g', standsAlone)} AS ?independent)
 }
 LIMIT ${FACT_LIMIT + 1}`;
 }
 
-/** The facts recorded as resting on a fact that the withdrawal retires. */
+/** The facts recorded as derived in one step from a fact that the withdrawal retires. */
 export function restingFactsQuery(iri: string): string {
   const source = iriRef(iri);
   return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o
 WHERE {
-  GRAPH ?w {
-    ?r rdf:reifies ?fact .
-    ${solely('r', source)}
-    ${live('r')}
-  }
   GRAPH ?g {
-    ?d prov:wasDerivedFrom ?r ; rdf:reifies <<( ?s ?p ?o )>> .
+    ?d rdf:reifies <<( ?s ?p ?o )>> .
     ${live('d')}
     ?s ?p ?o .
+    ${rests('d', source, 'prov:wasDerivedFrom')}
     FILTER NOT EXISTS { ${cites('d', source)} }
   }
 }
@@ -509,33 +547,24 @@ async function sourceFacts(ds: string, iri: string, removed: number, signal: Abo
     api.select(ds, sourceFactsQuery(iri), { signal, send: FACT_LIMIT + 1 }),
     api.select(ds, restingFactsQuery(iri), { signal, send: FACT_LIMIT + 1 }),
   ]);
-  // Support that was itself derived from a withdrawn fact leaves the fact unknown.
-  const rests = new Set(
-    resting.flatMap((row) => {
-      const triple = tripleOf(row);
-      return triple ? [`${tripleKey(triple)} ${graphOf(row.g)}`] : [];
-    }),
-  );
+  const listed = new Set<string>();
   let deleted = 0;
   for (const row of facts.slice(0, FACT_LIMIT)) {
-    if (!isTrue(row.supported)) deleted++;
+    const supported = isTrue(row.supported);
+    if (!supported) deleted++;
     const triple = tripleOf(row);
     if (!triple) continue;
     const graph = graphOf(row.g);
-    if (isTrue(row.supported) && rests.has(`${tripleKey(triple)} ${graph}`)) continue;
-    const reason = isTrue(row.supported)
-      ? 'Another source supports it in this graph.'
-      : isTrue(row.elsewhere)
-        ? 'A copy in another graph remains.'
-        : '';
-    items.push({
-      id: factId('fact', triple, graph),
-      kind: 'fact',
-      verdict: reason ? 'survives' : 'lost',
-      reason: reason || 'Only this source supports it.',
-      triple,
-      graph,
-    });
+    listed.add(`${tripleKey(triple)} ${graph}`);
+    const [verdict, reason]: [Verdict, string] =
+      !supported && !isTrue(row.elsewhere)
+        ? ['lost', 'Only this source supports it.']
+        : !isTrue(row.independent)
+          ? ['unknown', 'It stays recorded, but what remains derives from a withdrawn fact.']
+          : supported
+            ? ['survives', 'Another source supports it.']
+            : ['survives', 'A copy in another graph remains.'];
+    items.push({ id: factId('fact', triple, graph), kind: 'fact', verdict, reason, triple, graph });
   }
   if (removed > deleted) gaps.push(unlisted(removed - deleted));
   if (facts.length > FACT_LIMIT)
@@ -546,8 +575,8 @@ async function sourceFacts(ds: string, iri: string, removed: number, signal: Abo
     });
   for (const row of resting.slice(0, FACT_LIMIT)) {
     const triple = tripleOf(row);
-    if (!triple) continue;
     const graph = graphOf(row.g);
+    if (!triple || listed.has(`${tripleKey(triple)} ${graph}`)) continue;
     items.push({
       id: factId('resting', triple, graph),
       kind: 'fact',

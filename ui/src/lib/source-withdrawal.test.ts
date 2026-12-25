@@ -197,7 +197,7 @@ describe('the SPARQL of a source', () => {
          ${reifier('r4', 'both', 'one', 'two')}
          ${reifier('r5', 'resting', 'r1')}
          ${reifier('r6', 'elsewhere', 'one')}
-         <urn:rendition> a <urn:x-sparkles:TextRendition> ; prov:wasDerivedFrom <urn:one> .
+         <urn:rendition> a <urn:x-sparkles:TextRendition> ; <urn:x-sparkles:length> 10 ; prov:wasDerivedFrom <urn:one> .
        }
        GRAPH <urn:n> { <urn:ana> <urn:on> <urn:elsewhere> }
        GRAPH <urn:x-sparkles:inferred> {
@@ -298,9 +298,9 @@ describe('the SPARQL of a source', () => {
       ${cited('r3', 'spanonly', '<urn:rend#char=5,9>')}
       ${cited('r4', 'shared', '<urn:one>, <urn:both#char=0,4>')}
       ${cited('r5', 'other', '<urn:one>, <urn:rend2#char=0,4>')}
-      <urn:rend> a spk:TextRendition ; prov:wasDerivedFrom <urn:one> .
-      <urn:both> a spk:TextRendition ; prov:wasDerivedFrom <urn:one>, <urn:two> .
-      <urn:rend2> a spk:TextRendition ; prov:wasDerivedFrom <urn:two> .
+      <urn:rend> a spk:TextRendition ; <urn:x-sparkles:length> 10 ; prov:wasDerivedFrom <urn:one> .
+      <urn:both> a spk:TextRendition ; <urn:x-sparkles:length> 10 ; prov:wasDerivedFrom <urn:one>, <urn:two> .
+      <urn:rend2> a spk:TextRendition ; <urn:x-sparkles:length> 10 ; prov:wasDerivedFrom <urn:two> .
     }`;
     const s = loaded(trig);
     expect(support(s, 'urn:one')).toEqual([
@@ -317,6 +317,75 @@ describe('the SPARQL of a source', () => {
     expect(facts(s)).toEqual(['legacy']);
     withdraw(s, 'urn:legacy:document#char=1,3');
     expect(facts(s)).toEqual([]);
+  });
+
+  it('reads a passage only inside the recorded length of its rendition', () => {
+    const cite = (o: string, range: string) =>
+      cited(`r-${o}`, o, `<urn:one>, <urn:rend#char=${range}>`);
+    const s = loaded(`
+      GRAPH <urn:m> {
+        ${cite('inside', '0,10')} ${cite('outside', '10,20')} ${cite('past', '5,11')}
+        ${cite('empty', '4,4')}
+        ${cited('u', 'nolength', '<urn:one>, <urn:bare#char=0,4>')}
+        ${cited('v', 'only-outside', '<urn:rend#char=10,20>')}
+        <urn:rend> a spk:TextRendition ; spk:length 10 ; prov:wasDerivedFrom <urn:one> .
+        <urn:bare> a spk:TextRendition ; prov:wasDerivedFrom <urn:one> .
+      }`);
+    // an unregistered fragment is an opaque source of its own
+    expect(support(s, 'urn:one')).toEqual([
+      'm empty true false',
+      'm inside false false',
+      'm nolength true false',
+      'm outside true false',
+      'm past true false',
+    ]);
+    withdraw(s, 'urn:one');
+    expect(facts(s)).toEqual(['empty', 'nolength', 'only-outside', 'outside', 'past']);
+  });
+
+  it('reads the owner of a rendition from either record, in any graph', () => {
+    const s = loaded(`
+      GRAPH <urn:m> {
+        ${cited('r1', 'named', '<urn:one>, <urn:rend#char=0,4>')}
+        ${cited('r2', 'passage', '<urn:rend#char=0,4>')}
+        ${cited('r3', 'shared', '<urn:one>, <urn:both#char=0,4>')}
+      }
+      GRAPH <urn:docs> {
+        <urn:one> spk:rendition <urn:rend>, <urn:both> . <urn:two> spk:rendition <urn:both> .
+        <urn:rend> a spk:TextRendition ; spk:length 10 .
+        <urn:both> a spk:TextRendition ; spk:length 10 ; prov:wasDerivedFrom <urn:one> .
+      }`);
+    expect(support(s, 'urn:one')).toEqual([
+      'm named false false',
+      'm passage false false',
+      'm shared true false',
+    ]);
+    withdraw(s, 'urn:one');
+    expect(facts(s)).toEqual(['shared']);
+  });
+
+  it('asks each fact whether what remains is independent', () => {
+    const s = loaded(`
+      GRAPH <urn:m> {
+        ${cited('base', 'base', '<urn:one>')}
+        ${cited('a1', 'rests', '<urn:one>')} ${cited('a2', 'rests', '<urn:base>')}
+        ${cited('b1', 'chain', '<urn:one>')} ${cited('b2', 'chain', '<urn:a2>')}
+        ${cited('c1', 'stands', '<urn:one>')} ${cited('c2', 'stands', '<urn:base>')}
+        ${cited('c3', 'stands', '<urn:two>')}
+        ${cited('d1', 'copied', '<urn:one>')}
+      }
+      GRAPH <urn:n> { ${cited('d2', 'copied', '<urn:base>')} }`);
+    // the derivation of a copy crosses into the graph of the fact it rests on
+    const found = rows(s, sourceFactsQuery('urn:one')).map((r) =>
+      ['o', 'supported', 'elsewhere', 'independent'].map((v) => r.get(v)!.value).join(' '),
+    );
+    expect(found.sort()).toEqual([
+      'urn:base false false false',
+      'urn:chain true false false',
+      'urn:copied false true false',
+      'urn:rests true false false',
+      'urn:stands true false true',
+    ]);
   });
 
   it('lists the facts of a graph and the copies that remain', () => {
@@ -381,6 +450,7 @@ type Server = {
   queries?: { name: string; kind?: string; parameters?: object; version?: object }[];
   /** The facts of the graph, the version of a query's text and the state a read reports. */
   facts?: number;
+  source?: { facts: [string, boolean, boolean, boolean][]; resting: string[] };
   definition?: (name: string) => object;
   served?: (path: string) => object;
   draftId?: string;
@@ -443,6 +513,21 @@ function serve(o: Server = {}) {
           vars: ['s', 'p', 'o'],
           rows: [[t.s, t.p, t.o]],
           meta: { totalRows: 1, sentRows: 1 },
+        });
+      }
+      const bool = (value: boolean) => ({ type: 'literal', value: String(value) });
+      if (s.source && body.includes('prov:wasDerivedFrom')) {
+        const cell = (name: string) => {
+          const t = triple(name);
+          return [uri(G), t.s, t.p, t.o];
+        };
+        const facts = body.includes('?independent');
+        return json({
+          vars: ['g', 's', 'p', 'o', ...(facts ? ['supported', 'elsewhere', 'independent'] : [])],
+          rows: facts
+            ? s.source.facts.map(([name, ...flags]) => [...cell(name), ...flags.map(bool)])
+            : s.source.resting.map(cell),
+          meta: {},
         });
       }
       if (body.includes('?elsewhere')) {
@@ -576,6 +661,36 @@ describe('a preview', () => {
     expect(await of(300)).toBe('unknown');
     // a whole list shows that the only derivation avoids the source
     expect(await of(2)).toBeUndefined();
+  });
+
+  it('does not read absence from a cut list of resting facts as support', async () => {
+    const resting = Array.from({ length: 101 }, (_, i) => `urn:rest${i}`);
+    serve({
+      inferred: 0,
+      source: {
+        facts: [
+          ['urn:open', true, false, false],
+          ['urn:copied', false, true, false],
+          ['urn:kept', true, false, true],
+          ['urn:rest0', true, false, true],
+          ['urn:gone', false, false, false],
+        ],
+        resting,
+      },
+    });
+    const p = await previewWithdrawal('ds', { kind: 'source', iri: 'urn:s' }, live());
+    const found = verdicts(p, 'fact');
+    expect(found).toMatchObject({
+      'urn:open': 'unknown',
+      'urn:copied': 'unknown',
+      'urn:kept': 'survives',
+      'urn:gone': 'lost',
+      // a fact has one verdict, whichever list names it
+      'urn:rest0': 'survives',
+      'urn:rest1': 'unknown',
+    });
+    expect(p.items.filter((i) => i.triple?.s.value === 'urn:rest0')).toHaveLength(1);
+    expect(bucket(p, 'unknown').open).toBe(true);
   });
 
   it('lists the facts of a graph and counts the ones it leaves out', async () => {

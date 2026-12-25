@@ -141,12 +141,13 @@ async function serve(page: Page, over: Partial<State> = {}) {
         if (body.includes('?supported ?elsewhere'))
           return route.fulfill(
             table(
-              ['g', 's', 'p', 'o', 'supported', 'elsewhere'],
+              ['g', 's', 'p', 'o', 'supported', 'elsewhere', 'independent'],
               ['only', 'shared'].map((name) => [
                 uri('https://example.org/memory'),
                 ...isA(name),
                 { type: 'literal', value: String(name === 'shared') },
                 { type: 'literal', value: 'false' },
+                { type: 'literal', value: String(name === 'shared') },
               ]),
             ),
           );
@@ -157,8 +158,7 @@ async function serve(page: Page, over: Partial<State> = {}) {
               [[...isA('direct'), { type: 'literal', value: 'false' }]],
             ),
           );
-        if (body.includes('?d prov:wasDerivedFrom ?r'))
-          return route.fulfill(table(['g', 's', 'p', 'o'], []));
+        if (body.includes('?d rdf:reifies')) return route.fulfill(table(['g', 's', 'p', 'o'], []));
         if (body.includes('SELECT DISTINCT ?s ?p ?o') && body.includes('urn:x-sparkles:inferred'))
           return route.fulfill(table(['s', 'p', 'o'], [isA('kept')]));
         if (body.includes('SELECT ?member'))
