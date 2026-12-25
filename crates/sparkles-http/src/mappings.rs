@@ -369,9 +369,13 @@ async fn spool_files(
     Ok(files)
 }
 
+/// A dataset's id and an action of a test on it.
+#[cfg(test)]
+type ConvertedHook = (uuid::Uuid, Box<dyn FnOnce() + Send>);
+
 /// Actions of tests, each run once when a run on its dataset has converted its sources.
 #[cfg(test)]
-pub(super) static CONVERTED: parking_lot::Mutex<Vec<(uuid::Uuid, Box<dyn FnOnce() + Send>)>> =
+pub(super) static CONVERTED: parking_lot::Mutex<Vec<ConvertedHook>> =
     parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
