@@ -385,3 +385,50 @@ fn property_function_analysis_does_not_copy_the_patterns_before_each_call() {
         "the analysis copied patterns before admission: largest={largest}, total={total}"
     );
 }
+
+#[test]
+fn query_analysis_admits_long_names_and_datatypes_before_copying() {
+    let _serial = MEASURE_LOCK.lock().unwrap();
+    let store = Store::in_memory(StoreOptions::default());
+    let long = "x".repeat(1024 * 1024);
+    let snapshot = store.snapshot();
+    let opts = ValidateOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    for term in [
+        format!("?{long}"),
+        format!("'v'^^<urn:{long}>"),
+        format!("'{long}'"),
+    ] {
+        let shapes = Shapes::parse(&format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetNode <urn:focus> ; sh:sparql [ sh:select \"SELECT $this WHERE {{ $this <urn:p> ?x . ?x <urn:q> {term} }}\" ] ."
+        ), RdfFormat::Turtle, None).unwrap();
+        let (result, largest, total, _, _) = measure(|| {
+            validate_affected(
+                &snapshot,
+                &snapshot,
+                &shapes,
+                &[],
+                &[],
+                &opts,
+                AffectedLimits {
+                    additional_focus: 500,
+                    work: 2_048,
+                },
+            )
+        });
+        let error = result.expect_err("a long name must be admitted before its copy");
+        assert!(
+            matches!(
+                error.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(_))
+            ),
+            "{error:#}"
+        );
+        assert!(
+            total < 256 * 1024,
+            "a name was copied before admission: largest={largest}, total={total}"
+        );
+    }
+}

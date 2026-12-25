@@ -2,6 +2,7 @@
 
 use super::{Dep, Dir, Fallback, PropertyPath};
 use oxrdf::NamedNode;
+use std::fmt;
 
 type Control<'a> = Option<&'a mut dyn FnMut() -> Result<(), Fallback>>;
 
@@ -15,13 +16,62 @@ pub(crate) fn charge(control: &mut Control<'_>) -> Result<(), Fallback> {
 /// Lexical copies contribute one work unit per 128-byte chunk. Check each chunk
 /// before cloning, including a single predicate with a very large IRI.
 pub(crate) fn admit_iri(iri: &NamedNode, control: &mut Control<'_>) -> Result<(), Fallback> {
+    admit_text(iri.as_str().len(), control)
+}
+
+/// Charge the copy of a text of `bytes` bytes.
+pub(crate) fn admit_text(bytes: usize, control: &mut Control<'_>) -> Result<(), Fallback> {
     if control.is_none() {
         return Ok(());
     }
-    for _ in 0..iri.as_str().len().div_ceil(128) {
+    for _ in 0..bytes.div_ceil(128) {
         charge(control)?;
     }
     Ok(())
+}
+
+pub(crate) fn copy_text(text: &str, control: &mut Control<'_>) -> Result<String, Fallback> {
+    admit_text(text.len(), control)?;
+    Ok(text.to_owned())
+}
+
+/// Charges the text written to it and keeps none of it.
+struct Admitted<'c, 'f> {
+    control: &'c mut Control<'f>,
+    bytes: usize,
+    refused: Option<Fallback>,
+}
+
+impl fmt::Write for Admitted<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let bytes = self.bytes + text.len();
+        for _ in self.bytes.div_ceil(128)..bytes.div_ceil(128) {
+            if let Err(f) = charge(self.control) {
+                self.refused = Some(f);
+                return Err(fmt::Error);
+            }
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+/// Format `text` after charging its whole length, escapes included.
+pub(crate) fn format_text(
+    text: fmt::Arguments<'_>,
+    control: &mut Control<'_>,
+) -> Result<String, Fallback> {
+    if control.is_some() {
+        let mut admitted = Admitted {
+            control,
+            bytes: 0,
+            refused: None,
+        };
+        if fmt::write(&mut admitted, text).is_err() {
+            return Err(admitted.refused.unwrap_or(Fallback::Budget));
+        }
+    }
+    Ok(fmt::format(text))
 }
 
 pub(crate) fn admit_path(path: &PropertyPath, control: &mut Control<'_>) -> Result<(), Fallback> {

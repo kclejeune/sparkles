@@ -128,7 +128,8 @@ pub(crate) fn reads_controlled(
     let mut reach = Reach::default();
     for (v, prefix) in anchors {
         let prefix = admission::prefix(prefix, control)?;
-        reach.insert(format!("?{v}"), Some(vec![prefix]));
+        let name = admission::format_text(format_args!("?{v}"), control)?;
+        reach.insert(name, Some(vec![prefix]));
     }
     let mut out = match analyze(gp, &reach, &reach, control, 0) {
         Ok(found) => found.reads,
@@ -195,7 +196,8 @@ fn scoped<'r>(
     for (k, prefixes) in reach {
         admission::charge(control)?;
         if visible(k, base, bound) {
-            out.insert(k.clone(), copy_prefixes(prefixes, control)?);
+            let k = admission::copy_text(k, control)?;
+            out.insert(k, copy_prefixes(prefixes, control)?);
         }
     }
     Ok(Cow::Owned(out))
@@ -203,8 +205,8 @@ fn scoped<'r>(
 
 fn copy_reach(reach: &Reach, control: &mut Control<'_>) -> Result<Reach, Fallback> {
     if control.is_some() {
-        for prefixes in reach.values() {
-            admission::charge(control)?;
+        for (k, prefixes) in reach {
+            admission::admit_text(k.len(), control)?;
             for p in prefixes.iter().flatten() {
                 admission::admit_prefix(p, control)?;
             }
@@ -237,13 +239,18 @@ impl Edge {
     }
 }
 
-fn key(t: &TermPattern) -> R<String> {
+/// The name of a term in [`Reach`], whose whole text is charged before it is made.
+fn key(t: &TermPattern, control: &mut Control<'_>) -> R<String> {
     Ok(match t {
-        TermPattern::Variable(v) => format!("?{}", v.as_str()),
+        TermPattern::Variable(v) => {
+            admission::format_text(format_args!("?{}", v.as_str()), control)?
+        }
         // a blank node of a pattern is a variable
-        TermPattern::BlankNode(b) => format!("?_:{}", b.as_str()),
-        TermPattern::NamedNode(n) => n.to_string(),
-        TermPattern::Literal(l) => l.to_string(),
+        TermPattern::BlankNode(b) => {
+            admission::format_text(format_args!("?_:{}", b.as_str()), control)?
+        }
+        TermPattern::NamedNode(n) => admission::format_text(format_args!("{n}"), control)?,
+        TermPattern::Literal(l) => admission::format_text(format_args!("{l}"), control)?,
         TermPattern::Triple(_) => return Err(Stop::Global),
     })
 }
@@ -286,7 +293,7 @@ fn path_edge(
     o: &TermPattern,
     control: &mut Control<'_>,
 ) -> R<Edge> {
-    let (a, b) = (key(s)?, key(o)?);
+    let (a, b) = (key(s, control)?, key(o, control)?);
     Ok(match p {
         PropertyPathExpression::NegatedPropertySet(_) => Edge::new(a, b, None),
         PropertyPathExpression::Reverse(x)
@@ -381,6 +388,14 @@ fn extend(
     Ok(Some(out))
 }
 
+/// Add the variable `k` to those a group binds.
+fn bind(bound: &mut Bound, k: &str, control: &mut Control<'_>) -> Result<(), Fallback> {
+    if !bound.contains(k) {
+        bound.insert(admission::copy_text(k, control)?);
+    }
+    Ok(())
+}
+
 /// Reach the edges of a basic graph pattern from `reach`, every one of them.
 fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<Found> {
     let mut reach = copy_reach(reach, control)?;
@@ -406,11 +421,13 @@ fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<Found> {
                 (None, Some(_)) if e.forward_only => continue,
                 (Some(pa), None) => {
                     reads_from(e, true, &pa, &mut out, control)?;
-                    reach.insert(e.b.clone(), extend(e, true, &pa, control)?);
+                    let end = admission::copy_text(&e.b, control)?;
+                    reach.insert(end, extend(e, true, &pa, control)?);
                 }
                 (None, Some(pb)) => {
                     reads_from(e, false, &pb, &mut out, control)?;
-                    reach.insert(e.a.clone(), extend(e, false, &pb, control)?);
+                    let end = admission::copy_text(&e.a, control)?;
+                    reach.insert(end, extend(e, false, &pb, control)?);
                 }
                 // neither path passes through this edge
                 (Some(pa), Some(pb)) => {
@@ -441,32 +458,17 @@ fn bgp(edges: &[Edge], reach: &Reach, control: &mut Control<'_>) -> R<Found> {
     {
         return Err(Stop::Global);
     }
-    let bound = edges
-        .iter()
-        .flat_map(|e| [&e.a, &e.b])
-        .filter(|k| k.starts_with('?'))
-        .cloned()
-        .collect();
+    let mut bound = Bound::default();
+    for k in edges.iter().flat_map(|e| [&e.a, &e.b]) {
+        if k.starts_with('?') {
+            bind(&mut bound, k, control)?;
+        }
+    }
     Ok(Found {
         reach,
         bound,
         reads: out,
     })
-}
-
-/// Charge the copy of a term.
-fn admit_term(t: &TermPattern, control: &mut Control<'_>) -> Result<(), Fallback> {
-    admission::charge(control)?;
-    match t {
-        TermPattern::NamedNode(n) => admission::admit_iri(n, control),
-        TermPattern::Literal(l) => {
-            for _ in 0..l.value().len().div_ceil(128) {
-                admission::charge(control)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }
 
 /// A call of a property function, with the terms of the patterns it was written as.
@@ -495,6 +497,9 @@ fn take_calls<'p>(
     patterns: &'p [TriplePattern],
     control: &mut Control<'_>,
 ) -> R<(Vec<Call<'p>>, Vec<&'p TriplePattern>)> {
+    for _ in patterns {
+        admission::charge(control)?;
+    }
     let kind = |t: &TriplePattern| match &t.predicate {
         NamedNodePattern::NamedNode(p) => PfKind::of(p.as_str()),
         NamedNodePattern::Variable(_) => None,
@@ -504,7 +509,6 @@ fn take_calls<'p>(
     }
     let mut lists: FxHashMap<&BlankNode, Cell> = FxHashMap::default();
     for (i, t) in patterns.iter().enumerate() {
-        admission::charge(control)?;
         let (TermPattern::BlankNode(b), NamedNodePattern::NamedNode(p)) =
             (&t.subject, &t.predicate)
         else {
@@ -580,56 +584,46 @@ fn computed_edges(
     patterns: &[TriplePattern],
     control: &mut Control<'_>,
 ) -> R<(Vec<Edge>, Vec<String>)> {
-    for t in patterns {
-        for term in [&t.subject, &t.object] {
-            admit_term(term, control)?;
-        }
-        if let NamedNodePattern::NamedNode(n) = &t.predicate {
-            admission::admit_iri(n, control)?;
-        }
-    }
     // the list arguments of a call are syntax, not patterns over the graph
     let (calls, rest) = take_calls(patterns, control)?;
     let mut edges = Vec::new();
     let mut values = Vec::new();
     for call in &calls {
-        admit_term(call.subject, control)?;
-        let subject = key(call.subject)?;
+        let subject = key(call.subject, control)?;
+        // calls can share a list, so its elements are copied more than once
         let mut objects = Vec::with_capacity(call.objects.len());
         for t in &call.objects {
-            // calls can share a list, so its elements are copied more than once
-            admit_term(t, control)?;
-            objects.push(key(t)?);
+            objects.push(key(t, control)?);
         }
-        let any = |b: &str| Edge {
-            forward_only: true,
-            ..Edge::new(subject.clone(), b.to_string(), None)
-        };
-        match (call.kind, objects.as_slice()) {
-            (PfKind::Member, [m]) | (PfKind::Index, [_, m]) => {
+        match (call.kind, objects.len()) {
+            (PfKind::Member, 1) | (PfKind::Index, 2) => {
+                let member = objects.pop().ok_or(Stop::Global)?;
                 edges.push(Edge {
                     list: true,
                     ..Edge::new(
-                        subject.clone(),
-                        m.clone(),
+                        subject,
+                        member,
                         Some(PropertyPath::Sequence(vec![
                             cells(),
                             PropertyPath::Predicate(rdf::FIRST.into_owned()),
                         ])),
                     )
                 });
-                values.extend(objects.iter().take(objects.len() - 1).cloned());
+                values.extend(objects);
             }
-            (PfKind::Length, [n]) => edges.push(Edge {
-                list: true,
-                ..any(n)
-            }),
             // the type and the numbered members of a container are its own edges
-            (PfKind::Container(_) | PfKind::RdfsMember, [m]) => edges.push(any(m)),
+            (PfKind::Length | PfKind::Container(_) | PfKind::RdfsMember, 1) => {
+                let object = objects.pop().ok_or(Stop::Global)?;
+                edges.push(Edge {
+                    list: matches!(call.kind, PfKind::Length),
+                    forward_only: true,
+                    ..Edge::new(subject, object, None)
+                });
+            }
             // a call with another number of arguments is an error, which validation reports
             (PfKind::Concat, _)
-            | (PfKind::StrSplit | PfKind::SplitIri, [_, _])
-            | (PfKind::Str | PfKind::Assign | PfKind::BNode | PfKind::Version, [_]) => {
+            | (PfKind::StrSplit | PfKind::SplitIri, 2)
+            | (PfKind::Str | PfKind::Assign | PfKind::BNode | PfKind::Version, 1) => {
                 values.push(subject);
                 values.extend(objects);
             }
@@ -637,7 +631,7 @@ fn computed_edges(
         }
     }
     for t in &rest {
-        let (a, b) = (key(&t.subject)?, key(&t.object)?);
+        let (a, b) = (key(&t.subject, control)?, key(&t.object, control)?);
         edges.push(match &t.predicate {
             NamedNodePattern::NamedNode(n)
                 if n.as_str() == arqpf::RDFS_MEMBER
@@ -653,6 +647,7 @@ fn computed_edges(
                 return Err(Stop::Global);
             }
             NamedNodePattern::NamedNode(n) => {
+                admission::admit_iri(n, control)?;
                 Edge::new(a, b, Some(PropertyPath::Predicate(n.clone())))
             }
             NamedNodePattern::Variable(_) => Edge::new(a, b, None),
@@ -679,7 +674,7 @@ fn both(l: &Reach, r: &Reach, control: &mut Control<'_>) -> R<Reach> {
             }
             _ => None,
         };
-        out.insert(k.clone(), merged);
+        out.insert(admission::copy_text(k, control)?, merged);
     }
     Ok(out)
 }
@@ -736,7 +731,7 @@ fn analyze(
             let edges = patterns
                 .iter()
                 .map(|t| {
-                    let (a, b) = (key(&t.subject)?, key(&t.object)?);
+                    let (a, b) = (key(&t.subject, control)?, key(&t.object, control)?);
                     Ok(match &t.predicate {
                         NamedNodePattern::NamedNode(n) => {
                             Edge::new(a, b, Some(PropertyPath::Predicate(n.clone())))
@@ -770,7 +765,9 @@ fn analyze(
             drop(anchors);
             out.reads.append(&mut optional.reads);
             if let Some(e) = expression {
-                optional.bound.extend(out.bound.iter().cloned());
+                for v in &out.bound {
+                    bind(&mut optional.bound, v, control)?;
+                }
                 exists(e, base, &optional, &mut out.reads, control, next)?;
             }
             // the optional part may leave its variables unbound
@@ -801,13 +798,14 @@ fn analyze(
             let mut reads = std::mem::take(&mut out.reads);
             exists(expression, base, &out, &mut reads, control, next)?;
             if let Expression::Variable(v) = expression {
-                let from = format!("?{}", v.as_str());
+                let from = admission::format_text(format_args!("?{}", v.as_str()), control)?;
                 if visible(&from, base, &out.bound)
                     && let Some(p) = out.reach.get(&from)
                 {
                     let p = copy_prefixes(p, control)?;
-                    let to = format!("?{}", variable.as_str());
-                    out.bound.insert(to.clone());
+                    let to =
+                        admission::format_text(format_args!("?{}", variable.as_str()), control)?;
+                    bind(&mut out.bound, &to, control)?;
                     out.reach.insert(to, p);
                 }
             }
@@ -846,12 +844,12 @@ fn analyze(
             let mut kept = Reach::default();
             let mut bound = Bound::default();
             for v in variables {
-                let k = format!("?{}", v.as_str());
+                let k = admission::format_text(format_args!("?{}", v.as_str()), control)?;
                 if visible(&k, base, &out.bound)
                     && let Some(p) = out.reach.get(&k)
                 {
                     let p = copy_prefixes(p, control)?;
-                    bound.insert(k.clone());
+                    bind(&mut bound, &k, control)?;
                     kept.insert(k, p);
                 }
             }
@@ -1031,5 +1029,66 @@ mod tests {
             reads_of("SELECT $this WHERE { { $this ex:p ?x } UNION { $this ex:q ?x } ?x ex:r ?z }")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn names_are_charged_in_full_before_they_are_copied() {
+        use oxrdf::{Literal, Variable};
+        let long = "x".repeat(128 * 50);
+        let datatype = NamedNode::new_unchecked(format!("urn:{long}"));
+        let terms: [TermPattern; 6] = [
+            Variable::new_unchecked(&long).into(),
+            BlankNode::new_unchecked(&long).into(),
+            datatype.clone().into(),
+            Literal::new_simple_literal("\n".repeat(128 * 50)).into(),
+            Literal::new_typed_literal("v", datatype).into(),
+            Literal::new_language_tagged_literal_unchecked("v", &long).into(),
+        ];
+        for t in &terms {
+            let mut charged = 0;
+            let name = key(
+                t,
+                &mut Some(&mut || {
+                    charged += 1;
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert!(charged >= 50);
+            assert_eq!(charged, name.len().div_ceil(128));
+            // a refusal stops the count, so nothing is copied
+            let mut charged = 0;
+            let refused = key(
+                t,
+                &mut Some(&mut || {
+                    charged += 1;
+                    if charged > 10 {
+                        Err(Fallback::Budget)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
+            assert!(matches!(refused, Err(Stop::Refused(Fallback::Budget))));
+            assert_eq!(charged, 11);
+        }
+        // the copies of the nodes reached and of the names bound
+        let name = format!("?{long}");
+        let reach = Reach::from_iter([(name.clone(), None), ("?hidden".to_string(), None)]);
+        let bound = Bound::from_iter([name.clone()]);
+        let copies: [&dyn Fn(&mut Control<'_>); 4] = [
+            &|control| drop(copy_reach(&reach, control).unwrap()),
+            &|control| drop(scoped(&reach, &Reach::default(), &bound, control).unwrap()),
+            &|control| drop(both(&reach, &reach, control).unwrap()),
+            &|control| bind(&mut Bound::default(), &name, control).unwrap(),
+        ];
+        for copy in copies {
+            let mut charged = 0;
+            copy(&mut Some(&mut || {
+                charged += 1;
+                Ok(())
+            }));
+            assert!(charged >= 51, "{charged}");
+        }
     }
 }
