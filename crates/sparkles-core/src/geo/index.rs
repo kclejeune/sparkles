@@ -33,7 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// An indexed quad (raw ids). The layout is that of the rows in `rtree.spkg` (four
 /// little-endian `u64`), which are read in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, bytemuck::Pod, bytemuck::Zeroable,
+)]
 #[repr(C)]
 pub(crate) struct Row {
     pub s: u64,
@@ -82,8 +84,7 @@ impl Rows {
     fn mapped(file: Arc<Mapped>, at: usize, n: usize) -> Option<Rows> {
         let len = n.checked_mul(std::mem::size_of::<Row>())?;
         let b = file.data().get(at..at.checked_add(len)?)?;
-        if !persist::SUPPORTED || !(b.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Row>())
-        {
+        if !persist::SUPPORTED || bytemuck::try_cast_slice::<u8, Row>(b).is_err() {
             return None;
         }
         Some(Rows::Mapped { file, at, n })
@@ -105,11 +106,9 @@ impl std::ops::Deref for Rows {
             Rows::Owned(v) => v,
             Rows::Mapped { file, at, n } => {
                 let b = &file.data()[*at..*at + n * std::mem::size_of::<Row>()];
-                // SAFETY: `Rows::mapped` checked that the bytes are in the mapping and
-                // aligned for `Row`, a `repr(C)` struct of four `u64` for which every bit
-                // pattern is valid; the files are little-endian, as this platform
-                // (`persist::SUPPORTED`), and the mapping lives as long as `file`.
-                unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<Row>(), *n) }
+                // `Rows::mapped` checked the bounds, the alignment and the byte order, so
+                // the cast cannot panic.
+                bytemuck::cast_slice(b)
             }
         }
     }

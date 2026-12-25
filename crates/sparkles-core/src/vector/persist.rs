@@ -38,6 +38,7 @@
 //! mapping stays valid whatever later builds or compactions do.
 
 use crate::error::Result;
+use bytemuck::Pod;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,27 +62,6 @@ const ALIGN: usize = 64;
 /// Files are read in place only on little-endian targets.
 pub(crate) const SUPPORTED: bool = cfg!(target_endian = "little");
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
-    impl Sealed for u32 {}
-    impl Sealed for u64 {}
-    impl Sealed for f32 {}
-    impl Sealed for [u64; 3] {}
-    impl Sealed for [f64; 3] {}
-}
-
-/// Plain values a section can hold.
-pub trait Pod: sealed::Sealed + Copy + Send + Sync + 'static {}
-impl Pod for u8 {}
-impl Pod for u16 {}
-impl Pod for u32 {}
-impl Pod for u64 {}
-impl Pod for f32 {}
-impl Pod for [u64; 3] {}
-impl Pod for [f64; 3] {}
-
 /// An immutable view into shared storage. Only `Mapped::slice` can create
 /// file-backed views, after validating bounds, alignment and endianness.
 pub struct MappedSlice<T: Pod>(Backing<T>);
@@ -90,8 +70,9 @@ enum Backing<T: Pod> {
     File {
         raw: Option<Arc<std::fs::File>>,
         map: Arc<memmap2::Mmap>,
+        /// the bytes of the values in `map`
         off: usize,
-        len: usize,
+        end: usize,
     },
     Retained {
         values: Vec<T>,
@@ -117,17 +98,12 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
     fn deref(&self) -> &[T] {
         match self {
             Slice::Owned(v) | Slice::Mapped(MappedSlice(Backing::Retained { values: v, .. })) => v,
-            // SAFETY: the private `Backing::File` is constructed only by
-            // `Mapped::slice::<T>`: `Mapped::open` validated section byte bounds within the
-            // non-empty mapping and little-endian support (`SUPPORTED`), and `Mapped::slice`
-            // validated `T` alignment and byte-length divisibility by `size_of::<T>()`.
-            // `T: Pod` is sealed to plain numeric types/arrays with no invalid bit patterns,
-            // and the mapping lives as long as `map`; relies on the standard `memmap2`
-            // assumption that neither external writers nor other writers in this process
-            // modify or truncate the backing file while the mapping is live.
-            Slice::Mapped(MappedSlice(Backing::File { map, off, len, .. })) => unsafe {
-                std::slice::from_raw_parts(map.as_ptr().add(*off).cast::<T>(), *len)
-            },
+            // `Backing::File` comes only from `Mapped`, which checked that the bytes are in
+            // the mapping, aligned for `T` and a whole number of values, so the cast
+            // cannot panic. It checks alignment and length again on every call.
+            Slice::Mapped(MappedSlice(Backing::File { map, off, end, .. })) => {
+                bytemuck::cast_slice(&map[*off..*end])
+            }
         }
     }
 }
@@ -155,12 +131,6 @@ impl<T: Pod> Slice<T> {
             Slice::Mapped(_) => 0,
         }
     }
-}
-
-fn bytes_of<T: Pod>(v: &[T]) -> &[u8] {
-    // SAFETY: `Pod` is sealed to `u32`, `u64`, `f32`, and `[u64; 3]`, which have no
-    // uninitialized padding bytes; `v` is a live slice of `size_of_val(v)` bytes.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }
 
 /// CRC-32 (IEEE) of the concatenated parts.
@@ -230,7 +200,7 @@ pub struct Out<'a>(pub &'a [u8]);
 
 impl<'a> Out<'a> {
     pub fn of<T: Pod>(v: &'a [T]) -> Out<'a> {
-        Out(bytes_of(v))
+        Out(bytemuck::cast_slice(v))
     }
 }
 
@@ -367,7 +337,7 @@ fn raw_path(path: &Path, digest: &[u8]) -> PathBuf {
 pub(super) fn publish_raw(path: &Path, values: &[f32]) -> Result<[u8; 32]> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let bytes = bytes_of(values);
+    let bytes: &[u8] = bytemuck::cast_slice(values);
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
@@ -401,15 +371,8 @@ impl Slice<f32> {
         {
             use std::os::unix::fs::FileExt;
             let row = &mut buf[..len];
-            // SAFETY: all f32 bit patterns are valid. The exclusive byte
-            // view covers exactly this initialized buffer. v3 is little endian.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    row.as_mut_ptr().cast::<u8>(),
-                    std::mem::size_of_val(row),
-                )
-            };
-            file.read_exact_at(bytes, (start as u64) * 4)?;
+            // v3 is little endian, as this platform is (`SUPPORTED`).
+            file.read_exact_at(bytemuck::cast_slice_mut(row), (start as u64) * 4)?;
             return Ok(row);
         }
         let _ = buf;
@@ -610,8 +573,8 @@ impl Mapped {
             let _ = data.advise(memmap2::Advice::Random);
             hot.raw = Some(Slice::Mapped(MappedSlice(Backing::File {
                 raw: Some(Arc::new(file)),
-                len: data.len() / 4,
                 off: 0,
+                end: data.len(),
                 map: Arc::new(data),
             })));
         }
@@ -627,20 +590,17 @@ impl Mapped {
         self.map.len() as u64
     }
 
-    /// Section `i` as values of `T` (`None`: out of range or misaligned).
+    /// Section `i` as values of `T` (`None`: out of range, misaligned or not a whole
+    /// number of values).
     pub fn slice<T: Pod>(&self, i: usize) -> Option<Slice<T>> {
         let &(off, len) = self.table.get(i)?;
-        let size = std::mem::size_of::<T>();
-        if !len.is_multiple_of(size)
-            || !(self.map.as_ptr() as usize + off).is_multiple_of(std::mem::align_of::<T>())
-        {
-            return None;
-        }
+        let end = off + len;
+        bytemuck::try_cast_slice::<u8, T>(&self.map[off..end]).ok()?;
         Some(Slice::Mapped(MappedSlice(Backing::File {
             raw: None,
             map: self.map.clone(),
             off,
-            len: len / size,
+            end,
         })))
     }
 }
@@ -716,6 +676,8 @@ mod tests {
         assert_eq!(m.rows, 2);
         assert_eq!(&*m.slice::<[u64; 3]>(1).unwrap(), &ids);
         assert_eq!(&*m.slice::<f32>(2).unwrap(), &data);
+        // 12 bytes are not a whole number of `u64`
+        assert!(m.slice::<u64>(2).is_none());
         let other = Identity { base_seq: 4, ..id };
         assert!(matches!(
             Mapped::open(&p, Some(&other), false),
