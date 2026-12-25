@@ -533,7 +533,7 @@ fn a_remote_read_receipt_goes_to_standard_error() {
             "POST /ds/sparql?receipt=true HTTP/1.1\r\n"
         );
         assert_eq!(output.stdout, body.as_bytes());
-        expect(&output, 0)
+        expect(&output, 0).to_string()
     };
     // the probe writes the media type as it is, so it can carry another header
     assert_eq!(
