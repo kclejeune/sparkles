@@ -650,7 +650,7 @@ each request class per client:
 | Class | Requests |
 |-------|----------|
 | `auth` | Every path under `/$/auth/`, matched or not: login, token minting, device flow and the OIDC callback. |
-| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
+| `query` | `/{ds}/sparql`, `/{ds}/query`, `/{ds}/queries/{name}`, `/{ds}/explain`, `/{ds}/shacl`, `/{ds}/shex`, `/{ds}/diff`, `/{ds}/graphql` and `/{ds}/graphql/schema`, Graph Store `GET`/`HEAD` and reads of `/{ds}/patch`, `/{ds}` with `query=` or a GET, `/$/schema/*`, `/$/stats/*`, `/$/export/{ds}`, `/$/validate/*`, `/$/reason/{ds}/diagnostics`, `/$/graphql/{ds}/draft`, `/$/commits/{ds}/timeline`, `/$/format`, `/$/lint`, read-only runs and summaries on `POST /$/algo/{ds}/run`, `POST /$/algo/{ds}/export`, and MCP tool calls and resource reads at `/$/mcp` |
 | `update` | `/{ds}/update`, `/{ds}/upload`, `POST` and `PATCH /{ds}/patch`, Graph Store `PUT`/`POST`/`DELETE`, GraphQL mutations (which also count as `query`), `/{ds}` with `update=` or any other write, and the MCP tools that write (`sparql_update`, `assert_facts`, `create_branch`, `merge_branch` and `delete_branch`). Write-back requests on `POST /$/algo/{ds}/run` also use this class. A form POST to `/{ds}` counts as an update. |
 | `admin` | `/$/…` requests other than `GET`, `HEAD` and `OPTIONS` that are not in the `query` or `update` class. These cover dataset management, compaction, backups, reasoning, caches and full-text. |
 | `preauth` | Every request, before authentication. Counts failed credential checks per client address and per IPv6 /48. Has no per-dataset form. |
@@ -2116,7 +2116,8 @@ the request. The export byte limit applies as well.
 A server sends at most eight exports at once. This limit is separate from
 `--max-tasks`, so servers that clone from each other do not wait for each other's
 task slots. A further export is refused at once with `503`,
-`code: "export-busy"` and `Retry-After`, and a clone task that asked for it fails.
+`code: "export-busy"` and `Retry-After`, and a clone task that asked for it fails. An
+export also counts against the `query` class of the [rate limits](#rate-limiting).
 
 For a remote clone, the receiving server applies the shortest of its default
 timeout, `--outbound-timeout` and `--outbound-request-timeout` to the download,

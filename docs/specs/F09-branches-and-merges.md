@@ -1531,8 +1531,8 @@ time left before its transfer deadline as the export's `timeout`, so both tasks 
 at one deadline, and closing the connection cancels the source's task. The export
 takes no task slot, because two servers cloning from each other with every slot in use
 could otherwise wait for each other. A server instead admits eight exports at once and
-refuses more with `503`. The export's task belongs to the exported branch, whose
-administrators can cancel it. An uploaded archive is received while its clone task is
+refuses more with `503`, and an export counts as a `query` request for the rate limits.
+The export's task belongs to the exported branch, whose administrators can cancel it. An uploaded archive is received while its clone task is
 listed, queued or running, and cancelling the task ends the upload, deletes its temporary
 file and releases the reserved name. The
 [archive transfer reference](../API.md#archive-transfer) gives the limits that apply.

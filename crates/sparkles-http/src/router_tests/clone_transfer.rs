@@ -490,6 +490,20 @@ async fn exports_are_admitted_apart_from_tasks() {
     eventually("the end of the exports", || st.exports.running() == 0).await;
 }
 
+/// The rate limiter admits an export as a query, like a read of the whole dataset.
+#[test]
+fn an_export_is_a_query_for_the_rate_limiter() {
+    use sparkles_runtime::ratelimit::{Class, classify};
+    let uri: axum::http::Uri = "/$/export/prod".parse().unwrap();
+    let class = classify(
+        Some("/$/export/{ds}"),
+        &axum::http::Method::GET,
+        &uri,
+        &Default::default(),
+    );
+    assert_eq!(class, Some(Class::Query));
+}
+
 /// An archive that is complete but unread ends with its task.
 #[tokio::test]
 async fn cancelling_an_export_withdraws_its_queued_archive() {

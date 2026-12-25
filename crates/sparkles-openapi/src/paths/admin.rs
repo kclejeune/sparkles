@@ -261,7 +261,7 @@ pub(super) fn datasets(p: &mut Paths) {
             .see("clone")
             .params(&["branch", "at", "timeout"])
             .resp("200", "A Sparkles archive with a checked trailer.", Some(media_content([("application/vnd.sparkles.export", binary())])))
-            .errors(&[400, 403, 408, 410, 503]);
+            .errors(&[400, 403, 408, 410, 429, 503]);
 
         POST "/$/datasets/{ds}/clone" => "cloneDataset", "Clone a dataset"
             .doc("Copies one consistent snapshot into a new persistent dataset. Parameters come from the query string, a form or a JSON body.")

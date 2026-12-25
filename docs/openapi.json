@@ -47059,6 +47059,9 @@
           "410": {
             "$ref": "#/components/responses/Gone"
           },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           },

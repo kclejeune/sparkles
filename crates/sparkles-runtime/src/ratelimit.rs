@@ -173,6 +173,8 @@ pub fn classify(
             || admin == "vector/{ds}/{name}/projection"
             || admin == "vector-projections/{ds}"
             || admin.starts_with("stats/")
+            // an export reads every quad of a dataset, as a whole Graph Store read does
+            || admin == "export/{ds}"
             || admin == "reason/{ds}/diagnostics"
             || admin == "reason/{ds}/explain"
             || admin == "reason/{ds}/diff"
