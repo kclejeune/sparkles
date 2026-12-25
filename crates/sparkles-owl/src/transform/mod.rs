@@ -27,7 +27,7 @@ pub use workbench::{entailment_probes, hierarchy_entails, replace_iri};
 
 pub use materialize::{MaterializeOptions, materialize};
 #[cfg(test)]
-pub(crate) use module::{CERTIFIED, COLD_DONE, NARROWED, SEED_READS};
+pub(crate) use module::{CERTIFIED, COLD_DONE, EXTRACTION_POLLS, NARROWED, SEED_READS};
 pub use module::{Coverage, Dropped, bottom_module};
 pub(crate) use module::{
     ExtractedModule, LocalityIndex, Meter, RetainedCoverage, SourceModuleLimits, Stopped,
