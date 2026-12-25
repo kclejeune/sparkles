@@ -252,6 +252,8 @@ export class Lenses {
   /** The inferred lenses exist: the dataset has reasoning. */
   reasoning = $state(false);
   properties = $state<PropertyInfo[]>([]);
+  /** Why the properties could not be read, which an empty list does not say. */
+  propertiesError = $state<string | null>(null);
   algo = $state<AlgoOptions>({
     projections: [],
     projectionOff: null,
@@ -324,6 +326,8 @@ export class Lenses {
   #ctl: Partial<Record<Channel, AbortController>> = {};
   #timer: ReturnType<typeof setTimeout> | undefined;
   #propsKey = '';
+  /** The latest read of the properties; an earlier one that ends later is dropped. */
+  #propsRun = 0;
   /** The slots all of this canvas's lens reads share (§5: at most four in flight). */
   #limiter = limiter();
   /** The inferred-edge read of an input, which the badge and edge lenses share. */
@@ -355,7 +359,9 @@ export class Lenses {
         this.#dropInferred();
         this.#edgeChosen = false;
         this.properties = [];
+        this.propertiesError = null;
         this.#propsKey = '';
+        this.#propsRun++;
         this.#colours = null;
         this.#algoKey = '';
         this.#algoWanted = false;
@@ -491,7 +497,10 @@ export class Lenses {
     this.set(channel, last);
   }
 
-  /** Read the properties of the drawn nodes, for the property lens's picker. */
+  /**
+   * Read the properties of the drawn nodes, for the property lens's picker. A read that failed
+   * is not remembered, so the next call asks again.
+   */
   async loadProperties() {
     const input = this.#input;
     if (!input) return;
@@ -502,12 +511,18 @@ export class Lenses {
     const key = `${input.ds}|${input.at ?? ''}|${input.epoch ?? ''}|${sample}`;
     if (key === this.#propsKey) return;
     this.#propsKey = key;
+    const run = ++this.#propsRun;
+    this.propertiesError = null;
     try {
       const props = await readProperties(this.#ctx(input), input.nodes);
       // a read for another drawing that finished later than this one's is dropped
-      if (this.#propsKey === key) this.properties = props;
+      if (run === this.#propsRun) this.properties = props;
     } catch (e) {
-      if (!isAbort(e) && this.#propsKey === key) this.properties = [];
+      if (run !== this.#propsRun) return;
+      this.#propsKey = '';
+      if (isAbort(e)) return;
+      this.properties = [];
+      this.propertiesError = errorMessage(e);
     }
   }
 

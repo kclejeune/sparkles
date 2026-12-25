@@ -44,3 +44,30 @@ it('tracks only matching tasks through a poll error and terminal transition', as
     stop();
   }
 });
+
+it('does not take the tasks of a failed or stopped feed as newly finished', async () => {
+  const done = vi.fn();
+  const list = vi
+    .spyOn(api, 'listTasks')
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue([task('org', 'done')]);
+  const first = taskFeed.subscribe(() => {});
+  // joins while the poller runs and before any list was read
+  let follower = () => {};
+  try {
+    await vi.waitFor(() => expect(taskFeed.error).toContain('offline'));
+    expect(taskFeed.loaded).toBe(false);
+    follower = followTasks(done);
+    await taskFeed.refresh();
+    expect(taskFeed.loaded).toBe(true);
+    expect(done).not.toHaveBeenCalled();
+    list.mockResolvedValue([task('new', 'done'), task('org', 'done')]);
+    await taskFeed.refresh();
+    expect(done).toHaveBeenCalledExactlyOnceWith(task('new', 'done'));
+  } finally {
+    first();
+    follower();
+  }
+  // the list ages once nobody polls it
+  expect(taskFeed.loaded).toBe(false);
+});

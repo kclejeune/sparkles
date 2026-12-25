@@ -223,6 +223,14 @@
         >
       </div>
       {#if lenses.blocked}<p class="note warn">{lenses.blocked}</p>{/if}
+      {#if lenses.propertiesError && CHANNELS.some((ch) => selectValue(ch) === 'property')}
+        <p class="note warn" role="alert">
+          Could not read the properties. {lenses.propertiesError}
+          <button class="btn sm" type="button" onclick={() => void lenses.loadProperties()}
+            >Retry</button
+          >
+        </p>
+      {/if}
       <div class="grid" role="group" aria-label="Lens per channel">
         {#each CHANNELS as ch, i (ch)}
           <label class="ch" for={`lens-${uid}-${ch}`}>{CHANNEL_NAMES[ch]}</label>
@@ -248,9 +256,11 @@
                 <option value="" disabled>
                   {propsOf(ch).length
                     ? 'Choose a property'
-                    : ch === 'size'
-                      ? 'No numeric property'
-                      : 'No property'}
+                    : lenses.propertiesError
+                      ? 'Properties not read'
+                      : ch === 'size'
+                        ? 'No numeric property'
+                        : 'No property'}
                 </option>
                 {#each propsOf(ch) as p (p.iri)}
                   <option value={p.iri} title={p.iri}>{short(p.iri)} ({p.count})</option>

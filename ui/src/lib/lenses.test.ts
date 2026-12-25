@@ -152,6 +152,41 @@ describe('Lenses after a merge review', () => {
     expect(JSON.stringify(l.properties)).toBe(shown);
     l.destroy();
   });
+
+  it('says why the properties were not read, and reads them again when asked', async () => {
+    let down = true;
+    const { l } = lenses(() => {
+      if (down) throw new Error('offline');
+      return [{ p: iri(`${EX}age`), c: lit('1'), num: lit('1') }];
+    });
+    l.setInput(input({}));
+    await l.loadProperties();
+    expect(l.propertiesError).toBe('offline');
+    expect(l.properties).toEqual([]);
+    down = false;
+    await l.loadProperties();
+    expect(l.propertiesError).toBeNull();
+    expect(l.properties.map((p) => p.iri)).toEqual([`${EX}age`]);
+    l.destroy();
+  });
+
+  it('drops the late failure of a read for an earlier drawing', async () => {
+    let fail: (e: Error) => void = () => {};
+    const { l } = lenses(() => []);
+    l.select = (async (ds: string) => {
+      if (ds === 'a') await new Promise<void>((_, r) => (fail = r));
+      return [{ p: iri(`${EX}${ds}prop`), c: lit('1'), num: lit('1') }];
+    }) as SelectFn;
+    l.setInput(input({ ds: 'a' }));
+    const first = l.loadProperties();
+    l.setInput(input({ ds: 'b' }));
+    await l.loadProperties();
+    fail(new Error('late'));
+    await first;
+    expect(l.propertiesError).toBeNull();
+    expect(l.properties.map((p) => p.iri)).toEqual([`${EX}bprop`]);
+    l.destroy();
+  });
 });
 
 describe('resultState', () => {
