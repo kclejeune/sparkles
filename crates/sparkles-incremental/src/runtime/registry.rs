@@ -88,7 +88,7 @@ fn paused_reason(p: &definitions::Paused) -> String {
 }
 
 /// Why definition `def` does not run in this release, as `{code}: {message}`: an
-/// option a later phase adds, such as maintenance at commit
+/// option a later phase adds, such as a graph view maintained at commit
 /// (`unsupported-option`), or a definition that is not valid (`invalid-view`). `put`
 /// refuses such a definition, and a `view.json` on disk that holds one, written by
 /// hand or by another release at the same format, is marked failed instead of running

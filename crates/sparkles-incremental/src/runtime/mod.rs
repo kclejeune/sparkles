@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+mod at_commit;
 mod attach;
 mod auth;
 mod branches;
@@ -307,6 +308,14 @@ type WaitHook = Arc<dyn Fn(Instant) + Send + Sync>;
 
 /// The views and live queries of one dataset.
 pub struct Runtime {
+    /// this runtime, for the store's commits to call
+    me: Weak<Runtime>,
+    /// the circuits of the views maintained at commit, in the order of their keys,
+    /// replaced while `reg` is held. A leaf lock, which a commit reads under the store's
+    /// writer lock, where it may not wait for `reg`.
+    at_commit: RwLock<Vec<Weak<Cell>>>,
+    /// whether `at_commit` lists any
+    commit_views: AtomicBool,
     branch: std::sync::OnceLock<branches::Branch>,
     followers: Mutex<Vec<Weak<Runtime>>>,
     opts: RwLock<RuntimeOptions>,
@@ -434,7 +443,10 @@ impl Runtime {
             reg.insert_stored(stored);
         }
         let defs = RwLock::new(reg.defs());
-        Arc::new(Runtime {
+        Arc::new_cyclic(|me| Runtime {
+            me: me.clone(),
+            at_commit: Default::default(),
+            commit_views: AtomicBool::new(false),
             branch: Default::default(),
             followers: Default::default(),
             opts: RwLock::new(opts),

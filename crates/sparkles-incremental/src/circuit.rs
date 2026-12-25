@@ -204,6 +204,25 @@ impl DeltaSet {
         }
     }
 
+    /// The changes of a commit that is not published yet, from the state it starts from
+    /// to `snapshot`. Changes that are not listed, or are too many for a pass, make the
+    /// set incomplete.
+    pub(crate) fn candidate(c: &sparkles_core::store::CommitCandidate<'_>) -> DeltaSet {
+        let net = c
+            .net()
+            .filter(|(added, removed)| added.len() + removed.len() <= MAX_PASS_CHANGES);
+        let complete = net.is_some();
+        let (added, removed) = net.unwrap_or_default();
+        DeltaSet {
+            after: c.base.commit,
+            snapshot: c.snapshot.clone(),
+            added,
+            removed,
+            complete,
+            old: OnceLock::from(Ok(c.base.clone())),
+        }
+    }
+
     /// The snapshot before the changes, built on first use.
     pub fn old(&self) -> Result<Arc<Snapshot>> {
         self.old
@@ -715,6 +734,18 @@ impl Circuit {
         self.slots = None;
         self.rebuild_pending = false;
         self.budget.clear_state();
+    }
+
+    /// Read the published snapshot of the commit whose candidate the latest pass read.
+    /// Both show the same quads of one generation, and only the published one has the
+    /// index views of the commit.
+    pub(crate) fn adopt_published(&mut self, snap: &Arc<Snapshot>) {
+        if let Some(held) = &mut self.snap
+            && held.commit == snap.commit
+            && held.generation.uid == snap.generation.uid
+        {
+            *held = snap.clone();
+        }
     }
 
     /// Transfer this circuit's pool and live budget to a replacement circuit during an

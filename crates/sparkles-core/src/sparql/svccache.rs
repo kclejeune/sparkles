@@ -551,9 +551,14 @@ where
     )
 }
 
-/// The shards a cache asks for on this host before [`MAX_SHARDS`] applies: four per CPU,
-/// quick_cache's default.
-pub(crate) fn host_shards() -> usize {
+/// The shards a cache of `bytes` asks for on this host before [`MAX_SHARDS`] applies:
+/// four per CPU, quick_cache's default. The CPU count comes from system calls and the
+/// control group's files, so a view of a transaction, which keeps no results and is made
+/// for every commit that maintains views, does not ask for it.
+pub(crate) fn host_shards(bytes: u64) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
     std::thread::available_parallelism().map_or(4, |n| n.get()) * 4
 }
 
@@ -569,7 +574,7 @@ pub struct ServiceStore {
 impl ServiceStore {
     /// Storage of at most `bytes` (0 turns it off).
     pub fn new(bytes: u64) -> ServiceStore {
-        Self::with_shards(bytes, host_shards())
+        Self::with_shards(bytes, host_shards(bytes))
     }
 
     fn with_shards(bytes: u64, shards: usize) -> ServiceStore {

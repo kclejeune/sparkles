@@ -50,8 +50,8 @@
 #                       async:N (N table views kept current after each commit, each
 #                       over the writers' literal predicate), graph:N (the same as
 #                       graph views, which write their graphs in commits of their own) or
-#                       commit:Q, which needs maintenance at commit (ROADMAP item 421)
-#                       and is refused until the server has it
+#                       commit:count (one grouped COUNT view over that predicate,
+#                       maintained inside each commit)
 #   --server-cpus L     the servers' CPU list (default 0-5)
 #   --client-cpus L     the client's CPU list (default 6-7)
 #   --cargo-args "..."  extra `cargo build` flags
@@ -131,8 +131,8 @@ case $VIEWS in
   none) ;;
   async:[1-9] | async:[1-9][0-9] | async:[1-9][0-9][0-9]) ;;
   graph:[1-9] | graph:[1-9][0-9] | graph:[1-9][0-9][0-9]) ;;
-  commit:*) die "--views $VIEWS needs maintenance at commit (ROADMAP item 421), which the server does not have" ;;
-  *) die "--views is none, async:N or graph:N (N from 1 to 999) or commit:Q, not $VIEWS" ;;
+  commit:count) ;;
+  *) die "--views is none, async:N or graph:N (N from 1 to 999) or commit:count, not $VIEWS" ;;
 esac
 for spec in "${ARGS[@]}"; do
   # the remote script keeps each variant's settings in variables named after it

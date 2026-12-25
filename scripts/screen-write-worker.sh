@@ -116,6 +116,13 @@ for v in $VARIANTS; do
             >> "$R/load-$b.log" 2>&1 || fail "view v$i on $b, see load-$b.log"
         done
         ;;
+      # one grouped COUNT view over the same predicate, maintained inside each commit
+      commit:count)
+        echo '{"query": "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <urn:wb:p> ?o } GROUP BY ?o", "maintenance": "commit"}' > "$R/view.json"
+        # shellcheck disable=SC2046 # the loader is a command line
+        taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") views put --loc "stores/$b" count \
+          --def "$R/view.json" --wait 600 >> "$R/load-$b.log" 2>&1 || fail "view count on $b, see load-$b.log"
+        ;;
       *) fail "unknown views ${VIEWS}" ;;
     esac
     log "$b loaded, index ${INDEX:-none}, views ${VIEWS:-none}"

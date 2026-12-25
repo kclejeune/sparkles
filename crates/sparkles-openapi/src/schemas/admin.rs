@@ -361,15 +361,15 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
 // ------------------------------------------------------------------ views --
 
 fn views(put: &mut dyn FnMut(&str, J)) {
-    put_obj! { put, "ViewDefinition", "A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.", "incremental-views" => {
+    put_obj! { put, "ViewDefinition", "A view's definition. Table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.", "incremental-views" => {
         "query": string() => "A SELECT or CONSTRUCT query; the dataset's prefixes apply.",
         "storedQuery": string() => "A stored query by name, in place of `query`.",
         "mode": string_enum(&["table", "graph"]) => "`table`, the default, keeps the rows with the view. `graph` writes the triples of a CONSTRUCT query to a named graph.",
         "graph": string() => "The graph that a `graph` view writes, `urn:x-sparkles:view:{name}` by default. Only the view changes it.",
         "principal": string() => "The user whose view of the dataset the query reads; the definer by default.",
         "provenance": string_enum(&["none", "count", "why", "lineage"]),
-        "maintenance": string_enum(&["async", "commit"]),
-        "onFailure": string_enum(&["suspend", "reject"]),
+        "maintenance": string_enum(&["async", "commit"]) => "`async` maintains the view after each commit is published. `commit` maintains it inside the commit, so no reader sees a commit without it.",
+        "onFailure": string_enum(&["suspend", "reject"]) => "What a failed pass of a view maintained at commit does. `suspend` publishes the write and suspends the view. `reject` refuses the write with `409 view-maintenance` and needs `maintenance` `commit`.",
         "declassify": boolean() => "Release the output of a `graph` view to whoever may read its graph. A dataset whose policy restricts reads requires it.",
         "branches": strings(),
         "memoryBytes": int1() => "The budget of the view's state.",

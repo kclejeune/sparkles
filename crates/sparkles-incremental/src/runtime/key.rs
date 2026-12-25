@@ -121,15 +121,6 @@ pub(super) fn key_with_compiler(
     u64::from_le_bytes(h.finalize()[..8].try_into().expect("8 bytes"))
 }
 
-pub(super) fn key_of(
-    q: &Query,
-    text: &str,
-    access: Option<&Arc<GraphAccess>>,
-    whole: Option<&str>,
-) -> u64 {
-    key_with_compiler(COMPILER, q, text, access, whole)
-}
-
 #[cfg(test)]
 mod compiler_tests {
     use super::COMPILER;

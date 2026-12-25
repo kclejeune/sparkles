@@ -798,18 +798,18 @@ pub(super) fn queries(p: &mut Paths) {
             .errors(&[400, 403, 404, 409]);
 
         GET "/{ds}/live/ws" => "liveQueryWebSocket", "Live queries over WebSocket"
-            .doc("Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.")
+            .doc("Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. For a query whose rows have an order, a message that completes an answer carries `resume`, the `after` value that continues from it. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.")
             .see("live-queries")
             .resp("101", "Switching to WebSocket.", None)
             .errors(&[400, 403, 404]);
 
         GET "/{ds}/live" => "liveQuery", "Live query"
-            .doc("A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.")
+            .doc("A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit, and a query whose rows have an order adds a token of the order after a dot.")
             .see("live-queries")
             .q_str("query", "The query.")
-            .q_str("after", "Resume after this commit (`commit:N`): the first event is the change since it, or a `reset`.")
+            .q_str("after", "Resume after this commit (`commit:N`, or `commit:N.ORDER` with the whole id of an ordered stream's event): the first event is the change since it, or a `reset`.")
             .query("coalesceMs", int0().default_val(0), "Merge the diffs of commits that arrive within this many milliseconds.")
-            .hdr_str("Last-Event-ID", "Resume after this commit.")
+            .hdr_str("Last-Event-ID", "Resume after the event with this id.")
             .resp("200", "The events.", Some(media_content([("text/event-stream", string())])))
             .errors(&[400, 403, 429]);
     }}

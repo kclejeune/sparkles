@@ -59,6 +59,7 @@ impl Runtime {
                 Some(budget),
                 crate::Provenance::None,
                 None,
+                Schedule::Async,
             );
             if let Ok((cell, _)) = &res {
                 cell.pending.fetch_add(1, Ordering::AcqRel);

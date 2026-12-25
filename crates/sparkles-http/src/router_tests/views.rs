@@ -71,8 +71,15 @@ async fn views_refuse_what_they_cannot_keep() {
             "view-graph",
         ),
         (
-            serde_json::json!({ "query": TEAM, "maintenance": "commit" }),
-            "unsupported-option",
+            serde_json::json!({ "query": TEAM, "onFailure": "reject" }),
+            "invalid-view",
+        ),
+        (
+            serde_json::json!({
+                "query": "SELECT ?s WHERE { ?s a ?c } ORDER BY (EXISTS { ?s ?p ?s }) LIMIT 2",
+                "maintenance": "commit",
+            }),
+            "commit-maintenance",
         ),
     ] {
         let r = send(&s.app, req("PUT", "/$/views/ds/v", &body.to_string())).await;
@@ -1534,4 +1541,58 @@ async fn live_ordered_queries_coalesce_and_resume_with_positions() {
     apply(&mut rows, &serde_json::from_str(&data).unwrap());
     assert_eq!(rows, ["urn:s1", "urn:s5", "urn:s2"]);
     assert_eq!(id, Some(last));
+}
+
+/// A view maintained at commit is at the write's own commit when the write answers, and
+/// one that rejects what it cannot follow answers the write with `409`.
+#[tokio::test]
+async fn commit_views_follow_the_write_or_refuse_it() {
+    let s = server();
+    let body = serde_json::json!({
+        "query": "SELECT ?o WHERE { ?s <urn:note> ?o }",
+        "maintenance": "commit",
+        "onFailure": "reject",
+        "memoryBytes": 65536,
+    });
+    let r = send(&s.app, req("PUT", "/$/views/ds/notes", &body.to_string())).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json()["definition"]["maintenance"], "commit");
+    assert_eq!(r.json()["definition"]["onFailure"], "reject");
+    let ds = s.state.get("ds").unwrap();
+    ds.dataset
+        .views()
+        .wait_built("notes", Duration::from_secs(10))
+        .unwrap();
+    let write = |notes: String| {
+        send(
+            &s.app,
+            Request::post("/ds/update")
+                .header("content-type", "application/sparql-update")
+                .body(Body::from(format!(
+                    "INSERT DATA {{ <urn:s> <urn:note> {notes} }}"
+                )))
+                .unwrap(),
+        )
+    };
+    let r = write("\"short\"".into()).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let head = ds.store.head_commit().seq;
+    let r = send(&s.app, req("GET", "/$/views/ds/notes", "")).await;
+    assert_eq!(r.json()["state"], "current", "{}", r.text());
+    assert_eq!(r.json()["commit"], head);
+    assert_eq!(r.json()["rows"], 1);
+    // the rows of this write do not fit the view's budget
+    let many: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
+    let r = write(many.join(", ")).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["code"], "view-maintenance");
+    assert_eq!(
+        ds.store.head_commit().seq,
+        head,
+        "the write was rolled back"
+    );
+    let r = write("\"another\"".into()).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let r = send(&s.app, req("GET", "/$/views/ds/notes", "")).await;
+    assert_eq!(r.json()["rows"], 2, "{}", r.text());
 }

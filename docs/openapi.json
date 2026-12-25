@@ -40384,7 +40384,7 @@
         "type": "object"
       },
       "ViewDefinition": {
-        "description": "A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.",
+        "description": "A view's definition. Table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
         },
@@ -40408,6 +40408,7 @@
             "type": "integer"
           },
           "maintenance": {
+            "description": "`async` maintains the view after each commit is published. `commit` maintains it inside the commit, so no reader sees a commit without it.",
             "enum": [
               "async",
               "commit"
@@ -40428,6 +40429,7 @@
             "type": "string"
           },
           "onFailure": {
+            "description": "What a failed pass of a view maintained at commit does. `suspend` publishes the write and suspends the view. `reject` refuses the write with `409 view-maintenance` and needs `maintenance` `commit`.",
             "enum": [
               "suspend",
               "reject"
@@ -88160,7 +88162,7 @@
     },
     "/{ds}/live": {
       "get": {
-        "description": "A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.",
+        "description": "A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit, and a query whose rows have an order adds a token of the order after a dot.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-queries"
         },
@@ -88178,7 +88180,7 @@
             }
           },
           {
-            "description": "Resume after this commit (`commit:N`): the first event is the change since it, or a `reset`.",
+            "description": "Resume after this commit (`commit:N`, or `commit:N.ORDER` with the whole id of an ordered stream's event): the first event is the change since it, or a `reset`.",
             "in": "query",
             "name": "after",
             "schema": {
@@ -88196,7 +88198,7 @@
             }
           },
           {
-            "description": "Resume after this commit.",
+            "description": "Resume after the event with this id.",
             "in": "header",
             "name": "Last-Event-ID",
             "schema": {
@@ -88243,7 +88245,7 @@
     },
     "/{ds}/live/ws": {
       "get": {
-        "description": "Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.",
+        "description": "Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. For a query whose rows have an order, a message that completes an answer carries `resume`, the `after` value that continues from it. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-queries"
         },
@@ -95213,6 +95215,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "412": {
             "content": {

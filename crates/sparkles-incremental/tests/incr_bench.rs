@@ -15,8 +15,8 @@ use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::{self, QueryOptions};
 use sparkles_core::store::{Store, StoreOptions};
 use sparkles_incremental::{
-    InternalAccess, InternalSpec, LiveOptions, OpenHost, Provenance, Runtime, RuntimeOptions,
-    ViewDef,
+    InternalAccess, InternalSpec, LiveOptions, Maintenance, OpenHost, Provenance, Runtime,
+    RuntimeOptions, ViewDef,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -543,6 +543,83 @@ fn commit_latency_with_views() {
         drop(s);
         let _ = h.join();
     }
+}
+
+/// §11: the write latency of one grouped `COUNT` view maintained at commit, against no
+/// view and against the same view maintained by the worker, in alternating rounds on one
+/// persistent store. The spec's threshold is 10% of the median and 20% of the p99.
+#[test]
+#[ignore]
+fn commit_latency_with_a_commit_view() {
+    let n = people() / 4;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(store(n, Some(dir.path())));
+    let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+    rt.set_host(Arc::new(OpenHost));
+    let weak = Arc::downgrade(&s);
+    let h = rt
+        .spawn_worker("bench".into(), s.subscribe_commits(), move || {
+            weak.upgrade()
+        })
+        .unwrap();
+    let q = format!("{PREFIX}SELECT ?t (COUNT(?p) AS ?n) WHERE {{ ?p :memberOf ?t }} GROUP BY ?t");
+    let cases = ["no-view", "async", "commit"];
+    let mut all: [Vec<(f64, f64, f64)>; 3] = Default::default();
+    println!("| round | view | commit median ms | commit p99 ms | commits/s |");
+    println!("|---|---|---|---|---|");
+    for round in 0..5 {
+        // each round starts with another case, so a drift of the drive spreads over them
+        for i in 0..cases.len() {
+            let case = (round + i) % cases.len();
+            if case > 0 {
+                let mut def = ViewDef::table(q.clone());
+                if cases[case] == "commit" {
+                    def.maintenance = Maintenance::Commit;
+                }
+                rt.put(&s, "sizes", def).unwrap();
+                rt.wait_built("sizes", Duration::from_secs(600)).unwrap();
+            }
+            let r = commits(&s, 2000);
+            println!(
+                "| {round} | {} | {:.4} | {:.4} | {:.0} |",
+                cases[case], r.0, r.1, r.2
+            );
+            all[case].push(r);
+            if case > 0 {
+                while rt.stats(&s).views.iter().any(|v| v.lag_commits > 0) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                check_view(
+                    &rt,
+                    &s,
+                    &format!("commit-view/{round}/{}", cases[case]),
+                    "sizes",
+                    &q,
+                    QueryOptions::default(),
+                );
+                rt.delete("sizes").unwrap();
+            }
+        }
+    }
+    for (case, rounds) in cases.iter().zip(&all) {
+        let of = |f: fn(&(f64, f64, f64)) -> f64| {
+            pct(&mut rounds.iter().map(f).collect::<Vec<_>>(), 0.5)
+        };
+        let (med, p99, rate) = (of(|r| r.0), of(|r| r.1), of(|r| r.2));
+        println!("| median | {case} | {med:.4} | {p99:.4} | {rate:.0} |");
+        metric(&format!("commit-view/{case}/median"), med, "ms", "lower");
+        metric(&format!("commit-view/{case}/p99"), p99, "ms", "lower");
+        metric(
+            &format!("commit-view/{case}/rate"),
+            rate,
+            "commits/s",
+            "higher",
+        );
+    }
+    rt.close(&s);
+    drop(rt);
+    drop(s);
+    let _ = h.join();
 }
 
 /// The commit path with nothing subscribed, and with a live query subscribed (the ring
@@ -1188,6 +1265,14 @@ fn window_against_recompute() {
         (
             "oldest-page-5",
             "SELECT ?p ?a WHERE { ?p :age ?a } ORDER BY DESC(?a) ?p LIMIT 10 OFFSET 40",
+        ),
+        (
+            "oldest-page-10001",
+            "SELECT ?p ?a WHERE { ?p :age ?a } ORDER BY DESC(?a) ?p LIMIT 10 OFFSET 100000",
+        ),
+        (
+            "every-age",
+            "SELECT ?p ?a WHERE { ?p :age ?a } ORDER BY DESC(?a) ?p",
         ),
         (
             "largest-teams",

@@ -757,7 +757,7 @@ fn protocol(p: &mut Paths) {
                 ("application/rdf-patch", string()),
                 ("text/rdf-patch", string()),
             ]).extra("application/rdf-patch+thrift", binary())), preview_headers.clone())
-            .errors(&[400, 401, 403, 404, 405, 408, 413, 415, 429, 501])
+            .errors(&[400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 501])
             .pipe(write_source)
             .json_inline_h("412", "Apply returns precondition-failed when the reviewed owner, branch or head differs or the selected branch was renamed before publication. A dry run that evaluates a failed precondition returns a marked report.", update_refusal("precondition-failed", [sref("Error")]), preview_headers.clone())
             .resp_h("422", "A write validation rejection or a marked dry-run report with outcome rejected.", Some(media_content([

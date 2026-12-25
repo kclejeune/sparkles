@@ -2427,6 +2427,7 @@ mod tests {
                 "geo-unavailable",
                 "bulk",
                 "size",
+                "view",
                 "noop"
             ]
         );

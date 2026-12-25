@@ -5136,7 +5136,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Live query
-         * @description A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.
+         * @description A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit, and a query whose rows have an order adds a token of the order after a dot.
          */
         get: operations["liveQuery"];
         put?: never;
@@ -5151,7 +5151,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Live queries over WebSocket
-         * @description Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.
+         * @description Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. For a query whose rows have an order, a message that completes an answer carries `resume`, the `after` value that continues from it. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.
          */
         get: operations["liveQueryWebSocket"];
         put?: never;
@@ -17309,7 +17309,7 @@ export interface components {
             /** @description On a PUT: the task of the first evaluation. */
             task?: string;
         };
-        /** @description A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget. */
+        /** @description A view's definition. Table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget. */
         ViewDefinition: {
             branches?: string[];
             /** @description Release the output of a `graph` view to whoever may read its graph. A dataset whose policy restricts reads requires it. */
@@ -17317,7 +17317,10 @@ export interface components {
             /** @description The graph that a `graph` view writes, `urn:x-sparkles:view:{name}` by default. Only the view changes it. */
             graph?: string;
             keepCommits?: number;
-            /** @enum {string} */
+            /**
+             * @description `async` maintains the view after each commit is published. `commit` maintains it inside the commit, so no reader sees a commit without it.
+             * @enum {string}
+             */
             maintenance?: "async" | "commit";
             /** @description The budget of the view's state. */
             memoryBytes?: number;
@@ -17326,7 +17329,10 @@ export interface components {
              * @enum {string}
              */
             mode?: "table" | "graph";
-            /** @enum {string} */
+            /**
+             * @description What a failed pass of a view maintained at commit does. `suspend` publishes the write and suspends the view. `reject` refuses the write with `409 view-maintenance` and needs `maintenance` `commit`.
+             * @enum {string}
+             */
             onFailure?: "suspend" | "reject";
             /** @description The user whose view of the dataset the query reads; the definer by default. */
             principal?: string;
@@ -37715,13 +37721,13 @@ export interface operations {
             query?: {
                 /** @description The query. */
                 query?: string;
-                /** @description Resume after this commit (`commit:N`): the first event is the change since it, or a `reset`. */
+                /** @description Resume after this commit (`commit:N`, or `commit:N.ORDER` with the whole id of an ordered stream's event): the first event is the change since it, or a `reset`. */
                 after?: string;
                 /** @description Merge the diffs of commits that arrive within this many milliseconds. */
                 coalesceMs?: number;
             };
             header?: {
-                /** @description Resume after this commit. */
+                /** @description Resume after the event with this id. */
                 "Last-Event-ID"?: string;
             };
             path: {
@@ -40420,6 +40426,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             /** @description Apply returns precondition-failed when the reviewed owner, branch or head differs or the selected branch was renamed before publication. A dry run that evaluates a failed precondition returns a marked report. */
             412: {
                 headers: {

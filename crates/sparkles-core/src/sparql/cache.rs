@@ -56,7 +56,7 @@ impl ResultStore {
     /// Storage of at most `bytes` for results (0 turns it off) and `service_bytes` for
     /// remote SERVICE results.
     pub fn new(bytes: u64, service_bytes: u64) -> ResultStore {
-        Self::with_shards(bytes, service_bytes, super::svccache::host_shards())
+        Self::with_shards(bytes, service_bytes, super::svccache::host_shards(bytes))
     }
 
     /// [`new`](Self::new) asking for `shards` shards, of which the cache keeps at most

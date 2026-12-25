@@ -50,14 +50,14 @@ pub enum Maintenance {
     Commit,
 }
 
-/// What a failed pass of a view maintained at commit does (spec F13 §3.3, Phase 2).
+/// What a failed pass of a view maintained at commit does (spec F13 §3.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnFailure {
     /// suspend the view and let the commit through
     #[default]
     Suspend,
-    /// refuse the commit
+    /// refuse the commit with `view-maintenance`
     Reject,
 }
 
@@ -107,9 +107,9 @@ pub struct ViewDef {
     pub memory_bytes: u64,
     #[serde(default)]
     pub keep_commits: u64,
-    /// what a failed pass at commit does (Phase 2, `view.json` format 3). The default,
-    /// `suspend`, is not written, so a format 1 file stays readable by releases that
-    /// do not know the member.
+    /// what a failed pass at commit does (`view.json` format 3). The default, `suspend`,
+    /// is not written, so a format 1 file stays readable by releases that do not know
+    /// the member.
     #[serde(default, skip_serializing_if = "on_failure_is_default")]
     pub on_failure: Option<OnFailure>,
     /// whether a `graph` view's output is released to whoever reads its graph
@@ -183,6 +183,13 @@ impl ViewDef {
             || self.is_graph()
             || self.graph.is_some()
             || self.declassifies()
+            || self.maintenance != Maintenance::Async
+            || self.rejects()
+    }
+
+    /// Whether a failed pass refuses the commit.
+    pub fn rejects(&self) -> bool {
+        self.on_failure == Some(OnFailure::Reject)
     }
 
     /// Check options at definition, restore and attachment.
@@ -221,8 +228,9 @@ impl ViewDef {
         if let Some(g) = &self.graph {
             check_output_graph(g)?;
         }
-        if self.maintenance != Maintenance::Async {
-            return no("maintenance at commit");
+        // the triples of a graph view are written by a commit of their own
+        if self.is_graph() && self.maintenance != Maintenance::Async {
+            return no("maintenance at commit of a graph view");
         }
         if self.branches.is_empty() || self.branches.iter().any(String::is_empty) {
             return Err(super::error(
@@ -230,8 +238,11 @@ impl ViewDef {
                 "branches needs at least one nonempty branch name or glob",
             ));
         }
-        if self.on_failure.is_some_and(|f| f != OnFailure::Suspend) {
-            return no("onFailure other than suspend");
+        if self.rejects() && self.maintenance != Maintenance::Commit {
+            return Err(super::error(
+                "invalid-view",
+                "onFailure reject needs maintenance commit: an asynchronous pass runs after the write is published",
+            ));
         }
         if self.memory_bytes == 0 {
             return Err(super::error("invalid-view", "memoryBytes must be positive"));
@@ -381,7 +392,7 @@ pub(crate) fn parse_value(
         serde_json::from_value(v).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
     if format < EXTENDED_FORMAT && def.extended() {
         return Err(Error::Corrupt(format!(
-            "{path}: branch selection, keepCommits, provenance and graph views need format 3"
+            "{path}: branch selection, keepCommits, provenance, graph views and maintenance at commit need format 3"
         )));
     }
     Ok((def, paused))

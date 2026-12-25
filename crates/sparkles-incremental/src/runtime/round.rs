@@ -5,13 +5,13 @@ use super::*;
 
 use crate::footprint::PredicateIndex;
 
-struct SharedDelta {
-    delta: DeltaSet,
-    predicates: Option<PredicateIndex>,
+pub(super) struct SharedDelta {
+    pub(super) delta: DeltaSet,
+    pub(super) predicates: Option<PredicateIndex>,
 }
 
 impl SharedDelta {
-    fn new(delta: DeltaSet) -> Arc<Self> {
+    pub(super) fn new(delta: DeltaSet) -> Arc<Self> {
         let predicates = PredicateIndex::of(&delta);
         Arc::new(Self { delta, predicates })
     }
@@ -24,7 +24,7 @@ pub(super) struct Window {
     replay: std::sync::Weak<Mutex<Replay>>,
 }
 
-type Deltas = Mutex<FxHashMap<u64, Window>>;
+pub(super) type Deltas = Mutex<FxHashMap<u64, Window>>;
 
 fn shared_delta(store: &Store, from: u64, deltas: &Deltas) -> Arc<SharedDelta> {
     deltas
@@ -129,6 +129,7 @@ pub(super) fn failure(e: &Error) -> (String, String) {
     let code = match e {
         Error::Timeout | Error::Cancelled => "pass-timeout",
         Error::BudgetExceeded(_) => "over-budget",
+        e if e.code() == at_commit::UNSUPPORTED => at_commit::UNSUPPORTED,
         _ => VIEW_FAILED,
     };
     (code.to_string(), public_failure(e))
@@ -142,6 +143,17 @@ pub(super) fn public_failure(e: &Error) -> String {
     } else {
         e.to_string()
     }
+}
+
+/// A pass that has run and that nobody has been told of.
+pub(super) struct PassRan {
+    outcome: crate::circuit::ChargedAdvance,
+    /// the commit the pass started from
+    from: u64,
+    took: Duration,
+    restricted: bool,
+    /// the evidence configuration that a restricted circuit reads under changed
+    ev_now_changed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -492,7 +504,19 @@ impl Runtime {
         mode_gen: Option<u64>,
         deferred: &mut DeferredDrops,
     ) {
-        let (code, message) = failure(e);
+        self.fail_as(cell, st, e, failure(e), mode_gen, deferred);
+    }
+
+    /// Stop the circuit with the status `(code, message)` because of `e`.
+    pub(super) fn fail_as(
+        &self,
+        cell: &Cell,
+        st: &mut Slot,
+        e: &Error,
+        (code, message): (String, String),
+        mode_gen: Option<u64>,
+        deferred: &mut DeferredDrops,
+    ) {
         tracing::warn!(
             target: "sparkles::incr::runtime",
             "a view circuit failed ({code}): {e}"
@@ -516,6 +540,11 @@ impl Runtime {
         st: &mut Slot,
         deferred: &mut DeferredDrops,
     ) {
+        if let Err(e) = at_commit::check_mode(cell, st) {
+            self.fail(cell, st, &e, deferred);
+            return;
+        }
+        cell.discarded.store(false, Ordering::Release);
         let snap = store.snapshot();
         let before = st.circuit.applied;
         let had_snap = st.circuit.snap.is_some();
@@ -688,61 +717,13 @@ impl Runtime {
         deferred: &mut DeferredDrops,
     ) {
         let from = st.circuit.applied;
-        let restricted = st
-            .circuit
-            .access
-            .as_ref()
-            .is_some_and(|a| !a.reads_everything());
-        let prev_stamp = st.circuit.evidence_stamp();
-        let ev_changed = st.evidence_mismatch(&d.snapshot);
         if !d.complete {
             // evaluated again: the view is `building` meanwhile (spec F13 §8.4)
             cell.info.lock().status = Status::Building;
         }
-        let t0 = Instant::now();
-        let r =
-            st.circuit
-                .advance_indexed(d, &self.control(), index.map(|i| (i, &self.predicates)));
-        let took = t0.elapsed();
-        match r {
-            Ok(crate::circuit::ChargedAdvance::Skipped) => {
-                self.note_pass(cell, st, took, PassKind::Skip);
-                let to = st.circuit.applied;
-                let max = self.opts.read().history_commits;
-                st.remember(from, to, Arc::from(Vec::new()), max);
-            }
-            Ok(crate::circuit::ChargedAdvance::Changed(c, c_lease)) => {
-                self.note_pass(cell, st, took, PassKind::Advance);
-                self.publish(st, from, c, c_lease, false, deferred);
-            }
-            Ok(crate::circuit::ChargedAdvance::Reset(c, c_lease)) => {
-                self.counters.resets.fetch_add(1, Ordering::Relaxed);
-                if from > 0 {
-                    tracing::info!(
-                        target: "sparkles::incr::runtime",
-                        "a view circuit was evaluated again at commit {}: the changes after commit {from} are not all known",
-                        st.circuit.applied
-                    );
-                }
-                self.note_pass(cell, st, took, PassKind::Build);
-                let ev_now_changed =
-                    restricted && (ev_changed || st.circuit.evidence_stamp() != prev_stamp);
-                if ev_now_changed {
-                    drop(c);
-                    drop(c_lease);
-                    self.live_budgets_inner(st, true, deferred);
-                    self.publish_evidence_reset(st, deferred);
-                } else {
-                    self.publish(st, from, c, c_lease, true, deferred);
-                    if restricted && st.circuit.evidence_key().is_some() {
-                        st.clear_history();
-                    }
-                }
-            }
+        match self.run_pass(st, d, index) {
+            Ok(ran) => self.finish_pass(cell, st, ran, deferred),
             Err(e) => {
-                if restricted {
-                    st.clear_history();
-                }
                 self.fail(cell, st, &e, deferred);
                 return;
             }
@@ -759,6 +740,96 @@ impl Runtime {
             );
         }
         self.live_budgets(st, deferred);
+    }
+
+    /// Run one pass over `d` without publishing anything of it. The state is then at the
+    /// commit `d` leads to, or has to be cleared after an error.
+    pub(super) fn run_pass(
+        &self,
+        st: &mut Slot,
+        d: &DeltaSet,
+        index: Option<&PredicateIndex>,
+    ) -> Result<PassRan> {
+        let from = st.circuit.applied;
+        let restricted = st
+            .circuit
+            .access
+            .as_ref()
+            .is_some_and(|a| !a.reads_everything());
+        let prev_stamp = st.circuit.evidence_stamp();
+        let ev_changed = st.evidence_mismatch(&d.snapshot);
+        let t0 = Instant::now();
+        let outcome =
+            st.circuit
+                .advance_indexed(d, &self.control(), index.map(|i| (i, &self.predicates)));
+        let took = t0.elapsed();
+        match outcome {
+            Ok(outcome) => Ok(PassRan {
+                outcome,
+                from,
+                took,
+                restricted,
+                ev_now_changed: restricted
+                    && (ev_changed || st.circuit.evidence_stamp() != prev_stamp),
+            }),
+            Err(e) => {
+                if restricted {
+                    st.clear_history();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Report a pass that [`run_pass`](Self::run_pass) ran and publish its change.
+    pub(super) fn finish_pass(
+        &self,
+        cell: &Cell,
+        st: &mut Slot,
+        ran: PassRan,
+        deferred: &mut DeferredDrops,
+    ) {
+        let PassRan {
+            outcome,
+            from,
+            took,
+            restricted,
+            ev_now_changed,
+        } = ran;
+        match outcome {
+            crate::circuit::ChargedAdvance::Skipped => {
+                self.note_pass(cell, st, took, PassKind::Skip);
+                let to = st.circuit.applied;
+                let max = self.opts.read().history_commits;
+                st.remember(from, to, Arc::from(Vec::new()), max);
+            }
+            crate::circuit::ChargedAdvance::Changed(c, c_lease) => {
+                self.note_pass(cell, st, took, PassKind::Advance);
+                self.publish(st, from, c, c_lease, false, deferred);
+            }
+            crate::circuit::ChargedAdvance::Reset(c, c_lease) => {
+                self.counters.resets.fetch_add(1, Ordering::Relaxed);
+                if from > 0 {
+                    tracing::info!(
+                        target: "sparkles::incr::runtime",
+                        "a view circuit was evaluated again at commit {}: the changes after commit {from} are not all known",
+                        st.circuit.applied
+                    );
+                }
+                self.note_pass(cell, st, took, PassKind::Build);
+                if ev_now_changed {
+                    drop(c);
+                    drop(c_lease);
+                    self.live_budgets_inner(st, true, deferred);
+                    self.publish_evidence_reset(st, deferred);
+                } else {
+                    self.publish(st, from, c, c_lease, true, deferred);
+                    if restricted && st.circuit.evidence_key().is_some() {
+                        st.clear_history();
+                    }
+                }
+            }
+        }
     }
 
     /// End the live queries of the circuit whose budget its state passed.
@@ -1211,6 +1282,9 @@ impl Runtime {
                         detached.cells.push(c);
                     }
                 }
+            }
+            if !detached.cells.is_empty() {
+                self.list_commit_cells(&reg);
             }
         }
         drop(detached);

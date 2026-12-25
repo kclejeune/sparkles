@@ -11,9 +11,13 @@ use std::sync::Arc;
 pub fn status(code: &str) -> StatusCode {
     match code {
         "view-not-found" => StatusCode::NOT_FOUND,
-        "invalid-view" | "unsupported-option" | "not-incremental" => StatusCode::BAD_REQUEST,
+        "invalid-view" | "unsupported-option" | "not-incremental" | "commit-maintenance" => {
+            StatusCode::BAD_REQUEST
+        }
         "view-access" | "forbidden" | "declassify-required" => StatusCode::FORBIDDEN,
         "view-graph" => StatusCode::CONFLICT,
+        // a write that a view maintained at commit with `onFailure: reject` refused
+        "view-maintenance" => StatusCode::CONFLICT,
         "view-behind" | "view-ahead" | "view-suspended" | "views-unavailable" | "pass-timeout" => {
             StatusCode::SERVICE_UNAVAILABLE
         }

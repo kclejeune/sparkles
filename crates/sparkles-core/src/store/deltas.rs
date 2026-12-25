@@ -245,6 +245,26 @@ impl Store {
         }
     }
 
+    /// Whether the ring of recent changes holds every commit after `after`, so that
+    /// [`Store::commit_deltas`] reads them without the change feed. The feed waits for the
+    /// writer, so a caller that holds the writer lock asks here first.
+    pub fn recent_deltas_reach(&self, after: u64) -> bool {
+        let head = self.snapshot().commit;
+        if after >= head {
+            return after == head;
+        }
+        let inner = self.deltas.inner.lock();
+        let start = inner.entries.partition_point(|e| e.seq <= after);
+        let held = inner
+            .entries
+            .iter()
+            .skip(start)
+            .zip(after + 1..=head)
+            .take_while(|(e, seq)| e.seq == *seq)
+            .count();
+        held as u64 == head - after
+    }
+
     /// The commits after commit `after` with their net changes as ids of the current
     /// generation, in order (spec F13 §3.1). A page holds at most `o.max_commits`
     /// commits and is read from the ring of recent changes when it holds them, and from
@@ -585,6 +605,28 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn recent_deltas_reach_only_over_a_complete_ring() {
+        let store = Store::in_memory(Default::default());
+        insert(&store, "1");
+        let reader = store.subscribe_deltas();
+        let start = store.snapshot().commit;
+        assert!(store.recent_deltas_reach(start));
+        assert!(!store.recent_deltas_reach(start + 1));
+        // the commit before the subscription left nothing in the ring
+        assert!(!store.recent_deltas_reach(start - 1));
+        insert(&store, "2");
+        insert(&store, "3");
+        assert!(store.recent_deltas_reach(start));
+        assert!(store.recent_deltas_reach(start + 1));
+        assert!(!store.recent_deltas_reach(start - 1));
+        // a hole ends the reach of the commits before it
+        store.deltas.inner.lock().entries.remove(0);
+        assert!(!store.recent_deltas_reach(start));
+        assert!(store.recent_deltas_reach(start + 1));
+        drop(reader);
     }
 
     #[test]

@@ -1813,29 +1813,31 @@ fn closing_wakes_every_async_reader() {
 }
 
 /// A `view.json` on disk with an option this release does not run, written by hand or
-/// by another release at format 1, is checked when the views load: the view is
+/// by another release, is checked when the views load: the view is
 /// marked failed with `unsupported-option` and never runs, while the other views of
 /// the dataset attach and run.
 #[test]
 fn unsupported_options_on_disk_do_not_run() {
-    use super::views::Maintenance;
+    use super::views::{Maintenance, ViewMode};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let s = persistent(dir.path(), true);
     load(&s);
     let base = || ViewDef::table(q(TEAM_SIZES));
-    let bad: Vec<(&str, ViewDef)> = vec![("at-commit", {
+    let bad: Vec<(&str, ViewDef)> = vec![("graph-at-commit", {
         let mut d = base();
+        d.query = Some(q("CONSTRUCT { ?p :in ?t } WHERE { ?p org:memberOf ?t }"));
+        d.mode = Some(ViewMode::Graph);
         d.maintenance = Maintenance::Commit;
         d
     })];
     for (name, def) in &bad {
         assert!(def.check().is_err(), "{name} is refused by put");
-        // written as format 1, as an older or newer writer could leave it
+        // written as an older or newer writer could leave it
         super::views::write(&root, name, def).unwrap();
         let bytes = std::fs::read(root.join("views").join(name).join("view.json")).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["format"], 1);
+        assert_eq!(v["format"], super::views::EXTENDED_FORMAT);
     }
     super::views::write(&root, "good", &base()).unwrap();
     let rt = runtime(&s, Some(root.clone()));
@@ -1881,10 +1883,10 @@ fn unsupported_options_on_disk_do_not_run() {
         );
     }
     // a corrected definition replaces the file and runs
-    rt.put(&s, "at-commit", base()).unwrap();
+    rt.put(&s, "graph-at-commit", base()).unwrap();
     rt.round(&s);
     assert_eq!(
-        read(&rt, &s, "at-commit", None).unwrap(),
+        read(&rt, &s, "graph-at-commit", None).unwrap(),
         oracle(&s, TEAM_SIZES, None)
     );
     rt.close(&s);
@@ -1906,7 +1908,7 @@ fn later_members_in_format_1_fail_only_their_view() {
             "on-failure",
             "onFailure",
             serde_json::json!("reject"),
-            "unsupported-option",
+            "format 3",
         ),
         (
             "declassify",

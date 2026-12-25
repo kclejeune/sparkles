@@ -65,18 +65,15 @@ impl Runtime {
         max_memory_bytes: Option<u64>,
         provenance: crate::Provenance,
         graph: Option<&str>,
+        schedule: Schedule,
     ) -> Result<(Arc<Cell>, bool)> {
         let whole = whole_reason(access.as_ref()).map(str::to_string);
-        let key = if provenance.is_none() && graph.is_none() {
-            key_of(&q, text, access.as_ref(), whole.as_deref())
-        } else {
-            let mut compiler = format!("{COMPILER}:{}", provenance.name());
-            if let Some(name) = graph {
-                compiler.push_str(":graph:");
-                compiler.push_str(name);
-            }
-            key_with_compiler(&compiler, &q, text, access.as_ref(), whole.as_deref())
-        };
+        let mut compiler = schedule.compiler(provenance);
+        if let Some(name) = graph {
+            compiler.push_str(":graph:");
+            compiler.push_str(name);
+        }
+        let key = key_with_compiler(&compiler, &q, text, access.as_ref(), whole.as_deref());
         if let Some(c) = reg.cells.get(&key) {
             return Ok((c.clone(), false));
         }
@@ -120,7 +117,7 @@ impl Runtime {
         let vars: Arc<[String]> = circuit.columns().into();
         let cell = Arc::new(Cell {
             key,
-            state: Mutex::new(Slot {
+            state: Arc::new(Mutex::new(Slot {
                 query: q,
                 query_text_bytes: text.len(),
                 graph: graph.map(Arc::from),
@@ -133,8 +130,10 @@ impl Runtime {
                 mode_gen: reg.mode_gen,
                 retirement: None,
                 circuit,
-            }),
+            })),
             info: Mutex::new(info),
+            schedule,
+            discarded: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
         });
         reg.cells.insert(key, cell.clone());
@@ -198,6 +197,15 @@ impl Runtime {
         let text = Self::view_text(host.as_ref(), &def)?;
         let q = self.parse(host.as_ref(), &text)?;
         let access = graphs::view_access(host.as_ref(), name, &def)?;
+        let schedule = Schedule::of(&def);
+        if schedule.at_commit() {
+            at_commit::check(
+                &q,
+                access.as_ref(),
+                reg.inference.as_deref(),
+                &store.snapshot(),
+            )?;
+        }
         let (cell, new) = self.cell_for(
             reg,
             q,
@@ -206,6 +214,7 @@ impl Runtime {
             Some(def.memory_bytes),
             def.provenance.into(),
             def.is_graph().then_some(name),
+            schedule,
         )?;
         let attached = {
             let mut st = cell.state.lock();
@@ -262,6 +271,10 @@ impl Runtime {
         entry.cell = Some(cell);
         entry.access = access;
         entry.error = None;
+        if schedule.at_commit() {
+            store.set_commit_views(self.me.clone());
+            self.list_commit_cells(reg);
+        }
         // decisions on who reads the view follow its principal's current grants
         self.auth.clear();
         Ok(())
@@ -510,6 +523,9 @@ impl Runtime {
                         entry.error = Some(super::round::public_failure(&e));
                     }
                 }
+            }
+            if !deferred.cells.is_empty() {
+                self.list_commit_cells(&reg);
             }
         }
         drop(deferred);

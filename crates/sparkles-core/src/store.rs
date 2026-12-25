@@ -39,6 +39,8 @@ mod close_tests;
 pub(crate) mod cold;
 mod commit_graph;
 mod commit_stats;
+mod commit_views;
+pub use commit_views::{CommitCandidate, CommitViewPass, CommitViews};
 mod compaction;
 pub(crate) mod control_store;
 pub use control_store::{ControlOwner, ControlStamp, ControlWrite};
@@ -4158,6 +4160,8 @@ pub struct Store {
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
     terminology_check: arc_swap::ArcSwapOption<TerminologyCheck>,
+    /// the runtime of the views maintained inside commits (spec F13 §3.3)
+    commit_views: commit_views::Installed,
     /// the storage quota and the measured size of the directory (a branch store shares
     /// its dataset's)
     quota: Arc<quota::Quota>,
@@ -5054,6 +5058,7 @@ impl Store {
             replay_settlement_due: Default::default(),
             wal_end: AtomicU64::new(0),
             terminology_check: Default::default(),
+            commit_views: Default::default(),
             commits: tokio::sync::watch::Sender::new(root.seq),
             quota: Arc::new(quota::Quota::open(None, None).expect("no file to read in memory")),
             branching: Default::default(),
@@ -5844,6 +5849,7 @@ impl Store {
             replay_settlement_due: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             terminology_check: Default::default(),
+            commit_views: Default::default(),
             commits: tokio::sync::watch::Sender::new(head.seq),
             quota,
             branching,
@@ -10125,6 +10131,10 @@ impl Store {
                 Some(Poisoned)
             } else if !(kind == CommitKind::Transaction || Self::speculative_kind(kind)) {
                 Some(Kind)
+            } else if self.active_commit_views().is_some() {
+                // the passes need the state before the commit published and their
+                // result belongs to this commit alone
+                Some(View)
             } else {
                 self.index_fallback()
             };
@@ -12267,6 +12277,37 @@ impl Store {
                 preview.map_err(SparqlLoadError::Store)?,
             ))));
         }
+        // The views maintained at commit evaluate the built generation before anything of
+        // the commit is published. A refusal removes the generation like the guard's.
+        let views = match self.active_commit_views() {
+            None => None,
+            Some(views) => {
+                let snapshot = Arc::new(
+                    self.snapshot_of(gen_.clone(), head.seq)
+                        .cacheable(false)
+                        .results(Arc::new(crate::sparql::cache::ResultCache::new(0, 0.0)))
+                        .build(),
+                );
+                let passed = views.maintain(
+                    self,
+                    &CommitCandidate {
+                        base: &prior,
+                        snapshot,
+                        changes: None,
+                    },
+                );
+                match passed {
+                    Ok(pass) => Some(pass),
+                    Err(e) => {
+                        drop(gen_);
+                        if self.root.is_some() {
+                            cleanup_dir(&dir);
+                        }
+                        return Err(SparqlLoadError::Store(e));
+                    }
+                }
+            }
+        };
         // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
         // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement.
         let mut combined_prefixes = meta.prefixes.clone();
@@ -12542,6 +12583,9 @@ impl Store {
             validated: validation.is_some(),
             release_fences: fences,
         }));
+        if let Some(views) = views {
+            views.published(&published_snap);
+        }
         self.disarm_switch(w);
         if tracked {
             w.poisoned = false;
@@ -15715,87 +15759,20 @@ impl WriteTxn<'_> {
                 }
                 other => other?,
             };
-            let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
-            // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
-            // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement
-            // and any concurrent deletion is observed immediately under the fence.
-            let filter_eval = self.store.evaluate_prefix_filter(&staged_prefixes);
-            let edits = self.prefix_edits.take();
-            let edit_eval = edits.as_ref().map(|e| self.store.evaluate_edits(e));
-            let changes_prefixes = !staged_prefixes.is_empty() || edits.is_some();
-            // Phase 1 of `before_publish` runs outside `metadata_publish_gate` and
-            // `publish_fence`, followed by `CommitIntent::persist` (also strictly outside
-            // both gates), and then Phase 2 acquires both gates and rechecks writability.
-            self.store.failpoint("before-publish-gate");
-            self.store.check_publish_ordinary(&self.opts)?;
-            let target_seq = self.guard.head.seq + 1;
-            let armed = if hook.is_some() {
-                if let Some(m) = &self.opts.message {
-                    crate::annotations::validate_message(m)?;
-                }
-                self.store
-                    .arm_commit_hook_outer(&mut self.guard, hook, target_seq, &self.opts)?
+            // The views maintained at commit run after the guard and before anything of
+            // the commit is written. A commit admitted to a group before the first such
+            // view was defined, and one that installs a derived layer, leave them to the
+            // views' own thread.
+            let views = if grouped || self.layer.is_some() {
+                None
             } else {
-                ArmedCommitHook::none(&self.guard)
+                self.maintain_views()?
             };
-            let lock_liveness = !grouped || self.guard.wal.is_none() || changes_prefixes;
-            let fences = match self.store.lock_publish_fences(&self.opts, lock_liveness) {
-                Ok(fences) => fences,
-                Err(e) => {
-                    armed.retire(&mut self.guard, true);
-                    return Err(e);
-                }
-            };
-            if !changes_prefixes {
-                if self.guard.wal.is_none() {
-                    return self.publish_memory(validation, armed, fences, None);
-                }
-                return self.publish_grouped(validation, grouped, sync, armed, fences, None);
+            let done = self.publish_checked(validation, grouped, hook, &required_prefixes, sync)?;
+            if let Some(views) = views {
+                views.published(&done.1);
             }
-            let store = self.store;
-            let prepared = match (&edits, &edit_eval) {
-                (Some(edits), Some(eval)) => store.prepare_prefix_edits(edits, eval),
-                _ => store.prepare_added_prefixes_with_eval(
-                    &staged_prefixes,
-                    &required_prefixes,
-                    &filter_eval,
-                ),
-            };
-            let mut prep = match prepared {
-                Ok(prep) => prep,
-                Err(e) => {
-                    drop(fences);
-                    armed.retire(&mut self.guard, true);
-                    return Err(e);
-                }
-            };
-            if let Some(next) = prep.next.take() {
-                prep.arm_staged_fence(store);
-                if let Err(e) = store.stage_prefixes_for_commit(target_seq, None, &next) {
-                    let cleaned = store.clear_staged_prefixes().is_ok();
-                    if cleaned {
-                        prep.disarm_staged_fence();
-                    } else {
-                        self.guard.poisoned = true;
-                    }
-                    drop(prep);
-                    drop(fences);
-                    armed.retire(&mut self.guard, cleaned);
-                    return Err(e);
-                }
-                let staged = Some(StagedCommitPrefixes { prep, next });
-                if self.guard.wal.is_none() {
-                    return self.publish_memory(validation, armed, fences, staged);
-                }
-                return self.publish_grouped(validation, grouped, sync, armed, fences, staged);
-            }
-            let skipped = prep.skipped;
-            drop(prep);
-            store.warn_skipped_prefixes(skipped);
-            if self.guard.wal.is_none() {
-                return self.publish_memory(validation, armed, fences, None);
-            }
-            return self.publish_grouped(validation, grouped, sync, armed, fences, None);
+            return Ok(done);
         }
         // Build the new generation from this transaction's view (base + uncommitted delta)
         // plus the bulk quads (and excluding any bulk-dropped graphs); switching CURRENT
@@ -15877,6 +15854,99 @@ impl WriteTxn<'_> {
                 .any(|(name, iri)| cur.get(name) != Some(iri))
         };
         if changes { Err(refused) } else { Ok(()) }
+    }
+
+    /// Write and publish a commit that has passed its guard, its small changes through the
+    /// write-ahead log.
+    fn publish_checked(
+        &mut self,
+        validation: Option<Arc<crate::guard::ValidationSummary>>,
+        grouped: bool,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        required_prefixes: &BTreeSet<String>,
+        sync: &mut Option<(SyncPath, std::time::Duration)>,
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
+        let staged_prefixes = std::mem::take(&mut self.staged_prefixes);
+        // Evaluate user-supplied `prefix_filter` before acquiring `metadata_publish_gate`
+        // or `publish_fence` so a blocking filter cannot stall branch deletion/retirement
+        // and any concurrent deletion is observed immediately under the fence.
+        let filter_eval = self.store.evaluate_prefix_filter(&staged_prefixes);
+        let edits = self.prefix_edits.take();
+        let edit_eval = edits.as_ref().map(|e| self.store.evaluate_edits(e));
+        let changes_prefixes = !staged_prefixes.is_empty() || edits.is_some();
+        // Phase 1 of `before_publish` runs outside `metadata_publish_gate` and
+        // `publish_fence`, followed by `CommitIntent::persist` (also strictly outside
+        // both gates), and then Phase 2 acquires both gates and rechecks writability.
+        self.store.failpoint("before-publish-gate");
+        self.store.check_publish_ordinary(&self.opts)?;
+        let target_seq = self.guard.head.seq + 1;
+        let armed = if hook.is_some() {
+            if let Some(m) = &self.opts.message {
+                crate::annotations::validate_message(m)?;
+            }
+            self.store
+                .arm_commit_hook_outer(&mut self.guard, hook, target_seq, &self.opts)?
+        } else {
+            ArmedCommitHook::none(&self.guard)
+        };
+        let lock_liveness = !grouped || self.guard.wal.is_none() || changes_prefixes;
+        let fences = match self.store.lock_publish_fences(&self.opts, lock_liveness) {
+            Ok(fences) => fences,
+            Err(e) => {
+                armed.retire(&mut self.guard, true);
+                return Err(e);
+            }
+        };
+        if !changes_prefixes {
+            if self.guard.wal.is_none() {
+                return self.publish_memory(validation, armed, fences, None);
+            }
+            return self.publish_grouped(validation, grouped, sync, armed, fences, None);
+        }
+        let store = self.store;
+        let prepared = match (&edits, &edit_eval) {
+            (Some(edits), Some(eval)) => store.prepare_prefix_edits(edits, eval),
+            _ => store.prepare_added_prefixes_with_eval(
+                &staged_prefixes,
+                required_prefixes,
+                &filter_eval,
+            ),
+        };
+        let mut prep = match prepared {
+            Ok(prep) => prep,
+            Err(e) => {
+                drop(fences);
+                armed.retire(&mut self.guard, true);
+                return Err(e);
+            }
+        };
+        if let Some(next) = prep.next.take() {
+            prep.arm_staged_fence(store);
+            if let Err(e) = store.stage_prefixes_for_commit(target_seq, None, &next) {
+                let cleaned = store.clear_staged_prefixes().is_ok();
+                if cleaned {
+                    prep.disarm_staged_fence();
+                } else {
+                    self.guard.poisoned = true;
+                }
+                drop(prep);
+                drop(fences);
+                armed.retire(&mut self.guard, cleaned);
+                return Err(e);
+            }
+            let staged = Some(StagedCommitPrefixes { prep, next });
+            if self.guard.wal.is_none() {
+                return self.publish_memory(validation, armed, fences, staged);
+            }
+            return self.publish_grouped(validation, grouped, sync, armed, fences, staged);
+        }
+        let skipped = prep.skipped;
+        drop(prep);
+        store.warn_skipped_prefixes(skipped);
+        if self.guard.wal.is_none() {
+            return self.publish_memory(validation, armed, fences, None);
+        }
+        self.publish_grouped(validation, grouped, sync, armed, fences, None)
     }
 
     /// Whether this commit joins a group. A commit of a store with group commit on that

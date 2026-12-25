@@ -901,11 +901,62 @@ pub(super) fn net(
         .collect()
 }
 
+/// When the views of a circuit are maintained (spec F13 §3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Schedule {
+    /// after the commit is published
+    #[default]
+    Async,
+    /// inside the commit, which a failed pass refuses when `reject` is set
+    Commit { reject: bool },
+}
+
+impl Schedule {
+    pub(super) fn of(def: &ViewDef) -> Schedule {
+        match def.maintenance {
+            views::Maintenance::Async => Schedule::Async,
+            views::Maintenance::Commit => Schedule::Commit {
+                reject: def.rejects(),
+            },
+        }
+    }
+
+    pub(super) fn at_commit(self) -> bool {
+        self != Schedule::Async
+    }
+
+    /// What the schedule adds to the compiler's name in a circuit's key.
+    fn suffix(self) -> &'static str {
+        match self {
+            Schedule::Async => "",
+            Schedule::Commit { reject: false } => ":commit",
+            Schedule::Commit { reject: true } => ":commit-reject",
+        }
+    }
+
+    /// The compiler a circuit with these settings is keyed by.
+    pub(super) fn compiler(self, provenance: crate::Provenance) -> String {
+        let mut name = COMPILER.to_string();
+        if !provenance.is_none() {
+            name.push(':');
+            name.push_str(provenance.name());
+        }
+        name + self.suffix()
+    }
+}
+
 /// A circuit with what the routes read of it.
 pub(crate) struct Cell {
     pub(super) key: u64,
-    pub(crate) state: Mutex<Slot>,
+    /// shared, so that a commit can hold it from its pass to its publication
+    pub(crate) state: Arc<Mutex<Slot>>,
     pub(super) info: Mutex<Info>,
+    /// when the circuit's views are maintained. Views of one query maintained at commit
+    /// and after it, and live queries of it, do not share a circuit.
+    pub(super) schedule: Schedule,
+    /// a commit failed after its pass, so the state is gone and the next commit or round
+    /// evaluates it at the published state
+    pub(super) discarded: AtomicBool,
     /// live queries joining the cell, which keep it from collection until they are
     /// among its subscribers
     pub(super) pending: AtomicUsize,

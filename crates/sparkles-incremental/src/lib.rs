@@ -32,6 +32,8 @@ pub mod runtime;
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod commit_view_tests;
+#[cfg(test)]
 mod definition_tests;
 #[cfg(test)]
 mod fixpoint_tests;
@@ -66,4 +68,4 @@ pub use runtime::{
     ViewAllow, ViewAuthStats, ViewBuild, ViewDecision, ViewOp, ViewPool, WorkerPause,
 };
 pub use sparkles_core::view_contract::{VIEW_NS, VIEW_READ, error};
-pub use views::{ViewDef, ViewInfo, ViewState};
+pub use views::{Maintenance, OnFailure, ViewDef, ViewInfo, ViewState};

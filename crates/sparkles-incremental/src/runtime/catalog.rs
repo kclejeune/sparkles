@@ -214,6 +214,7 @@ impl Runtime {
                 if let Some((former, info)) = former {
                     former.abandon(info, SUPERSEDED);
                 }
+                self.list_commit_cells(&reg);
                 if let Some(cell) = old.and_then(|entry| entry.cell)
                     && !reg.views[name]
                         .cell
@@ -314,6 +315,7 @@ impl Runtime {
             }
             let old = reg.views.remove(name).expect("checked above");
             self.auth.clear();
+            self.list_commit_cells(&reg);
             if let Some(c) = old.cell {
                 need_gc = c.release_view(name, &mut deferred.retired) == 0;
                 deferred.cells.push(c);

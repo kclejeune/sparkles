@@ -131,6 +131,7 @@ impl Runtime {
                 }
             }
             child.auth.clear();
+            child.list_commit_cells(&reg);
             drop(reg);
             child.kick();
             true

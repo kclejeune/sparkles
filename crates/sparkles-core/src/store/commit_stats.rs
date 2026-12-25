@@ -53,11 +53,13 @@ pub enum Fallback {
     GeoUnavailable,
     Bulk,
     Size,
+    /// a view of the dataset is maintained inside the commit
+    View,
     Noop,
 }
 
 impl Fallback {
-    pub const ALL: [Fallback; 8] = [
+    pub const ALL: [Fallback; 9] = [
         Fallback::Poisoned,
         Fallback::Kind,
         Fallback::TextRecovering,
@@ -65,6 +67,7 @@ impl Fallback {
         Fallback::GeoUnavailable,
         Fallback::Bulk,
         Fallback::Size,
+        Fallback::View,
         Fallback::Noop,
     ];
 
@@ -77,6 +80,7 @@ impl Fallback {
             Fallback::GeoUnavailable => "geo-unavailable",
             Fallback::Bulk => "bulk",
             Fallback::Size => "size",
+            Fallback::View => "view",
             Fallback::Noop => "noop",
         }
     }
