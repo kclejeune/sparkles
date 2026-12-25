@@ -10,7 +10,7 @@ use super::error::{ErrorContext, ToolError};
 use super::host::{MemoryHost, Outcome};
 use super::link::{Mention, default_labels, link, link_setup};
 use super::reader::{
-    DEFAULT_GRAPH, PROV, RDF_REIFIES, RDF_TYPE, Reader, SKOS_ALT, SPK, dataset_prefixes,
+    DEFAULT_GRAPH, Kept, PROV, RDF_REIFIES, RDF_TYPE, Reader, SKOS_ALT, SPK, dataset_prefixes,
     exists_term, iri, iri_arg, local_name, parse, parse_iri,
 };
 use super::render::{self, Prefixes, Terms};
@@ -43,10 +43,14 @@ pub const MAX_KEY_CHARS: usize = 128;
 const MAX_LOOKUPS: usize = 2000;
 /// Unknown IRIs that get suggestions from the steps of `link_entities`.
 const MAX_SUGGESTED: usize = 20;
-/// Old values one query reads for `mode: "replace"`, and citations of a source one call
+/// Old values one call reads for `mode: "replace"`, and citations of a source one call
 /// reads for `retractStale`. A call that needs more is refused, since a plan made from
 /// part of them would leave old values behind or retract a fact that still has support.
 const MAX_OLD_VALUES: usize = 10_000;
+/// Live reifiers of superseded and retracted facts one call invalidates. A call that
+/// needs more is refused, since a reifier left out would stay live for a triple that is
+/// gone.
+const MAX_REIFIERS: usize = 10_000;
 /// Renditions of one source that `retractStale` reads.
 const MAX_RENDITIONS: usize = 1000;
 /// Candidates per new entity in the duplicate check.
@@ -222,6 +226,44 @@ struct Quad {
     p: NamedNode,
     o: Term,
     g: NamedNode,
+}
+
+impl Quad {
+    /// Account for this quad in `kept`.
+    fn keep(&self, kept: &mut Kept) -> Result<(), Error> {
+        kept.keep_terms(&[&self.s, &self.o])?;
+        kept.keep_text(self.p.as_str().len() + self.g.as_str().len())
+    }
+}
+
+/// The quad of a row `?s ?p ?o ?g`.
+fn quad(row: &[Option<Term>]) -> Option<Quad> {
+    match row {
+        [
+            Some(s),
+            Some(Term::NamedNode(p)),
+            Some(o),
+            Some(Term::NamedNode(g)),
+        ] => Some(Quad {
+            s: s.clone(),
+            p: p.clone(),
+            o: o.clone(),
+            g: g.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// What a call has read toward its write plan, and what it may still read. A plan that
+/// needs more is refused in full.
+struct PlanReads {
+    kept: Kept,
+    reifiers: usize,
+}
+
+/// The answer to a call whose facts have more than [`MAX_REIFIERS`] live reifiers.
+fn too_many_reifiers() -> String {
+    format!("the facts to supersede or retract have over {MAX_REIFIERS} live reifiers")
 }
 
 /// The N-Triples form of a term for SPARQL Update text, with triple terms as
@@ -867,6 +909,10 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
     }
     let eng = |e: Error| ctx.engine(e);
     let mut terms = Terms::new(&prefixes, 500);
+    let mut reads = PlanReads {
+        kept: r.kept(),
+        reifiers: MAX_REIFIERS,
+    };
     // checks that read the view, once the arguments parse
     let mut retracted: Vec<(Quad, Vec<NamedNode>)> = Vec::new();
     if errors.is_empty() {
@@ -911,6 +957,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
                 pv: &pv,
                 writable: &writable,
             },
+            &mut reads,
             &mut terms,
             &mut errors,
         )
@@ -925,6 +972,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
                     facts: &plan_facts,
                     prefix_map: &prefix_map,
                 },
+                &mut reads,
                 &mut retracted,
                 &mut errors,
             )
@@ -971,7 +1019,7 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
         superseded: Vec::new(),
         retracted,
     };
-    plan_replacements(&r, &mut plan, writable_scope, &writable, &ctx)?;
+    plan_replacements(&r, &mut plan, &mut reads, writable_scope, &writable, &ctx)?;
     let asserted = asserted_in(&r, &plan.facts, &graph).map_err(eng)?;
     // the update
     let principal = host.principal_name();
@@ -990,7 +1038,9 @@ pub fn assert_facts<H: MemoryHost + ?Sized>(
             key: a.idempotency_key.as_deref(),
         },
         &mut stored,
-    );
+        &mut reads.kept,
+    )
+    .map_err(eng)?;
     opts.initial_bindings = stored.bindings();
     // the write, as sparql_update makes it
     let key = a.idempotency_key.is_some();
@@ -1177,6 +1227,7 @@ fn check_derivations<H: MemoryHost + ?Sized>(
 fn stale_retractions(
     r: &Reader,
     input: StaleRetractionInput<'_>,
+    reads: &mut PlanReads,
     retracted: &mut Vec<(Quad, Vec<NamedNode>)>,
     errors: &mut Vec<Problem>,
 ) -> Result<(), Error> {
@@ -1252,36 +1303,44 @@ fn stale_retractions(
         .map(|o| Literal::new_simple_literal(o.as_str()).to_string())
         .collect();
     let q = format!(
-        "SELECT DISTINCT ?t ?of WHERE {{ {} VALUES ?of {{ {} }} }}",
+        "SELECT DISTINCT ?t ?of WHERE {{ {} VALUES ?of {{ {} }} }} LIMIT {}",
         r.quads(
             &format!(
                 "?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && REGEX(STR(?span), \"#char=[0-9]+,[0-9]+$\")) FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} BIND(STRBEFORE(STR(?span), \"#char=\") AS ?of)"
             ),
             g1
         ),
-        values.join(" ")
+        values.join(" "),
+        MAX_OLD_VALUES + 1
     );
-    let read = r.rows_capped(&q, Vec::new(), MAX_OLD_VALUES)?;
-    if read.truncated {
-        errors.push(too_many(format!(
-            "over {MAX_OLD_VALUES} facts of graph <{}> cite this source",
-            graph.as_str()
-        )));
-        return Ok(());
-    }
     let mut cites: HashMap<String, (Triple, bool, bool)> = HashMap::new();
-    for row in read.rows {
-        let [Some(Term::Triple(t)), Some(Term::Literal(of))] = row.as_slice() else {
-            continue;
+    let mut read = 0usize;
+    r.each_row(&q, Vec::new(), &mut reads.kept, |kept, row| {
+        read += 1;
+        let [Some(term @ Term::Triple(t)), Some(Term::Literal(of))] = row else {
+            return Ok(());
         };
+        let key = t.to_string();
+        if !cites.contains_key(&key) {
+            kept.keep_text(key.len())?;
+            kept.keep_terms(&[term])?;
+        }
         let e = cites
-            .entry(t.to_string())
+            .entry(key)
             .or_insert_with(|| ((**t).clone(), false, false));
         if of.value() == rend.as_str() {
             e.1 = true;
         } else {
             e.2 = true;
         }
+        Ok(())
+    })?;
+    if read > MAX_OLD_VALUES {
+        errors.push(too_many(format!(
+            "over {MAX_OLD_VALUES} facts of graph <{}> cite this source",
+            graph.as_str()
+        )));
+        return Ok(());
     }
     let again: HashSet<String> = facts
         .iter()
@@ -1307,7 +1366,10 @@ fn stale_retractions(
         {
             continue;
         }
-        let rs = live_reifiers(r, &q)?;
+        let Some(rs) = live_reifiers(r, &q, reads)? else {
+            errors.push(Problem::new("too-many-reifiers", too_many_reifiers()).at("retractStale"));
+            return Ok(());
+        };
         retracted.push((q, rs));
     }
     Ok(())
@@ -1616,6 +1678,7 @@ fn check_literals<H: MemoryHost + ?Sized>(
 fn resolve_retractions(
     r: &Reader,
     input: RetractionInput<'_>,
+    reads: &mut PlanReads,
     terms: &mut Terms,
     errors: &mut Vec<Problem>,
 ) -> Result<Vec<(Quad, Vec<NamedNode>)>, Error> {
@@ -1642,22 +1705,14 @@ fn resolve_retractions(
                     r.quads(&format!("?r <{RDF_REIFIES}> <<( ?s ?p ?o )>>"), &[])
                 );
                 let mut v = Vec::new();
-                for row in r.rows(&q, vec![("r".into(), rf.clone().into())])? {
-                    if let [
-                        Some(s),
-                        Some(Term::NamedNode(p)),
-                        Some(o),
-                        Some(Term::NamedNode(g)),
-                    ] = row.as_slice()
-                    {
-                        v.push(Quad {
-                            s: s.clone(),
-                            p: p.clone(),
-                            o: o.clone(),
-                            g: g.clone(),
-                        });
+                let bindings = vec![("r".into(), rf.clone().into())];
+                r.each_row(&q, bindings, &mut reads.kept, |kept, row| {
+                    if let Some(quad) = quad(row) {
+                        quad.keep(kept)?;
+                        v.push(quad);
                     }
-                }
+                    Ok(())
+                })?;
                 if v.is_empty() {
                     errors.push(
                         Problem::new(
@@ -1742,7 +1797,10 @@ fn resolve_retractions(
                 continue;
             }
             if seen.insert(q.clone()) {
-                let rs = live_reifiers(r, &q)?;
+                let Some(rs) = live_reifiers(r, &q, reads)? else {
+                    errors.push(Problem::new("too-many-reifiers", too_many_reifiers()).at(&at));
+                    return Ok(out);
+                };
                 out.push((q, rs));
             }
         }
@@ -1768,6 +1826,7 @@ fn is_asserted(r: &Reader, q: &Quad) -> Result<bool, Error> {
 fn plan_replacements(
     r: &Reader,
     plan: &mut Plan,
+    reads: &mut PlanReads,
     writable_scope: bool,
     writable: &dyn Fn(&NamedNode) -> bool,
     ctx: &ErrorContext,
@@ -1795,18 +1854,35 @@ fn plan_replacements(
         vec![plan.graph.clone()]
     };
     let mut old: Vec<(Quad, usize)> = Vec::new();
+    let mut left = MAX_OLD_VALUES;
     for chunk in pairs.chunks(100) {
         let values: Vec<String> = chunk
             .iter()
             .map(|(s, p)| format!("({} {p})", nt(s)))
             .collect();
         let q = format!(
-            "SELECT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p) {{ {} }} {} }}",
+            "SELECT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p) {{ {} }} {} }} LIMIT {}",
             values.join(" "),
-            r.quads("?s ?p ?o", &graphs)
+            r.quads("?s ?p ?o", &graphs),
+            left + 1
         );
-        let read = r.rows_capped(&q, Vec::new(), MAX_OLD_VALUES).map_err(eng)?;
-        if read.truncated {
+        let mut read = 0usize;
+        r.each_row(&q, Vec::new(), &mut reads.kept, |kept, row| {
+            read += 1;
+            let Some(quad) = quad(row) else {
+                return Ok(());
+            };
+            if let Some((news, idx)) =
+                wanted.get(&(quad.s.to_string(), quad.p.as_str().to_string()))
+                && !news.contains(&quad.o)
+            {
+                quad.keep(kept)?;
+                old.push((quad, *idx));
+            }
+            Ok(())
+        })
+        .map_err(eng)?;
+        if read > left {
             return Err(ToolError::new(
                 "too-many-values",
                 422,
@@ -1816,32 +1892,7 @@ fn plan_replacements(
             )
             .hint("replace fewer facts per call, or delete the old values with sparql_update first"));
         }
-        for row in read.rows {
-            let [
-                Some(s),
-                Some(Term::NamedNode(p)),
-                Some(o),
-                Some(Term::NamedNode(g)),
-            ] = row.as_slice()
-            else {
-                continue;
-            };
-            let Some((news, idx)) = wanted.get(&(s.to_string(), p.as_str().to_string())) else {
-                continue;
-            };
-            if news.contains(o) {
-                continue;
-            }
-            old.push((
-                Quad {
-                    s: s.clone(),
-                    p: p.clone(),
-                    o: o.clone(),
-                    g: g.clone(),
-                },
-                *idx,
-            ));
-        }
+        left -= read;
     }
     for (q, idx) in old {
         if g_is_inferred(&q.g) {
@@ -1852,7 +1903,14 @@ fn plan_replacements(
         } else if !writable(&q.g) {
             plan.conflicts.push((q, "not-writable"));
         } else if !plan.superseded.iter().any(|(x, _, _)| *x == q) {
-            let rs = live_reifiers(r, &q).map_err(eng)?;
+            let Some(rs) = live_reifiers(r, &q, reads).map_err(eng)? else {
+                return Err(ToolError::new(
+                    "too-many-reifiers",
+                    422,
+                    format!("{}; nothing was written", too_many_reifiers()),
+                )
+                .hint("replace fewer facts per call, or delete the old values with sparql_update first"));
+            };
             plan.superseded.push((q, rs, Some(idx)));
         }
     }
@@ -1895,24 +1953,35 @@ fn g_is_inferred(g: &NamedNode) -> bool {
     g.as_str() == sparkles_core::INFERRED_GRAPH
 }
 
-fn live_reifiers(r: &Reader, q: &Quad) -> Result<Vec<NamedNode>, Error> {
+/// The live reifiers of `q`, or `None` when the call has more of them than it may read.
+fn live_reifiers(
+    r: &Reader,
+    q: &Quad,
+    reads: &mut PlanReads,
+) -> Result<Option<Vec<NamedNode>>, Error> {
     let mut terms = StoredTerms::default();
     let pattern = format!(
         "?r <{RDF_REIFIES}> <<( {} )>> FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} FILTER(isIRI(?r))",
         terms.statement(&q.s, &q.p, &q.o)
     );
-    // without a cap: a reifier left out would stay live for a triple that is gone
     let qtext = format!(
-        "SELECT DISTINCT ?r WHERE {{ {} }}",
-        r.quads(&pattern, std::slice::from_ref(&q.g))
+        "SELECT DISTINCT ?r WHERE {{ {} }} LIMIT {}",
+        r.quads(&pattern, std::slice::from_ref(&q.g)),
+        reads.reifiers + 1
     );
-    Ok(r.rows(&qtext, terms.bindings())?
-        .into_iter()
-        .filter_map(|row| match row.into_iter().next() {
-            Some(Some(Term::NamedNode(n))) => Some(n),
-            _ => None,
-        })
-        .collect())
+    let mut out = Vec::new();
+    r.each_row(&qtext, terms.bindings(), &mut reads.kept, |kept, row| {
+        if let [Some(Term::NamedNode(n))] = row {
+            kept.keep_text(n.as_str().len())?;
+            out.push(n.clone());
+        }
+        Ok(())
+    })?;
+    if out.len() > reads.reifiers {
+        return Ok(None);
+    }
+    reads.reifiers -= out.len();
+    Ok(Some(out))
 }
 
 /// Whether the activity `a` of an idempotent call is recorded in graph `g`.
@@ -2052,13 +2121,16 @@ struct UpdateMetadata<'a> {
     key: Option<&'a str>,
 }
 
-/// The update text of `plan`, which needs the bindings that `stored` collects.
+/// The update text of `plan`, which needs the bindings that `stored` collects. Each
+/// statement counts against the memory limit three times, for the lines of its graph,
+/// the operation around them and the final text.
 fn build_update(
     plan: &Plan,
     asserted: &HashSet<usize>,
     meta: UpdateMetadata<'_>,
     stored: &mut StoredTerms,
-) -> String {
+    kept: &mut Kept,
+) -> Result<String, Error> {
     let UpdateMetadata {
         minter,
         now,
@@ -2072,10 +2144,12 @@ fn build_update(
     let at = literal(&date_time(now), XSD_DATETIME);
     let act = &plan.activity;
     let mut ins: BTreeMap<String, String> = BTreeMap::new();
-    let mut add = |g: &NamedNode, line: String| {
+    let mut add = |kept: &mut Kept, g: &NamedNode, line: String| -> Result<(), Error> {
+        kept.keep_text(line.len().saturating_mul(3))?;
         let e = ins.entry(g.as_str().to_string()).or_default();
         e.push_str(&line);
         e.push('\n');
+        Ok(())
     };
     let g = &plan.graph;
     let mut reifiers: Vec<NamedNode> = Vec::with_capacity(plan.facts.len());
@@ -2083,7 +2157,7 @@ fn build_update(
         let rf = minter.mint("reifier", &i.to_string());
         let triple = format!("{} {} {}", nt(&f.s), f.p, nt(&f.o));
         if !asserted.contains(&i) {
-            add(g, format!("{triple} ."));
+            add(kept, g, format!("{triple} ."))?;
         }
         let mut line = format!(
             "{rf} <{RDF_REIFIES}> <<( {triple} )>> ; <{PROV}wasGeneratedBy> {act} ; <{PROV}generatedAtTime> {at}"
@@ -2107,7 +2181,7 @@ fn build_update(
             );
         }
         line.push_str(" .");
-        add(g, line);
+        add(kept, g, line)?;
         reifiers.push(rf);
     }
     let mut line = format!(
@@ -2139,12 +2213,13 @@ fn build_update(
         }
     }
     line.push_str(" .");
-    add(g, line);
+    add(kept, g, line)?;
     if let (Some(s), Some(t)) = (source, title) {
         add(
+            kept,
             g,
             format!("{s} <{RDFS_LABEL}> {} .", Literal::new_simple_literal(t)),
-        );
+        )?;
     }
     let mut del: BTreeMap<String, String> = BTreeMap::new();
     let mut n = 0usize;
@@ -2155,6 +2230,7 @@ fn build_update(
         .chain(plan.retracted.iter().map(|(q, rs)| (q, rs, None)));
     for (q, rs, by) in gone {
         let triple = stored.statement(&q.s, &q.p, &q.o);
+        kept.keep_text(triple.len().saturating_mul(3))?;
         let _ = writeln!(
             del.entry(q.g.as_str().to_string()).or_default(),
             "{triple} ."
@@ -2163,16 +2239,25 @@ fn build_update(
         if olds.is_empty() {
             let rf = minter.mint("invalidated", &n.to_string());
             n += 1;
-            add(&q.g, format!("{rf} <{RDF_REIFIES}> <<( {triple} )>> ."));
+            add(
+                kept,
+                &q.g,
+                format!("{rf} <{RDF_REIFIES}> <<( {triple} )>> ."),
+            )?;
             olds.push(rf);
         }
         for o in &olds {
             add(
+                kept,
                 &q.g,
                 format!("{o} <{PROV}wasInvalidatedBy> {act} ; <{PROV}invalidatedAtTime> {at} ."),
-            );
+            )?;
             if let Some(i) = by {
-                add(g, format!("{} <{PROV}wasRevisionOf> {o} .", reifiers[i]));
+                add(
+                    kept,
+                    g,
+                    format!("{} <{PROV}wasRevisionOf> {o} .", reifiers[i]),
+                )?;
             }
         }
     }
@@ -2182,7 +2267,7 @@ fn build_update(
         text.push_str(" ;\n");
     }
     text.push_str(&stored.insert(&ins));
-    text
+    Ok(text)
 }
 
 fn minter_agent(m: &Minter, principal: &NamedNode, a: &AgentArg) -> NamedNode {

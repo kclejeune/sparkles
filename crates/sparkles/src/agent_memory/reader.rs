@@ -3,15 +3,18 @@
 
 use super::error::{ErrorContext, ToolError};
 use crate::Dataset;
-use crate::error::Error;
+use crate::error::{Budget, BudgetKind, Error};
 use crate::history::At;
+use crate::sparql::pool::PoolGrant;
 use crate::sparql::{self, QueryOptions};
 use crate::store::Snapshot;
+use crate::task::Cancellation;
 use oxrdf::{BlankNode, NamedNode, Term};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -43,6 +46,84 @@ pub struct Capped {
     pub rows: Vec<Vec<Option<Term>>>,
     /// whether the query has more rows than the cap
     pub truncated: bool,
+}
+
+/// Rows [`Reader::each_row`] decodes at once.
+const PAGE_ROWS: usize = 1024;
+
+/// The admission and the stop conditions of what one operation keeps between its
+/// queries. Each query answers for its own memory only while its result is alive, so an
+/// operation that collects rows of many queries, or builds an update from them, accounts
+/// for the collection here. The bytes count against the caller's memory limit and the
+/// server's pool until this value drops.
+pub struct Kept {
+    grant: Option<Arc<PoolGrant>>,
+    limit: Option<u64>,
+    used: u64,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    cancellation: Option<Cancellation>,
+}
+
+impl Kept {
+    /// The bytes a collection entry takes beside its text.
+    pub const ENTRY: u64 = 128;
+
+    /// Fails once the call is cancelled or its deadline has passed.
+    pub fn check(&self) -> Result<(), Error> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(Error::Cancelled);
+        }
+        if let Some(c) = &self.cancellation {
+            c.check()?;
+        }
+        remaining(self.deadline).map(|_| ())
+    }
+
+    /// Account for `bytes` more, before they are kept. A refusal accounts for nothing.
+    pub fn keep(&mut self, bytes: u64) -> Result<(), Error> {
+        self.check()?;
+        let requested = self.used.saturating_add(bytes);
+        if let Some(limit) = self.limit
+            && requested > limit
+        {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested,
+            }));
+        }
+        if let Some(grant) = &self.grant {
+            grant.charge(bytes)?;
+        }
+        self.used = requested;
+        Ok(())
+    }
+
+    /// [`keep`](Self::keep) one entry with `text` bytes of text.
+    pub fn keep_text(&mut self, text: usize) -> Result<(), Error> {
+        self.keep((text as u64).saturating_add(Self::ENTRY))
+    }
+
+    /// [`keep`](Self::keep) copies of `terms`.
+    pub fn keep_terms(&mut self, terms: &[&Term]) -> Result<(), Error> {
+        let bytes = terms.iter().fold(0u64, |sum, t| {
+            sum.saturating_add(sparql::output::term_bytes(t).unwrap_or(u64::MAX))
+        });
+        self.keep(bytes.saturating_add(Self::ENTRY))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(grant) = &self.grant {
+            grant.release(self.used);
+        }
+    }
 }
 
 /// One snapshot or bound evidence view read as the caller: the call's query options
@@ -182,6 +263,53 @@ impl Reader {
                 ds.schema().constraints_for_evidence(ev, &shapes, view)
             }
         }
+    }
+
+    /// An empty account for what the caller keeps of this reader's rows, under the
+    /// limits of the reader's queries.
+    pub fn kept(&self) -> Kept {
+        Kept {
+            grant: self.opts.grant.clone().or_else(|| {
+                self.opts
+                    .pool
+                    .as_ref()
+                    .map(|pool| Arc::new(pool.empty_grant()))
+            }),
+            limit: self.opts.max_memory_bytes,
+            used: 0,
+            deadline: self.deadline,
+            cancel: self.opts.cancel.clone(),
+            cancellation: self.opts.cancellation.clone(),
+        }
+    }
+
+    /// Call `each` with every row of a SELECT query with `bindings` substituted. The rows
+    /// are decoded a page at a time and not kept. `each` accounts in `kept` for what it
+    /// keeps of them, and the read stops at its first error.
+    pub fn each_row(
+        &self,
+        q: &str,
+        bindings: Vec<(String, Term)>,
+        kept: &mut Kept,
+        mut each: impl FnMut(&mut Kept, &[Option<Term>]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        kept.check()?;
+        let mut opts = self.timed()?;
+        opts.initial_bindings = bindings;
+        opts.aggregate_errors = Some(crate::sparql::AggregateErrors::Sparkles);
+        let result = self.execute(q, opts)?;
+        let total = result.len();
+        let mut start = 0;
+        while start < total {
+            let end = total.min(start + PAGE_ROWS);
+            let page = result.rows_range(start..end)?;
+            for row in page.iter() {
+                kept.check()?;
+                each(kept, row.values())?;
+            }
+            start = end;
+        }
+        Ok(())
     }
 
     /// The rows of a SELECT query with `bindings` substituted, under the remaining time.

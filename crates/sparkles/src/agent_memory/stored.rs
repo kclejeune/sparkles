@@ -6,7 +6,7 @@
 //! stored node, and [`asserting_graphs`] looks triples up the same way.
 
 use super::assert::graph_block;
-use super::reader::{Reader, iri, values_term};
+use super::reader::{Kept, Reader, iri, values_term};
 use crate::error::Error;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -114,9 +114,10 @@ pub fn triple_key(s: &Term, p: &NamedNode, o: &Term) -> String {
 
 /// Where a view asserts the triples a caller asked about. A triple that could not be
 /// looked up is unchecked, which is not the same as asserted nowhere.
-#[derive(Default)]
 pub struct Asserted {
     checked: HashMap<String, BTreeSet<String>>,
+    /// what `checked` holds of the caller's memory limit
+    _kept: Kept,
 }
 
 impl Asserted {
@@ -133,20 +134,26 @@ impl Asserted {
 }
 
 /// The graphs of `r` that assert each of `triples`. IRIs and literals go through
-/// `VALUES`, and blank nodes and triple terms through bindings to the stored terms.
+/// `VALUES`, and blank nodes and triple terms through bindings to the stored terms. The
+/// graphs count against the memory limit of the reader's queries, and a call that needs
+/// more fails, since a caller would read a missing graph as one that does not assert the
+/// triple.
 pub fn asserting_graphs<'a>(
     r: &Reader,
     triples: impl IntoIterator<Item = (&'a Term, &'a NamedNode, &'a Term)>,
 ) -> Result<Asserted, Error> {
-    let mut out = Asserted::default();
+    let mut kept = r.kept();
+    let mut checked: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut rows: Vec<String> = Vec::new();
     let mut bound: Vec<(String, &Term, &NamedNode, &Term)> = Vec::new();
     for (s, p, o) in triples {
         let key = triple_key(s, p, o);
-        if out.checked.contains_key(&key) || !stored(s) || !stored(o) {
+        if checked.contains_key(&key) || !stored(s) || !stored(o) {
             continue;
         }
-        out.checked.insert(key.clone(), BTreeSet::new());
+        // the key here and the text or key of the lookup below
+        kept.keep_text(key.len().saturating_mul(2))?;
+        checked.insert(key.clone(), BTreeSet::new());
         match (values_term(s), values_term(o)) {
             (Some(s), Some(o)) => rows.push(format!("({s} {p} {o})")),
             _ => bound.push((key, s, p, o)),
@@ -158,20 +165,18 @@ pub fn asserting_graphs<'a>(
             chunk.join(" "),
             r.quads("?s ?p ?o", &[])
         );
-        for row in r.rows(&q, Vec::new())? {
+        r.each_row(&q, Vec::new(), &mut kept, |kept, row| {
             if let [
                 Some(s),
                 Some(Term::NamedNode(p)),
                 Some(o),
                 Some(Term::NamedNode(g)),
-            ] = row.as_slice()
+            ] = row
             {
-                out.checked
-                    .entry(triple_key(s, p, o))
-                    .or_default()
-                    .insert(g.as_str().to_string());
+                add_graph(&mut checked, kept, &triple_key(s, p, o), g)?;
             }
-        }
+            Ok(())
+        })?;
     }
     for chunk in bound.chunks(BOUND_TRIPLES) {
         let mut terms = StoredTerms::default();
@@ -187,16 +192,33 @@ pub fn asserting_graphs<'a>(
             "SELECT DISTINCT ?i ?g WHERE {{ {} }}",
             branches.join(" UNION ")
         );
-        for row in r.rows(&q, terms.bindings())? {
-            if let [Some(Term::Literal(i)), Some(Term::NamedNode(g))] = row.as_slice()
+        r.each_row(&q, terms.bindings(), &mut kept, |kept, row| {
+            if let [Some(Term::Literal(i)), Some(Term::NamedNode(g))] = row
                 && let Some((key, ..)) = i.value().parse().ok().and_then(|i: usize| chunk.get(i))
             {
-                out.checked
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(g.as_str().to_string());
+                add_graph(&mut checked, kept, key, g)?;
             }
-        }
+            Ok(())
+        })?;
     }
-    Ok(out)
+    Ok(Asserted {
+        checked,
+        _kept: kept,
+    })
+}
+
+/// File graph `g` under the triple `key`, which the caller asked about.
+fn add_graph(
+    checked: &mut HashMap<String, BTreeSet<String>>,
+    kept: &mut Kept,
+    key: &str,
+    g: &NamedNode,
+) -> Result<(), Error> {
+    if let Some(graphs) = checked.get_mut(key)
+        && !graphs.contains(g.as_str())
+    {
+        kept.keep_text(g.as_str().len())?;
+        graphs.insert(g.as_str().to_string());
+    }
+    Ok(())
 }

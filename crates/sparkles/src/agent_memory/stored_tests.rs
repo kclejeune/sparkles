@@ -4,6 +4,7 @@
 use super::*;
 use serde_json::json;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 const PREFIXES: &str = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> PREFIX prov: <http://www.w3.org/ns/prov#> PREFIX spk: <urn:x-sparkles:> ";
 
@@ -267,4 +268,157 @@ fn retract_stale_deletes_the_stored_blank_node_and_no_other() {
     assert_eq!(rows(&ds, quoted), before);
     let invalidated = "SELECT ?r { GRAPH <urn:g> { ?r prov:wasInvalidatedBy ?a } }";
     assert_eq!(rows(&ds, invalidated), [["<urn:r1>"]]);
+}
+
+#[test]
+fn replace_counts_old_values_over_all_its_facts() {
+    // 101 facts read in two queries, each with fewer old values than the call may read
+    let mut data = String::new();
+    let mut facts = Vec::new();
+    for e in 0..101 {
+        for i in 0..100 {
+            let _ = writeln!(data, "<urn:e{e}> <urn:p> \"{i}\" .");
+        }
+        facts.push(
+            json!({"s": format!("urn:e{e}"), "p": "urn:p", "o": "\"new\"", "mode": "replace"}),
+        );
+    }
+    let (_dir, ds) = dataset(&format!("GRAPH <urn:g> {{ {data} }}"));
+    let e = ds
+        .agent_memory()
+        .assert_facts(&json!({"graph": "urn:g", "facts": facts}), &Control::none())
+        .unwrap_err();
+    assert_eq!(e.code(), "too-many-values", "{e}");
+    let left = "SELECT ?s ?o { GRAPH <urn:g> { ?s <urn:p> ?o } }";
+    assert_eq!(rows(&ds, left).len(), 10_100);
+}
+
+#[test]
+fn a_plan_with_more_reifiers_than_it_reads_writes_nothing() {
+    let mut data = String::from("<urn:e> <urn:p> \"old\" .\n");
+    for i in 0..10_001 {
+        let _ = writeln!(
+            data,
+            "<urn:r{i}> rdf:reifies <<( <urn:e> <urn:p> \"old\" )>> ."
+        );
+    }
+    let (_dir, ds) = dataset(&format!("GRAPH <urn:g> {{ {data} }}"));
+    for args in [
+        json!({"graph": "urn:g",
+            "facts": [{"s": "urn:e", "p": "urn:p", "o": "\"new\"", "mode": "replace"}]}),
+        json!({"graph": "urn:g",
+            "retract": [{"s": "urn:e", "p": "urn:p", "o": "\"old\"", "graph": "urn:g"}]}),
+    ] {
+        let e = ds
+            .agent_memory()
+            .assert_facts(&args, &Control::none())
+            .unwrap_err();
+        assert_eq!(e.code(), "too-many-reifiers", "{e}");
+    }
+    let left = "SELECT ?o { GRAPH <urn:g> { <urn:e> <urn:p> ?o } }";
+    assert_eq!(rows(&ds, left), [["\"old\""]]);
+    let gone = "SELECT ?r { GRAPH <urn:g> { ?r prov:wasInvalidatedBy ?a } }";
+    assert!(rows(&ds, gone).is_empty());
+}
+
+/// A reader of `ds` with `opts`.
+fn reader_with(ds: &Dataset, opts: crate::sparql::QueryOptions) -> reader::Reader {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    reader::Reader::from_snapshot(ds.store().snapshot(), opts, deadline, false)
+}
+
+#[test]
+fn what_an_operation_keeps_is_admitted_and_given_back() {
+    use crate::error::{BudgetKind, Error};
+    let (_dir, ds) = dataset("GRAPH <urn:g> { <urn:e> <urn:p> <urn:o> }");
+    let kind = |e: Error| match e {
+        Error::BudgetExceeded(b) => b.kind,
+        e => panic!("{e}"),
+    };
+    // the limit of the caller's queries covers the sum
+    let r = reader_with(
+        &ds,
+        crate::sparql::QueryOptions {
+            max_memory_bytes: Some(1000),
+            ..Default::default()
+        },
+    );
+    let mut kept = r.kept();
+    kept.keep(600).unwrap();
+    assert_eq!(kind(kept.keep(600).unwrap_err()), BudgetKind::Memory);
+    // a refusal accounts for nothing
+    kept.keep(400).unwrap();
+    // and so does the server's pool
+    let pool = crate::sparql::pool::QueryPool::new(64 << 20);
+    let r = reader_with(
+        &ds,
+        crate::sparql::QueryOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    );
+    let mut kept = r.kept();
+    kept.keep(1 << 20).unwrap();
+    assert!(pool.granted() >= 1 << 20);
+    assert_eq!(
+        kind(kept.keep(64 << 20).unwrap_err()),
+        BudgetKind::ServerMemory
+    );
+    drop(kept);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn asserting_graphs_accounts_for_every_graph_it_keeps() {
+    let mut data = String::new();
+    for g in 0..500 {
+        let _ = writeln!(data, "GRAPH <urn:g{g}> {{ <urn:e> <urn:p> <urn:o> }}");
+    }
+    let (_dir, ds) = dataset(&data);
+    let grant = Arc::new(crate::sparql::pool::QueryPool::new(256 << 20).empty_grant());
+    let r = reader_with(
+        &ds,
+        crate::sparql::QueryOptions {
+            grant: Some(grant.clone()),
+            ..Default::default()
+        },
+    );
+    let s: oxrdf::Term = reader::iri("urn:e").into();
+    let p = reader::iri("urn:p");
+    let o: oxrdf::Term = reader::iri("urn:o").into();
+    let asserted = stored::asserting_graphs(&r, [(&s, &p, &o)]).unwrap();
+    let key = stored::triple_key(&s, &p, &o);
+    assert_eq!(asserted.graphs(&key).unwrap().len(), 500);
+    let held = grant.used();
+    drop(asserted);
+    let given_back = held - grant.used();
+    assert!(given_back >= 500 * reader::Kept::ENTRY, "{given_back}");
+}
+
+#[test]
+fn a_read_stops_when_the_call_is_cancelled() {
+    use crate::error::Error;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, ds) = dataset("GRAPH <urn:g> { <urn:e> <urn:p> 1, 2, 3 }");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let r = reader_with(
+        &ds,
+        crate::sparql::QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        },
+    );
+    let mut kept = r.kept();
+    let mut seen = 0;
+    let q = "SELECT ?o { GRAPH <urn:g> { <urn:e> <urn:p> ?o } }";
+    let e = r
+        .each_row(q, Vec::new(), &mut kept, |_, _| {
+            seen += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e}");
+    assert_eq!(seen, 1);
+    assert!(matches!(kept.keep(1), Err(Error::Cancelled)));
 }
