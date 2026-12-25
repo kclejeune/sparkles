@@ -1,5 +1,7 @@
 //! `sparkles load`: bulk load RDF files and CSV/TSV tables into a database.
 
+mod progress;
+
 use super::csv as csv_cmd;
 use super::writes::{InputOptions, Staging};
 #[cfg(not(feature = "auth"))]
@@ -12,6 +14,8 @@ use sparkles::store::StoreOptions;
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
+
+pub use progress::in_place as draws_progress;
 
 #[derive(clap::Args)]
 pub struct LoadArgs {
@@ -77,6 +81,9 @@ pub struct LoadArgs {
     /// Allow plain http to a --server other than localhost
     #[arg(long)]
     pub insecure_http: bool,
+    /// Do not report the progress of a local load on stderr
+    #[arg(long, short)]
+    pub quiet: bool,
 }
 
 pub fn run(
@@ -107,6 +114,7 @@ pub fn run(
         server,
         dataset,
         insecure_http,
+        quiet,
     } = args;
     crate::cli::common::single_stdin(files.iter().chain(&csv.mapping).chain(&csv.template))?;
     if files.is_empty() && csv.mapping.is_none() {
@@ -304,9 +312,11 @@ pub fn run(
     };
     report_index_overrides(&store, vocab_codec, no_patterns);
     let t = Instant::now();
+    let reporter = (!quiet).then(progress::Reporter::stderr);
     let wopts = sparkles::guard::WriteOptions {
         message,
         dry_run: dry_run.then(Default::default),
+        load_progress: reporter.as_ref().map(progress::Reporter::observer),
         ..Default::default()
     };
     let result = if let Some(produce) = direct {
@@ -314,6 +324,9 @@ pub fn run(
     } else {
         store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts)
     };
+    if let Some(reporter) = &reporter {
+        reporter.close();
+    }
     if dry_run {
         return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
     }

@@ -598,3 +598,41 @@ async fn interrupt_between_patches_preserves_the_first_commit() {
         drop(input);
     }
 }
+
+#[test]
+fn load_reports_progress_on_stderr_unless_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.nt"), "<urn:s> <urn:p> <urn:o> .\n").unwrap();
+    std::fs::write(dir.path().join("bad.nt"), "<urn:s> <urn:p> .\n").unwrap();
+    let load = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["load", "--create"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        (out.status, String::from_utf8(out.stderr).unwrap())
+    };
+
+    let (status, err) = load(&["--loc", "a", "data.nt"]);
+    assert!(status.success(), "{err}");
+    assert!(err.contains("  0% parsing\n"), "{err}");
+    assert!(err.contains("100% done · 1 quads\n"), "{err}");
+    // stderr is a pipe here, so nothing is drawn in place
+    assert!(!err.contains('\r'), "{err}");
+
+    for quiet in ["--quiet", "-q"] {
+        let (status, err) = load(&[quiet, "--loc", quiet.trim_matches('-'), "data.nt"]);
+        assert!(status.success(), "{err}");
+        assert!(!err.contains('%'), "{err}");
+        // the result of the load is not progress
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("loaded 1 quads"), "{err}");
+    }
+
+    let (status, err) = load(&["--loc", "bad", "bad.nt"]);
+    assert!(!status.success());
+    assert!(!err.contains("100%"), "{err}");
+}

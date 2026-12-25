@@ -1031,6 +1031,11 @@ Reads include the delta immediately. Compaction builds the base statistics and
 characteristic sets. Local vector and spatial index creation can also compact the
 dataset when its base is empty.
 
+A local load shows its phase, the percentage done and the predicted remaining time on
+standard error, and `--quiet` turns this off. The
+[command reference](reference/cli.md#data-queries-and-updates) describes the output. A
+load over HTTP appears in the [task list](API.md#load-progress) with the same fields.
+
 Standard input streams through the local parser or into a single remote request.
 The local parser refuses `--parse-mode buffered` for stdin. A second pass for
 `--check`, a remote load combining files and stdin, or a compression format

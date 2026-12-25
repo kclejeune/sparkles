@@ -91,7 +91,7 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 
 | Command | Purpose | Key flags and defaults | Lock / ownership |
 |---|---|---|---|
-| `load` | Bulk load RDF, CSV or TSV (`--create` for new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`. | Write lock or HTTP upload. |
+| `load` | Bulk load RDF, CSV or TSV (`--create` for new local store). | `--loc PATH` or `--server URL --dataset NAME`, `--graph`, `--base`, `--key`, `--no-validate`, `--quiet`. | Write lock or HTTP upload. |
 | `query` | Run SELECT, ASK, CONSTRUCT or DESCRIBE. | `--loc`, `--data`, or `--server --dataset`; `--results text\|json\|csv\|tsv\|xml\|sparkles`, `--memory-mb`, `--at`, `--live`. | Local lock on `--loc` only. |
 | `update` | Execute SPARQL Update script or inline text. | `--loc` or `--server --dataset`, `--file`, `--dry-run`, `--message`. | Write lock or HTTP update. |
 | `patch` | Apply RDF Patch files, one commit per file. | `--loc` or `--server --dataset`. | Write lock or HTTP patch. |
@@ -104,6 +104,21 @@ See [serve options](../USAGE.md#serve-options) for `--max-snapshots`, `--max-bra
 | `source` | Browse, register and load checksum-pinned sources. | `--server URL`, `--dataset NAME`. | Remote HTTP. |
 | `csv` | Convert CSV/TSV (`convert`) or emit CSVW (`mapping`). | Input file(s), `--base`, `--key`, `--format nt\|nq\|ttl`. | Read-only; no lock. |
 | `map` | Run, validate, convert or draft R2RML/RML/YARRRML. | Mapping file; `--loc` or `--server --dataset` for stored mappings. | No lock for files; locks `--loc` if stored. |
+
+A local `load` reports its progress on standard error. On a terminal it redraws one line
+in place with a bar, the percentage, the phase, the number of quads and the predicted
+remaining time. The messages that the loader logs for each phase are then hidden unless
+`RUST_LOG` asks for them.
+
+```text
+[========>           ] 42% · indexing · 1.2M quads · eta 14s
+```
+
+When standard error is a file or a pipe, `load` prints a new line after two seconds or 5%
+of progress instead. The percentage and the prediction are left out while standard input
+is parsed, since its size is not known. `--quiet` (`-q`) turns the progress and the loader's
+messages off and keeps warnings, errors and the final summary line. A remote load prints
+no progress. Its server lists the load as a [task](../API.md#load-progress).
 
 ## Versioning, history, and backups
 

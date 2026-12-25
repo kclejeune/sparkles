@@ -214,7 +214,13 @@ fn run() -> Result<ExitCode> {
     // bulk loads merge a file per batch, and a server holds the files of every dataset
     sparkles::disk::raise_open_file_limit();
     // progress logging for long-running commands, quiet output for query tools
-    let default_filter = match cli.cmd {
+    let default_filter = match &cli.cmd {
+        // the bar of a load on a terminal replaces the messages of its phases
+        Cmd::Load(args)
+            if args.quiet || (args.server.is_none() && commands::load::draws_progress()) =>
+        {
+            "warn"
+        }
         Cmd::Serve(_) | Cmd::Load(_) | Cmd::Compact(_) => {
             "sparkles=info,sparkles_server=info,tower_http=warn"
         }
