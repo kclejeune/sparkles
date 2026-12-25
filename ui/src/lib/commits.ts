@@ -18,6 +18,7 @@ const KIND_LABELS: Record<CommitKind, string> = {
   patch: 'RDF Patch',
   merge: 'merge',
   graphrag: 'community reports',
+  view: 'view output',
   unknown: 'unknown',
 };
 

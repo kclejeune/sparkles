@@ -7,6 +7,8 @@ export type View = {
   commit?: number;
   rows?: number;
   stateBytes?: number;
+  /** the named graph that a `graph` view writes */
+  outputGraph?: string;
 };
 
 export async function listViews(root: string, signal: AbortSignal) {

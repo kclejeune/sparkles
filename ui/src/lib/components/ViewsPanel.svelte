@@ -60,6 +60,8 @@
       · {head - v.commit} commits behind{/if}
     {#if v.stateBytes != null}
       · {fmtBytes(v.stateBytes)}{/if}
+    {#if v.outputGraph}
+      · writes <code>{v.outputGraph}</code>{/if}
     {#if canEdit}<button
         class="btn sm danger"
         disabled={busy}

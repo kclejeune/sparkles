@@ -2572,6 +2572,7 @@ export type CommitKind =
   | 'patch'
   | 'merge'
   | 'graphrag'
+  | 'view'
   | 'unknown';
 
 /** One commit: the state after a write that changed data. */

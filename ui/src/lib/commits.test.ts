@@ -45,6 +45,7 @@ describe('commit formatting', () => {
   it('names commit kinds, passing unknown ones through', () => {
     expect(commitKindLabel('gsp-put')).toBe('Graph Store PUT');
     expect(commitKindLabel('update')).toBe('SPARQL update');
+    expect(commitKindLabel('view')).toBe('view output');
     expect(commitKindLabel('something-new')).toBe('something-new');
   });
 
