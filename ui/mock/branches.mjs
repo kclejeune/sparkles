@@ -23,6 +23,7 @@ const BRANCH_ROUTES = new Set([
   'history',
   'compaction',
   'compact',
+  'tiering',
   'stats',
   'schema',
   'reason',

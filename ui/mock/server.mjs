@@ -2874,7 +2874,7 @@ const server = http.createServer(async (req, res) => {
       })
     )
       return;
-    // replication and the compaction status (mock/replication.mjs)
+    // replication, the compaction status and the segment tier (mock/replication.mjs)
     if (await handleReplication(req, res, url, seg, { datasets, send, fail, readBody })) return;
     // branches and merges (mock/branches.mjs)
     if (

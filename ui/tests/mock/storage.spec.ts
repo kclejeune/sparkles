@@ -90,7 +90,38 @@ const COMPACTION = {
   failures: 2,
 };
 
-type Source = 'stats' | 'history' | 'branches' | 'compaction';
+const TIERING = {
+  dataset: 'uni',
+  configured: true,
+  state: 'deferred',
+  deferred: 'compaction',
+  generation: 'gen-0002',
+  tieredRanges: 3,
+  tieredBytes: 6 * 1024 * 1024,
+  pendingRanges: 2,
+  pendingBytes: 1024 * 1024,
+  failures: 0,
+  last: {
+    startedAt: '2026-10-01T10:00:00.000Z',
+    finishedAt: '2026-10-01T10:00:02.000Z',
+    seconds: 2,
+    outcome: 'done',
+    ranges: 3,
+    bytes: 6 * 1024 * 1024,
+  },
+  cache: {
+    backend: '5b0e6a5c-2f0f-4c37-9d3a-3c8a4c7f7d10',
+    capacityBytes: 64 * 1024 * 1024,
+    usedBytes: 2 * 1024 * 1024,
+    reservedBytes: 0,
+    files: 1,
+    fills: 4,
+    cancelled: 0,
+    failed: 0,
+  },
+};
+
+type Source = 'stats' | 'history' | 'branches' | 'compaction' | 'tiering';
 type Reply = (route: Route) => Promise<void>;
 const ok =
   (body: unknown): Reply =>
@@ -103,8 +134,15 @@ async function serve(page: Page) {
     history: ok(HISTORY),
     branches: ok(BRANCHES),
     compaction: ok(COMPACTION),
+    tiering: ok(TIERING),
   };
-  const asked: Record<Source, number> = { stats: 0, history: 0, branches: 0, compaction: 0 };
+  const asked: Record<Source, number> = {
+    stats: 0,
+    history: 0,
+    branches: 0,
+    compaction: 0,
+    tiering: 0,
+  };
   for (const source of Object.keys(replies) as Source[])
     await page.route(`**/$/${source}/uni`, (route) => {
       asked[source]++;
@@ -142,10 +180,41 @@ test('shows the sizes, the compaction, the generations and the branches', async 
   await expect(rows.nth(3)).toContainText('Unknown');
 });
 
-test('says that the API reports no tiering', async ({ page }) => {
+test('shows what is in the segment tier and what waits', async ({ page }) => {
   await serve(page);
   await open(page);
-  await expect(page.getByTestId('tiering')).toContainText('Tiering not reported');
+  const tier = panel(page, 'Segment tier');
+  await expect(tier.getByTestId('tiering-state')).toHaveText('waiting');
+  await expect(tier).toContainText('Waiting for a compaction.');
+  await expect(tier).toContainText('Last transfer moved 3 ranges (6.0 MiB) in 2.00 s.');
+  await expect(figure(page, 'In the bucket')).toContainText('6.0 MiB');
+  await expect(figure(page, 'Still to move')).toContainText('1.0 MiB');
+  await expect(tier).toContainText('holds 2.0 MiB of its 64 MiB for all datasets');
+});
+
+test('a server without a segment tier, or without its route, says so', async ({ page }) => {
+  const s = await serve(page);
+  s.replies.tiering = ok({
+    dataset: 'uni',
+    configured: false,
+    state: 'off',
+    tieredRanges: 0,
+    tieredBytes: 0,
+    pendingRanges: 0,
+    pendingBytes: 0,
+    failures: 0,
+  });
+  await open(page);
+  const tier = panel(page, 'Segment tier');
+  await expect(tier.getByTestId('tiering-state')).toHaveText('off');
+  await expect(tier).toContainText('This server keeps every index file on local disk.');
+  await expect(tier.locator('.figures')).toHaveCount(0);
+
+  s.replies.tiering = (route) =>
+    route.fulfill({ status: 404, json: { error: 'no such dataset: /$' } });
+  await page.reload();
+  await expect(tier.locator('[data-phase]')).toHaveAttribute('data-phase', 'unsupported');
+  await expect(panel(page, 'Compaction').getByTestId('compaction-state')).toBeVisible();
 });
 
 test('cuts a long branch list with a count and a way to the rest', async ({ page }) => {

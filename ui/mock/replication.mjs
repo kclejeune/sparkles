@@ -110,13 +110,30 @@ function compactionStatus(ds) {
   };
 }
 
+/** A server without a segment tier. */
+const tieringStatus = (ds) => ({
+  dataset: ds.name,
+  configured: false,
+  state: 'off',
+  tieredRanges: 0,
+  tieredBytes: 0,
+  pendingRanges: 0,
+  pendingBytes: 0,
+  failures: 0,
+});
+
+const STATUS = {
+  replication: status,
+  compaction: compactionStatus,
+  tiering: tieringStatus,
+};
+
 /** Answers the routes above; false for any other. */
 export async function handleReplication(req, res, url, seg, { datasets, send, fail, readBody }) {
-  if (seg[0] !== '$' || (seg[1] !== 'replication' && seg[1] !== 'compaction')) return false;
+  if (seg[0] !== '$' || !Object.hasOwn(STATUS, seg[1] ?? '')) return false;
   const ds = datasets.get(seg[2] ?? '');
   if (!ds) return (fail(res, 404, `no such dataset: /${seg[2] ?? ''}`), true);
-  if (seg.length === 3 && req.method === 'GET')
-    return (send(res, 200, seg[1] === 'replication' ? status(ds) : compactionStatus(ds)), true);
+  if (seg.length === 3 && req.method === 'GET') return (send(res, 200, STATUS[seg[1]](ds)), true);
   if (seg[1] !== 'replication' || seg.length !== 4 || req.method !== 'POST') return false;
 
   const s = stateOf(ds);

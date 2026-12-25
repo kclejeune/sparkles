@@ -250,6 +250,47 @@ export type CompactionStatus = {
   failures: number;
 };
 
+/** `GET /$/tiering/{ds}`: what the server has moved of a dataset's index to its bucket. */
+export type TieringStatus = {
+  dataset: string;
+  /** False on a server without `--segment-tier-config`. */
+  configured: boolean;
+  state: 'off' | 'blocked' | 'idle' | 'pending' | 'deferred' | 'running';
+  /** Why nothing can move (`memory`, `format`, `linked`, `runs`, …). */
+  blocker?: string;
+  /** Why a transfer waits (`backoff`, `compaction`, `slots`, …). */
+  deferred?: string;
+  deferredDetail?: string;
+  task?: string;
+  generation?: string;
+  tieredRanges: number;
+  tieredBytes: number;
+  /** Local ranges that can move. */
+  pendingRanges: number;
+  pendingBytes: number;
+  failures: number;
+  last?: {
+    startedAt: string;
+    finishedAt: string;
+    seconds: number;
+    outcome: 'done' | 'superseded' | 'cancelled' | 'failed';
+    ranges: number;
+    bytes: number;
+    error?: string;
+  };
+  /** The cache that all datasets share, for a server admin only. */
+  cache?: {
+    backend: string;
+    capacityBytes: number;
+    usedBytes: number;
+    reservedBytes: number;
+    files: number;
+    fills: number;
+    cancelled: number;
+    failed: number;
+  };
+};
+
 /** `GET /$/metrics?format=json`: the metrics registry as JSON. */
 export type MetricsSnapshot = {
   formatVersion: 1;
@@ -963,6 +1004,10 @@ export const compact = (ds: string) => json<Task>(`/$/compact/${enc(ds)}`, { met
 /** `GET /$/compaction/{ds}`. */
 export const compactionStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
   json<CompactionStatus>(`/$/compaction/${enc(ds)}`, { signal, retry, cache: 'no-store' });
+
+/** `GET /$/tiering/{ds}`. */
+export const tieringStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<TieringStatus>(`/$/tiering/${enc(ds)}`, { signal, retry, cache: 'no-store' });
 
 /** Replace the dataset's own compaction settings (`PUT /$/compaction/{ds}`). */
 export const setCompaction = (ds: string, own: Partial<CompactionPolicy>) =>

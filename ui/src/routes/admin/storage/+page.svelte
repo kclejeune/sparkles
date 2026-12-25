@@ -1,6 +1,6 @@
 <script lang="ts">
-  // One dataset's files: what they take on disk, automatic compaction, the index generations
-  // and the bytes of each branch. Four reads fill the page, and each keeps its own state, so
+  // One dataset's files: what they take on disk, automatic compaction, the segment tier, the
+  // index generations and the bytes of each branch. Five reads fill the page, and each keeps its own state, so
   // one that fails or is refused does not blank or fake the others.
   import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
@@ -23,6 +23,7 @@
   import { poll, type PollRetry } from '$lib/poll';
   import { DatasetRead } from '$lib/read-state.svelte';
   import { Generation } from '$lib/supersede';
+  import { lastTransfer, tieringSummary } from '$lib/tiering';
   import ConfirmDangerModal from '$components/ConfirmDangerModal.svelte';
   import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
@@ -56,7 +57,8 @@
     api.compactionStatus,
     2 * COMPACTION_MAX_MS,
   );
-  const reads = [stats, history, branches, compaction];
+  const tiering = new DatasetRead<api.TieringStatus>(api.tieringStatus, 2 * COMPACTION_MAX_MS);
+  const reads = [stats, history, branches, compaction, tiering];
 
   let now = $state(Date.now());
   const of = <T>(r: DatasetRead<T>) => (r.ds === ds ? r.data : null);
@@ -65,6 +67,7 @@
   const h = $derived(of(history));
   const b = $derived(of(branches));
   const c = $derived(of(compaction));
+  const t = $derived(of(tiering));
 
   const loadSizes = (name: string, retry?: PollRetry) =>
     Promise.all([stats.load(name, retry), history.load(name, retry), branches.load(name, retry)]);
@@ -75,6 +78,15 @@
     if (!next) return false;
     if (before !== undefined && next.measures.generation !== before) void loadSizes(name);
     return next.state === 'running' || next.state === 'due' || next.state === 'deferred';
+  }
+
+  async function loadTiering(name: string, retry?: PollRetry): Promise<boolean> {
+    const before = tiering.ds === name ? tiering.data?.tieredRanges : undefined;
+    const next = await tiering.load(name, retry);
+    if (!next) return false;
+    // a moved range leaves the disk
+    if (before !== undefined && next.tieredRanges !== before) void loadSizes(name);
+    return next.state === 'running' || next.state === 'pending' || next.state === 'deferred';
   }
 
   onMount(() => {
@@ -103,6 +115,11 @@
         idle: COMPACTION_IDLE_MS,
         maxIdle: COMPACTION_MAX_MS,
       }),
+      poll((retry) => loadTiering(name, retry), {
+        interval: COMPACTION_POLL_MS,
+        idle: COMPACTION_IDLE_MS,
+        maxIdle: COMPACTION_MAX_MS,
+      }),
       poll((retry) => loadSizes(name, retry).then(() => false), {
         interval: SIZES_POLL_MS,
         maxIdle: SIZES_MAX_MS,
@@ -119,6 +136,7 @@
     if (!ds) return;
     void loadSizes(ds);
     void compaction.load(ds);
+    void tiering.load(ds);
   }
 
   // --- compacting now -------------------------------------------------------------------
@@ -160,6 +178,8 @@
   const quota = $derived(s ? quotaUse(s) : null);
   const summary = $derived(c ? compactionSummary(c) : null);
   const last = $derived(c ? lastCompaction(c) : null);
+  const tierSummary = $derived(t ? tieringSummary(t) : null);
+  const transfer = $derived(t ? lastTransfer(t) : null);
   let allBranches = $state(false);
   let allGenerations = $state(false);
   const branchRows = $derived(capped(branchesBySize(b?.branches ?? []), allBranches));
@@ -275,12 +295,6 @@
             </p>
           {/if}
         {/if}
-        <p data-testid="tiering">
-          <span class="badge">Tiering not reported</span>
-          <span class="muted"
-            >The server’s API gives no status of tiered or cold segments, so none is shown here.</span
-          >
-        </p>
       </div>
     </section>
 
@@ -325,6 +339,57 @@
               <dd>{fmtInt(c.automaticRuns)}</dd>
             </div>
           </dl>
+        {/if}
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="tiering-title">
+      <div class="panel-head">
+        <h2 id="tiering-title">Segment tier</h2>
+        {#if tierSummary}<span class="badge" data-testid="tiering-state">{tierSummary.label}</span
+          >{/if}
+      </div>
+      <div class="panel-body body">
+        <ReadNotice
+          phase={phaseOf(tiering)}
+          what="the segment tier"
+          error={tiering.error}
+          at={tiering.at}
+          busy={tiering.loading}
+          unsupported="This server does not report a segment tier."
+          onretry={() => ds && loadTiering(ds)}
+        />
+        {#if t && tierSummary}
+          <p>
+            {tierSummary.detail[0]?.toUpperCase()}{tierSummary.detail.slice(1)}.
+            {#if transfer}{transfer[0].toUpperCase() + transfer.slice(1)}.{/if}
+          </p>
+          {#if t.failures}
+            <p class="bad">{fmtCount(t.failures, 'transfer')} in a row failed.</p>
+          {/if}
+          {#if t.configured && t.state !== 'blocked'}
+            <dl class="figures">
+              <div>
+                <dt>In the bucket</dt>
+                <dd>{fmtBytes(t.tieredBytes)}</dd>
+              </div>
+              <div>
+                <dt>Still to move</dt>
+                <dd>{fmtBytes(t.pendingBytes)}</dd>
+              </div>
+            </dl>
+          {/if}
+          {#if t.cache}
+            <p class="faint">
+              The cache of this server holds {fmtBytes(t.cache.usedBytes)} of its {fmtBytes(
+                t.cache.capacityBytes,
+              )} for all datasets, after {fmtCount(
+                t.cache.fills,
+                'download',
+              )}{#if t.cache.failed}{' '}and
+                {fmtCount(t.cache.failed, 'failed one')}{/if}.
+            </p>
+          {/if}
         {/if}
       </div>
     </section>
