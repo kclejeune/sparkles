@@ -79,7 +79,11 @@ fn linked_labels_keep_stored_nodes_on_every_path() {
                 store.load(&sources).unwrap();
             }
             let case = format!("bulk {bulk}, replace {replace}");
-            assert_eq!(objects(&store, "urn:link"), [node.clone()], "{case}");
+            assert_eq!(
+                objects(&store, "urn:link"),
+                std::slice::from_ref(&node),
+                "{case}"
+            );
             let stored = BlankNode::new(&label).unwrap();
             let nested = Term::Triple(Box::new(Triple::new(
                 stored.clone(),
@@ -96,7 +100,7 @@ fn linked_labels_keep_stored_nodes_on_every_path() {
             assert!(!list.contains(&format!("{node}]")), "{case}: {list}");
             // neither a client's label nor another file's fresh one is the same node
             let client = objects(&store, "urn:client");
-            assert_ne!(client, [node.clone()], "{case}");
+            assert_ne!(client, std::slice::from_ref(&node), "{case}");
             assert_ne!(
                 objects(&store, "urn:back"),
                 objects(&store, "urn:own"),
