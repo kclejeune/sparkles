@@ -46,6 +46,8 @@ const QUERY_PARAMS: &[&str] = &[
 const GSP_WRITE_PARAMS: &[&str] = &[
     "graph", "default", "timeout", "dryRun", "receipt", "validate",
 ];
+/// The body of the operations that take a JSON document.
+const JSON_BODY: &[&str] = &["application/json"];
 const WRITE_HEADERS: &[&str] = &["Sparkles-Commit-Message"];
 const GSP_WRITE_HEADERS: &[&str] = &["Sparkles-Commit-Message", "If-Match", "If-None-Match"];
 
@@ -198,6 +200,17 @@ op!(
     WRITE_HEADERS,
     &["multipart/form-data"]
 );
+
+/// The shapes graphs of a SHACL validation, which can also be in the compact syntax.
+const SHACL_BODIES: &[&str] = &[
+    "application/n-triples",
+    "application/n-quads",
+    "text/turtle",
+    "application/trig",
+    "application/rdf+xml",
+    "application/ld+json",
+    "text/shaclc",
+];
 
 /// The RDF syntaxes the client writes Graph Store bodies in.
 pub const RDF_BODIES: &[&str] = &[
@@ -355,7 +368,7 @@ op!(
     "deleteBranch",
     DELETE,
     "/$/branches/{ds}/{name}",
-    &["force", "reparent"]
+    &["force", "reparent", "releaseHolds"]
 );
 op!(GET_BRANCH, "getBranch", GET, "/$/branches/{ds}/{name}");
 op!(
@@ -374,6 +387,366 @@ op!(
         "fromBranch",
         "toBranch"
     ]
+);
+
+// change feeds, clones, branches and merges
+op!(
+    CHANGES,
+    "changes",
+    GET,
+    "/{ds}/changes",
+    &["after", "limit", "wait"]
+);
+op!(
+    CLONE_DATASET,
+    "cloneDataset",
+    POST,
+    "/$/datasets/{ds}/clone",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    UPDATE_BRANCH,
+    "updateBranch",
+    PATCH,
+    "/$/branches/{ds}/{name}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    UPDATE_BRANCH_SETTINGS,
+    "updateBranchSettings",
+    PATCH,
+    "/$/branches/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    PREVIEW_MERGE,
+    "previewMerge",
+    GET,
+    "/$/merge/{ds}",
+    &[
+        "source",
+        "target",
+        "conflicts",
+        "onConflict",
+        "squash",
+        "exempt",
+        "limit",
+        "entailments"
+    ]
+);
+op!(
+    MERGE,
+    "merge",
+    POST,
+    "/$/merge/{ds}",
+    &[],
+    &["Prefer"],
+    JSON_BODY
+);
+op!(
+    PREVIEW_CHERRY_PICK,
+    "previewCherryPick",
+    GET,
+    "/$/cherry-pick/{ds}",
+    &[
+        "source",
+        "commit",
+        "branch",
+        "conflicts",
+        "onConflict",
+        "limit"
+    ]
+);
+op!(
+    CHERRY_PICK,
+    "cherryPick",
+    POST,
+    "/$/cherry-pick/{ds}",
+    &["source", "commit", "branch"],
+    &["Prefer"],
+    JSON_BODY
+);
+op!(
+    PREVIEW_REVERT,
+    "previewRevert",
+    GET,
+    "/$/revert/{ds}",
+    &["branch", "commit", "conflicts", "onConflict", "limit"]
+);
+op!(
+    REVERT,
+    "revert",
+    POST,
+    "/$/revert/{ds}",
+    &["branch", "commit"],
+    &["Prefer"],
+    JSON_BODY
+);
+
+// text, entity and vector search
+op!(
+    TEXT_SEARCH,
+    "textSearch",
+    GET,
+    "/{ds}/text",
+    &["q", "predicate", "lang", "graph", "limit", "highlight"]
+);
+op!(
+    PUT_TEXT,
+    "setTextIndex",
+    PUT,
+    "/$/text/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(DELETE_TEXT, "deleteTextIndex", DELETE, "/$/text/{ds}");
+op!(
+    REBUILD_TEXT,
+    "rebuildTextIndex",
+    POST,
+    "/$/text/{ds}/rebuild"
+);
+op!(LIST_VECTORS, "getVectorIndexes", GET, "/$/vector/{ds}");
+op!(
+    PUT_VECTOR,
+    "putVectorIndex",
+    PUT,
+    "/$/vector/{ds}/{name}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    DELETE_VECTOR,
+    "deleteVectorIndex",
+    DELETE,
+    "/$/vector/{ds}/{name}"
+);
+op!(
+    REBUILD_VECTOR,
+    "rebuildVectorIndex",
+    POST,
+    "/$/vector/{ds}/{name}/rebuild"
+);
+op!(
+    LINK_ENTITIES,
+    "linkEntities",
+    POST,
+    "/{ds}/memory/link",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    RECALL,
+    "recallFacts",
+    POST,
+    "/{ds}/recall",
+    &[],
+    &[],
+    JSON_BODY
+);
+
+// reasoning
+op!(GET_REASONING, "getReasoning", GET, "/$/reason/{ds}");
+op!(
+    REASON,
+    "reason",
+    POST,
+    "/$/reason/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(CLEAR_REASONING, "clearReasoning", DELETE, "/$/reason/{ds}");
+op!(
+    SET_AUTO_REASONING,
+    "setAutoReasoning",
+    PUT,
+    "/$/reason/{ds}/auto",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    CLEAR_AUTO_REASONING,
+    "clearAutoReasoning",
+    DELETE,
+    "/$/reason/{ds}/auto"
+);
+op!(
+    GET_QUERY_REASONING,
+    "getQueryReasoning",
+    GET,
+    "/$/reason/{ds}/query"
+);
+op!(
+    SET_QUERY_REASONING,
+    "setQueryReasoning",
+    PUT,
+    "/$/reason/{ds}/query",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    CLEAR_QUERY_REASONING,
+    "clearQueryReasoning",
+    DELETE,
+    "/$/reason/{ds}/query"
+);
+op!(
+    EXPLAIN_INFERENCE,
+    "explainInference",
+    POST,
+    "/$/reason/{ds}/explain",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(GET_RDFS, "getRdfs", GET, "/$/rdfs/{ds}");
+op!(
+    SET_RDFS,
+    "setRdfs",
+    PUT,
+    "/$/rdfs/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(DELETE_RDFS, "deleteRdfs", DELETE, "/$/rdfs/{ds}");
+
+// validation
+op!(
+    SHACL,
+    "shacl",
+    POST,
+    "/{ds}/shacl",
+    &[
+        "graph",
+        "target",
+        "shapes",
+        "reasoning",
+        "timeout",
+        "at",
+        "format"
+    ],
+    &[],
+    SHACL_BODIES
+);
+op!(
+    SHEX,
+    "shex",
+    POST,
+    "/{ds}/shex",
+    &[
+        "map",
+        "schema",
+        "graph",
+        "reasoning",
+        "timeout",
+        "at",
+        "format"
+    ],
+    &[],
+    JSON_BODY
+);
+op!(
+    GET_VALIDATION,
+    "getWriteValidation",
+    GET,
+    "/$/validation/{ds}"
+);
+op!(
+    SET_VALIDATION,
+    "setWriteValidation",
+    PUT,
+    "/$/validation/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    DELETE_VALIDATION,
+    "deleteWriteValidation",
+    DELETE,
+    "/$/validation/{ds}"
+);
+
+// dataset settings
+op!(
+    DATASET_SETTINGS,
+    "getDatasetSettings",
+    GET,
+    "/$/settings/{ds}"
+);
+op!(
+    GET_SETTINGS,
+    "getSettings",
+    GET,
+    "/$/settings/{ds}/{kind}",
+    &["branch"]
+);
+op!(
+    PUT_SETTINGS,
+    "putSettings",
+    PUT,
+    "/$/settings/{ds}/{kind}",
+    &["branch"],
+    &["If-Match"],
+    JSON_BODY
+);
+op!(
+    PATCH_SETTINGS,
+    "patchSettings",
+    PATCH,
+    "/$/settings/{ds}/{kind}",
+    &["branch"],
+    &["If-Match"],
+    JSON_BODY
+);
+op!(
+    RESET_SETTINGS,
+    "resetSettings",
+    DELETE,
+    "/$/settings/{ds}/{kind}",
+    &["branch", "field"],
+    &["If-Match"],
+    &[]
+);
+op!(GET_QUOTA, "getQuota", GET, "/$/quota/{ds}");
+op!(
+    SET_QUOTA,
+    "setQuota",
+    PUT,
+    "/$/quota/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(DELETE_QUOTA, "deleteQuota", DELETE, "/$/quota/{ds}");
+op!(GET_COMPACTION, "getCompaction", GET, "/$/compaction/{ds}");
+op!(
+    SET_COMPACTION,
+    "setCompaction",
+    PUT,
+    "/$/compaction/{ds}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    DELETE_COMPACTION,
+    "deleteCompaction",
+    DELETE,
+    "/$/compaction/{ds}"
 );
 
 // the server
@@ -431,6 +804,54 @@ pub const ALL: &[&Op] = &[
     &DELETE_BRANCH,
     &GET_BRANCH,
     &DIFF,
+    &CHANGES,
+    &CLONE_DATASET,
+    &UPDATE_BRANCH,
+    &UPDATE_BRANCH_SETTINGS,
+    &PREVIEW_MERGE,
+    &MERGE,
+    &PREVIEW_CHERRY_PICK,
+    &CHERRY_PICK,
+    &PREVIEW_REVERT,
+    &REVERT,
+    &TEXT_SEARCH,
+    &PUT_TEXT,
+    &DELETE_TEXT,
+    &REBUILD_TEXT,
+    &LIST_VECTORS,
+    &PUT_VECTOR,
+    &DELETE_VECTOR,
+    &REBUILD_VECTOR,
+    &LINK_ENTITIES,
+    &RECALL,
+    &GET_REASONING,
+    &REASON,
+    &CLEAR_REASONING,
+    &SET_AUTO_REASONING,
+    &CLEAR_AUTO_REASONING,
+    &GET_QUERY_REASONING,
+    &SET_QUERY_REASONING,
+    &CLEAR_QUERY_REASONING,
+    &EXPLAIN_INFERENCE,
+    &GET_RDFS,
+    &SET_RDFS,
+    &DELETE_RDFS,
+    &SHACL,
+    &SHEX,
+    &GET_VALIDATION,
+    &SET_VALIDATION,
+    &DELETE_VALIDATION,
+    &DATASET_SETTINGS,
+    &GET_SETTINGS,
+    &PUT_SETTINGS,
+    &PATCH_SETTINGS,
+    &RESET_SETTINGS,
+    &GET_QUOTA,
+    &SET_QUOTA,
+    &DELETE_QUOTA,
+    &GET_COMPACTION,
+    &SET_COMPACTION,
+    &DELETE_COMPACTION,
 ];
 
 /// Characters escaped in a path segment: everything but RFC 3986's unreserved ones.
@@ -789,6 +1210,50 @@ mod tests {
             (&GET_BRANCH, "Branch"),
             (&CREATE_BRANCH, "Branch"),
             (&DIFF, "Diff"),
+            (&CHANGES, "ChangeFeed"),
+            (&CLONE_DATASET, "Task"),
+            (&UPDATE_BRANCH, "Branch"),
+            (&UPDATE_BRANCH_SETTINGS, "BranchSettings"),
+            (&PREVIEW_MERGE, "MergeResult"),
+            (&MERGE, "MergeResult"),
+            (&PREVIEW_CHERRY_PICK, "MergeResult"),
+            (&CHERRY_PICK, "MergeResult"),
+            (&PREVIEW_REVERT, "MergeResult"),
+            (&REVERT, "MergeResult"),
+            (&TEXT_SEARCH, "TextHits"),
+            (&TEXT_STATUS, "TextStatus"),
+            (&PUT_TEXT, "Task"),
+            (&REBUILD_TEXT, "Task"),
+            (&LIST_VECTORS, "VectorStatus"),
+            (&VECTOR_STATUS, "VectorIndexStatus"),
+            (&PUT_VECTOR, "VectorIndexCreated"),
+            (&REBUILD_VECTOR, "Task"),
+            (&LINK_ENTITIES, "LinkEntitiesResult"),
+            (&RECALL, "RecallResult"),
+            (&GET_REASONING, "ReasoningStatus"),
+            (&REASON, "Task"),
+            (&SET_AUTO_REASONING, "ReasoningStatus"),
+            (&CLEAR_AUTO_REASONING, "ReasoningStatus"),
+            (&GET_QUERY_REASONING, "QueryReasoningSetting"),
+            (&SET_QUERY_REASONING, "QueryReasoningSetting"),
+            (&CLEAR_QUERY_REASONING, "QueryReasoningSetting"),
+            (&EXPLAIN_INFERENCE, "Explanation"),
+            (&GET_RDFS, "RdfsStatus"),
+            (&SET_RDFS, "RdfsStatus"),
+            (&DELETE_RDFS, "RdfsStatus"),
+            (&GET_VALIDATION, "ValidationStatus"),
+            (&SET_VALIDATION, "ValidationStatus"),
+            (&DATASET_SETTINGS, "DatasetSettings"),
+            (&GET_SETTINGS, "SettingsKind"),
+            (&PUT_SETTINGS, "SettingsKind"),
+            (&PATCH_SETTINGS, "SettingsKind"),
+            (&RESET_SETTINGS, "SettingsKind"),
+            (&GET_QUOTA, "DatasetQuota"),
+            (&SET_QUOTA, "DatasetQuota"),
+            (&DELETE_QUOTA, "DatasetQuota"),
+            (&GET_COMPACTION, "CompactionStatus"),
+            (&SET_COMPACTION, "CompactionStatus"),
+            (&DELETE_COMPACTION, "CompactionStatus"),
         ] {
             assert_eq!(response_schema(&doc, op), schema, "{}", op.id);
         }
@@ -823,6 +1288,54 @@ mod tests {
             );
         }
         for op in [&DELETE_SNAPSHOT, &DELETE_BRANCH] {
+            let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
+            assert!(operation["responses"]["204"].is_object(), "{}", op.id);
+        }
+    }
+
+    #[test]
+    fn typed_requests_send_the_described_bodies() {
+        let doc = openapi();
+        for (op, schema) in [
+            (&CLONE_DATASET, "CloneRequest"),
+            (&UPDATE_BRANCH, "BranchPatch"),
+            (&UPDATE_BRANCH_SETTINGS, "BranchSettings"),
+            (&MERGE, "MergeRequest"),
+            (&CHERRY_PICK, "PickRequest"),
+            (&REVERT, "PickRequest"),
+            (&PUT_TEXT, "TextConfig"),
+            (&PUT_VECTOR, "VectorIndexConfig"),
+            (&LINK_ENTITIES, "LinkEntitiesRequest"),
+            (&RECALL, "RecallRequest"),
+            (&REASON, "ReasonRequest"),
+            (&SET_AUTO_REASONING, "AutoReasonRequest"),
+            (&SET_QUERY_REASONING, "QueryReasoningSetting"),
+            (&EXPLAIN_INFERENCE, "InferenceExplainRequest"),
+            (&SET_RDFS, "RdfsRequest"),
+            (&SET_VALIDATION, "ValidationConfigRequest"),
+            (&SET_QUOTA, "QuotaRequest"),
+            (&SET_COMPACTION, "CompactionPolicy"),
+        ] {
+            let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
+            let body = resolve(&doc, &operation["requestBody"]);
+            assert_eq!(
+                body["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{schema}"),
+                "{}",
+                op.id
+            );
+        }
+        for op in [&MERGE, &CHERRY_PICK, &REVERT] {
+            let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
+            let accepted = resolve(&doc, &operation["responses"]["202"]);
+            assert_eq!(
+                accepted["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/Task",
+                "{}",
+                op.id
+            );
+        }
+        for op in [&DELETE_TEXT, &DELETE_VECTOR, &DELETE_VALIDATION] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             assert!(operation["responses"]["204"].is_object(), "{}", op.id);
         }

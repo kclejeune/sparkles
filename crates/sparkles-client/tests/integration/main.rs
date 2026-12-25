@@ -6,4 +6,5 @@ mod retries;
 mod truncated;
 mod typed_admin;
 mod typed_history;
+mod typed_operations;
 mod writes;

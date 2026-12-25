@@ -15,14 +15,23 @@
 //! ```
 
 use crate::admin_types::{
-    BackupFiles, BackupList, Branch, BranchCreate, BranchList, DatasetStats, Diff, FusekiStats,
-    NamedSnapshot, SchemaSummary, SnapshotList, SnapshotRequest, StoredQuery, StoredQueryList,
+    AutoReasonRequest, BackupFiles, BackupList, Branch, BranchCreate, BranchList, BranchPatch,
+    BranchSettings, ChangeFeed, CloneRequest, CompactionPolicy, CompactionStatus, DatasetQuota,
+    DatasetSettings, DatasetStats, Diff, Explanation, FusekiStats, InferenceExplainRequest,
+    LinkEntitiesRequest, LinkEntitiesResult, MergeRequest, MergeResult, NamedSnapshot, PickRequest,
+    QueryReasoningSetting, QuotaRequest, RdfsRequest, RdfsStatus, ReasonRequest, ReasoningStatus,
+    RecallRequest, RecallResult, SchemaSummary, SettingsKind, ShexReport, SnapshotList,
+    SnapshotRequest, StoredQuery, StoredQueryList, TextConfig, TextHits, TextStatus,
+    ValidationConfigRequest, ValidationStatus, VectorIndexConfig, VectorIndexCreated,
+    VectorIndexStatus, VectorStatus,
 };
 use crate::error::{Error, Result};
 use crate::{
-    At, BranchDeleteOptions, CommitList, CommitsOptions, DatasetInfo, DatasetType, DiffOptions,
-    Graph, HistoryOptions, QueryOptions, QuerySolution, RdfBody, ReadOptions, Receipt,
-    ResponseMeta, ServerInfo, Task, UpdateOptions, UploadOptions, UploadPart, Whoami, WriteOptions,
+    AdminOptions, At, BranchDeleteOptions, ChangesOptions, CommitList, CommitsOptions, DatasetInfo,
+    DatasetType, DiffOptions, Graph, HistoryOptions, MergePreviewOptions, PickPreviewOptions,
+    QueryOptions, QuerySolution, RdfBody, ReadOptions, Receipt, ResponseMeta, ServerInfo,
+    SettingsOptions, ShaclReport, ShexRequest, Task, TextSearchOptions, UpdateOptions,
+    UploadOptions, UploadPart, ValidationOptions, Whoami, WriteOptions,
 };
 use oxrdf::{Quad, Triple, Variable};
 use serde_json::Value;
@@ -742,4 +751,76 @@ impl Dataset {
     ) -> Result<crate::Observation<crate::IndexStatus>> {
         self.wait(self.ds().wait_for_index(index, opts, progress))
     }
+}
+
+/// Defines blocking forms that wait for the async methods of the same name.
+macro_rules! mirror {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ok:ty;)*) => {
+        impl Dataset {
+            $(
+                #[doc = concat!("Waits for [`crate::Dataset::", stringify!($name), "`].")]
+                pub fn $name(&self, $($arg: $ty),*) -> Result<$ok> {
+                    self.wait(self.ds().$name($($arg),*))
+                }
+            )*
+        }
+    };
+}
+
+mirror! {
+    fn changes(options: &ChangesOptions) -> ChangeFeed;
+    fn clone_dataset(body: &CloneRequest, options: &AdminOptions) -> Task;
+    fn update_branch(name: &str, body: &BranchPatch, options: &AdminOptions) -> Branch;
+    fn update_branch_settings(body: &BranchSettings, options: &AdminOptions) -> BranchSettings;
+    fn preview_merge(source: &str, options: &MergePreviewOptions) -> MergeResult;
+    fn merge(body: &MergeRequest, options: &AdminOptions) -> MergeResult;
+    fn merge_async(body: &MergeRequest, options: &AdminOptions) -> Task;
+    fn preview_cherry_pick(source: &str, commit: &str, branch: Option<&str>, options: &PickPreviewOptions) -> MergeResult;
+    fn cherry_pick(source: &str, commit: &str, branch: Option<&str>, body: &PickRequest, options: &AdminOptions) -> MergeResult;
+    fn cherry_pick_async(source: &str, commit: &str, branch: Option<&str>, body: &PickRequest, options: &AdminOptions) -> Task;
+    fn preview_revert(commit: &str, branch: Option<&str>, options: &PickPreviewOptions) -> MergeResult;
+    fn revert(commit: &str, branch: Option<&str>, body: &PickRequest, options: &AdminOptions) -> MergeResult;
+    fn revert_async(commit: &str, branch: Option<&str>, body: &PickRequest, options: &AdminOptions) -> Task;
+    fn text_search(query: &str, options: &TextSearchOptions) -> TextHits;
+    fn link_entities(body: &LinkEntitiesRequest, options: &AdminOptions) -> LinkEntitiesResult;
+    fn recall(body: &RecallRequest, options: &AdminOptions) -> RecallResult;
+    fn text_index(options: &AdminOptions) -> TextStatus;
+    fn configure_text_index(body: &TextConfig, options: &AdminOptions) -> Task;
+    fn delete_text_index(options: &AdminOptions) -> ();
+    fn rebuild_text_index(options: &AdminOptions) -> Task;
+    fn vector_indexes(options: &AdminOptions) -> VectorStatus;
+    fn vector_index(name: &str, options: &AdminOptions) -> VectorIndexStatus;
+    fn put_vector_index(name: &str, body: &VectorIndexConfig, options: &AdminOptions) -> VectorIndexCreated;
+    fn delete_vector_index(name: &str, options: &AdminOptions) -> ();
+    fn rebuild_vector_index(name: &str, options: &AdminOptions) -> Task;
+    fn reasoning_status(options: &AdminOptions) -> Option<ReasoningStatus>;
+    fn reason(body: &ReasonRequest, options: &AdminOptions) -> Task;
+    fn clear_inferences(options: &AdminOptions) -> u64;
+    fn set_auto_reasoning(body: &AutoReasonRequest, options: &AdminOptions) -> Option<ReasoningStatus>;
+    fn clear_auto_reasoning(options: &AdminOptions) -> Option<ReasoningStatus>;
+    fn query_reasoning(options: &AdminOptions) -> QueryReasoningSetting;
+    fn set_query_reasoning(body: &QueryReasoningSetting, options: &AdminOptions) -> QueryReasoningSetting;
+    fn clear_query_reasoning(options: &AdminOptions) -> QueryReasoningSetting;
+    fn explain_inference(body: &InferenceExplainRequest, options: &AdminOptions) -> Explanation;
+    fn rdfs(options: &AdminOptions) -> RdfsStatus;
+    fn set_rdfs(body: &RdfsRequest, options: &AdminOptions) -> RdfsStatus;
+    fn clear_rdfs(options: &AdminOptions) -> RdfsStatus;
+    fn shacl(shapes: RdfBody, options: &ValidationOptions) -> ShaclReport;
+    fn shacl_stored(shapes: &str, options: &ValidationOptions) -> ShaclReport;
+    fn shex(body: &ShexRequest, options: &ValidationOptions) -> ShexReport;
+    fn shex_guard(map: &str, options: &ValidationOptions) -> ShexReport;
+    fn write_validation(options: &AdminOptions) -> ValidationStatus;
+    fn set_write_validation(body: &ValidationConfigRequest, options: &AdminOptions) -> ValidationStatus;
+    fn clear_write_validation(options: &AdminOptions) -> ();
+    fn settings(options: &AdminOptions) -> DatasetSettings;
+    fn settings_kind(kind: &str, options: &SettingsOptions) -> SettingsKind;
+    fn put_settings(kind: &str, document: &Value, options: &SettingsOptions) -> SettingsKind;
+    fn patch_settings(kind: &str, document: &Value, options: &SettingsOptions) -> SettingsKind;
+    fn reset_settings(kind: &str, field: Option<&str>, options: &SettingsOptions) -> SettingsKind;
+    fn quota(options: &AdminOptions) -> DatasetQuota;
+    fn set_quota(body: &QuotaRequest, options: &AdminOptions) -> DatasetQuota;
+    fn clear_quota(options: &AdminOptions) -> DatasetQuota;
+    fn compaction(options: &AdminOptions) -> CompactionStatus;
+    fn set_compaction(body: &CompactionPolicy, options: &AdminOptions) -> CompactionStatus;
+    fn clear_compaction(options: &AdminOptions) -> CompactionStatus;
 }

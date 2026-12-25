@@ -80,6 +80,12 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # Administration
+//!
+//! [`Dataset`] has typed methods for change feeds, clones, merges, search, reasoning,
+//! validation, settings, quotas and compaction, with the models in [`admin_types`].
+//! [`Client::call_json`] reaches the routes without one.
+//!
 //! # Cancellation
 //!
 //! Dropping a future or a result stream closes the connection, and Sparkles then
@@ -101,13 +107,19 @@ mod endpoint;
 mod error;
 mod history;
 mod input;
+mod merge;
+mod operations;
 mod pace;
 mod progress;
 pub use progress::{Index, IndexStatus, Observation, WaitOptions, WaitState};
+mod reasoning;
 mod results;
 mod retry;
 mod routes;
+mod search;
+mod settings;
 mod types;
+mod validation;
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
@@ -126,13 +138,18 @@ pub use endpoint::{
 };
 pub use error::{Error, Result, StatusCause, StatusError};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};
+pub use merge::{ChangesOptions, MergePreviewOptions, PickPreviewOptions};
+pub use operations::AdminOptions;
 pub use pace::RateLimitPolicy;
 pub use results::{Quads, QueryResults, ResponseMeta, Solutions, Triples};
 pub use retry::{RateLimit, RetryPolicy};
+pub use search::TextSearchOptions;
+pub use settings::SettingsOptions;
 pub use types::{
     At, Commit, CommitList, DatasetInfo, DatasetType, Graph, Principal, Receipt, ServerInfo, Task,
     Whoami,
 };
+pub use validation::{ShaclReport, ShaclResult, ShexRequest, ValidationOptions};
 
 pub use oxrdf;
 pub use oxrdfio::RdfFormat;
