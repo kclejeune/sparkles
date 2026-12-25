@@ -10,11 +10,14 @@
   import { fmtInt, fmtRelative } from '$lib/format';
   import { useCommands } from '$lib/launcher.svelte';
   import DatasetDialogs from '$components/DatasetDialogs.svelte';
+  import DemoDatasetDialog from '$components/DemoDatasetDialog.svelte';
   import Icon from '$components/Icon.svelte';
   import TaskList from '$components/TaskList.svelte';
 
   let created = $state<{ name: string; who: typeof auth.who } | null>(null);
   let createOpen = $state(false);
+  let demoOpen = $state(false);
+  let demoChoice = $state<string | null>(null);
   let deleteTarget = $state<string | null>(null);
   let refreshing = $state(false);
   let checkingPermissions = $state(false);
@@ -33,15 +36,24 @@
     checkingPermissions = false;
   }
 
+  function openDemo(choice: string | null = null) {
+    demoChoice = choice;
+    demoOpen = true;
+  }
+
   onMount(refresh);
 
-  // `?new=1` (the palette's "New dataset…", from this page or another) opens the dialog once
+  // `?new=1` (the palette's "New dataset…", from this page or another) opens the dialog once,
+  // and `?demo=1` or `?demo=geo-demo` opens the demo datasets, on that one when it is named
   $effect(() => {
-    if (!auth.who || !page.url.searchParams.has('new')) return;
+    const demo = page.url.searchParams.get('demo');
+    if (!auth.who || (demo === null && !page.url.searchParams.has('new'))) return;
     untrack(() => {
-      if (canCreate) createOpen = true;
+      if (demo !== null) openDemo(demo);
+      else if (canCreate) createOpen = true;
       const url = new URL(page.url);
       url.searchParams.delete('new');
+      url.searchParams.delete('demo');
       try {
         replaceState(url, page.state);
       } catch {
@@ -56,6 +68,12 @@
       label: 'Refresh the dataset list',
       icon: 'refresh',
       run: () => refresh(),
+    },
+    {
+      id: 'datasets.demo',
+      label: 'Load a demo dataset…',
+      icon: 'database',
+      run: () => openDemo(),
     },
   ]);
 
@@ -109,6 +127,15 @@
     <div class="error-box"><strong>Could not load datasets.</strong> {app.datasetsError}</div>
   {/if}
 
+  {#if app.datasets.length > 0}
+    <p class="demo muted">
+      <button class="btn sm" onclick={() => openDemo()}
+        ><Icon name="database" size={13} /> Load a demo dataset</button
+      >
+      Sample data with starter queries, for a first look at Sparkles.
+    </p>
+  {/if}
+
   {#if !(app.datasetsError && app.datasets.length === 0)}
     <section class="panel">
       {#if app.datasetsLoaded && app.datasets.length === 0}
@@ -120,6 +147,7 @@
               ><Icon name="plus" size={14} /> Create your first dataset</button
             >
           {/if}
+          <button class="btn" onclick={() => openDemo()}>Load a demo dataset</button>
         </div>
       {:else}
         <div class="table-scroll">
@@ -215,8 +243,17 @@
     void app.refreshDatasets();
   }}
 />
+<DemoDatasetDialog bind:open={demoOpen} choice={demoChoice} />
 
 <style>
+  .demo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 0;
+    font-size: var(--fs-sm);
+  }
   .name {
     font-weight: 600;
     color: var(--text);

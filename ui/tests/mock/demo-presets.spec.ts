@@ -1,0 +1,307 @@
+// The demo datasets of the Datasets page against the mock: loading into a new dataset and
+// opening a starter query, the confirmation before an existing dataset is added to or
+// replaced, refused and lost requests, stopping a load, and callers who may not load.
+
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expectNoSidewaysScroll } from '../phone';
+
+const dialogOf = (page: Page) => page.getByRole('dialog', { name: 'Load a demo dataset' });
+
+async function openDemos(page: Page, query = '') {
+  await page.goto(`/ui/datasets${query}`);
+  if (!query) await page.getByRole('button', { name: 'Load a demo dataset' }).click();
+  const dialog = dialogOf(page);
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+const nameField = (page: Page) => dialogOf(page).getByRole('textbox', { name: 'Name' });
+const loadButton = (page: Page) => dialogOf(page).getByRole('button', { name: 'Load demo data' });
+
+/** The line that says how a load ended. */
+const resultOf = (page: Page) =>
+  dialogOf(page)
+    .getByRole('status')
+    .filter({ hasText: /loaded/ });
+
+/** An own dataset with two quads, for a test that writes to an existing one. */
+async function seed(request: APIRequestContext, name: string) {
+  const made = await request.post('/$/datasets', { data: { dbName: name, dbType: 'mem' } });
+  expect([201, 409]).toContain(made.status());
+  const put = await request.put(`/${name}/data`, {
+    headers: { 'Content-Type': 'text/turtle' },
+    data: '<urn:own:a> <urn:own:p> 1 , 2 .',
+  });
+  expect(put.status()).toBe(200);
+}
+
+// the mock keeps its state for the tests that run after these
+test.afterEach(async ({ request }) => {
+  const { datasets } = await (await request.get('/$/datasets')).json();
+  for (const { name } of datasets as { name: string }[])
+    if (/^demo-|-demo(-\d+)?$/.test(name)) await request.delete(`/$/datasets/${name}`);
+});
+
+const quads = async (request: APIRequestContext, name: string) =>
+  (await (await request.get(`/$/datasets/${name}`)).json()).quads as number;
+
+async function chooseExisting(page: Page, name: string) {
+  const dialog = dialogOf(page);
+  await dialog.getByRole('radio', { name: 'An existing dataset' }).check({ force: true });
+  await dialog.getByRole('combobox', { name: 'Dataset' }).selectOption(name);
+  await expect(dialog.getByText(new RegExp(`${name} holds`))).toBeVisible();
+}
+
+test('a demo loads into a new dataset and opens a starter query', async ({ page, request }) => {
+  const dialog = await openDemos(page);
+  await expect(dialog.getByRole('radio', { name: /^Service operations/ })).toBeChecked();
+  await expect(nameField(page)).toHaveValue('ops-demo');
+  await loadButton(page).click();
+
+  const result = resultOf(page);
+  await expect(result).toContainText('is loaded. Commit 1 added 71 quads to ops-demo');
+  await expect(result).toBeFocused();
+  expect(await quads(request, 'ops-demo')).toBe(71);
+  await expect(
+    dialog.getByRole('link', { name: 'See what is known about Billing' }),
+  ).toHaveAttribute(
+    'href',
+    '/ui/explore?ds=ops-demo&iri=https%3A%2F%2Fops.example%2Fbilling&view=memory',
+  );
+
+  await dialog
+    .getByRole('button', { name: 'Open starter query: Services exposed to the advisory' })
+    .click();
+  await expect(page).toHaveURL(/\/ui\/query/);
+  await expect(
+    page.getByRole('tab', { name: 'Services exposed to the advisory', selected: true }),
+  ).toBeVisible();
+  await expect(page.locator('.cm-content').first()).toContainText('ops:cve-2026-1042');
+  await page.getByRole('button', { name: /^Run/ }).first().click();
+  await expect(page.getByText('Webhooks', { exact: true })).toBeVisible();
+
+  // the name is taken now, so the next load of the same demo is offered another
+  await openDemos(page, '?demo=ops-demo');
+  await expect(nameField(page)).toHaveValue('ops-demo-2');
+});
+
+test('a link opens the named demo once, and each demo names its dataset', async ({ page }) => {
+  const dialog = await openDemos(page, '?demo=geo-demo');
+  await expect(page).toHaveURL(/\/ui\/datasets$/);
+  await expect(dialog.getByRole('radio', { name: /^Geospatial network/ })).toBeChecked();
+  await expect(nameField(page)).toHaveValue('geo-demo');
+  await dialog.getByRole('radio', { name: /^Document question/ }).check();
+  await expect(nameField(page)).toHaveValue('docqa-demo');
+  await nameField(page).fill('foaf');
+  await expect(dialog).toContainText('A dataset with this name already exists');
+  await expect(loadButton(page)).toBeDisabled();
+});
+
+test('adding to a dataset with data needs consent and keeps that data', async ({
+  page,
+  request,
+}) => {
+  await seed(request, 'demo-append');
+  const dialog = await openDemos(page, '?demo=docqa-demo');
+  await chooseExisting(page, 'demo-append');
+  await expect(dialog).toContainText('demo-append holds 2 quads at commit');
+  await expect(loadButton(page)).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: /Add 26 demo quads to the 2/ }).check();
+  await loadButton(page).click();
+  await expect(resultOf(page)).toContainText('added 26 quads to demo-append');
+  await expect(dialog).toContainText('needs full-text search, which demo-append does not have');
+  expect(await quads(request, 'demo-append')).toBe(28);
+
+  // the same demo again: it has no blank nodes, so nothing is new
+  await dialog.getByRole('button', { name: 'Load another' }).click();
+  await expect(dialog).toContainText('demo-append holds 28 quads');
+  await dialog.getByRole('checkbox', { name: /Add 26 demo quads/ }).check();
+  await loadButton(page).click();
+  await expect(resultOf(page)).toContainText('was already loaded');
+});
+
+test('replacing needs the typed name, and refuses data it did not show', async ({
+  page,
+  request,
+}) => {
+  await seed(request, 'demo-replace');
+  const dialog = await openDemos(page, '?demo=geo-demo');
+  await chooseExisting(page, 'demo-replace');
+  await dialog.getByRole('radio', { name: 'Replace all of it' }).check({ force: true });
+  await expect(dialog).toContainText('This removes all 2 quads of demo-replace, in every graph.');
+  const replace = dialog.getByRole('button', { name: 'Replace with demo data' });
+  const confirm = dialog.getByRole('textbox', { name: 'Type demo-replace to confirm' });
+  await confirm.fill('demo');
+  await expect(replace).toBeDisabled();
+  await confirm.fill('demo-replace');
+
+  // someone else writes after the dialog read the dataset
+  const other = await request.post('/demo-replace/update', {
+    headers: { 'Content-Type': 'application/sparql-update' },
+    data: 'INSERT DATA { <urn:own:b> <urn:own:p> 3 }',
+  });
+  expect(other.ok()).toBe(true);
+  await replace.click();
+  await expect(dialog.getByRole('alert')).toContainText('No data was loaded into demo-replace.');
+  await expect(dialog.getByRole('alert')).toContainText('changed after its contents were shown');
+  expect(await quads(request, 'demo-replace')).toBe(3);
+
+  // the dialog has read it again, and asks again
+  await expect(dialog).toContainText('This removes all 3 quads');
+  await expect(replace).toBeDisabled();
+  await confirm.fill('demo-replace');
+  await replace.click();
+  await expect(resultOf(page)).toContainText('replaced everything in demo-replace');
+  expect(await quads(request, 'demo-replace')).toBe(32);
+});
+
+test('a refused upload keeps the new dataset and can be tried again', async ({ page, request }) => {
+  let refuse = true;
+  await page.route('**/demo-retry/upload**', (route) =>
+    refuse
+      ? route.fulfill({
+          status: 422,
+          headers: { 'X-Request-Id': 'load-r1' },
+          json: { error: 'The write breaks a shape' },
+        })
+      : route.continue(),
+  );
+  const dialog = await openDemos(page, '?demo=bio-demo');
+  await nameField(page).fill('demo-retry');
+  await loadButton(page).click();
+  const alert = dialog.getByRole('alert');
+  await expect(alert).toContainText('No data was loaded into demo-retry.');
+  await expect(alert).toContainText('The write breaks a shape');
+  await expect(alert).toContainText('demo-retry was created');
+  await expect(alert).toContainText('load-r1');
+  expect(await quads(request, 'demo-retry')).toBe(0);
+
+  // the retry goes to the dataset that exists now, which is empty and needs no consent
+  await expect(dialog.getByRole('combobox', { name: 'Dataset' })).toHaveValue('demo-retry');
+  refuse = false;
+  await loadButton(page).click();
+  await expect(resultOf(page)).toContainText('added 60 quads to demo-retry');
+});
+
+test('a refused or lost create is reported and sends no data', async ({ page }) => {
+  let status = 409;
+  let uploads = 0;
+  await page.route('**/demo-lost*/upload**', (route) => (uploads++, route.abort()));
+  await page.route('**/$/datasets', (route) =>
+    route.request().method() === 'POST'
+      ? route.fulfill({ status, json: { error: `create ${status}` } })
+      : route.continue(),
+  );
+  const dialog = await openDemos(page);
+  const alert = dialog.getByRole('alert');
+  await nameField(page).fill('demo-lost');
+  await loadButton(page).click();
+  await expect(alert).toContainText('Could not create demo-lost. create 409');
+  status = 503;
+  await loadButton(page).click();
+  await expect(alert).toContainText('It is not known whether demo-lost was created.');
+  // the name stays guarded, here and in the New dataset dialog
+  await expect(loadButton(page)).toBeDisabled();
+  await expect(dialog).toContainText(
+    'An earlier request to create this dataset may still complete',
+  );
+  await nameField(page).fill('demo-lost-2');
+  await expect(loadButton(page)).toBeEnabled();
+  expect(uploads).toBe(0);
+});
+
+test('a load blocks a second one and can be stopped', async ({ page, request }) => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let uploads = 0;
+  await page.route('**/demo-stop/upload**', async (route) => {
+    uploads++;
+    started.resolve();
+    await release.promise;
+    await route.abort().catch(() => {});
+  });
+  try {
+    const dialog = await openDemos(page, '?demo=geo-demo');
+    await nameField(page).fill('demo-stop');
+    await dialog.locator('form').evaluate((form: HTMLFormElement) => {
+      form.requestSubmit();
+      form.requestSubmit();
+    });
+    await started.promise;
+    await expect(dialog.getByText('Loading the data…')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Stop waiting' }).click();
+    const alert = dialog.getByRole('alert');
+    await expect(alert).toContainText(
+      'It is not known whether the data was loaded into demo-stop.',
+    );
+    await expect(alert).toContainText('Check its quad count');
+    await expect(dialog).toContainText('demo-stop holds 0 quads');
+    expect(uploads).toBe(1);
+    expect(await quads(request, 'demo-stop')).toBe(0);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    release.resolve();
+  }
+});
+
+test('a reader sees the demos and why none can be loaded', async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: 'mock-principal', value: 'kim', url: baseURL! }]);
+  const dialog = await openDemos(page);
+  await expect(dialog).toContainText('your account has neither');
+  await expect(dialog.getByRole('radio', { name: /^Geospatial network/ })).toBeVisible();
+  await expect(loadButton(page)).toBeDisabled();
+  await expect(dialog.getByRole('radio', { name: 'A new dataset' })).toHaveCount(0);
+});
+
+test('a writer who cannot create loads into a writable dataset only', async ({ page, request }) => {
+  await seed(request, 'demo-writer');
+  await page.route('**/$/whoami', (route) =>
+    route.fulfill({
+      json: {
+        authEnabled: true,
+        principal: { kind: 'user', name: 'kim' },
+        method: 'session',
+        server: [],
+        datasets: { 'demo-writer': 'write', foaf: 'read' },
+        canMintTokens: false,
+        logout: false,
+      },
+    }),
+  );
+  const dialog = await openDemos(page);
+  await expect(dialog).toContainText('Only a server administrator can create a dataset.');
+  await expect(dialog.getByRole('radio', { name: 'A new dataset' })).toBeDisabled();
+  await expect(dialog.getByRole('combobox', { name: 'Dataset' }).locator('option')).toHaveText([
+    'demo-writer',
+  ]);
+});
+
+test('a read-only server says so', async ({ page }) => {
+  await page.route('**/$/server', async (route) => {
+    const response = await route.fetch();
+    return route.fulfill({ response, json: { ...(await response.json()), readOnly: true } });
+  });
+  const dialog = await openDemos(page);
+  await expect(dialog).toContainText('This server is read-only');
+  await expect(loadButton(page)).toBeDisabled();
+});
+
+test('an empty server offers a demo from Datasets and Query', async ({ page }) => {
+  await page.route('**/$/datasets', (route) => route.fulfill({ json: { datasets: [] } }));
+  await page.goto('/ui/query');
+  await page.getByRole('link', { name: 'Load a demo dataset' }).click();
+  await expect(dialogOf(page)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Load a demo dataset' }).click();
+  await expect(dialogOf(page)).toBeVisible();
+});
+
+test('the dialog fits a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openDemos(page, '?demo=1');
+  await expectNoSidewaysScroll(page, 'the demo dialog');
+});

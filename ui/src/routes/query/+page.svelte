@@ -4421,6 +4421,7 @@
         {:else if app.datasetsLoaded && !ds && auth.who}
           {#if auth.hasServer('server-admin')}
             <a class="btn" href={resolve('/datasets') + '?new=1'}>Create your first dataset</a>
+            <a class="btn" href={resolve('/datasets') + '?demo=1'}>Load a demo dataset</a>
           {:else}
             <p>No datasets are available. Ask a dataset administrator for read access.</p>
           {/if}
