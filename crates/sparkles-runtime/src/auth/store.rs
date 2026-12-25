@@ -1,6 +1,7 @@
 //! Private files under `<data>/auth/` (directory 0700, files 0600) and time helpers.
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::io::Write;
@@ -125,8 +126,23 @@ pub fn write_records<T: Serialize>(
     write_private(path, &serde_json::to_vec_pretty(&file)?)
 }
 
+#[derive(Deserialize)]
+struct Format {
+    format: u64,
+}
+
+/// The members of a token or session file, in either format.
+#[derive(Deserialize)]
+struct Members<T> {
+    tokens: Option<Vec<T>>,
+    sessions: Option<Vec<T>>,
+    records: Option<Vec<T>>,
+}
+
 /// The records that [`write_records`] wrote, or none when there is no file. The format is
-/// checked before the records are parsed. A corrupt file is an error.
+/// checked before the records are parsed. A corrupt file is an error. The records are
+/// parsed from the text and not from a [`serde_json::Value`], which keeps the last of two
+/// members with one name, so that the next write would lose the first.
 pub fn read_records<T: DeserializeOwned>(path: &Path, member: &str) -> Result<Vec<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -134,19 +150,25 @@ pub fn read_records<T: DeserializeOwned>(path: &Path, member: &str) -> Result<Ve
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let corrupt = || format!("{} is corrupt", path.display());
-    let mut file: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&bytes).with_context(corrupt)?;
-    let format = file.get("format").and_then(serde_json::Value::as_u64);
-    let member = match format.with_context(corrupt)? {
-        1 => member,
-        2 => RECORDS,
-        n => bail!(
-            "{}: unknown format {n}, written by a newer release",
+    let Format { format } = serde_json::from_slice(&bytes).with_context(corrupt)?;
+    if !matches!(format, 1 | 2) {
+        bail!(
+            "{}: unknown format {format}, written by a newer release",
             path.display()
-        ),
+        );
+    }
+    let file: Members<T> = serde_json::from_slice(&bytes).with_context(corrupt)?;
+    let named = match member {
+        "tokens" => file.tokens,
+        "sessions" => file.sessions,
+        _ => None,
     };
-    let records = file.remove(member).with_context(corrupt)?;
-    serde_json::from_value(records).with_context(corrupt)
+    let records = match (format, named, file.records) {
+        (1, Some(records), None) => Some(records),
+        (2, Some(none), Some(records)) if none.is_empty() => Some(records),
+        _ => None,
+    };
+    records.with_context(corrupt)
 }
 
 #[cfg(test)]
@@ -206,6 +228,60 @@ mod tests {
             std::fs::write(&f, corrupt).unwrap();
             let e = read().unwrap_err().to_string();
             assert!(e.contains("is corrupt"), "{corrupt}: {e}");
+        }
+
+        // a repeated member would lose records with the next write
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Record {
+            id: u32,
+        }
+        for (json, valid) in [
+            (r#"{"format": 1, "tokens": [{"id": 1}]}"#, true),
+            (r#"{"format": 1, "format": 1, "tokens": []}"#, false),
+            (
+                r#"{"format": 1, "tokens": [{"id": 1}], "tokens": []}"#,
+                false,
+            ),
+            (r#"{"format": 1, "tokens": [{"id": 1, "id": 2}]}"#, false),
+            (
+                r#"{"format": 1, "tokens": [], "records": [{"id": 1}]}"#,
+                false,
+            ),
+            (
+                r#"{"format": 2, "tokens": [], "records": [{"id": 1}]}"#,
+                true,
+            ),
+            (
+                r#"{"format": 1, "format": 2, "tokens": [], "records": []}"#,
+                false,
+            ),
+            (
+                r#"{"format": 2, "tokens": [], "records": [{"id": 1}], "records": []}"#,
+                false,
+            ),
+            (
+                r#"{"format": 2, "tokens": [], "tokens": [], "records": []}"#,
+                false,
+            ),
+            (
+                r#"{"format": 2, "tokens": [], "records": [{"id": 1, "id": 2}]}"#,
+                false,
+            ),
+            (
+                r#"{"format": 2, "tokens": [{"id": 1}], "records": []}"#,
+                false,
+            ),
+            (r#"{"format": 2, "records": [{"id": 1}]}"#, false),
+        ] {
+            std::fs::write(&f, json).unwrap();
+            match read_records::<Record>(&f, "tokens") {
+                Ok(records) => assert!(valid && records.len() == 1, "{json}: {records:?}"),
+                Err(e) => assert!(
+                    !valid && e.to_string().contains("is corrupt"),
+                    "{json}: {e}"
+                ),
+            }
         }
         for name in ["tokens.json", "sessions.json"] {
             assert_eq!(sparkles::formats::settings_file(name).unwrap().writes, 2);

@@ -808,11 +808,15 @@ fn a_client_certificate_without_a_token() {
     let o = run(&mut status);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("not logged in"), "{}", stdout(&o));
-    let o = run(status.arg("--tls-identity").arg(data("software.pem")));
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(
-        stdout(&o).contains("principal  cert:jane"),
-        "{}",
-        stdout(&o)
-    );
+    // the trust stores of Windows and macOS do not read SSL_CERT_FILE
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    {
+        let o = run(status.arg("--tls-identity").arg(data("software.pem")));
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(
+            stdout(&o).contains("principal  cert:jane"),
+            "{}",
+            stdout(&o)
+        );
+    }
 }
