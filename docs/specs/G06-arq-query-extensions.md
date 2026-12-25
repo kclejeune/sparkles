@@ -1074,14 +1074,39 @@ limits that checks the returned credit, a failing group and a deep right side.
 `describe_callback_tests.rs` and the binding tests cover the callbacks. The parallel
 speedup has not been measured.
 
+### `EXISTS` elements and `shortest(…)`
+
+Item 1777 landed ARQ's `EXISTS { … }` and `NOT EXISTS { … }` group elements and the
+evaluation of `shortest(…)`, which §1, §12.1 and §12.7 had left out.
+
+* **Group elements.** ARQ compiles the element to a filter over the elements before it
+  (`ElementExists`), and the parser does the same behind the `arq()` guard. Neighbouring
+  elements share one `Filter`. Elements that end a group join the group's FILTER, so at
+  the end of an OPTIONAL group they are part of the `LeftJoin` condition. The planner,
+  both executors and the strict parser needed no change. The formatter has an
+  `ExistsElement` node.
+* **Printing a filter.** `Display` for the algebra wrote a filter below another element as
+  `P FILTER(e) Q`, which parses back as a filter over the whole group. The text goes to
+  SERVICE endpoints, where a correlated EXISTS then saw variables that `Q` binds. Such a
+  filter now gets its own braces ([PATCHED](../../vendor/spargebra/PATCHED.md)).
+* **`shortest(…)`.** `?s shortest(p) ?o` gives each pair that `p` connects once, which are
+  the pairs of `distinct(p)`. ARQ never evaluated the form, so there is no answer to
+  match. The planner replaces the unbounded ranges `{*}` and `{+}` inside it with `*` and
+  `+`, which visit each node once, and `multi(…)` inside it loses its counting. A bounded
+  range such as `{2,5}` still counts its walks before the duplicates are removed. The
+  solutions do not hold a length, since the syntax has no place for one, and
+  [path search](F07-path-search.md) returns the walks.
+* **`GRAPH ?g`.** `distinct(p)` under a graph variable projected the graph's name away. It
+  and `shortest(p)` now give a pair once per graph.
+
 ### Roadmap follow-ups (2026-10-12)
 
 **Parallel LATERAL, user DESCRIBE handlers, client options, builder methods and
 `shortest(…)`** (item 51, Tier 5, [ROADMAP](../ROADMAP.md)).
 
 * **What remains.** Node.js has no DESCRIBE callback, and the speedup of parallel
-  `LATERAL` is not measured. The planner refuses `shortest(…)`, as ARQ does. The rest of
-  this item has landed, and the points below keep the original sketch.
+  `LATERAL` is not measured. The rest of this item has landed, and the points below keep
+  the original sketch.
 * **What was missing on 2026-10-12.** `sparql/lateral.rs` ran a `LATERAL` group per left
   row, one after another, with no parallelism. DESCRIBE had three built-in modes and no way
   to register another. The Rust client sent only `default-graph-uri`,

@@ -117,10 +117,8 @@ combining newly scoped operational work with items promoted from later tiers.
   (1758, 1759, 1760, 1761, 1765, 1165) and browser E2E CI coverage (1158),
   preserve job records across clones (936) and expose branch and component rank
   detail for citations (1770). Ship asynchronous graph views (420),
-  multi-threaded RDF/XML loading (669), typed `sparkles-client` admin routes
-  with opt-in proactive rate-limit pacing from the `RateLimit` header (47), and
-  SPARQL/ARQ completeness for grouped `EXISTS`, shortest property paths and
-  streaming `SERVICE SILENT` and loop federation (1777).
+  multi-threaded RDF/XML loading (669), and typed `sparkles-client` admin routes
+  with opt-in proactive rate-limit pacing from the `RateLimit` header (47).
 - **Product, AI, ontology and web workbench:** ship live query profiling and
   verified rewrites (27), guarded stored updates (1331), governed metrics
   (1328), OWL-to-SHACL write guards (1330), agent memory ergonomics and
