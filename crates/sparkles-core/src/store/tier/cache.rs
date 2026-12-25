@@ -69,8 +69,7 @@ pub struct CacheStatus {
 }
 
 /// Downloads at a time, each of which has a thread of its own. A reader waits for its turn
-/// before it starts one. A read from inside a backend call waits neither for a turn nor for a
-/// download in progress, and fails instead.
+/// before it starts one. A read from inside a backend call uses only what the cache holds.
 const MAX_FILLS: usize = 16;
 
 /// The turn of one download.
@@ -424,14 +423,14 @@ impl SegmentTier {
                 w.check()?;
             }
             allow_remote()?;
+            // The backend may need the resources of the outer call to serve another one.
+            if IN_BACKEND.get() {
+                return Err(reentered());
+            }
             let Some(turn) = turn.take().or_else(|| self.try_turn()) else {
                 drop(gate);
                 if no_wait {
                     return Err(Error::WriterBusy);
-                }
-                // The download that this read serves may hold the last turn.
-                if IN_BACKEND.get() {
-                    return Err(reentered());
                 }
                 turn = self.wait_turn(&entry, waiter.as_deref())?;
                 continue;
@@ -866,8 +865,8 @@ mod tests {
         assert_eq!(backend.gets.load(SeqCst), MAX_FILLS + 1);
     }
 
-    /// Reads the range that it is asked for through the cache again, in place and on a
-    /// Rayon worker.
+    /// Reads the given range through the cache while it serves its first download, in place
+    /// and on a Rayon worker.
     struct Reentrant {
         id: Uuid,
         read: Mutex<Option<(Weak<SegmentTier>, Arc<Receipt>)>>,
@@ -885,7 +884,7 @@ mod tests {
             if let Some((cache, proof)) = self.read.lock().take() {
                 let cache = cache.upgrade().unwrap();
                 let read = || {
-                    // ends the test if the read waits for its own download
+                    // ends the test if the read waits for a download
                     let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     let deadline = Some(soon);
                     let waiter = Waiter {
@@ -907,28 +906,33 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_that_reads_the_range_it_downloads_is_refused() {
-        let root = tempfile::tempdir().unwrap();
+    fn a_backend_reads_no_uncached_range_during_a_call() {
         let id = Uuid::new_v4();
         let proof = Arc::new(receipt(id));
-        let backend = Arc::new(Reentrant {
-            id,
-            read: Mutex::default(),
-            nested: Mutex::default(),
-        });
-        let cache = SegmentTier::open(root.path(), backend.clone(), 1 << 20).unwrap();
-        *backend.read.lock() = Some((Arc::downgrade(&cache), proof.clone()));
-        assert_eq!(read_as(&cache, &proof, Waiter::default()).unwrap(), DATA);
-        let nested = std::mem::take(&mut *backend.nested.lock());
-        assert_eq!(nested.len(), 2);
-        for result in nested {
-            assert!(
-                matches!(&result, Err(e) if e.to_string().contains("busy during a backend call")),
-                "{result:?}"
-            );
+        // the range being downloaded, and another one while turns and room are free
+        let other = Arc::new(receipt_of(id, b"another range", "pinned"));
+        for inner in [proof.clone(), other] {
+            let root = tempfile::tempdir().unwrap();
+            let backend = Arc::new(Reentrant {
+                id,
+                read: Mutex::default(),
+                nested: Mutex::default(),
+            });
+            let cache = SegmentTier::open(root.path(), backend.clone(), 1 << 20).unwrap();
+            *backend.read.lock() = Some((Arc::downgrade(&cache), inner));
+            assert_eq!(read_as(&cache, &proof, Waiter::default()).unwrap(), DATA);
+            let nested = std::mem::take(&mut *backend.nested.lock());
+            assert_eq!(nested.len(), 2);
+            for result in nested {
+                assert!(
+                    matches!(&result, Err(e) if e.to_string().contains("busy during a backend call")),
+                    "{result:?}"
+                );
+            }
+            let status = cache.status().unwrap();
+            assert_eq!((status.fills, status.cancelled, status.failed), (1, 0, 0));
+            assert_eq!(*cache.active.lock(), 0);
         }
-        let status = cache.status().unwrap();
-        assert_eq!((status.fills, status.cancelled, status.failed), (1, 0, 0));
     }
 
     #[test]
