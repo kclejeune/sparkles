@@ -472,6 +472,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                     algo::admit_run,
                 )),
         )
+        .route("/$/algo/{ds}/export", post(algo::export))
         .route("/$/algo/{ds}/projections", get(algo::list))
         .route(
             "/$/algo/{ds}/projections/{name}",

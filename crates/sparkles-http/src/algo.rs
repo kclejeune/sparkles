@@ -1,6 +1,7 @@
 //! Graph algorithms (F14): `POST /$/algo/{ds}/run` runs an algorithm on a projection of
-//! the dataset, and `/$/algo/{ds}/projections[/{name}]` manages the named projections
-//! that `algo:projection "name"` refers to.
+//! the dataset, `POST /$/algo/{ds}/export` streams a projection as Arrow tables, and
+//! `/$/algo/{ds}/projections[/{name}]` manages the named projections that
+//! `algo:projection "name"` refers to.
 //!
 //! A run without a `write` part is the query its request stands for, answered like any
 //! query (the `Accept` header and the request parameters of `/{ds}/sparql` apply, and
@@ -11,10 +12,11 @@
 //!
 //! Authorization: read-only runs need `read` through the query endpoint; write-back
 //! runs need `write` through the update endpoint. Body-aware admission precedes the
-//! restore guard and uses the corresponding Query or Update HTTP limits. Reading the
-//! projections needs `read` and changing them `admin`.
+//! restore guard and uses the corresponding Query or Update HTTP limits. An export needs
+//! `read` through the query endpoint and uses the Query limits. Reading the projections
+//! needs `read` and changing them `admin`.
 
-use super::{AdminBody, ApiResult, Params, St, blocking, dataset, err};
+use super::{AdminBody, ApiResult, Params, St, blocking, dataset, err, stream};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{FromRequestParts, MatchedPath, Request};
@@ -24,6 +26,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as J, json};
 use sparkles::algo::catalog::{ProjectionDef, Stored};
+use sparkles::sparql::algoexport::{ExportRequest, ExportTable, MEDIA_TYPE};
 use sparkles::sparql::algorun::AlgoRequest;
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
 use std::sync::Arc;
@@ -306,6 +309,125 @@ pub(super) async fn run(
         ))
     });
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
+
+/// `POST /$/algo/{ds}/export[?table=&at=&branch=&timeout=]`: the projection of the body as
+/// Arrow IPC streams, first the nodes and then the edges, or the one that `table` names.
+/// Both come from one snapshot, which `Sparkles-Commit` names. The body is made while it
+/// is sent, one record batch at a time, and the projection stays charged to the request's
+/// memory grant until its last byte.
+pub(super) async fn export(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+    AdminBody(body): AdminBody,
+) -> ApiResult {
+    let params = Params::from_query(&uri);
+    let tables = match params.get("table") {
+        None => ExportTable::ALL.to_vec(),
+        Some(table) => vec![ExportTable::from_name(table)?],
+    };
+    let at = super::history::at_param(&params)?;
+    let asked = super::budgets::Overrides::parse(&params)?;
+    let j: J = serde_json::from_slice(&body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
+    drop(body);
+    let req = ExportRequest::from_json(j)?;
+    let ds = dataset(&st, &name)?;
+    let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    super::query_reasoning(&st, &ds, &params, &mut opts)?;
+    asked.apply(&mut opts);
+    let inferences = super::sparql::QueryInferences::new(&ds, &opts);
+    let timeout = opts.timeout;
+    // A client that goes away sets the flag, while the projection is built through this
+    // future and afterwards through the body.
+    let (cancel, guard) = super::cancel_on_drop();
+    let id = headers
+        .get(&sparkles_runtime::obs::X_REQUEST_ID)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(sparkles_runtime::obs::new_request_id);
+    let guard = st.running.register(&p, &ds, id, guard, &mut opts);
+    opts.cancel = Some(cancel);
+    let limit = asked.result_limit(st.limits.max_export_bytes);
+    let timeouts = super::stream_timeouts(&st);
+    let (metrics, dataset_name) = (Arc::downgrade(&st), ds.name.clone());
+    let source = ds.clone();
+    let opened = stream::open_and_serialize_controlled(
+        limit,
+        false,
+        timeouts,
+        move || {
+            let (snapshot, resolved) = super::history::snapshot_for(&source, at.as_ref(), &opts)?;
+            let export = source
+                .dataset
+                .algorithms()
+                .export_of(snapshot, &req, &opts)?;
+            Ok(stream::Opened {
+                meta: (
+                    export.info().commit,
+                    resolved,
+                    export.reasoning(),
+                    export.read_warning(),
+                ),
+                control: stream::StreamControl::new(
+                    export.cancellation_token(),
+                    export.deadline(),
+                    export.deadline_pause(),
+                    timeout,
+                ),
+                state: export,
+            })
+        },
+        move |export, w| {
+            for table in tables {
+                export.write_ipc(table, w)?;
+            }
+            Ok(())
+        },
+        move |end| {
+            if let Some(st) = metrics.upgrade() {
+                st.metrics.add_response_bytes(
+                    Some(&dataset_name),
+                    sparkles_runtime::obs::Op::Admin,
+                    end.bytes,
+                );
+            }
+            super::stream_end_log("projection export", &end);
+        },
+    )
+    .await
+    .map_err(|e| super::params::with_timeout(e, timeout))?;
+    let (commit, resolved, derived, warning) = opened.meta;
+    let serialized = opened
+        .serialized
+        .map_err(|e| super::params::with_timeout(e, timeout))?;
+    let abort = serialized.abort_handle();
+    let body = match serialized {
+        stream::Serialized::Whole { body, .. } => axum::body::Body::from(body),
+        stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
+            axum::body::Body::new(super::params::CancelBody {
+                inner: body,
+                _cancel: guard,
+            })
+        }
+    };
+    let response = ([(header::CONTENT_TYPE, MEDIA_TYPE)], body).into_response();
+    let response = super::with_commit(response, &ds, commit);
+    let response = super::history::history_headers(response, resolved.as_ref(), &uri);
+    let mut response = inferences.headers(
+        response,
+        &ds,
+        commit,
+        resolved.is_some_and(|r| r.historical),
+        derived.as_deref(),
+        warning,
+    );
+    if let Some(abort) = abort {
+        response.extensions_mut().insert(abort);
+    }
+    Ok(response)
 }
 
 /// `GET /$/algo/{ds}/projections`. The projection cache is shared by every dataset,

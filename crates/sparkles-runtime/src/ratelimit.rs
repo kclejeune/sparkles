@@ -165,6 +165,7 @@ pub fn classify(
             || admin == "lint"
             || admin.starts_with("validate/")
             || admin.starts_with("schema/")
+            || admin == "algo/{ds}/export"
             || admin == "graph/{ds}/groups"
             || admin == "graph/{ds}/facets"
             || admin == "forms/{ds}"

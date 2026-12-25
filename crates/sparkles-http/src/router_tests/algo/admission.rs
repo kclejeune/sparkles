@@ -136,6 +136,36 @@ async fn body_aware_query_only_reads_rows_and_summary() {
     }
 }
 
+/// An export reads through the query endpoint whatever its body holds.
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn an_export_needs_the_query_endpoint() {
+    const EXPORT: &str = r#"{"projection":{"predicates":["http://ex/p"]}}"#;
+    let s = fixture(&[], true, false);
+    for (token, status) in [
+        ('H', StatusCode::OK),
+        ('I', StatusCode::FORBIDDEN),
+        ('J', StatusCode::FORBIDDEN),
+    ] {
+        let r = send(&s.app, request("/$/algo/g/export", EXPORT, Some(token))).await;
+        assert_eq!(r.status, status, "{token} {}", r.text());
+    }
+    let r = send(&s.app, request("/$/algo/other/export", EXPORT, Some('H'))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+}
+
+/// A server that takes no writes still exports, and the export counts as a query.
+#[tokio::test]
+async fn an_export_uses_the_query_limits() {
+    let s = fixture(&["query=1/min"], false, true);
+    let first = raw(&s, "/$/algo/g/export", "{}", None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(first.headers().contains_key("ratelimit"));
+    drop(first);
+    let r = raw(&s, "/$/algo/g/export", "{}", None).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[cfg(feature = "auth")]
 #[tokio::test]
 async fn body_aware_update_only_creates_task() {

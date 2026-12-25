@@ -839,6 +839,11 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("runAlgorithm", "algorithms.run", |ds| {
             ds.algorithms().run(&any(), &Default::default());
         }),
+        op!("exportAlgorithmProjection", "algorithms.export", |ds| {
+            ds.algorithms().export(&any(), &Default::default());
+            ds.algorithms()
+                .export_of(ds.snapshot(), &any(), &Default::default());
+        }),
         op!(
             "listAlgorithmProjections",
             "algorithms.projections.list",
@@ -1583,7 +1588,6 @@ fn embedded_facade_signatures() {
 
 /// Library calls with no HTTP operation. Keep their binding decisions explicit too.
 const EXTRA_KEYS: &[&str] = &[
-    "algorithms.export",
     "algorithms.query_text",
     "algorithms.run_write",
     "algorithms.stats",
@@ -1655,9 +1659,6 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     ds.clone_to_memory_with("clone", &Default::default(), &Default::default());
     let _ = sparkles::evidence::binding::claim_states(ds, None, None, "", &[], &any());
     let _ = sparkles::evidence::configure(ds, &any(), &any());
-    ds.algorithms().export(&any(), &Default::default());
-    ds.algorithms()
-        .export_of(ds.snapshot(), &any(), &Default::default());
     ds.algorithms().query_text(&any(), false);
     ds.algorithms().stats(&any(), &Default::default());
     ds.algorithms()

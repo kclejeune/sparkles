@@ -220,8 +220,9 @@ async fn select_branch(
         if PICK_ROUTES.contains(&seg) {
             return next.run(req).await;
         }
-        // an algorithm run reads a branch; its handler refuses a write-back run there
-        let algo_run = seg == "algo" && path.ends_with("/run");
+        // an algorithm run reads a branch, and its handler refuses a write-back run there;
+        // an export of a projection only reads
+        let algo_run = seg == "algo" && (path.ends_with("/run") || path.ends_with("/export"));
         // the memberships route answers `available: false` off main itself
         let memberships = seg == "graphrag" && path.ends_with("/memberships");
         // rebuilding a resolution map works on any branch

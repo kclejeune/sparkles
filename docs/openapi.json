@@ -1413,6 +1413,31 @@
         ],
         "type": "object"
       },
+      "AlgoExportRequest": {
+        "additionalProperties": false,
+        "description": "The projection to export. An empty object exports every predicate between resources, except `rdf:type`, of the default graph.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graph-algorithms"
+        },
+        "properties": {
+          "graph": {
+            "description": "The IRI of the named graph to read in place of the default graph.",
+            "type": "string"
+          },
+          "projection": {
+            "description": "The name of a stored projection, or a definition.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/AlgoProjectionDefinition"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "AlgoProjection": {
         "description": "A named projection of a dataset. A PUT sends the definition, or this object with its `definition` member.",
         "externalDocs": {
@@ -40634,6 +40659,162 @@
           "SPARQL"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/algo/{ds}/export": {
+      "post": {
+        "description": "Streams the edges that an algorithm would run on as Arrow IPC streams, read from one commit through the caller's view. The nodes are `index` and `node`, an IRI or a blank node label with `_:`. The edges are `src` and `dst`, which are node indexes, and `weight` for a projection with weights or counts. Without `table` the answer is the stream of the nodes followed by the stream of the edges. The metadata of each schema names the commit, the numbers of nodes and edges, the direction and the definition. Without a direction the edges are read forward, and an undirected projection holds each edge in both directions. The export needs read through the query endpoint and uses the Query limits. A failure after the response has started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graph-algorithms"
+        },
+        "operationId": "exportAlgorithmProjection",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Send only this table.",
+            "in": "query",
+            "name": "table",
+            "schema": {
+              "enum": [
+                "nodes",
+                "edges"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/queryReasoning"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
+          },
+          {
+            "$ref": "#/components/parameters/memoryMb"
+          },
+          {
+            "$ref": "#/components/parameters/maxResultMb"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlgoExportRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.apache.arrow.stream": {
+                "schema": {
+                  "contentMediaType": "application/vnd.apache.arrow.stream",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The tables as Arrow IPC streams.",
+            "headers": {
+              "Sparkles-Branch": {
+                "description": "The branch, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Branch-Id": {
+                "description": "The branch's id, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Commit": {
+                "description": "The commit a read saw, or a write produced.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Dataset-Id": {
+                "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Export a graph projection",
+        "tags": [
+          "Graph algorithms"
+        ],
+        "x-sparkles-permission": "read"
       }
     },
     "/$/algo/{ds}/projections": {

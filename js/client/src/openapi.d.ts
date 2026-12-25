@@ -24,6 +24,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/algo/{ds}/export": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Export a graph projection
+         * @description Streams the edges that an algorithm would run on as Arrow IPC streams, read from one commit through the caller's view. The nodes are `index` and `node`, an IRI or a blank node label with `_:`. The edges are `src` and `dst`, which are node indexes, and `weight` for a projection with weights or counts. Without `table` the answer is the stream of the nodes followed by the stream of the edges. The metadata of each schema names the commit, the numbers of nodes and edges, the direction and the definition. Without a direction the edges are read forward, and an undirected projection holds each edge in both directions. The export needs read through the query endpoint and uses the Query limits. A failure after the response has started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.
+         */
+        post: operations["exportAlgorithmProjection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/algo/{ds}/projections": {
         parameters: EmptyParameters;
         /** List the named projections */
@@ -5442,6 +5457,13 @@ export interface components {
             modes: string[];
             /** @enum {string} */
             source: "dataset" | "default";
+        };
+        /** @description The projection to export. An empty object exports every predicate between resources, except `rdf:type`, of the default graph. */
+        AlgoExportRequest: {
+            /** @description The IRI of the named graph to read in place of the default graph. */
+            graph?: string;
+            /** @description The name of a stored projection, or a definition. */
+            projection?: string | components["schemas"]["AlgoProjectionDefinition"];
         };
         /** @description A named projection of a dataset. A PUT sends the definition, or this object with its `definition` member. */
         AlgoProjection: {
@@ -17686,6 +17708,71 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    exportAlgorithmProjection: {
+        parameters: {
+            query?: {
+                /** @description Send only this table. */
+                table?: "nodes" | "edges";
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoning"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
+                /** @description A lower memory budget, in MiB. */
+                "memory-mb"?: components["parameters"]["memoryMb"];
+                /** @description A lower budget of the serialized result, in MiB. */
+                "max-result-mb"?: components["parameters"]["maxResultMb"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlgoExportRequest"];
+            };
+        };
+        responses: {
+            /** @description The tables as Arrow IPC streams. */
+            200: {
+                headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.apache.arrow.stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

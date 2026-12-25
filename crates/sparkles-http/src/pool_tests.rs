@@ -366,6 +366,37 @@ async fn algorithm(app: &Router, body: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// An export takes its grant from the pool as a query does, and gives it back once its
+/// body is read or dropped.
+#[tokio::test]
+async fn a_projection_export_waits_for_the_memory_pool_and_returns_its_grant() {
+    let s = server(64, Duration::from_millis(200));
+    let export = || {
+        s.app.clone().oneshot(
+            Request::post("/$/algo/ds/export")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+    };
+    let held = pool(&s).try_grant(56 * MB).unwrap();
+    let refused = export().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let response = export().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool(&s).granted() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a finished export returns its grant");
+}
+
 async fn wait_task(st: &AppState, id: &str) -> sparkles_runtime::state::Task {
     let t0 = std::time::Instant::now();
     loop {

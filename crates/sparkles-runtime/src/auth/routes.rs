@@ -303,6 +303,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/{ds}/live/ws", &["GET"]),
     // graph algorithms (F14): a run that writes also needs write on the dataset
     ("/$/algo/{ds}/run", &["POST"]),
+    ("/$/algo/{ds}/export", &["POST"]),
     ("/$/algo/{ds}/projections", &["GET"]),
     ("/$/algo/{ds}/projections/{name}", &["GET", "PUT", "DELETE"]),
     ("/$/commits/{ds}", &["GET"]),
@@ -570,7 +571,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // before the restore guard. Other methods retain their previous policy.
         "/$/algo/{ds}/run" if *method == Method::POST => Caller,
         // Projections are definitions that an admin sets.
-        "/$/algo/{ds}/run" | "/$/algo/{ds}/projections" => Dataset(Read),
+        "/$/algo/{ds}/run" | "/$/algo/{ds}/export" | "/$/algo/{ds}/projections" => Dataset(Read),
         "/$/algo/{ds}/projections/{name}" if get => Dataset(Read),
         "/$/algo/{ds}/projections/{name}" => Dataset(Admin),
         "/$/views/{ds}" | "/{ds}/live" | "/{ds}/live/ws" => Dataset(Read),
@@ -1000,6 +1001,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/geo"
         | "/{ds}/queries/{name}"
         | "/{ds}/live" | "/{ds}/live/ws"
+        | "/$/algo/{ds}/export"
         | "/$/graph/{ds}/groups"
         | "/$/graph/{ds}/facets"
         | "/$/graphrag/{ds}/memberships"

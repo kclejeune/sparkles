@@ -690,6 +690,14 @@ pub(super) fn algorithms(p: &mut Paths) {
             .accepted("A run with `write`, or a view-only run with `keep` and `async`, started as a task. A view-only answer has `joined: true` when it joined a run already in progress.", "Task")
             .errors(&[400, 409, 413, 429, 503, 507]);
 
+        POST "/$/algo/{ds}/export" => "exportAlgorithmProjection", "Export a graph projection"
+            .doc("Streams the edges that an algorithm would run on as Arrow IPC streams, read from one commit through the caller's view. The nodes are `index` and `node`, an IRI or a blank node label with `_:`. The edges are `src` and `dst`, which are node indexes, and `weight` for a projection with weights or counts. Without `table` the answer is the stream of the nodes followed by the stream of the edges. The metadata of each schema names the commit, the numbers of nodes and edges, the direction and the definition. Without a direction the edges are read forward, and an undirected projection holds each edge in both directions. The export needs read through the query endpoint and uses the Query limits. A failure after the response has started aborts the body, and a complete stream ends with the end-of-stream marker of Arrow IPC.")
+            .q_enum("table", &["nodes", "edges"], "Send only this table.")
+            .params(&["branch", "at", "timeout", "queryReasoning", "reasoningProfile", "maxDerived", "memoryMb", "maxResultMb"])
+            .json_req("AlgoExportRequest")
+            .resp_h("200", "The tables as Arrow IPC streams.", Some(media_content([("application/vnd.apache.arrow.stream", string().extra("contentMediaType", "application/vnd.apache.arrow.stream"))])), commit_headers())
+            .errors(&[400, 408, 410, 413, 429, 503, 507]);
+
         GET "/$/algo/{ds}/projections" => "listAlgorithmProjections", "List the named projections"
             .ok("The definitions and the projection cache.", "AlgoProjectionList");
 

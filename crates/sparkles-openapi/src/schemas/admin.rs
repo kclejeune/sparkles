@@ -367,6 +367,10 @@ fn algorithms(put: &mut dyn FnMut(&str, J)) {
         "cache": obj_schema! { *"bytes": int(), *"entries": int() },
         "warning": string() => "Why `algo.json` could not be read. The list is then empty and refuses changes.",
     }};
+    put_closed! { put, "AlgoExportRequest", "The projection to export. An empty object exports every predicate between resources, except `rdf:type`, of the default graph.", "graph-algorithms" => {
+        "projection": one_of([string(), sref("AlgoProjectionDefinition")]) => "The name of a stored projection, or a definition.",
+        "graph": string() => "The IRI of the named graph to read in place of the default graph.",
+    }};
     put_closed! { put, "AlgoRequest", "A run of one algorithm. With `write` the results are written to a graph in batched commits. Without it, `nodes`, `keep`, `async` and `top` make it a view-only run.", "graph-algorithms" => {
         *"algorithm": string_enum(&["pageRank", "betweenness", "wcc", "scc", "labelPropagation", "louvain", "leiden", "nodeSimilarity", "triangleCount", "clustering", "kCore", "bfs", "sssp", "fastRP", "node2vec"]),
         "projection": one_of([string(), sref("AlgoProjectionDefinition")]) => "The name of a stored projection, or a definition.",
