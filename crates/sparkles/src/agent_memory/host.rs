@@ -110,6 +110,7 @@ pub trait MemoryHost {
     fn max_timeout_secs(&self) -> f64;
     fn request_id(&self) -> &str;
     fn cancel(&self) -> Arc<AtomicBool>;
+    fn arrived(&self) -> Instant;
     fn branch(&self) -> Option<&str>;
 
     fn timeout(&self, secs: Option<f64>) -> Result<Duration, ToolError>;
@@ -369,6 +370,10 @@ impl MemoryHost for EmbeddedHost {
 
     fn cancel(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
+    }
+
+    fn arrived(&self) -> Instant {
+        self.arrived
     }
 
     fn branch(&self) -> Option<&str> {

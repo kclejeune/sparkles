@@ -927,10 +927,10 @@ impl Tools<'_> {
         let expect = a.expect.unwrap_or_default();
         o.expect_source = expect.source;
         o.expect_target = expect.target;
-        if let Some(id) = expect.source_id {
-            if id != source_info.id {
-                return Err(ToolError::new("stale-source", 409, "source branch changed"));
-            }
+        if let Some(id) = expect.source_id
+            && id != source_info.id
+        {
+            return Err(ToolError::new("stale-source", 409, "source branch changed"));
         }
         o.expect_target_id = expect.target_id;
         if let Some(v) = a.gate_override {
