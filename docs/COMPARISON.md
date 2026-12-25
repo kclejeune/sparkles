@@ -20,7 +20,7 @@ clustering.
 | QLever | Columnar permutation indexes over RDF. | Lower peak RSS on QLever 0.5.48 under concurrent reads; QLever kept updates in memory. Compare representative queries and answer parity. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
 | Oxigraph | Shared RDF and SPARQL parser crates. | Oxigraph wins tiny single-call lookups. Native apps can move; browser WebAssembly stays on Oxigraph. | [QLever and Oxigraph](compare/qlever-and-oxigraph.md) |
 | Fluree | Commits, point-in-time reads and history. | Sparkles lacks Fluree-style commit signatures and multi-writer quorum (optional SHA-256 digests only). | [Operations](operations/README.md) |
-| Blazegraph / GraphDB / Stardog | Standard RDF, SPARQL 1.1 and rule/shape models. | Blazegraph lacks newer SHACL; no HA quorums, clusters, Kafka/ES connectors or live virtual SQL graphs. | [Blazegraph/GraphDB](compare/blazegraph-and-graphdb.md), [Stardog](compare/stardog.md) |
+| Blazegraph / GraphDB / Stardog | Standard RDF, SPARQL 1.1 and rule/shape models. | Blazegraph lacks newer SHACL. Sparkles has no HA quorums, clusters, Kafka/ES connectors or live virtual SQL graphs. | [Blazegraph/GraphDB](compare/blazegraph-and-graphdb.md), [Stardog](compare/stardog.md) |
 | Property graphs / Neo4j | Directed labeled graphs with edge properties. | SPARQL replaces openCypher and GQL, and RDF 1.2 triple terms model edge properties. Multi-node clusters have no equivalent. | [Property graphs](compare/property-graphs.md) |
 
 See [Benchmarks](BENCHMARKS.md) for numbers, [known tradeoffs](BENCHMARKS.md#known-tradeoffs)
