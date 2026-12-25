@@ -528,6 +528,16 @@ impl SessionStore {
         saved.map(|()| gone.len())
     }
 
+    /// Write the store when an earlier write failed and none succeeded since, so that the
+    /// sessions which ended meanwhile stay ended after a restart.
+    pub fn retry_save(&self) -> Result<()> {
+        let mut map = self.inner.lock();
+        if self.unsaved() {
+            self.save(&mut map)?;
+        }
+        Ok(())
+    }
+
     /// Record the groups an identity has now in its sessions (an OIDC login refreshed
     /// them). Returns how many sessions changed.
     pub fn refresh_groups(&self, who: &Identity) -> Result<usize> {
@@ -656,12 +666,14 @@ mod tests {
         let end: Step = |s, _| s.end_oidc(Some("sid"), None).map(drop);
         let prune: Step = |s, _| s.prune(110, None);
         let flush: Step = |s, _| s.flush();
+        let retry: Step = |s, _| s.retry_save();
         for (name, first, next) in [
             ("remove again", remove, remove),
             ("remove then prune", remove, prune),
             ("remove then flush", remove, flush),
             ("end again", end, end),
             ("end then prune", end, prune),
+            ("end then retry", end, retry),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("sessions.json");

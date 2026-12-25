@@ -801,17 +801,26 @@ async fn oidc_frontchannel_logout(
     // An unknown `sid` starts no revocation, which would make other requests
     // authenticate again. Its answer is the same, so it tells nothing about sessions.
     let known = iss == oidc.issuer && auth.sessions.has_sid(&sid);
-    if known {
-        match auth.sessions.end_oidc(Some(&sid), None) {
-            Ok(n) => tracing::info!(
-                target: "sparkles::audit",
-                event = "frontchannel_logout",
-                sessions = n,
-            ),
-            Err(e) => {
-                tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout");
+    let ended = if known {
+        auth.sessions.end_oidc(Some(&sid), None)
+    } else {
+        // the provider may repeat a logout whose session ended here but was not stored
+        auth.sessions.retry_save().map(|()| 0)
+    };
+    match ended {
+        Ok(n) if known => tracing::info!(
+            target: "sparkles::audit",
+            event = "frontchannel_logout",
+            sessions = n,
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
+            let mut r = json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout");
+            if !known {
+                r.extensions_mut().insert(AuthFailed);
             }
+            return r;
         }
     }
     let mut r = no_store(StatusCode::OK.into_response());
