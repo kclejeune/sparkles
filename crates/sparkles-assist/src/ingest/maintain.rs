@@ -537,6 +537,7 @@ fn retention_inner(r: &mut Run, req: &RetentionRequest) -> Result<Value, Failed>
         "after": after,
         "requireConsolidated": require,
         "graphs": scan["graphs"],
+        "truncated": scan["truncated"],
         "delete": delete,
     });
     if req.dry_run || delete.is_empty() {

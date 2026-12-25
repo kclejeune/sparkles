@@ -10,13 +10,13 @@
 
 use super::ingest::{Renditions, SpanCheck, check_span, parse_span, read_rendition};
 use super::link::{Mention, default_labels};
-use super::{PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, iri};
+use super::{Asserted, PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri};
 use crate::auth::on_branch;
 use crate::mcp::errors::{ErrorContext, ToolError};
 use crate::mcp::render::{LABEL_PREDICATES, Prefixes, Terms};
 use crate::mcp::tools::{Tools, dataset_prefixes};
 use crate::state::Dataset;
-use oxrdf::{NamedNode, Term, Triple};
+use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use serde_json::{Map, Value, json};
 use sparkles::error::Error;
 use sparkles::guard::{GuardLanguage, ValidationSummary};
@@ -32,6 +32,8 @@ const MAX_BRANCHES: usize = 30;
 const MAX_LINK_CHECKS: usize = 150;
 /// The most source text a branch review carries, in bytes.
 const MAX_REVIEW_TEXT: usize = 2 << 20;
+/// The triples, and the reifiers, that one relink moves at most.
+const MAX_RELINKED: usize = 10_000;
 
 fn has_compact_queue_suffix(name: &str, suffix: &str) -> bool {
     let Some(prefix) = name.strip_suffix(suffix) else {
@@ -119,9 +121,21 @@ impl ReifiedFact {
         format!("{} {} {} {}", self.s, self.p, self.o, self.g)
     }
 
-    fn triple_key(&self) -> String {
-        format!("{} {} {}", self.s, self.p, self.o)
+    pub fn triple_key(&self) -> String {
+        super::triple_key(&self.s, &self.p, &self.o)
     }
+}
+
+/// What a review branch changes (`Tools::branch_changes`).
+struct BranchChanges {
+    /// the facts the branch proposes
+    added: Vec<ReifiedFact>,
+    /// the facts of `main` it retracts
+    retracts: Vec<ReifiedFact>,
+    /// how many facts were proposed and rejected on the branch
+    rejected: usize,
+    /// whether the branch holds more facts than were read
+    truncated: bool,
 }
 
 /// Memory bookkeeping that is never a fact to review.
@@ -137,14 +151,54 @@ fn lit(t: &Option<Term>) -> Option<String> {
     }
 }
 
+/// The agent graphs a scan reads at most.
+const MAX_AGENT_GRAPHS: usize = 5000;
+
+/// The agent graphs of the reader's view, at most [`MAX_AGENT_GRAPHS`], and whether there
+/// are more. The query tests the patterns of `agentGraphs`, so the graphs they do not
+/// match never use up the cap.
+pub fn agent_graphs(
+    r: &Reader,
+    memory: &crate::assist::MemorySettings,
+) -> Result<(Vec<NamedNode>, bool), Error> {
+    if memory.agent_graphs.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let patterns: Vec<String> = memory
+        .agent_graphs
+        .iter()
+        .map(|p| {
+            p.split('*')
+                .map(super::regex_text)
+                .collect::<Vec<_>>()
+                .join(".*")
+        })
+        .collect();
+    let q = format!(
+        "SELECT ?g WHERE {{ {{ SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }} }} FILTER(isIRI(?g) && REGEX(STR(?g), {}, \"s\")) }}",
+        oxrdf::Literal::new_simple_literal(format!("^(?:{})$", patterns.join("|")))
+    );
+    let read = r.rows_capped(&q, Vec::new(), MAX_AGENT_GRAPHS)?;
+    let graphs = read
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.into_iter().next() {
+            Some(Some(Term::NamedNode(g))) => Some(g),
+            _ => None,
+        })
+        .collect();
+    Ok((graphs, read.truncated))
+}
+
 /// The reified facts of `r`'s named graphs (`graphs`, or all when empty): live
-/// reifiers when `live`, invalidated ones otherwise, grouped by fact.
+/// reifiers when `live`, invalidated ones otherwise, grouped by fact. At most `limit`
+/// facts are returned, with whether the read left any out.
 pub fn reified_facts(
     r: &Reader,
     graphs: &[NamedNode],
     live: bool,
     limit: usize,
-) -> Result<Vec<ReifiedFact>, Error> {
+) -> Result<(Vec<ReifiedFact>, bool), Error> {
     let values = if graphs.is_empty() {
         String::new()
     } else {
@@ -158,18 +212,21 @@ pub fn reified_facts(
     let q = format!(
         "SELECT ?g ?r ?t ?time ?conf ?quote ?span ?who ?agent WHERE {{ {values} GRAPH ?g {{
           ?r <{RDF_REIFIES}> ?t . {state}
+          FILTER(isIRI(?r) && isTRIPLE(?t) && !isTRIPLE(OBJECT(?t)) && PREDICATE(?t) != <{RDF_REIFIES}>
+            && !STRSTARTS(STR(PREDICATE(?t)), \"{PROV}\") && !STRSTARTS(STR(PREDICATE(?t)), \"{SPK}\"))
           OPTIONAL {{ ?r <{PROV}generatedAtTime> ?time }}
           OPTIONAL {{ ?r <{SPK}confidence> ?conf }}
           OPTIONAL {{ ?r <{SPK}quote> ?quote }}
           OPTIONAL {{ ?r <{PROV}wasDerivedFrom> ?span FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) }}
           OPTIONAL {{ ?r <{PROV}wasGeneratedBy> ?act . ?act <{PROV}wasAssociatedWith> ?who FILTER(STRSTARTS(STR(?who), \"urn:x-sparkles:principal:\")) }}
           OPTIONAL {{ ?r <{PROV}wasGeneratedBy> ?act2 . ?act2 <{PROV}wasAssociatedWith> ?sa . ?sa a <{PROV}SoftwareAgent> ; <http://www.w3.org/2000/01/rdf-schema#label> ?agent }}
-        }} }} ORDER BY ?time LIMIT {}",
-        limit * 4
+        }} }} ORDER BY ?time"
     );
     let mut out: Vec<ReifiedFact> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for row in r.rows(&q, Vec::new())? {
+    let read = r.rows_capped(&q, Vec::new(), limit * 4)?;
+    let mut truncated = read.truncated;
+    for row in read.rows {
         let [
             Some(Term::NamedNode(g)),
             Some(Term::NamedNode(rf)),
@@ -227,6 +284,7 @@ pub fn reified_facts(
             }
             None => {
                 if out.len() >= limit {
+                    truncated = true;
                     continue;
                 }
                 at.insert(f.key(), out.len());
@@ -234,7 +292,7 @@ pub fn reified_facts(
             }
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// The facts of agent graphs that no reifier describes, such as the facts of an import
@@ -250,7 +308,7 @@ pub fn plain_facts(
     }
     let q = format!(
         "SELECT ?g ?s ?p ?o WHERE {{ {} GRAPH ?g {{ ?s ?p ?o
-          FILTER(?s != ?g && !isTRIPLE(?o)
+          FILTER(?s != ?g && !isLiteral(?s) && !isTRIPLE(?o)
             && !STRSTARTS(STR(?p), \"{PROV}\") && !STRSTARTS(STR(?p), \"{SPK}\")
             && ?p != <{RDF_REIFIES}> && ?p != <{DCT}title> && ?p != <{DCT}format> && ?p != <{DCT}modified>)
           FILTER NOT EXISTS {{ ?s <{RDF_REIFIES}> ?any }}
@@ -293,37 +351,23 @@ pub fn plain_facts(
 
 const DCT: &str = "http://purl.org/dc/terms/";
 
-/// The graphs of `r` that assert each triple, by triple key (`s p o`), for the triples
-/// of `facts`.
-pub fn asserting_graphs(
-    r: &Reader,
-    facts: &[ReifiedFact],
-) -> Result<HashMap<String, BTreeSet<String>>, Error> {
-    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut rows: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for f in facts {
-        if let (Some(s), Some(o)) = (super::values_term(&f.s), super::values_term(&f.o))
-            && seen.insert(f.triple_key())
-        {
-            rows.push(format!("({s} {} {o})", f.p));
-        }
-    }
-    for chunk in rows.chunks(200) {
-        let q = format!(
-            "SELECT DISTINCT ?s ?p ?o ?g WHERE {{ VALUES (?s ?p ?o) {{ {} }} {} }}",
-            chunk.join(" "),
-            r.quads("?s ?p ?o", &[])
-        );
-        for row in r.rows(&q, Vec::new())? {
-            if let [Some(s), Some(p), Some(o), Some(Term::NamedNode(g))] = row.as_slice() {
-                out.entry(format!("{s} {p} {o}"))
-                    .or_default()
-                    .insert(g.as_str().to_string());
-            }
-        }
-    }
-    Ok(out)
+/// The graphs of `r` that assert the triple of each of `facts`, by its
+/// [`triple_key`](ReifiedFact::triple_key).
+pub fn asserting_graphs(r: &Reader, facts: &[ReifiedFact]) -> Result<Asserted, Error> {
+    sparkles::agent_memory::stored::asserting_graphs(r, facts.iter().map(|f| (&f.s, &f.p, &f.o)))
+}
+
+/// Whether `f` waits for a review: the view asserts it in its own graph and in no graph
+/// but agent memory. A fact that could not be looked up waits too, so that a person sees
+/// it.
+pub fn unreviewed(
+    f: &ReifiedFact,
+    asserted: &Asserted,
+    memory: &crate::assist::MemorySettings,
+) -> bool {
+    asserted
+        .graphs(&f.triple_key())
+        .is_none_or(|gs| gs.contains(f.g.as_str()) && gs.iter().all(|g| memory.is_agent_graph(g)))
 }
 
 /// The reifiers among `iris` that `r` holds, each with whether it is live.
@@ -769,25 +813,16 @@ impl Tools<'_> {
         let mut terms = Terms::new(&prefixes, 500);
         let target = memory.consolidated_graph.as_deref().map(iri);
         // the agent graphs of the view
-        let mut agent_graphs: Vec<NamedNode> = Vec::new();
-        if !memory.agent_graphs.is_empty() {
-            let q = "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } } LIMIT 5000";
-            for row in r.rows(q, Vec::new()).map_err(eng)? {
-                if let Some(Some(Term::NamedNode(g))) = row.first()
-                    && memory.is_agent_graph(g.as_str())
-                {
-                    agent_graphs.push(g.clone());
-                }
-            }
-        }
+        let (agent_graphs, mut truncated) = agent_graphs(&r, &memory).map_err(eng)?;
         let mut facts: Vec<ReifiedFact> = Vec::new();
-        let mut truncated = false;
         for chunk in agent_graphs.chunks(100) {
             let room = limit + 1 - facts.len().min(limit + 1);
             if room == 0 {
                 break;
             }
-            facts.extend(reified_facts(&r, chunk, true, room).map_err(eng)?);
+            let (more, cut) = reified_facts(&r, chunk, true, room).map_err(eng)?;
+            facts.extend(more);
+            truncated |= cut;
         }
         // facts without a reifier, such as imported harness memory, after the others
         for chunk in agent_graphs.chunks(100) {
@@ -803,12 +838,7 @@ impl Tools<'_> {
         }
         // asserted on main only in agent graphs, and in its own graph
         let graphs_of = asserting_graphs(&r, &facts).map_err(eng)?;
-        facts.retain(|f| {
-            let gs = graphs_of.get(&f.triple_key());
-            gs.is_some_and(|gs| {
-                gs.contains(f.g.as_str()) && gs.iter().all(|g| memory.is_agent_graph(g))
-            })
-        });
+        facts.retain(|f| unreviewed(f, &graphs_of, &memory));
         // §8.10.10: a copy and its original count as one source
         let copies = copy_links(&r, &agent_graphs).map_err(eng)?;
         let linked = |a: &str, b: &str| {
@@ -820,7 +850,7 @@ impl Tools<'_> {
         let mut sigs: Vec<Signals> = Vec::with_capacity(facts.len());
         for f in &facts {
             let mut s = ck.signals(f)?;
-            let others = graphs_of.get(&f.triple_key()).map_or(0, |gs| {
+            let others = graphs_of.graphs(&f.triple_key()).map_or(0, |gs| {
                 gs.iter()
                     .filter(|g| *g != f.g.as_str() && !linked(g, f.g.as_str()))
                     .count()
@@ -999,26 +1029,30 @@ impl Tools<'_> {
         Ok((main, br, bds))
     }
 
-    /// The facts a branch proposes and the facts of `main` it retracts.
+    /// What a branch proposes and retracts, from at most `limit` live and `limit`
+    /// invalidated facts of its view.
     fn branch_changes(
         &self,
         main: &Reader,
         br: &Reader,
         limit: usize,
-    ) -> Result<(Vec<ReifiedFact>, Vec<ReifiedFact>, usize), Error> {
+    ) -> Result<BranchChanges, Error> {
         // a reifier main knows came from main, so main's own later changes (a rejection,
         // a supersession) never read as the branch's proposals
-        let mut added = reified_facts(br, &[], true, limit)?;
+        let (mut added, cut) = reified_facts(br, &[], true, limit)?;
+        let mut truncated = cut;
         let known = reifiers_on(main, added.iter().flat_map(|f| &f.reifiers))?;
         added.retain(|f| f.reifiers.iter().all(|r| !known.contains_key(r.as_str())));
         let on_branch = asserting_graphs(br, &added)?;
         let on_main = asserting_graphs(main, &added)?;
+        // a fact that could not be looked up stays listed, so that a person sees it
         added.retain(|f| {
             let k = f.triple_key();
-            on_branch.get(&k).is_some_and(|g| g.contains(f.g.as_str()))
-                && !on_main.get(&k).is_some_and(|g| g.contains(f.g.as_str()))
+            on_branch.in_graph(&k, f.g.as_str()) != Some(false)
+                && on_main.in_graph(&k, f.g.as_str()) != Some(true)
         });
-        let gone = reified_facts(br, &[], false, limit)?;
+        let (gone, cut) = reified_facts(br, &[], false, limit)?;
+        truncated |= cut;
         let known = reifiers_on(main, gone.iter().flat_map(|f| &f.reifiers))?;
         let gone_branch = asserting_graphs(br, &gone)?;
         let gone_main = asserting_graphs(main, &gone)?;
@@ -1026,13 +1060,10 @@ impl Tools<'_> {
         let mut rejected = 0usize;
         for f in gone {
             let k = f.triple_key();
-            let still = gone_branch
-                .get(&k)
-                .is_some_and(|g| g.contains(f.g.as_str()));
-            if still {
+            if gone_branch.in_graph(&k, f.g.as_str()) != Some(false) {
                 continue;
             }
-            let on_m = gone_main.get(&k).is_some_and(|g| g.contains(f.g.as_str()));
+            let on_m = gone_main.in_graph(&k, f.g.as_str()) == Some(true);
             // live on main: the branch retracts it; unknown to main: made and rejected
             // on the branch
             let live_on_main = f
@@ -1046,7 +1077,12 @@ impl Tools<'_> {
                 rejected += 1;
             }
         }
-        Ok((added, retracts, rejected))
+        Ok(BranchChanges {
+            added,
+            retracts,
+            rejected,
+            truncated,
+        })
     }
 
     pub(super) fn branch_counts(
@@ -1057,10 +1093,10 @@ impl Tools<'_> {
         ctx: &ErrorContext,
     ) -> Result<(usize, usize), ToolError> {
         let (main, br, _) = self.branch_readers(ds, b, deadline, ctx)?;
-        let (a, r, _) = self
+        let changes = self
             .branch_changes(&main, &br, MAX_INBOX_FACTS)
             .map_err(|e| ctx.engine(e))?;
-        Ok((a.len(), r.len()))
+        Ok((changes.added.len(), changes.retracts.len()))
     }
 
     /// The review of one branch (§7.10): its proposed facts with their signals and
@@ -1081,7 +1117,12 @@ impl Tools<'_> {
         let deadline = self.call.arrived + timeout;
         let (main, br, bds) = self.branch_readers(ds, b, deadline, &ctx)?;
         let eng = |e: Error| ctx.engine(e);
-        let (added, retracts, rejected) = self.branch_changes(&main, &br, limit).map_err(eng)?;
+        let BranchChanges {
+            added,
+            retracts,
+            rejected,
+            truncated,
+        } = self.branch_changes(&main, &br, limit).map_err(eng)?;
         let mut terms = Terms::new(&prefixes, 500);
         // signals over the branch, links and corroboration against main
         let on_main = asserting_graphs(&main, &added).map_err(eng)?;
@@ -1089,10 +1130,10 @@ impl Tools<'_> {
         let mut sigs = Vec::new();
         for f in &added {
             let mut s = ck.signals(f)?;
-            s.corroboration = if on_main.contains_key(&f.triple_key()) {
-                "pass"
-            } else {
-                "none"
+            s.corroboration = match on_main.graphs(&f.triple_key()) {
+                Some(gs) if !gs.is_empty() => "pass",
+                Some(_) => "none",
+                None => "unchecked",
             };
             sigs.push(s);
         }
@@ -1155,7 +1196,10 @@ impl Tools<'_> {
                 rend_iris.insert(r.to_string());
             }
         }
-        for s in super::ingest::list_sources(&br, &[], 50, None).map_err(eng)? {
+        for s in super::ingest::list_sources(&br, &[], 50, None, false)
+            .map_err(eng)?
+            .0
+        {
             let fresh = !main
                 .ask(
                     &format!(
@@ -1253,6 +1297,7 @@ impl Tools<'_> {
             "facts": facts,
             "retracts": retracts,
             "rejected": rejected,
+            "truncated": truncated,
             "entities": entities,
             "sources": sources,
             "prefixes": terms.used(),
@@ -1309,24 +1354,47 @@ impl Tools<'_> {
             "http://www.w3.org/2000/01/rdf-schema#label",
             super::SKOS_ALT,
         ];
+        let too_many = |what: &str| {
+            ToolError::new(
+                "too-many-triples",
+                422,
+                format!(
+                    "over {MAX_RELINKED} {what} name <{}>; nothing was written",
+                    from.as_str()
+                ),
+            )
+            .hint("rename the entity with sparql_update")
+        };
+        let bind = || vec![("x".into(), from.clone().into())];
         let q = format!(
-            "SELECT ?g ?s ?p ?o WHERE {{ {{ {} }} UNION {{ {} }} }} LIMIT 10000",
+            "SELECT ?g ?s ?p ?o WHERE {{ {{ {} }} UNION {{ {} }} }}",
             r.quads("?s ?p ?o FILTER(?s = ?x)", &[]),
             r.quads("?s ?p ?o FILTER(?o = ?x)", &[]),
         );
         let mut del: BTreeMap<String, String> = BTreeMap::new();
         let mut ins: BTreeMap<String, String> = BTreeMap::new();
+        let mut stored = StoredTerms::default();
+        let named = |t: &Term| matches!(t, Term::NamedNode(n) if n == from);
         let swap = |t: &Term| -> Term {
-            match t {
-                Term::NamedNode(n) if n == from => to.clone().into(),
-                t => t.clone(),
+            if named(t) {
+                to.clone().into()
+            } else {
+                t.clone()
             }
         };
-        let nt = super::assert::nt;
-        for row in r
-            .rows(&q, vec![("x".into(), from.clone().into())])
-            .map_err(eng)?
-        {
+        let mut add = |to: &mut BTreeMap<String, String>,
+                       g: &NamedNode,
+                       (s, p, o): (&Term, &NamedNode, &Term)| {
+            let line = stored.statement(s, p, o);
+            let body = to.entry(g.as_str().to_string()).or_default();
+            body.push_str(&line);
+            body.push_str(" .\n");
+        };
+        let read = r.rows_capped(&q, bind(), MAX_RELINKED).map_err(eng)?;
+        if read.truncated {
+            return Err(too_many("triples"));
+        }
+        for row in &read.rows {
             let [
                 Some(Term::NamedNode(g)),
                 Some(s),
@@ -1336,47 +1404,40 @@ impl Tools<'_> {
             else {
                 continue;
             };
-            let line = format!("{} {p} {} .\n", nt(s), nt(o));
-            del.entry(g.to_string()).or_default().push_str(&line);
-            let is_own = matches!(s, Term::NamedNode(n) if n == from) && own.contains(&p.as_str());
-            if !is_own {
-                ins.entry(g.to_string()).or_default().push_str(&format!(
-                    "{} {p} {} .\n",
-                    nt(&swap(s)),
-                    nt(&swap(o))
-                ));
+            add(&mut del, g, (s, p, o));
+            if !(named(s) && own.contains(&p.as_str())) {
+                add(&mut ins, g, (&swap(s), p, &swap(o)));
             }
         }
         // reifiers of triples that name it
         let q = format!(
-            "SELECT ?g ?r ?t WHERE {{ {} }} LIMIT 10000",
-            r.quads(&format!("?r <{RDF_REIFIES}> ?t"), &[])
+            "SELECT ?g ?r ?t WHERE {{ {} }}",
+            r.quads(
+                &format!(
+                    "?r <{RDF_REIFIES}> ?t FILTER(isTRIPLE(?t) && (sameTerm(SUBJECT(?t), ?x) || sameTerm(OBJECT(?t), ?x)))"
+                ),
+                &[]
+            )
         );
-        for row in r.rows(&q, Vec::new()).map_err(eng)? {
+        let reifies = iri(RDF_REIFIES);
+        let read = r.rows_capped(&q, bind(), MAX_RELINKED).map_err(eng)?;
+        if read.truncated {
+            return Err(too_many("reifiers of triples that"));
+        }
+        for row in &read.rows {
             let [Some(Term::NamedNode(g)), Some(rf), Some(Term::Triple(t))] = row.as_slice() else {
                 continue;
             };
             let s: Term = t.subject.clone().into();
-            let names_it =
-                s == Term::NamedNode(from.clone()) || t.object == Term::NamedNode(from.clone());
-            if !names_it {
-                continue;
-            }
-            let old = format!(
-                "{} <{RDF_REIFIES}> {} .\n",
-                nt(rf),
-                nt(&Term::Triple(t.clone()))
-            );
-            del.entry(g.to_string()).or_default().push_str(&old);
-            let own_fact =
-                s == Term::NamedNode(from.clone()) && own.contains(&t.predicate.as_str());
-            if !own_fact && let Term::NamedNode(ns) = swap(&s) {
-                let nt3 = Triple::new(ns, t.predicate.clone(), swap(&t.object));
-                ins.entry(g.to_string()).or_default().push_str(&format!(
-                    "{} <{RDF_REIFIES}> {} .\n",
-                    nt(rf),
-                    nt(&Term::Triple(Box::new(nt3)))
-                ));
+            add(&mut del, g, (rf, &reifies, &Term::Triple(t.clone())));
+            if !(named(&s) && own.contains(&t.predicate.as_str())) {
+                let subject: NamedOrBlankNode = if named(&s) {
+                    to.clone().into()
+                } else {
+                    t.subject.clone()
+                };
+                let new = Triple::new(subject, t.predicate.clone(), swap(&t.object));
+                add(&mut ins, g, (rf, &reifies, &Term::Triple(Box::new(new))));
             }
         }
         if del.is_empty() {
@@ -1386,29 +1447,22 @@ impl Tools<'_> {
                 format!("<{}> occurs nowhere you can write", from.as_str()),
             ));
         }
-        let block = |m: &BTreeMap<String, String>| -> String {
-            m.iter()
-                .map(|(g, body)| {
-                    super::assert::graph_block(
-                        &iri(g.trim_start_matches('<').trim_end_matches('>')),
-                        body,
-                    )
-                })
-                .collect()
-        };
-        let mut text = format!("DELETE DATA {{\n{}}}", block(&del));
+        let mut text = stored.delete(&del);
         if !ins.is_empty() {
-            text.push_str(&format!(" ;\nINSERT DATA {{\n{}}}", block(&ins)));
+            text.push_str(" ;\n");
+            text.push_str(&stored.insert(&ins));
         }
-        self.write_update(ds, &text, message, deadline, &ctx)
+        self.write_update(ds, &text, stored.bindings(), message, deadline, &ctx)
     }
 
     /// Run a SPARQL Update as the caller on the dataset the call works on, under its
-    /// write view and the guard, and answer the commit.
-    pub fn write_update(
+    /// write view and the guard, and answer the commit. `bindings` are the terms its
+    /// variables stand for.
+    fn write_update(
         &self,
         ds: &Arc<Dataset>,
         text: &str,
+        bindings: Vec<(String, Term)>,
         message: Option<Arc<str>>,
         deadline: Instant,
         ctx: &ErrorContext,
@@ -1436,6 +1490,7 @@ impl Tools<'_> {
             .map_err(|e| ctx.engine(e))?;
         opts.forbid_remote_load = true;
         opts.forbid_file_load = true;
+        opts.initial_bindings = bindings;
         opts.write = sparkles::guard::WriteOptions {
             bypass_validation: false,
             deadline: Some(deadline),

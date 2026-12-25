@@ -17,7 +17,9 @@
 //!   only when the update still goes to that branch, since another branch can have a head
 //!   of the same number.
 
-use super::inbox::{ReifiedFact, asserting_graphs, copy_links, plain_facts, reified_facts};
+use super::inbox::{
+    ReifiedFact, agent_graphs, asserting_graphs, copy_links, plain_facts, reified_facts,
+};
 use super::{PROV, RDF_TYPE, Reader, SPK, policy, values_iris};
 use crate::mcp::Outcome;
 use crate::mcp::errors::{ErrorContext, ToolError};
@@ -35,8 +37,6 @@ use std::time::Instant;
 const MEM: &str = "urn:x-sparkles:mem:";
 const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const DCT: &str = "http://purl.org/dc/terms/";
-/// The agent graphs a scan reads at most.
-const MAX_GRAPHS: usize = 5000;
 /// The facts a consolidation scan reads by default and at most.
 const SCAN_FACTS: u64 = 20_000;
 const MAX_SCAN_FACTS: u64 = 100_000;
@@ -76,6 +76,8 @@ struct SessionScan {
     graphs: Vec<Value>,
     /// the graphs to delete
     delete: Vec<String>,
+    /// whether the branch has more agent graphs than were read
+    truncated: bool,
 }
 
 /// One triple of agent memory with the graphs and reifiers that assert it.
@@ -83,26 +85,6 @@ struct Repeated {
     fact: ReifiedFact,
     graphs: BTreeSet<String>,
     reifiers: BTreeSet<String>,
-}
-
-/// The agent graphs of the reader's view.
-fn agent_graphs(
-    r: &Reader,
-    memory: &crate::assist::MemorySettings,
-) -> Result<Vec<NamedNode>, Error> {
-    let mut out = Vec::new();
-    if memory.agent_graphs.is_empty() {
-        return Ok(out);
-    }
-    let q = format!("SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }} LIMIT {MAX_GRAPHS}");
-    for row in r.rows(&q, Vec::new())? {
-        if let Some(Some(Term::NamedNode(g))) = row.first()
-            && memory.is_agent_graph(g.as_str())
-        {
-            out.push(g.clone());
-        }
-    }
-    Ok(out)
 }
 
 /// Whether a triple describes memory itself (a session, a source, a chunk) rather than
@@ -149,7 +131,7 @@ impl Tools<'_> {
         let r = self.reader(&ds, None, None, Some(false), deadline, &ctx)?;
         let eng = |e: Error| ctx.engine(e);
         let memory = crate::assist::memory_settings(&self.server.state, &ds);
-        let graphs = agent_graphs(&r, &memory).map_err(eng)?;
+        let (graphs, mut truncated) = agent_graphs(&r, &memory).map_err(eng)?;
         // the live facts of agent memory, reified ones first
         let mut facts: Vec<ReifiedFact> = Vec::new();
         for chunk in graphs.chunks(100) {
@@ -157,7 +139,9 @@ impl Tools<'_> {
             if room == 0 {
                 break;
             }
-            facts.extend(reified_facts(&r, chunk, true, room).map_err(eng)?);
+            let (more, cut) = reified_facts(&r, chunk, true, room).map_err(eng)?;
+            facts.extend(more);
+            truncated |= cut;
         }
         for chunk in graphs.chunks(100) {
             let room = (limit + 1).saturating_sub(facts.len());
@@ -166,7 +150,7 @@ impl Tools<'_> {
             }
             facts.extend(plain_facts(&r, chunk, room).map_err(eng)?);
         }
-        let truncated = facts.len() > limit;
+        truncated |= facts.len() > limit;
         facts.truncate(limit);
         let scanned = facts.len();
         facts.retain(|f| {
@@ -207,9 +191,8 @@ impl Tools<'_> {
         let reps: Vec<ReifiedFact> = repeated.iter().map(|x| x.fact.clone()).collect();
         let asserted = asserting_graphs(&r, &reps).map_err(eng)?;
         repeated.retain(|x| {
-            let key = format!("{} {} {}", x.fact.s, x.fact.p, x.fact.o);
             asserted
-                .get(&key)
+                .graphs(&x.fact.triple_key())
                 .is_none_or(|gs| gs.iter().all(|g| memory.is_agent_graph(g)))
         });
         repeated.sort_by(|a, b| {
@@ -238,7 +221,7 @@ impl Tools<'_> {
             "commit": r.commit(),
             "agentGraphs": graphs.len(),
             "scanned": scanned,
-            "truncated": truncated || more || graphs.len() >= MAX_GRAPHS,
+            "truncated": truncated || more,
             "minSources": min,
             "repeated": list,
             "entities": entities,
@@ -271,6 +254,7 @@ impl Tools<'_> {
             commit,
             mut graphs,
             mut delete,
+            mut truncated,
         } = on_main;
         let mut head = commit;
         let mut target = WriteTarget::existing(sparkles::branch::MAIN, ds.store.branch_id());
@@ -306,6 +290,7 @@ impl Tools<'_> {
                 let held =
                     on_branch.judge_sessions(&branch, &memory, &rule, after, deadline, &ctx)?;
                 head = held.commit;
+                truncated |= held.truncated;
                 delete.retain(|g| held.delete.contains(g));
                 for entry in &mut graphs {
                     let g = entry["graph"].clone();
@@ -333,6 +318,7 @@ impl Tools<'_> {
             "requireConsolidated": rule.require_consolidated,
             "graphs": graphs,
             "delete": delete,
+            "truncated": truncated,
         })))
     }
 
@@ -360,8 +346,8 @@ impl Tools<'_> {
     ) -> Result<SessionScan, ToolError> {
         let r = self.reader(ds, None, None, Some(false), deadline, ctx)?;
         let eng = |e: Error| ctx.engine(e);
-        let sessions: Vec<NamedNode> = agent_graphs(&r, memory)
-            .map_err(eng)?
+        let (graphs, truncated) = agent_graphs(&r, memory).map_err(eng)?;
+        let sessions: Vec<NamedNode> = graphs
             .into_iter()
             .filter(|g| rule.covers(g.as_str()))
             .collect();
@@ -398,10 +384,12 @@ impl Tools<'_> {
             }
             if rule.require_consolidated {
                 let gs = std::slice::from_ref(g);
-                let mut facts = reified_facts(&r, gs, true, RETENTION_FACTS + 1).map_err(eng)?;
+                let (mut facts, cut) =
+                    reified_facts(&r, gs, true, RETENTION_FACTS + 1).map_err(eng)?;
                 let room = (RETENTION_FACTS + 1).saturating_sub(facts.len());
                 facts.extend(plain_facts(&r, gs, room).map_err(eng)?);
-                if facts.len() > RETENTION_FACTS {
+                // facts that were not read may be unconsolidated
+                if cut || facts.len() > RETENTION_FACTS {
                     j["kept"] = "too-many-facts".into();
                     graphs.push(j);
                     continue;
@@ -411,9 +399,8 @@ impl Tools<'_> {
                 let open = facts
                     .iter()
                     .filter(|f| {
-                        let key = format!("{} {} {}", f.s, f.p, f.o);
                         asserted
-                            .get(&key)
+                            .graphs(&f.triple_key())
                             .is_none_or(|gs| gs.iter().all(|x| memory.is_agent_graph(x)))
                     })
                     .count();
@@ -433,6 +420,7 @@ impl Tools<'_> {
             commit: r.commit(),
             graphs,
             delete,
+            truncated,
         })
     }
 }

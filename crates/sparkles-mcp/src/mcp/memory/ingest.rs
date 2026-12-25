@@ -14,8 +14,8 @@
 //! with the caller's graph view, exactly as `assert_facts` does, and the read tools read
 //! the caller's view, so a source in a hidden graph is never listed, read or cited.
 
-use super::assert::{date_time, graph_block, literal, now_ms, nt, principal_iri, uuid_v5};
-use super::{PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, iri, iri_arg};
+use super::assert::{date_time, literal, now_ms, nt, principal_iri, uuid_v5};
+use super::{PROV, RDF_REIFIES, RDF_TYPE, Reader, SPK, StoredTerms, iri, iri_arg};
 use crate::auth::{Endpoint, Level};
 use crate::mcp::errors::ToolError;
 use crate::mcp::render::{Prefixes, Terms};
@@ -112,8 +112,6 @@ const CHUNK_MIN: usize = 1000;
 const MAX_READ: u64 = 20;
 /// The most sources `list_sources` returns.
 const MAX_SOURCES: u64 = 200;
-/// The most sources `list_sources` reads before its `needsExtraction` filter.
-const MAX_FILTERED: usize = 5000;
 /// The most profiles a dataset keeps.
 pub const MAX_PROFILES: usize = 50;
 /// The most classes and predicates an explicit profile lists.
@@ -1558,15 +1556,14 @@ impl Tools<'_> {
         out["reanchored"] = anchoring.reanchored.into();
         out["retracted"] = anchoring.retracted.into();
         out["copied"] = anchoring.copied.into();
+        let body = |lines: String| BTreeMap::from([(graph.as_str().to_string(), lines)]);
         let mut update = String::new();
         if !del.is_empty() {
-            update.push_str("DELETE DATA {\n");
-            update.push_str(&graph_block(&graph, &del));
-            update.push_str("} ;\n");
+            update.push_str(&anchoring.stored.delete(&body(del)));
+            update.push_str(" ;\n");
         }
-        update.push_str("INSERT DATA {\n");
-        update.push_str(&graph_block(&graph, &ins));
-        update.push('}');
+        update.push_str(&anchoring.stored.insert(&body(ins)));
+        opts.initial_bindings = anchoring.stored.bindings();
         let dry_run = a.dry_run.unwrap_or(false);
         let message = message.or_else(|| {
             Some(Arc::from(format!(
@@ -1711,18 +1708,15 @@ impl Tools<'_> {
         let r = self.reader(&ds, a.at_commit, None, Some(false), deadline, &ctx)?;
         let eng = |e: Error| ctx.engine(e);
         let needs = a.needs_extraction.unwrap_or(false);
-        // the filter applies after the listing, so the listing reads further
-        let read = if needs {
-            MAX_FILTERED
-        } else {
-            limit as usize + 1
-        };
-        let mut sources =
-            list_sources(&r, &graphs, read, a.graph_prefix.as_deref()).map_err(eng)?;
-        if needs {
-            sources.retain(|s| s.needs_extraction);
-        }
-        let truncated = sources.len() > limit as usize;
+        let (sources, cut) = list_sources(
+            &r,
+            &graphs,
+            limit as usize + 1,
+            a.graph_prefix.as_deref(),
+            needs,
+        )
+        .map_err(eng)?;
+        let truncated = cut || sources.len() > limit as usize;
         let mut terms = Terms::new(&prefixes, 500);
         let list: Vec<Value> = sources
             .iter()
@@ -2109,9 +2103,10 @@ impl<'q> QuoteIndex<'q> {
 }
 
 /// What a re-anchoring pass writes in the source's graph: statements to insert and to
-/// delete, and its counts.
+/// delete, the bindings of the stored blank nodes they name, and its counts.
 #[derive(Default)]
 struct Anchoring {
+    stored: StoredTerms,
     ins: String,
     del: String,
     reanchored: u64,
@@ -2198,12 +2193,6 @@ fn live_by_triple(r: &Reader, g: &NamedNode) -> Result<HashMap<String, Vec<Named
     Ok(out)
 }
 
-/// A triple as N-Triples-star text, for `<<( … )>>` and for a plain statement.
-fn triple_text(t: &oxrdf::Triple) -> String {
-    let s: Term = t.subject.clone().into();
-    format!("{} {} {}", nt(&s), t.predicate, nt(&t.object))
-}
-
 /// The name a new reifier or activity of a re-anchoring gets.
 fn minted(dataset_id: &uuid::Uuid, name: &str) -> NamedNode {
     iri(&format!(
@@ -2247,7 +2236,7 @@ fn anchored_iri(target: &ReanchorTarget<'_>, old: &NamedNode) -> NamedNode {
 
 /// One new reifier of `t` at `[a, b)` of the new rendition, derived from `old`.
 fn anchored_reifier(
-    out: &mut String,
+    out: &mut Anchoring,
     target: &ReanchorTarget<'_>,
     t: &oxrdf::Triple,
     old: &NamedNode,
@@ -2263,10 +2252,10 @@ fn anchored_reifier(
     } = *target;
     let rf = anchored_iri(target, old);
     let span = span_iri(rendition.as_str(), a, b);
+    let triple = out.stored.triple(t);
     let _ = writeln!(
-        out,
-        "{rf} <{RDF_REIFIES}> <<( {} )>> ; <{PROV}wasGeneratedBy> {act} ; <{PROV}generatedAtTime> {at} ; <{PROV}wasDerivedFrom> {span} , {source} , {old} ; <{SPK}quote> {} .",
-        triple_text(t),
+        out.ins,
+        "{rf} <{RDF_REIFIES}> <<( {triple} )>> ; <{PROV}wasGeneratedBy> {act} ; <{PROV}generatedAtTime> {at} ; <{PROV}wasDerivedFrom> {span} , {source} , {old} ; <{SPK}quote> {} .",
         Literal::new_simple_literal(quote),
     );
 }
@@ -2305,7 +2294,7 @@ fn reanchor_pass(
             (t.clone(), other)
         });
         if let (Some(span), Some(q)) = (found, q.as_deref()) {
-            anchored_reifier(&mut out.ins, target, t, rf, span, q);
+            anchored_reifier(out, target, t, rf, span, q);
             out.reanchored += 1;
             e.1 = true;
         }
@@ -2317,8 +2306,10 @@ fn reanchor_pass(
         .collect();
     gone.sort_by(|a, b| a.0.cmp(&b.0));
     for (key, t) in gone {
-        let tt = triple_text(&t);
-        if r.ask(&format!("ASK {{ GRAPH {g} {{ {tt} }} }}"), Vec::new())? {
+        let mut terms = StoredTerms::default();
+        let asked = format!("ASK {{ GRAPH {g} {{ {} }} }}", terms.triple(&t));
+        if r.ask(&asked, terms.bindings())? {
+            let tt = out.stored.triple(&t);
             let _ = writeln!(out.del, "{tt} .");
         }
         for rf in live.get(&key).into_iter().flatten() {
@@ -2438,8 +2429,9 @@ fn reanchor_from_pass(
             if !recorded.insert(anchored_iri(target, rf)) {
                 continue;
             }
-            let _ = writeln!(out.ins, "{} .", triple_text(t));
-            anchored_reifier(&mut out.ins, target, t, rf, span, q);
+            let tt = out.stored.triple(t);
+            let _ = writeln!(out.ins, "{tt} .");
+            anchored_reifier(out, target, t, rf, span, q);
             out.copied += 1;
         }
     }
@@ -2520,22 +2512,43 @@ fn lit(t: &Option<Term>) -> Option<String> {
     }
 }
 
-/// The sources registered in `graphs` (every graph when empty) of the view, at most
-/// `limit`, with their counts.
+/// The live reifiers that show an extraction of a rendition (§8.10.5): each cites a span
+/// of `?rend` through an activity that neither the import nor a re-anchoring made.
+fn extracted() -> String {
+    format!(
+        "?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span ; <{PROV}wasGeneratedBy> ?act \
+         FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) BIND(IRI(STRBEFORE(STR(?span), \"#char=\")) AS ?rend) \
+         FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} \
+         FILTER NOT EXISTS {{ ?act a <{SPK}Reanchoring> }} \
+         FILTER NOT EXISTS {{ ?act <{PROV}wasAssociatedWith> ?sa . ?sa <{RDFS_LABEL}> ?n FILTER(STRSTARTS(STR(?n), \"{IMPORT_AGENT}\")) }}"
+    )
+}
+
+/// The sources registered in `graphs` (every graph when empty) of the view, with their
+/// counts, from at most `limit` rows, and whether there are more rows. With `needs` only
+/// the sources that need extraction, which the query selects, so that the cap counts no
+/// others.
 pub fn list_sources(
     r: &Reader,
     graphs: &[NamedNode],
     limit: usize,
     prefix: Option<&str>,
-) -> Result<Vec<SourceInfo>, Error> {
-    let filter = prefix.map_or_else(String::new, |p| {
+    needs: bool,
+) -> Result<(Vec<SourceInfo>, bool), Error> {
+    let mut filter = prefix.map_or_else(String::new, |p| {
         format!(
             " FILTER(STRSTARTS(STR(?g), {}))",
             Literal::new_simple_literal(p)
         )
     });
+    if needs {
+        filter.push_str(&format!(
+            " FILTER(!BOUND(?inv)) MINUS {{ SELECT DISTINCT ?g ?rend WHERE {{ {} }} }}",
+            r.quads(&extracted(), graphs)
+        ));
+    }
     let q = format!(
-        "SELECT ?g ?src ?rend ?title ?fmt ?dig ?len ?inv WHERE {{ {}{filter} }} ORDER BY ?g ?src LIMIT {limit}",
+        "SELECT ?g ?src ?rend ?title ?fmt ?dig ?len ?inv WHERE {{ {}{filter} }} ORDER BY ?g ?src",
         r.quads(
             &format!(
                 "?src <{SPK}rendition> ?rend OPTIONAL {{ ?src <{DCT_TITLE}> ?title }} OPTIONAL {{ ?src <{DCT_FORMAT}> ?fmt }} OPTIONAL {{ ?src <{SPK}contentDigest> ?dig }} OPTIONAL {{ ?rend <{SPK}length> ?len }} OPTIONAL {{ ?src <{PROV}invalidatedAtTime> ?inv }}"
@@ -2544,7 +2557,8 @@ pub fn list_sources(
         )
     );
     let mut out: Vec<SourceInfo> = Vec::new();
-    for row in r.rows(&q, Vec::new())? {
+    let read = r.rows_capped(&q, Vec::new(), limit)?;
+    for row in read.rows {
         let [
             Some(Term::NamedNode(g)),
             Some(Term::NamedNode(src)),
@@ -2642,25 +2656,13 @@ pub fn list_sources(
                 }
             }
         }
-        // §8.10.5: a rendition has an extraction when a live fact cites a span of it
-        // through an activity that neither the import nor a re-anchoring made
         let q = format!(
             "SELECT DISTINCT ?rend WHERE {{ VALUES ?rend {{ {} }} {} }}",
             idx.iter()
                 .map(|&i| out[i].rendition.to_string())
                 .collect::<Vec<_>>()
                 .join(" "),
-            r.quads_in(
-                &format!(
-                    "?r <{RDF_REIFIES}> ?t ; <{PROV}wasDerivedFrom> ?span ; <{PROV}wasGeneratedBy> ?act \
-                     FILTER(isIRI(?span) && CONTAINS(STR(?span), \"#char=\")) BIND(IRI(STRBEFORE(STR(?span), \"#char=\")) AS ?rend) \
-                     FILTER NOT EXISTS {{ ?r <{PROV}wasInvalidatedBy> ?x }} \
-                     FILTER NOT EXISTS {{ ?act a <{SPK}Reanchoring> }} \
-                     FILTER NOT EXISTS {{ ?act <{PROV}wasAssociatedWith> ?sa . ?sa <{RDFS_LABEL}> ?n FILTER(STRSTARTS(STR(?n), \"{IMPORT_AGENT}\")) }}"
-                ),
-                std::slice::from_ref(&g),
-                "eg"
-            )
+            r.quads_in(&extracted(), std::slice::from_ref(&g), "eg")
         );
         let extracted: HashSet<String> = r
             .rows(&q, Vec::new())?
@@ -2675,7 +2677,7 @@ pub fn list_sources(
                 out[i].invalidated.is_none() && !extracted.contains(out[i].rendition.as_str());
         }
     }
-    Ok(out)
+    Ok((out, read.truncated))
 }
 
 struct ProfileClass {

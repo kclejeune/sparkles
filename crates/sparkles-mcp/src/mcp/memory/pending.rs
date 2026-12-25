@@ -18,14 +18,15 @@
 //! memory, is as old as the time the server first counted its graph, which is kept in the
 //! dataset's `review.json` so that a restart does not reset it.
 
-use super::inbox::{asserting_graphs, branch_review_kind, plain_facts, reified_facts};
+use super::inbox::{
+    agent_graphs, asserting_graphs, branch_review_kind, plain_facts, reified_facts, unreviewed,
+};
 use crate::auth::{Level, Principal, on_branch};
 use crate::mcp::errors::ToolError;
 use crate::mcp::render::escape_into;
 use crate::mcp::tools::Tools;
 use crate::mcp::{Call, McpServer};
 use crate::state::{AppState, Dataset};
-use oxrdf::NamedNode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -436,24 +437,16 @@ fn count(
     let r = t.reader(ds, None, None, Some(false), deadline, &ctx)?;
     let eng = |e| ctx.engine(e);
     // the unreviewed facts, as the inbox finds them
-    let mut agent_graphs: Vec<NamedNode> = Vec::new();
-    if !memory.agent_graphs.is_empty() {
-        let q = "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } } LIMIT 5000";
-        for row in r.rows(q, Vec::new()).map_err(eng)? {
-            if let Some(Some(oxrdf::Term::NamedNode(g))) = row.first()
-                && memory.is_agent_graph(g.as_str())
-            {
-                agent_graphs.push(g.clone());
-            }
-        }
-    }
+    let (agent_graphs, mut truncated) = agent_graphs(&r, memory).map_err(eng)?;
     let mut facts = Vec::new();
     for chunk in agent_graphs.chunks(100) {
         let room = (MAX_COUNTED + 1).saturating_sub(facts.len());
         if room == 0 {
             break;
         }
-        facts.extend(reified_facts(&r, chunk, true, room).map_err(eng)?);
+        let (more, cut) = reified_facts(&r, chunk, true, room).map_err(eng)?;
+        facts.extend(more);
+        truncated |= cut;
     }
     for chunk in agent_graphs.chunks(100) {
         let room = (MAX_COUNTED + 1).saturating_sub(facts.len());
@@ -462,16 +455,10 @@ fn count(
         }
         facts.extend(plain_facts(&r, chunk, room).map_err(eng)?);
     }
-    let truncated = facts.len() > MAX_COUNTED;
+    truncated |= facts.len() > MAX_COUNTED;
     facts.truncate(MAX_COUNTED);
     let graphs_of = asserting_graphs(&r, &facts).map_err(eng)?;
-    facts.retain(|f| {
-        graphs_of
-            .get(&format!("{} {} {}", f.s, f.p, f.o))
-            .is_some_and(|gs| {
-                gs.contains(f.g.as_str()) && gs.iter().all(|g| memory.is_agent_graph(g))
-            })
-    });
+    facts.retain(|f| unreviewed(f, &graphs_of, memory));
     // the graphs whose facts have no time are as old as their first count
     let mut seen: BTreeMap<String, i64> = crate::assist::read_file(st, ds, SEEN_FILE)
         .ok()
