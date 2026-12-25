@@ -538,6 +538,13 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Whether `e` says that the server has no such route, as an older server or a build without
+ * the feature answers. Any other failure says nothing about the feature.
+ */
+export const routeMissing = (e: unknown): boolean =>
+  e instanceof ApiError && [404, 405, 501].includes(e.status);
+
 function budgetOf(body: Record<string, unknown>): Budget | undefined {
   const kind = body.budget;
   if (

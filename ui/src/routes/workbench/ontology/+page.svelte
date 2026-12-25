@@ -42,6 +42,7 @@
   import { branchAccess } from '$lib/workbench/access.svelte';
   import { callerSessionKey } from '$lib/auth';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
+  import { WorkbenchSide } from '$lib/workbench-side.svelte';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { fmtCount, fmtInt } from '$lib/format';
   import { fetchHierarchy, fetchIndividuals, type Name, type TreeKind } from '$lib/browse';
@@ -115,6 +116,7 @@
   import RenameIriModal from '$components/RenameIriModal.svelte';
   import WorkbenchContextBar from '$components/WorkbenchContextBar.svelte';
   import WorkbenchSessionActions from '$components/WorkbenchSessionActions.svelte';
+  import WorkbenchSideErrors from '$components/WorkbenchSideErrors.svelte';
   import WorkbenchStatusBanners from '$components/WorkbenchStatusBanners.svelte';
   import { validateRenameIri } from '$lib/workbench';
   import OntoFrame from '$components/OntoFrame.svelte';
@@ -290,8 +292,10 @@
     'NamedIndividual',
     'Datatype',
   ];
-  let graphs = $state<string[]>([]);
-  let branchList = $state<api.Branch[]>([]);
+  // a discussion graph is not an ontology even if a comment's text were to declare one
+  const side = new WorkbenchSide(ONTOLOGY_GRAPHS, (g) => !isDiscussionGraph(g));
+  const graphs = $derived(side.graphs);
+  const branchList = $derived(side.branches);
   /** The commit the views show, which a change after it makes stale. */
   let shown = 0;
   /** The target whose first read the views show, which the change feed waits for. */
@@ -482,24 +486,7 @@
     }
   }
 
-  async function loadSide() {
-    const ds = name;
-    if (!ds) return;
-    try {
-      const rows = await api.select(onBranch(ds, branch), ONTOLOGY_GRAPHS, { nocache: true });
-      // a discussion graph is not an ontology even if a comment's text were to declare one
-      graphs = rows
-        .map((r) => (r.g?.type === 'uri' ? r.g.value : ''))
-        .filter((g) => g && !isDiscussionGraph(g));
-    } catch {
-      graphs = [];
-    }
-    try {
-      branchList = (await api.branches(ds)).branches;
-    } catch {
-      branchList = [];
-    }
-  }
+  const loadSide = () => side.load(name, branch);
 
   $effect(() => {
     void target;
@@ -2014,6 +2001,12 @@
     />
   </header>
   {#if name}
+    <WorkbenchSideErrors
+      graphsError={side.graphsError}
+      branchesError={side.branchesError}
+      {branch}
+      onretry={() => void loadSide()}
+    />
     <WorkbenchContextBar
       {graph}
       {graphs}
@@ -2438,7 +2431,8 @@
                           children={(id) => rowsOf(id)}
                           more={(id) => level?.more(id) ?? false}
                           clipped={(p) => level?.clippedOf(p) ?? null}
-                          onmore={(p) => level?.loadMore(p)}
+                          failed={(p) => level?.failed(p) ?? null}
+                          onmore={(p) => level?.next(p)}
                           name={treeName}
                           sub={subOf}
                           open={openSet(kindTab)}

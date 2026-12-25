@@ -29,6 +29,7 @@
   import { auth } from '$lib/auth.svelte';
   import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
+  import { WorkbenchSide } from '$lib/workbench-side.svelte';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { getForm, type FormSaveAnswer } from '$lib/forms-api';
   import { fmtInt } from '$lib/format';
@@ -86,6 +87,7 @@
   import RenameIriModal from '$components/RenameIriModal.svelte';
   import WorkbenchContextBar from '$components/WorkbenchContextBar.svelte';
   import WorkbenchSessionActions from '$components/WorkbenchSessionActions.svelte';
+  import WorkbenchSideErrors from '$components/WorkbenchSideErrors.svelte';
   import WorkbenchStatusBanners from '$components/WorkbenchStatusBanners.svelte';
   import { validateRenameIri } from '$lib/workbench';
   import OntoPreview from '$components/OntoPreview.svelte';
@@ -177,8 +179,9 @@
   let labels = $state<Map<string, Label[]>>(new Map());
   let tree = $state(new PagedConceptTree());
   let treeTick = $state(0);
-  let graphs = $state<string[]>([]);
-  let branchList = $state<api.Branch[]>([]);
+  const side = new WorkbenchSide(SKOS_GRAPHS);
+  const graphs = $derived(side.graphs);
+  const branchList = $derived(side.branches);
   /** The commit the views show, and the target whose first read they show. */
   let shown = 0;
   let loadedTarget = $state<string | null>(null);
@@ -310,25 +313,7 @@
     }
   }
 
-  let discoveryError = $state('');
-  async function loadSide() {
-    const ds = name,
-      scope = target,
-      generation = loadSeq;
-    graphs = [];
-    branchList = [];
-    discoveryError = '';
-    if (!ds) return;
-    const current = () => scope === target && generation === loadSeq;
-    try {
-      const rows = await api.select(scope, SKOS_GRAPHS, { nocache: true });
-      if (current()) graphs = rows.flatMap((r) => (r.g?.type === 'uri' ? [r.g.value] : []));
-    } catch (e) {
-      if (current()) discoveryError = api.errorMessage(e);
-    }
-    const list = await api.branches(ds).catch(() => null);
-    if (current()) branchList = list?.branches ?? [];
-  }
+  const loadSide = () => side.load(name, branch);
 
   const session = new EditSession({
     reload: async () => {
@@ -1066,9 +1051,12 @@
     />
   </header>
   {#if name}
-    {#if discoveryError}<p role="alert">
-        Could not discover vocabulary graphs. {discoveryError}
-      </p>{/if}
+    <WorkbenchSideErrors
+      graphsError={side.graphsError}
+      branchesError={side.branchesError}
+      {branch}
+      onretry={() => void loadSide()}
+    />
     <WorkbenchContextBar
       {graph}
       {graphs}
