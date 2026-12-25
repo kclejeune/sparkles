@@ -479,12 +479,10 @@ fn mismatch() -> Refusal {
 fn kill(child: &mut std::process::Child) {
     // the child is not reaped yet, so its id still names its group
     #[cfg(unix)]
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: kill takes no pointers, and a negative pid names a process group
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
     let _ = child.kill();
 }
 
@@ -553,37 +551,33 @@ pub fn limit_args(memory: u64, left: Duration, no_files: bool) -> Vec<String> {
 /// Apply the limits of [`limit_args`] to this process, or fail.
 #[cfg(unix)]
 fn apply_limits(memory: u64, cpu: u64, files: bool, parent: u32) -> std::io::Result<()> {
+    use rustix::process::{Resource, Rlimit, setrlimit};
     let set = |res, soft: u64, hard: u64| {
-        let l = libc::rlimit {
-            rlim_cur: soft as libc::rlim_t,
-            rlim_max: hard as libc::rlim_t,
-        };
-        // SAFETY: setrlimit only reads the struct
-        if unsafe { libc::setrlimit(res, &l) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        setrlimit(
+            res,
+            Rlimit {
+                current: Some(soft),
+                maximum: Some(hard),
+            },
+        )
     };
     if memory == 0 || cpu == 0 {
         return Err(std::io::Error::other(
             "the child was started without limits",
         ));
     }
-    set(libc::RLIMIT_AS, memory, memory)?;
-    set(libc::RLIMIT_CPU, cpu, cpu + 1)?;
-    set(libc::RLIMIT_CORE, 0, 0)?;
+    set(Resource::As, memory, memory)?;
+    set(Resource::Cpu, cpu, cpu + 1)?;
+    set(Resource::Core, 0, 0)?;
     if !files {
-        set(libc::RLIMIT_FSIZE, 0, 0)?;
+        set(Resource::Fsize, 0, 0)?;
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: prctl with these arguments only sets the signal sent at the parent's death
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+        set_parent_process_death_signal(Some(Signal::KILL))?;
         // the parent may have died before the call above
-        // SAFETY: getppid has no preconditions
-        if unsafe { libc::getppid() } as u32 != parent {
+        if Pid::as_raw(getppid()) as u32 != parent {
             return Err(std::io::Error::other("the server has ended"));
         }
     }
@@ -756,20 +750,14 @@ fn convert_here(
         )),
         #[cfg(all(debug_assertions, unix))]
         ("limits", _) => {
-            let get = |res| {
-                let mut l = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                // SAFETY: getrlimit only writes the struct
-                unsafe { libc::getrlimit(res, &mut l) };
-                l.rlim_cur
-            };
+            use rustix::process::{Resource, getrlimit};
+            // no limit reads as the largest number, as in C
+            let get = |res| getrlimit(res).current.unwrap_or(u64::MAX);
             Err(failed(format!(
                 "as={} fsize={} core={}",
-                get(libc::RLIMIT_AS),
-                get(libc::RLIMIT_FSIZE),
-                get(libc::RLIMIT_CORE)
+                get(Resource::As),
+                get(Resource::Fsize),
+                get(Resource::Core)
             )))
         }
         // the tests start threads in the child to find what each one costs it
