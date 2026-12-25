@@ -20,7 +20,7 @@ pub struct EndpointArgs {
     /// An HTTP header to send, `Name: value` (repeatable)
     #[arg(long, short = 'H', value_name = "HEADER")]
     header: Vec<String>,
-    /// HTTP Basic credentials, NAME or NAME:PASSWORD (without a password, asks for one)
+    /// HTTP Basic credentials instead of those in the URL, NAME or NAME:PASSWORD (without a password, asks for one)
     #[arg(long, value_name = "NAME[:PASSWORD]")]
     user: Option<String>,
     /// Seconds to wait for the whole response (default: no limit)
@@ -84,10 +84,35 @@ struct Endpoint {
 
 impl Endpoint {
     fn new(a: &EndpointArgs) -> Result<Endpoint> {
-        let url = reqwest::Url::parse(&a.service)
-            .with_context(|| format!("--service '{}': not a URL", a.service))?;
+        let mut url = match reqwest::Url::parse(&a.service) {
+            Ok(u) => u,
+            // the text may hold a password before an `@`
+            Err(e) if a.service.contains('@') => bail!("--service: not a URL: {e}"),
+            Err(e) => bail!("--service '{}': not a URL: {e}", a.service),
+        };
+        // credentials in the URL are `--user` in another place: they leave the URL, which
+        // errors print, and pass the same check before they are sent
+        let in_url = (!url.username().is_empty() || url.password().is_some()).then(|| {
+            let decode = |s: &str| {
+                percent_encoding::percent_decode_str(s)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            };
+            (
+                decode(url.username()),
+                decode(url.password().unwrap_or_default()),
+            )
+        });
+        if in_url.is_some() {
+            // these fail only for a URL without a host, which is refused below
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            bail!("--service '{}': expected an http(s) URL", a.service);
+            bail!(
+                "--service: expected an http(s) URL, not '{}:'",
+                url.scheme()
+            );
         }
         let headers = a
             .header
@@ -108,7 +133,7 @@ impl Endpoint {
                         .context("reading the password")?,
                 ),
             }),
-            None => None,
+            None => in_url,
         };
         let host = url.host_str().unwrap_or_default();
         let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1");
@@ -265,4 +290,57 @@ pub fn rupdate(a: RupdateArgs) -> Result<()> {
     }
     eprintln!("update done ({status})");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(service: &str, user: Option<&str>, insecure_http: bool) -> Result<Endpoint> {
+        Endpoint::new(&EndpointArgs {
+            service: service.into(),
+            header: Vec::new(),
+            user: user.map(str::to_string),
+            timeout: None,
+            insecure_http,
+        })
+    }
+
+    #[test]
+    fn credentials_in_the_url_are_treated_as_user() {
+        // refused over plain http to another host, without repeating the password
+        for url in [
+            "http://ann:s3cret@example.org/q",
+            "http://:s3cret@example.org/q",
+        ] {
+            let e = endpoint(url, None, false).err().expect(url);
+            let e = format!("{e:#}");
+            assert!(e.contains("plain http") && !e.contains("s3cret"), "{e}");
+        }
+        // sent as Basic credentials, and gone from the URL that errors print
+        for (url, insecure) in [
+            ("https://an%40n:s3%3Acret@example.org/q", false),
+            ("http://an%40n:s3%3Acret@localhost/q", false),
+            ("http://an%40n:s3%3Acret@example.org/q", true),
+        ] {
+            let e = endpoint(url, None, insecure).unwrap();
+            assert!(!e.url.as_str().contains('@'), "{}", e.url);
+            assert_eq!(e.basic, Some(("an@n".into(), "s3:cret".into())));
+        }
+        // --user wins
+        let e = endpoint("https://ann:s3cret@example.org/q", Some("bob:pw"), false).unwrap();
+        assert!(!e.url.as_str().contains('@'), "{}", e.url);
+        assert_eq!(e.basic, Some(("bob".into(), "pw".into())));
+        // a URL that is refused is not repeated with its password
+        for url in ["ftp://ann:s3cret@example.org/q", "http://ann:s3cret@"] {
+            let e = format!("{:#}", endpoint(url, None, false).err().expect(url));
+            assert!(e.contains("--service") && !e.contains("s3cret"), "{e}");
+        }
+        assert!(
+            endpoint("https://example.org/q", None, false)
+                .unwrap()
+                .basic
+                .is_none()
+        );
+    }
 }

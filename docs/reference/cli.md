@@ -35,6 +35,8 @@ transaction boundaries).
 | Catalog directory | `--data DIR` (`serve`, `migrate`, `secrets`), `--data-dir DIR` (`dataset`) | Server registry and persistent stores. |
 
 Credentials refuse plain non-loopback HTTP unless `--insecure-http` is passed.
+The rule covers credentials in the URL of `rsparql --service` and `rupdate --service`,
+which are sent as `--user` sends them.
 
 ## Global options
 
