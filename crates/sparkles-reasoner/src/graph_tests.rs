@@ -167,11 +167,11 @@ fn dead_rows() {
     assert!(!g.kill(&[1, 10, 2]).unwrap());
     assert!(!g.alive(0) && g.alive(1));
     assert_eq!(g.position(&[1, 10, 2]), None);
-    assert_eq!(g.objects(&mut Memo::default(), 1, 10, 2), [3]);
+    assert_eq!(g.objects(&mut Memo::default(), 1, 10, 2).unwrap(), [3]);
     // added again as a new fact
     assert!(g.add([1, 10, 2]));
     assert_eq!(g.position(&[1, 10, 2]), Some(2));
-    assert_eq!(g.objects(&mut Memo::default(), 1, 10, 3), [3, 2]);
+    assert_eq!(g.objects(&mut Memo::default(), 1, 10, 3).unwrap(), [3, 2]);
     assert_eq!((g.live(), g.dead_rows()), (2, 1));
     assert!(!g.flagged(2));
     g.set_flag_with(2, true, true).unwrap();
@@ -191,10 +191,24 @@ fn lists() {
         [5, rest, 5],
     ]);
     let m = &mut Memo::default();
-    assert_eq!(g.list(m, 1, first, rest, nil, g.len()), Some(vec![7, 8]));
-    assert_eq!(g.list(m, nil, first, rest, nil, g.len()), Some(vec![]));
-    assert_eq!(g.list(m, 5, first, rest, nil, g.len()), None, "cycle");
-    assert_eq!(g.list(m, 3, first, rest, nil, g.len()), None, "not a list");
+    assert_eq!(
+        g.list(m, 1, first, rest, nil, g.len()).unwrap(),
+        Some(vec![7, 8])
+    );
+    assert_eq!(
+        g.list(m, nil, first, rest, nil, g.len()).unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(
+        g.list(m, 5, first, rest, nil, g.len()).unwrap(),
+        None,
+        "cycle"
+    );
+    assert_eq!(
+        g.list(m, 3, first, rest, nil, g.len()).unwrap(),
+        None,
+        "not a list"
+    );
 }
 
 /// A merge in parallel gives the ids of a merge on one thread, and the same

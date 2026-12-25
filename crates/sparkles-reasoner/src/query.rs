@@ -2298,7 +2298,8 @@ impl Session {
         if let Some(e) = stopped {
             return Err(e);
         }
-        let rules = rules.map_err(|e| memory_error(e, "the rules specialized to the schema"))?;
+        let rules =
+            rules.map_err(|e| session_compile_error(e, "the rules specialized to the schema"))?;
         let g = self.graph.as_ref().expect("graph made");
         let crate::specialize::Specialized {
             rules,

@@ -1560,7 +1560,7 @@ impl Closures {
                         if g.has_equiv()
                             && p == first
                             && let Some(b) = base
-                            && b.any(&mut memo, Some(t[0]), Some(p), None).unwrap_or(false)
+                            && b.any(&mut memo, Some(t[0]), Some(p), None)?
                         {
                             continue;
                         }
@@ -3636,18 +3636,22 @@ impl DeletionOps {
 
     /// Whether `t` is currently present as an explicit fact (in the base tier or as a
     /// live flagged row in the derived tier).
-    fn is_explicit(g: &Graph, t: &Triple) -> bool {
-        g.base().is_some_and(|b| b.contains(t).unwrap_or(false))
-            || g.position(t).is_some_and(|r| g.flagged(r))
+    fn is_explicit(g: &Graph, t: &Triple) -> anyhow::Result<bool> {
+        if g.position(t).is_some_and(|r| g.flagged(r)) {
+            return Ok(true);
+        }
+        g.base().map_or(Ok(false), |b| b.contains(t))
     }
 
     /// Whether `t` is currently alive in `g` (base or derived).
-    fn is_alive(g: &Graph, t: &Triple) -> bool {
-        g.position(t).is_some() || g.base().is_some_and(|b| b.contains(t).unwrap_or(false))
+    fn is_alive(g: &Graph, t: &Triple) -> anyhow::Result<bool> {
+        g.try_contains(t)
     }
 
-    /// Aggregate of all active operators governing predicate `q` in `g`.
-    fn covering(&self, q: u64, g: &Graph) -> Option<Covering> {
+    /// Aggregate of all active operators governing predicate `q` in `g`. A guard that
+    /// cannot be read is an error, since an operator taken as inactive would leave its
+    /// pairs in the closure.
+    fn covering(&self, q: u64, g: &Graph) -> anyhow::Result<Option<Covering>> {
         let mut found = false;
         let mut any_equiv = false;
         let mut all_irreflexive = true;
@@ -3658,7 +3662,7 @@ impl DeletionOps {
             let active = match op.over {
                 Over::Fixed(c) => c == q,
                 Over::Guarded(gp, go) => {
-                    !self.dead_guards.contains(&(q, gp, go)) && Self::is_alive(g, &[q, gp, go])
+                    !self.dead_guards.contains(&(q, gp, go)) && Self::is_alive(g, &[q, gp, go])?
                 }
             };
             if active {
@@ -3667,15 +3671,15 @@ impl DeletionOps {
                 all_irreflexive &= op.irreflexive;
             }
         }
-        found.then_some(Covering {
+        Ok(found.then_some(Covering {
             any_equiv,
             all_irreflexive,
-        })
+        }))
     }
 
     /// Whether predicate `q` is governed by an active closure operator.
-    pub(crate) fn is_governed(&self, q: u64, g: &Graph) -> bool {
-        self.covering(q, g).is_some()
+    pub(crate) fn is_governed(&self, q: u64, g: &Graph) -> anyhow::Result<bool> {
+        Ok(self.covering(q, g)?.is_some())
     }
 
     /// Ensure the confirmed explicit-edge reachability structures for predicate `q` are
@@ -3700,7 +3704,7 @@ impl DeletionOps {
         let mut reaches = Vec::new();
         let mut symmetric = None;
         for &(gp, go, guard) in &self.guarded_sym {
-            if Self::is_explicit(g, &[q, gp, go]) {
+            if Self::is_explicit(g, &[q, gp, go])? {
                 symmetric = Some(symmetric.unwrap_or(true) && guard);
             }
         }
@@ -3717,7 +3721,7 @@ impl DeletionOps {
                     Over::Fixed(c) => c == q,
                     Over::Guarded(gp, go) => {
                         !self.dead_guards.contains(&(q, gp, go))
-                            && Self::is_explicit(g, &[q, gp, go])
+                            && Self::is_explicit(g, &[q, gp, go])?
                     }
                 };
                 if explicit {
@@ -3838,7 +3842,7 @@ impl DeletionOps {
         let mut by_pred_held = Held::new(budget);
         let mut by_pred: FxHashMap<u64, (Covering, Vec<Triple>)> = FxHashMap::default();
         for &d in dead {
-            if let Some(cov) = self.covering(d[1], g) {
+            if let Some(cov) = self.covering(d[1], g)? {
                 if !by_pred.contains_key(&d[1]) {
                     reserve_one(&mut by_pred, &mut by_pred_held)?;
                 }

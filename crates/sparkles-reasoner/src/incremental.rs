@@ -1496,7 +1496,7 @@ impl<'a> Program for TierProgram<'a> {
             let mut preds_held = Held::new(budget);
             let mut preds: Vec<u64> = Vec::new();
             for t in facts {
-                if ops.is_governed(t[1], &c.graph) && !preds.contains(&t[1]) {
+                if !preds.contains(&t[1]) && ops.is_governed(t[1], &c.graph)? {
                     push_charged(&mut preds, t[1], &mut preds_held)?;
                 }
             }
@@ -3026,6 +3026,18 @@ impl Search {
         }
     }
 
+    /// Whether an active closure operator governs predicate `p`; records a failed read of
+    /// its guard into `self.err`.
+    fn is_governed(&mut self, cx: &Cx<'_>, p: u64) -> bool {
+        let governed = cx
+            .ops
+            .map_or(Ok(false), |ops| ops.is_governed(p, &cx.c.graph));
+        governed.unwrap_or_else(|e| {
+            self.err.get_or_insert(e);
+            false
+        })
+    }
+
     /// Record an operator-governed fact touched during the current search, charging
     /// growth before pushing.
     fn record_op_touched(&mut self, t: Triple) -> bool {
@@ -3333,7 +3345,11 @@ impl Search {
         self.nodes[n as usize].state = State::Open;
         let t = self.nodes[n as usize].t;
         let g = &cx.c.graph;
-        if cx.ops.is_some_and(|ops| ops.is_governed(t[1], g)) {
+        let governed = self.is_governed(cx, t[1]);
+        if self.err.is_some() {
+            return;
+        }
+        if governed {
             self.touched_op_now = true;
             if !self.record_op_touched(t) {
                 return;
@@ -3421,7 +3437,11 @@ impl Search {
                 if self.is_unprovable_touched_op(cx, &u) {
                     self.touched_op_now = true;
                 }
-                if cx.ops.is_some_and(|ops| ops.is_governed(u[1], &cx.c.graph)) {
+                let governed = self.is_governed(cx, u[1]);
+                if self.err.is_some() {
+                    return false;
+                }
+                if governed {
                     self.touched_op_now = true;
                     if !self.record_op_touched(u) {
                         return false;
@@ -4801,7 +4821,7 @@ fn estimate_deletion_visits(
 /// operator relations. Repeats until quiescent, respecting `limits.max_inferred` from
 /// `inferred_origin` and cumulative `limits.max_iterations`.
 #[allow(clippy::too_many_arguments)]
-fn revive_overdeleted(
+pub(crate) fn revive_overdeleted(
     c: &mut Closure,
     rules: &[CRule],
     plans: &Plans,
@@ -4814,13 +4834,22 @@ fn revive_overdeleted(
     candidates.dedup();
     let abort = AtomicBool::new(false);
     loop {
+        // A failed read must not keep a candidate: the store may hold it as an explicit
+        // fact, which the derived tier must not hold as well.
+        let mut failed = None;
         candidates.retain(|t| {
-            c.graph.position(t).is_none()
-                && !c
-                    .graph
-                    .base()
-                    .is_some_and(|b| b.contains(t).unwrap_or(false))
+            failed.is_none()
+                && match c.graph.try_contains(t) {
+                    Ok(held) => !held,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                }
         });
+        if let Some(e) = failed {
+            return Err(e.context("reading the input graphs"));
+        }
         if candidates.is_empty() {
             break;
         }

@@ -1816,7 +1816,10 @@ fn take_for_refusal_preserves_existing_witnesses_when_bound_changes() {
         oxrdf::NamedNode::new_unchecked("http://ex.org/C"),
     );
     let before_report = cache.witness_report().expect("kept witness report");
-    let before_fact = cache.witnesses(&derived).expect("kept fact witnesses");
+    let before_fact = cache
+        .witnesses(&derived)
+        .unwrap()
+        .expect("kept fact witnesses");
 
     load_turtle(&store, "@prefix ex: <http://ex.org/> . ex:z a ex:A .");
     let blocker = rpool.empty_grant();
@@ -1847,7 +1850,7 @@ fn take_for_refusal_preserves_existing_witnesses_when_bound_changes() {
         "failed take_for with witnesses=None must preserve kept witness report"
     );
     assert_eq!(
-        cache.witnesses(&derived),
+        cache.witnesses(&derived).unwrap(),
         Some(before_fact.clone()),
         "failed take_for with witnesses=None must preserve kept fact witnesses"
     );
@@ -1871,7 +1874,7 @@ fn take_for_refusal_preserves_existing_witnesses_when_bound_changes() {
     .unwrap_err();
     assert!(is_server_memory_anyhow(&err), "unexpected error: {err:#}");
     assert_eq!(cache.witness_report(), Some(before_report));
-    assert_eq!(cache.witnesses(&derived), Some(before_fact));
+    assert_eq!(cache.witnesses(&derived).unwrap(), Some(before_fact));
 
     drop(blocker);
     cache.clear();

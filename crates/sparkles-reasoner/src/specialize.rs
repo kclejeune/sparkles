@@ -21,7 +21,7 @@
 //! up to [`MAX_RULES`] instances, past which a rule as written stands for its instances,
 //! and the budget is charged for them.
 
-use crate::budget::{Budget, BudgetFailure, Held};
+use crate::budget::{Budget, Held};
 use crate::builtins::BuiltinKind;
 use crate::demand::{Closed, Vocab, clone_builtin};
 use crate::engine::{self, Atom, CBuiltin, CHead, CRule, Eval, Mode, Slot};
@@ -218,7 +218,7 @@ pub(crate) fn specialize(
     terms: &Terms,
     budget: &Arc<Budget>,
     cancel: &AtomicBool,
-) -> Result<Specialized, BudgetFailure> {
+) -> anyhow::Result<Specialized> {
     let abort = AtomicBool::new(false);
     let mut out: Vec<CRule> = Vec::new();
     let mut dropped: Vec<CRule> = Vec::new();
@@ -277,8 +277,7 @@ pub(crate) fn specialize(
         let mut b: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
         ev.run(0, &mut b, None);
         if let Some(e) = ev.err.take() {
-            return Err(BudgetFailure::from_anyhow(&e)
-                .unwrap_or_else(|| panic!("a schema join failed: {e:#}")));
+            return Err(e);
         }
         let collected = std::mem::take(&mut ev.collected);
         drop(ev);
@@ -295,7 +294,7 @@ pub(crate) fn specialize(
             for (v, slot) in vals.iter_mut().enumerate() {
                 *slot = bound[v].then_some(c[v]);
             }
-            let s = expand_lists(rest(r, &atoms, &builtins, &vals), g, terms, &mut list_memo);
+            let s = expand_lists(rest(r, &atoms, &builtins, &vals), g, terms, &mut list_memo)?;
             if left_out(&s) {
                 if written {
                     continue;
@@ -411,9 +410,9 @@ fn rule_key(r: &CRule) -> RuleKey {
 /// `r` with each `listForAll(L, ?y, P)` whose list and predicate are constants replaced by
 /// the atoms `(?y P m)` for the members `m` of `L`, so that its facts are asked for like
 /// those of any other atom.
-fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms, memo: &mut Memo) -> CRule {
+fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms, memo: &mut Memo) -> anyhow::Result<CRule> {
     if !r.builtins.iter().any(|b| b.kind == BuiltinKind::ListForAll) {
-        return r;
+        return Ok(r);
     }
     let mut kept = Vec::with_capacity(r.builtins.len());
     for b in std::mem::take(&mut r.builtins) {
@@ -426,7 +425,7 @@ fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms, memo: &mut Memo) -> CRul
                 terms.rdf_rest,
                 terms.rdf_nil,
                 g.len(),
-            )
+            )?
         {
             for m in ms {
                 let a = Atom {
@@ -443,7 +442,7 @@ fn expand_lists(mut r: CRule, g: &Graph, terms: &Terms, memo: &mut Memo) -> CRul
         kept.push(b);
     }
     r.builtins = kept;
-    r
+    Ok(r)
 }
 
 fn head_atom(h: &CHead) -> Atom {

@@ -894,7 +894,7 @@ impl<'a> Cx<'a> {
         out: &mut Vec<Triple>,
         memo: &mut Memo,
         scratch: &mut Held,
-    ) -> Result<bool, BudgetFailure> {
+    ) -> anyhow::Result<bool> {
         let g = &self.c.graph;
         for bi in &rule.builtins {
             if !reads_list(bi.kind) {
@@ -912,13 +912,13 @@ impl<'a> Cx<'a> {
                 if seen > MAX_LIST {
                     return Ok(false);
                 }
-                let one = |memo: &mut Memo, p: u64| -> Option<u64> {
-                    let mut v = g.objects(memo, cur, p, g.len());
+                let one = |memo: &mut Memo, p: u64| -> anyhow::Result<Option<u64>> {
+                    let mut v = g.objects(memo, cur, p, g.len())?;
                     v.sort_unstable();
                     v.dedup();
-                    (v.len() == 1).then(|| v[0])
+                    Ok((v.len() == 1).then(|| v[0]))
                 };
-                let (Some(f), Some(r)) = (one(memo, self.first), one(memo, self.rest)) else {
+                let (Some(f), Some(r)) = (one(memo, self.first)?, one(memo, self.rest)?) else {
                     return Ok(false);
                 };
                 push_charged(out, [cur, self.first, f], scratch)?;
@@ -954,7 +954,7 @@ impl<'a> Cx<'a> {
         }
         let recorded = !f.bodies.is_empty();
         let mut lmemo = Memo::default();
-        let mut refused: Option<BudgetFailure> = None;
+        let mut refused: Option<anyhow::Error> = None;
         for (ri, hi) in self.plans.heads(t[1]) {
             let Some((steps, pre)) = &self.plans.back[ri][hi] else {
                 continue;
@@ -983,7 +983,7 @@ impl<'a> Cx<'a> {
                         f.capped = true;
                         return false;
                     }
-                    let mut collect = || -> Result<(), BudgetFailure> {
+                    let mut collect = || -> anyhow::Result<()> {
                         let count = body.len() + implicit.len();
                         let mut scratch =
                             Held::try_new(held.budget(), count * size_of::<Triple>())?;
@@ -999,7 +999,7 @@ impl<'a> Cx<'a> {
                         if recorded && f.bodies[0].as_ref() == all.as_slice() {
                             return Ok(());
                         }
-                        f.push(all, &mut scratch, held)
+                        Ok(f.push(all, &mut scratch, held)?)
                     };
                     if let Err(e) = collect() {
                         refused = Some(e);
@@ -1029,7 +1029,7 @@ impl<'a> Cx<'a> {
             };
             *memo = m;
             if let Some(e) = refused.take() {
-                return Err(e.into());
+                return Err(e);
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -1623,55 +1623,60 @@ impl Witnesses {
 
     /// The witnesses of `t` as a reader sees them ([`Ann::report`]); the count is the
     /// number of kept supports. A fact of the base tier that no rule derives has its own
-    /// quad as its only witness.
+    /// quad as its only witness. `None` means `t` is not a fact; a snapshot read that
+    /// fails is an error.
     pub(crate) fn report_with_keys(
         &self,
         c: &Closure,
         t: &Triple,
         [s, p, o]: &[Vec<u8>; 3],
-    ) -> Option<Annotation> {
+    ) -> anyhow::Result<Option<Annotation>> {
         if let Some(a) = self.ann(t) {
             // the count is that of the kept witnesses; the unknown support only marks
             // the annotation truncated
             let mut r = a.report(self.max);
             r.count = r.witnesses.len() as i64;
-            return Some(r);
+            return Ok(Some(r));
         }
         if kind(c, t) != Kind::Base {
-            return None;
+            return Ok(None);
         }
         // Probe the immutable snapshot directly. The base's memoized
         // contains path can grow a retained lookup table under the slot lock.
         // As in fact_key, choose the smallest key across all input copies.
-        let base = c.graph.base()?;
+        let Some(base) = c.graph.base() else {
+            return Ok(None);
+        };
         let mut smallest = None;
         for g in base.iter_graph_ids() {
-            if base
-                .snap
-                .contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])
-                .ok()?
-            {
+            if base.snap.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])? {
                 let graph = if g == Id::DEFAULT_GRAPH {
                     None
                 } else {
-                    Some(c.terms.key_of(g.0)?)
+                    let Some(key) = c.terms.key_of(g.0) else {
+                        return Ok(None);
+                    };
+                    Some(key)
                 };
                 let key = FactKey::of_keys(s, p, o, graph.as_deref());
                 smallest = Some(smallest.map_or(key, |old: FactKey| old.min(key)));
             }
         }
-        let w = Witness::new(vec![Atom::Fact(smallest?)]);
-        Some(Annotation {
+        let Some(smallest) = smallest else {
+            return Ok(None);
+        };
+        Ok(Some(Annotation {
             count: 1,
             lineage: Vec::new(),
-            witnesses: vec![w],
+            witnesses: vec![Witness::new(vec![Atom::Fact(smallest)])],
             truncated: hidden(c, self.opaque, t),
-        })
+        }))
     }
 
     #[cfg(test)]
     pub(crate) fn report_of(&self, c: &Closure, t: &Triple) -> Option<Annotation> {
         self.report_with_keys(c, t, &t.map(|id| c.terms.key_of(id).unwrap_or_default()))
+            .unwrap()
     }
 
     /// The facts whose kept witnesses name the input quad `k`.
@@ -2039,7 +2044,7 @@ impl Witnesses {
         // the facts that left the closure
         for t in deleted.iter().chain(removed).chain(touched) {
             if let Some(i) = self.node(t)
-                && !c.graph.contains(t)
+                && !c.graph.try_contains(t)?
             {
                 self.remove_node(i)?;
             }
@@ -2057,7 +2062,7 @@ impl Witnesses {
             push_charged(&mut seeds, i, &mut sh)?;
         }
         for t in inserted {
-            if !c.graph.contains(t) {
+            if !c.graph.try_contains(t)? {
                 continue;
             }
             let i = self.add_node(*t, None)?;
@@ -2070,7 +2075,7 @@ impl Witnesses {
             self.held.budget().check()?;
         }
         for t in added.iter().chain(touched) {
-            if c.graph.contains(t) {
+            if c.graph.try_contains(t)? {
                 push_charged(&mut seeds, self.add_node(*t, None)?, &mut sh)?;
                 self.held.budget().check()?;
             }
@@ -2294,7 +2299,7 @@ impl Witnesses {
                 continue;
             }
             let t = self.nodes[i as usize].t;
-            if !cx.c.graph.contains(&t) {
+            if !cx.c.graph.try_contains(&t)? {
                 // not a fact of the closure: the node goes after the pass, whose caches
                 // name it
                 push_charged(&mut gone, i, &mut wl)?;
@@ -2427,7 +2432,7 @@ impl Witnesses {
             }
         }
         for i in gone {
-            if !cx.c.graph.contains(&self.nodes[i as usize].t) {
+            if !cx.c.graph.try_contains(&self.nodes[i as usize].t)? {
                 self.remove_node(i)?;
             }
         }

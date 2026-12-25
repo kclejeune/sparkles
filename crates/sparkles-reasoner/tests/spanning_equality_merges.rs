@@ -193,26 +193,94 @@ fn exact_closure_parity_across_all_six_equality_rule_families() {
     assert!(compressed.is_compressed());
 
     // Spot-check key positive & negative entailments across all 6 rule families.
-    assert!(compressed.same_as(&ex_term("a1"), &ex_term("b3")));
-    assert!(compressed.same_as(&ex_term("s1"), &ex_term("s3")));
-    assert!(compressed.same_as(&ex_term("s4"), &ex_term("s6")));
-    assert!(compressed.same_as(&ex_term("boss1"), &ex_term("boss4")));
-    assert!(!compressed.same_as(&ex_term("otherBoss1"), &ex_term("otherBoss2")));
-    assert!(compressed.same_as(&ex_term("adv1"), &ex_term("adv3")));
-    assert!(!compressed.same_as(&ex_term("adv1"), &ex_term("advJunior")));
-    assert!(compressed.same_as(&ex_term("lead1"), &ex_term("lead3")));
-    assert!(compressed.same_as(&ex_term("k1a"), &ex_term("k1d")));
-    assert!(!compressed.same_as(&ex_term("k1a"), &ex_term("k1other")));
-    assert!(compressed.same_as(&ex_term("casc1"), &ex_term("casc2")));
-    assert!(compressed.same_as(&ex_term("k2x"), &ex_term("k2z")));
-    assert!(!compressed.same_as(&ex_term("k2x"), &ex_term("k2miss")));
-    assert!(compressed.same_as(&ex_term("k3a"), &ex_term("k3d")));
-    assert!(!compressed.same_as(&ex_term("k3a"), &ex_term("k3miss")));
-    assert!(compressed.same_as(&ex_term("k4a"), &ex_term("k4b")));
-    assert!(compressed.same_as(&ex_term("k4b"), &ex_term("k4c")));
-    assert!(compressed.same_as(&ex_term("rep1"), &ex_term("rep2")));
-    assert!(!compressed.same_as(&ex_term("rep1"), &ex_term("repMiss")));
-    assert!(!compressed.same_as(&ex_term("cy1"), &ex_term("cy2")));
+    assert!(compressed.same_as(&ex_term("a1"), &ex_term("b3")).unwrap());
+    assert!(compressed.same_as(&ex_term("s1"), &ex_term("s3")).unwrap());
+    assert!(compressed.same_as(&ex_term("s4"), &ex_term("s6")).unwrap());
+    assert!(
+        compressed
+            .same_as(&ex_term("boss1"), &ex_term("boss4"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("otherBoss1"), &ex_term("otherBoss2"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("adv1"), &ex_term("adv3"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("adv1"), &ex_term("advJunior"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("lead1"), &ex_term("lead3"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("k1a"), &ex_term("k1d"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("k1a"), &ex_term("k1other"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("casc1"), &ex_term("casc2"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("k2x"), &ex_term("k2z"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("k2x"), &ex_term("k2miss"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("k3a"), &ex_term("k3d"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("k3a"), &ex_term("k3miss"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("k4a"), &ex_term("k4b"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("k4b"), &ex_term("k4c"))
+            .unwrap()
+    );
+    assert!(
+        compressed
+            .same_as(&ex_term("rep1"), &ex_term("rep2"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("rep1"), &ex_term("repMiss"))
+            .unwrap()
+    );
+    assert!(
+        !compressed
+            .same_as(&ex_term("cy1"), &ex_term("cy2"))
+            .unwrap()
+    );
 
     for t in &explicit {
         assert!(
@@ -295,7 +363,10 @@ fn large_bucket_5000_scaling_under_tight_memory_cap() {
     let fp_ms = t0.elapsed().as_millis();
     assert!(c_fp.is_compressed());
     assert_eq!(c_fp.equiv_class_count(), 1);
-    assert!(c_fp.same_as(&ex_term("v0"), &ex_term(&format!("v{}", k - 1))));
+    assert!(
+        c_fp.same_as(&ex_term("v0"), &ex_term(&format!("v{}", k - 1)))
+            .unwrap()
+    );
     assert!(
         (c_fp.peak_bytes() as usize) < tight_cap,
         "prp-fp peak {} exceeded cap {tight_cap}",
@@ -313,7 +384,11 @@ fn large_bucket_5000_scaling_under_tight_memory_cap() {
     let ifp_ms = t0.elapsed().as_millis();
     assert!(c_ifp.is_compressed());
     assert_eq!(c_ifp.equiv_class_count(), 1);
-    assert!(c_ifp.same_as(&ex_term("s0"), &ex_term(&format!("s{}", k - 1))));
+    assert!(
+        c_ifp
+            .same_as(&ex_term("s0"), &ex_term(&format!("s{}", k - 1)))
+            .unwrap()
+    );
 
     // 3. prp-key-1: 5,000 individuals sharing a 1-property HasKey
     let mut key1_ttl = String::from("ex:Person owl:hasKey ( ex:ssn ) .\n");
@@ -326,7 +401,11 @@ fn large_bucket_5000_scaling_under_tight_memory_cap() {
     let key1_ms = t0.elapsed().as_millis();
     assert!(c_key1.is_compressed());
     assert_eq!(c_key1.equiv_class_count(), 1);
-    assert!(c_key1.same_as(&ex_term("p0"), &ex_term(&format!("p{}", k - 1))));
+    assert!(
+        c_key1
+            .same_as(&ex_term("p0"), &ex_term(&format!("p{}", k - 1)))
+            .unwrap()
+    );
 
     // 4. prp-key-3+: 5,000 individuals sharing a 3-property HasKey (proves zero O(k^2) keyAgree!)
     let mut key3_ttl = String::from("ex:Record owl:hasKey ( ex:k1 ex:k2 ex:k3 ) .\n");
@@ -343,7 +422,11 @@ fn large_bucket_5000_scaling_under_tight_memory_cap() {
     let key3_ms = t0.elapsed().as_millis();
     assert!(c_key3.is_compressed());
     assert_eq!(c_key3.equiv_class_count(), 1);
-    assert!(c_key3.same_as(&ex_term("r0"), &ex_term(&format!("r{}", k - 1))));
+    assert!(
+        c_key3
+            .same_as(&ex_term("r0"), &ex_term(&format!("r{}", k - 1)))
+            .unwrap()
+    );
 
     // 5. cls-maxc2 / cls-maxqc3 / cls-maxqc4: 5,000 values on one restricted subject
     let mut maxc_ttl = String::from(
@@ -373,9 +456,17 @@ fn large_bucket_5000_scaling_under_tight_memory_cap() {
     let maxc_ms = t0.elapsed().as_millis();
     assert!(c_maxc.is_compressed());
     assert_eq!(c_maxc.equiv_class_count(), 3);
-    assert!(c_maxc.same_as(&ex_term("m0"), &ex_term(&format!("m{}", k - 1))));
-    assert!(c_maxc.same_as(&ex_term("t0"), &ex_term(&format!("t{}", k - 1))));
-    assert!(c_maxc.same_as(&ex_term("q0"), &ex_term("q999")));
+    assert!(
+        c_maxc
+            .same_as(&ex_term("m0"), &ex_term(&format!("m{}", k - 1)))
+            .unwrap()
+    );
+    assert!(
+        c_maxc
+            .same_as(&ex_term("t0"), &ex_term(&format!("t{}", k - 1)))
+            .unwrap()
+    );
+    assert!(c_maxc.same_as(&ex_term("q0"), &ex_term("q999")).unwrap());
 
     eprintln!(
         "5k spanning-forest scaling: fp={fp_ms}ms ({} KiB), ifp={ifp_ms}ms ({} KiB), \
@@ -742,8 +833,14 @@ fn incremental_dred_explanation_and_witness_parity_including_3_key_warm_cache() 
         Triple::new(ex_iri("v1"), same_as.clone(), ex_term("v3")),
         Triple::new(ex_iri("a"), same_as, ex_term("b")),
     ] {
-        let wc = w_cache_c.witnesses(&target).expect("compressed witness");
-        let we = w_cache_e.witnesses(&target).expect("explicit witness");
+        let wc = w_cache_c
+            .witnesses(&target)
+            .unwrap()
+            .expect("compressed witness");
+        let we = w_cache_e
+            .witnesses(&target)
+            .unwrap()
+            .expect("explicit witness");
         let mut a = wc.annotation.witnesses.clone();
         let mut b = we.annotation.witnesses.clone();
         a.sort();
@@ -802,9 +899,9 @@ fn long_has_key_on_a_bounded_stack() {
     }
     let result = infer_compressed(store(&ttl).snapshot(), &Profile::OwlRl, &opts).unwrap();
     assert!(result.is_compressed());
-    assert!(result.same_as(&ex_term("a"), &ex_term("b")));
-    assert!(result.same_as(&ex_term("a"), &ex_term("c")));
-    assert!(!result.same_as(&ex_term("a"), &ex_term("d")));
+    assert!(result.same_as(&ex_term("a"), &ex_term("b")).unwrap());
+    assert!(result.same_as(&ex_term("a"), &ex_term("c")).unwrap());
+    assert!(!result.same_as(&ex_term("a"), &ex_term("d")).unwrap());
 }
 
 /// P1-1 regression: a branching `owl:hasKey` head with >257 two-cell paths must NOT
@@ -844,14 +941,22 @@ fn has_key_exceeding_256_two_cell_paths_derives_257th_path_equality() {
     assert_eq!(set_no_uf, set_explicit);
     assert_eq!(set_with_uf, set_explicit);
     assert!(
-        compressed.same_as(&ex_term("instA"), &ex_term("instB")),
+        compressed
+            .same_as(&ex_term("instA"), &ex_term("instB"))
+            .unwrap(),
         "equality on the 257th two-cell HasKey path must be derived"
     );
     assert!(
-        compressed.same_as(&ex_term("instC"), &ex_term("instD")),
+        compressed
+            .same_as(&ex_term("instC"), &ex_term("instD"))
+            .unwrap(),
         "equality on the 270th two-cell HasKey path must be derived"
     );
-    assert!(!compressed.same_as(&ex_term("instA"), &ex_term("instMiss")));
+    assert!(
+        !compressed
+            .same_as(&ex_term("instA"), &ex_term("instMiss"))
+            .unwrap()
+    );
 }
 
 /// P1-2 regression: a bucket containing `"1"^^xsd:integer`, `"01"^^xsd:integer`,
@@ -1295,7 +1400,7 @@ fn sparse_multivalued_keys_avoid_the_product_and_dense_keys_keep_parity() {
         },
     )
     .unwrap();
-    assert!(closed.same_as(&ex_term("a"), &ex_term("b")));
+    assert!(closed.same_as(&ex_term("a"), &ex_term("b")).unwrap());
 
     // Both properties have more partners than the fixed probe can hold.
     let mut dense = String::from("ex:K owl:hasKey ( ex:p ex:q ) .\n");

@@ -2539,7 +2539,7 @@ fn operator_survivor_replaces_the_deleted_diamond_route() {
         c.derivation(&target)
             .map(|d| (d.rule, d.bindings, d.premises))
     };
-    let witnesses = |c: &Cache| c.witnesses(&target).map(|w| w.annotation);
+    let witnesses = |c: &Cache| c.witnesses(&target).unwrap().map(|w| w.annotation);
     for remaining in [true, false] {
         let edge = cache.derivation(&target).unwrap().premises.remove(0);
         change(&s, &[], &[edge]);

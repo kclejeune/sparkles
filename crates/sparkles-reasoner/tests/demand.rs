@@ -1949,6 +1949,7 @@ fn restarted_proofs_and_demand_follow_the_last_subclass_support() {
         assert_eq!(
             cache
                 .witnesses(&target)
+                .unwrap()
                 .map_or(0, |w| w.annotation.witnesses.len()),
             supports
         );

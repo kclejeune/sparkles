@@ -563,6 +563,7 @@ fn rule_witnesses_agree_with_the_reasoners() {
             let ours = w.supports[0].0.atoms();
             let theirs = cache
                 .witnesses(&t)
+                .unwrap()
                 .unwrap_or_else(|| panic!("seed {seed}: the reasoner keeps no witnesses for {t}"));
             assert!(!theirs.annotation.witnesses.is_empty(), "seed {seed}: {t}");
             if theirs.annotation.truncated {

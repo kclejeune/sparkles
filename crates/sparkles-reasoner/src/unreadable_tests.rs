@@ -1,0 +1,264 @@
+//! A read of the input graphs that fails is an error, and never an absent fact, an empty
+//! list or a hidden support. Each test damages the blocks of one index of a dataset on
+//! disk, so that the scans over the other indexes still answer.
+
+use crate::budget::{Budget, WorkingWarnings};
+use crate::closure::DeletionOps;
+use crate::engine;
+use crate::explain::{ExplainInput, ExplainOptions, explain};
+use crate::facts::{Base, Memo};
+use crate::graph::{Graph, Triple};
+use crate::incremental::tests::{compiled, limits};
+use crate::incremental::{Closure, Plans, revive_overdeleted};
+use crate::inputs::{Inputs, resolve_ids_controlled};
+use crate::terms::Terms;
+use crate::witness::Witnesses;
+use crate::{Extras, GraphRef, Profile, ReasonOptions, RunRules, infer_compressed};
+use oxrdf::{NamedNode, Term};
+use sparkles_core::id::Id;
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::store::{Snapshot, Store, StoreOptions};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+const PREFIXES: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+";
+
+/// The dataset `trig` on disk, its `damaged` indexes unreadable.
+fn damaged(trig: &str, damaged: &[&str]) -> (tempfile::TempDir, Arc<Snapshot>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let bulk = StoreOptions {
+        bulk_threshold: 1,
+        ..StoreOptions::default()
+    };
+    let s = Store::open(&root, bulk).unwrap();
+    s.load(&[Source::from_bytes(
+        format!("{PREFIXES}{trig}").into_bytes(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    drop(s);
+    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    for index in damaged {
+        let path = root.join(current.trim()).join(format!("{index}.dat"));
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.write_all_at(&[255; 4], 0).unwrap();
+    }
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    (dir, s.snapshot())
+}
+
+fn iri(i: &str) -> Term {
+    Term::NamedNode(NamedNode::new_unchecked(i))
+}
+
+fn id(snap: &Snapshot, i: &str) -> u64 {
+    snap.lookup_iri(i).unwrap_or_else(|| panic!("no {i}")).0
+}
+
+fn graph(snap: &Arc<Snapshot>) -> Graph {
+    Graph::with_base(Arc::new(
+        Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap(),
+    ))
+}
+
+/// What a run of `rules` over the default graph of `trig` gives without its GSPO index,
+/// after checking that the run over the readable dataset derives `derived` facts.
+fn run_without_gspo(trig: &str, rules: &str, derived: usize) -> anyhow::Result<()> {
+    let run = |snap: Arc<Snapshot>| {
+        let terms = Terms::new(snap.clone());
+        let parsed = crate::parse_rules(&format!("{PREFIXES}{rules}")).unwrap();
+        let mut w = WorkingWarnings::new(&terms.budget());
+        let rules = RunRules::new(&parsed, &terms, &mut w).unwrap();
+        let mut g = graph(&snap);
+        engine::run(&mut g, &rules, &terms, &limits(), None).map(|_| g.derived_len())
+    };
+    let (_dir, readable) = damaged(trig, &[]);
+    assert_eq!(run(readable).unwrap(), derived, "{rules}");
+    let (_dir, snap) = damaged(trig, &["gspo"]);
+    run(snap).map(drop)
+}
+
+#[test]
+fn a_negation_over_an_unreadable_index_fails_the_run() {
+    let e = run_without_gspo(
+        "<urn:x> <urn:p> <urn:y> ; <urn:q> <urn:z> .",
+        "[r: (?x <urn:p> ?y), noValue(?x, <urn:q>) -> (?x <urn:r> ?y)]",
+        0,
+    )
+    .expect_err("the rule must not fire on a fact it could not look up");
+    assert!(
+        format!("{e:#}").contains("reading the input graphs"),
+        "{e:#}"
+    );
+}
+
+#[test]
+fn an_unreadable_list_fails_the_run() {
+    let data = "<urn:x> <urn:p> ( <urn:a> <urn:b> ) .";
+    for (rule, derived) in [
+        (
+            "[r: (?x <urn:p> ?l), listNotContains(?l, <urn:b>) -> (?x <urn:r> ?l)]",
+            0,
+        ),
+        (
+            "[r: (?x <urn:p> ?l), listContains(?l, <urn:b>) -> (?x <urn:r> ?l)]",
+            1,
+        ),
+    ] {
+        let e = run_without_gspo(data, rule, derived).expect_err(rule);
+        assert!(
+            format!("{e:#}").contains("reading the input graphs"),
+            "{e:#}"
+        );
+    }
+}
+
+#[test]
+fn graph_lookups_report_an_unreadable_index() {
+    let data = "<urn:x> <urn:p> ( <urn:a> ) .";
+    let (_dir, snap) = damaged(data, &["gspo"]);
+    let g = graph(&snap);
+    let terms = Terms::new(snap.clone());
+    let (x, p) = (id(&snap, "urn:x"), id(&snap, "urn:p"));
+    let mut memo = Memo::default();
+    let hi = g.len();
+    assert!(g.exists(&mut memo, Some(x), Some(p), None, hi).is_err());
+    assert!(g.objects(&mut memo, x, p, hi).is_err());
+    let list = g.list(
+        &mut memo,
+        x,
+        terms.rdf_first,
+        terms.rdf_rest,
+        terms.rdf_nil,
+        hi,
+    );
+    assert!(list.is_err(), "{list:?}");
+}
+
+const TRANSITIVE: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+[t: (?p rdf:type owl:TransitiveProperty), (?x ?p ?y), (?y ?p ?z) -> (?x ?p ?z)]";
+
+#[test]
+fn an_unreadable_guard_is_not_an_inactive_operator() {
+    let data = "<urn:p> a owl:TransitiveProperty . <urn:x> <urn:p> <urn:y> .";
+    let governed = |indexes: &[&str]| {
+        let (_dir, snap) = damaged(data, indexes);
+        let terms = Terms::new(snap.clone());
+        let rules = compiled(TRANSITIVE, &terms);
+        let g = graph(&snap);
+        let ops = DeletionOps::detect(
+            &rules,
+            &g,
+            &terms,
+            &Budget::unlimited(),
+            None,
+            &mut |_: u64| Ok(()),
+        )
+        .unwrap()
+        .expect("a guarded transitive operator");
+        ops.is_governed(id(&snap, "urn:p"), &g)
+    };
+    assert!(governed(&[]).unwrap());
+    assert!(governed(&["gspo"]).is_err());
+}
+
+#[test]
+fn a_revival_that_cannot_read_a_candidate_fails() {
+    let (_dir, snap) = damaged(
+        "<urn:x> <urn:p> <urn:y> . <urn:y> <urn:p> <urn:z> .",
+        &["gspo"],
+    );
+    let terms = Terms::new(snap.clone());
+    let rules = compiled("[r: (?x <urn:p> ?y) -> (?x <urn:p> ?y)]", &terms);
+    let mut c = Closure::new(graph(&snap), terms).unwrap();
+    let plans = Plans::new(&mut c.graph, &rules).unwrap();
+    let asserted: Triple = [id(&snap, "urn:x"), id(&snap, "urn:p"), id(&snap, "urn:y")];
+    let start = c.graph.len();
+    let e = revive_overdeleted(
+        &mut c,
+        &rules,
+        &plans,
+        &limits(),
+        start,
+        &mut vec![asserted],
+        &mut 0,
+    )
+    .expect_err("the store may hold the candidate");
+    assert!(
+        format!("{e:#}").contains("reading the input graphs"),
+        "{e:#}"
+    );
+    assert_eq!(c.graph.derived_len(), 0);
+}
+
+#[test]
+fn an_input_graph_that_cannot_be_counted_is_an_error() {
+    // both graphs share one block, so the presence of each is read from it
+    let data = "<urn:g1> { <urn:x> <urn:p> <urn:y> } <urn:g2> { <urn:x> <urn:p> <urn:z> }";
+    let inputs = Inputs {
+        data_graphs: vec![GraphRef::Named("urn:g1".into())],
+        ..Inputs::default()
+    };
+    let resolve = |indexes: &[&str]| {
+        let (_dir, snap) = damaged(data, indexes);
+        resolve_ids_controlled(&snap, &inputs, None, None, &mut || Ok(())).map(|(ids, _)| ids.len())
+    };
+    assert_eq!(resolve(&[]).unwrap(), 1);
+    assert!(resolve(&["gspo"]).is_err());
+}
+
+#[test]
+fn equalities_report_an_unreadable_index() {
+    let (_dir, snap) = damaged("<urn:a> owl:sameAs <urn:b> .", &["gspo"]);
+    let c = infer_compressed(
+        snap,
+        &Profile::Rules("[r: (?x <urn:p> ?y) -> (?x <urn:q> ?y)]".into()),
+        &ReasonOptions::default(),
+    )
+    .unwrap();
+    assert!(c.same_as(&iri("urn:a"), &iri("urn:a")).unwrap());
+    assert!(c.same_as(&iri("urn:a"), &iri("urn:b")).is_err());
+    assert!(c.equiv_class(&iri("urn:a")).is_err());
+}
+
+#[test]
+fn explaining_an_unreadable_fact_is_an_error() {
+    let (_dir, snap) = damaged("<urn:x> <urn:p> <urn:y> .", &["gspo"]);
+    let r = explain(
+        &ExplainInput {
+            snap,
+            profile: &Profile::Rules("[r: (?x <urn:p> ?y) -> (?x <urn:q> ?y)]".into()),
+            extras: &Extras::default(),
+            inputs: &[Id::DEFAULT_GRAPH],
+            inferred: None,
+        },
+        &[iri("urn:x"), iri("urn:p"), iri("urn:y")],
+        &ExplainOptions::default(),
+    );
+    assert!(
+        r.is_err(),
+        "an asserted fact is not one without a derivation"
+    );
+}
+
+#[test]
+fn the_witnesses_of_an_unreadable_fact_are_an_error() {
+    let data = "<urn:x> <urn:p> <urn:y> .";
+    let report = |indexes: &[&str]| {
+        let (_dir, snap) = damaged(data, indexes);
+        let terms = Terms::new(snap.clone());
+        let rules = compiled("[r: (?x <urn:q> ?y) -> (?x <urn:r> ?y)]", &terms);
+        let mut c = Closure::new(graph(&snap), terms).unwrap();
+        let w = Witnesses::build(&mut c, &rules, 4, &limits()).unwrap();
+        let t = ["urn:x", "urn:p", "urn:y"].map(|i| id(&snap, i));
+        let keys = t.map(|x| c.terms.key_of(x).unwrap());
+        w.report_with_keys(&c, &t, &keys)
+    };
+    assert_eq!(report(&[]).unwrap().unwrap().witnesses.len(), 1);
+    assert!(report(&["gspo", "spo", "pso", "pos"]).is_err());
+}

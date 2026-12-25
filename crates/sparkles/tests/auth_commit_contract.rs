@@ -4977,7 +4977,14 @@ mod reviewed_inferences {
             assert!(visible(&ds, ActiveGrants::unrestricted()).contains(&"<urn:step>".to_string()));
             materialize(&ds, &cache, storage, Some(1));
             let result = Triple::new(iri("urn:release"), iri("urn:result"), iri("urn:cve"));
-            assert!(cache.witnesses(&result).unwrap().annotation.truncated);
+            assert!(
+                cache
+                    .witnesses(&result)
+                    .unwrap()
+                    .unwrap()
+                    .annotation
+                    .truncated
+            );
             assert_eq!(visible(&ds, ActiveGrants::unrestricted()), ["<urn:step>"]);
             cache.clear();
             assert!(visible(&ds, ActiveGrants::unrestricted()).is_empty());

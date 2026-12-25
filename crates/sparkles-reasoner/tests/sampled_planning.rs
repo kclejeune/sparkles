@@ -649,7 +649,7 @@ fn witnesses_are_the_same() {
         let (full, _) = infer(s.snapshot(), &Profile::OwlRl, &options(false, true)).unwrap();
         let mut out = Vec::new();
         for t in &full {
-            let kept = cache.witnesses(t).map(|f| {
+            let kept = cache.witnesses(t).unwrap().map(|f| {
                 let mut ws = f.annotation.witnesses.clone();
                 ws.sort();
                 (format!("{ws:?}"), f.annotation.truncated)
@@ -664,8 +664,8 @@ fn witnesses_are_the_same() {
             |a, b| oxrdf::Triple::new(ex(a), oxrdf::NamedNode::new_unchecked(SAME_AS), ex(b));
         let old = equality("x78", "x79");
         let new = equality("x4", "x5");
-        assert!(cache.witnesses(&old).is_some());
-        assert!(cache.witnesses(&new).is_none());
+        assert!(cache.witnesses(&old).unwrap().is_some());
+        assert!(cache.witnesses(&new).unwrap().is_none());
         delete(
             &s,
             &[oxrdf::Triple::new(
@@ -692,8 +692,8 @@ fn witnesses_are_the_same() {
         )
         .unwrap();
         assert_eq!(update.method, Method::Incremental, "{:?}", update.fallback);
-        assert!(cache.witnesses(&old).is_none());
-        let replacement = cache.witnesses(&new).unwrap();
+        assert!(cache.witnesses(&old).unwrap().is_none());
+        let replacement = cache.witnesses(&new).unwrap().unwrap();
         assert!(!replacement.annotation.witnesses.is_empty());
         let mut proofs = replacement.annotation.witnesses.clone();
         proofs.sort();

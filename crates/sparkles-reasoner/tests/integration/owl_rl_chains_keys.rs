@@ -187,9 +187,9 @@ fn compression_stays_on_with_the_relations() {
             "http://ex.org/{l}"
         )))
     };
-    assert!(c.same_as(&ex("m1"), &ex("m2")));
-    assert!(c.same_as(&ex("a4"), &ex("b4")));
-    assert!(!c.same_as(&ex("a4"), &ex("c4x")));
+    assert!(c.same_as(&ex("m1"), &ex("m2")).unwrap());
+    assert!(c.same_as(&ex("a4"), &ex("b4")).unwrap());
+    assert!(!c.same_as(&ex("a4"), &ex("c4x")).unwrap());
 }
 
 fn rows(r: &QueryResult) -> Vec<String> {

@@ -416,6 +416,7 @@ fn witnesses_pass_relations() {
     assert!(w.built && w.truncated == 0, "{w:?}");
     let got = cache
         .witnesses(&Triple::new(iri("a2_0"), iri("h2"), ex("b2")))
+        .unwrap()
         .expect("kept");
     assert_eq!(got.annotation.witnesses.len(), 1);
 }

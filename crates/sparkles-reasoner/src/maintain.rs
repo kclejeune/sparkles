@@ -311,10 +311,11 @@ impl Cache {
 
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
     /// is kept (see [`crate::ReasonOptions::witnesses`]) or `t` is not one of its facts.
-    /// An asserted fact that no rule derives has its own quad as its witness.
+    /// An asserted fact that no rule derives has its own quad as its witness, and an error
+    /// means that the store could not be read to find it.
     /// The caller owns the report and its temporary keys. Reading an
     /// assertion never requests additional retained cache credit.
-    pub fn witnesses(&self, t: &oxrdf::Triple) -> Option<FactWitnesses> {
+    pub fn witnesses(&self, t: &oxrdf::Triple) -> anyhow::Result<Option<FactWitnesses>> {
         use sparkles_core::id::{inline_id, term_key};
         // Prepare the lookup keys before taking the slot. Reuse them for
         // asserted facts outside the index, including large literals.
@@ -323,8 +324,12 @@ impl Cache {
         let terms = [&subject, &predicate, &t.object];
         let keys = terms.map(term_key);
         let slot = self.kept.lock();
-        let k = slot.kept.as_ref()?;
-        let w = k.witnesses.as_ref()?;
+        let Some(k) = slot.kept.as_ref() else {
+            return Ok(None);
+        };
+        let Some(w) = k.witnesses.as_ref() else {
+            return Ok(None);
+        };
         let id = |i: usize| {
             let term = terms[i];
             if matches!(term, Term::BlankNode(_)) {
@@ -333,11 +338,14 @@ impl Cache {
                 inline_id(term).or_else(|| k.snap.lookup_key(&keys[i]))
             }
         };
-        let f = [id(0)?.0, id(1)?.0, id(2)?.0];
-        Some(FactWitnesses {
+        let (Some(s), Some(p), Some(o)) = (id(0), id(1), id(2)) else {
+            return Ok(None);
+        };
+        let annotation = w.report_with_keys(&k.closure, &[s.0, p.0, o.0], &keys)?;
+        Ok(annotation.map(|annotation| FactWitnesses {
             commit: k.commit,
-            annotation: w.report_with_keys(&k.closure, &f, &keys)?,
-        })
+            annotation,
+        }))
     }
 
     /// The facts of the kept closure whose kept witnesses name the input quad `key`,

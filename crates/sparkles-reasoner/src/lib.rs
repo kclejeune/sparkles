@@ -60,6 +60,8 @@ mod swrl;
 pub mod tables;
 mod terms;
 mod tier;
+#[cfg(all(test, unix))]
+mod unreadable_tests;
 pub mod whynot;
 mod witness;
 

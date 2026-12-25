@@ -279,7 +279,7 @@ impl<'a> Search<'a> {
         }
         self.charge(FACT_BYTES + if self.full_schedule.is_some() { 4 } else { 0 })?;
         let i = self.facts.len() as u32;
-        let leaf = self.asserted(&t);
+        let leaf = self.asserted(&t)?;
         self.facts.push(t);
         self.index.insert(t, i);
         self.leaf.push(leaf);
@@ -304,22 +304,23 @@ impl<'a> Search<'a> {
     }
 
     /// What makes `t` a leaf: a hypothesis holds it, or an input graph does.
-    fn asserted(&self, t: &Triple) -> Option<Leaf> {
+    fn asserted(&self, t: &Triple) -> Result<Option<Leaf>, Stop> {
         if self.extra.contains(t) {
-            return Some(Leaf::Missing);
+            return Ok(Some(Leaf::Missing));
         }
         if t.iter().any(|&x| Id(x).tag() == Tag::Local) {
-            return None;
+            return Ok(None);
         }
-        self.inputs
-            .iter()
-            .copied()
-            .find(|g| {
-                self.snap
-                    .count(Perm::Gspo, &[g.0, t[0], t[1], t[2]])
-                    .is_ok_and(|n| n > 0)
-            })
-            .map(Leaf::Graph)
+        for &g in self.inputs {
+            let n = self
+                .snap
+                .count(Perm::Gspo, &[g.0, t[0], t[1], t[2]])
+                .map_err(|e| Stop::Error(e.into()))?;
+            if n > 0 {
+                return Ok(Some(Leaf::Graph(g)));
+            }
+        }
+        Ok(None)
     }
 
     fn check_cancel(&self) -> Result<(), Stop> {
@@ -423,7 +424,7 @@ impl<'a> Search<'a> {
             && t[1] == default
         {
             let premise = [t[0], has, t[2]];
-            if self.g.contains(&premise) {
+            if self.g.try_contains(&premise).map_err(Stop::Error)? {
                 self.visited += 1;
                 self.keep_one(f, GEO_RULE, &[premise], &[], next)?;
             }
@@ -1403,7 +1404,7 @@ fn materialized(
         }
         root[k] = id;
     }
-    if !g.contains(&root) {
+    if !g.try_contains(&root)? {
         return Ok(Explained::NotFound);
     }
     let extra = FxHashSet::default();
@@ -1643,7 +1644,7 @@ fn program_search(
         }
         root[k] = id;
     }
-    if !g.contains(&root) {
+    if !g.try_contains(&root)? {
         return Ok(Explained::NotFound);
     }
     let extra = FxHashSet::default();

@@ -564,12 +564,12 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
         NoValue => {
             let opt = |i: usize| bi.args.get(i).map(|s| ev.val(*s, b)).filter(|&v| v != 0);
             let (s, p, o) = (opt(0), opt(1), opt(2));
-            !ev.exists(s, p, o)
+            ev.absent(s, p, o)
         }
         RelAbsent => {
             let opt = |i: usize| Some(ev.val(bi.args[i], b)).filter(|&v| v != 0);
             if bi.args.len() == 3 {
-                !ev.exists(opt(0), opt(1), opt(2))
+                ev.absent(opt(0), opt(1), opt(2))
             } else if bi.args[2..].contains(&Slot::Any) {
                 // a tail with a wildcard: every fact of the relation is checked
                 let key = a(1);
@@ -580,7 +580,7 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
                 let cols: smallvec::SmallVec<[u64; 8]> = (2..bi.args.len()).map(a).collect();
                 match t.find_tail(key, &cols) {
                     None => true,
-                    Some(h) => !ev.exists(opt(0), Some(key), Some(h)),
+                    Some(h) => ev.absent(opt(0), Some(key), Some(h)),
                 }
             }
         }
@@ -589,6 +589,10 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
             let found = ev
                 .list(l)
                 .is_some_and(|ms| ms.iter().any(|&m| same_value(t, m, x)));
+            if ev.stopped() {
+                // the list could not be read, which says nothing about its members
+                return;
+            }
             found == (bi.kind == ListContains)
         }
         ListForAll => {

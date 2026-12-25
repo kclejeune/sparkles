@@ -1990,9 +1990,10 @@ impl Graph {
         }
     }
 
-    /// Whether a triple is a fact of either tier.
+    /// Whether a triple is a fact of either tier, for tests whose base tier is readable.
+    #[cfg(test)]
     pub fn contains(&self, t: &Triple) -> bool {
-        self.try_contains(t).unwrap_or(false)
+        self.try_contains(t).expect("the base tier is readable")
     }
 
     /// Whether a triple is known: a derived fact, or one a merge found in the base
@@ -2235,7 +2236,8 @@ impl Graph {
         (base + mem).max(1)
     }
 
-    /// Whether a live fact matching the pattern is among ids `< hi`.
+    /// Whether a live fact matching the pattern is among ids `< hi`, propagating
+    /// base-tier read errors.
     pub fn exists(
         &self,
         memo: &mut Memo,
@@ -2243,7 +2245,7 @@ impl Graph {
         p: Option<u64>,
         o: Option<u64>,
         hi: u32,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let (s, p, o) = if let Some(eq) = &self.equiv {
             (
                 s.map(|x| eq.rep(x)),
@@ -2257,25 +2259,25 @@ impl Graph {
             && self.reads_base(0, hi)
         {
             if self.equiv.is_none() {
-                if b.any(memo, s, p, o).unwrap_or(false) {
-                    return true;
+                if b.any(memo, s, p, o)? {
+                    return Ok(true);
                 }
             } else {
                 let mut found = false;
-                let _ = b.for_each_with(memo, s, p, o, |t| {
+                b.for_each_with(memo, s, p, o, |t| {
                     if self.base_triple_visible(&t) {
                         found = true;
                         false
                     } else {
                         true
                     }
-                });
+                })?;
                 if found {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        self.cands(s, p, o, 0, hi).iter().any(|r| {
+        Ok(self.cands(s, p, o, 0, hi).iter().any(|r| {
             if !self.alive(r) {
                 return false;
             }
@@ -2283,7 +2285,7 @@ impl Graph {
             s.is_none_or(|x| x == t[0])
                 && p.map_or(!self.is_hidden(t[1]), |x| x == t[1])
                 && o.is_none_or(|x| x == t[2])
-        })
+        }))
     }
 
     /// Whether `t` is a live fact among ids `< hi`, propagating base-tier read errors.
@@ -2317,16 +2319,16 @@ impl Graph {
 
     /// The objects of `(s p ?)` among ids `< hi`, the base tier's first and the derived
     /// ones in id order, so that the earliest derived value comes first whatever order
-    /// the tier's runs hold them in.
-    pub fn objects(&self, memo: &mut Memo, s: u64, p: u64, hi: u32) -> Vec<u64> {
+    /// the tier's runs hold them in. A base-tier read error is returned.
+    pub fn objects(&self, memo: &mut Memo, s: u64, p: u64, hi: u32) -> anyhow::Result<Vec<u64>> {
         let mut out = Vec::new();
         if let Some(b) = &self.base
             && self.reads_base(0, hi)
         {
-            let _ = b.for_each_with(memo, Some(s), Some(p), None, |t| {
+            b.for_each_with(memo, Some(s), Some(p), None, |t| {
                 out.push(t[2]);
                 true
-            });
+            })?;
         }
         let mut derived: Vec<(u32, u64)> = Vec::new();
         for i in self.cands(Some(s), Some(p), None, 0, hi).iter() {
@@ -2339,7 +2341,7 @@ impl Graph {
         }
         derived.sort_unstable();
         out.extend(derived.into_iter().map(|x| x.1));
-        out
+        Ok(out)
     }
 
     /// Call `f` with each object of `(s p ?)` among ids `< hi` until it returns
@@ -2502,7 +2504,8 @@ impl Graph {
     }
 
     /// Members of an RDF list (`rdf:first` / `rdf:rest`), or `None` if `head` is not a
-    /// well-formed list (missing links or cycles).
+    /// well-formed list (missing links or cycles). A base-tier read error is returned
+    /// rather than read as a missing link.
     pub fn list(
         &self,
         memo: &mut Memo,
@@ -2511,7 +2514,7 @@ impl Graph {
         rest: u64,
         nil: u64,
         hi: u32,
-    ) -> Option<Vec<u64>> {
+    ) -> anyhow::Result<Option<Vec<u64>>> {
         self.list_filtered(memo, head, first, rest, nil, hi, false)
     }
 
@@ -2564,7 +2567,7 @@ impl Graph {
         rest: u64,
         nil: u64,
         hi: u32,
-    ) -> Option<Vec<u64>> {
+    ) -> anyhow::Result<Option<Vec<u64>>> {
         #[cfg(test)]
         self.list_probe.record_explicit_list_walk();
         self.list_filtered(memo, head, first, rest, nil, hi, true)
@@ -2580,22 +2583,27 @@ impl Graph {
         nil: u64,
         hi: u32,
         explicit_only: bool,
-    ) -> Option<Vec<u64>> {
+    ) -> anyhow::Result<Option<Vec<u64>>> {
         const MAX_LEN: usize = 1 << 20;
         let mut out = Vec::new();
         let mut cur = head;
         let mut seen = rustc_hash::FxHashSet::default();
         while cur != nil {
             if !seen.insert(cur) || out.len() > MAX_LEN {
-                return None;
+                return Ok(None);
             }
             // with several values (e.g. copies made by owl:sameAs replacement) the
             // earliest (asserted) one wins
-            let first_val = self.first_object(memo, cur, first, hi, explicit_only)?;
+            let Some(first_val) = self.first_object(memo, cur, first, hi, explicit_only)? else {
+                return Ok(None);
+            };
             out.push(first_val);
-            cur = self.first_object(memo, cur, rest, hi, explicit_only)?;
+            let Some(next) = self.first_object(memo, cur, rest, hi, explicit_only)? else {
+                return Ok(None);
+            };
+            cur = next;
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// The earliest object of `(s p ?)` among ids `< hi`, restricting derived rows to
@@ -2607,17 +2615,17 @@ impl Graph {
         p: u64,
         hi: u32,
         explicit_only: bool,
-    ) -> Option<u64> {
+    ) -> anyhow::Result<Option<u64>> {
         if let Some(b) = &self.base
             && self.reads_base(0, hi)
         {
             let mut found = None;
-            let _ = b.for_each_with(memo, Some(s), Some(p), None, |t| {
+            b.for_each_with(memo, Some(s), Some(p), None, |t| {
                 found = Some(t[2]);
                 false
-            });
+            })?;
             if found.is_some() {
-                return found;
+                return Ok(found);
             }
         }
         let mut best: Option<(u32, u64)> = None;
@@ -2631,7 +2639,7 @@ impl Graph {
                 }
             }
         }
-        best.map(|(_, o)| o)
+        Ok(best.map(|(_, o)| o))
     }
 
     /// Like [`first_object`](Self::first_object), routing base-tier lookups through

@@ -113,7 +113,10 @@ fn witnesses_follow_incremental_runs() {
     let w = r.witnesses.expect("the run reports its witnesses");
     assert!(w.built && w.facts > 0 && w.truncated == 0, "{w:?}");
     let target = t("i", &ty(), "C");
-    let got = cache.witnesses(&target).expect("witnesses are kept");
+    let got = cache
+        .witnesses(&target)
+        .unwrap()
+        .expect("witnesses are kept");
     assert_eq!(got.commit, r.receipt.as_ref().unwrap().commit.seq);
     assert!(!got.annotation.truncated);
     let mut want = vec![
@@ -123,7 +126,7 @@ fn witnesses_follow_incremental_runs() {
     want.sort();
     assert_eq!(got.annotation.witnesses, want);
     // an asserted fact that no rule derives is its own witness
-    let own = cache.witnesses(&ac).unwrap();
+    let own = cache.witnesses(&ac).unwrap().unwrap();
     assert_eq!(own.annotation.witnesses, vec![witness(&[(&ac, None)])]);
     let (_, deps) = cache.witness_dependents(&key(&a, None)).unwrap();
     assert!(deps.contains(&target), "{deps:?}");
@@ -135,7 +138,7 @@ fn witnesses_follow_incremental_runs() {
     assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
     let w = r.witnesses.unwrap();
     assert!(!w.built, "{w:?}");
-    let got = cache.witnesses(&target).unwrap();
+    let got = cache.witnesses(&target).unwrap().unwrap();
     assert_eq!(
         got.annotation.witnesses,
         vec![witness(&[(&b, None), (&bc, None)])]
@@ -149,13 +152,13 @@ fn witnesses_follow_incremental_runs() {
     change(&s, None, &[], std::slice::from_ref(&bc));
     let r = run(&s, Some(since), &cache, &with(8));
     assert_eq!(r.method, Method::Incremental);
-    assert!(cache.witnesses(&target).is_none());
+    assert!(cache.witnesses(&target).unwrap().is_none());
 
     // and comes back with an insertion
     let since = r.receipt.unwrap().commit.seq;
     change(&s, None, std::slice::from_ref(&ac), &[]);
     run(&s, Some(since), &cache, &with(8));
-    let got = cache.witnesses(&target).unwrap();
+    let got = cache.witnesses(&target).unwrap().unwrap();
     assert_eq!(
         got.annotation.witnesses,
         vec![witness(&[(&a, None), (&ac, None)])]
@@ -176,7 +179,7 @@ fn a_small_bound_truncates() {
     let cache = Cache::default();
     let r = run(&s, None, &cache, &with(1));
     assert!(r.witnesses.unwrap().truncated > 0);
-    let got = cache.witnesses(&t("i", &ty(), "C")).unwrap();
+    let got = cache.witnesses(&t("i", &ty(), "C")).unwrap().unwrap();
     assert!(got.annotation.truncated);
     assert_eq!(got.annotation.witnesses.len(), 1);
     // regression (eleventh review): the count is that of the kept witnesses
@@ -203,14 +206,14 @@ fn witnesses_are_off_by_default() {
     let cache = Cache::default();
     let r = run(&s, None, &cache, &ReasonOptions::default());
     assert!(r.witnesses.is_none());
-    assert!(cache.witnesses(&t("i", &ty(), "C")).is_none());
+    assert!(cache.witnesses(&t("i", &ty(), "C")).unwrap().is_none());
     assert!(cache.witness_report().is_none());
     let since = r.receipt.unwrap().commit.seq;
     change(&s, None, &[t("j", &ty(), "A")], &[]);
     let r = run(&s, Some(since), &cache, &with(4));
     assert_eq!(r.method, Method::Incremental);
     assert!(r.witnesses.unwrap().built);
-    assert!(cache.witnesses(&t("j", &ty(), "C")).is_some());
+    assert!(cache.witnesses(&t("j", &ty(), "C")).unwrap().is_some());
     let since = r.receipt.unwrap().commit.seq;
     change(&s, None, &[t("k", &ty(), "A")], &[]);
     let r = run(&s, Some(since), &cache, &with(2));
@@ -219,7 +222,7 @@ fn witnesses_are_off_by_default() {
     change(&s, None, &[t("l", &ty(), "A")], &[]);
     let r = run(&s, Some(since), &cache, &ReasonOptions::default());
     assert!(r.witnesses.is_none());
-    assert!(cache.witnesses(&t("l", &ty(), "C")).is_none());
+    assert!(cache.witnesses(&t("l", &ty(), "C")).unwrap().is_none());
 }
 
 #[test]
@@ -268,7 +271,7 @@ fn witnesses_name_quads_of_the_input_graphs() {
     let target = t("i", &ty(), "C");
     let first = key(&a, Some(g1)).min(key(&a, Some(g2)));
     let other = key(&a, Some(g1)).max(key(&a, Some(g2)));
-    let got = cache.witnesses(&target).unwrap();
+    let got = cache.witnesses(&target).unwrap().unwrap();
     let mut want = vec![Atom::Fact(first), Atom::Fact(key(&ac, Some(g1)))];
     want.sort();
     assert_eq!(got.annotation.witnesses, vec![Witness::new(want)]);
@@ -278,7 +281,7 @@ fn witnesses_name_quads_of_the_input_graphs() {
     change(&s, Some(gone), &[], std::slice::from_ref(&a));
     let r = run(&s, Some(since), &cache, &opts);
     assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
-    let got = cache.witnesses(&target).unwrap();
+    let got = cache.witnesses(&target).unwrap().unwrap();
     let mut want = vec![Atom::Fact(other), Atom::Fact(key(&ac, Some(g1)))];
     want.sort();
     assert_eq!(got.annotation.witnesses, vec![Witness::new(want)]);
@@ -326,7 +329,7 @@ fn head_actions_truncate_asserted_facts() {
     let cache = Cache::default();
     let r = run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
     assert!(r.witnesses.is_some());
-    let got = cache.witnesses(&t("s", "p", "b")).unwrap();
+    let got = cache.witnesses(&t("s", "p", "b")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
     assert!(
         got.annotation
@@ -465,7 +468,10 @@ fn discarded_witnesses_release_their_memory() {
         &opts(Some(prior + peak + peak / 10)),
     );
     assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
-    let got = cache.witnesses(&t("i", &ty(), &format!("C{n}"))).unwrap();
+    let got = cache
+        .witnesses(&t("i", &ty(), &format!("C{n}")))
+        .unwrap()
+        .unwrap();
     assert!(!got.annotation.truncated);
     assert_eq!(got.annotation.witnesses.len(), 1);
     cache.clear();
@@ -489,7 +495,7 @@ fn rules_with_negation_truncate_their_heads() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&facts[2]).unwrap();
+    let got = cache.witnesses(&facts[2]).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 
     let s = Store::in_memory(StoreOptions::default());
@@ -511,7 +517,7 @@ fn rules_with_negation_truncate_their_heads() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("s", "target", "yes")).unwrap();
+    let got = cache.witnesses(&t("s", "target", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 }
 
@@ -540,7 +546,7 @@ fn list_witnesses_under_negation_are_truncated() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("s", "target", "yes")).unwrap();
+    let got = cache.witnesses(&t("s", "target", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
     assert!(got.annotation.witnesses.is_empty(), "{got:?}");
 }
@@ -570,7 +576,7 @@ fn asserted_default_geometries_are_truncated() {
         &with(8),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("f", &default, "g")).unwrap();
+    let got = cache.witnesses(&t("f", &default, "g")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 }
 
@@ -589,7 +595,7 @@ fn negation_truncates_through_absent_intermediates() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("x", "t", "yes")).unwrap();
+    let got = cache.witnesses(&t("x", "t", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 }
 
@@ -620,7 +626,7 @@ fn tangled_lists_truncate_list_readers() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("s", "t", "yes")).unwrap();
+    let got = cache.witnesses(&t("s", "t", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 }
 
@@ -652,8 +658,8 @@ fn tangled_lists_truncate_through_absent_intermediates() {
     ));
     let cache = Cache::default();
     run_with(&s, &rules, None, &cache, &with(8)).unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(cache.witnesses(&t("s", "p", "yes")).is_none());
-    let got = cache.witnesses(&t("s", "t", "yes")).unwrap();
+    assert!(cache.witnesses(&t("s", "p", "yes")).unwrap().is_none());
+    let got = cache.witnesses(&t("s", "t", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
 }
 
@@ -698,10 +704,10 @@ fn default_geometries_make_programs_non_monotone() {
         &with(8),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    let got = cache.witnesses(&t("f", "t", "yes")).unwrap();
+    let got = cache.witnesses(&t("f", "t", "yes")).unwrap().unwrap();
     assert!(got.annotation.truncated, "{got:?}");
     assert!(got.annotation.witnesses.is_empty(), "{got:?}");
-    let asserted = cache.witnesses(&t("f", &has, "g1")).unwrap();
+    let asserted = cache.witnesses(&t("f", &has, "g1")).unwrap().unwrap();
     assert!(asserted.annotation.truncated, "{asserted:?}");
 }
 
@@ -745,7 +751,7 @@ fn deleted_default_geometries_leave_no_witnesses() {
     run(Some(since));
     let dead = key(&d, None);
     for f in [t("f", "p", "g"), t("f", "q", "g")] {
-        let got = cache.witnesses(&f).unwrap();
+        let got = cache.witnesses(&f).unwrap().unwrap();
         assert!(
             got.annotation
                 .witnesses
@@ -831,7 +837,7 @@ fn moving_a_blank_premise_updates_provenance_and_splitting_a_cycle_matches_fresh
     assert!(fresh().contains(target));
     edit("DELETE DATA { GRAPH ex:g2 { ex:B rdfs:subClassOf ex:C } }");
     let split = run(&s, Some(moved.receipt.unwrap().commit.seq), &cache, &opts);
-    assert!(cache.witnesses(target).is_none());
+    assert!(cache.witnesses(target).unwrap().is_none());
     let want = fresh();
     assert!(!want.contains(target));
     assert_eq!(split.inferred as usize, want.len());

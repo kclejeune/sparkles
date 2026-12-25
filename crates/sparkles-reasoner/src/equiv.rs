@@ -2330,35 +2330,35 @@ impl CompressedClosure {
     /// Note that bundled OWL 2 RL profiles omit automatic `eq-ref` materialization; to
     /// check whether the RDF triple `(a, owl:sameAs, b)` is in the materialized RDF
     /// closure, use [`entails`](Self::entails).
-    pub fn same_as(&self, a: &Term, b: &Term) -> bool {
+    pub fn same_as(&self, a: &Term, b: &Term) -> anyhow::Result<bool> {
         if a == b {
-            return true;
+            return Ok(true);
         }
         let (Some(ia), Some(ib)) = (self.lookup_existing_id(a), self.lookup_existing_id(b)) else {
-            return false;
+            return Ok(false);
         };
         if let Some(eq) = self.graph.equiv() {
-            eq.same_as(ia, ib)
+            Ok(eq.same_as(ia, ib))
         } else {
-            self.graph.contains(&[ia, self.same_as_id, ib])
+            self.graph.try_contains(&[ia, self.same_as_id, ib])
         }
     }
 
-    /// All terms in `term`'s `owl:sameAs` equivalence class (always includes `term`).
-    pub fn equiv_class(&self, term: &Term) -> Vec<Term> {
+    /// All terms in `term`'s `owl:sameAs` equivalence class (always includes `term`), or
+    /// the error of an index read that would leave members out.
+    pub fn equiv_class(&self, term: &Term) -> anyhow::Result<Vec<Term>> {
         let Some(id) = self.lookup_existing_id(term) else {
-            return vec![term.clone()];
+            return Ok(vec![term.clone()]);
         };
         if let Some(eq) = self.graph.equiv() {
             let Some(members) = eq.members(id) else {
-                return vec![term.clone()];
+                return Ok(vec![term.clone()]);
             };
-            members.iter().filter_map(|&m| self.terms.term(m)).collect()
+            Ok(members.iter().filter_map(|&m| self.terms.term(m)).collect())
         } else {
             let mut out = vec![term.clone()];
             let mut memo = crate::facts::Memo::default();
-            let _ = self
-                .graph
+            self.graph
                 .each_object(&mut memo, id, self.same_as_id, self.graph.len(), |o| {
                     if o != id
                         && let Some(t) = self.terms.term(o)
@@ -2366,8 +2366,8 @@ impl CompressedClosure {
                         out.push(t);
                     }
                     Ok(true)
-                });
-            out
+                })?;
+            Ok(out)
         }
     }
 
@@ -2871,7 +2871,8 @@ impl CompressedClosure {
                             self.terms.rdf_rest,
                             self.terms.rdf_nil,
                             end,
-                        ) else {
+                        )?
+                        else {
                             continue;
                         };
                         if compressed {

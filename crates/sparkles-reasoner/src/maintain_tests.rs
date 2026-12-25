@@ -1270,7 +1270,15 @@ fn cold_proof_checkpoint_recovers_exactness_and_rejects_corruption() {
         oxrdf::NamedNode::new_unchecked("urn:D"),
     );
     let (seq, built, cache) = run(&store, None, 1);
-    assert!(built && cache.witnesses(&target).unwrap().annotation.truncated);
+    assert!(
+        built
+            && cache
+                .witnesses(&target)
+                .unwrap()
+                .unwrap()
+                .annotation
+                .truncated
+    );
     let path = dir.path().join(crate::witness::persist::FILE);
     assert!(path.exists());
     drop((cache, store));
@@ -1278,7 +1286,7 @@ fn cold_proof_checkpoint_recovers_exactness_and_rejects_corruption() {
     edit(&store, "DELETE DATA { <urn:i> a <urn:B> }");
     let (mut seq, built, cache) = run(&store, Some(seq), 1);
     assert!(!built);
-    let recovered = cache.witnesses(&target).unwrap().annotation;
+    let recovered = cache.witnesses(&target).unwrap().unwrap().annotation;
     assert!(!recovered.truncated);
     assert_eq!(recovered.witnesses.len(), 1);
     drop(cache);
@@ -1288,7 +1296,10 @@ fn cold_proof_checkpoint_recovers_exactness_and_rejects_corruption() {
         std::fs::write(&path, bytes).unwrap();
         let (next, built, cache) = run(&store, Some(seq), 1);
         assert!(built);
-        assert_eq!(cache.witnesses(&target).unwrap().annotation, recovered);
+        assert_eq!(
+            cache.witnesses(&target).unwrap().unwrap().annotation,
+            recovered
+        );
         seq = next;
     }
     assert!(run(&store, Some(seq), 2).1);

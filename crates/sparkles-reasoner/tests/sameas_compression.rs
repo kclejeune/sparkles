@@ -189,12 +189,12 @@ fn functional_inverse_functional_keys_and_max_cardinality_cascading_merges() {
     let s = store(ttl);
     let c = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
     assert!(c.is_compressed());
-    assert!(c.same_as(&ex_term("f1"), &ex_term("f4")));
-    assert!(c.same_as(&ex_term("m1"), &ex_term("m2")));
-    assert!(c.same_as(&ex_term("boss1"), &ex_term("boss2")));
-    assert!(c.same_as(&ex_term("men1"), &ex_term("men2")));
+    assert!(c.same_as(&ex_term("f1"), &ex_term("f4")).unwrap());
+    assert!(c.same_as(&ex_term("m1"), &ex_term("m2")).unwrap());
+    assert!(c.same_as(&ex_term("boss1"), &ex_term("boss2")).unwrap());
+    assert!(c.same_as(&ex_term("men1"), &ex_term("men2")).unwrap());
     // eq-ref: every individual is sameAs itself
-    assert!(c.same_as(&ex_term("alice"), &ex_term("alice")));
+    assert!(c.same_as(&ex_term("alice"), &ex_term("alice")).unwrap());
     assert!(
         c.entails(&Triple::new(
             ex_iri("f2"),
@@ -521,11 +521,11 @@ fn thousand_member_sameas_clique_is_subquadratic() {
     );
 
     // Verify exact entailment across the entire 1,200-member clique in O(1).
-    assert!(closed.same_as(&ex_term("n0"), &ex_term("n999")));
-    assert!(closed.same_as(&ex_term("n0"), &ex_term("fp199")));
-    assert!(closed.same_as(&ex_term("fp0"), &ex_term("n500")));
-    assert!(!closed.same_as(&ex_term("n0"), &ex_term("outside")));
-    assert_eq!(closed.equiv_class(&ex_term("n42")).len(), 1200);
+    assert!(closed.same_as(&ex_term("n0"), &ex_term("n999")).unwrap());
+    assert!(closed.same_as(&ex_term("n0"), &ex_term("fp199")).unwrap());
+    assert!(closed.same_as(&ex_term("fp0"), &ex_term("n500")).unwrap());
+    assert!(!closed.same_as(&ex_term("n0"), &ex_term("outside")).unwrap());
+    assert_eq!(closed.equiv_class(&ex_term("n42")).unwrap().len(), 1200);
 
     let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     assert!(
@@ -778,7 +778,7 @@ fn sameas_self_pairs_match_explicit_across_all_binding_patterns() {
     {
         let s = store(ttl1);
         let c = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
-        assert!(c.same_as(&ex_term("a"), &ex_term("a")));
+        assert!(c.same_as(&ex_term("a"), &ex_term("a")).unwrap());
         assert!(
             !c.entails(&Triple::new(ex_iri("a"), same_as_iri.clone(), ex_term("a")))
                 .unwrap()
@@ -1129,9 +1129,13 @@ fn many_disjoint_sameas_pairs_scale_linearly() {
         elapsed.as_secs() < 10,
         "2,000 disjoint sameAs pairs took {elapsed:?}"
     );
-    assert!(closed.same_as(&ex_term("a0"), &ex_term("b0")));
-    assert!(closed.same_as(&ex_term("a1999"), &ex_term("b1999")));
-    assert!(!closed.same_as(&ex_term("a0"), &ex_term("b1")));
+    assert!(closed.same_as(&ex_term("a0"), &ex_term("b0")).unwrap());
+    assert!(
+        closed
+            .same_as(&ex_term("a1999"), &ex_term("b1999"))
+            .unwrap()
+    );
+    assert!(!closed.same_as(&ex_term("a0"), &ex_term("b1")).unwrap());
 }
 
 // ================================================== Sol review r2 regressions ===

@@ -1331,7 +1331,10 @@ fn reentrant_parent_and_full_retained_budget_do_not_hide_an_unindexed_assertion(
     .unwrap();
     let (_, commit) = cache.kept().unwrap();
     full.store(true, Ordering::SeqCst);
-    let got = cache.witnesses(&t).expect("the asserted fact is present");
+    let got = cache
+        .witnesses(&t)
+        .unwrap()
+        .expect("the asserted fact is present");
     assert_eq!(got.commit, commit);
     let key = FactKey::of_terms(
         &t.subject.clone().into(),
@@ -1354,5 +1357,5 @@ fn reentrant_parent_and_full_retained_budget_do_not_hide_an_unindexed_assertion(
     assert!(BudgetFailure::from_anyhow(&err).is_some());
     assert!(calls.load(Ordering::SeqCst) > 0);
     assert_eq!(budget.used(), 0);
-    assert_eq!(cache.witnesses(&t).unwrap(), got);
+    assert_eq!(cache.witnesses(&t).unwrap().unwrap(), got);
 }

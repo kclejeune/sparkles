@@ -523,7 +523,7 @@ pub(crate) fn derive_for_cache(
                             outs_held.try_grow(OUTPUT_BYTES)?;
                             outs.entry((ri as u32, f.0)).or_default().push(t);
                         }
-                        if !found.contains(&t) && !g.contains(&t) {
+                        if !found.contains(&t) && !g.try_contains(&t)? {
                             if derived + found.len() >= opts.max_inferred {
                                 return Err(InferredLimitExceeded {
                                     limit: opts.max_inferred,

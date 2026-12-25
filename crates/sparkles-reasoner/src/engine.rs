@@ -1326,7 +1326,8 @@ impl<'a> Eval<'a> {
     }
 
     /// The members of the RDF list at `head` among the visible rows, or `None` when it
-    /// is not a well-formed list.
+    /// is not a well-formed list. A failed read records its error, stops the evaluation
+    /// and gives `None`, so a caller that acts on `None` checks [`Self::stopped`].
     pub fn list(&mut self, head: u64) -> Option<Arc<[u64]>> {
         if let Some(ov) = self.list_override
             && let Some(l) = ov.get(&head)
@@ -1339,7 +1340,7 @@ impl<'a> Eval<'a> {
             return l.clone();
         }
         let (g, t) = (self.g, self.terms);
-        let l = if self.explicit_lists {
+        let read = if self.explicit_lists {
             g.list_explicit(
                 &mut self.bmemo,
                 head,
@@ -1357,8 +1358,14 @@ impl<'a> Eval<'a> {
                 t.rdf_nil,
                 self.end,
             )
-        }
-        .map(Arc::<[u64]>::from);
+        };
+        let l = match read {
+            Ok(l) => l.map(Arc::<[u64]>::from),
+            Err(e) => {
+                self.fail_read(e);
+                return None;
+            }
+        };
         if self.lists.len() >= REMEMBER_LOOKUPS {
             self.forget();
         }
@@ -1388,6 +1395,14 @@ impl<'a> Eval<'a> {
     pub fn fail(&mut self, e: BudgetFailure) {
         let e = e.with_context(format!(" (rule '{}')", self.rule.name));
         self.err.get_or_insert(e.into());
+        self.stop = true;
+        self.abort.store(true, Ordering::Relaxed);
+    }
+
+    /// Stop on an error of a base-tier read.
+    fn fail_read(&mut self, e: anyhow::Error) {
+        self.err
+            .get_or_insert_with(|| e.context("reading the input graphs"));
         self.stop = true;
         self.abort.store(true, Ordering::Relaxed);
     }
@@ -1518,19 +1533,24 @@ impl<'a> Eval<'a> {
         match g.try_holds_before(&mut self.bmemo, t, self.end) {
             Ok(yes) => yes,
             Err(e) => {
-                self.err
-                    .get_or_insert_with(|| e.context("reading the input graphs"));
-                self.stop = true;
-                self.abort.store(true, Ordering::Relaxed);
+                self.fail_read(e);
                 false
             }
         }
     }
 
-    /// Whether a visible fact matches the pattern.
-    pub fn exists(&mut self, s: Option<u64>, p: Option<u64>, o: Option<u64>) -> bool {
+    /// Whether no visible fact matches the pattern. A failed read records its error, stops
+    /// the evaluation and gives false, so that a rule never fires on a fact it could not
+    /// look up.
+    pub fn absent(&mut self, s: Option<u64>, p: Option<u64>, o: Option<u64>) -> bool {
         let g = self.g;
-        g.exists(&mut self.bmemo, s, p, o, self.end)
+        match g.exists(&mut self.bmemo, s, p, o, self.end) {
+            Ok(found) => !found,
+            Err(e) => {
+                self.fail_read(e);
+                false
+            }
+        }
     }
 
     /// Whether a visible fact of the relation with key `key` has the first column `c0`
@@ -2301,11 +2321,17 @@ impl<'a> Eval<'a> {
                         continue;
                     }
                     let emit = if existing {
-                        self.g.contains(&t)
-                            && match self.see(t) {
-                                Some(new) => new,
-                                None => return,
+                        let held = match self.g.try_contains(&t) {
+                            Ok(held) => held,
+                            Err(e) => {
+                                self.fail_read(e);
+                                return;
                             }
+                        };
+                        held && match self.see(t) {
+                            Some(new) => new,
+                            None => return,
+                        }
                     } else if is_same_as_edge {
                         if to_sink {
                             true
@@ -4353,7 +4379,7 @@ fn setup_same_as_compression(
     drop(demoted_held);
     if saw_any_same_as
         && let Some(rdf1_t) = plan.rdf1_triple
-        && !g.contains(&rdf1_t)
+        && !g.try_contains(&rdf1_t)?
     {
         let h = Held::try_new(&limits.budget, size_of::<Triple>())?;
         g.merge(vec![vec![rdf1_t]], h)?;
@@ -4511,7 +4537,7 @@ fn apply_same_as_edges(
     }
     if saw_any_same_as
         && let Some(rdf1_t) = plan.rdf1_triple
-        && !g.contains(&rdf1_t)
+        && !g.try_contains(&rdf1_t)?
     {
         let h = Held::try_new(&limits.budget, size_of::<Triple>())?;
         g.merge(vec![vec![rdf1_t]], h)?;
@@ -4844,6 +4870,7 @@ mod tests {
                             t.rdf_nil,
                             g.len(),
                         )
+                        .unwrap()
                         .unwrap();
                     got.push(list[0]);
                 }

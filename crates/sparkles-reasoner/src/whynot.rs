@@ -1146,7 +1146,9 @@ fn why_not_inner(
         .derive_ids(&[[Some(root[0]), Some(root[1]), Some(root[2])]])
         .map_err(session_error)?;
     let terms = session.terms();
-    if session.graph().is_some_and(|g| g.contains(&root)) {
+    if let Some(g) = session.graph()
+        && g.try_contains(&root)?
+    {
         return Ok(WhyNot::Entailed);
     }
     let rdf_type = terms.try_id_for_controlled(
@@ -1498,7 +1500,11 @@ fn verify(
         }
         Err(e) => return Err(session_error(e)),
     }
-    if !s.graph().is_some_and(|g| g.contains(&root)) {
+    let entailed = match s.graph() {
+        Some(g) => g.try_contains(&root)?,
+        None => false,
+    };
+    if !entailed {
         return Ok(None);
     }
     // the fresh blank nodes are shown by the placeholders' labels

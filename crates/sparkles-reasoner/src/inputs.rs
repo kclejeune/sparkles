@@ -321,15 +321,7 @@ fn insert_id_set_controlled(
 
 fn has_quads_controlled(snap: &Snapshot, id: Id, ctrl: &Control<'_>) -> anyhow::Result<bool> {
     ctrl.check()?;
-    match snap.count(Perm::Gspo, &[id.0]) {
-        Ok(n) => Ok(n > 0),
-        Err(
-            e @ (sparkles_core::Error::Cancelled
-            | sparkles_core::Error::Timeout
-            | sparkles_core::Error::BudgetExceeded(_)),
-        ) => Err(e.into()),
-        Err(_) => Ok(false),
-    }
+    Ok(snap.count(Perm::Gspo, &[id.0])? > 0)
 }
 
 fn decode_iri_controlled(
