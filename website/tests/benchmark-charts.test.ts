@@ -5,11 +5,13 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   BENCHMARK_CHART_PAGE_IDS,
+  CHART_DATA_SOURCES,
   barWidthPercent,
   buildOwlReasoningImpactChart,
   buildSyntheticDotPlotChart,
@@ -27,9 +29,11 @@ import {
   shortPeerName,
   speedupRatio,
 } from "../src/lib/benchmark-charts.ts";
-import { DOC_PAGES, routeOf } from "../src/lib/docs-manifest.ts";
+import { docsLoader } from "../src/lib/docs-loader.ts";
+import { DOC_PAGES, routeOf, type DocPage } from "../src/lib/docs-manifest.ts";
 import {
   DOCS_DIR,
+  createDocsSite,
   docsSite,
   expandInlineCharts,
   inlineChartMarker,
@@ -818,11 +822,255 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     assert.match(source, /var\(--nb-brand\)/);
     assert.match(source, /var\(--nb-foreground\)/);
     assert.match(source, /:global\(\[data-mode="dark"\]\)/);
-    assert.match(source, /tabindex="0"/);
+    assert.match(source, /Number\.isFinite\(chart\.minPower\)/);
     assert.match(source, /sp-dot-tooltip/);
     assert.match(source, /sr-only/);
+    // One keyboard focus stop per query row (not per marker), with pointer-events disabled on points.
+    assert.equal(source.match(/tabindex="0"/g)?.length, 1);
+    assert.match(source, /<li[\s\S]*?class="sp-dotplot-row"[\s\S]*?tabindex="0"/);
+    assert.match(source, /\.sp-dot-point\s*\{[^}]*pointer-events:\s*none;/s);
     for (const shape of ["circle", "square", "diamond", "triangle", "ring"]) {
       assert.ok(source.includes(`"${shape}"`), `DotPlotChart.astro should render ${shape} marker`);
+    }
+  });
+
+  test("rejects zero/non-positive latencies and supports positive sub-millisecond medians", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-dotplot-domain-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      const recDir = path.join(tmpDocs, "benchmarks/synthetic");
+      fs.mkdirSync(recDir, { recursive: true });
+      const realRecords = fs.readFileSync(path.join(DOCS_DIR, "benchmarks/synthetic/RECORDS.md"), "utf8");
+
+      // Zero latency must throw instead of producing minPower = -Infinity.
+      fs.writeFileSync(path.join(recDir, "RECORDS.md"), realRecords.replace("| contains | 4.133 |", "| contains | 0.000 |"));
+      assert.throws(() => buildSyntheticDotPlotChart("1.05m", tmpDocs), /non-positive/i);
+
+      // Negative latency must also throw.
+      fs.writeFileSync(path.join(recDir, "RECORDS.md"), realRecords.replace("| contains | 4.133 |", "| contains | -1.250 |"));
+      assert.throws(() => buildSyntheticDotPlotChart("1.05m", tmpDocs), /non-positive/i);
+
+      // Positive sub-millisecond latency produces a finite negative decade minPower.
+      fs.writeFileSync(path.join(recDir, "RECORDS.md"), realRecords.replace("| contains | 4.133 |", "| contains | 0.250 |"));
+      const subMs = buildSyntheticDotPlotChart("1.05m", tmpDocs);
+      assert.equal(subMs.minPower, -1);
+      assert.equal(subMs.maxPower, 4);
+      const containsSp = subMs.rows.find((r) => r.query === "contains")!.points.find((p) => p.seriesId === "sparkles")!;
+      assert.equal(containsSp.value, 0.25);
+      assert.equal(containsSp.display, "0.250 ms");
+      const pos = logDotPositionPercent(containsSp.value!, subMs.minPower, subMs.maxPower);
+      assert.ok(Number.isFinite(pos) && pos > 0 && pos < 20, `expected sub-ms dot in first decade, got ${pos}`);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("derives synthetic dot-plot captions dynamically from parsed rows and omissions", () => {
+    const chart10m = buildSyntheticDotPlotChart("10.5m");
+    assert.match(chart10m.caption!, /12 GiB cap/);
+    assert.match(chart10m.caption!, /Fuseki knows-reach \(error\)/);
+    assert.match(chart10m.caption!, /Fluree count-all and optional-chain \(error\)/);
+    assert.match(chart10m.caption!, /14 unqualified Fluree queries/);
+
+    const chart1m = buildSyntheticDotPlotChart("1.05m");
+    assert.match(chart1m.caption!, /Fuseki knows-reach \(error\)/);
+    assert.match(chart1m.caption!, /Sparkles and Fluree tie within 10% on distinct-obj \(3\.654 vs 3\.587 ms\)/);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-dotplot-caption-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      const recDir = path.join(tmpDocs, "benchmarks/synthetic");
+      fs.mkdirSync(recDir, { recursive: true });
+      const realRecords = fs.readFileSync(path.join(DOCS_DIR, "benchmarks/synthetic/RECORDS.md"), "utf8");
+      // Remove the sole 1.05M error and flip distinct-obj so Sparkles leads all 28 with zero omissions.
+      const modified = realRecords
+        .replace("| knows-reach | 15.997 | error |", "| knows-reach | 15.997 | 364.100 |")
+        .replace("| distinct-obj | 3.654 | 91.774 | 16.288 | 3.587 |", "| distinct-obj | 3.654 | 91.774 | 16.288 | 3.900 |");
+      fs.writeFileSync(path.join(recDir, "RECORDS.md"), modified);
+      const derived = buildSyntheticDotPlotChart("1.05m", tmpDocs);
+      assert.equal(derived.headline, "28 / 28 lowest");
+      assert.doesNotMatch(derived.caption!, /omits/i);
+      assert.doesNotMatch(derived.caption!, /distinct-obj/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("mixed-image pages expand inline charts alongside Astro-resolved ordinary images", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-mixed-images-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      fs.mkdirSync(path.join(tmpDocs, "images"), { recursive: true });
+      fs.writeFileSync(path.join(tmpDocs, "images/diagram.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+      fs.writeFileSync(
+        path.join(tmpDocs, "images/owl-reasoning-impact.svg"),
+        '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      );
+      fs.writeFileSync(
+        path.join(tmpDocs, "mixed.md"),
+        [
+          "---",
+          "description: Mixed image and live chart page.",
+          "---",
+          "",
+          "# Mixed page",
+          "",
+          "![Architecture diagram](images/diagram.svg)",
+          "",
+          "![OWL reasoning impact](images/owl-reasoning-impact.svg)",
+          "",
+        ].join("\n"),
+      );
+      const pages: DocPage[] = [{ id: "mixed", label: "Mixed", sources: ["mixed.md"] }];
+      const site = createDocsSite({ repoRoot: tmpRoot, docsDir: tmpDocs, pages, assetDirs: ["images"] });
+      const prep = site.preparePage(pages[0]!);
+
+      // Ordinary image stays embedded and tracked; replaced plot SVG is stripped and marked.
+      assert.equal(prep.images.length, 1);
+      assert.ok(prep.images[0]!.endsWith("/images/diagram.svg"));
+      assert.ok(prep.render.includes("![Architecture diagram](images/diagram.svg)"));
+      assert.ok(prep.render.includes(inlineChartMarker("owl-reasoning-impact")));
+      assert.doesNotMatch(prep.render, /owl-reasoning-impact\.svg/);
+
+      // After Astro's <Content /> resolves the ordinary image into an <img> tag,
+      // splitInlineChartHtml still extracts the inline chart while preserving the image.
+      const astroResolvedHtml =
+        `<p><img src="/_astro/diagram.hash.svg" width="640" height="320" alt="Architecture diagram"></p>` +
+        inlineChartMarker("owl-reasoning-impact") +
+        `<p>After</p>`;
+      const parts = splitInlineChartHtml(astroResolvedHtml);
+      assert.deepEqual(parts, [
+        { kind: "html", html: `<p><img src="/_astro/diagram.hash.svg" width="640" height="320" alt="Architecture diagram"></p>` },
+        { kind: "chart", id: "owl-reasoning-impact" },
+        { kind: "html", html: `<p>After</p>` },
+      ]);
+
+      // Verify [...slug].astro does not bail out on __ASTRO_IMAGE_ and uses InlineChartContent.
+      const slugPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/pages/[...slug].astro");
+      const slugSource = fs.readFileSync(slugPath, "utf8");
+      assert.doesNotMatch(slugSource, /__ASTRO_IMAGE_/);
+      assert.match(slugSource, /<InlineChartContent\b/);
+      const wrapperPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../src/components/InlineChartContent.astro",
+      );
+      const wrapperSource = fs.readFileSync(wrapperPath, "utf8");
+      assert.match(wrapperSource, /Astro\.slots\.render\("default"\)/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("docsLoader watches chart data dependencies and invalidates cached inline/deck charts on change", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-loader-watch-"));
+    try {
+      const tmpDocs = path.join(tmpRoot, "docs");
+      const copyDoc = (rel: string) => {
+        const dest = path.join(tmpDocs, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
+      };
+      for (const rel of [
+        "BENCHMARKS.md",
+        "reasoning/optimizations.md",
+        "benchmarks/synthetic/README.md",
+        "benchmarks/synthetic/RESULTS.md",
+        "benchmarks/synthetic/RECORDS.md",
+        "benchmarks/reasoning/RESULTS.md",
+        "benchmarks/el-classification/RESULTS.md",
+        "images/owl-reasoning-impact.svg",
+        "benchmarks/synthetic/figures/10.5m-warm.svg",
+        "benchmarks/synthetic/figures/1.05m-warm.svg",
+      ]) {
+        copyDoc(rel);
+      }
+
+      const pages: DocPage[] = [
+        { id: "benchmarks/synthetic", label: "Synthetic", sources: ["benchmarks/synthetic/README.md", "benchmarks/synthetic/RESULTS.md"] },
+        { id: "internals/reasoning", label: "Reasoning optimizations", sources: ["reasoning/optimizations.md"] },
+      ];
+      const site = createDocsSite({ repoRoot: tmpRoot, docsDir: tmpDocs, pages });
+      const entries = new Map<string, { id: string; body?: string; digest?: string; filePath?: string; data: Record<string, unknown> }>();
+      const watched = new Set<string>();
+      const listeners: Array<(changed: string) => Promise<void>> = [];
+
+      const loader = docsLoader(
+        site,
+        (id) => (id === "benchmarks/synthetic" ? chartMarkdown(getBenchmarkCharts(id, tmpDocs)!) : ""),
+        (chartId, pageId) =>
+          inlineChartMarkdown(chartId, tmpDocs, {
+            includeLinks: !(chartId === "owl-reasoning-impact" && pageId === "internals/reasoning"),
+          }),
+      );
+
+      await loader.load({
+        collection: "docs",
+        config: { root: new URL(`file://${tmpRoot}/website/`) },
+        logger: { info() {}, warn() {}, error(msg: string) { throw new Error(msg); } },
+        parseData: async ({ data }: { data: Record<string, unknown> }) => data,
+        generateDigest: (value: unknown) => String(JSON.stringify(value)),
+        store: {
+          keys: () => [...entries.keys()],
+          get: (id: string) => entries.get(id),
+          set: (entry: { id: string; body?: string; digest?: string; filePath?: string; data: Record<string, unknown> }) =>
+            entries.set(entry.id, entry),
+          delete: (id: string) => entries.delete(id),
+          addAssetImports() {},
+        },
+        watcher: {
+          add(file: string) { watched.add(path.resolve(file)); },
+          on(event: string, fn: (changed: string) => Promise<void>) {
+            if (event === "change") listeners.push(fn);
+          },
+        },
+        entryTypes: new Map([
+          [
+            ".md",
+            {
+              getEntryInfo: ({ contents }: { contents: string }) => ({
+                body: contents.replace(/^---[\s\S]*?---\n/, ""),
+                data: {},
+              }),
+              getRenderFunction: async () => async ({ body }: { body: string }) => ({ html: body, metadata: {} }),
+            },
+          ],
+        ]),
+      } as never);
+
+      // Non-manifest chart data sources must be registered with the dev watcher.
+      for (const rel of [
+        "benchmarks/synthetic/RECORDS.md",
+        "benchmarks/reasoning/RESULTS.md",
+        "benchmarks/el-classification/RESULTS.md",
+        "BENCHMARKS.md",
+        "reasoning/optimizations.md",
+      ]) {
+        assert.ok(CHART_DATA_SOURCES.includes(rel), `CHART_DATA_SOURCES should list ${rel}`);
+        assert.ok(watched.has(path.resolve(tmpDocs, rel)), `watcher should watch ${rel}`);
+      }
+
+      // Updating synthetic RECORDS.md refreshes cached dot-plot export on benchmarks/synthetic.
+      const recordsFile = path.join(tmpDocs, "benchmarks/synthetic/RECORDS.md");
+      assert.ok(entries.get("benchmarks/synthetic")!.body!.includes("4.133 ms"));
+      fs.writeFileSync(
+        recordsFile,
+        fs.readFileSync(recordsFile, "utf8").replace("| contains | 4.133 |", "| contains | 4.777 |"),
+      );
+      for (const fn of listeners) await fn(recordsFile);
+      assert.ok(entries.get("benchmarks/synthetic")!.body!.includes("4.777 ms"));
+
+      // Updating el-classification/RESULTS.md refreshes the inline OWL reasoning impact chart on internals/reasoning.
+      const elFile = path.join(tmpDocs, "benchmarks/el-classification/RESULTS.md");
+      assert.ok(entries.get("internals/reasoning")!.body!.includes("75.3% (3,088 → 762 ms)"));
+      fs.writeFileSync(
+        elFile,
+        fs.readFileSync(elFile, "utf8").replace("| 9654 | 3,088 → 762 ms |", "| 9654 | 3,088 → 618 ms |"),
+      );
+      for (const fn of listeners) await fn(elFile);
+      assert.ok(entries.get("internals/reasoning")!.body!.includes("80.0% (3,088 → 618 ms)"));
+    } finally {
+      invalidateBenchmarkCharts();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 

@@ -11,9 +11,14 @@
  * manifest's, or the first heading of the first source, and its sidebar label
  * is the manifest's.
  */
+import fs from "node:fs";
 import path from "node:path";
 import { diagramCaptionDigest } from "./mermaid-fence.ts";
-import { invalidateBenchmarkCharts } from "./benchmark-charts.ts";
+import {
+  CHART_DATA_SOURCES,
+  CHART_DEPENDENT_PAGE_IDS,
+  invalidateBenchmarkCharts,
+} from "./benchmark-charts.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Loader, LoaderContext } from "astro/loaders";
 import { titleFromFile } from "@cloudflare/nimbus-docs/content";
@@ -95,34 +100,53 @@ export function docsLoader(
       for (const page of site.pages) await sync(page);
 
       if (!watcher) return;
-      // In `astro dev`, re-render a page when one of its sources changes.
+      // In `astro dev`, re-render a page when one of its sources or any
+      // underlying benchmark/inline-chart data dependency changes.
       const owners = new Map<string, DocPage>();
+      const chartDataFiles = new Set<string>();
+      const chartDependentIds = new Set<string>(CHART_DEPENDENT_PAGE_IDS);
+
       for (const page of site.pages) {
+        const joined = page.sources.length > 1;
         for (const source of page.sources) {
-          const file = path.join(site.docsDir, source);
+          const file = path.resolve(site.docsDir, source);
           owners.set(file, page);
+          if (joined) chartDataFiles.add(file);
           watcher.add(file);
         }
       }
+      for (const rel of CHART_DATA_SOURCES) {
+        const file = path.resolve(site.docsDir, rel);
+        chartDataFiles.add(file);
+        if (fs.existsSync(file)) watcher.add(file);
+      }
+
       watcher.on("change", async (changed) => {
-        const page = owners.get(path.resolve(changed));
-        if (!page) return;
+        const resolved = path.resolve(changed);
+        const page = owners.get(resolved);
+        const isChartData = chartDataFiles.has(resolved);
+        if (!page && !isChartData) return;
         // A joined workload page's heading ids decide where links into its
         // results point, from this page and from any other, so a change to
         // either of its sources maps them again and refreshes every page.
-        const joined = page.sources.length > 1;
-        if (joined) {
-          site.invalidateAnchors();
-          invalidateBenchmarkCharts();
-        }
-        for (const target of joined ? site.pages : [page]) {
+        const joined = Boolean(page && page.sources.length > 1);
+        if (joined) site.invalidateAnchors();
+        if (joined || isChartData) invalidateBenchmarkCharts();
+
+        const targets: DocPage[] = joined
+          ? [...site.pages]
+          : isChartData
+            ? site.pages.filter((p) => chartDependentIds.has(p.id) || p === page)
+            : [page!];
+        for (const target of targets) {
           try {
             await sync(target);
           } catch (error) {
             logger.error(`Failed to reload ${target.id}: ${(error as Error).message}`);
           }
         }
-        logger.info(`Reloaded ${joined ? "every page after a change to " : ""}${page.id}`);
+        const label = page ? page.id : path.relative(site.docsDir, resolved);
+        logger.info(`Reloaded ${joined ? "every page" : `${targets.length} page(s)`} after a change to ${label}`);
       });
     },
   };

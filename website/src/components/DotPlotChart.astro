@@ -5,8 +5,10 @@
  *
  * Designed for multi-query latency comparisons (e.g. 28-query synthetic warm
  * medians across five RDF engines): renders an accessible row list with
- * colorblind-safe distinct engine shapes, keyboard-focusable markers, exact
- * hover/focus tooltips, and a compact right-hand Sparkles median column.
+ * colorblind-safe distinct engine shapes, one keyboard focus stop per query
+ * row, a row-level hover/focus tooltip exposing every engine's exact median
+ * (even when closely spaced markers overlap), and a compact right-hand
+ * Sparkles median column.
  */
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
 import {
@@ -26,13 +28,19 @@ const titleId = `sp-dotplot-title-${chart.id}`;
 const listAriaLabel = `${chart.title} (${chart.subtitle}, logarithmic scale)`;
 const badgeTone = chart.badgeTone ?? "brand";
 
+const safeMinPower = Number.isFinite(chart.minPower) ? Math.trunc(chart.minPower) : 0;
+const safeMaxPower = Number.isFinite(chart.maxPower)
+  ? Math.max(safeMinPower + 1, Math.min(safeMinPower + 12, Math.trunc(chart.maxPower)))
+  : safeMinPower + 1;
+
 const powers: number[] = [];
-for (let p = chart.minPower; p <= chart.maxPower; p += 1) {
+for (let p = safeMinPower; p <= safeMaxPower; p += 1) {
   powers.push(p);
 }
 
 function formatTick(power: number): string {
   const val = 10 ** power;
+  if (power < 0) return val.toFixed(Math.min(6, -power));
   if (val >= 1_000_000) return `${val / 1_000_000}M`;
   if (val >= 1_000) return `${val / 1_000}k`;
   return String(val);
@@ -130,7 +138,7 @@ function laneOffset(seriesId: string, index: number): number {
   </div>
 
   <ul class="sp-dotplot-rows" aria-label={listAriaLabel}>
-    {chart.rows.map((row) => {
+    {chart.rows.map((row, rowIndex) => {
       const plotted = row.points
         .map((point, index) => ({ point, index, series: seriesById.get(point.seriesId)! }))
         .filter((item) => item.point.value !== null && !item.point.omitted);
@@ -139,19 +147,33 @@ function laneOffset(seriesId: string, index: number): number {
         ...plotted.filter((item) => item.series.highlight),
       ];
       const omitted = row.points.filter((p) => p.omitted || p.value === null);
-      const pcts = plotted.map((item) => logDotPositionPercent(item.point.value!, chart.minPower, chart.maxPower));
+      const pcts = plotted.map((item) => logDotPositionPercent(item.point.value!, safeMinPower, safeMaxPower));
       const minPct = pcts.length > 0 ? Math.min(...pcts) : 0;
       const maxPct = pcts.length > 0 ? Math.max(...pcts) : 0;
       const sparklesPoint = row.points.find((p) => p.seriesId === "sparkles");
+      const tooltipPlacement = rowIndex < 3 ? "below" : "above";
+      const rowSummary = [
+        plotted.map(({ point }) => `${point.label} ${point.display}`).join(", "),
+        omitted.length > 0
+          ? `omitted: ${omitted.map((p) => `${p.label} (${p.status ?? p.display})`).join(", ")}`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join("; ");
 
       return (
-        <li class="sp-dotplot-row" data-query={row.query}>
-          <div class="sp-dotplot-label">
+        <li
+          class="sp-dotplot-row"
+          tabindex="0"
+          data-query={row.query}
+          data-tooltip-placement={tooltipPlacement}
+        >
+          <div class="sp-dotplot-label" aria-hidden="true">
             <span class="sp-dotplot-query font-mono text-xs text-foreground">{row.query}</span>
           </div>
 
-          <div class="sp-dotplot-track">
-            <div class="sp-dotplot-gridlines" aria-hidden="true">
+          <div class="sp-dotplot-track" aria-hidden="true">
+            <div class="sp-dotplot-gridlines">
               {ticks.map((tick) => (
                 <span class="sp-dotplot-gridline" style={`left:${tick.pct}%`} />
               ))}
@@ -165,18 +187,13 @@ function laneOffset(seriesId: string, index: number): number {
             </div>
 
             {ordered.map(({ point, index, series }) => {
-              const pct = logDotPositionPercent(point.value!, chart.minPower, chart.maxPower);
+              const pct = logDotPositionPercent(point.value!, safeMinPower, safeMaxPower);
               const dy = laneOffset(point.seriesId, index);
-              const align = pct < 20 ? "start" : pct > 80 ? "end" : "center";
               return (
                 <span
                   class="sp-dot-point"
-                  tabindex="0"
-                  role="img"
-                  aria-label={`${row.query} · ${point.label}: ${point.display}`}
                   data-series={point.seriesId}
                   data-featured={series.highlight ? "true" : undefined}
-                  data-tooltip-align={align}
                   style={`left:${pct}%;--sp-dot-dy:${dy}px`}
                 >
                   <svg
@@ -184,7 +201,6 @@ function laneOffset(seriesId: string, index: number): number {
                     viewBox="0 0 14 14"
                     width={series.highlight ? "13" : "11"}
                     height={series.highlight ? "13" : "11"}
-                    aria-hidden="true"
                     focusable="false"
                   >
                     {series.shape === "circle" && <circle cx="7" cy="7" r="4.8" class="sp-marker-shape" />}
@@ -193,19 +209,9 @@ function laneOffset(seriesId: string, index: number): number {
                     {series.shape === "triangle" && <polygon points="7,2 12.2,11.4 1.8,11.4" class="sp-marker-shape" />}
                     {series.shape === "ring" && <circle cx="7" cy="7" r="4.1" class="sp-marker-ring" />}
                   </svg>
-                  <span class="sp-dot-tooltip" aria-hidden="true">
-                    <span class="sp-dot-tooltip-engine">{point.label}</span>
-                    <span class="sp-dot-tooltip-value">{point.display}</span>
-                  </span>
                 </span>
               );
             })}
-
-            {omitted.length > 0 && (
-              <span class="sr-only">
-                {` Omitted on ${row.query}: ${omitted.map((p) => `${p.label} (${p.status ?? p.display})`).join(", ")}.`}
-              </span>
-            )}
           </div>
 
           <div
@@ -214,6 +220,36 @@ function laneOffset(seriesId: string, index: number): number {
           >
             {sparklesPoint?.display ?? "—"}
           </div>
+
+          <div class="sp-dot-tooltip" aria-hidden="true">
+            <div class="sp-dot-tooltip-title">{row.query}</div>
+            <div class="sp-dot-tooltip-grid">
+              {row.points.map((point) => {
+                const series = seriesById.get(point.seriesId)!;
+                return (
+                  <div
+                    class:list={["sp-dot-tooltip-row", point.omitted && "sp-dot-tooltip-row-omitted"]}
+                    data-series={point.seriesId}
+                    data-featured={series.highlight ? "true" : undefined}
+                  >
+                    <span class="sp-dot-tooltip-engine">
+                      <svg class="sp-dot-glyph" viewBox="0 0 14 14" width="10" height="10" focusable="false">
+                        {series.shape === "circle" && <circle cx="7" cy="7" r="4.8" class="sp-marker-shape" />}
+                        {series.shape === "square" && <rect x="2.8" y="2.8" width="8.4" height="8.4" rx="1.2" class="sp-marker-shape" />}
+                        {series.shape === "diamond" && <polygon points="7,1.8 12.2,7 7,12.2 1.8,7" class="sp-marker-shape" />}
+                        {series.shape === "triangle" && <polygon points="7,2 12.2,11.4 1.8,11.4" class="sp-marker-shape" />}
+                        {series.shape === "ring" && <circle cx="7" cy="7" r="4.1" class="sp-marker-ring" />}
+                      </svg>
+                      <span>{point.label}</span>
+                    </span>
+                    <span class="sp-dot-tooltip-value">{point.display}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <span class="sr-only">{`${row.query}: ${rowSummary}`}</span>
         </li>
       );
     })}
@@ -352,6 +388,7 @@ function laneOffset(seriesId: string, index: number): number {
     padding: 0;
   }
   .sp-dotplot-row {
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -360,11 +397,21 @@ function laneOffset(seriesId: string, index: number): number {
     padding: 0.25rem 0.375rem;
     margin-inline: -0.375rem;
     border-radius: var(--nb-radius-sm);
+    cursor: default;
     transition: background-color 120ms ease;
   }
   .sp-dotplot-row:hover,
-  .sp-dotplot-row:focus-within {
+  .sp-dotplot-row:focus-visible {
+    z-index: 30;
     background: color-mix(in oklch, var(--nb-muted) 85%, var(--nb-accent));
+  }
+  .sp-dotplot-row:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: -1px;
+  }
+  .sp-dotplot-row:hover .sp-dot-glyph,
+  .sp-dotplot-row:focus-visible .sp-dot-glyph {
+    transform: scale(1.14);
   }
   .sp-dotplot-label {
     grid-column: 1;
@@ -388,6 +435,7 @@ function laneOffset(seriesId: string, index: number): number {
     position: relative;
     height: 1.5rem;
     min-width: 0;
+    pointer-events: none;
   }
 
   @container sp-dotplot (width > 30rem) {
@@ -463,26 +511,12 @@ function laneOffset(seriesId: string, index: number): number {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 1.125rem;
-    height: 1.125rem;
     transform: translate(-50%, calc(-50% + var(--sp-dot-dy, 0px)));
-    border-radius: 9999px;
-    cursor: pointer;
+    pointer-events: none;
     z-index: 2;
-    transition: transform 120ms ease;
   }
   .sp-dot-point[data-featured="true"] {
     z-index: 5;
-  }
-  .sp-dot-point:hover,
-  .sp-dot-point:focus-visible {
-    z-index: 30;
-    outline: 2px solid var(--nb-ring);
-    outline-offset: 1px;
-  }
-  .sp-dot-point:hover .sp-dot-glyph,
-  .sp-dot-point:focus-visible .sp-dot-glyph {
-    transform: scale(1.25);
   }
 
   .sp-dot-glyph {
@@ -524,49 +558,66 @@ function laneOffset(seriesId: string, index: number): number {
     position: absolute;
     bottom: calc(100% + 0.375rem);
     left: 50%;
-    transform: translateX(-50%) scale(0.96);
-    display: inline-flex;
-    align-items: center;
-    gap: 0.375rem;
-    padding: 0.25rem 0.5rem;
-    border-radius: var(--nb-radius-sm);
+    transform: translateX(-50%) translateY(2px);
+    min-width: 14rem;
+    padding: 0.5rem 0.625rem;
+    border-radius: var(--nb-radius);
     border: 1px solid var(--nb-border-strong);
     background: var(--nb-card);
     color: var(--nb-foreground);
     box-shadow: var(--nb-shadow-lg);
     font-family: var(--nb-font-mono);
     font-size: 0.6875rem;
-    line-height: 1rem;
-    white-space: nowrap;
+    line-height: 1.125rem;
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
     transition: opacity 100ms ease, transform 100ms ease;
     z-index: 40;
   }
-  .sp-dot-point[data-tooltip-align="start"] .sp-dot-tooltip {
-    left: 0;
-    transform: translateX(0) scale(0.96);
+  .sp-dotplot-row[data-tooltip-placement="below"] .sp-dot-tooltip {
+    bottom: auto;
+    top: calc(100% + 0.375rem);
+    transform: translateX(-50%) translateY(-2px);
   }
-  .sp-dot-point[data-tooltip-align="end"] .sp-dot-tooltip {
-    left: auto;
-    right: 0;
-    transform: translateX(0) scale(0.96);
-  }
-  .sp-dot-point:hover .sp-dot-tooltip,
-  .sp-dot-point:focus-visible .sp-dot-tooltip {
+  .sp-dotplot-row:hover .sp-dot-tooltip,
+  .sp-dotplot-row:focus-visible .sp-dot-tooltip {
     opacity: 1;
     visibility: visible;
-    transform: translateX(-50%) scale(1);
+    transform: translateX(-50%) translateY(0);
   }
-  .sp-dot-point[data-tooltip-align="start"]:hover .sp-dot-tooltip,
-  .sp-dot-point[data-tooltip-align="start"]:focus-visible .sp-dot-tooltip,
-  .sp-dot-point[data-tooltip-align="end"]:hover .sp-dot-tooltip,
-  .sp-dot-point[data-tooltip-align="end"]:focus-visible .sp-dot-tooltip {
-    transform: translateX(0) scale(1);
+  .sp-dot-tooltip-title {
+    font-weight: 600;
+    color: var(--nb-foreground);
+    padding-bottom: 0.25rem;
+    margin-bottom: 0.25rem;
+    border-bottom: 1px solid var(--nb-border);
+  }
+  .sp-dot-tooltip-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+  }
+  .sp-dot-tooltip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    white-space: nowrap;
+  }
+  .sp-dot-tooltip-row[data-featured="true"] .sp-dot-tooltip-value {
+    font-weight: 600;
+    color: var(--nb-foreground);
+  }
+  .sp-dot-tooltip-row-omitted .sp-dot-tooltip-value {
+    color: var(--nb-muted-foreground);
+    font-style: italic;
   }
   .sp-dot-tooltip-engine {
-    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    font-weight: 500;
     color: currentColor;
   }
   .sp-dot-tooltip-value {

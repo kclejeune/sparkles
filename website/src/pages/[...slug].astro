@@ -1,6 +1,6 @@
 ---
 import { DOC_PAGES, routeOf } from "../lib/docs-manifest";
-import { splitInlineChartHtml, workloadLinks } from "../lib/docs-source";
+import { workloadLinks } from "../lib/docs-source";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
   getDocsStaticPaths,
@@ -16,11 +16,10 @@ import {
   withBase,
 } from "@cloudflare/nimbus-docs/runtime";
 import { components } from "../components";
-import BenchmarkChart from "../components/BenchmarkChart.astro";
 import BenchmarkSection from "../components/BenchmarkSection.astro";
-import DotPlotChart from "../components/DotPlotChart.astro";
+import InlineChartContent from "../components/InlineChartContent.astro";
 import UiGallery from "../components/UiGallery.astro";
-import { getBenchmarkCharts, getInlineChart } from "../lib/benchmark-charts";
+import { getBenchmarkCharts } from "../lib/benchmark-charts";
 
 export const getStaticPaths = getDocsStaticPaths;
 
@@ -73,11 +72,7 @@ const tocConfig = entry.data.tableOfContents;
 const toc = tocOn && tocConfig !== false ? getTOC(headings, tocConfig) : false;
 const socialImage = entry.data.socialImage ?? ogImageUrl;
 const benchmarkCharts = getBenchmarkCharts(entry.id);
-const renderedHtml = entry.rendered?.html ?? "";
-const inlineParts =
-  renderedHtml.includes("data-sp-inline-chart=") && !renderedHtml.includes("__ASTRO_IMAGE_")
-    ? splitInlineChartHtml(renderedHtml)
-    : null;
+const hasInlineCharts = (entry.rendered?.html ?? "").includes("data-sp-inline-chart=");
 ---
 
 <DocsLayout
@@ -120,22 +115,10 @@ const inlineParts =
     {benchmarkCharts && <BenchmarkSection section={benchmarkCharts} pageId={entry.id} />}
     {entry.id === "visualization/ui-tour" && <UiGallery />}
   </Fragment>
-  {inlineParts ? (
-    inlineParts.map((part) => {
-      if (part.kind === "html") return <Fragment set:html={part.html} />;
-      const inline = getInlineChart(part.id, undefined, {
-        includeLinks: !(part.id === "owl-reasoning-impact" && entry.id === "internals/reasoning"),
-      });
-      return (
-        <div class="not-prose my-6">
-          {inline.kind === "dotplot" ? (
-            <DotPlotChart chart={inline.chart} />
-          ) : (
-            <BenchmarkChart chart={inline.chart} wide />
-          )}
-        </div>
-      );
-    })
+  {hasInlineCharts ? (
+    <InlineChartContent entryId={entry.id}>
+      <Content components={components} />
+    </InlineChartContent>
   ) : (
     <Content components={components} />
   )}

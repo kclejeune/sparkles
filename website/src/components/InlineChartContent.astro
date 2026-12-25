@@ -1,0 +1,36 @@
+---
+/**
+ * InlineChartContent — expands `<div data-sp-inline-chart="..."></div>` markers
+ * in rendered docs HTML into live Nimbus chart components AFTER Astro's own
+ * `<Content />` component has resolved any ordinary local images (`__ASTRO_IMAGE_`)
+ * on the same page.
+ */
+import BenchmarkChart from "./BenchmarkChart.astro";
+import DotPlotChart from "./DotPlotChart.astro";
+import { getInlineChart } from "../lib/benchmark-charts";
+import { splitInlineChartHtml } from "../lib/docs-source";
+
+interface Props {
+  entryId: string;
+}
+
+const { entryId } = Astro.props;
+const renderedHtml = await Astro.slots.render("default");
+const parts = splitInlineChartHtml(renderedHtml);
+---
+
+{parts.map((part) => {
+  if (part.kind === "html") return <Fragment set:html={part.html} />;
+  const inline = getInlineChart(part.id, undefined, {
+    includeLinks: !(part.id === "owl-reasoning-impact" && entryId === "internals/reasoning"),
+  });
+  return (
+    <div class="not-prose my-6">
+      {inline.kind === "dotplot" ? (
+        <DotPlotChart chart={inline.chart} />
+      ) : (
+        <BenchmarkChart chart={inline.chart} wide />
+      )}
+    </div>
+  );
+})}

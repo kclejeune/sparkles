@@ -3333,6 +3333,29 @@ const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
 /** Every entry id that has a visual benchmark chart section. */
 export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS);
 
+/** Every docs page id whose HTML or Markdown export embeds chart data (deck or inline). */
+export const CHART_DEPENDENT_PAGE_IDS: readonly string[] = [
+  ...BENCHMARK_CHART_PAGE_IDS,
+  "internals/reasoning",
+];
+
+/**
+ * Additional files inside `docs/` (including non-manifest records and cross-page
+ * sources) that feed benchmark charts or inline replacement charts. `docsLoader`
+ * watches these in dev mode so edits refresh cached charts and affected pages.
+ */
+export const CHART_DATA_SOURCES: readonly string[] = [
+  "BENCHMARKS.md",
+  "reasoning/optimizations.md",
+  "benchmarks/synthetic/RECORDS.md",
+  "benchmarks/reasoning/RESULTS.md",
+  "benchmarks/el-classification/RESULTS.md",
+  "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
+  "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json",
+  "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json",
+  "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json",
+];
+
 const SYNTHETIC_DOT_SERIES: readonly DotPlotSeries[] = [
   { id: "sparkles", label: "Sparkles", shape: "circle", highlight: true },
   { id: "qlever", label: "QLever", shape: "square" },
@@ -3355,6 +3378,69 @@ function medianOf(values: readonly number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function formatList(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+}
+
+function buildSyntheticDotPlotCaption(
+  envHostCell: string,
+  rows: readonly DotPlotRow[],
+  series: readonly DotPlotSeries[],
+): string {
+  const memMatch = /memory limit `?(\d+)G`?/i.exec(envHostCell);
+  const capNote = memMatch ? `${memMatch[1]} GiB cap, ` : "";
+  const prefix = `Forge (${capNote}warm HTTP medians including ~3.5 ms curl startup). Only qualified agreeing answers are plotted`;
+
+  const omissionClauses: string[] = [];
+  for (const s of series) {
+    const byStatus = new Map<string, string[]>();
+    for (const row of rows) {
+      const point = row.points.find((p) => p.seriesId === s.id);
+      if (!point || !point.omitted) continue;
+      const status = point.status ?? point.display;
+      const list = byStatus.get(status) ?? [];
+      list.push(row.query);
+      byStatus.set(status, list);
+    }
+    for (const [status, queries] of byStatus) {
+      if (queries.length <= 3) {
+        omissionClauses.push(`${s.label} ${formatList(queries)} (${status})`);
+      } else if (status === "answer unqualified") {
+        omissionClauses.push(`${queries.length} unqualified ${s.label} queries`);
+      } else {
+        omissionClauses.push(`${queries.length} ${s.label} queries (${status})`);
+      }
+    }
+  }
+
+  const baseSentence =
+    omissionClauses.length > 0 ? `${prefix}; omits ${formatList(omissionClauses)}.` : `${prefix}.`;
+
+  // Note any query where a peer edges Sparkles' median (e.g. a tie within 10%).
+  const peerEdgeNotes: string[] = [];
+  for (const row of rows) {
+    const sp = row.points.find((p) => p.seriesId === "sparkles");
+    if (!sp || sp.value === null) continue;
+    const fasterPeers = row.points
+      .filter((p) => p.seriesId !== "sparkles" && p.value !== null && p.value < sp.value!)
+      .sort((a, b) => a.value! - b.value!);
+    const best = fasterPeers[0];
+    if (!best || best.value === null) continue;
+    const spBare = sp.display.replace(/\s*ms$/, "");
+    if (sp.value / best.value <= 1.1) {
+      peerEdgeNotes.push(
+        `Sparkles and ${best.label} tie within 10% on ${row.query} (${spBare} vs ${best.display}).`,
+      );
+    } else {
+      peerEdgeNotes.push(`${best.label} leads on ${row.query} (${best.display} vs ${sp.display}).`);
+    }
+  }
+
+  return peerEdgeNotes.length > 0 ? `${baseSentence} ${peerEdgeNotes.join(" ")}` : baseSentence;
 }
 
 /**
@@ -3409,8 +3495,13 @@ export function buildSyntheticDotPlotChart(
 
     for (const s of SYNTHETIC_DOT_SERIES) {
       const rawCell = cell(row, colByEngine.get(s.id)!).trim();
-      if (/^\d+(?:\.\d+)?$/.test(rawCell)) {
+      if (/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(rawCell)) {
         const value = Number(rawCell);
+        if (!Number.isFinite(value) || value <= 0) {
+          throw new Error(
+            `benchmark-charts: invalid non-positive latency "${rawCell}" for synthetic ${scale} ${query}/${s.id}`,
+          );
+        }
         plottedValues.push(value);
         if (value < rowMin) rowMin = value;
         if (s.id === "sparkles") sparklesVal = value;
@@ -3444,15 +3535,16 @@ export function buildSyntheticDotPlotChart(
     throw new Error(`benchmark-charts: expected 28 synthetic ${scale} rows, got ${rows.length}`);
   }
 
-  const minPower = Math.floor(Math.log10(Math.min(...plottedValues)));
-  const maxPower = Math.max(minPower + 1, Math.ceil(Math.log10(Math.max(...plottedValues))));
+  const minVal = Math.min(...plottedValues);
+  const maxVal = Math.max(...plottedValues);
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal) || minVal <= 0 || maxVal <= 0) {
+    throw new Error(`benchmark-charts: invalid log domain [${minVal}, ${maxVal}] for synthetic ${scale}`);
+  }
+  const minPower = Math.floor(Math.log10(minVal));
+  const maxPower = Math.max(minPower + 1, Math.ceil(Math.log10(maxVal)));
   const qleverMedianRatio = medianOf(qleverRatios);
   const scaleTitle = scale === "10.5m" ? "10.5M" : "1.05M";
-
-  const caption =
-    scale === "10.5m"
-      ? "Forge (12 GiB cap, warm HTTP medians including ~3.5 ms curl startup). Only qualified agreeing answers are plotted; omits Fuseki knows-reach (error), Fluree count-all and optional-chain (error), and 14 subsequent unchecked Fluree queries."
-      : "Forge (12 GiB cap, warm HTTP medians including ~3.5 ms curl startup). Only qualified agreeing answers are plotted; omits Fuseki knows-reach (error). Sparkles and Fluree tie within 10% on distinct-obj (3.654 vs 3.587 ms).";
+  const caption = buildSyntheticDotPlotCaption(envRow[1] ?? "", rows, SYNTHETIC_DOT_SERIES);
 
   return {
     id: `synthetic-${scale}-warm`,
