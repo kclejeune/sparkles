@@ -127,7 +127,7 @@ Run the path query against `./sec`.
 sparkles query --loc ./sec --query dependency-paths.rq
 ```
 
-The path search returns each hop in order, including the `ops:aliasOf` bridge from `webhooks`:
+The path search returns each hop in order, including the `ops:aliasOf` bridge from `webhooks` (`?p` IRIs shortened for display):
 
 ```text
 ?service                       ?path ?i ?s                               ?p            ?o

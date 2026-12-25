@@ -151,7 +151,7 @@ That historical read returns `"us-east-1"` from `urn:doc:runbook-2026-01`.
 ## Limits
 
 - **Cross-graph conflict boundaries:** when `mode: "replace"` encounters an older triple in a graph the caller cannot write, Sparkles leaves that triple intact and reports a `not-writable` conflict.
-- **Unreviewed claims:** session and import graphs stay unreviewed until promoted from `sparkles memory inbox`; pass `reviewedOnly` on recall or Ask to exclude them.
+- **Unreviewed claims:** session and import graphs stay unreviewed until promoted from `sparkles memory inbox`; pass `--reviewed-only` in the CLI or filter by `statuses` in the API to exclude them.
 - **Scratch-branch expiry:** MCP scratch branches do not expire by default; configure a duration via `--mcp-scratch-branch-ttl` or `memory.scratchBranches.ttl` to prune idle branches automatically.
 - **Store locking:** local directory commands hold an exclusive lock and return a lock error while a server runs; use `--server` and `--dataset` for concurrent agents.
 

@@ -17,7 +17,7 @@ Managing an ontology in plain hierarchy tables, unreasoned RDF stores, or discon
 
 ## OWL 2 classification and release gates
 
-Sparkles maps RDF and `.ofn` files into structural OWL 2 axioms and classifies named classes across three consequence-based tiers: OWL 2 EL, Horn-SHIQ (a tractable OWL 2 DL fragment adding inverse roles, universal restrictions, and functional limits), and bounded disjunctive DL. Kept classifications persist per commit for editors, DL Query, and Browse.
+Sparkles maps RDF and `.ofn` files into structural OWL 2 axioms and classifies named classes across three consequence-based tiers: OWL 2 EL, Horn-SHIQ (a fragment without disjunction that adds inverse roles, universal restrictions, and functional roles), and bounded disjunctive DL. Kept classifications persist per commit for editors, DL Query, and Browse.
 
 How does a curation edit move from logical classification to a checked ontology release?
 

@@ -4,12 +4,12 @@ description: Five engineering domains where typed RDF graphs, formal reasoning, 
 
 # Use cases
 
-Typed RDF graphs, formal logic, RDF 1.2 reifiers, and commit-pinned snapshots solve problems where schema drift, transitive structure, or provenance breaks relational and vector stores. Each page models a concrete domain and runs local queries against Sparkles.
+Typed RDF graphs, formal logic, RDF 1.2 reifiers, and commit-pinned snapshots solve problems where schema drift, transitive structure, or provenance is awkward in relational and vector stores. Each page models a concrete domain and runs local queries against Sparkles.
 
 ## Agents and documents
 
-- **[Cited agent memory](agent-memory.md):** models agent claims, source IRIs, verbatim quotes, and supersession chains in per-source graphs with RDF 1.2 PROV-O reifiers. Blocks undeclared predicates before commit, stamps invalidation times on replaced facts, and replays earlier commits to audit why an agent acted.
-- **[Document question answering with GraphRAG](document-qa-graphrag.md):** models extracted claims, document revisions, verbatim spans, and audience boundaries in separate named graphs. Joins BM25 quote hits to structured triples, summarizes cross-document themes with Leiden reports, and enforces graph grants inside the query engine so restricted facts never leak.
+- **[Cited agent memory](agent-memory.md):** models agent claims, source IRIs, verbatim quotes, and supersession chains in per-source graphs with RDF 1.2 PROV-O reifiers. Blocks undeclared predicates before commit, stamps invalidation times on replaced facts, and replays earlier commits to audit what the agent had recorded.
+- **[Document question answering with GraphRAG](document-qa-graphrag.md):** models extracted claims, document revisions, verbatim spans, and audience boundaries in separate named graphs. Joins BM25 quote hits to structured triples, summarizes cross-document themes with Leiden reports, and enforces graph grants inside the query engine so queries return only facts from graphs the reader is granted.
 
 ## Linked systems and models
 

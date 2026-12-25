@@ -4,7 +4,7 @@ description: Combine GeoSPARQL proximity queries with weighted RDF 1.2 path sear
 
 # Geospatial asset and network analytics
 
-During a power outage or fiber cut, dispatching crews to the physically closest station wastes hours if that station sits on an isolated feeder with no path to reserve capacity. Sparkles indexes spatial geometries alongside weighted network edges in one versioned graph, answering proximity lookups and shortest weighted routes in a single SPARQL query.
+During a power outage or fiber cut, dispatching crews to the physically closest station delays restoration if that station sits on an isolated feeder with no path to reserve capacity. Sparkles indexes spatial geometries alongside weighted network edges in one versioned graph, answering proximity lookups and shortest weighted routes in a single SPARQL query.
 
 ## Topology gaps in split GIS and graph stores
 

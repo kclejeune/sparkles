@@ -97,7 +97,7 @@ Run the query against `./docqa`.
 sparkles query --loc ./docqa --query search-claims.rq
 ```
 
-With unrestricted local access, the query returns both the public SLA claim and the internal postmortem cause (IRIs shortened for display):
+With unrestricted local access, the query returns both the public SLA claim and the internal postmortem cause (IRIs shortened and `?s` and `?quote` omitted for display):
 
 ```text
 ?g                  ?source                ?p           ?o
@@ -125,7 +125,7 @@ To restrict an external reader to the public graph, place a grant inside that us
 ```toml
 [[users]]
 name = "partner-reader"
-password_hash = "..."
+password = "$argon2id$..."  # sparkles auth hash
 
 [[users.grants]]
 dataset = "docqa"
