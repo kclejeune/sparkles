@@ -9,6 +9,11 @@ problems where schema drift, transitive structure, or provenance breaks relation
 and plain vector stores. Each page outlines the domain problem, the graph model, the
 queries and workbench views Sparkles provides, and its limits.
 
+**Load a demo dataset** on the web console's Datasets page loads small versions of these
+examples with starter queries, without the command line. The demo for software operations
+also covers agent memory. See the [workbench
+guide](../guides/workbench.md#administration).
+
 ## Agents and documents
 
 - **[Cited agent memory](agent-memory.md):** models agent claims, source IRIs, verbatim

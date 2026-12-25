@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Demo datasets
+
+- Added **Load a demo dataset** to the web console's Datasets page. It loads one of four
+  small datasets, for service operations, document question answering, a biomedical
+  ontology or a geospatial network, and opens starter queries on it. Adding to or
+  replacing the data of an existing dataset asks for confirmation first, and is refused if
+  that dataset changed after it was shown.
+
 ### Release board
 
 - Added a **Release board** to the web console, opened from the merge page. It shows which

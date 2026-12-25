@@ -110,6 +110,10 @@ See [Ask and memory screenshots](../visualization/ui-tour.md#ask-graphrag-and-ag
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
+- **Demo datasets:** **Load a demo dataset** on the Datasets page fills a new or existing
+  dataset with one of four small examples from the [use cases](../use-cases/README.md) and
+  offers starter queries. It needs server administrator access to create a dataset, or
+  write access to a whole one. A link to `/ui/datasets?demo=geo-demo` opens it on one demo.
 - **Datasets, views and jobs:** upload data, tune quotas, cancel running queries, preview
   incremental views and manage jobs, reasoning imports, guards and gate overrides.
 - **Backups and access:** [verify and restore repositories](../deploy/backup-and-restore.md)
