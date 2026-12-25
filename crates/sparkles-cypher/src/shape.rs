@@ -35,9 +35,12 @@ const fn slot<T>() -> u64 {
     4 * (size_of::<T>() as u64 + 8)
 }
 
+/// A name, and the name as a value.
+type Name = (Arc<str>, Value);
+
 /// The names of the IRIs that the rows show. An IRI has one name however often it occurs.
 pub(crate) struct Shown {
-    names: [HashMap<NamedNode, (Arc<str>, Value)>; 3],
+    names: [HashMap<NamedNode, Name>; 3],
     held: Meter,
 }
 
@@ -49,8 +52,8 @@ impl Shown {
         }
     }
 
-    /// The name, and the name as a value.
-    fn get(&mut self, names: &Names, role: Role, iri: &NamedNode) -> Result<(Arc<str>, Value)> {
+    /// The name of an IRI in a role.
+    fn get(&mut self, names: &Names, role: Role, iri: &NamedNode) -> Result<Name> {
         let table = &mut self.names[match role {
             Role::Label => 0,
             Role::Type => 1,
@@ -61,8 +64,7 @@ impl Shown {
         }
         let name = names.show(role, iri);
         self.held.add(
-            slot::<(NamedNode, (Arc<str>, Value))>()
-                + (iri.as_str().len() + 2 * name.len() + 256) as u64,
+            slot::<(NamedNode, Name)>() + (iri.as_str().len() + 2 * name.len() + 256) as u64,
         )?;
         let shown = (
             Arc::from(name.as_str()),
@@ -99,7 +101,7 @@ impl<'a> Row<'a> {
     }
 
     /// The shapes of the part of the `UNION` that the row comes from.
-    fn shapes<'p>(self, plan: &'p Plan) -> &'p [Shape] {
+    fn shapes(self, plan: &Plan) -> &[Shape] {
         let part = plan
             .part
             .as_ref()
@@ -260,9 +262,9 @@ fn element(item: &str, held: &mut Meter) -> Result<Option<Term>> {
 /// The labels and properties of a subject as they are read.
 #[derive(Default)]
 struct Draft {
-    labels: Vec<(Arc<str>, Value)>,
+    labels: Vec<Name>,
     /// the values of each property in SPARQL's order
-    props: Vec<((Arc<str>, Value), Vec<Value>)>,
+    props: Vec<(Name, Vec<Value>)>,
 }
 
 impl Draft {
