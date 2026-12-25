@@ -527,6 +527,84 @@ async fn restricted_projections_refuse_without_telling_what_is_hidden() {
     }
 }
 
+/// The query memory pool pays for a restricted projection. One it cannot hold is refused
+/// without a size, whether the view or the computation is too large, and gives everything
+/// back, and a kept one holds about its own bytes until a commit drops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memory_pool_pays_for_restricted_projections() {
+    use std::fmt::Write as _;
+    let build = |vectors: usize, pool: u64| {
+        // left in the delta, since a compaction needs more than a small pool
+        let mut data = String::from("<http://ex/ga> {\n");
+        for i in 0..vectors {
+            writeln!(
+                data,
+                "<http://ex/v{i}> <http://ex/emb> \"[{i}, {}, 1]\"^^<urn:x-sparkles:vector> .",
+                i % 7
+            )
+            .unwrap();
+        }
+        data.push('}');
+        let (dir, st, app) = auth_test_support::build_custom_auth_with(
+            users(),
+            StoreOptions::default(),
+            "ov",
+            &data,
+            oxrdfio::RdfFormat::TriG,
+            |dir, opts| {
+                AppState::with_memory(dir, opts, std::time::Duration::from_secs(30), Some(pool))
+                    .unwrap()
+            },
+            router,
+        );
+        let store = &st.get("ov").unwrap().store;
+        let mut cfg = sparkles::vector::VectorIndexConfig::new("http://ex/emb", 3);
+        cfg.metric = sparkles::vector::Metric::Euclidean;
+        store.create_vector_index("v", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("v").unwrap().state, "ready");
+        (dir, st, app)
+    };
+
+    // 12,000 vectors need more than 1 MiB to compute
+    let (_dir, st, app) = build(12_000, 1 << 20);
+    let pool = st.catalog.pool().unwrap().clone();
+    for user in ["oga", "oprot"] {
+        let r = projection(&app, user, "POST", "").await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+        assert_eq!(
+            r.err()["error"],
+            "the server has no memory for this projection now; try again when fewer queries run"
+        );
+        assert_eq!(pool.granted(), 0);
+    }
+
+    // the admission grant takes the whole of the smaller pool, and the projection fits
+    for size in [8 << 20, 64 << 20] {
+        let (_dir, st, app) = build(200, size);
+        let pool = st.catalog.pool().unwrap().clone();
+        let r = projection(&app, "oga", "POST", "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert!(pool.granted() >= r.json()["bytes"].as_u64().unwrap());
+        assert!(
+            pool.granted() <= sparkles::sparql::pool::GRANULE,
+            "{}",
+            pool.granted()
+        );
+        if size == 8 << 20 {
+            // what is left of the pool admits no further query
+            continue;
+        }
+        auth_test_support::load_rdf(
+            &st.get("ov").unwrap().store,
+            "<http://ex/ga> { <http://ex/v1> a <http://ex/Thing> . }",
+            oxrdfio::RdfFormat::TriG,
+        );
+        let r = projection(&app, "oga", "GET", "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
 /// A restricted caller's projection is answered only at the commit it read, since a later
 /// commit may put an entity under a protection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

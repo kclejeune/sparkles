@@ -3050,6 +3050,11 @@ impl PreparedView {
         Ok(out.finish())
     }
 
+    /// The bytes admitted for this view's policy, its mask and their headers.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.inner._held.bytes()
+    }
+
     pub(crate) fn query_input(&self) -> (&Arc<Snapshot>, &Arc<GraphAccess>, &Preparation) {
         (
             &self.inner.snapshot,

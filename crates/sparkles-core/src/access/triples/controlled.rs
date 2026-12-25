@@ -770,6 +770,40 @@ impl Reservation {
     }
 }
 
+/// The identity of what the bound policy `access` reads at `snap`. It names the graphs,
+/// the exemptions of the guards, the rules that hide triples, the caller when a rule reads
+/// its attributes, and the state of the evidence projection. Two callers read the same
+/// quads of a snapshot when their identities are equal.
+pub(crate) fn read_identity(
+    access: &GraphAccess,
+    snap: &Snapshot,
+    preparation: &Preparation,
+) -> Result<(String, Reservation)> {
+    let rules = access.triples.as_deref().filter(|rules| rules.hides());
+    let evidence = snap.evidence_visibility_key();
+    key::serialize_with_evidence(
+        access,
+        rules,
+        evidence.as_deref(),
+        super::support::generation(access, snap),
+        None,
+        preparation,
+    )
+}
+
+/// [`read_identity`] of `policy` once its read guards are decided at `snap`, bound the way
+/// [`GraphAccess::masked_controlled_read_only`] binds them, without preparing a mask.
+pub(crate) fn bound_read_identity(
+    policy: &GraphAccess,
+    snap: &Arc<Snapshot>,
+    preparation: &Preparation,
+) -> Result<(String, Reservation)> {
+    policy.check_bound_snapshot(snap)?;
+    let mut held = preparation.reserve(weak_policy_bytes()?)?;
+    let access = bind_policy(policy, snap, preparation, false, &mut held)?;
+    read_identity(&access, snap, preparation)
+}
+
 fn bind_policy(
     original: &GraphAccess,
     snap: &Arc<Snapshot>,

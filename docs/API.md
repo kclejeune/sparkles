@@ -9368,6 +9368,10 @@ it allocates, from a bound of its working memory taken from the snapshot it read
 request the request's own grant is charged, and a task waits in the pool's queue for a
 grant of its own. A computation that needs more than the whole pool is refused with `507`,
 and one that finds the memory in use past the admission wait gets `503`, or a failed task.
+For a restricted caller the pool also pays for the view, which is its mask, its policy and
+the set of graphs it reads. Its projection takes a grant of its own from the start, and
+every refusal for lack of memory is the same `507` without a size, since the sizes would
+tell how much the view hides.
 A kept projection then holds a grant for its own bytes until it is dropped and its last
 reader is done, and a projection the pool or the limit cannot hold is refused with
 `507`. An index replaced under the same name with another predicate, dimension or
@@ -9395,7 +9399,8 @@ from an unrestricted one in these points.
 
 The library computes a projection with
 `ds.indexes().vector().projection(name, &ProjectionConfig, &Control)`, or with
-`projection_admitted_for` for the view of a `GraphAccess`, and Python with
+`projection_for(name, &ProjectionConfig, &GraphAccess, &Preparation)` for the vectors that a
+view reads, and Python with
 `ds.indexes.vector.projection(name, method="pca", sample=…, seed=…)`, which returns every
 point.
 

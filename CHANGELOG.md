@@ -127,8 +127,13 @@
 - Callers limited to some graphs or triples now get an embedding map. The projection routes
   compute a PCA from the vectors such a caller may read and no others, where they used to
   answer `403`. The neighbour layout still answers `403` to them.
-- Added `projection_admitted_for` to the Rust library, which projects the vectors that a
-  `GraphAccess` reads.
+  The query memory pool pays for the view's mask, its policy, the graphs it reads and the
+  computation before they are allocated, and a refusal for lack of memory answers `507`
+  without a size.
+- The memory a projection is admitted for now includes the set of deleted vectors, and
+  cancelling one also stops the counting and the reading of its rows.
+- Added `projection_for` to the Rust library, which projects the vectors that a
+  `GraphAccess` reads under the controls and the allowance of a `Preparation`.
 
 ### Shape and schema diagrams
 
@@ -5074,6 +5079,13 @@ the new handler or bulk preview limit, or use the defaults.
 `sparkles::guard::WriteOptions` has the new public field `load_progress`. Rust callers
 that construct the struct with every field must set it to `None` or use
 `..Default::default()`.
+
+The Rust `sparkles::vector::Projection` has a new public field `readable`, which tells what
+the projection read and holds the memory credit of a restricted view. Code that builds a
+`Projection` with a struct literal, or destructures one without `..`, has to name it, and
+`Default::default()` is its value for a projection of the whole dataset. The signatures of
+`vector::projection::project`, `Store::vector_projection` and
+`VectorIndexes::projection_admitted` are unchanged.
 
 The local forms of `branch relink` and `clone` still take `--loc`. Remote relink
 takes `--server` with `--dataset`, and archive import takes `--from-archive`.

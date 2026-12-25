@@ -336,32 +336,77 @@ impl Store {
         check: &(dyn Fn() -> Result<()> + Sync),
         progress: &(dyn Fn(f64) + Sync),
     ) -> Result<crate::vector::Projection> {
-        self.vector_projection_for(name, cfg, None, admit, check, progress)
+        self.check_vector_index(name)?;
+        let readable = crate::vector::projection::Readable::default();
+        self.project_vectors(
+            name,
+            cfg,
+            self.snapshot(),
+            &readable,
+            admit,
+            check,
+            progress,
+        )
     }
 
-    /// [`vector_projection`](Self::vector_projection) of the vectors that `access` reads,
-    /// or of all of them when it is `None`. Nothing in the projection or its refusals
-    /// depends on a vector, a class or a graph that `access` hides, and an index without a
-    /// vector it reads is refused as a missing one is. A view gets the PCA only.
+    /// [`vector_projection`](Self::vector_projection) of the vectors that `access` reads.
+    /// Nothing in the projection or its refusals depends on a vector, a class or a graph
+    /// that `access` hides, and an index without a vector it reads is refused as a missing
+    /// one is. A view gets the PCA only.
+    ///
+    /// `preparation` pays for the view, its mask, the graphs it reads and the computation
+    /// before any of them is allocated, and its cancellation and deadline stop each of
+    /// these steps. The projection keeps the credit of what it retains until it is
+    /// dropped. A memory refusal can depend on what the view hides, so a caller that
+    /// answers a restricted user must not repeat its sizes.
     pub fn vector_projection_for(
         &self,
         name: &str,
         cfg: &crate::vector::ProjectionConfig,
-        access: Option<&Arc<crate::access::GraphAccess>>,
-        admit: crate::vector::projection::Admit<'_>,
-        check: &(dyn Fn() -> Result<()> + Sync),
+        access: &crate::access::GraphAccess,
+        preparation: &crate::access::Preparation,
         progress: &(dyn Fn(f64) + Sync),
     ) -> Result<crate::vector::Projection> {
         use crate::vector::projection::{Readable, unreadable};
-        let neighbours_wanted = cfg.method == crate::vector::ProjectionMethod::Neighbours;
-        if access.is_some() && neighbours_wanted {
+        if cfg.method == crate::vector::ProjectionMethod::Neighbours {
             return Err(Error::NotPermitted(
                 "the neighbour layout reads links between all vectors of the index, and your access is limited to some graphs or triples".into(),
             ));
         }
+        preparation.check()?;
         self.check_vector_index(name)
-            .map_err(|e| access.map_or(e, |_| unreadable(name)))?;
-        let (snap, readable) = Readable::of(access, self.snapshot())?;
+            .map_err(|_| unreadable(name))?;
+        // one evidence configuration for the mask and the key that names it
+        let head = self.snapshot().pin_live_evidence();
+        let (snap, readable) = Readable::of(access, &head, preparation)?;
+        let credit = Mutex::new(preparation.reserve(0)?);
+        let admit = |bytes: u64| credit.lock().grow_by(bytes);
+        let check = || preparation.check();
+        let mut projection =
+            self.project_vectors(name, cfg, snap, &readable, &admit, &check, progress)?;
+        // the computation's storage is gone: keep the credit of the points alone
+        let mut credit = credit.into_inner();
+        let kept = projection.bytes();
+        credit.grow_to(kept)?;
+        credit.release_to(kept);
+        projection.readable.retain(credit);
+        Ok(projection)
+    }
+
+    /// The projection of the rows of `snap` that `readable` reads.
+    #[allow(clippy::too_many_arguments)]
+    fn project_vectors(
+        &self,
+        name: &str,
+        cfg: &crate::vector::ProjectionConfig,
+        snap: Arc<Snapshot>,
+        readable: &crate::vector::projection::Readable,
+        admit: crate::vector::projection::Admit<'_>,
+        check: &(dyn Fn() -> Result<()> + Sync),
+        progress: &(dyn Fn(f64) + Sync),
+    ) -> Result<crate::vector::Projection> {
+        use crate::vector::projection::{Rows, deletion_bytes, keys_of, unreadable};
+        let neighbours_wanted = cfg.method == crate::vector::ProjectionMethod::Neighbours;
         let b = snap.generation.vectors.built(name).ok_or_else(|| {
             if readable.restricted() {
                 unreadable(name)
@@ -382,35 +427,16 @@ impl Store {
         };
         let graph = b.graph.clone();
         // the memory the computation holds, admitted before it is allocated, from the
-        // same snapshot and build the computation reads
-        let pi = crate::index::Perm::Pso.index();
-        let range = [pred, 0, 0, 0]..=[pred, u64::MAX, u64::MAX, u64::MAX];
-        let inserted = snap.delta.ins[pi]
-            .range(range.clone())
-            .filter(|k| readable.reads(k[3]))
-            .count();
-        // a view's charge counts the base rows it reads, so that a refusal that names the
-        // bytes tells nothing about the others
-        let base = if readable.restricted() {
-            let mut n = 0;
-            for (i, [s, o, g]) in b.segment.ids.iter().enumerate() {
-                if i.is_multiple_of(1 << 16) {
-                    check()?;
-                }
-                if readable.reads(*g) && !snap.delta.del[pi].contains(&[pred, *s, *o, *g]) {
-                    n += 1;
-                }
-            }
-            n
-        } else {
-            b.segment.rows()
-        };
-        if readable.restricted() && base + inserted == 0 {
+        // same snapshot and build the computation reads. A view's charge counts the rows
+        // it reads, so that it tells nothing about the others.
+        let counted = Rows::count(&snap, readable, pred, &b.segment, check)?;
+        let (rows, inserted) = (counted.base + counted.inserted, counted.inserted);
+        if readable.restricted() && rows == 0 {
             return Err(unreadable(name));
         }
-        admit(crate::vector::projection::working_bytes(
-            crate::vector::projection::Work {
-                rows: base + inserted,
+        admit(
+            crate::vector::projection::working_bytes(crate::vector::projection::Work {
+                rows,
                 inserted,
                 dim: b.segment.dim,
                 sample: cfg.sample,
@@ -418,14 +444,16 @@ impl Store {
                 links: graph.as_ref().map_or(0, |g| 2 * g.m),
                 live_nodes: if neighbours_wanted { inserted } else { 0 },
                 threads: rayon::current_num_threads(),
-            },
-        ))?;
+            })
+            .saturating_add(deletion_bytes(counted.deleted)),
+        )?;
+        let pi = crate::index::Perm::Pso.index();
         // the live layer's bottom layer, copied for the neighbour layout only, so that the
         // layout holds no lock, and only for the pairs this snapshot inserted, which the
         // admission counted: the layer is shared and may have grown since
         let layer = graph.as_ref().filter(|_| neighbours_wanted).map(|_| {
             let pairs: rustc_hash::FxHashSet<(u64, u64)> = snap.delta.ins[pi]
-                .range(range.clone())
+                .range(keys_of(pred))
                 .map(|k| (k[1], k[2]))
                 .collect();
             b.live.read().layer0(&|k| pairs.contains(&k))
@@ -442,9 +470,10 @@ impl Store {
             }),
             _ => None,
         };
-        crate::vector::projection::project(
+        crate::vector::projection::project_readable(
             &snap,
-            &readable,
+            readable,
+            counted,
             name,
             pred,
             &b.segment,

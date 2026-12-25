@@ -8,7 +8,9 @@
 //! * **Keeping.** The server keeps at most [`KEEP`] projections, [`KEEP_BYTES`] in all,
 //!   keyed by dataset, branch, index and method, and drops the least recently used first.
 //!   Each holds a grant of the query memory pool for its bytes, when the server has a pool,
-//!   and a projection the pool cannot hold is refused with `507`. A kept projection also
+//!   and a projection the pool cannot hold is refused with `507`. The projection of a view
+//!   holds that grant itself, through the credit of its preparation, which also pays for
+//!   the view's mask, policy and readable graphs. A kept projection also
 //!   holds the snapshot it read, whose dictionary names its points, so a compaction's old
 //!   generation stays readable until the projection is replaced or dropped.
 //! * **Staleness.** A projection read at an older commit than the head is answered with
@@ -31,7 +33,7 @@ use axum::{Extension, Json};
 use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::{Value as J, json};
-use sparkles::access::GraphAccess;
+use sparkles::access::{GraphAccess, Preparation};
 use sparkles::id::Id;
 use sparkles::vector::projection::{GRID, MAX_POINTS, NO_CLASS, view_key};
 use sparkles::vector::{Projection, ProjectionConfig, ProjectionMethod};
@@ -77,6 +79,7 @@ pub struct Held {
     /// the index's predicate, dimension and metric when the projection was built: an
     /// index replaced under the same name no longer matches
     fingerprint: String,
+    /// `None` without a pool, and for a view, whose projection holds its own credit
     _grant: Option<sparkles::sparql::pool::PoolGrant>,
 }
 
@@ -198,9 +201,55 @@ fn reserve(
     Ok(Some(grant))
 }
 
+/// The refusal of a restricted caller for lack of memory. What a view hides counts among
+/// the bytes, so it names no size and is the same for every step and every reason.
+fn no_room() -> crate::http::ApiError {
+    err(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "the server has no memory for this projection now; try again when fewer queries run",
+    )
+}
+
+/// The answer to an error of a view's preparation or projection.
+fn view_error(e: sparkles::Error) -> crate::http::ApiError {
+    match e {
+        sparkles::Error::BudgetExceeded(b)
+            if matches!(
+                b.kind,
+                sparkles::BudgetKind::Memory | sparkles::BudgetKind::ServerMemory
+            ) =>
+        {
+            no_room()
+        }
+        e => e.into(),
+    }
+}
+
+/// The controls and the memory of a view's projection. Its grant is separate from the
+/// request's, since the kept projection holds the credit after the request ends. The
+/// request's admission grant is trimmed to what it uses first, so that a small pool can
+/// hold both, and the new one then waits in the pool's queue as an admission does.
+fn view_preparation(
+    st: &crate::state::AppState,
+    request: Option<Arc<sparkles::sparql::pool::PoolGrant>>,
+    ctl: sparkles::task::Control,
+) -> sparkles::Result<Preparation> {
+    let Some(pool) = st.catalog.pool() else {
+        return Preparation::new(ctl, u64::MAX);
+    };
+    if let Some(request) = request {
+        request.trim_to_used();
+    }
+    let initial = crate::server_memory::initial_grant(st, pool);
+    let cancel = ctl.cancel.clone();
+    let grant = pool.admit_blocking(initial, st.admission.wait, || cancel.is_cancelled())?;
+    Preparation::with_grant(ctl, u64::MAX, Arc::new(grant))
+}
+
 /// Keep `p` under `key`, replacing the one there and dropping the least recently used
 /// ones past the limits. `grant` covers the computation's working memory, and keeping
-/// gives back all of it but the projection's own bytes.
+/// gives back all of it but the projection's own bytes. The projection of a view comes
+/// without a grant, because it holds the credit of its bytes itself.
 fn keep(
     st: &crate::state::AppState,
     key: Key,
@@ -208,22 +257,18 @@ fn keep(
     grant: Option<sparkles::sparql::pool::PoolGrant>,
 ) -> ApiResult<Arc<Held>> {
     let bytes = p.held_bytes();
-    // a refusal names no size to a restricted caller, whose view's hidden quads count
-    // among the bytes
-    let hide = |e: crate::http::ApiError| match &key.view {
-        None => e,
-        Some(_) => err(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "the server has no room to keep this projection now",
-        ),
-    };
     // the configuration of the build the projection read, not the status before it
     let fingerprint = print_of(&p.predicate, p.dimension, p.metric);
     let limit = keep_bytes();
     if bytes > limit {
-        return Err(hide(too_big(bytes, limit)));
+        return Err(match &key.view {
+            None => too_big(bytes, limit),
+            Some(_) => no_room(),
+        });
     }
     let grant = match grant {
+        // charged before it was computed, and held by the projection
+        _ if key.view.is_some() => None,
         Some(g) if g.used() >= bytes => {
             g.release(g.used() - bytes);
             Some(g)
@@ -231,14 +276,14 @@ fn keep(
         // the estimate fell short: charge the rest, or refuse
         Some(g) => {
             g.charge(bytes - g.used()).map_err(|_| {
-                hide(err(
+                err(
                     StatusCode::INSUFFICIENT_STORAGE,
                     format!("the query memory pool cannot hold the projection's {bytes} bytes now"),
-                ))
+                )
             })?;
             Some(g)
         }
-        None => reserve(st, bytes, "the projection").map_err(hide)?,
+        None => reserve(st, bytes, "the projection")?,
     };
     let held = Arc::new(Held {
         projection: p,
@@ -488,15 +533,19 @@ async fn in_request(
             deadline: Some(Instant::now() + timeout),
             ..Default::default()
         };
+        let vectors = ds2.dataset.indexes().vector();
+        if let Some(view) = view {
+            let prep = view_preparation(&st2, request, ctl).map_err(view_error)?;
+            let p = vectors
+                .projection_for(&name, &cfg, &view, &prep)
+                .map_err(view_error)?;
+            // the projection keeps the grant, which needs no room to grow any more
+            prep.trim_grant();
+            return Ok((p, None));
+        }
         let flag = ctl.cancel.clone();
         let paid = Paid::new(&st2, request, move || flag.is_cancelled());
-        let p = ds2.dataset.indexes().vector().projection_admitted_for(
-            &name,
-            &cfg,
-            view.as_ref(),
-            &|b| paid.admit(b),
-            &ctl,
-        )?;
+        let p = vectors.projection_admitted(&name, &cfg, &|b| paid.admit(b), &ctl)?;
         Ok((p, paid.into_grant()))
     })
     .await
@@ -723,13 +772,32 @@ pub async fn answer(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains(POINTS_TYPE));
     let ds2 = ds.clone();
+    let deadline = Instant::now() + crate::http::timeout_param(&st, &crate::http::Params::empty());
+    let (cancel, _guard) = crate::http::cancel_on_drop();
+    let request = crate::server_memory::current_grant();
     blocking(move || {
-        // deciding a view's guards reads the store, so it belongs to the worker
-        let viewed = view.map(|v| {
-            let head = ds2.store.snapshot();
-            (view_key(&v, &head), head.commit)
-        });
-        let wanted = viewed.as_ref().map(|(key, commit)| (key.as_str(), *commit));
+        // deciding a view's guards reads the store, so it belongs to the worker, under the
+        // request's controls and its admission grant
+        let viewed = match view {
+            None => None,
+            Some(v) => {
+                let ctl = sparkles::task::Control {
+                    cancel: sparkles::task::Cancel::from_flag(cancel),
+                    deadline: Some(deadline),
+                    ..Default::default()
+                };
+                let prep = match request {
+                    Some(grant) => Preparation::with_grant(ctl, u64::MAX, grant),
+                    None => Preparation::new(ctl, u64::MAX),
+                }
+                .map_err(view_error)?;
+                let head = ds2.store.snapshot();
+                Some((view_key(&v, &head, &prep).map_err(view_error)?, head.commit))
+            }
+        };
+        let wanted = viewed
+            .as_ref()
+            .map(|((key, _), commit)| (key.as_str(), *commit));
         let Some(proj) = find(&st, &ds2, &name, method, wanted) else {
             return Err(err(
                 StatusCode::NOT_FOUND,

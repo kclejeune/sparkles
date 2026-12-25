@@ -746,7 +746,15 @@ the exemptions of its guards at the snapshot it read, so two callers share one o
 read the same quads. It is answered only while the head is at its commit, and a later `GET`
 gives `404` instead of `stale: true`, because a commit may put an entity under a protection.
 An index that is missing, still being built or without a readable vector gives one and the
-same `404`, and refusals for lack of memory name no size that counts hidden quads. The cost is
+same `404`. The view is prepared under a `Preparation` with a pool grant of its own, which
+admits the bound policy, the mask, the set of readable graphs, the view's key, the set of
+deleted vectors and the computation before each is allocated. The projection retains the
+credit of what it keeps, and the grant returns to the pool when the last reader drops it. A
+refusal for lack of memory is one `507` that names no size, because hidden quads count among
+the bytes. The preparation's cancellation and deadline stop the guards, the mask, the
+counting of the rows and their collection. The evidence configuration is pinned with the head
+before the mask is built, and the key is computed from the same pinned head and the same bound
+policy, so a configuration that changes meanwhile gives another key. The cost is
 one computation per distinct view instead of one per index, and the views share the four kept
 projections with everyone else. `GET /$/vector/{ds}` still answers `403`, because its counts
 cover every vector, so the caller has to know the index's name.
