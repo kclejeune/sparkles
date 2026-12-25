@@ -25642,8 +25642,15 @@ export interface operations {
                         shapeCount?: number;
                         /** @description The shapes graph in Turtle. The IRI of a shape is derived from its axiom and stays the same when other axioms change. */
                         shapes?: string;
-                        /** @description The first 1,000 of them as `{axiom, reason, partial}`. */
-                        unenforced?: Record<string, never>[];
+                        /** @description The first 1,000 of them. */
+                        unenforced?: {
+                            /** @description The axiom in functional-style syntax, or the name of its type when its text is longer than 1 KiB. */
+                            axiom: string;
+                            /** @description Whether a shape enforces another part of it. */
+                            partial: boolean;
+                            /** @description Why no shape enforces it as a whole. */
+                            reason: string;
+                        }[];
                         /** @description The axioms that no shape enforces as a whole. */
                         unenforcedAxioms?: number;
                         /** @description The triples that map to no axiom. */
@@ -26360,7 +26367,18 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        axioms?: Record<string, never>[];
+                        axioms?: {
+                            /** @description The axiom's JSON form, whose other members depend on its type. */
+                            axiom: {
+                                type: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                            /** @description The axiom in functional-style syntax with the dataset's prefixes. */
+                            ofn: string;
+                            /** @description The type of the axiom, such as `SubClassOf`. */
+                            type: string;
+                        }[];
                         /** @enum {string} */
                         kind?: "star" | "bot" | "top";
                         /** @description The module's axioms that are neither declarations nor annotations. */

@@ -402,7 +402,11 @@ pub(super) fn ontology(p: &mut Paths) {
                 "shapeCount": int(),
                 "enforcedAxioms": int() => "The axioms that at least one shape enforces.",
                 "unenforcedAxioms": int() => "The axioms that no shape enforces as a whole.",
-                "unenforced": array(any_obj()) => "The first 1,000 of them as `{axiom, reason, partial}`.",
+                "unenforced": array(obj_schema! {
+                    *"axiom": string() => "The axiom in functional-style syntax, or the name of its type when its text is longer than 1 KiB.",
+                    *"reason": string() => "Why no shape enforces it as a whole.",
+                    *"partial": boolean() => "Whether a shape enforces another part of it.",
+                }) => "The first 1,000 of them.",
                 "unmapped": int() => "The triples that map to no axiom.",
             })
             .errors(&[400, 404, 408, 507]);
@@ -421,7 +425,11 @@ pub(super) fn ontology(p: &mut Paths) {
             })
             .ok_inline("The module's axioms, each with its JSON form and renderings, the signature it covers and the counts.", open_schema! {
                 "kind": string_enum(&["star", "bot", "top"]),
-                "axioms": array(any_obj()),
+                "axioms": array(obj_schema! {
+                    *"type": string() => "The type of the axiom, such as `SubClassOf`.",
+                    *"ofn": string() => "The axiom in functional-style syntax with the dataset's prefixes.",
+                    *"axiom": open_schema! { *"type": string() } => "The axiom's JSON form, whose other members depend on its type.",
+                }),
                 "logicalAxioms": int() => "The module's axioms that are neither declarations nor annotations.",
                 "ontologyAxioms": int() => "The ontology's logical axioms, declarations left out.",
                 "signature": strings(),

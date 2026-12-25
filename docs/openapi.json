@@ -59184,8 +59184,27 @@
                       "type": "string"
                     },
                     "unenforced": {
-                      "description": "The first 1,000 of them as `{axiom, reason, partial}`.",
+                      "description": "The first 1,000 of them.",
                       "items": {
+                        "properties": {
+                          "axiom": {
+                            "description": "The axiom in functional-style syntax, or the name of its type when its text is longer than 1 KiB.",
+                            "type": "string"
+                          },
+                          "partial": {
+                            "description": "Whether a shape enforces another part of it.",
+                            "type": "boolean"
+                          },
+                          "reason": {
+                            "description": "Why no shape enforces it as a whole.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "axiom",
+                          "reason",
+                          "partial"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
@@ -61160,6 +61179,34 @@
                   "properties": {
                     "axioms": {
                       "items": {
+                        "properties": {
+                          "axiom": {
+                            "additionalProperties": true,
+                            "description": "The axiom's JSON form, whose other members depend on its type.",
+                            "properties": {
+                              "type": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type"
+                            ],
+                            "type": "object"
+                          },
+                          "ofn": {
+                            "description": "The axiom in functional-style syntax with the dataset's prefixes.",
+                            "type": "string"
+                          },
+                          "type": {
+                            "description": "The type of the axiom, such as `SubClassOf`.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "ofn",
+                          "axiom"
+                        ],
                         "type": "object"
                       },
                       "type": "array"
