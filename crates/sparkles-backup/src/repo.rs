@@ -1381,17 +1381,21 @@ impl Repository {
         self.scan_manifests_with(&Ctl::default()).await
     }
 
-    /// [`scan_manifests`](Self::scan_manifests), reporting the manifests read to `ctl`.
+    /// [`scan_manifests`](Self::scan_manifests), reporting the manifests read to `ctl`,
+    /// which can stop it between two requests.
     pub(crate) async fn scan_manifests_with(&self, ctl: &Ctl) -> Result<(Vec<ManifestEntry>, u64)> {
+        ctl.check()?;
         let security = self.security().await?;
-        let metas: Vec<ObjectMeta> = self
-            .store
-            .list(Some(&Key::from(layout::BACKUPS)))
-            .try_collect()
-            .await?;
+        let mut listed = self.store.list(Some(&Key::from(layout::BACKUPS)));
+        let mut metas: Vec<ObjectMeta> = Vec::new();
+        while let Some(meta) = listed.try_next().await? {
+            ctl.check()?;
+            metas.push(meta);
+        }
         let mut hits = Vec::new();
         let mut misses = Vec::new();
         for meta in metas {
+            ctl.check()?;
             let Some(name) = layout::backup_name_of(&meta.location).map(str::to_string) else {
                 continue;
             };
@@ -1418,17 +1422,19 @@ impl Repository {
         report_manifests(ctl, read, total);
         let entries = futures::stream::iter(misses)
             .map(|(name, meta)| async move {
+                ctl.check()?;
                 let manifest =
                     crate::manifest::fetch_with_security(self, &name, Some(&meta), security)
                         .await
                         .and_then(|(m, _, _)| named(&name, m))
                         .map(Arc::new);
-                ManifestEntry { name, manifest }
+                Ok::<_, BackupError>(ManifestEntry { name, manifest })
             })
             .buffer_unordered(self.config.concurrency());
         futures::pin_mut!(entries);
         let mut fetched = Vec::new();
-        while let Some(entry) = entries.next().await {
+        while let Some(entry) = entries.try_next().await? {
+            ctl.check()?;
             read += 1;
             report_manifests(ctl, read, total);
             fetched.push(entry);

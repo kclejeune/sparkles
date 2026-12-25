@@ -657,6 +657,47 @@ async fn an_existence_check_reports_its_counts() {
     }
 }
 
+/// A cancellation stops a verification of the repository while it reads the manifests.
+#[tokio::test]
+async fn cancellation_stops_the_reading_of_manifests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("ds");
+    make_db(&db);
+    let (repo, store) = memory_repo().await;
+    for name in ["b1", "b2", "b3", "b4"] {
+        repo.create(closed_source(&db), &opts(name, "ds"))
+            .await
+            .unwrap();
+    }
+    // another handle has none of the manifests in its cache
+    let repo = open_on(store, &memory_config("other")).await;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (flag, messages) = (cancel.clone(), seen.clone());
+    let options = VerifyOptions {
+        ctl: sparkles_backup::Ctl {
+            cancel,
+            progress: Some(Arc::new(move |_: f32, m: &str| {
+                if m.starts_with("reading manifests · 1 ") {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                messages.lock().unwrap().push(m.to_string());
+            })),
+        },
+        ..Default::default()
+    };
+    let error = repo.verify(&[], &options).await.unwrap_err();
+    assert_eq!(error.code(), Code::Cancelled);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.last().unwrap(),
+        "reading manifests · 1 of 4 backups",
+        "{seen:?}"
+    );
+}
+
 /// Verification levels on an `fs` repository: a missing blob, then a damaged one.
 #[cfg(feature = "fs")]
 #[tokio::test]
