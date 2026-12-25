@@ -73,6 +73,7 @@ Sparkles stores cited facts in per-source graphs with RDF 1.2 PROV-O reifiers, r
 | Python (`ds.agent_memory`) | TypeScript (`ds.agentMemory`) | CLI (`sparkles memory`) | HTTP (`/{ds}`) |
 |---|---|---|---|
 | `link_entities` | `linkEntities` | `link --file request.json` | `POST /memory/link` |
+| `entity_timeline` | `entityTimeline` | `timeline --file request.json` | `POST /memory/timeline` |
 | `shape_template` | `shapeTemplate` | `template --file request.json` | `POST /memory/template` |
 | `assert_facts` | `assertFacts` | `assert --file request.json` | `POST /facts` |
 | `recall` | `recall` | `recall --seed IRI --json` | `POST /recall` |
@@ -88,6 +89,8 @@ sparkles serve
 Programmatic callers post JSON citations to `POST /{ds}/facts` and retrieve them with `POST /{ds}/recall` ([writes API](../API.md#memory-writes)); HTTP MCP uses the `memory` profile, `--mcp-allow-update`, and [write grants](../USAGE.md#agent-memory-grants).
 
 - **Review and sync:** `memory.json` isolates unreviewed facts from `reviewedOnly` Ask and reports inbox counts in metrics, UI badges, briefs, and review resources. CLI `import`, `sync`, and `setup` synchronize Claude Code, Codex, Gemini CLI, Cursor, and Copilot files plus redacted episodes; the brief command writes cited briefs ([agent memory guide](../USAGE.md#agent-memory)).
+- **Coverage:** `link_entities` and Ask report how many facts the caller's view holds about each entity and [their review state](../API.md#coverage-and-review-state).
+- **Timelines and episodes:** [`entity_timeline`](../API.md#entity-timelines) separates recorded time from the time a source says a fact held. [`ingest_episode`](../API.md#episodes) records a message and its facts as claims for review, over MCP, HTTP and the CLI.
 - **Maintenance:** consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, recall decays by recency, and scratch branches expire via TTL ([maintenance API](../API.md#memory-maintenance)).
 
 ![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)
@@ -101,5 +104,5 @@ Programmatic callers post JSON citations to `POST /{ds}/facts` and retrieve them
 | Agent memory | Core complete | Embedded handles, PROV-O citations, and review inboxes without a model. |
 
 - **Ask limits:** fresh CLI runs rebuild schema context, ChatGPT plans cannot replace API keys, and [benchmarks](../benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
-- **Memory limits:** import skips Cursor SQLite and Copilot Chat, and Sparkles ships no framework adapters or A2A skills.
+- **Memory limits:** Briefs are compiled on each request. `ingest_episode` resolves only instants with an offset and keeps other time expressions as written. Import skips Cursor SQLite and Copilot Chat, and Sparkles ships no framework adapters or A2A skills.
 - **Related guides:** [GraphRAG and ingestion](graphrag-and-ingestion.md), [MCP setup](../USAGE.md#mcp-server-llm-agents), [tool profiles](../API.md#tool-profiles), and [environment variables](../ENVIRONMENT.md#models-embeddings-and-agent-memory).

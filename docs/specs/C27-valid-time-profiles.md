@@ -476,6 +476,13 @@ semantics, with XML Schema value comparisons and independent enumeration control
 
 ## Outcome
 
+`entity_timeline` compares each claim's validity record with an instant or an interval and
+returns the profile's verdict beside the recorded time. A claim whose source revision the
+caller cannot read has the verdict unknown, and so has a memory fact, which has no validity
+record. `ingest_episode` writes validity records from RFC 3339 instants with an offset. It
+keeps every other expression as the source value of an unknown boundary with the status
+`vt:Unresolved`, and it does not import dates.
+
 The [version 1 resources](../../crates/sparkles/resources/valid-time/v1/README.md)
 include the vocabulary, SHACL Core and SPARQL constraints, an import normalization
 contract, typed C16 definitions and source-preserving fixtures. The Rust library exposes

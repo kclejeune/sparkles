@@ -15009,7 +15009,7 @@ profiles are defined in one table of the server.
 |---|---|
 | `all` | Every tool. |
 | `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `impact_analysis`, `recommend`, `explain_path`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `ask`, `share_query`, `explain_inference`, `graphql_query`, `ontology_entities`, `ontology_entity`, `ontology_dl_query` and `ontology_parse`. |
-| `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `shape_template`, `link_entities`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
+| `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `shape_template`, `link_entities`, `entity_timeline`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `ingest_episode`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
 | `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, `ontology_parse`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update`, the branch and resource catalog tools, and all [view, job, reasoning and gate tools](#views-jobs-reasoning-and-gates). |
 
 The resource catalog tools are `catalog_sources`, `catalog_plan`, `catalog_harvest`,
@@ -15092,11 +15092,12 @@ configured model providers. The common arguments are:
 | `check_query` | `query` (required, ≤ 65536 characters), `explain` (false), `maxSuggestions` (3, ≤ 10), `terms` (false), `timeoutSeconds` (30) | `{dataset, commit, ok, issues: [{code, severity, message, term?, line?, column?, suggestions?: [{term, label?, count, why}]}], estimatedRows?, terms?, prefixes}`. With `terms`, `terms` lists every constant IRI of the query as `{term, iri, kind, label?, count?, types?, occurs}`, where `kind` is `class`, `property` or `entity` and `occurs` is `null` when the check did not look the term up. The query is parsed and compared with the caller's view without running it. The errors are `syntax` (with line and column), `not-a-query` (an update), `unknown-predicate`, `unknown-class` and `unsatisfiable-pattern`, which is a pattern that the declared disjoint classes, domains and ranges leave without a match. The last is a warning when the data holds such a match, when only a part of the query is concerned and in an `ASK` query. The other warnings are `unknown-term`, `class-mismatch`, `datatype-mismatch`, `language-tag` and `unbound-projection`, and with `explain` also `no-limit` and `large-estimate` and the plan's `estimatedRows`, which is left out when the caller's view hides the estimates. `ok` is false only when an issue is an error. A suggestion's `why` is `same-local-name`, `edit-distance` or `label` for an unknown term, `class-profile`, `datatype` or `language-tag` for a mismatch, and `same-name`, `namespace` or `edit-distance` for an undefined prefix. |
 | `similar_queries` | `question` (required, ≤ 2000 characters), `k` (5, ≤ 20), `withText` (true), `embeddingIndex` (a vector index name), `timeoutSeconds` (30) | `{dataset, queries: [{name, tool?, description?, score, matchedBy, parameters: [{name, type, required, description?}], questions?, query?}], ranking, prefixes}`. The [stored queries](#stored-queries) the caller may run whose `mcp` is not `false`, ranked by BM25 over their description, parameters, the words of their IRIs and their `questions`. When the dataset has one vector index whose provider embeds query text, or `embeddingIndex` names one, the cosine similarity of embeddings is fused with BM25 by reciprocal rank (k = 60) and `ranking` is `hybrid`. If the provider fails, the ranking falls back to `text`. `tool` is the query's MCP tool name. |
 | `shape_template` | Optional `shapesGraph`, `class`, `subject`, `graph` and `values` | The result lists visible classes, describes an assertion template or fills a dry-run assertion. |
-| `link_entities` | `mentions` (required, 1–20 of `{text (≤ 200 characters), types? (≤ 5 class IRIs), context? (≤ 500 characters)}`), `k` (5, ≤ 20), `labelPredicates` (≤ 20 IRIs, by default the label predicates of `describe_resource` and `skos:altLabel`), `graphs` (≤ 20 IRIs or `default`), `vectors` (true; false leaves the vector index out, so nothing is embedded), `evidence` (false), `popularity` (false), `timeoutSeconds` (30) | `{dataset, commit, mentions: [{text, verdict, candidates: [{iri, label?, altLabels?, types, score, typeMatch, matchedBy, sameAs?, triples, uses?}]}], search: {text, vector}, prefixes}`. Candidates come from exact label matches, labels equal after case folding and collapsing white space, `text:query` over the label predicates the full-text index covers, and `spk:vectorSearch` with the mention and its context on a vector index that embeds labels. `verdict` is `exact`, `ambiguous`, `candidates` or `none`, and it is advice. Candidates of a type in `types`, or of a subclass, come first. `triples` holds up to 5 sampled outgoing triples, and `sameAs` the other candidates linked by `owl:sameAs` or `skos:exactMatch`. With `popularity: true`, label matches of the same kind are ordered by how many triples of the caller's view name each one as their object, counted up to 2000, and each label match reports that count as `uses`. The verdict does not change. `search` says which indexes took part. With `evidence: true`, each mention adds version 1 evidence with `observedCandidates`, `poolTruncated`, `displayTruncated`, `exactStringLabelsComplete`, `typeHintLookupComplete`, `normalizedLabelsComplete` and `candidateUniverseComplete`. Each displayed candidate adds version 1 evidence with its full `iri`, up to 20 retained named `types`, `typesComplete`, up to 20 retained non-vector literal `labels` as `{predicate, term}`, and `labelsComplete`. Evidence type and predicate IRIs and escaped literal terms are unabridged. Completeness concerns the same snapshot and caller's query view, within the requested label predicates and graph selection. A cap, RDFS-on-read expansion or an unproven language/view scope gives incomplete evidence. Evidence-enabled structured content over `--mcp-max-bytes` is refused with `budget-result-bytes`, before MCP adds mirrored text and its envelope. The normalized and complete-universe flags are always false for the bounded searches, so this evidence never establishes unique intent. |
+| `link_entities` | `mentions` (required, 1–20 of `{text (≤ 200 characters), types? (≤ 5 class IRIs), context? (≤ 500 characters)}`), `k` (5, ≤ 20), `labelPredicates` (≤ 20 IRIs, by default the label predicates of `describe_resource` and `skos:altLabel`), `graphs` (≤ 20 IRIs or `default`), `vectors` (true; false leaves the vector index out, so nothing is embedded), `evidence` (false), `popularity` (false), `coverage` (true), `timeoutSeconds` (30) | `{dataset, commit, mentions: [{text, verdict, candidates: [{iri, label?, altLabels?, types, score, typeMatch, matchedBy, sameAs?, triples, uses?, coverage?}]}], search: {text, vector}, prefixes}`. Candidates come from exact label matches, labels equal after case folding and collapsing white space, `text:query` over the label predicates the full-text index covers, and `spk:vectorSearch` with the mention and its context on a vector index that embeds labels. `verdict` is `exact`, `ambiguous`, `candidates` or `none`, and it is advice. Candidates of a type in `types`, or of a subclass, come first. `triples` holds up to 5 sampled outgoing triples, and `sameAs` the other candidates linked by `owl:sameAs` or `skos:exactMatch`. With `popularity: true`, label matches of the same kind are ordered by how many triples of the caller's view name each one as their object, counted up to 2000, and each label match reports that count as `uses`. The verdict does not change. `search` says which indexes took part. With `evidence: true`, each mention adds version 1 evidence with `observedCandidates`, `poolTruncated`, `displayTruncated`, `exactStringLabelsComplete`, `typeHintLookupComplete`, `normalizedLabelsComplete` and `candidateUniverseComplete`. Each displayed candidate adds version 1 evidence with its full `iri`, up to 20 retained named `types`, `typesComplete`, up to 20 retained non-vector literal `labels` as `{predicate, term}`, and `labelsComplete`. Evidence type and predicate IRIs and escaped literal terms are unabridged. Completeness concerns the same snapshot and caller's query view, within the requested label predicates and graph selection. A cap, RDFS-on-read expansion or an unproven language/view scope gives incomplete evidence. Evidence-enabled structured content over `--mcp-max-bytes` is refused with `budget-result-bytes`, before MCP adds mirrored text and its envelope. The normalized and complete-universe flags are always false for the bounded searches, so this evidence never establishes unique intent. `coverage` is described in [Coverage and review state](#coverage-and-review-state). |
+| `entity_timeline` | `entity` (required), `predicates` (≤ 20), `graphs` (≤ 20 IRIs or `default`), `at` or `atCommit`, `validAt` or `validBetween`, `verdicts`, `includeSuperseded` (true), `order` (`recorded`\|`valid`), `limit` (100, ≤ 500), `timeoutSeconds` (30) | `{dataset, commit, entity, claims, truncated, entries, prefixes}`, described in [Entity timelines](#entity-timelines). |
 | `recall` | `query` (≤ 2000 characters) or `seeds` (≤ 20 IRIs) or both, `types` (≤ 5 class IRIs), `graphs` (≤ 20 IRIs or `default`), `hops` (1, ≤ 2), `seedLimit` (10, ≤ 50), `maxTriples` (150, ≤ 1000), `maxBytes` (32768, ≤ `--mcp-max-bytes`), `includeSuperseded` (false), `statuses` (both), `unreviewedWeight` (0.7), `recency` (a half-life such as `90d`), `communities` (false), `communityLevel` (the finest), `format` (`text`\|`json`), `timeoutSeconds` (30) | One text block: the facts around the seeds with their citations, described below. No `structuredContent`. |
 | `community_reports` | `query` (≤ 2000 characters), `level` (the finest level with at most 100 reports), `reviewedOnly` (false), `limit` (10, ≤ 100), `findings` (true), `reviewPolicy` (a review policy name), `matchingPolicy` (a matching policy name), `timeoutSeconds` (30) | `{dataset, available, reason?, message?, reportsGraph, level, levels: [{level, reports}], ranking, search?, stale, reviewPolicy?, resolution?, reports: [{iri, community, level, title, summary, status, rating, memberCount, score?, textRank?, vectorRank?, sourceCommit?, reviewPolicy?, identities?, findings: [{iri, text, cites, about?, claims?, decisions?}]}]}`, described below. |
 | `why_empty` | `query` (required, ≤ 65536 characters), `timeoutSeconds` (30) | `{dataset, commit, empty, first?, steps, unchecked?, complete, message, prefixes}`, described in [Checking and explaining queries](#checking-and-explaining-queries). |
-| `ask` | `question` (required, 1–2000 characters), `context` (≤ 5 `{question, query}` turns), `clarification` (string or `{id?, value}`), `mode` (`auto`\|`local`\|`global`), `run` (true; false stops after `check_query` in local/auto mode and is rejected with `mode: "global"`), `summary` (true; local mode only), `maxRows` (1000, ≤ `--mcp-max-rows`), `reviewedOnly` (false), `query` (≤ 65536 characters), `tryHarder` (earlier `askId`), `explore`, `shapeCheck`, `drafts` (1–5), `typeHints`, `about` (`{iri, kind?, label?}`), `groundAbout` (false), `reviewPolicy`, `matchingPolicy`, `provider` and `model` (together; requires `serverModels` or dataset admin), `maxTokens` (≤ dataset `budget.perRequest`), `timeoutSeconds` (30, bounded by dataset `deadlineSecs` and `--timeout`) | `{outcome, mode, dataset, branch?, question, result?, summary?, clarify?, claims?, resolution?, points?, reports?, global?, attempts, notes, error?, usage}`. Runs the checked, self-repairing [Ask pipeline](#asking-in-the-server) as the caller over the caller's view, respecting grants, graph visibility, branches, MCP deadlines and cancellation, and Ask token and row-egress budgets. Listed only while models are configured and a visible dataset has an enabled assistant with an allowed draft pair, and open-world (`openWorldHint: true`) because prompts go to configured model providers. Read-only MCP sessions keep usage and retry state in memory without writing `asks.json`. |
+| `ask` | `question` (required, 1–2000 characters), `context` (≤ 5 `{question, query}` turns), `clarification` (string or `{id?, value}`), `mode` (`auto`\|`local`\|`global`), `run` (true; false stops after `check_query` in local/auto mode and is rejected with `mode: "global"`), `summary` (true; local mode only), `maxRows` (1000, ≤ `--mcp-max-rows`), `reviewedOnly` (false), `query` (≤ 65536 characters), `tryHarder` (earlier `askId`), `explore`, `shapeCheck`, `drafts` (1–5), `typeHints`, `about` (`{iri, kind?, label?}`), `groundAbout` (false), `reviewPolicy`, `matchingPolicy`, `provider` and `model` (together; requires `serverModels` or dataset admin), `maxTokens` (≤ dataset `budget.perRequest`), `timeoutSeconds` (30, bounded by dataset `deadlineSecs` and `--timeout`) | `{outcome, mode, dataset, branch?, question, result?, summary?, clarify?, claims?, resolution?, points?, reports?, global?, coverage?, attempts, notes, error?, usage}`. `coverage` lists the [coverage](#coverage-and-review-state) of each entity the question names. Runs the checked, self-repairing [Ask pipeline](#asking-in-the-server) as the caller over the caller's view, respecting grants, graph visibility, branches, MCP deadlines and cancellation, and Ask token and row-egress budgets. Listed only while models are configured and a visible dataset has an enabled assistant with an allowed draft pair, and open-world (`openWorldHint: true`) because prompts go to configured model providers. Read-only MCP sessions keep usage and retry state in memory without writing `asks.json`. |
 | `explain_inference` | `triple` (required, Turtle with the dataset's prefixes, such as `ex:tom a ex:Animal`), `mode` (`why` or `whyNot`), `maxTrees` (1, at most 10), `maxDepth` (32, at most 64), `timeoutSeconds` | The answer of [Explanations](#explanations) with `dataset`, `summaries` (one line per tree, such as `ex:tom a ex:Animal because ex:tom a ex:Cat (asserted) and ex:Cat rdfs:subClassOf ex:Animal (asserted), by rdfs9`) and `prefixes`. A triple with no derivation from facts the caller reads gives `entailed: false` and a `message`. Offered in builds with the `reasoning` feature. |
 | `entailment_diff` | `dataset`, `from` (required), `to` (`head`), `profile`, `rules`, `inputs`, `sampleLimit` (100, 1–100 per direction), `timeoutSeconds` (30, capped by server policy) | Complete entailment counts, bounded samples and new findings between two retained states. The tool is read-only and requires the reasoning feature. |
 | `share_query` | `query` (required, ≤ 65536 characters), `question` (≤ 2000 characters), `explanation` (≤ 400 characters), `assumptions` (≤ 5), `branch`, `atCommit` | `{url, dataset, commit, ok, issues, prefixes}`. The link opens the query in a new tab of the UI's query page with the question header. The query is checked and never run. Listed only when the server knows the UI's address, which is the request's own host over HTTP and `--ui-url` over stdio. A payload over 32 KiB is refused with `too-large`, and an update with `not-a-query`. |
@@ -15114,6 +15115,7 @@ configured model providers. The common arguments are:
 | `sparql_update` | `update` or `patch` (one of them, ≤ 1 Mi characters), `message` (the commit message), `ifHead` (a commit), `dryRun` (preview instead of committing), `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | `{dataset, committed, commit, inserted, deleted, patch?, message?, validation?, elapsedMs}`: the receipt of the write. A patch adds `patch: {rows, aborted, prevChecked, prefixesSet, prefixesRemoved}`. A dry run adds `dryRun`, `wouldCommit`, `outcome`, `head`, `graphs`, `changes?`, `storage` and `error?` (below). Listed only when the server allows updates and the caller may write to a dataset (below). |
 | `assert_facts` | `graph` or `source: {iri, title?}` (one is required), `entities` (≤ 200 of `{key, label, types, altLabels?, distinctFrom?}`), `facts` (≤ 500 of `{s, p, o, mode?, confidence?, quote?, span?, derivedFrom?}`), `retract` (≤ 500 reifier IRIs or `{s, p, o, graph}`), `replaceScope` (`graph`\|`writable`), `message`, `idempotencyKey` (≤ 128 characters), `agent: {name, model?}`, `iriBase`, `allowUnknownIris` (false), `dryRun`, `changes` (0–100, with `dryRun`), `ifHead`, `retractStale` (a rendition IRI), `timeoutSeconds` (30) | `{dataset, branch?, graph, committed, commit?, head, alreadyApplied?, activity, minted, inserted, deleted, superseded, retracted, conflicts, warnings, validation?, dryRun?, notice?, elapsedMs, prefixes}`: facts written with their provenance as one commit, described [below](#memory-writes). `span`, `derivedFrom` and `retractStale` are described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
 | `register_source` | `text` (required, ≤ 2 MiB), `iri`, `graph`, `title`, `format` (`text/plain`), `profile`, `message`, `dryRun`, `timeoutSeconds` (30) | `{dataset, branch?, graph, source, rendition, digest, length, alreadyRegistered, committed, commit?, head?, textKept?, profile?, previousRendition?, staleFacts?, chunks: [{iri, index, start, end, text?}], elapsedMs?, prefixes}`: the document's text as a source with chunks, described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
+| `ingest_episode` | `source` and `text` (required, ≤ 2 MiB), `key`, `occurredAt`, `language`, `author`, `facts` (≤ 500), `sourceGraph`, `proposalGraph`, `message`, `idempotencyKey`, `ifHead`, `dryRun`, `timeoutSeconds` (30) | `{dataset, branch?, operation, committed, replayed, commit, firstAvailableAt?, revision, claims, dryRun?}`, described in [Episodes](#episodes). Listed like `sparql_update`. |
 | `read_chunks` | `rendition` (required), `from` (0), `count` (5, ≤ 20), `atCommit`, `timeoutSeconds` (30) | `{dataset, branch?, commit, rendition, length, total, chunks, next?, prefixes}`: chunks of a rendition in order with their offsets. |
 | `list_sources` | `graphs` (≤ 20), `limit` (50), `atCommit`, `timeoutSeconds` (30) | `{dataset, branch?, commit, sources: [{source, graph, title?, format?, digest?, rendition, length?, chunks, facts, lastIngestion?}], truncated, prefixes}`. |
 | `ingest_profile` | `name` (`default`), `timeoutSeconds` (30) | `{dataset, name, stored?, classes, predicates: [{iri, label?, object, datatypes?, languages?, ranges?}], shapes?, labelPredicate, language?, vocabulary?, keepText?, schema, prefixes}`: the vocabulary to extract in, with a JSON Schema for an extraction whose class and predicate members are enumerations. |
@@ -15414,7 +15416,7 @@ and branch restrictions apply when a tool is selected individually.
 
 The update switches enable these groups of write tools, subject to the caller's grants.
 
-- `sparql_update`, `assert_facts`, `register_source`, `propose_claims`, `review_claims` and `withdraw_claims` change data or evidence.
+- `sparql_update`, `assert_facts`, `register_source`, `ingest_episode`, `propose_claims`, `review_claims` and `withdraw_claims` change data or evidence.
 - `create_branch`, `handoff_branch`, `merge_branch`, `delete_branch` and `set_gate` manage branches and their checks.
 - `put_view`, `rebuild_view`, `delete_view` and `set_query_reasoning` change dataset settings or views.
 - `submit_job`, `cancel_job`, `put_recurring_job`, `pause_recurring_job` and `delete_recurring_job` manage jobs.
@@ -16076,6 +16078,97 @@ in the view, because the data then has no answer. It is `unknown` otherwise.
 `link_entities` and `shape_template` with the dataset from the path. The JSON
 body accepts the same arguments as the tool except `dataset`. An optional
 `branch` in the body selects a branch. Both routes return structured JSON.
+**`POST /{ds}/memory/timeline`** and **`POST /{ds}/memory/episode`** run
+`entity_timeline` and `ingest_episode` in the same way. The episode route needs `write`
+and counts as an update, and the other three need `read` and count as queries.
+
+### Coverage and review state
+
+Each candidate of `link_entities` carries a `coverage` that says how much the caller's
+view records about it, such as `{"facts": 12, "graphs": 3, "review": "mixed", "reviewed":
+9, "unreviewed": 3, "proposed": 0}`. `facts` counts the distinct predicate and object
+pairs with the entity as subject, and `graphs` the graphs that assert them. At most 100
+rows are read for an entity, and `capped: true` marks counts that are lower bounds.
+
+`review` appears when the dataset's [memory settings](#memory-settings) name
+`agentGraphs`. It is `reviewed`, `unreviewed` or `proposed` when every fact counted has
+that status, `mixed` with the three counts when they differ, and `none` without facts.
+The counts follow the graphs, triples and branch the caller may read, so a hidden fact
+changes nothing. They do not show that a fact is true or that nothing else is known.
+`coverage: false` leaves them out.
+
+`ask` returns the same counts in `coverage`, one entry per linked mention with its
+`text`, `verdict` and `candidates`. With `reviewedOnly` they count only the facts that the
+answer could read. An answer that names no entity, that comes from community reports or
+that ends in an error has no `coverage`.
+
+### Entity timelines
+
+`entity_timeline` lists what was recorded about one entity, as subject or object. Each
+entry has a `kind`. A `fact` is a reified fact of agent memory, live or replaced. A
+`claim` is a claim occurrence of the [evidence](#evidence-proposals) proposal graphs that
+the caller reads, and it is not an asserted fact.
+
+| Member | Meaning |
+|---|---|
+| `s`, `p`, `o`, `graph`, `record` | The triple, its graph, and the reifier or claim that records it. |
+| `state` | `asserted`, `superseded`, `retracted` or `unasserted` for a fact, and `claimed` or `withdrawn` for a claim. |
+| `recordedAt`, `endedAt` | When the record entered the dataset, and when it was replaced, retracted or withdrawn. |
+| `publishedAt`, `source`, `by` | The publication time and identity of a claim's source, and the author of the record. |
+| `valid` | The validity the source states, with `from`, `until` and a normalization `status`. |
+| `verdict` | With `validAt` or `validBetween`, `definite`, `possible`, `unknown` or `outside`. |
+| `claimKind`, `polarity`, `review`, `replacedBy` | The kind and polarity of a claim, the review status of a fact, and the reifiers that revise it. |
+
+Recorded time and valid time are never derived from each other. `at` and `atCommit` select
+the recorded state that the whole call reads. `validAt` takes an RFC 3339 instant with an
+offset, and `validBetween` takes two, the second exclusive. A fact without a validity
+record has the verdict `unknown`. `verdicts` names the verdicts to keep, which by default
+are all but `outside`.
+
+A caller who cannot read a claim's source revision still sees the claim, without its
+source, author, publication time or validity, and its verdict is `unknown`. Entries come in
+recorded order, or by the earliest start of their validity with `order: "valid"`. The
+newest `limit` entries are kept. `truncated` is true when older entries were left out or
+when a query reached its bound of 5,000 rows.
+
+### Episodes
+
+`ingest_episode` records a message, a conversation turn or another short text with the
+facts it states. It builds one batch for the operation of
+[`POST /{ds}/claims`](#evidence-proposals) and has the same grants, holds and refusals.
+The dataset needs evidence settings with a source-record graph and a proposal graph.
+
+```json
+{
+  "source": "https://chat.example/threads/42",
+  "key": "message-7",
+  "occurredAt": "2026-05-02T09:00:00Z",
+  "text": "Ana joined the payments team in May.",
+  "facts": [
+    {"s": "ex:ana", "p": "ex:memberOf", "o": "ex:payments",
+     "quote": "Ana joined the payments team in May.",
+     "confidence": 0.9, "validFrom": "2026-05-01T00:00:00Z"}
+  ]
+}
+```
+
+The text is retained verbatim as a source revision, whose publication time is
+`occurredAt`. Each fact becomes a claim occurrence, and `kind` (`observation` by default),
+`polarity` (`positive`), `author` (the source) and `confidence` describe it. A `quote`
+must occur in the text exactly once, or the call fails with `quote-mismatch`. The claim
+then cites that passage. Nothing is asserted until
+[`review_claims`](#evidence-reviews) accepts a claim under a policy, and the result gives
+each claim's `iri` and `recordDigest` for that call.
+
+`validFrom` and `validUntil` take an RFC 3339 instant with an offset or `unbounded`. Any
+other expression, such as a date or `last spring`, is kept as written, and the claim's
+`validity` is `unresolved`. A boundary that is left out is unknown.
+
+An equal episode is recorded once. Its idempotency key is derived from the request, so a
+repeated call writes nothing and answers the first receipt with `replayed: true`. The
+message, `ifHead` and `dryRun` do not take part in that key. When the dataset's
+[redaction](#memory-settings) covers every write, an episode that holds a secret fails
+with `secret-detected` before anything is stored.
 
 **`POST /{ds}/recall`** runs `recall` in its JSON format, for the memory browser of the
 UI. `format` may be left out or set to `json`. The answer is the JSON form described

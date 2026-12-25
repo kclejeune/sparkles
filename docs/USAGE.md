@@ -5476,7 +5476,10 @@ of queries, [reuse the reported commit](#attach-schema-and-query-resources).
   can reuse a reviewed query instead of writing one.
 * `link_entities` maps names from a question to the entities they may denote, by exact
   label, full-text and vector search, with a verdict of `exact`, `ambiguous`,
-  `candidates` or `none` and a few triples to tell candidates apart.
+  `candidates` or `none` and a few triples to tell candidates apart. Each candidate also
+  says how many facts the caller's view records about it and whether they are reviewed.
+* `entity_timeline` lists what was recorded about an entity, and keeps the time of each
+  record apart from the time its source says it held.
 #### Retrieve evidence and ask questions
 
 * `recall` collects the facts around the entities that best match a question, or around
@@ -5562,7 +5565,7 @@ with the list of valid names.
 |---|---|
 | `all` | Every tool. This is the default. |
 | `explore` | Discovery, schema, querying, search, paths, algorithms, history and query diagnostics, with no write tool. |
-| `memory` | Agent memory, which is `recall`, `link_entities`, `assert_facts`, the search tools, document sources and the claim proposal tools. |
+| `memory` | Agent memory, which is `recall`, `link_entities`, `entity_timeline`, `assert_facts`, `ingest_episode`, the search tools, document sources and the claim proposal tools. |
 | `admin` | Updates, branches, validation, formatting, ontology axioms, reviews, history, [catalog tools](API.md#tool-profiles), views, jobs, query reasoning and merge gates. |
 
 `watch_query` returns a session resource URI. Each read consumes the pending
@@ -5898,6 +5901,8 @@ sparkles memory status                    # files against sources, unresolved li
 sparkles memory sources --needs-extraction
 sparkles memory brief --include-unreviewed
 sparkles memory recall --seed urn:uuid:…
+sparkles memory timeline --file timeline.json   # entity_timeline arguments
+sparkles memory episode --file episode.json     # ingest_episode arguments
 sparkles memory query --sparql q.rq --results csv
 sparkles memory inbox --kind import       # unreviewed facts with an id each
 sparkles memory review                    # promote, reject or skip one at a time

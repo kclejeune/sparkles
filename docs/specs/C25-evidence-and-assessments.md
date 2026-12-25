@@ -442,6 +442,12 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
+`ingest_episode` and `POST /{ds}/memory/episode` build one proposal batch from a text and
+its facts, with a revision, a rendition, one passage and reference per distinct quote, and
+a claim per fact. The batch goes through the propose operation unchanged, and its default
+idempotency key is a digest of the batch. `entity_timeline` reads claims and withdrawals
+only from proposal graphs whose records carry the graph's protection nonce.
+
 The delivered scope includes settings, cross-dataset holds, historical
 configuration and selectors, resolution rebuilds, support-aware accepted
 projections, claim proposition indexing, CLI policies, dependent reports,

@@ -1176,6 +1176,15 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+`link_entities` gives each candidate a `coverage` with its facts, graphs and review state,
+counted over the call's own view by one bounded query. `ask` returns the coverage of the
+entities a question names. Neither adds a check before a read, so a thin coverage never
+refuses a call. `entity_timeline` lists the reified facts and evidence claims about an
+entity in recorded order, and `AgentMemory`, Python and Node.js run it on an open dataset.
+`ingest_episode` wraps a C25 proposal and stays with the server, because the proposal
+operation belongs to it. Item 1332 tracks compiled briefs, so `memory_brief` still builds
+each brief from the caller's view on request.
+
 With reasoning disabled, memory search intersects the caller's readable graphs
 with the asserted graphs before ranking text or vector hits. This applies to
 semantic search, recall and entity linking, including their hybrid candidates.

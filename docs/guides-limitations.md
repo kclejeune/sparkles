@@ -69,6 +69,7 @@ This page consolidates the current technical and operational boundaries across a
 - Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship framework adapters or A2A skills.
+- `memory_brief` builds every brief per request, and compiled entity and topic briefs remain open ([1332](ROADMAP-DETAILS.md)). `ingest_episode` resolves only valid times given as instants with an offset and keeps other expressions as written, and `entity_timeline` reads at most 5,000 rows per underlying query and marks a cut result as truncated.
 - Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool.
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
 - Maintained analyses run full recomputation over C26 `analysis` jobs with C27 expiry fencing, while Phase 3 incremental maintenance over F13, configurable auto-refresh quotas, and redacted orphaned-UUID listings remain open ([read preparation limits](server/README.md#read-view-preparation-limits)).

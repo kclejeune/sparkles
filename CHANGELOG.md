@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Agent memory coverage, timelines and episodes
+
+- `link_entities` now gives each candidate a `coverage` with the number of facts and graphs
+  the caller's view records about it and their review state. `coverage: false` leaves it
+  out. `ask` returns the coverage of the entities a question names, over MCP and HTTP.
+- Added the `entity_timeline` tool, `POST /{ds}/memory/timeline`, `sparkles memory timeline`
+  and matching methods in Rust, Python and Node.js. A timeline lists the facts and claims
+  about an entity and keeps the time a record was made apart from the time its source says
+  it held.
+- Added the `ingest_episode` tool, `POST /{ds}/memory/episode` and `sparkles memory
+  episode`. They record a message with the facts it states as evidence claims in one
+  commit, and assert nothing before a review.
+
 ### Small transaction writes in the bindings
 
 - `sparkles::embed::TxnWorker::try_here` runs its closure on the transaction's thread and
