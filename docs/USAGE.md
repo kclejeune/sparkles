@@ -4306,6 +4306,35 @@ branch. An **Explain** shows estimates only. A reader whose view a graph grant l
 actual rows only and no `⚠`. The Pattern pane beside the editor draws the plan only while
 its text is the text that ran. The result's Pattern tab always draws the text that ran.
 
+### From an operator to its patterns
+
+Hovering over, focusing or selecting an operator of a plan marks the triple patterns,
+filters and blocks that it and the operators below it evaluate. The marks appear in the
+editor and on the Pattern pane, with or without **Plan on pattern**. Placing the caret in
+a pattern of the editor, or clicking its edge in the pane, selects the operator that reads
+it. This works in the Plan tab, the Explain view, the result's Pattern tab and the partial
+plan under **Explain why**.
+
+In the plan tree, the up and down arrow keys, `Home` and `End` move between operators. The
+right arrow opens an operator and the left arrow closes it or moves to its parent. `Enter`
+selects an operator, and `Escape` clears the selection.
+
+A strip under the plan shows the operator's estimated and measured rows, its own and total
+time, and its memory. The planner estimates rows only. Memory comes from the operator's
+counters, which few operators report, and the strip names a missing number instead of
+showing zero. The peak memory of the whole query is shown apart from the operator's.
+
+| State | Meaning |
+|---|---|
+| **Measured** | The plan ran to its end. |
+| **Partial** | The query stopped early, so some counts are incomplete. |
+| **Estimate only** | The plan comes from **Explain** and did not run. |
+| **Unavailable** | The plan ran, but the server sent no measurements with it. |
+| **Stale** | The editor's text differs from the text the plan is of. The numbers stay and the marks in the editor go. |
+
+A pattern that the pane draws only as part of a locked block, such as one inside a
+`UNION`, is not marked by itself, and the strip counts it as not highlighted.
+
 ## Lenses on the graph
 
 A lens changes how the graph draws its nodes and edges from data about them. The resource

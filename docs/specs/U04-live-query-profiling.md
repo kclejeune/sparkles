@@ -617,6 +617,21 @@ variables first. A selection made on the second of two join badges fell back to 
 once the focus left the canvas, and moving between the Plan and Pattern tabs cleared the
 selected operator although the plan was the same.
 
+### Operators marked in the text
+
+An operator of the plan now marks its patterns in the query's text as well as on the
+drawing. `ui/src/lib/plan-pattern-link.ts` gives the elements that the overlay matched
+their ranges in the text, `plan-pattern-trace.svelte.ts` keeps the match for the plan the
+page shows, and `plan-pattern-marks.ts` holds the editor's decorations. The caret selects
+in the other direction. Highlights on the Pattern pane no longer need **Plan on pattern**,
+which now controls the numbers alone. `PlanProfile.svelte` shows an operator's estimates
+beside its measurements with the states measured, partial, estimate only, unavailable and
+stale. The plan tree is one Tab stop that the arrow keys move in.
+
+The marks inherit the matching of Phase 4, so an equal pattern after a `UNION`, `GRAPH` or
+subquery can still name the wrong operator. Updates during a run wait for Phases 1 and 2,
+and memory per operator waits for the server to report it for more operators.
+
 ### Initial bindings in estimated plans
 
 Item 654 applies the request's initial bindings to the estimated SPARQL plan through

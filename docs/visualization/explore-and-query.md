@@ -8,7 +8,7 @@ Sparkles provides the [Query page](#query-page) for precise SPARQL queries and [
 
 ## Query page
 
-Sparkles pairs a SPARQL editor with branch/time/limit **Options**, a synced visual **Pattern** pane (`Alt+P`, dashed outlines mark `OPTIONAL`), **Plan on pattern** join row counts, and **Facets** range brushing ([USAGE.md](../USAGE.md#facets-and-use-in-query)).
+Sparkles pairs a SPARQL editor with branch/time/limit **Options**, a synced visual **Pattern** pane (`Alt+P`, dashed outlines mark `OPTIONAL`), **Plan on pattern** join row counts, [operator-to-pattern highlighting](../USAGE.md#from-an-operator-to-its-patterns), and **Facets** range brushing ([USAGE.md](../USAGE.md#facets-and-use-in-query)).
 
 ![The Pattern pane maps the company, name and optional home of each regional head to the SPARQL and its seven result rows.](../images/pattern.png)
 

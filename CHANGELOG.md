@@ -37,6 +37,14 @@
   crate repository metadata, pruned unused dependencies, removed the legacy incremental
   shim and cleaned up `ReasonOptions` docs and `Debug` formatting.
 
+### Query page
+
+- **Plan-to-pattern profiler (U04).** Hovering over, focusing or selecting a plan operator
+  marks its patterns in the SPARQL editor and the Pattern pane, and the caret or an edge
+  selects the operator. A strip under the plan shows estimates beside measured rows, time
+  and memory with measured, partial, estimate-only, unavailable and stale states. The
+  arrow keys walk the plan tree.
+
 ### Performance recovery
 
 - **Perf Recovery #1 (`271186f95`).** Settled spill frame credit before `ORDER BY`
