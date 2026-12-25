@@ -2017,13 +2017,13 @@ pub fn validate_capture_rel_path(path: &str) -> Result<()> {
 pub fn boottime_ms() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid aligned pointer to `libc::timespec`.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        use rustix::time::{DynamicClockId, clock_gettime_dynamic};
+        // The dynamic form reports a clock that the kernel refuses, where `clock_gettime`
+        // would panic instead of reaching the fallback below.
+        if let Ok(ts) = clock_gettime_dynamic(DynamicClockId::Boottime)
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
             return (ts.tv_sec as u64)
                 .saturating_mul(1000)
                 .saturating_add((ts.tv_nsec as u64) / 1_000_000);

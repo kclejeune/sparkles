@@ -81,24 +81,14 @@ impl Opened {
         };
         #[cfg(unix)]
         let file = {
-            use std::os::fd::{AsRawFd, FromRawFd};
+            use rustix::fs::{Mode, OFlags};
             let _name = preparation.reserve((name.len() as u64).saturating_add(1))?;
-            let name = std::ffi::CString::new(name)
-                .map_err(|_| managed_history::unavailable("invalid metadata component"))?;
-            let flags = libc::O_RDONLY
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | libc::O_CLOEXEC
-                | if directory { libc::O_DIRECTORY } else { 0 };
-            // SAFETY: the borrowed directory FD and NUL-terminated CString remain
-            // live for this syscall. No pointer or borrowed FD escapes the call.
-            let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            // SAFETY: openat returned this new owned FD; File becomes its sole owner
-            // and closes it exactly once on every success/refusal/error path.
-            let file = unsafe { File::from_raw_fd(fd) };
+            let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            flags.set(OFlags::DIRECTORY, directory);
+            let file = File::from(
+                rustix::fs::openat(&self.file, name, flags, Mode::empty())
+                    .map_err(std::io::Error::from)?,
+            );
             let metadata = file.metadata()?;
             if if directory {
                 !metadata.is_dir()

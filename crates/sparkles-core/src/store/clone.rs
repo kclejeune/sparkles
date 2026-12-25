@@ -1436,17 +1436,12 @@ pub(super) fn share_file(
 /// when the file system cannot (no reflink support, or another file system).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn reflink_file(from: &Path, to: &Path) -> Result<bool> {
-    use std::os::fd::AsRawFd;
     let src = std::fs::File::open(from)?;
     let dst = OpenOptions::new().write(true).create_new(true).open(to)?;
-    // SAFETY: both descriptors are open for the duration of the call, and FICLONE
-    // takes the source descriptor as its argument
-    let r = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
-    if r == 0 {
+    let Err(e) = rustix::fs::ioctl_ficlone(&dst, &src) else {
         dst.sync_all()?;
         return Ok(true);
-    }
-    let e = std::io::Error::last_os_error();
+    };
     drop(dst);
     std::fs::remove_file(to)?;
     tracing::debug!(target: "sparkles::store::clone", "reflink of {} failed: {e}", from.display());

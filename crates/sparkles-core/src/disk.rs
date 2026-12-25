@@ -15,22 +15,12 @@ use std::time::{Duration, Instant};
 /// Free space for an unprivileged user on the file system of `dir`.
 #[cfg(unix)]
 pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
     if let Some(free) = fake::free(dir) {
         return Ok(free);
     }
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `s` is valid for writes; statvfs initializes
-    // it when it returns 0
-    if unsafe { libc::statvfs(path.as_ptr(), s.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: initialized by the successful call above
-    let s = unsafe { s.assume_init() };
-    #[allow(clippy::unnecessary_cast)] // the field types differ between platforms
-    Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    let s = rustix::fs::statvfs(dir)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
 // A restore or build can reserve space before creating its output directory.
@@ -56,19 +46,11 @@ fn existing_directory(dir: &Path) -> std::io::Result<PathBuf> {
 pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     #[cfg(test)]
     if let Some(free) = fake::free(dir) {
         return Ok(free);
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            directory: *const u16,
-            available: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
     }
     let dir = existing_directory(dir)?;
     let mut path: Vec<u16> = dir.as_os_str().encode_wide().collect();
@@ -101,16 +83,7 @@ pub fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
 /// and `None` for any other. Only Linux reports it.
 #[cfg(target_os = "linux")]
 pub fn special_file_system(dir: &Path) -> std::io::Result<Option<&'static str>> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let mut s = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `s` is valid for writes; statfs initializes it
-    // when it returns 0
-    if unsafe { libc::statfs(path.as_ptr(), s.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: initialized by the successful call above
-    let s = unsafe { s.assume_init() };
+    let s = rustix::fs::statfs(dir)?;
     #[allow(clippy::unnecessary_cast)] // the field type differs between platforms
     Ok(match (s.f_type as u64) & 0xffff_ffff {
         0x0102_1994 => Some("tmpfs"),
@@ -227,24 +200,23 @@ pub fn check_reserve(dir: &Path, reserve: u64, need: u64, cached: bool) -> crate
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)] // rlim_t is not u64 on every unix
 pub fn ensure_open_files(need: u64) -> crate::Result<()> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `lim` is an initialized `libc::rlimit` valid for writes by `getrlimit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+    use nix::sys::resource::{Resource, getrlimit, rlim_t, setrlimit};
+    let Ok((soft_limit, hard_limit)) = getrlimit(Resource::RLIMIT_NOFILE) else {
         return Ok(());
-    }
-    let (soft, hard) = (lim.rlim_cur as u64, lim.rlim_max as u64);
+    };
+    let (soft, hard) = (soft_limit as u64, hard_limit as u64);
     if soft >= need {
         return Ok(());
     }
-    if hard >= need {
-        lim.rlim_cur = need.max(soft) as libc::rlim_t;
-        // SAFETY: `lim` is an initialized `libc::rlimit` valid for reads by `setrlimit`.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
-            return Ok(());
-        }
+    if hard >= need
+        && setrlimit(
+            Resource::RLIMIT_NOFILE,
+            need.max(soft) as rlim_t,
+            hard_limit,
+        )
+        .is_ok()
+    {
+        return Ok(());
     }
     Err(crate::Error::invalid(format!(
         "this needs {need} open files, and the limit is {soft} (hard limit {hard}): raise it \
@@ -262,27 +234,12 @@ pub fn ensure_open_files(_: u64) -> crate::Result<()> {
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 pub fn raise_open_file_limit() -> Option<u64> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `lim` and `want` are initialized `libc::rlimit` structs valid for
-    // `getrlimit` writes and `setrlimit` reads.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
-            return None;
-        }
-        if lim.rlim_cur < lim.rlim_max {
-            let want = libc::rlimit {
-                rlim_cur: lim.rlim_max,
-                rlim_max: lim.rlim_max,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &want) == 0 {
-                return Some(want.rlim_cur as u64);
-            }
-        }
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).ok()?;
+    if soft < hard && setrlimit(Resource::RLIMIT_NOFILE, hard, hard).is_ok() {
+        return Some(hard as u64);
     }
-    Some(lim.rlim_cur as u64)
+    Some(soft as u64)
 }
 
 #[cfg(not(unix))]
@@ -490,13 +447,9 @@ mod open_file_tests {
     #[test]
     #[allow(clippy::unnecessary_cast)]
     fn the_soft_limit_rises_up_to_the_hard_limit() {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `lim` is an initialized `libc::rlimit` valid for writes by `getrlimit`.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
-        let (soft, hard) = (lim.rlim_cur as u64, lim.rlim_max as u64);
+        use nix::sys::resource::{Resource, getrlimit};
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let (soft, hard) = (soft as u64, hard as u64);
         ensure_open_files(soft).unwrap();
         if hard < u64::MAX / 2 {
             let e = ensure_open_files(hard + 1).unwrap_err().to_string();

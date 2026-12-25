@@ -1001,11 +1001,10 @@ impl How {
 /// Lower the calling thread's CPU priority (a build thread of a background compaction).
 fn lower_priority() {
     #[cfg(target_os = "linux")]
-    // SAFETY: gettid has no preconditions; setpriority only reads its arguments, and
-    // its failure (an unprivileged caller may only lower priority) is ignored
-    unsafe {
-        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+    {
+        // On Linux a thread ID here sets the niceness of that thread alone. A failure is
+        // ignored, since the build then only runs at its normal priority.
+        let _ = rustix::process::setpriority_process(Some(rustix::thread::gettid()), 10);
     }
 }
 

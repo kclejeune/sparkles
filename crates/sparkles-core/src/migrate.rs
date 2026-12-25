@@ -751,8 +751,7 @@ fn preflight_unix(root: &Path) -> Result<()> {
             root.display()
         )));
     }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     if may_migrate(euid, meta.uid()) {
         Ok(())
     } else {
@@ -1605,8 +1604,7 @@ mod mode_tests {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let owner = std::fs::metadata(tmp.path()).unwrap().uid();
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
+        let euid = rustix::process::geteuid().as_raw();
         assert!(may_migrate(euid, owner));
         preflight_owner(tmp.path()).unwrap();
         if euid != 0 {

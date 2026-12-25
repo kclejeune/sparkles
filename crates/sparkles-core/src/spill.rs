@@ -224,9 +224,7 @@ fn process_dir_name(name: &str) -> bool {
 
 #[cfg(unix)]
 fn try_lock(file: &File) -> bool {
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock on a file descriptor this process owns.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    file.try_lock().is_ok()
 }
 
 #[cfg(not(unix))]
@@ -252,8 +250,7 @@ fn private_root(dir: &Path) -> Result<PathBuf> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&root).map_err(|e| io(e, "directory"))?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         if !meta.is_dir() || meta.uid() != uid {
             return Err(Error::invalid(format!(
                 "the spill directory {} must be a directory owned by user {uid}; give \
@@ -1032,10 +1029,7 @@ impl FrameKey {
         let key = UnboundKey::new(&AES_256_GCM, &bytes)
             .map_err(|_| Error::invalid("spill encryption: a bad key"));
         // The plain copy of the key is cleared before the key is used.
-        for byte in &mut bytes {
-            // SAFETY: a write through a valid reference to a byte of a local array.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
+        zeroize::Zeroize::zeroize(&mut bytes);
         Ok(Self(LessSafeKey::new(key?)))
     }
 

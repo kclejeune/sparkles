@@ -646,20 +646,10 @@ mod profile {
         }
     }
 
-    #[cfg(unix)]
-    fn page_size() -> usize {
-        static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *P.get_or_init(|| {
-            // SAFETY: sysconf has no preconditions
-            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if p > 0 { p as usize } else { 4096 }
-        })
-    }
-
     /// How many of the pages `[first, last)` of the mapping at `addr` are in memory.
     #[cfg(unix)]
     fn resident(addr: usize, first: usize, last: usize) -> u64 {
-        let ps = page_size();
+        let ps = rustix::param::page_size();
         let n = last - first;
         let mut vec = vec![0u8; n];
         // SAFETY: mincore only reads the page tables for the range and writes one byte per
@@ -690,7 +680,7 @@ mod profile {
         if len == 0 || base.is_null() {
             return;
         }
-        let ps = page_size();
+        let ps = rustix::param::page_size();
         let addr = base as usize;
         let (p0, p1) = (off / ps, (off + len).div_ceil(ps));
         let end = p1.min(p0 + MAX_PAGES);
@@ -815,11 +805,12 @@ mod profile {
     pub(super) fn faults() -> (u64, u64) {
         #[cfg(unix)]
         {
-            // SAFETY: `libc::rusage` is a plain C struct for which all-zero bytes are valid.
-            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-            // SAFETY: `&mut ru` points to valid writable `libc::rusage` storage for the call.
-            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
-                return (ru.ru_majflt as u64, ru.ru_minflt as u64);
+            use nix::sys::resource::{UsageWho, getrusage};
+            if let Ok(usage) = getrusage(UsageWho::RUSAGE_SELF) {
+                return (
+                    usage.major_page_faults() as u64,
+                    usage.minor_page_faults() as u64,
+                );
             }
         }
         (0, 0)
@@ -829,7 +820,6 @@ mod profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
 
     /// Exact process isolation keeps process-wide profiling out of other tests.
     fn isolated_profile_test(name: &str) -> bool {
@@ -878,17 +868,20 @@ mod tests {
         }
     }
 
-    fn profile_mapping() -> (File, std::sync::Arc<memmap2::Mmap>, usize) {
+    /// A read-only mapping of `len` zero bytes, whose pages are not resident until read.
+    fn mapping(len: usize) -> memmap2::Mmap {
+        memmap2::MmapMut::map_anon(len)
+            .unwrap()
+            .make_read_only()
+            .unwrap()
+    }
+
+    fn profile_mapping() -> (std::sync::Arc<memmap2::Mmap>, usize) {
         #[cfg(unix)]
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page = rustix::param::page_size();
         #[cfg(not(unix))]
         let page = 4096;
-        let f = tempfile::tempfile().unwrap();
-        f.set_len((2 * page) as u64).unwrap();
-        // SAFETY: this private file stays unchanged and alive while mapped.
-        let mapping = unsafe { memmap2::Mmap::map(&f).unwrap() };
-        (f, std::sync::Arc::new(mapping), page)
+        (std::sync::Arc::new(mapping(2 * page)), page)
     }
 
     fn has_mark(report: &IoReport, name: &str) -> bool {
@@ -918,7 +911,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
         // Leave the same inactive state a real preceding last drop leaves behind.
         drop(Profile::start());
-        let (_file, mapping, _) = profile_mapping();
+        let (mapping, _) = profile_mapping();
         let pause = Arc::new(Pause::default());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn({
@@ -976,7 +969,7 @@ mod tests {
             Contended,
             Ready(Box<(Profile, IoReport)>),
         }
-        let (_file, mapping, _) = profile_mapping();
+        let (mapping, _) = profile_mapping();
         let old = Profile::start();
         let pause = Arc::new(Pause::default());
         let (paused_tx, paused_rx) = mpsc::channel();
@@ -1041,7 +1034,7 @@ mod tests {
         if isolated_profile_test("overlapping_profiles_preserve_the_live_epoch") {
             return;
         }
-        let (_file, mapping, page) = profile_mapping();
+        let (mapping, page) = profile_mapping();
         let first = Profile::start();
         mark("first-live");
         touch(IoFile::VocabData, mapping.as_ptr(), 0, 1);
@@ -1077,19 +1070,10 @@ mod tests {
         if isolated_profile_test("profile_epoch_bounds_many_small_page_touches") {
             return;
         }
-        // Sparse immutable mappings reserve address space, not 256 MiB of resident data.
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        // Untouched anonymous mappings reserve address space, not 256 MiB of resident data.
+        let page = rustix::param::page_size();
         assert!(page > 0);
-        let mut files = Vec::new();
-        let mut maps = Vec::new();
-        for pages in [32768, 32769] {
-            let f = tempfile::tempfile().unwrap();
-            f.set_len((pages * page) as u64).unwrap();
-            // SAFETY: the owned file is never changed or truncated while mapped.
-            maps.push(unsafe { memmap2::MmapOptions::new().map(&f).unwrap() });
-            files.push(f);
-        }
+        let maps = [32768, 32769].map(|pages| mapping(pages * page));
         let profile = Profile::start();
         for (map, file) in maps.iter().zip([IoFile::Spo, IoFile::VocabData]) {
             for off in (0..map.len()).step_by(page) {
@@ -1111,18 +1095,12 @@ mod tests {
         );
         drop(profile);
         drop(maps);
-        drop(files);
     }
 
     #[cfg(unix)]
-    fn sparse_mapping(pages: usize, tail: usize) -> (File, memmap2::Mmap, usize) {
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let file = tempfile::tempfile().unwrap();
-        file.set_len((pages * page + tail) as u64).unwrap();
-        // SAFETY: the private file remains immutable and is held for the mapping lifetime.
-        let map = unsafe { memmap2::MmapOptions::new().map(&file).unwrap() };
-        (file, map, page)
+    fn sparse_mapping(pages: usize, tail: usize) -> (memmap2::Mmap, usize) {
+        let page = rustix::param::page_size();
+        (mapping(pages * page + tail), page)
     }
 
     #[cfg(unix)]
@@ -1139,8 +1117,8 @@ mod tests {
         if isolated_profile_test("profile_epoch_cap_deduplicates_overlaps_and_resets") {
             return;
         }
-        let (_a, a, page) = sparse_mapping(65536, 0);
-        let (_b, b, _) = sparse_mapping(2, 0);
+        let (a, page) = sparse_mapping(65536, 0);
+        let (b, _) = sparse_mapping(2, 0);
         let first = Profile::start();
         for off in (0..a.len() - page).step_by(page) {
             touch(IoFile::Spo, a.as_ptr(), off, 1);
@@ -1199,7 +1177,7 @@ mod tests {
         if isolated_profile_test("profile_epoch_marks_clipped_ranges_and_partial_pages") {
             return;
         }
-        let (_f, map, page) = sparse_mapping(65537, 17);
+        let (map, page) = sparse_mapping(65537, 17);
         let profile = Profile::start();
         touch(IoFile::VocabData, map.as_ptr(), 0, map.len());
         assert_eq!(sampled_pages(&profile), 65536);
@@ -1256,14 +1234,10 @@ mod tests {
         if isolated_profile_test("profile_counts_resident_pages") {
             return;
         }
-        use std::io::Write;
-        // SAFETY: sysconf has no pointer arguments or other preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let mut f = tempfile::tempfile().unwrap();
-        f.write_all(&vec![7u8; 64 * page]).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: the file is private to this test and not modified while mapped
-        let m = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        let page = rustix::param::page_size();
+        let mut m = memmap2::MmapMut::map_anon(64 * page).unwrap();
+        m.fill(7);
+        let m = m.make_read_only().unwrap();
         let p = Profile::start();
         touch(IoFile::VocabData, m.as_ptr(), 0, 8 * page);
         fault_in(&m[..8 * page]);
