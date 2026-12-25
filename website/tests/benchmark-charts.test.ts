@@ -826,7 +826,25 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const uiWallyRel = "benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt";
       const sp2bRel = "benchmarks/sp2bench/RESULTS.md";
       const spatialRel = "benchmarks/spatial/RESULTS.md";
-      for (const rel of [nlRel, uiTablesRel, uiWallyRel, sp2bRel, spatialRel]) copyDoc(rel);
+      const owlElRel = "benchmarks/el-classification/RESULTS.md";
+      const owlForgeDlRel = "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json";
+      const owlForgeElRel = "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json";
+      const owlHornKonRel = "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json";
+      const owlHornHerRel = "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json";
+      for (const rel of [
+        nlRel,
+        uiTablesRel,
+        uiWallyRel,
+        sp2bRel,
+        spatialRel,
+        owlElRel,
+        owlForgeDlRel,
+        owlForgeElRel,
+        owlHornKonRel,
+        owlHornHerRel,
+      ]) {
+        copyDoc(rel);
+      }
 
       const nlPath = path.join(tmpDocs, nlRel);
       const origNl = fs.readFileSync(nlPath, "utf8");
@@ -890,6 +908,21 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       fs.writeFileSync(uiWallyPath, origWally.replace(/head1\s+\d+(?:\.\d+)?\s+200/, "head1 0 200"));
       invalidateBenchmarkCharts();
       assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /non-positive/i);
+
+      const owlElPath = path.join(tmpDocs, owlElRel);
+      const origOwlEl = fs.readFileSync(owlElPath, "utf8");
+      fs.writeFileSync(owlElPath, origOwlEl.replace("| | | 8 | **77** |", "| | | 8 | 1e-3 |"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/owl-el", tmpDocs), /scientific notation/i);
+
+      fs.writeFileSync(owlElPath, origOwlEl.replace("2241.88 / 57.43 / 57.22", "0 / 57.43 / 57.22"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/owl-dl", tmpDocs), /non-positive/i);
+
+      fs.writeFileSync(owlElPath, origOwlEl.replace("| `ore_ont_16744` | **4,352** |", "| `ore_ont_16744` | 1e-3 |"));
+      invalidateBenchmarkCharts();
+      assert.throws(() => getBenchmarkCharts("benchmarks/owl-dl", tmpDocs), /scientific notation/i);
+      fs.writeFileSync(owlElPath, origOwlEl);
     } finally {
       invalidateBenchmarkCharts();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

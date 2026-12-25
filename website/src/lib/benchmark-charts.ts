@@ -346,13 +346,32 @@ export function parseRangeMidpoint(cell: string): number {
   return parseLeadingNumber(cell);
 }
 
+/** Parse the midpoint of a strictly positive plain-decimal latency range (e.g. "1.31 to 1.39 s"). */
+function parsePositiveLatencyRangeMidpoint(cell: string, context = "latency range"): number {
+  const parts = cell.trim().split(/\s+to\s+|\s*–\s*|\s+-\s+/i);
+  if (parts.length === 2) {
+    const lo = parsePositivePlainDecimal(parts[0]!, context);
+    const hi = parsePositivePlainDecimal(parts[1]!, context);
+    const mid = (lo + hi) / 2;
+    if (!Number.isFinite(mid) || mid <= 0) {
+      throw new Error(`benchmark-charts: invalid ${context} "${cell}"`);
+    }
+    return mid;
+  }
+  return parsePositivePlainDecimal(cell, context);
+}
+
 /** Parse a slash-separated triple like "2241.88 / 57.43 / 57.22". */
-function parseSlashTriple(cellValue: string): [number, number, number] {
+function parseSlashTriple(cellValue: string, context = "latency"): [number, number, number] {
   const parts = cellValue.split("/").map((p) => p.trim());
   if (parts.length !== 3) {
     throw new Error(`benchmark-charts: expected 3 slash-separated values in "${cellValue}"`);
   }
-  return [parseLeadingNumber(parts[0]!), parseLeadingNumber(parts[1]!), parseLeadingNumber(parts[2]!)];
+  return [
+    parsePositivePlainDecimal(parts[0]!, context),
+    parsePositivePlainDecimal(parts[1]!, context),
+    parsePositivePlainDecimal(parts[2]!, context),
+  ];
 }
 
 /** Format a number with commas and compact precision. */
@@ -778,10 +797,10 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     const r = requireRow(hornTable, (row) => (row[0] ?? "").includes(name), `Horn Konclude ${name}`);
     const hm = hermitRecord.results[name];
     return {
-      sp1: parseLeadingNumber(cell(r, sp1Col)),
-      kon1: parseLeadingNumber(cell(r, kon1Col)),
-      sp4: parseLeadingNumber(cell(r, sp4Col)),
-      kon4: parseLeadingNumber(cell(r, kon4Col)),
+      sp1: parsePositivePlainDecimal(cell(r, sp1Col), `Horn Konclude ${name} 1T`),
+      kon1: parsePositivePlainDecimal(cell(r, kon1Col), `Horn Konclude ${name} Konclude 1T`),
+      sp4: parsePositivePlainDecimal(cell(r, sp4Col), `Horn Konclude ${name} 4T`),
+      kon4: parsePositivePlainDecimal(cell(r, kon4Col), `Horn Konclude ${name} Konclude 4T`),
       ...(hm?.status === "ok" && typeof hm.median_classify_ms === "number"
         ? { hermit1: hm.median_classify_ms }
         : {}),
@@ -920,7 +939,10 @@ function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T
     const idx = elkTable.rows.findIndex((r) => pattern.test(r[0] ?? ""));
     const row = idx === -1 ? undefined : elkTable.rows[idx + 1];
     if (!row || row[2] !== "8") throw new Error(`benchmark-charts: missing 8T row for ${label}`);
-    return [parseLeadingNumber(cell(row, elkClsCol)), parseLeadingNumber(cell(row, elkPeerCol))];
+    return [
+      parsePositivePlainDecimal(cell(row, elkClsCol), `EL 8T ${label} Sparkles`),
+      parsePositivePlainDecimal(cell(row, elkPeerCol), `EL 8T ${label} ELK`),
+    ];
   };
 
   const refKonCol = colIndex(refGo, /^Konclude$/);
@@ -934,9 +956,9 @@ function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T
       throw new Error(`benchmark-charts: missing 1T/8T reference rows for ${ontology}`);
     }
     return [
-      parseLeadingNumber(cell(row8, refKonCol)),
-      parseLeadingNumber(cell(row1, refWhelkCol)),
-      parseLeadingNumber(cell(row1, refHermitCol)),
+      parsePositivePlainDecimal(cell(row8, refKonCol), `EL ref ${ontology} Konclude`),
+      parsePositivePlainDecimal(cell(row1, refWhelkCol), `EL ref ${ontology} Whelk`),
+      parsePositivePlainDecimal(cell(row1, refHermitCol), `EL ref ${ontology} HermiT`),
     ];
   };
 
@@ -948,9 +970,9 @@ function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T
 
   const [ore868SpMs, ore868ElkMs] = elkRow8T(/ore_ont_868/i, "ore_ont_868");
   const refOre868 = requireRow(refOre, (r) => /ore_ont_868/.test(r[0] ?? ""), "ref ore_ont_868");
-  const oreKon8Sec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^Konclude 8$/)));
-  const oreWhelkSec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^Whelk$/)));
-  const oreHermitSec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^HermiT$/)));
+  const oreKon8Sec = parsePositivePlainDecimal(cell(refOre868, colIndex(refOre, /^Konclude 8$/)), "EL ref ore_ont_868 Konclude");
+  const oreWhelkSec = parsePositivePlainDecimal(cell(refOre868, colIndex(refOre, /^Whelk$/)), "EL ref ore_ont_868 Whelk");
+  const oreHermitSec = parsePositivePlainDecimal(cell(refOre868, colIndex(refOre, /^HermiT$/)), "EL ref ore_ont_868 HermiT");
 
   return {
     goSpMs,
@@ -3638,7 +3660,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
     swrlTable.rows.map((r) => {
       const inp = cell(r, 0);
       const rules = cell(r, 1);
-      const midSec = parseRangeMidpoint(cell(r, swrlWallCol));
+      const midSec = parsePositiveLatencyRangeMidpoint(cell(r, swrlWallCol), `SWRL wall time ${inp}`);
       return {
         label: inp,
         detail: `${rules} · ${cell(r, swrlWallCol)}`,
@@ -4079,14 +4101,17 @@ function buildEntitySearchCharts(docsDir: string): BenchmarkChartSection {
     "lower",
   ).map((b, i) => ({ ...b, highlight: i === 0 }));
 
-  const maintMatch = /taking\s+(\d+(?:\.\d+)?)\s*ms median \((\d+(?:\.\d+)?)\s*ms max\) on ChEBI lite and\s+(\d+(?:\.\d+)?)\s*ms\s+median \((\d+(?:\.\d+)?)\s*ms max\) on GO/i.exec(rawMd);
+  const maintMatch =
+    /taking\s+([^\s()]+)\s*ms median \(([^\s()]+)\s*ms max\) on ChEBI lite and\s+([^\s()]+)\s*ms\s+median \(([^\s()]+)\s*ms max\) on GO/i.exec(
+      rawMd,
+    );
   if (!maintMatch) {
     throw new Error("benchmark-charts: missing maintenance latencies in entity-search/RESULTS.md");
   }
-  const maintChebiMed = Number(maintMatch[1]);
-  const maintChebiMax = Number(maintMatch[2]);
-  const maintGoMed = Number(maintMatch[3]);
-  const maintGoMax = Number(maintMatch[4]);
+  const maintChebiMed = parsePositivePlainDecimal(maintMatch[1]!, "entity-search ChEBI median");
+  const maintChebiMax = parsePositivePlainDecimal(maintMatch[2]!, "entity-search ChEBI max");
+  const maintGoMed = parsePositivePlainDecimal(maintMatch[3]!, "entity-search GO median");
+  const maintGoMax = parsePositivePlainDecimal(maintMatch[4]!, "entity-search GO max");
 
   return {
     eyebrow: "Ontology Entity Search",
@@ -4761,15 +4786,18 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const parseFtBuildRow = (pattern: RegExp, desc: string): BenchmarkBar[] => {
     const r = requireRow(idxBuilds, (row) => pattern.test(row[0] ?? ""), desc);
     const tCell = cell(r, 1);
-    const spM = /^(\d+(?:\.\d+)?)\s*s/.exec(tCell);
-    const fuM = /Fuseki\s+(\d+(?:\.\d+)?)/.exec(tCell);
-    const qlM = /QLever\s+(\d+(?:\.\d+)?)/.exec(tCell);
+    const spM = /^([^\s]+)\s*s/.exec(tCell.trim());
+    const fuM = /Fuseki\s+([^\s,)]+)/.exec(tCell);
+    const qlM = /QLever\s+([^\s,)]+)/.exec(tCell);
     if (!spM || !fuM || !qlM) throw new Error(`benchmark-charts: could not parse FT build cell "${tCell}"`);
+    const spSec = parsePositivePlainDecimal(spM[1]!, `${desc} Sparkles`);
+    const qlSec = parsePositivePlainDecimal(qlM[1]!, `${desc} QLever`);
+    const fuSec = parsePositivePlainDecimal(fuM[1]!, `${desc} Fuseki`);
     return sortBars(
       [
-        { label: "Sparkles", value: Number(spM[1]), display: fmtSec(Number(spM[1])), highlight: true },
-        { label: "QLever", value: Number(qlM[1]), display: fmtSec(Number(qlM[1])) },
-        { label: "Fuseki", value: Number(fuM[1]), display: fmtSec(Number(fuM[1])) },
+        { label: "Sparkles", value: spSec, display: fmtSec(spSec), highlight: true },
+        { label: "QLever", value: qlSec, display: fmtSec(qlSec) },
+        { label: "Fuseki", value: fuSec, display: fmtSec(fuSec) },
       ],
       "lower",
     );
@@ -7851,8 +7879,8 @@ function parseBeforeAfterPair(
   const match = pattern.exec(text);
   if (!match) throw new Error(`benchmark-charts: could not locate ${desc}`);
   return {
-    before: Number(match[1]!.replace(/,/g, "")),
-    after: Number(match[2]!.replace(/,/g, "")),
+    before: parsePositivePlainDecimal(match[1]!, `${desc} before`),
+    after: parsePositivePlainDecimal(match[2]!, `${desc} after`),
   };
 }
 
@@ -7879,7 +7907,7 @@ export function buildOwlReasoningImpactChart(
     "OWL2Bench query-time closure operators",
   );
   const q7Row = requireRow(q7Table, (r) => r[0] === "q7", "OWL2Bench q7");
-  const q7AfterSec = parseLeadingNumber(cell(q7Row, colIndex(q7Table, /^Operators$/i)));
+  const q7AfterSec = parsePositivePlainDecimal(cell(q7Row, colIndex(q7Table, /^Operators$/i)), "OWL2Bench q7");
   const rlPair = parseBeforeAfterPair(
     benchmarksMd,
     /OWL2Bench Q7\]\([^)]*\)\s+on Forge \((\d+(?:\.\d+)?)\s*s to (\d+(?:\.\d+)?)\s*s\)/i,
@@ -7925,7 +7953,7 @@ export function buildOwlReasoningImpactChart(
   if (!chebi8Row || chebi8Row[2] !== "8") {
     throw new Error("benchmark-charts: missing 8-thread ChEBI lite row in el-classification/RESULTS.md");
   }
-  const chebiAfterMs = parseLeadingNumber(cell(chebi8Row, colIndex(elkTable, /^Classifier$/)));
+  const chebiAfterMs = parsePositivePlainDecimal(cell(chebi8Row, colIndex(elkTable, /^Classifier$/)), "ChEBI 8T");
   const parallelElPair = parseBeforeAfterPair(
     benchmarksMd,
     /ChEBI lite\s+\(([\d,]+)\s+to\s+([\d,]+)\s*ms,\s*(?:8 threads|8T),\s*Forge\)/i,
@@ -7942,7 +7970,7 @@ export function buildOwlReasoningImpactChart(
     "Link products in runs",
   );
   const links4Row = requireRow(linksTable, (r) => r[0] === "4", "ORE 8737 4 threads");
-  const linksAfterSec = parseLeadingNumber(cell(links4Row, colIndex(linksTable, /saturation/i)));
+  const linksAfterSec = parsePositivePlainDecimal(cell(links4Row, colIndex(linksTable, /saturation/i)), "ORE 8737 saturation");
   const batchedLinksPair = parseBeforeAfterPair(
     benchmarksMd,
     /ORE 8737\]\([^)]*\)\s+saturation \((\d+(?:\.\d+)?) to (\d+(?:\.\d+)?)\s*s;/i,
