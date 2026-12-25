@@ -231,6 +231,12 @@ pub fn format_for_path(path: &Path) -> Option<(RdfFormat, Option<Codec>)> {
 pub trait QuadSink: Send {
     fn quad(&mut self, q: Quad) -> Result<()>;
     fn finish(self) -> Result<()>;
+
+    /// Called now and then while the parser works without handing on quads. An error stops
+    /// it, as one from [`quad`](Self::quad) does.
+    fn poll(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct SinkAdapter<S>(pub(crate) S);
@@ -244,6 +250,10 @@ impl<S: QuadSink> sparkles_io::io::QuadSink<Error> for SinkAdapter<S> {
     #[inline]
     fn finish(self) -> Result<()> {
         self.0.finish()
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        self.0.poll()
     }
 }
 

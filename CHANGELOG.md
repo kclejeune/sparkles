@@ -9,6 +9,8 @@
   and first error are those of one parse. Before, only documents of at most 8 MiB were cut.
 - The pieces are read in place instead of from copies, and they share the document's budget
   for expanding entities.
+- Added `QuadSink::poll`, which a parser calls while it works without handing on quads, so
+  that a load can be cancelled while the first error of a refused document is found.
 - Documents with `rdf:ID`, lenient loads, and compressed or streamed documents past the
   buffering cutoff are still parsed on one thread.
 

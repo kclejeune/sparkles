@@ -214,12 +214,11 @@ impl RdfXmlParser {
     /// Each fragment is a document of its own that starts with `head`, continues with some
     /// of the children of the root and ends with the root's end tag. The fragments share
     /// the entities that `head` declares and one entity expansion budget, so the limits
-    /// hold for the whole document however many fragments it is parsed in. A fragment is
-    /// refused only for what it and the fragments before it expand, so that a later one
-    /// cannot take the place of its own errors. The caller therefore asks
-    /// [`RdfXmlFragments::is_over_budget`] before it keeps a triple, and
-    /// [`RdfXmlFragments::check_budget`] for each fragment in order at the end. The check that
-    /// an `rdf:ID` is used once covers only one fragment at a time.
+    /// hold for the whole document however many fragments it is parsed in. A value is
+    /// counted before it is expanded, so a fragment can be refused for what a later one has
+    /// expanded. [`RdfXmlFragments::is_over_budget`] tells so, and
+    /// [`RdfXmlFragments::restart`] allows the caller to find the first error of the
+    /// document. The check that an `rdf:ID` is used once covers only one fragment at a time.
     pub fn for_fragments(
         self,
         head: &[u8],
@@ -238,13 +237,10 @@ impl RdfXmlParser {
         if !matches!(state.last(), Some(RdfXmlState::Rdf { .. })) {
             return Err(RdfXmlSyntaxError::msg("The root element is not rdf:RDF").into());
         }
-        // what the head expands counts for the first fragment, and so for all
-        let shared = Budget::new(fragments);
-        shared.add(0, expanded.total());
         Ok(RdfXmlFragments {
             parser: self,
             entities,
-            expanded: Arc::new(shared),
+            expanded: Arc::new(Budget::new(fragments, expanded.total())),
         })
     }
 
@@ -257,7 +253,7 @@ impl RdfXmlParser {
                 base_iri: self.base.clone(),
             }],
             entities: Arc::default(),
-            expanded: Arc::new(Budget::new(1)),
+            expanded: Arc::new(Budget::new(1, 0)),
             fragment: None,
             in_literal_depth: 0,
             known_rdf_id: HashSet::default(),
@@ -278,8 +274,8 @@ pub struct RdfXmlFragments {
 }
 
 impl RdfXmlFragments {
-    /// Parses the fragment at `index` in the document, once. The parsers can run at the
-    /// same time.
+    /// Parses the fragment at `index` in the document. The parsers of different fragments
+    /// can run at the same time.
     pub fn for_reader<R: Read>(&self, index: usize, reader: R) -> ReaderRdfXmlParser<R> {
         let mut reader = self.parser.clone().for_reader(reader);
         reader.parser.entities = Arc::clone(&self.entities);
@@ -288,16 +284,18 @@ impl RdfXmlFragments {
         reader
     }
 
-    /// Whether the fragments together have used up the entity expansion budget. The
-    /// document is then refused, and no more of its triples are to be kept.
+    /// Whether a fragment was refused because the fragments together would expand more than
+    /// the budget. The document is then refused, but a fragment before the refused one, or
+    /// the rest of the refused one, may still have an error that comes first.
     pub fn is_over_budget(&self) -> bool {
-        self.entities.is_over(&self.expanded)
+        self.expanded.is_over()
     }
 
-    /// The error of the budget if the fragments up to `index` have used it up. It comes
-    /// before an error that the parser of this fragment gave.
-    pub fn check_budget(&self, index: usize) -> Result<(), RdfXmlSyntaxError> {
-        self.entities.check(&self.expanded, index)
+    /// Takes back what the fragment at `index` and the ones after it have counted, once
+    /// their parsers are done. If the fragments before it are complete, parsing the rest
+    /// again one after the other gives the first error of the document.
+    pub fn restart(&self, index: usize) {
+        self.expanded.release_from(index);
     }
 }
 

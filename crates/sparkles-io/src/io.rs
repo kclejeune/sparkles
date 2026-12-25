@@ -1039,6 +1039,12 @@ fn buffer_stream<'a, E: FromIoError>(
 pub trait QuadSink<E = Error>: Send {
     fn quad(&mut self, q: Quad) -> std::result::Result<(), E>;
     fn finish(self) -> std::result::Result<(), E>;
+
+    /// Called now and then while the parser works without handing on quads. An error stops
+    /// it, as one from [`quad`](Self::quad) does.
+    fn poll(&mut self) -> std::result::Result<(), E> {
+        Ok(())
+    }
 }
 
 /// Parse a source, splitting line-based and Turtle documents into chunks parsed in
@@ -1384,8 +1390,10 @@ pub fn parse_triples_ref<E: FromIoError>(
                     Some((out, prefixes))
                 })
                 .collect();
-            // the parse of the whole document finds its first error
-            if pieces.is_over_budget() || parts.iter().any(Option::is_none) {
+            // the parse of the whole document finds its first error, with nothing kept of
+            // what the pieces expanded
+            if parts.iter().any(Option::is_none) {
+                drop(parts);
                 return whole(parser);
             }
             let mut prefixes = BTreeMap::new();
@@ -1917,32 +1925,38 @@ fn cut_rdfxml<'a>(
     rdfxml_split::Pieces::cut(parser, doc, n)
 }
 
-/// A reader of one piece of a document that fails once the piece is to stop, so that a
-/// long run without a triple stops too. The parser asks for at most a few KiB at a time.
-struct Stoppable<'a, R> {
+/// A reader of one piece of a document that asks `poll` before each read whether to go on,
+/// so that a long run without a triple can be stopped too. The parser asks for at most a
+/// few KiB at a time.
+struct Polled<R, P> {
     inner: R,
-    stopped: &'a (dyn Fn() -> bool + 'a),
+    poll: P,
 }
 
-impl<R: Read> Read for Stoppable<'_, R> {
+impl<R: Read, P: FnMut() -> std::io::Result<()>> Read for Polled<R, P> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if (self.stopped)() {
-            return Err(std::io::Error::other(Error::Cancelled));
-        }
+        (self.poll)()?;
         self.inner.read(buf)
     }
 }
 
+/// The error of the loader for an error in the RDF/XML document `src`.
+fn rdfxml_error<E: FromIoError>(src: &SourceRef<'_>, e: oxrdfxml::RdfXmlParseError) -> E {
+    match e {
+        oxrdfxml::RdfXmlParseError::Io(e) => E::from_io_error(e),
+        e => E::from(Error::RdfParse(format!("{}: {e}", src.name))),
+    }
+}
+
 /// Parse the pieces of an RDF/XML document in parallel, with one sink for each, and
-/// return the prefixes the document ends with. The pieces are never parsed again as one
-/// document, since a sink may already have handed on what it got.
+/// return the prefixes the document ends with. No quad is handed on twice, since a sink
+/// may already have handed on what it got.
 ///
 /// A syntax error stops the pieces after the one that has it, and the pieces before it go
-/// on, so the error reported is the first in the document. The same holds for a piece that
-/// uses up the entity budget together with the pieces before it. Once all pieces together
-/// have used it up, the document is refused whatever they still hold. They go on to find
-/// its first error, and hand on no more expanded values. A sink that fails, which is
-/// also how a load is cancelled or refused for its memory, stops every piece.
+/// on, so the error reported is the first in the document. A piece that the shared entity
+/// budget refuses, before it expands the value, stops the pieces after it too. Which error
+/// comes first is then found by [`first_rdfxml_error`]. A sink that fails, which is also
+/// how a load is cancelled or refused for its memory, stops every piece.
 ///
 /// `on_read` is given when no reader reported the document's bytes. Each piece then
 /// estimates its position in its own share of them.
@@ -1962,29 +1976,28 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         stop_from.store(0, Ordering::Relaxed);
         e
     };
-    // the prefixes a piece ends with, or `None` for a piece that was stopped
+    // the prefixes a piece ends with, or `None` for a piece that was stopped, or refused
+    // while the document was over the entity budget
     type Parsed = Option<BTreeMap<String, String>>;
     let parse = |i: usize| -> std::result::Result<Parsed, E> {
         let stopped = || stop_from.load(Ordering::Relaxed) <= i;
         if stopped() {
             return Ok(None);
         }
-        let reader = Stoppable {
+        let reader = Polled {
             inner: pieces.reader(i),
-            stopped: &stopped,
+            poll: || {
+                if stopped() {
+                    Err(std::io::Error::other(Error::Cancelled))
+                } else {
+                    Ok(())
+                }
+            },
         };
         let mut parser = pieces.parser(
             i,
             crate::nesting::Guarded::<_, Error>::rdf(reader, RdfFormat::RdfXml, src.name),
         );
-        // an error of the document in this piece
-        let refused = |e: oxrdfxml::RdfXmlParseError| {
-            stop_from.fetch_min(i + 1, Ordering::Relaxed);
-            match e {
-                oxrdfxml::RdfXmlParseError::Io(e) => E::from_io_error(e),
-                e => E::from(Error::RdfParse(format!("{}: {e}", src.name))),
-            }
-        };
         let mut sink = make_sink();
         let (run, share) = pieces.share(i);
         let mut meter = SliceMeter::new(on_read, run, share);
@@ -1994,19 +2007,20 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
             if stopped() {
                 return Ok(None);
             }
-            let t = t.map_err(refused)?;
-            if pieces.is_over_budget() {
-                pieces.check_budget(i).map_err(|e| refused(e.into()))?;
-                // A value that counts against the budget is longer than this. The sink still
-                // gets the short triples, since it is what cancels the load.
-                if t.to_string().len() > 256 {
-                    continue;
+            let t = match t {
+                Ok(t) => t,
+                Err(e) => {
+                    stop_from.fetch_min(i + 1, Ordering::Relaxed);
+                    if pieces.is_over_budget() {
+                        return Ok(None);
+                    }
+                    return Err(rdfxml_error(src, e));
                 }
-            }
+            };
             sink.quad(t.in_graph(graph.clone())).map_err(sink_failed)?;
             meter.quad();
         }
-        if stopped() || pieces.is_over_budget() {
+        if stopped() {
             return Ok(None);
         }
         meter.finish();
@@ -2022,19 +2036,60 @@ fn parse_rdfxml_pieces<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let sink_failed = stop_from.load(Ordering::Relaxed) == 0;
     let mut prefixes = BTreeMap::new();
     for (i, piece) in parsed.into_iter().enumerate() {
-        // the pieces before this one are complete, so this is where the parse of the whole
-        // document is refused, before any other error of this piece
-        if !sink_failed {
-            pieces
-                .check_budget(i)
-                .map_err(|e| E::from(Error::RdfParse(format!("{}: {e}", src.name))))?;
-        }
-        // a stopped piece comes with an error, which this returns
-        if let Some(last) = piece? {
-            prefixes = last;
+        match piece? {
+            Some(last) => prefixes = last,
+            // a later piece comes with the error of the sink, which this returns
+            None if sink_failed => {}
+            // a stopped piece comes after an error, so this one met the entity budget
+            None => return Err(first_rdfxml_error(src, pieces, i, make_sink())),
         }
     }
     Ok(prefixes)
+}
+
+/// The first error of an RDF/XML document that is over its entity budget, of which the
+/// pieces before the one at `from` are complete.
+///
+/// The budget may have gone to later pieces, so the rest is parsed again in order, with
+/// the budget that the complete pieces left. The sinks of the first parse are gone, and
+/// the triples of this one are dropped at once, so what they expand is not held twice.
+/// `sink` gets no quad, but it can stop the parse.
+fn first_rdfxml_error<E: FromIoError, S: QuadSink<E>>(
+    src: &SourceRef<'_>,
+    pieces: &rdfxml_split::Pieces<'_>,
+    from: usize,
+    mut sink: S,
+) -> E {
+    pieces.restart(from);
+    for i in from..pieces.len() {
+        let mut stopped = None;
+        let reader = Polled {
+            inner: pieces.reader(i),
+            poll: || {
+                sink.poll().map_err(|e| {
+                    stopped = Some(e);
+                    std::io::Error::other(Error::Cancelled)
+                })
+            },
+        };
+        let mut parser = pieces.parser(
+            i,
+            crate::nesting::Guarded::<_, Error>::rdf(reader, RdfFormat::RdfXml, src.name),
+        );
+        let refused = parser.find_map(std::result::Result::err);
+        drop(parser);
+        if let Some(e) = stopped {
+            return e;
+        }
+        if let Some(e) = refused {
+            return rdfxml_error(src, e);
+        }
+    }
+    // not reached, since the document that was refused is over the budget in order too
+    E::from(Error::RdfParse(format!(
+        "{}: the entities of the document expand past the budget",
+        src.name
+    )))
 }
 
 /// Parse all of `slice` as one document into `sink` and return its prefixes. The caller

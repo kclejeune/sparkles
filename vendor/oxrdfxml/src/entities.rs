@@ -24,7 +24,7 @@ use quick_xml::Error;
 use quick_xml::escape::{resolve_xml_entity, unescape_with};
 use std::collections::HashMap;
 use std::str;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The most entities a document may declare.
 pub const MAX_ENTITIES: usize = 1024;
@@ -46,18 +46,26 @@ struct Entity {
     depth: usize,
 }
 
-/// The bytes counted against the expansion budget of a document, for each of the fragments
-/// it is parsed in. Each fragment is counted by one parser.
+/// The bytes counted against the expansion budget of a document, which the parsers of its
+/// fragments share. They are reserved before a value is expanded, so all parsers together
+/// never expand more than the budget.
 pub struct Budget {
+    /// what the fragments, and the part of the document before them, have reserved
     total: AtomicUsize,
+    /// what each fragment has reserved
     spent: Box<[AtomicUsize]>,
+    /// whether a reservation was refused
+    over: AtomicBool,
 }
 
 impl Budget {
-    pub fn new(fragments: usize) -> Self {
+    /// A budget for this many fragments of a document that has reserved `used` bytes
+    /// before them.
+    pub fn new(fragments: usize, used: usize) -> Self {
         Self {
-            total: AtomicUsize::new(0),
-            spent: (0..fragments.max(1)).map(|_| AtomicUsize::new(0)).collect(),
+            total: AtomicUsize::new(used),
+            spent: (0..fragments).map(|_| AtomicUsize::new(0)).collect(),
+            over: AtomicBool::new(false),
         }
     }
 
@@ -65,14 +73,34 @@ impl Budget {
         self.total.load(Ordering::Relaxed)
     }
 
-    /// Adds to the count of `fragment`, which stops just past the budget so that no sum
-    /// overflows.
-    pub fn add(&self, fragment: usize, counted: usize) {
-        let spent = &self.spent[fragment];
-        let before = spent.load(Ordering::Relaxed);
-        let after = before.saturating_add(counted).min(MAX_ENTITY_EXPANSION + 1);
-        spent.store(after, Ordering::Relaxed);
-        self.total.fetch_add(after - before, Ordering::Relaxed);
+    /// Whether a fragment was refused, which means that the document is.
+    pub fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// Reserves `bytes` for `fragment` if the total stays within `limit`.
+    fn reserve(&self, fragment: usize, bytes: usize, limit: usize) -> bool {
+        let reserved = self
+            .total
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                total.checked_add(bytes).filter(|total| *total <= limit)
+            })
+            .is_ok();
+        if reserved {
+            self.spent[fragment].fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.over.store(true, Ordering::Relaxed);
+        }
+        reserved
+    }
+
+    /// Takes back what `fragment` and the ones after it have reserved.
+    pub fn release_from(&self, fragment: usize) {
+        for spent in &self.spent[fragment..] {
+            self.total
+                .fetch_sub(spent.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.over.store(false, Ordering::Relaxed);
     }
 }
 
@@ -148,27 +176,11 @@ impl Entities {
         if counted == 0 {
             return Ok(());
         }
-        budget.add(fragment, counted);
-        self.check(budget, fragment)
-    }
-
-    /// Refuses `fragment` once it and the fragments before it have used up the budget,
-    /// which is where a parse of the whole document is refused at the latest.
-    pub fn check(&self, budget: &Budget, fragment: usize) -> Result<(), RdfXmlSyntaxError> {
-        let spent: usize = budget.spent[..=fragment]
-            .iter()
-            .map(|s| s.load(Ordering::Relaxed))
-            .sum();
-        if self.declared + spent > MAX_ENTITY_EXPANSION {
-            return Err(exceeded());
+        if budget.reserve(fragment, counted, MAX_ENTITY_EXPANSION - self.declared) {
+            Ok(())
+        } else {
+            Err(exceeded())
         }
-        Ok(())
-    }
-
-    /// Whether all fragments together have used up the budget, so that the document is
-    /// refused, although an earlier fragment may still hold the first error.
-    pub fn is_over(&self, budget: &Budget) -> bool {
-        self.declared + budget.total() > MAX_ENTITY_EXPANSION
     }
 
     /// The most bytes that `raw` takes once its references are expanded, and the depth of

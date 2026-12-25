@@ -1243,6 +1243,12 @@ impl Builder {
                     Error::Cancelled
                 })
             }
+            fn poll(&mut self) -> Result<()> {
+                self.inner.poll().map_err(|e| {
+                    self.sink_err.lock().get_or_insert(e);
+                    Error::Cancelled
+                })
+            }
         }
         impl lines::LineSink for TrackedSink<'_, Encoder<'_>> {
             fn iris(&mut self, spo: [&str; 3], graph: Option<&str>) -> Result<()> {
@@ -3074,6 +3080,9 @@ impl QuadSink for Encoder<'_> {
     }
     fn finish(mut self) -> Result<()> {
         self.flush()
+    }
+    fn poll(&mut self) -> Result<()> {
+        self.b.interrupted()
     }
 }
 

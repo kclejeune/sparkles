@@ -73,15 +73,15 @@ impl<'a> Pieces<'a> {
         self.fragments.for_reader(i, reader)
     }
 
-    /// Whether the pieces together have used up the budget for expanding entities, so that
-    /// the document is refused.
+    /// Whether a piece was refused because the pieces together would expand more than the
+    /// entity budget.
     pub(super) fn is_over_budget(&self) -> bool {
         self.fragments.is_over_budget()
     }
 
-    /// The error of the budget if the pieces up to the `i`th have used it up.
-    pub(super) fn check_budget(&self, i: usize) -> Result<(), oxrdfxml::RdfXmlSyntaxError> {
-        self.fragments.check_budget(i)
+    /// Take back what the pieces from the `i`th on have counted, to parse them again.
+    pub(super) fn restart(&self, i: usize) {
+        self.fragments.restart(i);
     }
 }
 

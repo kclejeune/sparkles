@@ -205,14 +205,12 @@ fn expanding(n: usize) -> String {
 
 #[test]
 fn the_pieces_share_one_entity_budget() {
-    // the most children the whole document may have: each counts what passes 256 bytes
-    let most = (MAX_ENTITY_EXPANSION - MAX_ENTITY_BYTES) / (MAX_ENTITY_BYTES - 256);
     for threads in [1, 2, 8] {
-        let (quads, _, sinks) = parse(&source(&expanding(most)), threads).unwrap();
-        assert_eq!((quads.len(), sinks), (most, threads));
+        let (quads, _, sinks) = parse(&source(&expanding(MOST)), threads).unwrap();
+        assert_eq!((quads.len(), sinks), (MOST, threads));
         // one more is over, although each of the pieces is far below
         for _ in 0..5 {
-            let e = parse(&source(&expanding(most + 1)), threads).unwrap_err();
+            let e = parse(&source(&expanding(MOST + 1)), threads).unwrap_err();
             assert!(
                 e.to_string().contains("entities of the document expand"),
                 "{e}"
@@ -221,19 +219,79 @@ fn the_pieces_share_one_entity_budget() {
     }
 }
 
-/// The second piece uses up most of the budget while the first one waits. The error is
-/// still the first of the document, a syntax error or the budget, and the sinks get no
-/// more expanded values than the budget allows.
+/// The most children of [`expanding`] that are within the budget: each counts what passes
+/// 256 bytes.
+const MOST: usize = (MAX_ENTITY_EXPANSION - MAX_ENTITY_BYTES) / (MAX_ENTITY_BYTES - 256);
+
+#[test]
+fn a_piece_is_refused_before_it_expands_past_the_shared_budget() {
+    // either half is within the budget, and the two are over it
+    let n = 2 * MOST - 4;
+    let doc = expanding(n);
+    let src = source(&doc);
+    let pieces = cut_rdfxml(&src.as_source_ref(), doc.as_bytes(), 2).unwrap();
+    assert_eq!(pieces.len(), 2);
+    // the values a piece expands, and whether it is refused
+    let expand = |i: usize| {
+        let mut values = 0;
+        for t in pieces.parser(i, pieces.reader(i)) {
+            match t {
+                Ok(_) => values += 1,
+                Err(e) => {
+                    assert!(e.to_string().contains("entities of the document expand"));
+                    return (values, true);
+                }
+            }
+        }
+        (values, false)
+    };
+    let (second, refused) = expand(1);
+    assert!(!refused && !pieces.is_over_budget());
+    // the first piece gets only what the second one left
+    assert_eq!(expand(0), (MOST - second, true));
+    assert!(pieces.is_over_budget());
+    // in document order the second piece is refused instead
+    pieces.restart(0);
+    assert!(!pieces.is_over_budget());
+    let first = n - second;
+    assert_eq!(expand(0), (first, false));
+    assert_eq!(expand(1), (MOST - first, true));
+    // which can be told again from the second piece alone
+    pieces.restart(1);
+    assert_eq!(expand(1), (MOST - first, true));
+}
+
+/// The first piece waits at its first quad until the second one is done, and so has used
+/// up most of the budget. The error is still the first of the document, a syntax error or
+/// the budget, and the sinks get no more expanded values than the budget allows.
 #[test]
 fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
-    struct Late<'a>(&'a AtomicUsize);
-    impl QuadSink for Late<'_> {
+    use std::sync::mpsc;
+
+    struct Ordered<'a> {
+        handed: &'a AtomicUsize,
+        /// gets the number of quads of the second piece once its sink is dropped
+        done: mpsc::Sender<usize>,
+        wait: &'a Mutex<mpsc::Receiver<usize>>,
+        /// what the first piece received
+        before: &'a AtomicUsize,
+        first: bool,
+        quads: usize,
+    }
+    impl QuadSink for Ordered<'_> {
         fn quad(&mut self, q: Quad) -> Result<()> {
             if q.subject.to_string() == "<urn:s0>" {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                self.first = true;
+                let quads = self
+                    .wait
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the second piece runs beside the first");
+                self.before.store(quads, Ordering::Relaxed);
             }
+            self.quads += 1;
             if let oxrdf::Term::Literal(l) = &q.object {
-                self.0.fetch_add(l.value().len(), Ordering::Relaxed);
+                self.handed.fetch_add(l.value().len(), Ordering::Relaxed);
             }
             Ok(())
         }
@@ -242,10 +300,15 @@ fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
             Ok(())
         }
     }
-    let most = (MAX_ENTITY_EXPANSION - MAX_ENTITY_BYTES) / (MAX_ENTITY_BYTES - 256);
-    // either half is within the budget, and the two are over it
-    let n = 2 * most - 4;
-    let doc = expanding(n);
+    impl Drop for Ordered<'_> {
+        fn drop(&mut self) {
+            if !self.first && self.quads > 0 {
+                let _ = self.done.send(self.quads);
+            }
+        }
+    }
+
+    let doc = expanding(2 * MOST - 4);
     let broken = |i: usize| {
         let child = format!("<rdf:Description rdf:about=\"urn:s{i}\">");
         assert!(doc.contains(&child));
@@ -255,26 +318,60 @@ fn the_budget_of_later_pieces_does_not_hide_an_earlier_error() {
         .num_threads(2)
         .build()
         .unwrap();
-    for (doc, message) in [
+    for (doc, message, second) in [
         // in the first piece, before the document is over the budget
-        (broken(most / 2), "nope"),
-        // in the second piece, before and after
-        (broken(most - 1), "nope"),
-        (broken(most + 4), "entities of the document expand"),
-        (doc.clone(), "entities of the document expand"),
+        (broken(MOST / 2), "nope", MOST - 4),
+        // in the second piece, just before and after
+        (broken(MOST), "nope", 1),
+        (broken(MOST + 4), "entities of the document expand", 4),
+        (doc.clone(), "entities of the document expand", MOST - 4),
     ] {
         let want = parse(&whole(&doc), 1).unwrap_err().to_string();
         assert!(want.contains(message), "{want}");
-        let handed = AtomicUsize::new(0);
+        let (handed, before) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (done, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
         let src = source(&doc);
         let got = pool
-            .install(|| parse_source(&src, 2, || Late(&handed)))
+            .install(|| {
+                parse_source(&src, 2, || Ordered {
+                    handed: &handed,
+                    done: done.clone(),
+                    wait: &wait,
+                    before: &before,
+                    first: false,
+                    quads: 0,
+                })
+            })
             .unwrap_err();
         assert_eq!(got.to_string(), want);
+        // the second piece had handed on what it could before the first one went on
+        let before = before.into_inner();
+        assert!(before >= second, "{before} quads, not {second}");
         assert!(handed.into_inner() <= MAX_ENTITY_EXPANSION);
         let got = pool.install(|| parse_triples(&src, 2)).unwrap_err();
         assert_eq!(got.to_string(), want);
     }
+}
+
+#[test]
+fn a_sink_can_stop_the_search_for_the_first_error() {
+    struct Stop;
+    impl QuadSink for Stop {
+        fn quad(&mut self, _: Quad) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Result<()> {
+            Err(Error::RdfParse("the sink stopped".into()))
+        }
+    }
+    let e = parse_source(&source(&expanding(MOST + 1)), 4, || Stop).unwrap_err();
+    assert!(e.to_string().contains("the sink stopped"), "{e}");
 }
 
 #[test]
