@@ -18,6 +18,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod v2;
+
 /// Persistent state file inside a dataset root. Excluded from backups and clones.
 pub const REPLICATION_FILE: &str = "replication.json";
 
@@ -926,19 +928,30 @@ pub fn compute_envelope_hash(
     h.finalize().into()
 }
 
+/// Where a commit's canonical metadata goes: a hash of format 1, or the payload of format 2.
+trait MetaSink {
+    fn put(&mut self, bytes: &[u8]);
+}
+
+impl MetaSink for Sha256 {
+    fn put(&mut self, bytes: &[u8]) {
+        Digest::update(self, bytes);
+    }
+}
+
 fn hash_commit_meta(
-    h: &mut Sha256,
+    h: &mut impl MetaSink,
     c: &CommitInfo,
     next_bnode: u64,
     message: Option<&str>,
     digest: Option<[u8; 32]>,
 ) {
-    h.update(c.seq.to_le_bytes());
-    h.update(c.timestamp_ms.to_le_bytes());
-    h.update([c.kind.code()]);
-    h.update(c.inserted.to_le_bytes());
-    h.update(c.deleted.to_le_bytes());
-    h.update(c.quads.to_le_bytes());
+    h.put(&c.seq.to_le_bytes());
+    h.put(&c.timestamp_ms.to_le_bytes());
+    h.put(&[c.kind.code()]);
+    h.put(&c.inserted.to_le_bytes());
+    h.put(&c.deleted.to_le_bytes());
+    h.put(&c.quads.to_le_bytes());
     let mut flags = 0u8;
     if c.exact {
         flags |= 1;
@@ -949,22 +962,22 @@ fn hash_commit_meta(
     if c.unvalidated {
         flags |= 4;
     }
-    h.update([flags]);
-    h.update(next_bnode.to_le_bytes());
+    h.put(&[flags]);
+    h.put(&next_bnode.to_le_bytes());
     match message {
         Some(m) => {
-            h.update([1u8]);
-            h.update((m.len() as u64).to_le_bytes());
-            h.update(m.as_bytes());
+            h.put(&[1u8]);
+            h.put(&(m.len() as u64).to_le_bytes());
+            h.put(m.as_bytes());
         }
-        None => h.update([0u8]),
+        None => h.put(&[0u8]),
     }
     match digest {
         Some(d) => {
-            h.update([1u8]);
-            h.update(d);
+            h.put(&[1u8]);
+            h.put(&d);
         }
-        None => h.update([0u8]),
+        None => h.put(&[0u8]),
     }
 }
 
