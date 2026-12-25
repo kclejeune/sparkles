@@ -145,9 +145,12 @@ fn partition_key(
 /// The bytes a table of `rows` rows of `width` columns and a hash index over it may
 /// take while they are built: the columns, the index's grouped rows and slots, its
 /// key table with the old buckets of a growth, and (for composite keys) the temporary
-/// 8-byte build key buffer per row.
-fn chunk_row_bytes(width: usize, composite: bool) -> u64 {
-    width as u64 * 8 + 12 + 51 + if composite { 8 } else { 0 }
+/// 8-byte build key buffer per row. A join that only filters its probe rows by one key
+/// holds a set of the keys (`members`) in place of the index.
+fn chunk_row_bytes(width: usize, composite: bool, members: bool) -> u64 {
+    // A set of keys takes at most 21 bytes per key, and 8 for each scattered key.
+    let index = if members { 21 + 8 } else { 12 + 51 };
+    width as u64 * 8 + index + if composite { 8 } else { 0 }
 }
 
 /// Rows buffered for one spill file until they fill a frame.
@@ -743,7 +746,7 @@ impl JoinSpill {
         // The estimated build bytes over the memory for one partition's table, as a
         // power of two between the bounds, fewer when their buffers would not fit.
         let composite = key.is_composite();
-        let row = chunk_row_bytes(width, composite);
+        let row = chunk_row_bytes(width, composite, binary.filters_by_key);
         let estimate = (binary.build_est.max(0.0) as u64)
             .max(rows + pending.as_ref().map_or(0, |p| p.table.len as u64))
             .saturating_mul(row);
@@ -774,7 +777,10 @@ impl JoinSpill {
             budget,
             frame_rows,
             unbound: Buffer::new(ctx, &binary.build_vars, 0)?,
-            unbound_rows: ((budget / 2) / chunk_row_bytes(width, composite) / 4).max(1),
+            unbound_rows: ((budget / 2)
+                / chunk_row_bytes(width, composite, binary.filters_by_key)
+                / 4)
+            .max(1),
             unbound_writer: None,
             unbound_run: None,
             builds: Vec::new(),
@@ -985,9 +991,10 @@ impl JoinSpill {
 
     /// The rows one chunk of build rows may hold: half of the join's budget, or a quarter
     /// of the room left with no chunk held when that is more.
-    fn chunk_rows(&self, ctx: &Ctx, width: usize) -> u64 {
+    fn chunk_rows(&self, ctx: &Ctx, width: usize, members: bool) -> u64 {
         let bytes = (self.budget / 2).max(ctx.memory_room() / 4);
-        (bytes / chunk_row_bytes(width, self.key.is_composite())).max(MIN_FRAME_ROWS as u64)
+        let row = chunk_row_bytes(width, self.key.is_composite(), members);
+        (bytes / row).max(MIN_FRAME_ROWS as u64)
     }
 
     /// Partition a job's build and probe files again with the next seed.
@@ -1077,7 +1084,7 @@ impl JoinSpill {
         binary.clear_index();
         binary.build = None;
         let width = binary.build_vars.len();
-        let limit = self.chunk_rows(ctx, width);
+        let limit = self.chunk_rows(ctx, width, binary.filters_by_key);
         let pass = self.pass.as_mut().expect("a running pass");
         let first = !pass.chunks.started;
         pass.chunks.started = true;
@@ -1160,7 +1167,7 @@ impl JoinSpill {
             let width = binary.build_vars.len();
             binary.clear_index();
             binary.build = None;
-            let chunk = self.chunk_rows(ctx, width);
+            let chunk = self.chunk_rows(ctx, width, binary.filters_by_key);
             // The rows of the partition and the unbound rows in memory: only these may
             // shrink by partitioning again.
             let partitioned = job.build_rows() + self.unbound.table.len as u64;
@@ -2777,7 +2784,8 @@ mod tests {
                             assert_eq!(plan.operator.actual_rows, result.len() as i64, "{case}");
                             assert!(
                                 matches!(&op.state, State::Binary(b)
-                                    if b.index.is_none() && b.build.is_none()
+                                    if b.index.is_none() && b.members.is_none()
+                                        && b.build.is_none()
                                         && b.probe.is_none() && b.spill.is_none()),
                                 "{case}: exhausted join retains its working state",
                             );
@@ -2799,7 +2807,9 @@ mod tests {
                 }
             }
         }
-        assert!(spilled * 10 > cases * 9, "{spilled} of {cases} spilled");
+        // The key set of a filtering join on one variable is smaller than an index, so
+        // some of those cases fit the budget.
+        assert!(spilled * 5 > cases * 4, "{spilled} of {cases} spilled");
         assert_eq!(spill.reserved_bytes(), 0);
     }
 }

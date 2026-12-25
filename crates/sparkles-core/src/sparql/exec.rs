@@ -6,7 +6,7 @@ use super::exists::Warmup;
 use super::expr::{Expr, Row, Val, ebv, eval};
 use super::exprcache::Report as ExprReport;
 use super::join::hash::{
-    self, EqualityIndex, HashIndex, Join, Mode, NO_ROW, PROBE_PIECE, Probe, gather,
+    self, EqualityIndex, HashIndex, Join, KeyMembers, Mode, NO_ROW, PROBE_PIECE, Probe, gather,
 };
 use super::join::merge;
 use super::plan::{
@@ -6012,6 +6012,8 @@ fn hash_filter(ctx: &Ctx, join: &Join) -> Result<Vec<bool>> {
 /// on demand and checks the shared columns of each candidate for collisions.
 struct EagerIndex<'a> {
     index: Option<HashIndex>,
+    /// The build keys alone, for a join that only filters its probe rows.
+    members: Option<KeyMembers>,
     probe_key_cols: Option<Vec<usize>>,
     _columns: Option<Charge<'a>>,
 }
@@ -6031,6 +6033,7 @@ impl EagerIndex<'_> {
             build,
             shared,
             index: self.index.as_ref(),
+            members: self.members.as_ref(),
             probe_key_cols: self.probe_key_cols.as_deref(),
             equality: None,
             minus_skip: None,
@@ -6057,6 +6060,7 @@ fn hash_index<'a>(
         // nothing to find: every probe row visits the no rows there are
         return Ok(EagerIndex {
             index: None,
+            members: None,
             probe_key_cols: None,
             _columns: None,
         });
@@ -6098,9 +6102,33 @@ fn hash_index<'a>(
     }
     Ok(EagerIndex {
         index,
+        members: None,
         probe_key_cols,
         _columns: columns,
     })
+}
+
+/// The build side of a semi, anti or MINUS join, whose probe asks only whether a build
+/// row matches: the set of the build keys when one shared variable decides that, and
+/// the table of [`hash_index`] otherwise.
+fn filter_index<'a>(
+    ctx: &'a Ctx,
+    mode: Mode,
+    probe: &Table,
+    build: &Table,
+    shared: &[(usize, usize)],
+    minus_skip: Option<usize>,
+) -> Result<EagerIndex<'a>> {
+    if ctx.opt.keyset_filter && !build.is_empty() && KeyMembers::decides(mode, shared, minus_skip) {
+        let (p, b) = shared[0];
+        return Ok(EagerIndex {
+            index: None,
+            members: Some(KeyMembers::new(ctx, &build.cols[b], p)?),
+            probe_key_cols: None,
+            _columns: None,
+        });
+    }
+    hash_index(ctx, probe, build, shared, &mut None)
 }
 
 /// The common, bound sort prefix in physical order, independent of
@@ -7400,6 +7428,7 @@ fn keyed_join(
         build: r,
         shared: &[],
         index: None,
+        members: None,
         probe_key_cols: None,
         equality: Some((lc, &index)),
         minus_skip: None,
@@ -7926,13 +7955,16 @@ fn half_join(
         };
         return kept_rows(ctx, l, &keep);
     }
-    let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
-    let join = index.join(
-        if anti { Mode::Anti } else { Mode::Semi },
-        l,
-        r,
-        &lay.shared,
-    );
+    let mode = if anti { Mode::Anti } else { Mode::Semi };
+    let index = filter_index(ctx, mode, l, r, &lay.shared, None)?;
+    if index.members.is_some() {
+        *note = Some(format!(
+            "[{}-join on ?{} by compact key set]",
+            if anti { "anti" } else { "semi" },
+            ctx.var_name(l.vars[lay.shared[0].0])
+        ));
+    }
+    let join = index.join(mode, l, r, &lay.shared);
     let keep = hash_filter(ctx, &join)?;
     drop(index);
     kept_rows(ctx, l, &keep)
@@ -7988,13 +8020,9 @@ fn count_half_join(
         ));
         return keyset_half_count(ctx, &l.cols[lc], &r.cols[rc], anti);
     }
-    let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
-    let join = index.join(
-        if anti { Mode::Anti } else { Mode::Semi },
-        l,
-        r,
-        &lay.shared,
-    );
+    let mode = if anti { Mode::Anti } else { Mode::Semi };
+    let index = filter_index(ctx, mode, l, r, &lay.shared, None)?;
+    let join = index.join(mode, l, r, &lay.shared);
     let keep = hash_filter(ctx, &join)?;
     drop(index);
     Ok(keep.iter().filter(|&&k| k).count() as u64)
@@ -8111,13 +8139,18 @@ fn minus(
             merge_anti_join(ctx, &l.cols[lc], &r.cols[rc])?
         }
         _ => {
-            let index = hash_index(ctx, l, r, &lay.shared, &mut None)?;
+            let index = filter_index(ctx, Mode::Minus, l, r, &lay.shared, minus_skip)?;
             let mut join = index.join(Mode::Minus, l, r, &lay.shared);
             join.minus_skip = minus_skip;
             if let Some((lc, _)) = anti {
                 *note = Some(format!(
-                    "[anti-join on ?{} by hash]",
-                    ctx.var_name(l.vars[lc])
+                    "[anti-join on ?{} by {}]",
+                    ctx.var_name(l.vars[lc]),
+                    if index.members.is_some() {
+                        "compact key set"
+                    } else {
+                        "hash"
+                    }
                 ));
             }
             hash_filter(ctx, &join)?

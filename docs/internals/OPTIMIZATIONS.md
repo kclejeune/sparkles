@@ -12,7 +12,7 @@ Toggleable switches live in [`Optimizations`](../../crates/sparkles-core/src/spa
 |---|---|
 | Cardinality & planning | `sampled_filters`, `characteristic_sets`, `set_remainders`, `node_sets`, `key_backoff`, `domain_estimates`, `probed_keys` |
 | Filters & scans | `count_filter_runs`, `filter_scan_runs`, `expr_cache`, `range_pushdown`, `point_patterns` |
-| Joins & stars | `anti_join`, `keyset_half_count`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
+| Joins & stars | `anti_join`, `keyset_half_count`, `keyset_filter`, `merge_left_join`, `merge_pair_conditions`, `probed_optional`, `keyed_join`, `keyed_left_join`, `batched_join`, `gallop_index_join`, `star_fusion`, `fused_star_costs` |
 | Aggregation & top-k | `metadata_counts`, `topk_heap`, `topk_first_key`, `bound_order_keys` |
 | Streaming | `predicate_patterns`, `charset_answers`, `grow_input` |
 
@@ -84,6 +84,7 @@ Sparkles extends the core pipeline with specialized scan, filter, cardinality, a
 - **Decorrelated EXISTS:** Eligible `FILTER [NOT] EXISTS { P }` evaluates `P` once into a distinct outer-key set probed by outer rows when cheaper and within budget (`EXPLAIN`: `[EXISTS decorrelated on ?y: …]`). Unbound keys probe subsets; inner-only FILTER variables fall back to substitution.
 - **Anti-join MINUS (`anti_join`):** Single shared always-bound variable removes left rows by merge or ID hash set (`EXPLAIN`: `[anti-join on ?p by merge]`).
 - **Key-set half-join counts (`keyset_half_count`):** `COUNT(*)` over unsorted single-variable semi/anti-joins probes a right-side key set without materializing rows (`EXPLAIN`: `[count semi-join on ?a by key set]`; cursor `countedByKey` in 1,024-key chunks). Oversized spillable sets hand 4,096-key chunks to partitioned joins; multi-key half-joins filter probe batches via join index. At 10.5M triples, `exists-join` drops from 128M (eager) / 122M (cursor) to ~82M instructions.
+- **Compact key sets for filtering joins (`keyset_filter`):** Single-variable semi, anti and `MINUS` joins that hash build the set of the right keys without the rows of each key, in both executors (`EXPLAIN`: `[anti-join on ?p by compact key set]`). Joins on several shared variables keep the hash index.
 - **Merge left joins (`merge_left_join`):** Sorted single-key `OPTIONAL` runs a branch-free zipper merge preserving left sort order (`EXPLAIN`: `[merge on ?p]`). At 10.5M triples, `optional-count` drops 15 ms → 6 ms warm.
 - **Pair conditions in streamed merge OPTIONAL (`merge_pair_conditions`):** Evaluates conditions on pair chunks before copying output rows; falls back to copy-and-compact for cross-batch/oversized/spooled runs, tight budgets, or observable/volatile functions (`RAND`, `UUID`, `STRUUID`, `BNODE`, `afn:system-timezone`, `afn:nowtz`, `EXISTS` with `SERVICE`/volatile/non-cast IRIs).
 - **Probed OPTIONAL (`probed_optional`):** Eager `OPTIONAL` with a sorted right triple pattern probes only distinct left keys when cheaper (`EXPLAIN`: `[probed for the left side's keys: N keys, … rows read]`). At 10M triples, BSBM Explore `q7`/`q8` drop from 5.2 / 5.8 ms to 3.8 ms. Streamed OPTIONALs read the full right side.

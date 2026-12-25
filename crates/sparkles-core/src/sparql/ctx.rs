@@ -931,6 +931,9 @@ pub struct Optimizations {
     /// against a set of the right input's keys, without a hash index of row lists or a
     /// verdict per row, and a cursor counts its streamed left batches the same way
     pub keyset_half_count: bool,
+    /// semi, anti and MINUS joins on one shared variable build the set of the right
+    /// input's keys in place of a hash index with the rows of each key
+    pub keyset_filter: bool,
     /// lower joins under `DISTINCT` whose right child contributes no live variables to a
     /// semi-join so right-side duplicates never multiply left rows
     pub distinct_semi_join: bool,
@@ -988,6 +991,7 @@ impl Optimizations {
         "bound_service",
         "half_join_lower",
         "keyset_half_count",
+        "keyset_filter",
         "distinct_semi_join",
         "sorted_union_distinct",
         "factorized_agg",
@@ -1049,6 +1053,7 @@ impl Optimizations {
         bound_service: true,
         half_join_lower: true,
         keyset_half_count: true,
+        keyset_filter: true,
         distinct_semi_join: true,
         sorted_union_distinct: true,
         factorized_agg: true,
@@ -1110,6 +1115,7 @@ impl Optimizations {
         bound_service: false,
         half_join_lower: false,
         keyset_half_count: false,
+        keyset_filter: false,
         distinct_semi_join: false,
         sorted_union_distinct: false,
         factorized_agg: false,
@@ -1161,6 +1167,7 @@ impl Optimizations {
             "bound_service" => &mut self.bound_service,
             "half_join_lower" => &mut self.half_join_lower,
             "keyset_half_count" => &mut self.keyset_half_count,
+            "keyset_filter" => &mut self.keyset_filter,
             "distinct_semi_join" => &mut self.distinct_semi_join,
             "sorted_union_distinct" => &mut self.sorted_union_distinct,
             "factorized_agg" => &mut self.factorized_agg,

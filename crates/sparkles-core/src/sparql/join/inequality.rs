@@ -891,6 +891,7 @@ pub(crate) fn run_eager(
         build: r,
         shared: &[],
         index: None,
+        members: None,
         probe_key_cols: None,
         equality: None,
         minus_skip: None,

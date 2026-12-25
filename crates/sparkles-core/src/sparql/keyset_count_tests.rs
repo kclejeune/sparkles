@@ -368,3 +368,72 @@ fn counts_keep_to_the_cursor_caps() {
         }
     }
 }
+
+/// Semi, anti and MINUS joins that return rows filter by the set of the right keys in
+/// both executors, and give the rows of the hash index and of the reference evaluator,
+/// with keys either side leaves unbound, keys of every kind of term, and a delta.
+#[test]
+fn filtering_joins_return_the_rows_of_the_hash_index() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = campus(1500);
+    for (i, term) in [
+        "1",
+        "\"01\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "1.0",
+        "\"a\"@en",
+        "\"a\"@en--ltr",
+        "\"a\"",
+        "true",
+        "<<( ex:a ex:b \"c\" )>>",
+        "<<( ex:a ex:b <<( ex:a ex:b 1 )>> )>>",
+        "_:shared",
+    ]
+    .iter()
+    .enumerate()
+    {
+        data.push_str(&format!("ex:l{i} ex:left {term} .\n"));
+        if i % 2 == 0 {
+            data.push_str(&format!("ex:r{i} ex:right {term} , {term} .\n"));
+        }
+    }
+    load(&s, &data, RdfFormat::Turtle);
+    let without = || Optimizations::ALL.disable("keyset_filter").unwrap();
+    let queries = [
+        "SELECT ?s ?a WHERE { ?s a ex:Student ; ex:advisor ?a MINUS { ?a ex:worksFor ?o . ?o ex:city \"Kyoto\" } }",
+        "SELECT ?s ?a WHERE { ?s a ex:Student ; ex:advisor ?a FILTER EXISTS { ?a ex:worksFor ?o . ?o ex:city \"Kyoto\" } }",
+        "SELECT ?s ?a WHERE { ?s a ex:Student ; ex:advisor ?a FILTER NOT EXISTS { ?a ex:worksFor ?o . ?o ex:city \"Kyoto\" } }",
+        // the left side leaves the key unbound, and then the right side does
+        "SELECT ?s ?a WHERE { ?s a ex:Student OPTIONAL { ?s ex:advisor ?a } MINUS { ?a ex:worksFor ?o } }",
+        "SELECT ?s ?a WHERE { ?s ex:advisor ?a MINUS { VALUES ?a { ex:a1 UNDEF ex:a4 ex:a1 } } }",
+        // every kind of term as the key, compared as terms and not as values
+        "SELECT ?s ?t WHERE { ?s ex:left ?t MINUS { ?r ex:right ?t } }",
+        "SELECT ?s ?t WHERE { ?s ex:left ?t FILTER EXISTS { ?r ex:right ?t } }",
+        // two shared variables keep the index
+        "SELECT ?s ?a WHERE { ?s ex:advisor ?a MINUS { ?s a ex:Student ; ex:advisor ?a . ?a ex:worksFor ex:o3 } }",
+    ];
+    let check = |snap: &Arc<Snapshot>| {
+        let mut used = false;
+        for q in queries {
+            let fast = eager(snap, q, &opts(Optimizations::ALL));
+            let old = eager(snap, q, &opts(without()));
+            let slow = eager(snap, q, &opts(Optimizations::NONE));
+            assert_eq!(solutions(&fast), solutions(&old), "{q}");
+            assert_eq!(solutions(&fast), solutions(&slow), "{q}");
+            assert!(!has_desc(old.plan(), "by compact key set"), "{q}");
+            used |= has_desc(fast.plan(), "by compact key set");
+            super::opt_tests::same_as_reference_on(snap, &format!("{PREFIXES}{q}"), &fast);
+            let (sfast, _) = streamed(snap, q, &opts(Optimizations::ALL));
+            let (sold, _) = streamed(snap, q, &opts(without()));
+            assert_eq!(sfast, sold, "{q}");
+            assert_eq!(sfast.len(), solutions(&fast).len(), "{q}");
+        }
+        assert!(used, "no join filtered by its key set");
+    };
+    check(&s.snapshot());
+    update(
+        &s,
+        "INSERT DATA { ex:a0 ex:worksFor ex:o0 . ex:lnew ex:left \"new\" . ex:rnew ex:right \"new\" } ; \
+         DELETE WHERE { ex:a7 ex:worksFor ?o }",
+    );
+    check(&s.snapshot());
+}

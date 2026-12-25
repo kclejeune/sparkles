@@ -245,6 +245,13 @@
   backup repository whose background refresh keeps failing, for each dataset that sets
   `refresh.notifyAfterFailures` in the new `backup` settings kind.
 
+### Query execution
+
+- `MINUS`, `FILTER [NOT] EXISTS` and semi or anti joins on one shared variable hold only
+  the set of the right side's keys when they hash, and no longer the rows of each key.
+  They need less memory and spill later under a budget. The `keyset_filter` switch turns
+  this off.
+
 ### Performance recovery
 
 - **Persistent map (`1246`).** `PMap` keeps each node in one allocation, finds and inserts an

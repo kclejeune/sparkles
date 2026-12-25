@@ -1364,7 +1364,12 @@ its hash table does not fit and expects the eager answer. The hash table of the 
 side is charged in eager execution, which it was not before, and the eager OPTIONAL
 builds on its right side as the cursor does rather than on the smaller side. An eager
 MINUS, semi join or anti join on one bound key now builds the kernel's table with its
-grouped rows, about twice the memory of the id set it used, which item 852 follows. The
+grouped rows, about twice the memory of the id set it used. Item 852 replaces that table
+with `KeyMembers`, the set of the bound build keys and one flag for build rows that leave
+the key unbound, for these modes in both executors and in each partition of a spilled
+join. It takes 9 bytes per bucket where the index takes 17 per bucket and 4 per row. Joins
+on several shared variables keep the index, since the kernel compares the other columns
+of each candidate row. The time on Intel hardware is not yet measured. The
 measurement of item 570's conditional OPTIONAL in both modes on the benchmark worker,
 which the plan asks of this phase, was taken after the cursor gained a conditional
 merge, and the

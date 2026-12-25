@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(super) use crate::sparql::join::hash::{
-    EqualityIndex, HashIndex, Mode, NO_ROW, gather, map_bytes, spills,
+    EqualityIndex, HashIndex, KeyMembers, Mode, NO_ROW, gather, map_bytes, spills,
 };
 
 /// The distinct build keys of a count by key set, charged by their allocation.
@@ -150,6 +150,10 @@ pub(crate) struct Binary {
     probe_certain: Vec<bool>,
     build_certain: Vec<bool>,
     pub(super) index: Option<HashIndex>,
+    /// The build keys of a join that only filters its probe rows, in place of `index`.
+    pub(super) members: Option<KeyMembers>,
+    /// Whether the join builds `members`.
+    pub(super) filters_by_key: bool,
     counting: bool,
     counts: Option<crate::sparql::join::hash::Counts<Option<RetainedCharge>>>,
     /// Before a cross builds, an equality hint from its parent FILTER.
@@ -247,6 +251,8 @@ impl Binary {
             }
             _ => None,
         };
+        let filters_by_key =
+            ctx.opt.keyset_filter && KeyMembers::decides(mode, &shared, minus_skip);
         let mut preferred = shared.clone();
         preferred.sort_by_key(|&(p, b)| {
             let is_scope = minus_skip.is_some_and(|idx| shared[idx] == (p, b));
@@ -281,6 +287,8 @@ impl Binary {
             probe_certain,
             build_certain,
             index: None,
+            members: None,
+            filters_by_key,
             counting: false,
             counts: None,
             index_key: None,
@@ -357,6 +365,7 @@ impl Binary {
     pub(super) fn clear_index(&mut self) {
         self.counts = None;
         self.index = None;
+        self.members = None;
         self.index_key = None;
         self.equality_index = None;
         self.range_index = None;
@@ -380,6 +389,13 @@ impl Binary {
                 &self.shared,
                 ctx.retained_charge(0)?,
             )?);
+            return Ok(());
+        }
+        if self.filters_by_key
+            && let JoinKey::Single(p, b) = key
+        {
+            self.members = Some(KeyMembers::new(ctx, &table.cols[b], p)?);
+            self.index_key = Some(key);
             return Ok(());
         }
         let index = match &key {
@@ -727,6 +743,7 @@ impl Binary {
             build: &self.build.as_ref().expect("captured build").table,
             shared: &self.shared,
             index: self.index.as_ref(),
+            members: self.members.as_ref(),
             probe_key_cols: self.index_key.as_ref().and_then(JoinKey::probe_cols),
             equality: self
                 .equality

@@ -17,7 +17,7 @@
 //! cannot take.
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::charged::{Account, Charged};
+use crate::sparql::charged::{Account, Charged, IdBuildHasher};
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
@@ -26,6 +26,7 @@ use crate::sparql::expr::Expr;
 use crate::sparql::table::{Table, VarId};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::collections::HashSet;
 
 /// The build row of a pair that has none: the OPTIONAL extension of a probe row.
 pub(crate) const NO_ROW: u32 = u32::MAX;
@@ -272,6 +273,155 @@ impl Part {
             slots,
             rows: grouped,
         })
+    }
+}
+
+/// The build side of a semi, anti or MINUS join on one shared variable. Such a join
+/// asks only whether a build row matches, so the set holds each bound key once and
+/// neither the rows of a key nor where they start. A build row that leaves the key
+/// unbound is recorded as one flag, since every such row decides a probe row alike.
+pub(crate) struct KeyMembers {
+    /// The probe column that carries the key.
+    probe: usize,
+    /// The partition of a key is its mixed hash shifted right by this (64: one).
+    shift: u32,
+    parts: Vec<MemberSet>,
+    /// Whether some build row leaves the key unbound.
+    unbound: bool,
+    _charge: Option<RetainedCharge>,
+}
+
+type MemberSet = HashSet<u64, IdBuildHasher>;
+
+/// The bytes a [`MemberSet`] with room for `keys` keys allocates, with its last group
+/// of control bytes and the buckets that the smallest tables round up to.
+fn member_bytes(keys: usize) -> u64 {
+    map_bytes(keys, 8).saturating_add(64)
+}
+
+impl KeyMembers {
+    /// The set of the keys `keys`, one per build row, which probe column `probe` is
+    /// compared with. A build side of [`PART_MIN`] rows or more is partitioned and built
+    /// in parallel, as [`HashIndex`] is. The sets and the scattered keys are charged
+    /// before they are allocated.
+    pub(crate) fn new(ctx: &Ctx, keys: &[Id], probe: usize) -> Result<Self> {
+        crate::sparql::table::row_end(keys.len())?;
+        let n = keys.len();
+        if n < PART_MIN {
+            let charge = ctx.retained_charge(member_bytes(n))?;
+            let mut unbound = false;
+            let mut set = MemberSet::with_capacity_and_hasher(n, IdBuildHasher::default());
+            for chunk in keys.chunks(4096) {
+                ctx.check()?;
+                for key in chunk {
+                    if key.is_undef() {
+                        unbound = true;
+                    } else {
+                        set.insert(key.0);
+                    }
+                }
+            }
+            return Ok(Self {
+                probe,
+                shift: 64,
+                parts: vec![set],
+                unbound,
+                _charge: charge,
+            });
+        }
+        let bits = (n / PART_ROWS).next_power_of_two().trailing_zeros().min(12);
+        let shift = 64 - bits;
+        let part_of = |key: Id| (mix(key.0) >> shift) as usize;
+        // The scattered keys, and for each partition its count, bounds and set header.
+        let scratch = (n as u64) * 8 + (128u64 << bits) + 1024;
+        let mut charge = ctx.retained_charge(scratch)?;
+        let mut unbound = false;
+        // Where each partition starts, and after the last one the number of bound keys.
+        let mut at = vec![0usize; (1 << bits) + 1];
+        for chunk in keys.chunks(4096) {
+            ctx.check()?;
+            for key in chunk {
+                if key.is_undef() {
+                    unbound = true;
+                } else {
+                    at[part_of(*key) + 1] += 1;
+                }
+            }
+        }
+        let mut held = 1024 + (64u64 << bits);
+        for part in 1..at.len() {
+            held = held.saturating_add(member_bytes(at[part]));
+            at[part] += at[part - 1];
+        }
+        if let Some(charge) = &mut charge {
+            charge.resize(scratch.saturating_add(held))?;
+        }
+        let mut next = at.clone();
+        let mut scattered = vec![0u64; at[1 << bits]];
+        for chunk in keys.chunks(4096) {
+            ctx.check()?;
+            for key in chunk.iter().filter(|key| !key.is_undef()) {
+                let slot = &mut next[part_of(*key)];
+                scattered[*slot] = key.0;
+                *slot += 1;
+            }
+        }
+        drop(next);
+        let parts = (0..1usize << bits)
+            .into_par_iter()
+            .map(|part| {
+                let keys = &scattered[at[part]..at[part + 1]];
+                let mut set =
+                    MemberSet::with_capacity_and_hasher(keys.len(), IdBuildHasher::default());
+                for chunk in keys.chunks(4096) {
+                    ctx.check()?;
+                    set.extend(chunk.iter().copied());
+                }
+                Ok(set)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        drop(scattered);
+        drop(at);
+        if let Some(charge) = &mut charge {
+            charge.resize(held)?;
+        }
+        Ok(Self {
+            probe,
+            shift,
+            parts,
+            unbound,
+            _charge: charge,
+        })
+    }
+
+    /// Whether a build row binds the key to `key`, which is bound.
+    #[inline]
+    fn holds(&self, key: Id) -> bool {
+        let part = if self.shift == 64 {
+            &self.parts[0]
+        } else {
+            &self.parts[(mix(key.0) >> self.shift) as usize]
+        };
+        part.contains(&key.0)
+    }
+
+    /// Whether a join on `shared` in `mode` needs only the set: the mode keeps or drops
+    /// a probe row by whether any build row matches it, and equality of the one shared
+    /// variable decides that. The scope column of a MINUS is not a shared user variable,
+    /// so a MINUS that shares nothing else removes no row and has no use for a set.
+    pub(crate) fn decides(
+        mode: Mode,
+        shared: &[(usize, usize)],
+        minus_skip: Option<usize>,
+    ) -> bool {
+        matches!(mode, Mode::Semi | Mode::Anti | Mode::Minus)
+            && shared.len() == 1
+            && minus_skip.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        self._charge.as_ref().map(RetainedCharge::bytes)
     }
 }
 
@@ -550,6 +700,9 @@ pub(crate) struct Join<'a> {
     pub build: &'a Table,
     pub shared: &'a [(usize, usize)],
     pub index: Option<&'a HashIndex>,
+    /// The build keys of a semi, anti or MINUS join that [`KeyMembers::decides`]. It
+    /// takes the place of `index`, and only [`Self::filter`] reads it.
+    pub members: Option<&'a KeyMembers>,
     /// Columns to hash on demand for a composite index. The kernel rechecks
     /// all shared columns because distinct tuples can share a hash.
     pub probe_key_cols: Option<&'a [usize]>,
@@ -911,6 +1064,9 @@ impl Join<'_> {
     ) -> Result<()> {
         let keep_matched = self.mode == Mode::Semi || deferred;
         self.check_addresses(at)?;
+        if let Some(members) = self.members {
+            return self.filter_members(ctx, members, at, room, keep_matched, lp);
+        }
         let tests = self.checks() || self.mode == Mode::Minus;
         let simple = !tests
             || (self.mode == Mode::Minus
@@ -952,6 +1108,52 @@ impl Join<'_> {
             }
             at.advance();
         }
+        Ok(())
+    }
+}
+
+impl Join<'_> {
+    /// [`Self::filter`] on the set of the build keys. An unbound key on either side is
+    /// compatible with every row of the other side, which a semi or anti join counts as
+    /// a match and a MINUS does not, since the two rows then bind no variable in common.
+    fn filter_members(
+        &self,
+        ctx: &Ctx,
+        members: &KeyMembers,
+        at: &mut Probe,
+        room: usize,
+        keep_matched: bool,
+        lp: &mut Vec<u32>,
+    ) -> Result<()> {
+        debug_assert!(KeyMembers::decides(self.mode, self.shared, self.minus_skip));
+        let minus = self.mode == Mode::Minus;
+        let any = !minus && members.unbound;
+        let unbound_key = !minus && self.build.len > 0;
+        let keys = &self.probe.cols[members.probe][..at.end];
+        let limit = lp.len().saturating_add(room);
+        let mut row = at.row;
+        while row < at.end && lp.len() < limit {
+            ctx.check()?;
+            // A chunk lists at most one row per probe row, so it fits the room.
+            let end = at.end.min(row + (limit - lp.len()).min(4096));
+            for (i, &key) in keys[row..end].iter().enumerate() {
+                let found = if key.is_undef() {
+                    unbound_key
+                } else {
+                    any || members.holds(key)
+                };
+                if found == keep_matched {
+                    lp.push((row + i) as u32);
+                }
+            }
+            row = end;
+        }
+        *at = Probe {
+            row,
+            end: at.end,
+            offset: 0,
+            matched: false,
+        };
         Ok(())
     }
 }
@@ -1180,6 +1382,149 @@ mod tests {
                 &expected[..],
                 "{key}"
             );
+        }
+    }
+
+    /// The rows a filtering join lists, read `room` rows at a time.
+    fn filtered(ctx: &Ctx, join: &Join, room: usize, deferred: bool) -> Vec<u32> {
+        let mut at = Probe::new(0..join.probe.len);
+        let mut rows = Vec::new();
+        while at.row < join.probe.len {
+            let before = rows.len();
+            join.filter(ctx, &mut at, room, deferred, &mut rows)
+                .unwrap();
+            assert!(rows.len() - before <= room);
+        }
+        rows
+    }
+
+    /// The set of the build keys decides every probe row as the index with the rows of
+    /// each key does, and as a comparison with every build row does: with repeated keys,
+    /// keys that either side leaves unbound, one partition and several, and any room.
+    #[test]
+    fn a_key_set_filters_as_the_index_of_rows_does() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let id = |i: usize| Id::from_i64(i as i64).unwrap();
+        let column = |keys: Vec<Id>| Table {
+            vars: vec![0],
+            len: keys.len(),
+            cols: vec![keys],
+            sorted: Vec::new(),
+        };
+        let shared = [(0, 0)];
+        for (rows, distinct) in [(1, 1), (700, 90), (PART_MIN + 1000, 5000)] {
+            for holes in [false, true] {
+                let build = column(
+                    (0..rows)
+                        .map(|i| {
+                            if holes && i % 97 == 0 {
+                                Id::UNDEF
+                            } else {
+                                id(i % distinct * 2)
+                            }
+                        })
+                        .collect(),
+                );
+                let probe = column(
+                    (0..3000)
+                        .map(|i| {
+                            if i % 53 == 0 {
+                                Id::UNDEF
+                            } else {
+                                id(i * 7 % 11_000)
+                            }
+                        })
+                        .collect(),
+                );
+                let index = HashIndex::new(&ctx, &build, 0, 0).unwrap();
+                let members = KeyMembers::new(&ctx, &build.cols[0], 0).unwrap();
+                assert_eq!(members.parts.len(), index.partitions());
+                for mode in [Mode::Semi, Mode::Anti, Mode::Minus] {
+                    assert!(KeyMembers::decides(mode, &shared, None));
+                    let join = |index, members| Join {
+                        mode,
+                        probe: &probe,
+                        build: &build,
+                        shared: &shared,
+                        index,
+                        members,
+                        probe_key_cols: None,
+                        equality: None,
+                        minus_skip: None,
+                        range: None,
+                    };
+                    for deferred in [false, true] {
+                        let case = format!("{mode:?} {rows} holes {holes} deferred {deferred}");
+                        let expected =
+                            filtered(&ctx, &join(Some(&index), None), PROBE_PIECE, deferred);
+                        if rows <= 700 {
+                            let scan = filtered(&ctx, &join(None, None), PROBE_PIECE, deferred);
+                            assert_eq!(scan, expected, "{case}");
+                        }
+                        for room in [1, 7, 5000] {
+                            let keyed = filtered(&ctx, &join(None, Some(&members)), room, deferred);
+                            assert_eq!(keyed, expected, "{case} room {room}");
+                        }
+                    }
+                }
+            }
+        }
+        // Several shared variables, or the scope of a MINUS alone, need the rows.
+        assert!(!KeyMembers::decides(Mode::Semi, &[(0, 0), (1, 1)], None));
+        assert!(!KeyMembers::decides(Mode::Minus, &shared, Some(0)));
+        assert!(!KeyMembers::decides(Mode::Inner, &shared, None));
+        assert!(!KeyMembers::decides(Mode::Optional, &shared, None));
+    }
+
+    /// The set holds and reserves less than the index over the same keys, answers under a
+    /// budget that refuses the index, returns what it charged, and stops when cancelled.
+    #[test]
+    fn a_key_set_takes_less_memory_than_the_index_of_rows() {
+        for rows in [60_000usize, PART_MIN + 1000] {
+            let keys: Vec<Id> = (0..rows).map(|i| Id::from_i64(i as i64).unwrap()).collect();
+            let context = |limit: u64| {
+                let store = Store::in_memory(StoreOptions::default());
+                let mut ctx = Ctx::new(store.snapshot());
+                ctx.mem_limit = limit;
+                ctx.enable_cursor_accounting().unwrap();
+                let ctx = Arc::new(ctx);
+                ctx.attach_owner();
+                ctx
+            };
+            let (a, b) = (context(1 << 30), context(1 << 30));
+            let index = HashIndex::from_keys(&a, &keys, 0).unwrap();
+            let live = b.live_bytes();
+            let members = KeyMembers::new(&b, &keys, 0).unwrap();
+            let held = index._charge.as_ref().unwrap().bytes();
+            assert!(
+                members.bytes().unwrap() * 3 < held * 2,
+                "{rows} keys: {:?} against {held}",
+                members.bytes()
+            );
+            let allocated: u64 = members
+                .parts
+                .iter()
+                .map(|set| map_bytes(set.capacity(), 8))
+                .sum();
+            assert!(allocated <= members.bytes().unwrap());
+            assert!(b.mem_peak() < a.mem_peak());
+            drop(members);
+            assert_eq!(b.live_bytes(), live);
+
+            let tight = context((a.mem_peak() + b.mem_peak()) / 2);
+            assert!(HashIndex::from_keys(&tight, &keys, 0).is_err());
+            assert!(KeyMembers::new(&tight, &keys, 0).is_ok());
+            let refused = context(b.mem_peak() / 2);
+            let live = refused.live_bytes();
+            assert!(matches!(
+                KeyMembers::new(&refused, &keys, 0),
+                Err(ref error) if crate::sparql::ctx::is_memory_refusal(error)
+            ));
+            assert_eq!(refused.live_bytes(), live);
+
+            b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(KeyMembers::new(&b, &keys, 0).is_err());
         }
     }
 }
