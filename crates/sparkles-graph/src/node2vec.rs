@@ -14,14 +14,14 @@
 //! [`run`] and [`run_view`] execute sequentially in a fixed order, so a given graph,
 //! parameters and seed produce bit-for-bit identical embeddings. [`run_parallel`] and
 //! [`run_view_parallel`] share the exact sequential path when `par.threads() <= 1`, and
-//! run parallel skip-gram SGD guarded by cache-line-padded row stripe locks across `par`
+//! run parallel skip-gram SGD over rows owned by cache-line-padded stripe locks across `par`
 //! threads when `par.threads() > 1`: each walk and negative-sample stream stays
 //! deterministic per `(seed, walk)`, while concurrent updates to shared nodes can
 //! interleave across threads and vary slightly between multi-threaded runs.
 
 use super::{CHECK_EVERY, Control, Graph, Par, Rng, bad};
 use crate::Result;
-use std::cell::UnsafeCell;
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1230,45 +1230,39 @@ fn step_fallback(
     Ok(selected)
 }
 
-/// Cache-line padded spinlock used for striped per-row mutual exclusion in parallel SGD.
+/// One stripe of an embedding matrix: a cache-line padded lock that owns the stripe's rows.
 #[repr(align(64))]
-struct PaddedLock(AtomicBool);
+struct Stripe<'m>(Mutex<&'m mut [f32]>);
 
-impl PaddedLock {
+impl<'m> Stripe<'m> {
     #[inline]
-    fn new() -> Self {
-        Self(AtomicBool::new(false))
+    fn new(rows: &'m mut [f32]) -> Self {
+        Self(Mutex::new(rows))
     }
 
+    /// Lock the stripe, polling `work` while another thread holds it. The mutex never
+    /// parks a waiter, since a parked thread could not observe a cancellation.
     #[inline]
-    fn lock(&self, work: &mut Work<'_>) -> Result<LockGuard<'_>> {
-        if self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Ok(LockGuard(self));
+    fn lock(&self, work: &mut Work<'_>) -> Result<MutexGuard<'_, &'m mut [f32]>> {
+        match self.0.try_lock() {
+            Some(rows) => Ok(rows),
+            None => self.lock_contended(work),
         }
-        self.lock_contended(work)
     }
 
     #[cold]
     #[inline(never)]
-    fn lock_contended(&self, work: &mut Work<'_>) -> Result<LockGuard<'_>> {
+    fn lock_contended(&self, work: &mut Work<'_>) -> Result<MutexGuard<'_, &'m mut [f32]>> {
         let mut spins = 0u32;
         loop {
             // Charge every failed acquisition attempt in the outer retry loop so repeated
-            // CAS losses across lock handoffs still poll cancellation, timeout, and stop.
+            // losses across lock handoffs still poll cancellation, timeout, and stop.
             work.tick("lock-wait")?;
             if spins >= 64 {
                 work.check()?;
             }
-            if self
-                .0
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Ok(LockGuard(self));
+            if let Some(rows) = self.0.try_lock() {
+                return Ok(rows);
             }
             if spins < 64 {
                 spins += 1;
@@ -1276,7 +1270,7 @@ impl PaddedLock {
             } else {
                 std::thread::yield_now();
             }
-            while self.0.load(Ordering::Relaxed) {
+            while self.0.is_locked() {
                 work.tick("lock-wait")?;
                 if spins < 64 {
                     spins += 1;
@@ -1290,83 +1284,58 @@ impl PaddedLock {
     }
 }
 
-struct LockGuard<'a>(&'a PaddedLock);
+/// An embedding matrix whose rows are divided among a power of two of [`Stripe`]s, which
+/// own them. Stripe `s` owns the rows of the nodes `s`, `s + stripes`, `s + 2 * stripes`
+/// and so on. They lie next to each other in the matrix, so row `node >> shift` of stripe
+/// `node & (stripes - 1)` belongs to `node`.
+struct StripedMatrix<'c, 'm> {
+    stripes: Buffer<'c, Stripe<'m>>,
+    shift: u32,
+    d: usize,
+}
 
-impl Drop for LockGuard<'_> {
+impl<'c, 'm> StripedMatrix<'c, 'm> {
+    /// Divide `values`, rows of `d` values in stripe order, among `stripes` stripes.
+    fn new(
+        name: &'static str,
+        mut values: &'m mut [f32],
+        d: usize,
+        stripes: usize,
+        ctl: &'c Control,
+        work: &mut Work<'_>,
+    ) -> Result<Self> {
+        debug_assert!(stripes.is_power_of_two());
+        let n = values.len() / d;
+        let mut buffer = Buffer::new(name, stripes, ctl)?;
+        for s in 0..stripes {
+            work.tick("initialize-stripes")?;
+            let (lo, hi) = balanced_range(n, stripes, s);
+            let (rows, rest) = std::mem::take(&mut values).split_at_mut((hi - lo) * d);
+            values = rest;
+            buffer.push(Stripe::new(rows))?;
+        }
+        Ok(Self {
+            stripes: buffer,
+            shift: stripes.trailing_zeros(),
+            d,
+        })
+    }
+
+    /// The row of `node`, locked together with the other rows of its stripe.
     #[inline]
-    fn drop(&mut self) {
-        self.0.0.store(false, Ordering::Release);
+    fn row(&self, node: usize, work: &mut Work<'_>) -> Result<MappedMutexGuard<'_, [f32]>> {
+        let start = (node >> self.shift) * self.d;
+        let rows = self.stripes[node & (self.stripes.len() - 1)].lock(work)?;
+        Ok(MutexGuard::map(rows, |rows| {
+            &mut rows[start..start + self.d]
+        }))
     }
 }
 
-/// Shared `f32` embedding matrix accessed through striped per-row [`PaddedLock`] guards.
-#[repr(transparent)]
-struct SyncF32Slice([UnsafeCell<f32>]);
-
-// SAFETY: Every access to row `u` (`u * d .. (u + 1) * d`) holds the corresponding stripe
-// lock in `locks`, guaranteeing exclusive `&mut [f32]` / `&[f32]` access with Acquire/Release
-// synchronization and zero data races.
-unsafe impl Sync for SyncF32Slice {}
-
-impl SyncF32Slice {
-    #[inline]
-    fn from_mut(data: &mut [f32]) -> &Self {
-        // SAFETY: `UnsafeCell<f32>` and `SyncF32Slice` are `#[repr(transparent)]` over `f32`/`[f32]`,
-        // and `data` is exclusively borrowed for the lifetime of the returned `&Self`.
-        unsafe { &*(std::ptr::from_mut(data) as *const Self) }
-    }
-
-    /// Borrow `start..start + len` mutably while `_guard` holds the stripe lock covering it.
-    ///
-    /// # Safety
-    /// `_guard` must lock the stripe protecting all indices in `start..start + len`, and
-    /// no overlapping reference to those indices may exist during `'g`.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn row_mut<'g>(
-        &self,
-        _guard: &'g mut LockGuard<'_>,
-        start: usize,
-        len: usize,
-    ) -> &'g mut [f32] {
-        assert!(
-            start
-                .checked_add(len)
-                .is_some_and(|end| end <= self.0.len())
-        );
-        // SAFETY: Pointer is derived from the full `[UnsafeCell<f32>]` slice via
-        // `as_ptr().add(start)` + `UnsafeCell::raw_get` (preserving multi-element
-        // provenance under Stacked/Tree Borrows), and `_guard` enforces exclusivity.
-        unsafe {
-            let ptr = UnsafeCell::raw_get(self.0.as_ptr().add(start));
-            std::slice::from_raw_parts_mut(ptr, len)
-        }
-    }
-
-    /// Borrow `start..start + len` immutably while `_guard` holds the stripe lock covering it.
-    ///
-    /// # Safety
-    /// `_guard` must lock the stripe protecting all indices in `start..start + len`.
-    #[inline]
-    unsafe fn row<'g>(&self, _guard: &'g LockGuard<'_>, start: usize, len: usize) -> &'g [f32] {
-        assert!(
-            start
-                .checked_add(len)
-                .is_some_and(|end| end <= self.0.len())
-        );
-        // SAFETY: Pointer is derived from the full `[UnsafeCell<f32>]` slice via
-        // `as_ptr().add(start)` + `UnsafeCell::raw_get` (preserving multi-element
-        // provenance under Stacked/Tree Borrows), and `_guard` excludes concurrent writes.
-        unsafe {
-            let ptr = UnsafeCell::raw_get(self.0.as_ptr().add(start));
-            std::slice::from_raw_parts(ptr, len)
-        }
-    }
-}
-
-#[inline]
-fn lock_stripe(node: usize, mask: usize) -> usize {
-    node.wrapping_mul(0x9E37_79B9) & mask
+/// The nodes `0..n` in the order in which a matrix of `stripes` stripes stores their rows.
+/// One stripe keeps the node order.
+fn stripe_order(n: usize, stripes: usize) -> impl Iterator<Item = usize> {
+    (0..stripes).flat_map(move |s| (s..n).step_by(stripes))
 }
 
 struct WorkerScratch<'a> {
@@ -1479,7 +1448,7 @@ pub fn run_view_parallel(
     } else {
         0
     };
-    let lock_bytes = bytes::<PaddedLock>(lock_stripes)?
+    let lock_bytes = bytes::<Stripe<'_>>(lock_stripes)?
         .checked_mul(2)
         .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
     let noise_bytes = if need_noise {
@@ -1511,8 +1480,9 @@ pub fn run_view_parallel(
         .try_fold(0u64, |sum, v| sum.checked_add(v))
         .ok_or_else(|| bad("node2vec", "working memory overflows"))?;
 
+    // Parallel training stores both matrices in stripe order, so each stripe owns one slice.
     let mut syn0 = Buffer::new("syn0", nd, ctl)?;
-    for u in 0..n {
+    for u in stripe_order(n, lock_stripes.max(1)) {
         let mut rng = Rng::for_item(p.seed, u as u64);
         for _ in 0..d {
             work.tick("initialize")?;
@@ -1635,14 +1605,10 @@ pub fn run_view_parallel(
             }
         }
     } else {
-        let mut syn0_locks = Buffer::new("syn0-locks", lock_stripes, ctl)?;
-        let mut syn1_locks = Buffer::new("syn1-locks", lock_stripes, ctl)?;
-        for _ in 0..lock_stripes {
-            work.tick("initialize-gradient")?;
-            syn0_locks.push(PaddedLock::new())?;
-            syn1_locks.push(PaddedLock::new())?;
-        }
-        let lock_mask = lock_stripes - 1;
+        let syn0_rows =
+            StripedMatrix::new("syn0-stripes", &mut syn0, d, lock_stripes, ctl, &mut work)?;
+        let syn1_rows =
+            StripedMatrix::new("syn1-stripes", &mut syn1, d, lock_stripes, ctl, &mut work)?;
         let mut workers = Buffer::new("workers", workers_n, ctl)?;
         for i in 0..workers_n {
             let (lo, hi) = balanced_range(n, workers_n, i);
@@ -1662,8 +1628,6 @@ pub fn run_view_parallel(
         }
         let win = p.window.max(1);
         let stop = AtomicBool::new(false);
-        let syn0_locks_ref: &[PaddedLock] = &syn0_locks;
-        let syn1_locks_ref: &[PaddedLock] = &syn1_locks;
         for epoch in 0..p.epochs {
             work.tick("epoch")?;
             for rep in 0..p.walks_per_node {
@@ -1676,8 +1640,6 @@ pub fn run_view_parallel(
                 let order_slice: &[u32] = &order;
                 let noise_ref = noise.as_ref();
                 let edge_alias_ref = edge_alias.as_ref();
-                let syn0_shared = SyncF32Slice::from_mut(&mut syn0);
-                let syn1_shared = SyncF32Slice::from_mut(&mut syn1);
                 par.chunks_mut(&mut workers, 1, |_, chunk| {
                     let slot = &mut chunk[0];
                     let mut stopped_by_peer = false;
@@ -1737,16 +1699,10 @@ pub fn run_view_parallel(
                                     if hi <= lo + 1 {
                                         continue;
                                     }
-                                    let l1 = center * d;
-                                    let c_stripe = lock_stripe(center, lock_mask);
                                     wwork.tick_n(d, "clear-gradient")?;
                                     slot.neu1e.fill(0.0);
-                                    {
-                                        let g0 = syn0_locks_ref[c_stripe].lock(&mut wwork)?;
-                                        // SAFETY: `g0` locks `c_stripe`, guarding `center`'s row in `syn0`.
-                                        let row0 = unsafe { syn0_shared.row(&g0, l1, d) };
-                                        slot.in_buf.copy_from_slice(row0);
-                                    }
+                                    slot.in_buf
+                                        .copy_from_slice(&syn0_rows.row(center, &mut wwork)?);
                                     for (j, &ctx_node) in
                                         slot.walk.iter().enumerate().take(hi).skip(lo)
                                     {
@@ -1769,21 +1725,15 @@ pub fn run_view_parallel(
                                                 }
                                                 (t, 0.0)
                                             };
-                                            let l2 = target * d;
-                                            let t_stripe = lock_stripe(target, lock_mask);
                                             wwork.tick_n(d, "dot")?;
                                             wwork.tick_n(d, "update-output")?;
-                                            let mut g1 =
-                                                syn1_locks_ref[t_stripe].lock(&mut wwork)?;
-                                            // SAFETY: `g1` locks `t_stripe`, exclusively guarding `target`'s row in `syn1`.
-                                            let output =
-                                                unsafe { syn1_shared.row_mut(&mut g1, l2, d) };
-                                            let dot = dot_f32(&slot.in_buf, output, avx2);
+                                            let mut output = syn1_rows.row(target, &mut wwork)?;
+                                            let dot = dot_f32(&slot.in_buf, &output, avx2);
                                             let gr = (label - fast_sigmoid(dot)) * alpha;
                                             if gr != 0.0 {
                                                 axpy_pair_f32(
                                                     &mut slot.neu1e,
-                                                    output,
+                                                    &mut output,
                                                     &slot.in_buf,
                                                     gr,
                                                     avx2,
@@ -1792,12 +1742,8 @@ pub fn run_view_parallel(
                                         }
                                     }
                                     wwork.tick_n(d, "update-input")?;
-                                    {
-                                        let mut g0 = syn0_locks_ref[c_stripe].lock(&mut wwork)?;
-                                        // SAFETY: `g0` locks `c_stripe`, exclusively guarding `center`'s row in `syn0`.
-                                        let row0 = unsafe { syn0_shared.row_mut(&mut g0, l1, d) };
-                                        add_assign_f32(row0, &slot.neu1e, avx2);
-                                    }
+                                    let mut row0 = syn0_rows.row(center, &mut wwork)?;
+                                    add_assign_f32(&mut row0, &slot.neu1e, avx2);
                                 }
                             }
                             ctl.check()
@@ -1820,6 +1766,15 @@ pub fn run_view_parallel(
                 }
             }
         }
+        // Return the rows to node order. The output weights are no longer needed, so their
+        // buffer takes the result and the peak memory does not grow.
+        drop((syn0_rows, syn1_rows));
+        for (u, row) in stripe_order(n, lock_stripes).zip(syn0.chunks_exact(d)) {
+            work.tick_n(d, "node-order")?;
+            syn1[u * d..][..d].copy_from_slice(row);
+        }
+        ctl.check()?;
+        return Ok(syn1.into_output());
     }
 
     ctl.check()?;
@@ -2832,27 +2787,56 @@ mod tests {
     }
 
     #[test]
-    fn sync_f32_slice_multi_element_rows_keep_slice_provenance() {
-        let mut data = [0.0f32; 8];
-        let lock = PaddedLock::new();
-        let view = SyncF32Slice::from_mut(&mut data);
+    fn stripes_own_every_row_once_in_stripe_order() {
         let ctl = Control::unlimited();
         let mut work = Work::new(&ctl).unwrap();
-        {
-            let mut g = lock.lock(&mut work).unwrap();
-            // SAFETY: `g` exclusively locks `view` in this test.
-            let row = unsafe { view.row_mut(&mut g, 2, 4) };
-            for (i, slot) in row.iter_mut().enumerate() {
-                *slot = (i + 1) as f32;
+        let d = 3;
+        for (n, stripes) in [(1, 4), (4, 4), (5, 4), (23, 4), (64, 8), (7, 1)] {
+            let mut data = vec![-1.0f32; n * d];
+            let rows =
+                StripedMatrix::new("stripes", &mut data, d, stripes, &ctl, &mut work).unwrap();
+            for u in 0..n {
+                let mut row = rows.row(u, &mut work).unwrap();
+                assert_eq!(*row, [-1.0; 3], "n={n} stripes={stripes} u={u}");
+                row.fill(u as f32);
+            }
+            for u in 0..n {
+                assert_eq!(*rows.row(u, &mut work).unwrap(), [u as f32; 3]);
+            }
+            drop(rows);
+            let order: Vec<usize> = stripe_order(n, stripes).collect();
+            assert_eq!(order.len(), n);
+            for (&u, row) in order.iter().zip(data.chunks_exact(d)) {
+                assert_eq!(row, [u as f32; 3], "n={n} stripes={stripes}");
             }
         }
-        {
-            let g = lock.lock(&mut work).unwrap();
-            // SAFETY: `g` prevents concurrent writers to `view`.
-            let row = unsafe { view.row(&g, 2, 4) };
-            assert_eq!(row, &[1.0, 2.0, 3.0, 4.0]);
-        }
-        assert_eq!(data, [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
+        assert!(stripe_order(7, 1).eq(0..7));
+    }
+
+    #[test]
+    fn parallel_output_is_in_node_order_with_more_nodes_than_stripes() {
+        // A learning rate of zero keeps the initial rows, which depend only on the node.
+        // Above 2048 nodes the stripes hold several rows each, so the order differs.
+        let n = 4101u32;
+        let edges: Vec<(u32, u32)> = (0..n).map(|u| (u, (u + 1) % n)).collect();
+        let g = ugraph(n, &edges);
+        let p = Params {
+            dimension: 3,
+            walk_length: 3,
+            walks_per_node: 1,
+            window: 1,
+            negative_samples: 1,
+            epochs: 1,
+            learning_rate: 0.0,
+            seed: 23,
+            ..Params::default()
+        };
+        let sequential = run(&g, &p, &Control::unlimited()).unwrap();
+        let ctl = Control::unlimited();
+        let parallel = run_parallel(&g, &p, &Par::with_threads(4), &ctl).unwrap();
+        assert_eq!(parallel, sequential);
+        let retained = (parallel.capacity() * std::mem::size_of::<f32>()) as u64;
+        assert_eq!(u64::MAX - ctl.remaining(), retained);
     }
 
     #[test]
@@ -3829,7 +3813,7 @@ mod tests {
 
         // Part 1: continuously held stripe — bounded deadline prevents hanging if broken.
         for mode in ["cancel", "timeout", "peer-stop"] {
-            let lock = Arc::new(PaddedLock::new());
+            let lock = Arc::new(Stripe::new(&mut []));
             let holder_ctl = Control::unlimited();
             let mut holder_work = Work::new(&holder_ctl).unwrap();
             let held = lock.lock(&mut holder_work).unwrap();
@@ -3875,10 +3859,10 @@ mod tests {
             }
         }
 
-        // Part 2: lock-handoff contention — even when `self.0.load` sees `false` at a handoff
+        // Part 2: lock-handoff contention — even when `is_locked` sees `false` at a handoff
         // boundary (no continuous hold), the outer retry loop charges `work.tick("lock-wait")`
-        // and observes cancellation before retrying CAS.
-        let lock = PaddedLock::new();
+        // and observes cancellation before it tries the lock again.
+        let lock = Stripe::new(&mut []);
         let flag2 = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::new(AtomicBool::new(false));
         let ctl2 = Control::new(flag2.clone(), None, u64::MAX);
