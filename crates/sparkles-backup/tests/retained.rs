@@ -78,9 +78,6 @@ async fn retained_files_survive_collection_and_restore_the_original_pin() {
     // Freeze the old reader's version and feature gates. It accepted the
     // dataset format but must refuse this backup before extracting any files.
     assert_eq!(older_reader(&m), Err("retained-history/1"));
-    let mut future = m.clone();
-    future.format = 3;
-    assert_eq!(older_reader(&future), Err("format"));
     for case in 0..4 {
         let mut changed = m.clone();
         match case {

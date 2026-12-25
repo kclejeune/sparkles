@@ -375,7 +375,6 @@ impl Cx<'_, '_> {
                             .unwrap_or(false);
                         let c = self.counters.entry(id).or_default();
                         c.resize(lvl + 1, 0);
-                        c.truncate(lvl + 1);
                         c[lvl] += 1;
                         (ordered, c[lvl])
                     }

@@ -83,7 +83,6 @@ fn an_odt() {
     let d = to_markdown(&odt(), Format::Odt, &lim()).unwrap();
     let m = &d.markdown;
     assert_eq!(d.title.as_deref(), Some("Handbook title"));
-    assert!(m.starts_with("# Handbook\n\nAna Lima  moved to [payments](https://example.org/p).[^fn1]\n\n- apples\n- pears\n\n1. one\n2. two\n\n| Team | Size |\n| --- | --- |\n| Payments | 5 |\n\nPic[Image: Org chart]") || m.contains("[Image: Org chart]"), "{m}");
     assert!(m.contains("- apples\n- pears\n\n1. one\n2. two\n"), "{m}");
     assert!(m.contains("[^fn1]: Since October."), "{m}");
     assert!(m.contains("[Image: Org chart]"), "{m}");

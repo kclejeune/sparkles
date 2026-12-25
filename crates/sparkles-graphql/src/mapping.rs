@@ -88,12 +88,6 @@ pub struct FieldMap {
     pub ty: String,
 }
 
-impl FieldMap {
-    pub fn is_object(&self) -> bool {
-        matches!(self.target, Target::Object(_))
-    }
-}
-
 /// An object type or interface with a class.
 #[derive(Clone, Debug)]
 pub struct TypeMap {

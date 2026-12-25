@@ -493,7 +493,6 @@ async fn read_only_repositories_do_not_write() {
     assert_eq!(count(mem.as_ref(), "").await, objects);
 }
 
-/// `fs` repositories: created with their directory, blobs as files.
 #[cfg(feature = "fs")]
 #[tokio::test]
 async fn filesystem_setup_errors_preserve_unavailable_classification() {

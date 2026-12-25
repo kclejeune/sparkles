@@ -36,7 +36,6 @@ impl Reservation {
             bytes,
         })
     }
-    // Vocab reconstruction retains old+new capacity while its internal Vec grows.
     #[doc(hidden)]
     pub fn grow_to(&mut self, bytes: u64) -> Result<()> {
         self.ctl.check()?;

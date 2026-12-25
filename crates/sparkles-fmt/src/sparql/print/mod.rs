@@ -339,32 +339,6 @@ impl<'a, 's> Ctx<'a, 's> {
         self.concat(parts)
     }
 
-    /// The child nodes of `n` one per line, as [`Ctx::stack`].
-    pub fn lines(&mut self, items: &[NodeId]) -> DocId {
-        let docs: Vec<(NodeId, DocId)> = items.iter().map(|&n| (n, self.node(n))).collect();
-        self.stack(&docs)
-    }
-
-    /// The child nodes of `n`, each with the `sep` token that follows it (`,` in an
-    /// argument list), ready for [`Ctx::delimited`] or [`Ctx::stack`]. A trailing
-    /// comment on an item prints after its separator.
-    pub fn separated(&mut self, n: NodeId, sep: TokenKind) -> Vec<(NodeId, DocId)> {
-        let children = self.children(n);
-        let mut out = Vec::new();
-        for (i, e) in children.iter().enumerate() {
-            let Element::Node(c) = *e else { continue };
-            let mut d = self.node(c);
-            if let Some(&Element::Token(t)) = children.get(i + 1)
-                && self.tree.token_kind(t) == sep
-            {
-                let s = self.tok(t);
-                d = self.concat([d, s]);
-            }
-            out.push((c, d));
-        }
-        out
-    }
-
     /// An always expanded block: `open`, the items one per line at +1 indent (as
     /// [`Ctx::stack`]) with the container's dangling comments after them, then `close`
     /// on its own line. Empty, without comments: `open` and `close` together (`{}`).

@@ -118,7 +118,7 @@ pub struct MultiFieldParsed {
     pub matchers: rustc_hash::FxHashMap<String, Matchers>,
 }
 
-/// A searchable text field passed to [`parse_multi_field`].
+/// A searchable text field of a multi-field query.
 #[derive(Clone, Debug)]
 pub struct QueryField {
     /// Logical field name used in field-qualified clauses (e.g. `title:foo`).
@@ -133,7 +133,7 @@ pub struct QueryField {
     pub b: f32,
 }
 
-/// Configuration for [`parse_multi_field`] and [`parse_multi_field_adjusted`].
+/// Configuration of a multi-field query parse.
 pub struct MultiFieldQueryConfig<'a> {
     /// Searchable fields (unqualified clauses search all of these with BM25F).
     pub fields: &'a [QueryField],
@@ -249,26 +249,6 @@ pub fn parse_visible(
 /// analyzer and BM25F weight/length normalization. Field-qualified clauses (`title:foo`,
 /// `title:(a OR b)`, `name:quokka AND body:marsupial`) restrict their sub-expression to
 /// the named field. Unknown field names are rejected with an error.
-pub fn parse_multi_field(
-    src: &str,
-    searcher: &Searcher,
-    cfg: &MultiFieldQueryConfig<'_>,
-) -> Res<MultiFieldParsed> {
-    parse_multi_field_adjusted(src, searcher, cfg, None, None)
-}
-
-/// Like [`parse_multi_field`], with optional uncommitted overlay searcher and cooperative
-/// cancellation callback for fuzzy expansion.
-pub fn parse_multi_field_adjusted(
-    src: &str,
-    searcher: &Searcher,
-    cfg: &MultiFieldQueryConfig<'_>,
-    overlay: Option<&Searcher>,
-    check: Option<&dyn Fn() -> Res<()>>,
-) -> Res<MultiFieldParsed> {
-    parse_multi_field_with_cache(src, searcher, cfg, overlay, check, None)
-}
-
 pub(crate) fn parse_multi_field_with_cache(
     src: &str,
     searcher: &Searcher,

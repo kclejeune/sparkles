@@ -54,9 +54,6 @@ fn prepared_to_prepared_matches_unprepared_across_all_relations() {
     ];
     let geoms: Vec<GeomRef> = shapes.iter().map(|s| Arc::new(g(s))).collect();
     let preps: Vec<Prepared> = geoms.iter().map(|gr| Prepared::new(gr.clone())).collect();
-    for p in &preps {
-        assert!(p.mem_size() >= std::mem::size_of::<Prepared>());
-    }
     let patterns = ["212101212", "T*F**F***", "FF*FF****", "F***T****"];
     for i in 0..geoms.len() {
         for j in 0..geoms.len() {

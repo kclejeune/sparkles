@@ -355,8 +355,6 @@ fn bm25f_exact_distinct_entity_df_on_correlated_corpus() {
     // - "rare" appears in BOTH title and body of entities 0..4 -> exact distinct DF = 4
     //   (an independence approximation would estimate 10*(1 - 0.6*0.6) = 6.4 > 5!).
     // - "common" appears in body of entities 4..9 -> exact distinct DF = 5.
-    // - Entity 0 also has a clean single-field comparison doc? Better: put "rare" in BOTH
-    //   fields of 0..3, ONLY in title of 3 -> wait: let's test the exact 10-doc corpus!
     //   Entities 0..3: title="rare", body="rare" (3 docs)
     //   Entity 3: title="rare", body="filler" (1 doc -> total distinct DF(rare) = 4;
     //             title df = 4, body df = 3 -> independence est = 10*(1-0.6*0.7) = 5.8 > 5!)
@@ -1264,7 +1262,6 @@ fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
     ));
 }
 
-/// Pre-v1 format versions 1 and 2 are cleanly refused with `UnsupportedFormatVersion`.
 #[test]
 fn v4_round_trips_numeric_and_string_keys_in_the_same_segment() {
     let dir = TempDir::new("numeric-keys");

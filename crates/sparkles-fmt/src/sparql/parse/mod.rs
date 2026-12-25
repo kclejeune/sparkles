@@ -560,11 +560,6 @@ mod tests {
         let last = t.last_token(bin).unwrap();
         assert_eq!(t.token_text(first), "?a");
         assert_eq!(t.token_text(last), "?b");
-        assert_eq!(
-            t.trivia_between(first, t.next_significant(first).unwrap())
-                .len(),
-            1
-        );
     }
 
     #[test]

@@ -391,7 +391,6 @@ async fn retries_waits_and_cancellation() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("no server URL"), "{e}");
-    let _ = Client::new(&base).unwrap();
 }
 
 #[tokio::test]

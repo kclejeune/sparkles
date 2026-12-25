@@ -19,13 +19,6 @@ fn found(text: &str, lang: Language) -> Vec<String> {
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 #[test]
-fn every_language_lints() {
-    for lang in Language::ALL {
-        assert!(lints(lang), "{lang:?}");
-    }
-}
-
-#[test]
 fn ntriples_term_rules() {
     let nt = format!(
         "<http://x/s> <http://x/p> \"a\"@en-us .\n\

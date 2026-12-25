@@ -530,7 +530,6 @@ mod tests {
             "bad-request"
         );
         assert_eq!(call_pattern(json!({ "nope": 1 }))["code"], "bad-request");
-        assert_eq!(pattern("{"), pattern("{"));
         assert!(pattern("{").contains("bad-request"));
     }
 

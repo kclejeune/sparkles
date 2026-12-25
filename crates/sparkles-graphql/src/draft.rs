@@ -677,8 +677,6 @@ mod tests {
         assert_eq!(types.len(), 2);
         assert_eq!(skipped.len(), 2, "{skipped:?}");
         let p = vec![("ex".to_string(), "http://example.org/".to_string())];
-        let enforced = |n: &str| -> bool { n == "name" };
-        let _ = enforced;
         let d = render(types, skipped, &p, true, "test", "shapes");
         let sdl = &d.sdl;
         assert!(

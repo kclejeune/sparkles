@@ -6,7 +6,7 @@ use super::CONNECTION_PREFIX;
 use super::model::*;
 use super::template::{Part, Template};
 use crate::tabular::csvw::DialectDesc;
-use oxrdf::vocab::{rdf, xsd};
+use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, Term};
 use sparkles_core::error::{Error, Result};
 use yaml_rust2::{Yaml, YamlLoader};
@@ -491,7 +491,7 @@ pub fn parse(text: &str, _base: Option<&str>) -> Result<Mapping> {
         total += p.maps.len();
     }
     let mut maps: Vec<TriplesMap> = Vec::new();
-    for (pi, p) in pending.iter().enumerate() {
+    for p in &pending {
         for (mi, m) in p.maps.iter().enumerate() {
             let mut m = m.clone();
             for (jm, jpo, (target, conds)) in &p.joins {
@@ -516,7 +516,6 @@ pub fn parse(text: &str, _base: Option<&str>) -> Result<Mapping> {
                     });
                 }
             }
-            let _ = pi;
             maps.push(m);
         }
     }
@@ -1212,9 +1211,4 @@ fn function(cx: &Cx, y: &Yaml, path: &str) -> Result<FunctionCall> {
 
 fn function_nested(cx: &Cx, y: &Yaml, path: &str) -> Result<FunctionCall> {
     function(cx, y, path)
-}
-
-#[allow(dead_code)]
-fn xsd_string() -> NamedNode {
-    xsd::STRING.into_owned()
 }

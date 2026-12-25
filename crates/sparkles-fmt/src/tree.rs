@@ -91,16 +91,6 @@ impl<'s> Tree<'s> {
         })
     }
 
-    /// The tokens strictly between `a` and `b`: the trivia between two adjacent
-    /// significant tokens.
-    pub fn trivia_between(&self, a: TokenId, b: TokenId) -> &[Token] {
-        let (a, b) = (a.0 as usize, b.0 as usize);
-        if b <= a + 1 {
-            return &[];
-        }
-        &self.tokens[a + 1..b]
-    }
-
     pub fn token(&self, t: TokenId) -> Token {
         self.tokens[t.0 as usize]
     }

@@ -321,12 +321,6 @@ impl Dedup {
         self.emitted += 1;
         true
     }
-
-    /// Start a new run.
-    pub fn reset(&mut self) {
-        self.last = None;
-        self.plain_emitted = false;
-    }
 }
 
 #[cfg(test)]

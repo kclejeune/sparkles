@@ -399,12 +399,6 @@ fn shortlist_matches_stable_sort_on_ties_and_zero_length_segments() {
             let got = nearest_pairs(&a, &a.pts, &b, &b.pts, keep);
             assert_eq!(got.len(), keep.min(all.len()));
             assert_eq!(got.capacity(), keep);
-            eprintln!(
-                "candidates={} full_bytes={} shortlist_bytes={}",
-                all.len(),
-                all.len() * size_of::<Cand>(),
-                got.capacity() * size_of::<Cand>()
-            );
             for (x, y) in got.iter().zip(&all) {
                 assert_eq!(
                     (x.a_vertex, x.v, x.seg, x.t.to_bits()),

@@ -43,7 +43,6 @@ impl Lin {
         if let Some(last) = out.last_mut() {
             *last = y.dim(1)?;
         }
-        let _ = i;
         y.reshape(out)
     }
 }

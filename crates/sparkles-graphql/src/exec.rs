@@ -652,12 +652,11 @@ impl NodeObj<'_> {
             )),
             0 => Ok(ResolvedValue::null()),
             1 => self.value(values[0], f),
-            n if f.on_many == OnMany::Min => {
+            _ if f.on_many == OnMany::Min => {
                 let min = values
                     .into_iter()
                     .min_by(|a, b| term_cmp(a, b))
                     .expect("n > 1");
-                let _ = n;
                 self.value(min, f)
             }
             n => Err(self.cx.fail(

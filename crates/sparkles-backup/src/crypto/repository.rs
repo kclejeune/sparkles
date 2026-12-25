@@ -298,12 +298,6 @@ pub(crate) struct KeyState {
     pub options: EncryptionOptions,
     cache: tokio::sync::Mutex<Option<Arc<Snapshot>>>,
 }
-impl std::ops::Deref for KeyState {
-    type Target = EncryptionOptions;
-    fn deref(&self) -> &EncryptionOptions {
-        &self.options
-    }
-}
 impl KeyState {
     pub fn new(options: EncryptionOptions) -> Self {
         Self {

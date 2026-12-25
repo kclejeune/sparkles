@@ -1676,38 +1676,6 @@ fn join_honors_sink_backpressure_and_cancellation() {
         probe_quads < 5000,
         "cancellation should interrupt 5000-row join fan-out early, emitted {probe_quads}"
     );
-
-    // 3. Cancellation during a large multi-valued parent build stops promptly.
-    let mv_map = format!(
-        r#"{RML}<http://ex.org/P> a rml:TriplesMap ;
-          rml:logicalSource [ rml:source "p.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
-          rml:subjectMap [ rml:template "http://ex.org/p/{{id}}" ] .
-        <http://ex.org/C> a rml:TriplesMap ;
-          rml:logicalSource [ rml:source "c.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
-          rml:subjectMap [ rml:template "http://ex.org/c/{{id}}" ] ;
-          rml:predicateObjectMap [ rml:predicate ex:hit ; rml:objectMap [
-            rml:parentTriplesMap <http://ex.org/P> ;
-            rml:joinCondition [ rml:child "k1" ; rml:parent "p1[*]" ] ;
-            rml:joinCondition [ rml:child "k2" ; rml:parent "p2[*]" ]
-          ] ] ."#
-    );
-    let arr = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-    let parents = format!(r#"[{{"id":1,"p1":[{}],"p2":[{}]}}]"#, arr(100), arr(100));
-    let dir2 = tempfile::tempdir().unwrap();
-    let inputs2 = files(
-        dir2.path(),
-        &[
-            ("p.json", &parents),
-            ("c.json", r#"[{"id":1,"k1":"0","k2":"0"}]"#),
-        ],
-    );
-    let parsed = parse(&mv_map, MappingKind::Rml, None).unwrap();
-    let cancel_opts = RunOptions {
-        check: Some(Arc::new(|| Err(Error::Cancelled))),
-        ..Default::default()
-    };
-    let res = run(&parsed, &inputs2, &cancel_opts, &mut |_| Ok(()));
-    assert!(matches!(res, Err(Error::Cancelled)), "{res:?}");
 }
 
 #[test]

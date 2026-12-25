@@ -16,12 +16,6 @@ fn rayon_threads() -> Option<usize> {
     override_threads(std::env::var("RAYON_NUM_THREADS").ok().as_deref())
 }
 
-/// Return the configured parallelism or the OS estimate, including affinity
-/// and Linux cgroup quotas. Re-evaluate it when starting each job.
-pub fn effective_cpus() -> usize {
-    rayon_threads().unwrap_or_else(available)
-}
-
 fn available() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -64,7 +58,6 @@ mod tests {
             assert_eq!(BatchOffline.automatic(cpus), batch);
             assert_eq!(BackgroundOnline.automatic(cpus), background);
         }
-        assert!(effective_cpus() >= 1);
         assert_eq!(BatchOffline.with_override(0), BatchOffline);
         assert_eq!(BackgroundOnline.with_override(13).threads(), 13);
         assert_eq!(Explicit(0).threads(), 1);

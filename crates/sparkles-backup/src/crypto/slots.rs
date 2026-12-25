@@ -586,7 +586,7 @@ mod tests {
         assert!(slot.open(repo, &wrong).unwrap().is_none());
     }
     #[test]
-    fn new_slots_bind_their_metadata_and_legacy_slots_still_open() {
+    fn new_slots_bind_their_metadata_and_legacy_slots_are_refused() {
         let repo = Uuid::new_v4();
         let master = EpochKeys::new(repo, 1, Zeroizing::new([6; 32])).unwrap();
         let key = LocalKey::new("ops", LocalKeySource::File, Zeroizing::new([8; 32])).unwrap();
@@ -611,10 +611,6 @@ mod tests {
         // dump-and-reload message, before its wrap is tried.
         let mut legacy = slot.clone();
         legacy.format = 1;
-        let nonce: [u8; 12] = STANDARD.decode(&legacy.nonce).unwrap().try_into().unwrap();
-        legacy.ct = STANDARD.encode(
-            primitive::seal(&[8; 32], nonce, &legacy.aad(repo), master.master.as_ref()).unwrap(),
-        );
         let Err(refused) = Slot::parse(&serde_json::to_vec(&legacy).unwrap()) else {
             panic!("a format 1 slot is refused");
         };

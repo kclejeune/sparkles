@@ -98,7 +98,6 @@ mod tests {
     /// aligned calls, a full block column of 256 KiB took 320 KiB.
     #[test]
     fn powers_of_two_keep_their_size_class() {
-        assert_eq!(super::WORD, std::mem::size_of::<usize>());
         for align in [1, super::WORD] {
             for size in [64 << 10, 128 << 10, 256 << 10, 1 << 20] {
                 let layout = Layout::from_size_align(size, align).unwrap();

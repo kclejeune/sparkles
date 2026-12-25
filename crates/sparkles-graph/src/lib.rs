@@ -296,25 +296,6 @@ impl Control {
     }
 
     #[doc(hidden)]
-    pub fn with_cancel_and_memory_hook<C: CancelCheck + 'static>(
-        cancel: Option<C>,
-        deadline: Option<Instant>,
-        mem_limit: u64,
-        hook: Arc<dyn MemoryHook>,
-    ) -> Control {
-        Control {
-            inner: Arc::new(Inner {
-                cancel: cancel.map(|c| Arc::new(c) as Arc<dyn CancelCheck>),
-                deadline,
-                limit: mem_limit,
-                used: AtomicU64::new(0),
-                peak: AtomicU64::new(0),
-                query: Some(hook),
-            }),
-        }
-    }
-
-    #[doc(hidden)]
     pub fn memory_hook(&self) -> Option<&Arc<dyn MemoryHook>> {
         self.inner.query.as_ref()
     }

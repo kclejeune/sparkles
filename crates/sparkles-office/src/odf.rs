@@ -598,9 +598,6 @@ pub fn sheets(pkg: &mut Package, limits: &Limits) -> Result<Vec<Sheet>, Error> {
                             .find(|(n, _)| n.ends_with("number-rows-repeated"))
                             .and_then(|(_, v)| v.parse().ok())
                             .unwrap_or(1);
-                        if empty {
-                            row_rep = 1;
-                        }
                     }
                     "table-cell" | "covered-table-cell" if depth == 1 => {
                         let at = xml::attrs(e)?;

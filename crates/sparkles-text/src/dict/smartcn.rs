@@ -1281,9 +1281,7 @@ fn split_sentences(chunk: &[u16]) -> Vec<(usize, usize)> {
                 None => break,
             }
         }
-        let mut saw_close = false;
         while items[back].2 == Sb::Close {
-            saw_close = true;
             if back == 0 {
                 break;
             }
@@ -1296,7 +1294,6 @@ fn split_sentences(chunk: &[u16]) -> Vec<(usize, usize)> {
         if !is_sa_term(term) {
             continue;
         }
-        let _ = saw_close;
 
         // SB8: ATerm Close* Sp* × (¬(OLetter | Upper | Lower | ParaSep | SATerm))* Lower
         if term == Sb::ATerm {

@@ -1433,7 +1433,6 @@ pub fn pipe_quads<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         &mut dyn FnMut(Quad, u64) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let workers = parallelism.max(1);
     if workers == 1 {
         let mut sink = make_sink();
