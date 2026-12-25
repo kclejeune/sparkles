@@ -946,7 +946,7 @@ pub struct Optimizations {
 }
 
 impl Optimizations {
-    pub const NAMES: [&str; 47] = [
+    pub const NAMES: [&str; 48] = [
         "range_pushdown",
         "incremental_group",
         "count_join_runs",
