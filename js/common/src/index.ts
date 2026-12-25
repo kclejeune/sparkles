@@ -720,6 +720,16 @@ export interface DescribeOptions {
   maxDepth?: number;
 }
 
+/**
+ * Describes a resource with the text of a CONSTRUCT that reads it as `?resource`. It answers
+ * synchronously.
+ */
+export type DescribeCallback = (resource: RDF.Term) => string;
+/** The DESCRIBE options of one query, which can hold a callback in place of a mode. */
+export interface QueryDescribeOptions extends DescribeOptions {
+  handler?: DescribeCallback;
+}
+
 /** Reject unsupported controls before calling a transport or opening a cursor. */
 export function supportedOptions(operation: string, options: object, keys: readonly string[]) {
   if (!options || Object.prototype.toString.call(options) !== '[object Object]')
@@ -767,8 +777,13 @@ export function snapshotDefaults(defaults: QueryDefaults = {}): QueryDefaults {
     defaults,
     queryKeys.filter((k) => k !== 'signal' && k !== 'bindings'),
   );
-  const { factory, ...data } = resolveQueryOptions({}, defaults);
-  return { ...structuredClone(data), factory };
+  // A function cannot be cloned, and the resolved DESCRIBE options are flat.
+  const { factory, describe, ...data } = resolveQueryOptions({}, defaults);
+  return {
+    ...structuredClone(data),
+    factory,
+    ...(describe === undefined ? {} : { describe: { ...(describe as QueryDescribeOptions) } }),
+  };
 }
 
 export const updateKeys = [
@@ -782,6 +797,21 @@ export const updateKeys = [
   'ifHead',
   'dryRun',
 ] as const;
+
+/** The DESCRIBE options of a query, which keep a callback as their handler. */
+export function queryDescribeOptions(
+  value: DescribeMode | DescribeCallback | QueryDescribeOptions,
+): QueryDescribeOptions {
+  const options = typeof value === 'function' ? { handler: value } : value;
+  if (typeof options !== 'object' || options === null || options.handler === undefined)
+    return describeOptions(value as DescribeMode | DescribeOptions);
+  const { handler, ...rest } = options;
+  if (typeof handler !== 'function')
+    throw new InvalidInputError('DESCRIBE handler must be a function');
+  if (rest.mode !== undefined)
+    throw new InvalidInputError('DESCRIBE options take a mode or a handler, not both');
+  return { ...describeOptions(rest), handler };
+}
 
 const queryKeys = [
   'signal',
@@ -857,7 +887,7 @@ export function resolveQueryOptions<T extends QueryOptions>(
     )
       throw new InvalidInputError('profile and maxDerived require demand or auto reasoning');
   }
-  if (q.describe !== undefined) q.describe = describeOptions(q.describe);
+  if (q.describe !== undefined) q.describe = queryDescribeOptions(q.describe);
   for (const key of [
     'noCache',
     'unionDefaultGraph',
@@ -934,7 +964,11 @@ export interface QueryOptions extends OperationOptions {
   factory?: RDF.DataFactory;
   batchSize?: number;
   batchBytes?: number;
-  describe?: DescribeMode | DescribeOptions;
+  /**
+   * How DESCRIBE describes a resource. A callback works in process only: the remote client
+   * refuses it.
+   */
+  describe?: DescribeMode | DescribeCallback | QueryDescribeOptions;
   noWait?: boolean;
   /** How the query's MIN, MAX, AVG and GROUP_CONCAT treat errors, over the dataset's setting. */
   aggregateErrors?: 'jena' | 'sparkles' | 'spec';

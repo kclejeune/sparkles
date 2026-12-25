@@ -8,6 +8,7 @@ import {
   Dataset,
   Bindings,
   BudgetExceededError,
+  CancelledError,
   InvalidInputError,
   UnsupportedError,
   QueryTimeoutError,
@@ -56,6 +57,111 @@ test('DESCRIBE inherits sparse fields, honors explicit defaults and only lowers 
   );
   await assert.rejects(pq.cursor(undefined, { execution: 'eager' }), UnsupportedError);
   await ds.transaction(async (tx) => assert.equal(await count(tx, { describe: 'scbd' }), 3));
+});
+
+test('a DESCRIBE callback supplies the descriptions of every kind of read', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  await ds.update('INSERT DATA { <urn:a> <urn:p> 1 ; <urn:q> 2 . <urn:c> <urn:p> 3 }');
+  const text = 'DESCRIBE <urn:a> <urn:c>';
+  const construct = 'CONSTRUCT WHERE { ?resource <urn:p> ?o }';
+  let seen = [];
+  const callback = (term) => {
+    assert.equal(term.termType, 'NamedNode');
+    seen.push(term.value);
+    return construct;
+  };
+  const size = async (result) => (await (await result).toArray()).length;
+  for (const execution of ['eager', 'streaming', 'auto']) {
+    seen = [];
+    assert.equal(await size(ds.describe(text, { execution, describe: callback })), 2);
+    assert.deepEqual(seen.sort(), ['urn:a', 'urn:c']);
+    const limited = { handler: callback, maxTriples: 1 };
+    assert.equal(await size(ds.describe(text, { execution, describe: limited })), 1);
+    const nothing = () => 'CONSTRUCT {} WHERE {}';
+    assert.equal(await size(ds.describe(text, { execution, describe: nothing })), 0);
+  }
+  const pq = resource(t, await ds.prepare(text));
+  assert.equal(await size(pq.describe(undefined, { describe: callback })), 2);
+  await ds.transaction(async (tx) =>
+    assert.equal(await size(tx.describe(text, { describe: callback })), 2),
+  );
+  const stream = await ds.queryToStream(text, { describe: callback, format: 'nt' });
+  const written = await new Response(stream).text();
+  assert.equal(written.trim().split('\n').length, 2);
+  // the text may use the prefixes of the query's own options
+  const short = {
+    prefixes: { u: 'urn:' },
+    describe: () => 'CONSTRUCT WHERE { ?resource u:p ?o }',
+  };
+  assert.equal(await size(ds.describe(text, short)), 2);
+  // the callback belongs to one query
+  assert.equal(await size(ds.describe(text)), 3);
+  const queryDefaults = { describe: () => 'CONSTRUCT {} WHERE {}' };
+  const defaults = resource(t, Dataset.memory({ queryDefaults }));
+  await defaults.update('INSERT DATA { <urn:a> <urn:p> 1 }');
+  assert.equal(await size(defaults.describe(describe)), 0);
+});
+
+test('a failed DESCRIBE callback fails its query and holds none past its controls', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  await ds.update('INSERT DATA { <urn:a> <urn:p> 1 }');
+  const run = async (callback, options) =>
+    (await ds.describe(describe, { ...options, describe: callback })).toArray();
+  await assert.rejects(
+    run(() => {
+      throw new RangeError('private text');
+    }),
+    (error) => /threw RangeError/.test(error.message) && !/private text/.test(error.message),
+  );
+  await assert.rejects(
+    run(async () => 'CONSTRUCT WHERE { ?resource ?p ?o }'),
+    /must answer synchronously/,
+  );
+  await assert.rejects(
+    run(async () => {
+      throw new Error('late');
+    }),
+    /must answer synchronously/,
+  );
+  await assert.rejects(
+    run(() => 3),
+    /returned number/,
+  );
+  await assert.rejects(
+    run(() => null),
+    /returned null/,
+  );
+  await assert.rejects(
+    run(() => 'SELECT * { ?s ?p ?o }'),
+    /CONSTRUCT/,
+  );
+  // an abort before a result exists rejects with its reason, and one that ends a pull
+  // of a streamed result with a cancellation
+  const reason = new Error('stop');
+  for (const [execution, expected] of [
+    ['eager', reason],
+    ['streaming', CancelledError],
+  ]) {
+    const controller = new AbortController();
+    await assert.rejects(
+      run(
+        () => {
+          controller.abort(reason);
+          return 'CONSTRUCT WHERE { ?resource ?p ?o }';
+        },
+        { execution, signal: controller.signal },
+      ),
+      expected,
+    );
+  }
+  for (const options of [{ handler: 3 }, { handler: () => '', mode: 'cbd' }])
+    await assert.rejects(
+      async () => ds.describe(describe, { describe: options }),
+      InvalidInputError,
+    );
+  // a setting is stored with the dataset, which a function cannot be
+  await assert.rejects(ds.settings.describe.set({ handler: () => '' }), UnsupportedError);
+  await assert.rejects(ds.settings.describe.set(() => ''));
 });
 
 test('local options reject ignored controls and malformed values before execution', async (t) => {

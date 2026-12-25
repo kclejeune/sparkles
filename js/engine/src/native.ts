@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 /** A cancellation token that native calls poll. */
 export interface NativeCancellation {
   cancel(): void;
+  /** Register the DESCRIBE callback of this token's query, for `describe.callback`. */
+  describe(callback: (resource: string | null) => string): number;
 }
 /**
  * A batch of a result: the terms' text and one array with a header, the term entries

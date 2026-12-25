@@ -23,12 +23,14 @@ import {
   LazyBindings,
   factory,
   encodeTerm,
+  decodeTerm,
   wireCells,
   resolveQueryOptions,
   snapshotDefaults,
   supportedOptions,
   updateKeys,
   type QueryDefaults,
+  type DescribeCallback,
   type QueryAdministration,
   storedGraphName,
   nativeError,
@@ -273,10 +275,48 @@ function makeProgress(onProgress?: (event: ProgressEvent) => void): {
     },
   };
 }
-function wireOptions(options: QueryOptions | UpdateOptions = {}) {
-  return JSON.stringify(wireObject(options));
+/** The largest query text, in UTF-16 units, that a DESCRIBE callback's answer is read to. */
+const DESCRIBE_TEXT = 1024 * 1024;
+/** A name for an error message, which user code chooses and so is cut short. */
+const shortName = (name: unknown) =>
+  typeof name === 'string' && name ? name.slice(0, 100) : 'a value';
+/**
+ * A DESCRIBE callback as the native module calls it (see `NativeCancellation.describe`). It
+ * never throws, and an error's text stays here, since it may hold the caller's data.
+ */
+function nativeDescribe(callback: DescribeCallback) {
+  return (resource: string | null) => {
+    if (resource === null) return 'e';
+    try {
+      const text: unknown = callback(decodeTerm(JSON.parse(resource)));
+      if (typeof text === 'string')
+        return text.length > DESCRIBE_TEXT
+          ? 'ethe DESCRIBE callback returned more than 1 MiB of text'
+          : `q${text}`;
+      if (typeof (text as any)?.then === 'function') {
+        Promise.resolve(text).catch(() => {});
+        return 'ethe DESCRIBE callback returned a promise and must answer synchronously';
+      }
+      return `ethe DESCRIBE callback returned ${text === null ? 'null' : typeof text}, not a string`;
+    } catch (error) {
+      try {
+        return `ethe DESCRIBE callback threw ${shortName((error as any)?.name)}`;
+      } catch {
+        return 'ethe DESCRIBE callback threw a value';
+      }
+    }
+  };
 }
-function wireObject(options: QueryOptions | UpdateOptions) {
+const describeCallback = (options: QueryOptions | UpdateOptions) => {
+  const describe = 'describe' in options ? options.describe : undefined;
+  if (typeof describe === 'function') return describe;
+  return typeof describe === 'object' ? describe?.handler : undefined;
+};
+/** `cancel` is the token of the query that the options are for, which owns its callback. */
+function wireOptions(options: QueryOptions | UpdateOptions = {}, cancel?: NativeCancellation) {
+  return JSON.stringify(wireObject(options, cancel));
+}
+function wireObject(options: QueryOptions | UpdateOptions, cancel?: NativeCancellation) {
   const { signal, onProgress: _onProgress, ...rest } = options;
   if ('inference' in options) {
     const limit = options.inference?.maxDerived;
@@ -284,6 +324,13 @@ function wireObject(options: QueryOptions | UpdateOptions) {
       throw new InvalidInputError('maxDerived must be a positive safe integer');
   }
   const object: any = { ...rest };
+  const describe = describeCallback(options);
+  if (describe) {
+    if (!cancel) throw new UnsupportedError('This operation does not support a DESCRIBE callback');
+    const { handler: _handler, ...limits } =
+      typeof object.describe === 'object' ? object.describe : ({} as any);
+    object.describe = { ...limits, callback: cancel.describe(nativeDescribe(describe)) };
+  }
   delete object.factory;
   delete object.answersWhenStopped;
   delete object.onProgress;
@@ -319,8 +366,8 @@ function updateResult(text: string): UpdateResult {
   };
 }
 /** A query's wire options, asking for the first batch to come with the result. */
-function queryWireOptions(options: QueryOptions) {
-  const object = wireObject(options);
+function queryWireOptions(options: QueryOptions, cancel: NativeCancellation) {
+  const object = wireObject(options, cancel);
   object.continueTerms = !options.factory;
   object.firstBatch = [
     options.batchSize ?? defaults.batchSize,
@@ -721,7 +768,7 @@ export class Dataset extends Queryable implements QueryAdministration {
               name,
               JSON.stringify(params),
               version === undefined ? undefined : unsigned(version),
-              queryWireOptions(options),
+              queryWireOptions(options, cancel),
               cancel,
             ),
           ),
@@ -1400,15 +1447,15 @@ export class Dataset extends Queryable implements QueryAdministration {
   }
   protected read(text: string, options: QueryOptions) {
     return this.run(options, (cancel) =>
-      this.handle.query(text, queryWireOptions(options), cancel),
+      this.handle.query(text, queryWireOptions(options, cancel), cancel),
     );
   }
   /** @internal */
   async executePrepared(handle: NativePreparedQuery, options: QueryOptions): Promise<QueryResult> {
     options = this.queryOptions({ baseIri: undefined, prefixes: undefined, ...options });
-    return this.run(options, (cancel) => handle.execute(queryWireOptions(options), cancel)).then(
-      (res) => this.result(res, options),
-    );
+    return this.run(options, (cancel) =>
+      handle.execute(queryWireOptions(options, cancel), cancel),
+    ).then((res) => this.result(res, options));
   }
   protected override result(
     handle: NativeResult,
@@ -2045,10 +2092,10 @@ export class Dataset extends Queryable implements QueryAdministration {
       throw new UnsupportedError('queryToStream does not use a term factory');
     if (options.execution === 'eager' && options.allowMaterialization === false)
       throw new UnsupportedError('Eager execution requires materialization');
-    const wire = wireOptions(options);
+    const wire = describeCallback(options) ? undefined : wireOptions(options);
     const { stream, open } = this.byteStream(
       options,
-      (cancel) => this.handle.queryStream(text, wire, cancel),
+      (cancel) => this.handle.queryStream(text, wire ?? wireOptions(options, cancel), cancel),
       maxBytes,
     );
     const { contentType } = await open();
@@ -2464,7 +2511,7 @@ export class Transaction extends Queryable {
         'Transaction queries require eager execution and do not acquire a reader permit',
       );
     return this.call(options, (cancel) =>
-      this.handle.query(text, queryWireOptions(options), cancel),
+      this.handle.query(text, queryWireOptions(options, cancel), cancel),
     );
   }
   async update(text: string, options: UpdateOptions = {}) {

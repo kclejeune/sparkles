@@ -1104,6 +1104,16 @@ test('a JSON reviver without source context cannot erase a budget field', async 
   }
 });
 
+test('a remote query refuses a DESCRIBE callback', async () => {
+  const fetch = async () => assert.fail('nothing is sent');
+  const ds = new SparklesClient('http://example.test', { fetch }).dataset('kb');
+  for (const describe of [() => '', { handler: () => '' }])
+    await assert.rejects(
+      async () => ds.describe('DESCRIBE <urn:a>', { describe }),
+      UnsupportedError,
+    );
+});
+
 test('Fetch defaults are private, copied at construction and replaced per query', async () => {
   const requests = [];
   const fetch = async (request) => {

@@ -10,6 +10,7 @@ mod admin;
 mod backups;
 mod catalog;
 mod credit;
+mod describe;
 mod environment;
 mod input;
 mod prepared;
@@ -178,6 +179,8 @@ fn receipt(r: &sparkles::commit::Receipt) -> Value {
 pub struct Cancellation {
     flag: Arc<AtomicBool>,
     resources: Arc<environment::Resources>,
+    /// The DESCRIBE callback of the token's query.
+    describe: Mutex<Option<Arc<describe::Bridge>>>,
 }
 #[napi]
 impl Cancellation {
@@ -186,7 +189,11 @@ impl Cancellation {
         let flag = Arc::new(AtomicBool::new(false));
         let resources = environment::resources(env)?;
         resources.flag(&flag);
-        Ok(Self { flag, resources })
+        Ok(Self {
+            flag,
+            resources,
+            describe: Default::default(),
+        })
     }
     #[napi]
     pub fn cancel(&self) {
@@ -380,9 +387,15 @@ fn resolved_read_options(
     // supplied by this read, even when an explicit value equals a built-in default.
     if let Some(value) = v.get("describe") {
         use sparkles::sparql::describe::{DescribeMode, DescribeOptions};
+        let mut callback = None;
         if let Some(mode) = value.as_str() {
             opts.describe.mode = DescribeMode::parse(mode)?;
         } else {
+            let mut value = value.clone();
+            callback = value
+                .as_object_mut()
+                .and_then(|options| options.remove("callback"))
+                .and_then(|id| id.as_u64());
             let request: DescribeOptions = serde_json::from_value(value.clone())
                 .map_err(|e| EngineError::invalid(e.to_string()))?;
             if value.get("mode").is_some() {
@@ -399,6 +412,9 @@ fn resolved_read_options(
                 .lowered(request.max_triples, request.max_depth);
         }
         ds.select_describe_handler(&mut opts);
+        if let Some(id) = callback {
+            describe::attach(&mut opts, id)?;
+        }
     }
     Ok((opts, effective))
 }

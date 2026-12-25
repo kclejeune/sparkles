@@ -427,6 +427,8 @@ export class SparklesClient {
       'unionDefaultGraph',
     ] as const)
       if (q[key] !== undefined) throw new UnsupportedError(`Remote queries do not support ${key}`);
+    if (typeof q.describe === 'object' && q.describe.handler !== undefined)
+      throw new UnsupportedError('Remote queries do not support a DESCRIBE callback');
     return q;
   }
   private transport: (
