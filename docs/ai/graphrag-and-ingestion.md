@@ -75,7 +75,7 @@ The [shared entity profile](../specs/A01-shared-entity-representation/README.md)
 
 Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)), running `quads`, `classify`, and maintained `analysis` jobs alongside lease-fenced Git sync. A rebuildable ready-time index dispatches under per-principal bounds, publish fences, and submitter-worker grant intersection. Workers hold epoch leases and commit quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules ([jobs API](../API.md#durable-jobs), [guide](../USAGE.md#running-durable-jobs)).
 
-Maintained `analysis` runs record immutable input manifests, conservative read dependencies, invalidation on input or policy edits, guarded full-recompute publication, and redacted cancellation receipts ([F22](../specs/F22-analysis-lifecycle.md)). Terminal families retain idempotency keys for 30 days. Restores pause runs and schedules until review; clones copy definitions with an empty ledger.
+Maintained `analysis` runs record immutable input manifests, conservative read dependencies, invalidation on input or policy edits, guarded full-recompute publication, and redacted cancellation receipts ([F22](../specs/F22-analysis-lifecycle.md)). [`sparkles analysis`](../USAGE.md#maintained-analyses) defines, runs and reconciles them on a local database or a server. Terminal families retain idempotency keys for 30 days. Restores pause runs and schedules until review; clones copy definitions with an empty ledger.
 
 ## Status and limits
 
@@ -83,7 +83,7 @@ Maintained `analysis` runs record immutable input manifests, conservative read d
 |---|---|---|
 | Evidence, valid-time, and entity profiles | Complete | Protected graphs, temporal projections, expiry fencing, and managed resolution; offline replay does not publish. |
 | GraphRAG reports | Core complete | Leiden summaries and refresh budgets; no per-audience report configs per dataset. |
-| Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync; binding worker leases, batch jobs, and CLI analysis commands remain open. |
+| Durable jobs and analyses | Partial | Quads, classify, analysis, and Git sync; batch jobs and the MCP and web UI analysis workflows remain open. |
 
 - **Ingestion limits:** omits images and audio; scanned PDFs need external OCR; office conversion runs outside the query pool; spreadsheet IRI suggestions need exact or folded labels.
 - **GraphRAG limits:** daily token caps can delay refreshes and mark deferred reports with ended evidence `stale`; auto-routing can send global questions to local Ask ([study](../benchmarks/natural-language/RESULTS.md#global-answering)).

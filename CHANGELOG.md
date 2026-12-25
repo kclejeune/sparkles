@@ -44,6 +44,16 @@
 - Fixed gate overrides made through the language bindings, which recorded their principal
   as `<urn:x-sparkles:principal:embedded>` with angle brackets instead of the plain IRI.
 
+### Job workers and maintained analyses
+
+- The Python, Node.js and JVM jobs handles gained `claim`, `renew`, `publish`, `fail`,
+  `resume` and `resolve_delivery` (`resolveDelivery` in Node.js and on the JVM), so an
+  embedded program can run a worker for `quads` jobs. The C library reaches them through
+  its generic dataset operation call.
+- The Node.js jobs handle returns a job's `payload` exactly as it was submitted.
+- Added `sparkles analysis` with `define`, `run`, `status`, `results` and `reconcile` for
+  maintained analyses in a local database or on a server.
+
 ### Batched membership tests
 
 - `Dataset.contains_all` in Rust and Python, `containsAll` on the JVM and `hasAll` in Node

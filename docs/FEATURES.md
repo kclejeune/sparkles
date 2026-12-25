@@ -162,7 +162,8 @@ without calling a model.
 | Record when a claim held | [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile) are separate from commit time. A [temporal query](API.md#temporal-select) selects the claims valid in a period. |
 | Ingest documents | [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts text for search and for fact extraction. |
 | Summarize a large graph | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) describe communities and are marked stale when their evidence changes. |
-| Run work that survives a restart | [Durable jobs](ai/graphrag-and-ingestion.md#durable-jobs) run under the permissions of the user who submitted them. |
+| Run work that survives a restart | [Durable jobs](ai/graphrag-and-ingestion.md#durable-jobs) run under the permissions of the user who submitted them. Workers use HTTP or an [embedded library](USAGE.md#running-durable-jobs). |
+| Keep a count current | A [maintained analysis](USAGE.md#maintained-analyses) stores a count with the commit it read and reports when its inputs have changed. |
 
 ## Visualization and editing
 

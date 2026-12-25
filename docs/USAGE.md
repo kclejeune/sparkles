@@ -3288,6 +3288,30 @@ definition name, payload and idempotency key. It lists runs, inspects one run by
 UUID, requests cancellation, reads deliveries and manages recurring definitions.
 A replay with the same key and payload returns the original run.
 
+The same handle runs a worker for `quads` definitions. `claim` leases the oldest ready
+run and returns its token, and `renew` extends the lease. `publish` commits inserted and
+deleted quads with a checkpoint under an operation UUID, and `fail` records a failure
+that is either transient or final. A lost lease or a stale version is a conflict error,
+and a repeated `publish` with the same UUID returns the original receipt. `resume`
+releases work that a restored backup holds, and `resolve_delivery` (`resolveDelivery` in
+Node.js and on the JVM) retries or discards a dead-letter delivery. `claim` never returns
+an `analysis`, `classify` or Git sync run. The C library reaches the same operations
+through its generic dataset operation call.
+
+```python
+import uuid
+
+lease = ds.jobs.claim(["collect-advisories"])
+if lease is not None:
+    ds.jobs.publish(
+        lease["run"],
+        lease["token"],
+        str(uuid.uuid4()),
+        insert=['<urn:a> <urn:p> "1" <https://example.org/advisories> .'],
+        checkpoint="page-42",
+    )
+```
+
 The gate handle reads and sets required suite IRIs by branch and pages through
 previous runs. The [C interface](#merge-gates-from-c) offers the same operations. A gate override through `gate.merge` requires `source`, `target`,
 `expectSource`, `expectTarget`, `expectSourceId`, `expectTargetId`, a nonempty
@@ -3310,6 +3334,38 @@ the next slot and skipped count.
 A restored backup holds runs, deliveries and schedules for dataset administrators
 to review before resuming them. A clone accepts new work under the copied registered
 definitions and starts with no scheduled occurrences or deliveries.
+
+### Maintained analyses
+
+A maintained analysis counts the quads of its named graphs at a pinned commit and keeps
+the result with the manifest of its inputs. `sparkles analysis` manages analyses in a
+local database with `--loc`, or on a server with `--server URL --dataset NAME`, where
+they need unrestricted `admin` on the dataset.
+
+```sh
+sparkles analysis define facts --graph https://example.org/facts --loc db
+sparkles analysis run facts --predicate https://example.org/cites --loc db
+sparkles analysis results facts --loc db
+sparkles analysis reconcile facts --loc db
+```
+
+`define` registers the graphs and the administrator that owns the analysis, and keeps
+the other job definitions. It refuses to change an analysis whose run has not ended.
+Any change of the jobs settings makes earlier results stale. The command reads the
+settings and writes them back, so it can overwrite an edit that another client makes on
+the server at the same moment.
+
+`run` pins the current commit and evaluates the plan that `--predicate`, `--automatic`,
+`--valid-for-ms` and `--destination` describe, or the JSON plan in `--plan`. A local
+command evaluates the run before it returns. On a server the background reconciler
+evaluates it, and `--wait SECONDS` waits for the end of the run. The report names the
+durable run and, for a server, its route `/$/jobs/{ds}/{run}`, which stays valid after a
+restart. The command exits with code 1 when the run failed or the wait ended first.
+
+`results` prints the installed result with its freshness, and `status` prints the
+definition with its newest run or the run in `--run`. `reconcile` evaluates the newest
+plan again when its result is not current, and starts nothing when it is. After a change
+of the definition or another jobs setting, `run` starts the next evaluation.
 
 ## Sending notifications
 

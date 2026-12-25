@@ -6,12 +6,13 @@
 > recomputation) and the core Phase 2 C26 publication and invalidation path (automatic
 > invalidation, guarded full-recompute publication over C26 `analysis` jobs and dataset
 > reader 13) shipped in Wave D12 (`ec06c4577`, closing item 899). Phase 2 includes C27
-> timers. Item 901 covers the remaining job workflows. Phase 3 incremental
-> maintenance over F13, configurable auto-refresh
+> timers and the `sparkles analysis` command. Item 901 covers the remaining MCP and web UI
+> workflows. Phase 3 incremental maintenance over F13, configurable auto-refresh
 > debounce/backoff/quotas and redacted orphaned-UUID listing remain in Wave G under
 > [item 340](../ROADMAP-DETAILS.md#tier-1-now).
 >
-> **User docs:** [API: Durable jobs](../API.md#durable-jobs).
+> **User docs:** [API: Durable jobs](../API.md#durable-jobs) and
+> [Usage: Maintained analyses](../USAGE.md#maintained-analyses).
 >
 > The [Outcome](#outcome) records what shipped and what remains.
 
@@ -284,7 +285,9 @@ Direct SPARQL or Graph Store mutations of managed lifecycle pointers are refused
 
 ## 8. Routes and surfaces
 
-The following routes are proposed additions, not existing endpoints.
+The following routes are proposed additions, not existing endpoints. The shipped surfaces
+use the [C26 jobs routes](../API.md#durable-jobs) instead, as the [Outcome](#outcome)
+records.
 
 | Route | Contract |
 |---|---|
@@ -438,9 +441,29 @@ from an unchecked version 1 pin. Version 1 assessments become stale on upgrade.
 Automatic analyses refresh under a new pin, and manual analyses require a new
 submission. The reader rejects unknown manifest versions.
 
+Item 901 (`bda913505`) added `sparkles analysis define|run|status|results|reconcile`
+(`crates/sparkles-server/src/cli/commands/analysis.rs`) for a local database and for a
+server. It uses the jobs settings and run routes, so the `/$/analyses` routes of §8 were
+not added. The differences from §8 are these:
+
+* **Definitions.** `define` reads the jobs settings and writes them back without
+  `If-Match`. It refuses to change a definition whose run has not ended, since a run
+  accepted under an earlier revision is never claimed.
+* **Evaluation.** A local command claims and evaluates its run in the process through
+  `Jobs::evaluate_analysis_with_fence`, which the background reconciler also uses. On a
+  server the reconciler evaluates the run.
+* **Task identity.** No process-local task wraps a durable run, so `run` and `reconcile`
+  return the run's UUID and its `/$/jobs/{ds}/{run}` route in place of a task link.
+* **Reconciliation.** `reconcile` submits the newest run's plan again under a key derived
+  from that run, so a repeated request does not queue a second run. It always recomputes
+  in full.
+
 ### Remaining scope
 
-* Item 901 covers the remaining CLI, binding, MCP and web UI workflows.
+* **MCP and web UI workflows (item 901).** The MCP `get_job` tool returns an analysis run
+  without its manifest, freshness or assessment, and neither MCP nor the web UI defines,
+  runs or reconciles an analysis. A conditional write of the jobs settings for `define`
+  belongs to the same item.
 * **Phase 3 incremental analysis maintenance (item 340, Wave G).** Maintain eligible
   analyses incrementally over [F13](F13-incremental-views-and-provenance.md) graph views
   and per-fact provenance once item 17 ships.

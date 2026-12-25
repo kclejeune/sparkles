@@ -138,7 +138,7 @@ integrity check read the control state whole. The typed inspection API renders r
 records from the control state. External workers never receive the capability or the raw
 control state. The library's raw `Store` is a trusted interface, and a caller that holds
 it can obtain the capability, as it can already write any quad. The server's job routes,
-and the MCP inspection that item 901 adds, read records only through the jobs handle, so
+and the MCP inspection, read records only through the jobs handle, so
 neither needs a view of its own over the ledger.
 
 A write-time guard validates the business quads of a commit and never sees its control
@@ -864,7 +864,7 @@ cancel work and retry a job or delivery. The UI derives the retry key from the
 failed or cancelled run ID. Retrying that run after a lost response or page reload
 uses the same key. A new run has its own retry key.
 
-Embedded Python, Node.js and JVM handles submit and cancel jobs, inspect runs and deliveries and manage recurring definitions. MCP routes the corresponding operations through the authenticated caller. Worker leases and publication remain separate operations.
+Embedded Python, Node.js and JVM handles submit and cancel jobs, inspect runs and deliveries and manage recurring definitions. MCP routes the corresponding operations through the authenticated caller. The same handles claim, renew, publish, fail and resume runs and resolve deliveries, as the end of this section records.
 
 Item 339 delivered the generic durable ledger, transactional delivery outbox
 and recurring definitions. [Ontology classification](../API.md#automatic-classification)
@@ -971,7 +971,7 @@ Several parts of the design wait for later items. The idle overhead of the contr
 and its checkpoints is verified under item 935. Current task records and the C21
 operator notification queue remain process-local. The `analysis` kind shipped under
 item 899 (`ec06c4577`), while the batch kind is item 900, clones that keep job records
-are item 936, and the bindings and MCP are item 901.
+are item 936. The bindings shipped under item 901.
 
 Items 902, 903 and 934 landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
 `crates/sparkles/src/jobs/index.rs` maintains a rebuildable in-memory dispatch index
@@ -1032,8 +1032,16 @@ Item 339 covers Phase 2. Wave D12 (`ec06c4577`) closed item 899 by registering t
 `analysis` kind (`KIND_ANALYSIS`) over C26 with F22 unchanged-input and freshness checks
 under the writer, dataset reader 13 (`ANALYSIS_READER`), privacy-preserving redacted
 cancellation receipts for administrators lacking inspection rights and the background
-analysis reconciler. Items 900 and 901 remain for batch publication and binding/MCP
-handles.
+analysis reconciler. Item 900 remains for batch publication.
+
+Item 901 (`07614bb34`) added the worker operations to the Python, Node.js and JVM jobs
+handles and to the generic dataset operation of the C library. The operations are
+`claim`, `renew`, `publish`, `fail`, `resume` and `resolveDelivery`, and all of them go
+through `crates/sparkles-binding-support/src/services.rs`. They act as the embedded
+principal, map a lost lease, a stale version and a publication conflict to the bindings'
+conflict error, and return the original receipt for a repeated publication UUID. An
+embedded worker claims only `quads` runs, so `analysis`, `classify` and Git sync runs
+stay with their own workers. The Rust HTTP client `sparkles-client` has no jobs handle.
 
 Phase 3's first registered maintenance kind is `classify`, which roadmap item 589 adds as
 [F24's durable and automatic classification](F24-owl-classification/SPEC.md#durable-and-automatic-classification)
