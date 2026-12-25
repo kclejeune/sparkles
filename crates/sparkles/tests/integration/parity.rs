@@ -1005,17 +1005,34 @@ fn entries() -> Vec<(&'static str, Entry)> {
             ds.validation().guard().reset();
         }),
         op!("getValidationTimeline", "validation.guard.quality", |ds| {
-            let guard = ds.validation().guard().get().unwrap();
-            let record = guard.quality(any()).unwrap().reader().unwrap();
+            let record = ds
+                .validation()
+                .guard()
+                .get()
+                .unwrap()
+                .quality(any())
+                .unwrap()
+                .reader()
+                .unwrap();
             record.timeline(&any(), &|_| Ok(()));
         }),
         op!("getValidationResults", "validation.guard.quality", |ds| {
-            let guard = ds.validation().guard().get().unwrap();
-            guard.quality(any()).unwrap().head(any(), |_| true);
+            ds.validation()
+                .guard()
+                .get()
+                .unwrap()
+                .quality(any())
+                .unwrap()
+                .head(any(), |_| true);
         }),
         op!("queryValidationResults", "validation.guard.quality", |ds| {
-            let guard = ds.validation().guard().get().unwrap();
-            guard.quality(any()).unwrap().head(any(), |_| true);
+            ds.validation()
+                .guard()
+                .get()
+                .unwrap()
+                .quality(any())
+                .unwrap()
+                .head(any(), |_| true);
         }),
         server_only!("backfillValidation", Tasks),
         server_only!("findIntroducingCommits", Tasks),
