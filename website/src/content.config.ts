@@ -15,6 +15,9 @@ const { schema } = docsCollection({
     // Nimbus docs are agent-friendly by default. Set `audience: human`
     // to flag a page that's written primarily for human readers.
     audience: z.literal("human").optional(),
+    // `description` is metadata for search and link previews. A page shows a line
+    // under its title only when it sets `subtitle`.
+    subtitle: z.string().trim().min(1).optional(),
   },
 });
 

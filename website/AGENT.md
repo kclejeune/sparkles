@@ -64,6 +64,8 @@ Content here.
 ## Section heading
 ```
 
+The `description` is metadata for search results, link previews and agent exports, and the page does not show it. A page shows a line under its title only when its frontmatter sets `subtitle`, which is rare and stays within twelve words.
+
 Rules:
 
 - **Title comes from the `# Heading`.** The loader copies it into the entry's `title`, and the layout renders it, so the site drops the body's own H1. A `title:` in frontmatter overrides it.
