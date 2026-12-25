@@ -904,7 +904,7 @@ impl Describer<'_> {
                 .is_none_or(|p| !Arc::ptr_eq(&p.query, &query))
             {
                 // Release the previous query's charge before admitting the next.
-                prepared = None;
+                drop(prepared);
                 prepared = Some(Prepared::new(ctx, query).inspect_err(latch)?);
             }
             let Some(q) = &prepared else { continue };
