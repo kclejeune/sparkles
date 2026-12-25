@@ -6,7 +6,7 @@
 import type { BranchList, Receipt, Task, UploadProgress } from './api';
 import { MAIN, splitTarget, validBranchName } from './branches';
 import type { Whoami } from './auth';
-import { fmtRemaining } from './format';
+import { fmtBytes, fmtCompact, fmtRemaining } from './format';
 import { hasReceiptFields } from './reviewed-revision';
 
 export type UploadRevision = Readonly<{
@@ -232,7 +232,23 @@ export function uploadInput(
 export type UploadStage =
   | { kind: 'indeterminate' | 'waiting' }
   | { kind: 'sending'; percent: number }
-  | { kind: 'loading'; percent: number; detail: string };
+  | { kind: 'loading'; percent: number; detail: string; files?: LoadFiles };
+
+export type LoadFile = {
+  name: string;
+  state: 'pending' | 'parsing' | 'done' | 'failed';
+  /** How much of the file is parsed, or null when its size is not known. */
+  percent: number | null;
+  detail: string;
+};
+
+/** The files of a load of several files. */
+export type LoadFiles = {
+  /** The files that the server lists, which can be fewer than there are. */
+  shown: LoadFile[];
+  count: number;
+  done: number;
+};
 
 export function uploadStage({ loaded, total }: UploadProgress): UploadStage {
   if (total <= 0) return { kind: 'indeterminate' };
@@ -242,15 +258,63 @@ export function uploadStage({ loaded, total }: UploadProgress): UploadStage {
 
 /** The stage of an upload whose load the server lists as the running task `t`. */
 export function loadStage(
-  t: Pick<Task, 'progress' | 'message' | 'phase' | 'estimatedRemainingMs'>,
+  t: Pick<Task, 'progress' | 'message' | 'phase' | 'estimatedRemainingMs' | 'detail'>,
 ): UploadStage {
+  const files = loadFiles(t.detail);
   return {
     kind: 'loading',
     percent: Math.floor(100 * Math.min(1, Math.max(0, t.progress ?? 0))),
     detail: [t.message ?? t.phase, fmtRemaining(t.estimatedRemainingMs)]
       .filter(Boolean)
       .join(' · '),
+    ...(files && { files }),
   };
+}
+
+const amount = (n: unknown) => (typeof n === 'number' && n >= 0 ? n : null);
+
+function loadFile(value: unknown): LoadFile | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { name, state, bytes, totalBytes, quads, estimatedRemainingMs } = value as Record<
+    string,
+    unknown
+  >;
+  if (typeof name !== 'string') return null;
+  if (state === 'pending') return { name, state, percent: 0, detail: 'Waiting' };
+  if (state === 'failed') return { name, state, percent: null, detail: 'Failed' };
+  const read = amount(quads) ? `${fmtCompact(amount(quads)!)} quads` : '';
+  if (state === 'done')
+    return { name, state, percent: 100, detail: ['Done', read].filter(Boolean).join(' · ') };
+  if (state !== 'parsing') return null;
+  const total = amount(totalBytes);
+  const taken = amount(bytes) ?? 0;
+  const percent = total ? Math.floor((100 * Math.min(taken, total)) / total) : null;
+  return {
+    name,
+    state,
+    percent,
+    detail: [
+      percent === null ? fmtBytes(taken) : `${percent}%`,
+      read,
+      fmtRemaining(amount(estimatedRemainingMs)),
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  };
+}
+
+/**
+ * The files in a load task's `detail`, or undefined for a single file, whose progress is
+ * that of the load, and for a server that does not list them.
+ */
+export function loadFiles(detail: unknown): LoadFiles | undefined {
+  const { files, fileCount, filesDone } = (detail ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(files)) return;
+  const shown = files.map(loadFile).filter((file) => file !== null);
+  const count = Math.max(amount(fileCount) ?? 0, shown.length);
+  if (count < 2) return;
+  const done = amount(filesDone) ?? shown.filter((file) => file.state === 'done').length;
+  return { shown, count, done };
 }
 
 /** An id for the `X-Request-Id` header. `randomUUID` is missing on a plain http origin. */

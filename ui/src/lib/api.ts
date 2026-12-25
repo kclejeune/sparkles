@@ -377,7 +377,7 @@ export type Task = {
   estimatedRemainingMs?: number;
   /** `DELETE /$/tasks/{id}` may stop it; absent on servers that predate cancellation. */
   cancellable?: boolean;
-  /** The typed result of a finished task (a backup summary, verify or GC report, policy run). */
+  /** What a running load reads (`files`, `fileCount`, `filesDone`), or the typed result of a finished task (a backup summary, verify or GC report, policy run). */
   detail?: unknown;
 };
 

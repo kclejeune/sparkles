@@ -18,6 +18,7 @@ import {
   uploadInput,
   uploadSessionKey,
   uploadStage,
+  loadFiles,
   loadStage,
   newRequestId,
   UPLOAD_ACCEPT,
@@ -261,6 +262,53 @@ describe('upload batches', () => {
       percent: 0,
       detail: 'parsing',
     });
+  });
+
+  it('describes each file of a load of several files', () => {
+    const files = [
+      { name: 'a.ttl', state: 'done', bytes: 100, totalBytes: 100, quads: 1_200_000 },
+      {
+        name: 'b.nt.gz',
+        state: 'parsing',
+        bytes: 429,
+        totalBytes: 1000,
+        quads: 0,
+        estimatedRemainingMs: 9000,
+      },
+      { name: 'c.nt', state: 'parsing', bytes: 2048, quads: 10 },
+      { name: 'd.nt', state: 'pending', bytes: 0, totalBytes: 10, quads: 0 },
+      { name: 'e.nt', state: 'failed', bytes: 5, totalBytes: 10, quads: 0 },
+    ];
+    const detail = { requestId: 'r1', files, fileCount: 120, filesDone: 90 };
+    const stage = loadStage({ progress: 0.2, phase: 'parsing', detail });
+    expect(stage).toEqual({
+      kind: 'loading',
+      percent: 20,
+      detail: 'parsing',
+      files: {
+        count: 120,
+        done: 90,
+        shown: [
+          { name: 'a.ttl', state: 'done', percent: 100, detail: 'Done · 1.2M quads' },
+          { name: 'b.nt.gz', state: 'parsing', percent: 42, detail: '42% · ~9s remaining' },
+          { name: 'c.nt', state: 'parsing', percent: null, detail: '2.0 KiB · 10 quads' },
+          { name: 'd.nt', state: 'pending', percent: 0, detail: 'Waiting' },
+          { name: 'e.nt', state: 'failed', percent: null, detail: 'Failed' },
+        ],
+      },
+    });
+  });
+
+  it('lists no files for a single file or a server that does not report them', () => {
+    const file = { name: 'a.ttl', state: 'parsing', bytes: 1, totalBytes: 2, quads: 0 };
+    expect(loadFiles({ files: [file], fileCount: 1, filesDone: 0 })).toBeUndefined();
+    for (const detail of [undefined, null, {}, { requestId: 'r1' }, { files: 'a.ttl' }])
+      expect(loadFiles(detail)).toBeUndefined();
+    expect(loadStage({ phase: 'parsing', detail: { files: [file] } })).not.toHaveProperty('files');
+    // An entry that this console cannot read is left out but still counted.
+    expect(
+      loadFiles({ files: [file, null, { ...file, state: 'later' }], fileCount: 3 }),
+    ).toMatchObject({ count: 3, done: 0, shown: [{ name: 'a.ttl', percent: 50 }] });
   });
 
   it('names each request with a header-safe id', () => {

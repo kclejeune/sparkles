@@ -1,4 +1,5 @@
 <script lang="ts">
+  import LoadFiles from '$components/LoadFiles.svelte';
   import TableSample from '$components/TableSample.svelte';
   import { headUrl } from '$lib/skos';
   function importTarget(el: HTMLElement) {
@@ -847,6 +848,7 @@ ex:PersonShape a sh:NodeShape ;
             : 'Stop request'}
       </button>
     </div>
+    {#if stage.kind === 'loading' && stage.files}<LoadFiles files={stage.files} />{/if}
   {/if}
 {/snippet}
 
