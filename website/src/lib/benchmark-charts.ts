@@ -4787,8 +4787,8 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
     const r = requireRow(idxBuilds, (row) => pattern.test(row[0] ?? ""), desc);
     const tCell = cell(r, 1);
     const spM = /^([^\s]+)\s*s/.exec(tCell.trim());
-    const fuM = /Fuseki\s+([^\s,)]+)/.exec(tCell);
-    const qlM = /QLever\s+([^\s,)]+)/.exec(tCell);
+    const fuM = /Fuseki\s+([^\s)]+?)(?=,\s|\)|$)/.exec(tCell);
+    const qlM = /QLever\s+([^\s)]+?)(?=,\s|\)|$)/.exec(tCell);
     if (!spM || !fuM || !qlM) throw new Error(`benchmark-charts: could not parse FT build cell "${tCell}"`);
     const spSec = parsePositivePlainDecimal(spM[1]!, `${desc} Sparkles`);
     const qlSec = parsePositivePlainDecimal(qlM[1]!, `${desc} QLever`);
@@ -7910,7 +7910,7 @@ export function buildOwlReasoningImpactChart(
   const q7AfterSec = parsePositivePlainDecimal(cell(q7Row, colIndex(q7Table, /^Operators$/i)), "OWL2Bench q7");
   const rlPair = parseBeforeAfterPair(
     benchmarksMd,
-    /OWL2Bench Q7\]\([^)]*\)\s+on Forge \((\d+(?:\.\d+)?)\s*s to (\d+(?:\.\d+)?)\s*s\)/i,
+    /OWL2Bench Q7\]\([^)]*\)\s+on Forge \(([^\s()]+)\s*s to ([^\s()]+)\s*s\)/i,
     "RL closure operators pair in BENCHMARKS.md",
   );
   if (Math.abs(rlPair.after - q7AfterSec) > 1e-6) {
@@ -7920,12 +7920,12 @@ export function buildOwlReasoningImpactChart(
   // 2. EL classifier redesign: ORE 1559, 8 threads (Atlas)
   const elRedesignOpt = parseBeforeAfterPair(
     optimizationsMd,
-    /ORE 1559[\s\S]{0,200}?cut classification from ([\d,]+) to ([\d,]+) ms/i,
+    /ORE 1559[\s\S]{0,200}?cut classification from ([^\s]+) to ([^\s]+) ms/i,
     "ORE 1559 pair in reasoning/optimizations.md",
   );
   const elRedesignBench = parseBeforeAfterPair(
     benchmarksMd,
-    /ORE 1559\s+\(([\d,]+)\s+to\s+([\d,]+)\s*ms,\s*(?:8 threads|8T),\s*Atlas\)/i,
+    /ORE 1559\s+\(([^\s()]+)\s+to\s+([^\s()]+)\s*ms,\s*(?:8 threads|8T),\s*Atlas\)/i,
     "ORE 1559 pair in BENCHMARKS.md",
   );
   if (elRedesignOpt.before !== elRedesignBench.before || elRedesignOpt.after !== elRedesignBench.after) {
@@ -7942,7 +7942,7 @@ export function buildOwlReasoningImpactChart(
   const automataCell = cell(ore9654Row, colIndex(automataTable, /classification time/i));
   const automataPair = parseBeforeAfterPair(
     automataCell,
-    /([\d,]+)\s*→\s*([\d,]+)\s*ms/i,
+    /^\s*([^\s→]+)\s*→\s*([^\s]+)\s*ms\s*$/i,
     "ORE 9654 automata reduction cell",
   );
 
@@ -7956,7 +7956,7 @@ export function buildOwlReasoningImpactChart(
   const chebiAfterMs = parsePositivePlainDecimal(cell(chebi8Row, colIndex(elkTable, /^Classifier$/)), "ChEBI 8T");
   const parallelElPair = parseBeforeAfterPair(
     benchmarksMd,
-    /ChEBI lite\s+\(([\d,]+)\s+to\s+([\d,]+)\s*ms,\s*(?:8 threads|8T),\s*Forge\)/i,
+    /ChEBI lite\s+\(([^\s()]+)\s+to\s+([^\s()]+)\s*ms,\s*(?:8 threads|8T),\s*Forge\)/i,
     "ChEBI lite parallel EL pair in BENCHMARKS.md",
   );
   if (Math.abs(parallelElPair.after - chebiAfterMs) > 1e-6) {
@@ -7973,7 +7973,7 @@ export function buildOwlReasoningImpactChart(
   const linksAfterSec = parsePositivePlainDecimal(cell(links4Row, colIndex(linksTable, /saturation/i)), "ORE 8737 saturation");
   const batchedLinksPair = parseBeforeAfterPair(
     benchmarksMd,
-    /ORE 8737\]\([^)]*\)\s+saturation \((\d+(?:\.\d+)?) to (\d+(?:\.\d+)?)\s*s;/i,
+    /ORE 8737\]\([^)]*\)\s+saturation \(([^\s()]+) to ([^\s()]+)\s*s;/i,
     "ORE 8737 batched Horn links pair in BENCHMARKS.md",
   );
   if (Math.abs(batchedLinksPair.after - linksAfterSec) > 1e-6) {

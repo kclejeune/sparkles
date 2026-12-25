@@ -831,6 +831,10 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const owlForgeElRel = "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json";
       const owlHornKonRel = "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json";
       const owlHornHerRel = "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json";
+      const loadingRel = "benchmarks/loading/RESULTS.md";
+      const benchmarksRel = "BENCHMARKS.md";
+      const reasoningOptRel = "reasoning/optimizations.md";
+      const reasoningResRel = "benchmarks/reasoning/RESULTS.md";
       for (const rel of [
         nlRel,
         uiTablesRel,
@@ -842,6 +846,10 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         owlForgeElRel,
         owlHornKonRel,
         owlHornHerRel,
+        loadingRel,
+        benchmarksRel,
+        reasoningOptRel,
+        reasoningResRel,
       ]) {
         copyDoc(rel);
       }
@@ -922,7 +930,33 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       fs.writeFileSync(owlElPath, origOwlEl.replace("| `ore_ont_16744` | **4,352** |", "| `ore_ont_16744` | 1e-3 |"));
       invalidateBenchmarkCharts();
       assert.throws(() => getBenchmarkCharts("benchmarks/owl-dl", tmpDocs), /scientific notation/i);
+
+      // Anchored OWL impact pair rejects scientific notation and negative values cleanly.
+      fs.writeFileSync(
+        owlElPath,
+        origOwlEl.replace(/(?<pre>\| 9654 \| )3,088 → (?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/, "$<pre>1e-3 → 762 ms$<post>"),
+      );
+      invalidateBenchmarkCharts();
+      assert.throws(() => buildOwlReasoningImpactChart(tmpDocs), /scientific notation/i);
+
+      fs.writeFileSync(
+        owlElPath,
+        origOwlEl.replace(/(?<pre>\| 9654 \| )3,088 → (?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/, "$<pre>-3,088 → 762 ms$<post>"),
+      );
+      invalidateBenchmarkCharts();
+      assert.throws(() => buildOwlReasoningImpactChart(tmpDocs), /non-positive/i);
       fs.writeFileSync(owlElPath, origOwlEl);
+
+      // Full-text build peer parser preserves thousands separators (e.g. Fuseki 1,234.53, QLever 1.88).
+      const loadingPath = path.join(tmpDocs, loadingRel);
+      const origLoading = fs.readFileSync(loadingPath, "utf8");
+      fs.writeFileSync(loadingPath, origLoading.replace("Fuseki 4.53, QLever 1.88", "Fuseki 1,234.53, QLever 1.88"));
+      invalidateBenchmarkCharts();
+      const loadingSection = getBenchmarkCharts("benchmarks/loading", tmpDocs)!;
+      const ftBuild1m = loadingSection.tabs!.flatMap((t) => t.charts).find((c) => c.id === "load-ft-1m")!;
+      assert.equal(ftBuild1m.bars.find((b) => b.label === "Fuseki")!.value, 1234.53);
+      assert.equal(ftBuild1m.bars.find((b) => b.label === "QLever")!.value, 1.88);
+      fs.writeFileSync(loadingPath, origLoading);
     } finally {
       invalidateBenchmarkCharts();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
