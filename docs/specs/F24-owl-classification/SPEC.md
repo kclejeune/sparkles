@@ -93,8 +93,8 @@ the selected graph.
 
 Python, Node.js and MCP accept kept classification selectors for entity and axiom reads. A result ID pins the classification across pages. A miss does not start a classification.
 
-Item 895 has the checks of the module tableau, and the route that users get is unchanged.
-A finished completion graph is now
+Item 895 has the checks of the module tableau and a measurement of settling by search, and
+the route that users get is unchanged. A finished completion graph is now
 [read as a model](#the-module-tableau-and-its-checks) before a test answers that its query
 is satisfiable, and the merge, at-most and choose rules charge their temporary buffers
 before they allocate them. The work also closes an unsound case. A nominal with an at-most
@@ -106,6 +106,47 @@ consistent answer. It now decides the class at each such neighbour, and the chec
 the graph where that rule is turned off. A module whose choices for the new nominals pass
 the bound on steps declines. No taxonomy of
 the 206 readable ORE 2015 DL development files changed from the one before this work.
+
+The measurement classifies without counting, settles the classes that this leaves open
+with the module tableau, and compares the time with that of the run without counting, S
+with U in the table. It ran on `forge`, an Intel host, in five interleaved rounds for each
+of the three named files, with the bounds, the hybrid search and the locality step turned
+off in both arms. The times are medians in milliseconds. They are a first reading and not
+the confirmation that item 1605 asks for.
+
+| File | Threads | Expansion | U | S | S/U | Default |
+|---|---:|---|---:|---:|---:|---:|
+| `ore_ont_6485` | 1 | cautious | 10.5 | 15.3 | 1.45 | 6.6 |
+| `ore_ont_6485` | 1 | eager | 16.0 | 20.9 | 1.31 | 6.7 |
+| `ore_ont_6485` | 4 | cautious | 15.0 | 18.7 | 1.22 | 4.3 |
+| `ore_ont_6485` | 4 | eager | 16.0 | 18.9 | 1.18 | 4.4 |
+| `ore_ont_6952` | 1 | cautious | 5,620 | declined | | 7,516 |
+| `ore_ont_6952` | 1 | eager | 3,535 | declined | | 7,491 |
+| `ore_ont_6952` | 4 | cautious | 3,308 | declined | | 2,871 |
+| `ore_ont_6952` | 4 | eager | 3,461 | declined | | 2,863 |
+| `ore_ont_10140` | 1 | cautious | 7,756 | declined | | 7,740 |
+| `ore_ont_10140` | 1 | eager | 5,676 | declined | | 7,779 |
+| `ore_ont_10140` | 4 | cautious | 5,400 | declined | | 3,072 |
+| `ore_ont_10140` | 4 | eager | 5,662 | declined | | 3,081 |
+
+On `ore_ont_6485` the settlement tests 22 open classes and gives the default's taxonomy,
+which Konclude and HermiT share. On the other two files the coverage pass ends at its
+bound after 2.3 and 4.5 seconds. The rows that the run without counting leaves open are
+then unknown, so there is nothing that a settlement could complete, and the item's target
+of twice the run without counting on all three files is not met. The default completes all
+three.
+
+One round over the other 203 readable development files, at four threads with cautious
+expansion, settles 153 of them. For 83 of these the run without counting is already
+complete, and two are inconsistent. The other 68 needed tests, and 50 of the 68 take more
+than twice their run without counting. The 151 consistent answers have the default's
+taxonomy byte for byte. Konclude has the same hierarchy on 117 of the 118 answers in the
+sweep and the named files that were small enough to compare, and HermiT on all 114 for
+which it has one, which include the file where the two reasoners differ,
+`ore_ont_9540`. The settlement declines 50 files: 25 at the tableau's bound on steps, 20
+with a module outside its fragment, three at the memory limit, one at the coverage bound
+and one at the time limit. The check accepted all 576,483 completions of the sweep, and
+none of the 1,675 joins of two summaries that it tried succeeded.
 
 The check and the charges cost time. Nine interleaved pairs on `forge` compared the build
 before this work, `e2ee1656e`, with this one on the 54 development files that reach the
