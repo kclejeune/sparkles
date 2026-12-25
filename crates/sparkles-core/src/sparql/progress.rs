@@ -520,6 +520,16 @@ impl Progress {
         live.sealed = true;
     }
 
+    /// Settle `failure` as the outcome for good, in one step, so that nothing the query
+    /// reports meanwhile replaces it. A progress that is [sealed](Self::seal) stays as it is.
+    pub fn seal_failed(&self, failure: Outcome) {
+        let mut live = self.live.lock();
+        if !live.sealed {
+            live.end(failure);
+            live.sealed = true;
+        }
+    }
+
     /// Give back the memory that the query was charged for this progress, once its keeper
     /// accounts for its [`retained_bytes`](Self::retained_bytes) or drops it. Seal it
     /// first, so that it does not grow any more.

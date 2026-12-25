@@ -648,8 +648,8 @@ client that leaves before the cursor opens or before it reads the answer, and th
 an unread answer. Those in `stream_idle_tests.rs` cover an answer that times out while its
 body is neither read nor dropped. The tests of `state/running.rs` cover the bounds of the
 ended queries, the order in which a disconnect is settled, the end of an aborted transfer,
-a body dropped during its abort and the memory of an evicted query whose body is still
-held. `progress.test.ts` covers the merging of events, reconnection, the marks and the stop.
+a body dropped during its abort, a producer that reports a cancellation meanwhile, and the
+memory of an evicted query whose body is still held. `progress.test.ts` covers the merging of events, reconnection, the marks and the stop.
 `ui/tests/mock/live-plan.spec.ts` drives the query page, A18 and the server page with a
 scripted stream, and `ui/tests/e2e/live-plan.spec.ts` runs A1 and A7 against a
 server.

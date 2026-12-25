@@ -630,6 +630,16 @@ fn a_published_end_does_not_change() {
     progress.seal(true, false);
     progress.conclude(Outcome::Ok);
     assert_eq!(progress.snapshot().outcome, Some(Outcome::Cancelled));
+    // a failure of the transfer replaces the outcome of the query, and nothing replaces it
+    let (progress, options) = watched();
+    drain(&mut open(&store, "SELECT * { ?p ex:age ?a }", &options).unwrap()).unwrap();
+    progress.seal_failed(Outcome::Timeout);
+    let end = written(&progress);
+    assert_eq!(end["outcome"], "timeout");
+    progress.conclude(Outcome::Cancelled);
+    progress.seal_failed(Outcome::Error);
+    progress.seal(true, true);
+    assert_eq!(written(&progress), end);
 }
 
 /// The end can be published after the plan is and before every operator has its handle.

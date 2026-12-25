@@ -193,7 +193,7 @@ impl Registration {
     pub fn answered(&mut self, failure: Option<Outcome>) {
         self.waiting = false;
         if let Some(outcome) = failure {
-            self.conclude(outcome);
+            self.failed(outcome);
         }
     }
 
@@ -210,7 +210,7 @@ impl Registration {
             // it is gone when it ended with its body before
             let Some(query) = query.upgrade() else { return };
             if let Some(watch) = &query.watch {
-                watch.progress.conclude(outcome);
+                watch.progress.seal_failed(outcome);
             }
             registry.end(&key, &query);
         });
@@ -221,9 +221,11 @@ impl Registration {
         Some(query.watch.as_ref()?.progress.clone())
     }
 
-    fn conclude(&self, outcome: Outcome) {
+    /// The transfer of the answer failed. Its producer can find itself cancelled at any
+    /// moment from now on, so the outcome is final at once.
+    fn failed(&self, outcome: Outcome) {
         if let Some(progress) = self.progress() {
-            progress.conclude(outcome);
+            progress.seal_failed(outcome);
         }
     }
 
@@ -241,7 +243,7 @@ impl Drop for Registration {
         // The abort can be under way and not have told of its cause yet, which came before
         // this drop.
         if let Some(outcome) = self.abort.as_ref().and_then(StreamAbort::cause) {
-            self.conclude(outcome);
+            self.failed(outcome);
         }
         if self.waiting {
             self.gone();
@@ -645,6 +647,49 @@ mod tests {
         abort.fire(Outcome::Cancelled);
         assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
         assert_eq!(ids(&registry.ended.lock()), ["announced", "decided"]);
+    }
+
+    /// A producer finds the cancellation flag of an aborted transfer and reports a
+    /// cancelled query, at any moment while the timeout is made its end.
+    #[test]
+    fn a_producer_does_not_replace_the_cause_of_an_abort() {
+        // between the failure that the body reports and its drop
+        let registry = Arc::new(RunningQueries::default());
+        let (mut held, progress) = registered(&registry, "polled");
+        held.answering();
+        held.answered(Some(Outcome::Timeout));
+        progress.conclude(Outcome::Cancelled);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        drop(held);
+        assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+
+        // while the signal or the drop of the body ends the query
+        for round in 0..500 {
+            let (mut held, progress) = registered(&registry, "raced");
+            let abort = StreamAbort::default();
+            held.end_on(&abort);
+            held.answering();
+            let (started, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        progress.conclude(Outcome::Cancelled);
+                        started.store(true, Ordering::Relaxed);
+                    }
+                });
+                while !started.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                if round % 2 == 0 {
+                    abort.fire(Outcome::Timeout);
+                } else {
+                    abort.record(Outcome::Timeout);
+                }
+                drop(held);
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
+        }
     }
 
     fn ids(ended: &Ended) -> Vec<&str> {
