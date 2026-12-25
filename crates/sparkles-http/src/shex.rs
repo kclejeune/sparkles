@@ -534,7 +534,6 @@ mod enabled {
                 &ds,
                 has_inferred && p.use_inferred,
                 snap.commit,
-                false,
             ))
         })
         .await
@@ -594,7 +593,7 @@ mod enabled {
             let resp = ([(header::CONTENT_TYPE, r.p.format.media_type())], buf).into_response();
             let resp = with_commit(resp, r.ds, commit);
             let resp = super::super::history::history_headers(resp, r.resolved.as_ref(), r.uri);
-            Ok(with_inferences(resp, r.ds, inferences, commit, false))
+            Ok(with_inferences(resp, r.ds, inferences, commit))
         };
         let Some(base) = opts else {
             // none of the guard's data graphs exists: nothing to validate

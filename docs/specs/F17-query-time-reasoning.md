@@ -233,7 +233,8 @@ Materialized facts answer an intensional pattern under `auto` when all of these 
 
 A stale materialization is never read by `auto` unless the dataset setting says
 `"stale": "allow"`. Then a pattern reads it, and the response carries
-`Sparkles-Inferences`. The default is `"stale": "derive"`.
+`Sparkles-Inferences`. The value for a past state is `stale`, or `unknown` when a later
+run replaced the record. The default is `"stale": "derive"`.
 
 ### 4.3 Cost
 

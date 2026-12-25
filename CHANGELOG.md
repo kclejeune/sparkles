@@ -541,7 +541,10 @@
   commits, and a caller who may not read the inferred graph gets no header. The plan's
   reasons under `reasoning=auto` and the ontology routes' `inferences` leave out the same
   details. A query whose `FROM` clause or protocol dataset leaves the inferences out no
-  longer has the header.
+  longer has the header, and neither does one whose caller sees no inferred triple. A
+  query that names the inferred graph now has it under `reasoning=false` too. A past state
+  that `reasoning=auto` read as stale has the value `unknown` once a later run replaced
+  the record.
 - **Read receipt envelope version 1 (C35 Phase 1).** Added `sparkles::read_receipt`, the
   OpenAPI schemas `ReadReceiptV1`, `EffectiveReasoning` and `ReadCaps` with their
   TypeScript client types, and the web UI's shared receipt reader and read states.

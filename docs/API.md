@@ -6241,8 +6241,9 @@ defines each value. The server fills them in as follows.
   `asserted`. An inferred graph without quads is no evidence, unless the last run found
   nothing to infer.
 * `profile` and `freshness` are `unknown` for materialized inferences of a past state,
-  because their record describes the head. `profile` is also `unknown` when the inferred
-  graph has no record or a later run replaced it.
+  because their record describes the head. `freshness` is `stale` when `reasoning=auto`
+  read them although they were stale and no later run has replaced the record. `profile`
+  is also `unknown` when the inferred graph has no record or a later run replaced it.
 * `completionStatus` is `partial` when a `SERVICE SILENT` call failed. It is `truncated`
   when `send` or a DESCRIBE limit stopped the answer. An answer that ends exactly at the
   limit can also be `truncated`, since the server does not look for a further row. A
@@ -6253,7 +6254,11 @@ defines each value. The server fills them in as follows.
   timeout.
 * A caller with a restricted grant gets no `commitsSince`, which would count commits that
   the grant hides. A caller who may not read the inferred graph gets a receipt that
-  mentions no inferences. The `Sparkles-Inferences` header follows the same rules.
+  mentions no inferences. The same holds for a caller whose protections hide every
+  inferred triple.
+* The [`Sparkles-Inferences` header](#reasoning-status-and-diagnostics) states the
+  freshness and count of the receipt. It is absent for fresh inferences, and for those of
+  a past state that `reasoning=auto` did not read as stale.
 
 ### The commit timeline
 
@@ -7250,7 +7255,8 @@ clones and dumps (see below).
 Responses add `Sparkles-At`, the selector in canonical form, and `Sparkles-Head`. For a
 past state they also add `Memento-Datetime`, the commit's time, and
 `Link: <…>; rel="original"` (RFC 7089). `Sparkles-Commit` is the commit read. The
-freshness of inferences (`Sparkles-Inferences`) is reported for the live state only.
+freshness of inferences (`Sparkles-Inferences`) is reported for the live state, and for a
+past state only when `reasoning=auto` read inferences that were not fresh.
 `text:query` supports bounded reads within the current generation and named snapshots
 with their own text index. See [Full-text search](#full-text-search). Vector search
 works at any commit, and a past commit is always searched exactly. Writes with `at`, even `at=head`, are refused with `400` and
@@ -11116,8 +11122,10 @@ Its value is `stale; commits-since=3`, `stale` when the count is unknown, or `un
 Fresh inferences send no header. The body is unchanged. The header is exposed to
 cross-origin clients. A caller with a restricted grant gets `stale` without the count,
 which would tell of commits that the grant hides, and a caller who may not read the
-inferred graph gets no header. A query whose `FROM` clause or protocol dataset leaves the
-inferences out has no header either.
+inferred graph, or whose protections hide every triple of it, gets no header. A query
+whose `FROM` clause or protocol dataset leaves the inferences out has no header either,
+and neither does a query over an inferred graph that was cleared. A query that names the
+inferred graph, as with `FROM` or `GRAPH ?g`, has the header under `reasoning=false` too.
 
 **Automatic re-runs** are off by default.
 `sparkles serve --auto-reason SECS [--auto-reason-max-delay SECS]` re-runs the recorded

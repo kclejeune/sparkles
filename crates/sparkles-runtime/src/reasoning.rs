@@ -219,14 +219,13 @@ pub fn status_line(info: &ReasoningInfo, store: &Store) -> String {
 }
 
 /// The `Sparkles-Inferences` header for a read of commit `seq` that included the
-/// inferred graph; `None` when the inferences are fresh. The header of a `restricted`
-/// caller has no count, which would tell of commits that the caller's grants hide.
-pub fn inferences_header(ds: &Dataset, seq: u64, restricted: bool) -> Option<HeaderValue> {
+/// inferred graph; `None` when the inferences are fresh.
+pub fn inferences_header(ds: &Dataset, seq: u64) -> Option<HeaderValue> {
     let f = ds.dataset.reasoning().freshness_at(seq)?;
     let v = match (f.stale, f.commits_since) {
         (Some(false), _) => return None,
-        (Some(true), Some(n)) if !restricted => format!("stale; commits-since={n}"),
-        (Some(true), _) => "stale".to_string(),
+        (Some(true), Some(n)) => format!("stale; commits-since={n}"),
+        (Some(true), None) => "stale".to_string(),
         (None, _) => "unknown".to_string(),
     };
     HeaderValue::from_str(&v).ok()

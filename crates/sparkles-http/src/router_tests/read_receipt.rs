@@ -364,6 +364,124 @@ async fn an_absent_inferred_graph_is_no_evidence() {
     assert_eq!(header_receipt(&h).unwrap()["evidenceSource"], "asserted");
 }
 
+/// The receipt and `Sparkles-Inferences` state one decision, which does not follow from the
+/// options alone, and a read that asks for no receipt has the same header.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn the_inference_header_follows_what_a_read_could_see() {
+    const PLAIN: &str = "ASK { ?s ?p ?o }";
+    const FROM: &str = "ASK FROM <urn:x-sparkles:inferred> { ?s ?p ?o }";
+    const GRAPH: &str = "ASK { GRAPH <urn:x-sparkles:inferred> { ?s ?p ?o } }";
+    const EVERY: &str = "SELECT * { graph ?g { ?s ?p ?o } }";
+    let (_dir, st, app) = classes(true);
+    let ds = st.get("t").unwrap();
+    ds.dataset
+        .update("INSERT DATA { <http://ex.org/y> a <http://ex.org/C> }")
+        .unwrap();
+    let check = async |params: &str, query: &str, header: Option<&str>| {
+        for execution in ["auto", "streaming"] {
+            let params = format!("execution={execution}&{params}");
+            let asked = format!("receipt=true&{params}");
+            let (_, h) = read(&app, "/t/sparql", &asked, query, JSON).await;
+            let receipt = header_receipt(&h).unwrap();
+            let reasoning = &receipt["effectiveReasoning"];
+            let what = format!("{params} {query}: {receipt}");
+            if header.is_some() {
+                assert_eq!(receipt["evidenceSource"], "materialized", "{what}");
+                assert_eq!(reasoning["freshness"], "stale", "{what}");
+                assert_eq!(reasoning["commitsSince"], 1, "{what}");
+            } else {
+                assert_eq!(receipt["evidenceSource"], "asserted", "{what}");
+                assert_eq!(reasoning["profile"], "none", "{what}");
+            }
+            let (_, unasked) = read(&app, "/t/sparql", &params, query, JSON).await;
+            for h in [&h, &unasked] {
+                let sent = h.get("sparkles-inferences").map(|v| v.to_str().unwrap());
+                assert_eq!(sent, header, "{what}");
+            }
+        }
+    };
+    let stale = Some("stale; commits-since=1");
+    // the overlay is off, and the query names the graph itself
+    check("reasoning=false", PLAIN, None).await;
+    for query in [FROM, GRAPH, EVERY] {
+        check("reasoning=false", query, stale).await;
+    }
+    check("", PLAIN, stale).await;
+
+    // the overlay is on and adds nothing, although the record stays and is stale
+    ds.dataset
+        .update("CLEAR GRAPH <urn:x-sparkles:inferred>")
+        .unwrap();
+    ds.dataset
+        .update("INSERT DATA { <http://ex.org/z> a <http://ex.org/C> }")
+        .unwrap();
+    assert!(ds.dataset.reasoning().record().is_some());
+    for params in ["", "reasoning=true", "reasoning=false"] {
+        for query in [PLAIN, FROM, GRAPH, EVERY] {
+            check(params, query, None).await;
+        }
+    }
+}
+
+/// The executor compares a past state with the head's record, which a later run under
+/// another profile replaced. Neither its profile nor its freshness is the past state's.
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn a_later_run_does_not_relabel_a_past_auto_read() {
+    const B: &str = "SELECT ?s { ?s a <http://ex.org/B> }";
+    let (_dir, st, app) = classes(true);
+    let ds = st.get("t").unwrap();
+    ds.dataset
+        .set_query_reasoning(Some(sparkles::reasoning::QuerySetting {
+            stale: Some("allow".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let insert = |name: &str| {
+        ds.dataset
+            .update(&format!(
+                "INSERT DATA {{ <http://ex.org/{name}> a <http://ex.org/C> }}"
+            ))
+            .unwrap();
+    };
+    insert("y");
+    let past = ds.store.snapshot().commit;
+    insert("z");
+    let check = async |freshness: &str| {
+        for execution in ["auto", "streaming"] {
+            let params = format!("receipt=true&reasoning=auto&execution={execution}&at={past}");
+            let (r, h) = read(&app, "/t/sparql", &params, B, JSON).await;
+            assert_eq!(
+                r.json()["results"]["bindings"].as_array().unwrap().len(),
+                1,
+                "{}",
+                r.text()
+            );
+            let receipt = header_receipt(&h).unwrap();
+            assert_eq!(receipt["commit"], past);
+            assert_eq!(receipt["evidenceSource"], "materialized");
+            assert_eq!(
+                receipt["effectiveReasoning"],
+                json!({ "profile": "unknown", "freshness": freshness }),
+                "{execution}"
+            );
+            assert_eq!(h["sparkles-inferences"], freshness, "{execution}");
+        }
+    };
+    // the record is still that of the run whose inferences the past state holds
+    check("stale").await;
+    let request = sparkles::reasoning::ReasonRequest {
+        profile: sparkles_reasoner::Profile::RdfsSimple,
+        ..Default::default()
+    };
+    ds.dataset.reasoning().run(&request).unwrap();
+    let record = ds.dataset.reasoning().record().unwrap();
+    assert_eq!(record.profile, "rdfs-simple");
+    assert!(record.commit.unwrap() > past);
+    check("unknown").await;
+}
+
 /// A DESCRIBE derives while its answer is written, which is after the receipt is made.
 #[cfg(feature = "reasoning")]
 #[tokio::test]

@@ -444,6 +444,9 @@ impl GraphCursor {
     pub(super) fn read_warning(&self) -> Option<crate::sparql::reasoning::ReadWarning> {
         self.where_cursor.ctx.read_warning
     }
+    pub(super) fn snapshot(&self) -> &crate::store::Snapshot {
+        &self.where_cursor.ctx.snap
+    }
     /// Whether this cursor's query calls a graph algorithm.
     pub fn uses_algorithms(&self) -> bool {
         self.where_cursor.uses_algorithms()

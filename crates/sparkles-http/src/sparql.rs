@@ -30,105 +30,6 @@ use sparkles_runtime::http::dry_run::Mode as DryRunMode;
 pub(super) const UPDATE_PREVIEW: &str = "application/vnd.sparkles.update-preview+json";
 const UPDATE_APPLY: &str = "application/vnd.sparkles.update-apply+json";
 
-/// What a query's options say of the materialized inferences, for the headers.
-#[derive(Clone, Copy)]
-pub(super) struct QueryInferences {
-    /// The revision before execution, if the query included the inferred graph.
-    /// A changed record cannot describe the warning for a previous read.
-    revision: Option<u64>,
-    /// the caller may read the inferred graph and the query's dataset can reach it
-    reached: bool,
-    /// the caller's grants hide part of the dataset, so no header counts its commits
-    restricted: bool,
-}
-
-impl QueryInferences {
-    pub(super) fn new(ds: &Dataset, opts: &QueryOptions) -> Self {
-        let access = opts.graphs.as_deref();
-        Self {
-            revision: (!opts.default_graph_extra.is_empty())
-                .then(|| ds.dataset.query_config_revision()),
-            reached: read_receipt::may_read_inferences(access),
-            restricted: read_receipt::restricted(access),
-        }
-    }
-
-    /// The same for `query`, whose own dataset or the protocol's can leave the inferred
-    /// graph out. The query has been parsed, so the parse cache answers for most.
-    pub(super) fn of_query(self, ds: &Dataset, query: &str, opts: &QueryOptions) -> Self {
-        let protocol = !opts.default_graph_uris.is_empty() || !opts.named_graph_uris.is_empty();
-        if !self.reached
-            || (self.revision.is_none() && opts.reasoning.is_none())
-            || !(protocol || names_from(query))
-        {
-            return self;
-        }
-        let reached = read_receipt::query_sources(ds, query, opts)
-            .is_none_or(|s| s.store_default || s.inferred_graph);
-        Self { reached, ..self }
-    }
-
-    /// The dataset's reasoning revision before the query ran, when the query included
-    /// the inferred graph.
-    pub(super) fn revision(self) -> Option<u64> {
-        self.revision
-    }
-
-    pub(super) fn headers(
-        self,
-        response: Response,
-        ds: &Dataset,
-        seq: u64,
-        historical: bool,
-        applied: Option<&sparkles::sparql::reasoning::Applied>,
-        warning: Option<sparkles::sparql::reasoning::ReadWarning>,
-    ) -> Response {
-        use sparkles::sparql::reasoning::Materialization;
-        let mut response = with_reasoning(response, applied);
-        if !self.reached {
-            return response;
-        }
-        if historical {
-            return with_historical_stale_read(response, applied);
-        }
-        let Some(applied) = applied else {
-            return with_inferences(response, ds, self.revision.is_some(), seq, self.restricted);
-        };
-        // Only the executor saw the pinned generation. Looking up freshness
-        // by commit here can describe a replacement at the same position.
-        if matches!(applied.materialization, Materialization::StaleRead { .. }) {
-            use sparkles::sparql::reasoning::ReadWarning;
-            // The executor owns the classification. The unchanged record can
-            // only add a count if its UUID still matches in one guarded read.
-            let value = match warning {
-                Some(ReadWarning::Unknown) => header::HeaderValue::from_static("unknown"),
-                Some(ReadWarning::Stale) => self
-                    .revision
-                    .filter(|_| !self.restricted)
-                    .and_then(|revision| ds.try_reasoning_commits_since(revision, seq))
-                    .and_then(|n| {
-                        header::HeaderValue::from_str(&format!("stale; commits-since={n}")).ok()
-                    })
-                    .unwrap_or_else(|| header::HeaderValue::from_static("stale")),
-                None => header::HeaderValue::from_static("stale"),
-            };
-            response
-                .headers_mut()
-                .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, value);
-        }
-        response
-    }
-}
-
-/// Whether the text of a query has the keyword FROM, in any case, which every query with a
-/// dataset clause has unless it escapes the letters.
-fn names_from(query: &str) -> bool {
-    query
-        .as_bytes()
-        .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"from"))
-}
-
 pub(super) async fn dataset_root(
     st: St,
     Path(name): Path<String>,
@@ -524,7 +425,6 @@ async fn run_query_text(
     }
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
-    let inferences = QueryInferences::new(&ds, &opts);
     let at = history::at_param(&params)?;
     let timeout = opts.timeout;
     // a query that was quick last time runs in place (see `inline`); past states are
@@ -561,7 +461,7 @@ async fn run_query_text(
                 .as_ref()
                 .map(|provider| provider.label())
                 .as_deref(),
-            inferences.revision().is_some(),
+            !opts.default_graph_extra.is_empty(),
         ),
         (sfmt.media_type(), thrift, rfmt.media_type(), native_graph),
         send,

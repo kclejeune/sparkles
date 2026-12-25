@@ -702,40 +702,12 @@ pub(super) async fn reason_diagnostics() -> ApiResult {
 }
 
 /// Add `Sparkles-Inferences` to a read of commit `seq` that `included` the inferred
-/// graph, when those inferences are not known to be fresh. `restricted` says that the
-/// caller's grants hide part of the dataset.
-pub(super) fn with_inferences(
-    mut r: Response,
-    ds: &Dataset,
-    included: bool,
-    seq: u64,
-    restricted: bool,
-) -> Response {
-    if included && let Some(v) = sparkles_runtime::reasoning::inferences_header(ds, seq, restricted)
-    {
+/// graph, when those inferences are not known to be fresh.
+#[cfg(any(feature = "shacl", feature = "shex"))]
+pub(super) fn with_inferences(mut r: Response, ds: &Dataset, included: bool, seq: u64) -> Response {
+    if included && let Some(v) = sparkles_runtime::reasoning::inferences_header(ds, seq) {
         r.headers_mut()
             .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, v);
-    }
-    r
-}
-
-/// Add `Sparkles-Inferences: stale` to a historical read whose `auto` reasoning read a
-/// stale materialization under the dataset's `"stale": "allow"` (spec F17 §4.2). The
-/// freshness of other historical reads is not reported.
-pub fn with_historical_stale_read(
-    mut r: Response,
-    applied: Option<&sparkles::sparql::reasoning::Applied>,
-) -> Response {
-    if applied.is_some_and(|a| {
-        matches!(
-            a.materialization,
-            sparkles::sparql::reasoning::Materialization::StaleRead { .. }
-        )
-    }) {
-        r.headers_mut().insert(
-            sparkles_runtime::reasoning::SPARKLES_INFERENCES,
-            header::HeaderValue::from_static("stale"),
-        );
     }
     r
 }

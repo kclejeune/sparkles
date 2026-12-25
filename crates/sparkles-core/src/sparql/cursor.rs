@@ -2471,6 +2471,16 @@ impl QueryExecution {
             Self::Eager(r) | Self::Ask(r) => r.result().read_warning(),
         }
     }
+    /// Whether the materialized inferences that this execution's caller sees have a quad.
+    /// The execution reads a snapshot without the quads that the caller's grants hide.
+    #[doc(hidden)]
+    pub fn holds_inferences(&self) -> Result<bool> {
+        super::evidence::holds_inferences(match self {
+            Self::Select(c) => &c.ctx.snap,
+            Self::Graph(c) => c.snapshot(),
+            Self::Eager(r) | Self::Ask(r) => &r.result().inner.ctx.snap,
+        })
+    }
     /// Whether this execution's query calls a graph algorithm.
     pub fn uses_algorithms(&self) -> bool {
         match self {

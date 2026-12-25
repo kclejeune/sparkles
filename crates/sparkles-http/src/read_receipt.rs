@@ -6,7 +6,7 @@
 //! that starts before its end is known is left out when that end could still change the
 //! completion status.
 
-use super::sparql::{QueryInferences, parse_cache};
+use super::sparql::parse_cache;
 use super::*;
 use axum::http::HeaderValue;
 use sparkles::access::GraphAccess;
@@ -14,9 +14,10 @@ use sparkles::read_receipt::{
     CompletionStatus, EffectiveReasoning, EvidenceSource, MAX_INTEGER, ReadReceiptV1,
     ReasoningFreshness,
 };
-use sparkles::sparql::CursorStats;
+use sparkles::reasoning::ReasoningRecord;
 use sparkles::sparql::evidence::{Sources, holds_inferences, sources};
 use sparkles::sparql::reasoning::{Applied, Materialization, ReadWarning};
+use sparkles::sparql::{CursorStats, QueryExecution};
 use sparkles::store::{INFERRED_GRAPH, Snapshot};
 
 /// The receipt of an answer whose format has no member for it, as JSON in ASCII.
@@ -30,22 +31,43 @@ pub(super) fn wanted(params: &Params) -> bool {
     params.get("receipt").is_some_and(truthy)
 }
 
-/// What is known of a query's receipt before the query is planned.
-pub(super) struct Draft {
-    commit: u64,
-    historical: bool,
-    restricted: bool,
-    sources: Sources,
-    /// the options add the inferred graph to the store's default graph
-    overlay: bool,
-    /// the caller may read the inferred graph
-    readable: bool,
-    /// the snapshot has materialized inferences that the query can reach
-    present: bool,
-    rdfs: bool,
-    describe_triples: Option<u64>,
-    bytes: Option<u64>,
-    time_ms: Option<u64>,
+/// The dataset's reasoning revision before a query with `opts` runs, when they add the
+/// inferred graph. A changed record cannot describe the inferences of an earlier read.
+pub(super) fn revision(ds: &Dataset, opts: &QueryOptions) -> Option<u64> {
+    (!opts.default_graph_extra.is_empty()).then(|| ds.dataset.query_config_revision())
+}
+
+/// An opened query, of which the headers and the receipt tell the same.
+pub(super) struct Read<'a> {
+    pub ds: &'a Dataset,
+    pub query: &'a str,
+    pub opts: &'a QueryOptions,
+    pub execution: &'a QueryExecution,
+    pub commit: u64,
+    pub historical: bool,
+    pub applied: Option<&'a Applied>,
+    /// [`revision`] before the query ran
+    pub revision: Option<u64>,
+}
+
+/// The materialized inferences that a query read. The receipt and the
+/// `Sparkles-Inferences` header both state this one decision.
+pub(super) struct Inferences(Option<Stored>);
+
+impl Inferences {
+    /// The `Sparkles-Inferences` header: absent for fresh inferences, and for those of a
+    /// past state unless `reasoning=auto` read them although it found them stale.
+    pub(super) fn header(&self) -> Option<HeaderValue> {
+        let stored = self.0.as_ref().filter(|s| s.reported)?;
+        match (stored.freshness, stored.commits_since) {
+            (ReasoningFreshness::Stale, Some(n)) => {
+                HeaderValue::from_str(&format!("stale; commits-since={n}")).ok()
+            }
+            (ReasoningFreshness::Stale, None) => Some(HeaderValue::from_static("stale")),
+            (ReasoningFreshness::Unknown, _) => Some(HeaderValue::from_static("unknown")),
+            _ => None,
+        }
+    }
 }
 
 /// The receipt of a query whose answer has not ended.
@@ -58,109 +80,152 @@ pub(super) struct Open {
     unsettled: bool,
 }
 
-/// How an opened query is answered.
-pub(super) struct Opened<'a> {
-    pub kind: QueryKind,
-    /// the answer is in the Sparkles JSON format
-    pub native: bool,
-    pub send: Option<usize>,
-    pub applied: Option<&'a Applied>,
-    pub warning: Option<ReadWarning>,
-}
-
-impl Draft {
-    /// The draft for `query` on `snapshot`, or `None` when the request did not ask for a
-    /// receipt or the query does not parse, which planning reports.
-    pub(super) fn of_query(
-        wanted: bool,
-        ds: &Dataset,
-        snapshot: &Snapshot,
-        resolved: Option<&sparkles::history::Resolved>,
-        query: &str,
-        opts: &QueryOptions,
-        bytes: Option<u64>,
-    ) -> Option<Draft> {
-        if !wanted {
-            return None;
-        }
-        let sources = query_sources(ds, query, opts)?;
-        let access = opts.graphs.as_deref();
-        let readable = may_read_inferences(access);
-        let reached = sources.inferred_graph || sources.store_default;
-        Some(Draft {
-            commit: snapshot.commit,
-            historical: resolved.is_some_and(|r| r.historical),
-            restricted: restricted(access),
-            sources,
-            overlay: !opts.default_graph_extra.is_empty(),
-            readable,
-            present: readable && reached && has_inferences(snapshot),
-            rdfs: opts.rdfs.is_some(),
-            describe_triples: opts.describe.max_triples,
-            bytes,
-            time_ms: opts.timeout.map(millis),
+impl Read<'_> {
+    /// What the query can reach. The query has been parsed, so the parse cache answers for
+    /// most, and one whose text names no graph needs no walk unless a receipt is `wanted`.
+    pub(super) fn sources(&self, wanted: bool) -> Sources {
+        let opts = self.opts;
+        let protocol = !opts.default_graph_uris.is_empty() || !opts.named_graph_uris.is_empty();
+        let walked = (wanted || protocol || may_name_graphs(self.query))
+            .then(|| query_sources(self.ds, self.query, opts))
+            .flatten();
+        walked.unwrap_or_else(|| {
+            let union = opts
+                .union_default_graph
+                .unwrap_or(self.ds.store.options().union_default_graph);
+            Sources {
+                inferred_graph: union && !opts.exclude_inferred_from_union,
+                store_default: true,
+                ..Default::default()
+            }
         })
     }
 
-    pub(super) fn open(
-        self,
-        ds: &Dataset,
-        inferences: QueryInferences,
-        opened: Opened<'_>,
-    ) -> Open {
-        let Opened {
-            kind,
-            native,
-            send,
-            applied,
-            warning,
-        } = opened;
+    /// The materialized inferences that the query read. Unless a receipt is `wanted`,
+    /// those that no header mentions are left out, which saves the search for them.
+    pub(super) fn inferences(&self, sources: Sources, wanted: bool) -> Inferences {
+        let access = self.opts.graphs.as_deref();
         // the query-time reasoner decides whether the query reads the overlay, which joins
         // no other default graph than the store's
-        let overlay =
-            self.sources.store_default && applied.map_or(self.overlay, Applied::reads_inferred);
-        let reached = self.readable && (overlay || self.sources.inferred_graph);
-        let stored = reached
-            .then(|| Stored::at(ds, self.commit, self.historical, self.present, overlay))
-            .flatten();
-        let stored = stored.map(|mut stored| {
-            if let Some(a) = applied
-                && a.reads_inferred()
-            {
-                (stored.freshness, stored.commits_since) = match (&a.materialization, warning) {
-                    (Materialization::StaleRead { .. }, Some(ReadWarning::Unknown)) => {
-                        (ReasoningFreshness::Unknown, None)
-                    }
-                    (Materialization::StaleRead { .. }, _) => (
-                        ReasoningFreshness::Stale,
-                        inferences
-                            .revision()
-                            .filter(|_| !self.historical)
-                            .and_then(|rev| ds.try_reasoning_commits_since(rev, self.commit)),
-                    ),
-                    _ => (ReasoningFreshness::Fresh, None),
-                };
-                if let Some(profile) = &a.profile {
-                    stored.profile.clone_from(profile);
-                }
-            }
-            stored
-        });
-        let derived = match applied {
+        let overlay = sources.store_default
+            && self.applied.map_or(
+                !self.opts.default_graph_extra.is_empty(),
+                Applied::reads_inferred,
+            );
+        if !may_read_inferences(access) || !(overlay || sources.inferred_graph) {
+            return Inferences(None);
+        }
+        let record = self.ds.dataset.reasoning().record();
+        let mut stored = if self.historical {
+            self.past(record.as_ref())
+        } else {
+            self.live(record.as_ref())
+        };
+        if !wanted && (!stored.reported || stored.freshness == ReasoningFreshness::Fresh) {
+            return Inferences(None);
+        }
+        // An overlay of a run that inferred nothing still counts, since a later run could
+        // infer more. A caller whose protections hide triples is not told of such a run,
+        // which would set it apart from a run whose inferences are all hidden.
+        let empty_run = overlay
+            && access.is_none_or(|a| !a.hides_triples())
+            && record
+                .as_ref()
+                .is_some_and(|r| r.inferred == 0 && (!self.historical || self.wrote(r)));
+        // An index that cannot be read counts as having inferences, since the receipt then
+        // claims less.
+        if !empty_run && !self.execution.holds_inferences().unwrap_or(true) {
+            return Inferences(None);
+        }
+        // the count would tell a restricted caller of commits that its grants hide
+        if restricted(access) {
+            stored.commits_since = None;
+        }
+        Inferences(Some(stored))
+    }
+
+    /// Whether the run of `record`, the dataset's last, wrote the inferences of the read's
+    /// commit.
+    fn wrote(&self, record: &ReasoningRecord) -> bool {
+        record.commit.is_some_and(|c| c <= self.commit)
+    }
+
+    /// The executor's finding when it read a materialization that is not known to be fresh.
+    fn stale_read(&self) -> Option<ReadWarning> {
+        self.applied
+            .filter(|a| matches!(a.materialization, Materialization::StaleRead { .. }))
+            .map(|_| self.execution.read_warning().unwrap_or(ReadWarning::Stale))
+    }
+
+    /// The inferences of a past state. The record describes the head's, and the executor
+    /// decides by that record, so neither tells which run wrote the inferences of a past
+    /// state. A stale read is known to be one only when no later run replaced them.
+    fn past(&self, record: Option<&ReasoningRecord>) -> Stored {
+        let warning = self.stale_read();
+        let stale = warning == Some(ReadWarning::Stale) && record.is_some_and(|r| self.wrote(r));
+        Stored {
+            freshness: if stale {
+                ReasoningFreshness::Stale
+            } else {
+                ReasoningFreshness::Unknown
+            },
+            reported: warning.is_some(),
+            ..Stored::unknown()
+        }
+    }
+
+    /// The inferences of the live state. Only the executor saw the pinned generation, so
+    /// its decision comes before a lookup by commit, which can describe a replacement at
+    /// the same position.
+    fn live(&self, record: Option<&ReasoningRecord>) -> Stored {
+        let mut stored = Stored::recorded(self.ds, record, self.commit);
+        let Some(applied) = self.applied.filter(|a| a.reads_inferred()) else {
+            return stored;
+        };
+        (stored.freshness, stored.commits_since) = match self.stale_read() {
+            Some(ReadWarning::Unknown) => (ReasoningFreshness::Unknown, None),
+            // the unchanged record adds the count if its UUID still matches in one guarded
+            // read
+            Some(ReadWarning::Stale) => (
+                ReasoningFreshness::Stale,
+                self.revision
+                    .and_then(|rev| self.ds.try_reasoning_commits_since(rev, self.commit)),
+            ),
+            None => (ReasoningFreshness::Fresh, None),
+        };
+        let replaced = record.is_some_and(|r| r.commit.is_some_and(|c| c > self.commit));
+        if let Some(profile) = applied.profile.as_ref().filter(|_| !replaced) {
+            stored.profile.clone_from(profile);
+        }
+        stored
+    }
+
+    /// The receipt of the answer in the Sparkles JSON format when it is `native`, of at
+    /// most `send` rows and `bytes` bytes.
+    pub(super) fn receipt(
+        &self,
+        sources: Sources,
+        inferences: &Inferences,
+        kind: QueryKind,
+        native: bool,
+        send: Option<usize>,
+        bytes: Option<u64>,
+    ) -> Open {
+        let derived = match self.applied {
             Some(a) => {
                 // a DESCRIBE derives while it is written, after this
                 a.derives()
                     .then(|| a.profile.clone().unwrap_or_else(|| UNRECORDED.into()))
             }
-            None => self.rdfs.then(|| "rdfs".to_string()),
+            None => self.opts.rdfs.is_some().then(|| "rdfs".to_string()),
         };
         let mut receipt = receipt(
-            ds,
+            self.ds,
             self.commit,
-            self.sources.outside,
-            stored,
+            sources.outside,
+            inferences.0.clone(),
             derived,
-            self.restricted,
+            restricted(self.opts.graphs.as_deref()),
         );
         // `send` shortens a SELECT in every format and a graph in the Sparkles format
         let send = match kind {
@@ -169,17 +234,19 @@ impl Draft {
             _ => send.filter(|_| native),
         };
         let described = self
-            .describe_triples
+            .opts
+            .describe
+            .max_triples
             .filter(|_| kind == QueryKind::Describe);
         receipt.caps.rows = [send.map(|n| n as u64), described]
             .into_iter()
             .flatten()
             .min()
             .map(clamp);
-        receipt.caps.bytes = self.bytes.map(clamp);
-        receipt.caps.time_ms = self.time_ms;
+        receipt.caps.bytes = bytes.map(clamp);
+        receipt.caps.time_ms = self.opts.timeout.map(millis);
         Open {
-            unsettled: self.sources.silent || receipt.caps.rows.is_some(),
+            unsettled: sources.silent || receipt.caps.rows.is_some(),
             receipt: Arc::new(receipt),
             native,
         }
@@ -220,11 +287,17 @@ pub(super) fn of_export(
     access: Option<&GraphAccess>,
     bytes: Option<u64>,
 ) -> ReadReceiptV1 {
-    let present = inferred && may_read_inferences(access) && has_inferences(snapshot);
-    let historical = resolved.is_some_and(|r| r.historical);
-    let stored = present
-        .then(|| Stored::at(ds, snapshot.commit, historical, present, false))
-        .flatten();
+    // an index that cannot be read counts as having inferences
+    let present =
+        inferred && may_read_inferences(access) && holds_inferences(snapshot).unwrap_or(true);
+    let stored = present.then(|| {
+        if resolved.is_some_and(|r| r.historical) {
+            Stored::unknown()
+        } else {
+            let record = ds.dataset.reasoning().record();
+            Stored::recorded(ds, record.as_ref(), snapshot.commit)
+        }
+    });
     let derived = opts.rdfs.is_some().then(|| "rdfs".to_string());
     let mut receipt = receipt(
         ds,
@@ -257,51 +330,45 @@ pub(super) fn header_value(receipt: &ReadReceiptV1) -> Option<HeaderValue> {
 }
 
 /// The materialized inferences that a read used.
+#[derive(Clone)]
 struct Stored {
     profile: String,
     freshness: ReasoningFreshness,
     commits_since: Option<u64>,
+    /// `Sparkles-Inferences` states the freshness, unless it is fresh
+    reported: bool,
 }
 
 impl Stored {
-    /// The dataset's inferences as `Sparkles-Inferences` describes them at `commit`, or
-    /// `None` when the read had none. `present` says whether the inferred graph has a
-    /// quad. An `overlay` of a run that inferred nothing still counts, since a later run
-    /// could infer more.
-    ///
-    /// The record describes the head's inferences, so the profile and freshness of those of
-    /// a past state are unknown. One read of it answers for both.
-    fn at(
-        ds: &Dataset,
-        commit: u64,
-        historical: bool,
-        present: bool,
-        overlay: bool,
-    ) -> Option<Stored> {
-        let record = (!historical)
-            .then(|| ds.dataset.reasoning().record())
-            .flatten();
-        let empty_run = overlay && record.as_ref().is_some_and(|r| r.inferred == 0);
-        if !present && !empty_run {
-            return None;
+    /// Inferences of which no record tells. The record describes the head's, so those of a
+    /// past state are of an unknown run.
+    fn unknown() -> Stored {
+        Stored {
+            profile: UNRECORDED.to_string(),
+            freshness: ReasoningFreshness::Unknown,
+            commits_since: None,
+            reported: true,
         }
-        let known = record
-            .as_ref()
-            .map(|r| sparkles::reasoning::freshness(r, &ds.store, commit));
-        // a run that finished after the read's commit did not write what the read saw
-        let profile = record
-            .filter(|r| r.commit.is_none_or(|c| c <= commit))
-            .map_or_else(|| UNRECORDED.to_string(), |r| r.profile);
-        let (freshness, commits_since) = match known.map(|f| (f.stale, f.commits_since)) {
-            Some((Some(false), _)) => (ReasoningFreshness::Fresh, None),
-            Some((Some(true), since)) => (ReasoningFreshness::Stale, since),
-            _ => (ReasoningFreshness::Unknown, None),
+    }
+
+    /// The dataset's inferences at `commit` of the live state as `record` describes them.
+    /// One read of the record answers for the profile and the freshness.
+    fn recorded(ds: &Dataset, record: Option<&ReasoningRecord>, commit: u64) -> Stored {
+        let mut stored = Stored::unknown();
+        let Some(record) = record else {
+            return stored;
         };
-        Some(Stored {
-            profile,
-            freshness,
-            commits_since,
-        })
+        // a run that finished after the read's commit did not write what the read saw
+        if record.commit.is_none_or(|c| c <= commit) {
+            stored.profile.clone_from(&record.profile);
+        }
+        let known = sparkles::reasoning::freshness(record, &ds.store, commit);
+        (stored.freshness, stored.commits_since) = match known.stale {
+            Some(false) => (ReasoningFreshness::Fresh, None),
+            Some(true) => (ReasoningFreshness::Stale, known.commits_since),
+            None => (ReasoningFreshness::Unknown, None),
+        };
+        stored
     }
 }
 
@@ -347,7 +414,7 @@ fn receipt(
 }
 
 /// What the text of `query` can reach, or `None` when it does not parse.
-pub(super) fn query_sources(ds: &Dataset, query: &str, opts: &QueryOptions) -> Option<Sources> {
+fn query_sources(ds: &Dataset, query: &str, opts: &QueryOptions) -> Option<Sources> {
     let parsed = parse_cache::parsed(query, opts).ok()?;
     let union = ds.store.options().union_default_graph;
     Some(sparkles::sparql::depth::with_stack(parsed.depth(), || {
@@ -356,18 +423,29 @@ pub(super) fn query_sources(ds: &Dataset, query: &str, opts: &QueryOptions) -> O
 }
 
 /// Whether the caller's grants hide part of the dataset.
-pub(super) fn restricted(access: Option<&GraphAccess>) -> bool {
+fn restricted(access: Option<&GraphAccess>) -> bool {
     access.is_some_and(|a| !a.reads_everything())
 }
 
-pub(super) fn may_read_inferences(access: Option<&GraphAccess>) -> bool {
+fn may_read_inferences(access: Option<&GraphAccess>) -> bool {
     access.is_none_or(|a| a.read.allows_named_iri(INFERRED_GRAPH))
 }
 
-/// Whether `snapshot` has materialized inferences. An index that cannot be read counts as
-/// having them, since the receipt then claims less.
-fn has_inferences(snapshot: &Snapshot) -> bool {
-    holds_inferences(snapshot).unwrap_or(true)
+/// Whether the text of a query can name a graph, which takes the keyword FROM or GRAPH in
+/// any case. An escape could spell either.
+fn may_name_graphs(query: &str) -> bool {
+    let text = query.as_bytes();
+    let at = |i: usize, word: &[u8]| {
+        text[i..]
+            .get(..word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    };
+    text.iter().enumerate().any(|(i, b)| match b {
+        b'f' | b'F' => at(i, b"from"),
+        b'g' | b'G' => at(i, b"graph"),
+        b'\\' => at(i, b"\\u"),
+        _ => false,
+    })
 }
 
 fn clamp(n: u64) -> u64 {
@@ -381,6 +459,20 @@ fn millis(d: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_can_name_a_graph() {
+        for q in [
+            "ASK FROM <urn:g> {}",
+            "ask { graph ?g {} }",
+            r"ASK { \u0047RAPH ?g {} }",
+        ] {
+            assert!(may_name_graphs(q), "{q}");
+        }
+        for q in ["", "ASK { ?s ?p ?o }", r#"ASK { ?s ?p "a\tf" } #gr"#] {
+            assert!(!may_name_graphs(q), "{q}");
+        }
+    }
 
     #[test]
     fn a_header_holds_ascii_that_reads_back() {

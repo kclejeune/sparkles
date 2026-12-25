@@ -208,10 +208,11 @@ pub use params::{
 };
 use params::{content_type, format_param, query_options, query_reasoning, truthy, update_timeout};
 
-pub use reasoning::with_historical_stale_read;
+#[cfg(any(feature = "shacl", feature = "shex"))]
+use reasoning::with_inferences;
 use reasoning::{
     reason, reason_auto_clear, reason_auto_set, reason_diagnostics, reason_query_clear,
-    reason_query_get, reason_query_set, reason_status, unreason, with_inferences,
+    reason_query_get, reason_query_set, reason_status, unreason,
 };
 
 pub use shacl::MAX_FOCUS_NODES;
