@@ -66,7 +66,14 @@ class AppState {
 
   #datasetsJson = '';
   #datasetRequest = 0;
-  #latestDatasetList = 0;
+
+  /** The refresh that `datasets` came from, counted as `datasetRequests` counts them. */
+  datasetsRequest = $state(0);
+
+  /** How many refreshes of the dataset list have begun. */
+  get datasetRequests(): number {
+    return this.#datasetRequest;
+  }
 
   /** Loads the dataset list; true when it changed since the last load. */
   async refreshDatasets(retry?: PollRetry): Promise<boolean> {
@@ -74,8 +81,8 @@ class AppState {
     try {
       const list = await api.listDatasets(retry);
       // An older snapshot can arrive after the refresh that observed a new dataset.
-      if (request < this.#latestDatasetList) return false;
-      this.#latestDatasetList = request;
+      if (request < this.datasetsRequest) return false;
+      this.datasetsRequest = request;
       const json = JSON.stringify(list);
       const changed = json !== this.#datasetsJson;
       this.#datasetsJson = json;
@@ -88,7 +95,7 @@ class AppState {
       }
       return changed;
     } catch (e) {
-      if (request > this.#latestDatasetList) this.datasetsError = api.errorMessage(e);
+      if (request > this.datasetsRequest) this.datasetsError = api.errorMessage(e);
       return false;
     } finally {
       this.datasetsLoaded = true;

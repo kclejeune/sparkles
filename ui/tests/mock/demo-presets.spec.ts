@@ -404,58 +404,77 @@ test('the outcome does not wait for the dataset list', async ({ page, request })
   }
 });
 
-test('a late dataset list keeps the outcome of a newer create of the name', async ({
-  page,
-  request,
-}) => {
-  const release = Promise.withResolvers<void>();
-  let hang = false;
-  let lose = false;
-  await page.route('**/$/datasets', async (route) => {
-    if (route.request().method() === 'POST')
-      return lose
-        ? route.fulfill({ status: 503, json: { error: 'create lost' } })
-        : route.continue();
-    if (!hang) return route.continue();
-    const response = await route.fetch();
-    const body = await response.json();
-    await release.promise;
-    // a list without the name, and with a row that shows when it has arrived
-    const datasets = body.datasets.filter((d: { name: string }) => d.name !== 'demo-late');
-    datasets.push({ ...datasets[0], name: 'late-marker' });
-    return route.fulfill({ response, json: { ...body, datasets } }).catch(() => {});
+for (const listed of [false, true])
+  test(`a late dataset list ${listed ? 'with' : 'without'} the old dataset keeps a newer create outcome`, async ({
+    page,
+    request,
+  }) => {
+    const fetched = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hang = false;
+    let lose = false;
+    await page.route('**/$/datasets', async (route) => {
+      if (route.request().method() === 'POST')
+        return lose
+          ? route.fulfill({ status: 503, json: { error: 'create lost' } })
+          : route.continue();
+      if (!hang) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      fetched.resolve();
+      await release.promise;
+      // the marker row shows when the list has arrived
+      const datasets = body.datasets.filter(
+        (d: { name: string }) => listed || d.name !== 'demo-late',
+      );
+      datasets.push({ ...datasets[0], name: 'late-marker' });
+      return route.fulfill({ response, json: { ...body, datasets } }).catch(() => {});
+    });
+    try {
+      const demos = await openDemos(page);
+      await expect(loadButton(page)).toBeEnabled();
+      hang = true;
+      await nameField(page).fill('demo-late');
+      await loadButton(page).click();
+      await expect(resultOf(page)).toContainText('added 71 quads to demo-late');
+      await page.keyboard.press('Escape');
+      await expect(demos).toBeHidden();
+
+      await fetched.promise;
+      // the dataset goes away, and an authorized retry of its name has no known outcome
+      expect((await request.delete('/$/datasets/demo-late')).ok()).toBe(true);
+      await page.getByRole('button', { name: 'New dataset', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'New dataset' });
+      await dialog.getByRole('textbox', { name: 'Name' }).fill('demo-late');
+      await expect(dialog).toContainText('The server previously confirmed this dataset.');
+      await dialog.getByRole('button', { name: 'Check for dataset' }).click();
+      await dialog.getByRole('button', { name: 'Allow retry' }).click();
+      lose = true;
+      await dialog.getByRole('button', { name: 'Create dataset' }).click();
+      await expect(dialog).toContainText('Dataset creation outcome is unknown.');
+
+      hang = false;
+      release.resolve();
+      const row = (name: string) => page.locator('tr', { hasText: name });
+      await expect(row('late-marker')).toHaveCount(1);
+      await expect(row('demo-late')).toHaveCount(listed ? 1 : 0);
+      if (listed) {
+        // the old row is all the page can show until a newer list lacks the name
+        await expect(dialog.getByRole('button', { name: 'Create dataset' })).toBeDisabled();
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+        await expect(row('demo-late')).toHaveCount(0);
+        await page.getByRole('button', { name: 'New dataset', exact: true }).click();
+        await dialog.getByRole('textbox', { name: 'Name' }).fill('demo-late');
+      }
+      await expect(dialog).toContainText('Dataset creation outcome is unknown.');
+      await expect(dialog).toContainText('create lost');
+      await expect(dialog.getByRole('button', { name: 'Check for dataset' })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Create dataset' })).toBeDisabled();
+    } finally {
+      release.resolve();
+    }
   });
-  try {
-    const demos = await openDemos(page);
-    await expect(loadButton(page)).toBeEnabled();
-    hang = true;
-    await nameField(page).fill('demo-late');
-    await loadButton(page).click();
-    await expect(resultOf(page)).toContainText('added 71 quads to demo-late');
-    await page.keyboard.press('Escape');
-    await expect(demos).toBeHidden();
-
-    // the dataset goes away, and an authorized retry of its name has no known outcome
-    expect((await request.delete('/$/datasets/demo-late')).ok()).toBe(true);
-    await page.getByRole('button', { name: 'New dataset', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'New dataset' });
-    await dialog.getByRole('textbox', { name: 'Name' }).fill('demo-late');
-    await expect(dialog).toContainText('The server previously confirmed this dataset.');
-    await dialog.getByRole('button', { name: 'Check for dataset' }).click();
-    await dialog.getByRole('button', { name: 'Allow retry' }).click();
-    lose = true;
-    await dialog.getByRole('button', { name: 'Create dataset' }).click();
-    await expect(dialog).toContainText('Dataset creation outcome is unknown.');
-
-    release.resolve();
-    await expect(page.locator('tr', { hasText: 'late-marker' })).toHaveCount(1);
-    await expect(dialog).toContainText('Dataset creation outcome is unknown.');
-    await expect(dialog).toContainText('create lost');
-    await expect(dialog.getByRole('button', { name: 'Check for dataset' })).toBeVisible();
-  } finally {
-    release.resolve();
-  }
-});
 
 test('a reader sees the demos and why none can be loaded', async ({ page, context, baseURL }) => {
   await context.addCookies([{ name: 'mock-principal', value: 'kim', url: baseURL! }]);
