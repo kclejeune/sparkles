@@ -32,6 +32,13 @@
   it, where a `FILTER` tests the whole group.
 - Added ARQ's `shortest(…)` property paths, which give each pair of nodes that the path
   connects once. Unbounded ranges inside them visit each node once.
+- A streamed `SERVICE <loop:…>` returns the solutions of its first requests before it
+  sends the next ones, so a `LIMIT` or a closed cursor saves the remaining requests.
+- A streamed `SERVICE SILENT` whose answer outgrows the memory budget moves its rows to a
+  spill file instead of failing. It still returns its first row only once the endpoint has
+  ended its answer, so that a failed call is one empty solution.
+- Fixed blank nodes of a streamed `SERVICE <loop:…>`, which could differ between rows
+  that share an input.
 - Fixed `distinct(…)` paths under `GRAPH ?g`, which left `?g` unbound.
 - Fixed the query text that Sparkles writes for a filter followed by other elements, such
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that

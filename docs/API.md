@@ -4136,6 +4136,17 @@ server, skips any entry larger than an eighth of that, and keeps no entry for a 
 that was cut short. `POST /$/cache/clear/{ds}` empties it, the `no_cache` query option
 skips it, and the dataset's statistics report it as `serviceCache`.
 
+A streamed query returns the solutions of a loop's first requests before it sends the
+next ones, so a consumer that stops early, or a LIMIT above the loop, saves the requests
+that remain. The loop sends one request at a time, or `n` with `parallel+n`, and reads each
+answer whole. With `SILENT`, a failed request gives each of its inputs one empty solution
+and leaves the solutions of the other requests as they are.
+
+A plain `SERVICE SILENT` without `loop` returns its first solution only once the endpoint
+has ended its answer. SPARQL 1.1 replaces a failed call with one empty solution, and an
+answer can fail after any row. A streamed query keeps the solutions that have arrived
+under its memory budget and moves them to [disk](#disk-spill) when they outgrow it.
+
 EXPLAIN shows a loop as a `Lateral` operator with the endpoint, the keys, the bulk size
 and shape, and the cache mode. Its counters give the inputs, the requests, the cache hits
 and the bulk requests sent again.
@@ -13346,6 +13357,9 @@ spill file, and `--spill off` turns spill off. These operators spill when it is 
   of which SPARQL leaves open.
 * A merge join spools a run of equal keys to a file once the run outgrows a quarter of
   the memory left, and reads the file again for each row of the other side's run.
+* A `SERVICE SILENT` writes the rows of its answer to a file once they would take half
+  the memory left, and returns them from the file when the endpoint has ended its answer.
+  The distinct terms of the answer stay in memory.
 
 `GROUP_CONCAT` joins a group's values in the order its input gives them, in memory and
 after a spill alike. SPARQL leaves that order open, and a streamed join can give a group's

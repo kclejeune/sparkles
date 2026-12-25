@@ -125,9 +125,9 @@ flowchart TD
     cursor --> results
 ```
 
-Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-silent `SERVICE`, full-text,
-history, GeoSPARQL, paths, and path search stream under memory credit and cancel on
-disconnect ([spec](../specs/X14-unified-executor/SPEC.md#outcome)). **Facets** in the UI
+Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-silent `SERVICE`, `loop:`
+federation request by request, full-text, history, GeoSPARQL, paths, and path search
+stream under memory credit and cancel on disconnect ([spec](../specs/X14-unified-executor/SPEC.md#outcome)). **Facets** in the UI
 brushes values into filters.
 
 ![Query page Facets tab brushing join years into a FILTER](../images/query-facets.png)

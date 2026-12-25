@@ -711,6 +711,100 @@ fn a_service_answers_under_a_budget_its_whole_answer_outgrows() {
     assert_eq!(rows, n);
 }
 
+/// A SILENT cursor keeps its answer until the endpoint has ended it. With disk spill, an
+/// answer that outgrows the memory budget waits in a spill file. A failure after rows
+/// were spilled still gives one empty solution, a limit still fails the query, and the
+/// file's space is given back (roadmap item 1777).
+#[test]
+fn a_silent_service_spills_an_answer_that_outgrows_its_memory() {
+    use sparkles_core::spill::{Spill, SpillOptions};
+    let s = store();
+    let snap = s.snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    // the same two terms in every row, so the query's own terms do not grow
+    let row = r#"{"s":{"type":"uri","value":"urn:s"},"o":{"type":"uri","value":"urn:o"}}"#;
+    let n = 200_000;
+    let whole = format!("{HEAD}{}{TAIL}", vec![row; n].join(","));
+    let cut = whole[..whole.len() - TAIL.len() - 5].to_string();
+    let start = |body: String| {
+        Endpoint::start(Arc::new(move || {
+            (200, vec![Part::Bytes(body.clone().into_bytes())])
+        }))
+    };
+    let (whole, cut) = (start(whole), start(cut));
+    let text = |ep: &Endpoint, vars: &str| {
+        format!(
+            "SELECT {vars} {{ SERVICE SILENT <{}> {{ ?s ?p ?o }} }}",
+            ep.url
+        )
+    };
+    for encrypted in [false, true] {
+        let spill = Spill::open(&SpillOptions {
+            dir: dir.path().join(format!("{encrypted}")),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted,
+        })
+        .unwrap();
+        let tight = |spill: Option<Arc<Spill>>| QueryOptions {
+            max_memory_bytes: Some(1 << 20),
+            spill,
+            ..opts()
+        };
+        let q = text(&whole, "?s ?o");
+        assert!(matches!(
+            streamed(&snap, &q, &tight(None), &strict(1024)),
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ));
+        for batch in [100, 4096] {
+            let before = spill.written_bytes();
+            let options = tight(Some(spill.clone()));
+            let mut c = select_cursor(snap.clone(), &q, &options, &strict(batch)).unwrap();
+            let mut rows = 0;
+            while let Some(b) = c.next_batch().unwrap() {
+                assert!(b.len() <= batch);
+                let first = b.row(0).unwrap().values().to_vec();
+                assert!(first.iter().all(Option::is_some));
+                rows += b.len();
+            }
+            assert_eq!(rows, n);
+            assert!(c.stats().mem_peak_bytes <= 1 << 20);
+            assert!(c.plan_json().unwrap().contains("spilledBytes"));
+            drop(c);
+            assert!(spill.written_bytes() > before);
+            assert_eq!(spill.reserved_bytes(), 0);
+        }
+        let before = spill.written_bytes();
+        let (answer, _) = streamed(
+            &snap,
+            &text(&cut, "?s ?o"),
+            &tight(Some(spill.clone())),
+            &strict(1024),
+        )
+        .unwrap();
+        assert_eq!(answer, vec![vec![None, None]]);
+        assert!(spill.written_bytes() > before);
+        assert_eq!(spill.reserved_bytes(), 0);
+        let limited = QueryOptions {
+            max_rows: Some(n - 1),
+            ..tight(Some(spill.clone()))
+        };
+        assert!(matches!(
+            streamed(&snap, &q, &limited, &strict(1024)),
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows
+        ));
+        assert_eq!(spill.reserved_bytes(), 0);
+        // the spill file's own failure is not the endpoint's
+        spill.inject_fault(sparkles_core::spill::Fault::Write, 1);
+        assert!(matches!(
+            streamed(&snap, &q, &tight(Some(spill.clone())), &strict(1024)),
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Spill
+        ));
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+}
+
 /// A cached SERVICE fills the cache only once its answer has been read to the end. A
 /// consumer that stops early leaves no entry, and a drained run's entry answers the
 /// next run, streamed or eager, without a request.

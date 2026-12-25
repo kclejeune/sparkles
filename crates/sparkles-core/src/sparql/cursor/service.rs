@@ -13,9 +13,14 @@
 //! arrived — with a single empty solution. The operator therefore drains remote and local
 //! sources into a memory-charged buffer before emitting its first row (reporting
 //! `fullInputBeforeOutput`), drops any partial buffer and cache copy on endpoint failure,
-//! and emits one empty binding row. Local control errors (`Cancelled`, `Timeout`,
-//! `NotPermitted`, `BudgetExceeded`, and strict cursor refusals from an in-process
-//! callee) are never suppressed. A cache hit is already complete and streams directly.
+//! and emits one empty binding row. When the query may spill, a cursor writes the
+//! buffered rows to a spill file before they take half of the room the query has left,
+//! and reads them back a frame at a time once the answer has ended. The terms of the rows
+//! stay in memory, as they do for every operator that spills. An error of the spill file
+//! is the query's own and SILENT does not hide it. Local control errors (`Cancelled`,
+//! `Timeout`, `NotPermitted`, `BudgetExceeded`, and strict cursor refusals from an
+//! in-process callee) are never suppressed. A cache hit is already complete and streams
+//! directly.
 //!
 //! Nothing happens before the first pull, because operators are also built only to see
 //! whether an EXISTS pattern streams. The request, the policy checks and the endpoint's
@@ -50,6 +55,7 @@ use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::query_memory::QueryMemoryLease;
 use crate::sparql::svccache::{Parts, Rows, ServiceKey, Slice};
 use crate::sparql::table::{Materialized, Table, VarId};
+use crate::spill::{FRAME_ROWS, QuerySpill, SpillKind, SpillReader, SpillWriter};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -68,6 +74,9 @@ pub(super) const SILENT_REASON: &str = "Service (SILENT) buffers its answer unde
 
 /// Largest chunk pulled per step while draining a `SILENT` SERVICE into its buffer.
 const SILENT_CHUNK_MAX: usize = 4096;
+
+/// The fewest rows in a frame of a spilled `SILENT` answer.
+const SPOOL_FRAME_MIN: usize = 64;
 
 /// Errors that `SILENT` SERVICE must propagate rather than suppress into an empty row,
 /// matching [`crate::sparql::ctx::Ctx`] sticky refusal classification plus `NotPermitted`.
@@ -118,6 +127,10 @@ pub(super) struct Service<'a> {
     /// Charged answer buffered for `SILENT` SERVICE (either the complete drained rows or
     /// the single empty solution produced when a suppressible endpoint error occurred).
     buffered: PendingBuffer,
+    /// The complete answer of a `SILENT` SERVICE that outgrew its memory.
+    replay: Option<Replay>,
+    /// The bytes written to that answer's spill file.
+    pub(super) spilled: u64,
     /// the blank node of this query for each label of the endpoint's answer
     bnodes: FxHashMap<String, Id>,
 }
@@ -148,6 +161,78 @@ enum Source {
         /// The entry's bytes, which the query holds for as long as it reads the entry.
         _charge: OwnedCharge,
     },
+}
+
+/// The rows of a `SILENT` answer on their way to a spill file.
+struct Spool {
+    writer: SpillWriter,
+    _scratch: OwnedCharge,
+}
+
+impl Spool {
+    fn new(ctx: &Arc<Ctx>, query: &Arc<QuerySpill>, width: usize) -> Result<Self> {
+        let room = ctx.memory_room() / 4;
+        let mut rows = FRAME_ROWS;
+        while rows > SPOOL_FRAME_MIN && query.frame_writer_bytes(width, rows) > room {
+            rows /= 2;
+        }
+        let scratch = OwnedCharge::new(ctx, query.frame_writer_bytes(width, rows))?;
+        // The kind only has to match between the writer and the reader of one file. A
+        // kind of its own would change the format.
+        let mut writer = query.create_charged(ctx, SpillKind::JoinPartition, width)?;
+        writer.set_frame_rows(rows);
+        Ok(Self {
+            writer,
+            _scratch: scratch,
+        })
+    }
+
+    fn write(&mut self, ctx: &Ctx, table: &Table) -> Result<()> {
+        for at in (0..table.len).step_by(FRAME_ROWS) {
+            ctx.check()?;
+            let end = table.len.min(at + FRAME_ROWS);
+            let columns: Vec<&[Id]> = table.cols.iter().map(|c| &c[at..end]).collect();
+            self.writer.write(&columns, end - at)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, ctx: &Arc<Ctx>) -> Result<Replay> {
+        let run = Arc::new(self.writer.finish()?);
+        Ok(Replay {
+            reader: run.reader()?,
+            charge: OwnedCharge::new(ctx, 0)?,
+        })
+    }
+}
+
+/// A spilled answer being read back.
+struct Replay {
+    reader: SpillReader,
+    /// The reader's buffer, and a frame while it is decoded.
+    charge: OwnedCharge,
+}
+
+impl Replay {
+    fn next(&mut self, ctx: &Arc<Ctx>, vars: &[VarId]) -> Result<Option<Buffer>> {
+        ctx.check()?;
+        let Self { reader, charge } = self;
+        let Some((cols, len)) = reader.next_frame_with(|bytes| charge.resize(bytes))? else {
+            return Ok(None);
+        };
+        let table = Table {
+            vars: vars.to_vec(),
+            cols,
+            len,
+            sorted: Vec::new(),
+        };
+        let held = OwnedCharge::new(ctx, super::capacity_bytes(&table))?;
+        charge.resize(reader.buffer_capacity())?;
+        Ok(Some(Buffer {
+            table,
+            charge: held,
+        }))
+    }
 }
 
 /// A charged copy of a remote answer, kept while it is small enough to be cached.
@@ -301,6 +386,8 @@ impl Service<'static> {
             opened: false,
             source: None,
             buffered: PendingBuffer::default(),
+            replay: None,
+            spilled: 0,
             bnodes: FxHashMap::default(),
         }
     }
@@ -355,6 +442,8 @@ impl<'a> Service<'a> {
             opened: false,
             source: None,
             buffered: PendingBuffer::default(),
+            replay: None,
+            spilled: 0,
             bnodes: FxHashMap::default(),
         })
     }
@@ -455,12 +544,13 @@ impl<'a> Service<'a> {
         self.opened = true;
         self.source = None;
         self.buffered.clear();
+        self.replay = None;
         self.bnodes.clear();
     }
 
     /// Whether the answer has been read to its end.
     pub(super) fn done(&self) -> bool {
-        self.opened && self.source.is_none() && self.buffered.is_empty()
+        self.opened && self.source.is_none() && self.buffered.is_empty() && self.replay.is_none()
     }
 
     /// Send the request, or open the in-process call or the cache entry.
@@ -564,24 +654,62 @@ impl<'a> Service<'a> {
         Ok(())
     }
 
-    /// Drain a remote or local source for `SILENT` SERVICE into a charged buffer before
-    /// emitting any row, so a mid-stream endpoint error can be replaced cleanly with one
-    /// empty binding row.
-    fn drain_silent(&mut self, ctx: &Arc<Ctx>) -> Result<Buffer> {
+    /// Drain a remote or local source for `SILENT` SERVICE into a charged buffer, or into
+    /// a spill file that `replay` then reads, before emitting any row, so a mid-stream
+    /// endpoint error can be replaced cleanly with one empty binding row. The inner error
+    /// is the endpoint's or a limit's, and the outer one is the query's own.
+    fn drain_silent(&mut self, ctx: &Arc<Ctx>) -> Result<Result<Buffer>> {
+        // an eager caller takes the whole table, so its rows stay in memory
+        let spill = ctx.spill.clone().filter(|_| !self.drain_to_eof);
+        let width = self.vars.len();
+        let mut spool: Option<Spool> = None;
+        let mut rows = 0usize;
         let mut all = Buffer::new(ctx, &self.vars, 0)?;
         let mut chunk = 64usize;
         while self.source.is_some() {
             ctx.check()?;
-            let cap = chunk
-                .min(SILENT_CHUNK_MAX)
-                .min(ctx.rows_within_budget(self.vars.len()).max(1));
-            if let Some(batch) = self.fill(ctx, cap, Some(all.table.len))? {
-                merge::append(ctx, &mut all, &batch.table, 0..batch.table.len)?;
-                ctx.check_output_rows(all.table.len)?;
+            let mut room = ctx.rows_within_budget(width);
+            if spill.is_some() {
+                // leave room for the rows already held to move
+                room /= 4;
+            }
+            let cap = chunk.min(SILENT_CHUNK_MAX).min(room.max(1));
+            let batch = match self.fill(ctx, cap, Some(rows)) {
+                Ok(batch) => batch,
+                Err(e) => return Ok(Err(e)),
+            };
+            if let Some(batch) = batch {
+                rows += batch.table.len;
+                ctx.check_output_rows(rows)?;
+                let grown = (all.table.len + batch.table.len).next_power_of_two();
+                let grown = crate::sparql::ctx::table_bytes(grown, width);
+                let room = ctx.memory_room() / 2;
+                // Without room for the writer, the rows may still fit in memory.
+                let writes = |query: &QuerySpill| {
+                    spool.is_some() || query.frame_writer_bytes(width, SPOOL_FRAME_MIN) <= room
+                };
+                match &spill {
+                    Some(query) if grown > room && writes(query) => {
+                        let spool = match &mut spool {
+                            Some(spool) => spool,
+                            None => spool.insert(Spool::new(ctx, query, width)?),
+                        };
+                        spool.write(ctx, &all.table)?;
+                        all = Buffer::new(ctx, &self.vars, 0)?;
+                        spool.write(ctx, &batch.table)?;
+                    }
+                    _ => merge::append(ctx, &mut all, &batch.table, 0..batch.table.len)?,
+                }
             }
             chunk = chunk.saturating_mul(2).min(SILENT_CHUNK_MAX);
         }
-        Ok(all)
+        if let Some(mut spool) = spool {
+            spool.write(ctx, &all.table)?;
+            all = Buffer::new(ctx, &self.vars, 0)?;
+            self.spilled = spool.writer.bytes();
+            self.replay = Some(spool.finish(ctx)?);
+        }
+        Ok(Ok(all))
     }
 
     /// Handle an error during `SILENT` SERVICE open or draining: release partial state,
@@ -609,7 +737,8 @@ impl<'a> Service<'a> {
         match self.open(ctx, options) {
             Ok(()) => {
                 if !matches!(self.source, Some(Source::Cached { .. })) {
-                    match self.drain_silent(ctx) {
+                    let drained = self.drain_silent(ctx).inspect_err(|_| self.release())?;
+                    match drained {
                         Ok(buf) => {
                             self.source = None;
                             self.bnodes.clear();
@@ -639,6 +768,18 @@ impl<'a> Service<'a> {
             } else {
                 self.opened = true;
                 self.open(ctx, options)?;
+            }
+        }
+        if self.buffered.is_empty()
+            && let Some(replay) = &mut self.replay
+        {
+            match replay.next(ctx, &self.vars) {
+                Ok(Some(rows)) => self.buffered.set(rows),
+                Ok(None) => self.replay = None,
+                Err(err) => {
+                    self.release();
+                    return Err(err);
+                }
             }
         }
         if !self.buffered.is_empty() {
@@ -915,6 +1056,8 @@ mod tests {
             opened: true,
             source: Some(source),
             buffered: PendingBuffer::default(),
+            replay: None,
+            spilled: 0,
             bnodes: FxHashMap::default(),
         }
     }

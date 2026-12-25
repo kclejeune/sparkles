@@ -6192,6 +6192,11 @@ impl Operator {
                 }
                 State::Service(service) => {
                     let b = service.next(ctx, options, cap)?;
+                    if service.spilled > 0 {
+                        let mut counters = self.info.counters.take().unwrap_or_default();
+                        counters.insert("spilledBytes".into(), service.spilled.into());
+                        self.info.counters = Some(counters);
+                    }
                     self.done = service.done();
                     b
                 }

@@ -1726,6 +1726,15 @@ suites record zero eager fallbacks. Strict cursors still refuse only unprefixed
 user-registered property functions, legacy eager-only `ViewSource` implementations and
 operators whose `EXISTS` embeds one of those shapes.
 
+Item 1777 bounded the memory of that buffer. When the query may spill, `cursor/service.rs`
+writes the rows to a spill file before they take half of the room the query has left, and
+reads them back a frame at a time once the answer has ended. A failure drops the file and
+gives the one empty solution, and an error of the file itself fails the query. The first
+row still waits for the end of the answer, since SPARQL 1.1 Federation allows no partial
+answer of a failed SILENT call. The terms of the answer stay in memory, and eager runs
+keep the whole table. The file reuses the hash join's kind, so the spill format is
+unchanged.
+
 Tests compare each reader with eager answers at batch sizes down to one row, refuse the
 budget and row limits where eager execution refuses, measure each reader's heap against
 its ledger in `cursor_text_heap.rs`, `cursor_history_heap.rs` and
