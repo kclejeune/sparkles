@@ -620,7 +620,9 @@ fn a_prefix_map_above_the_grant_is_refused_by_the_full_build() {
     if !default_writer() {
         return;
     }
-    const PREFIXES: usize = 1_000_000;
+    // Above 128 MiB with the smaller map nodes of a 32-bit target as well, while the
+    // encoded metadata stays below its 64 MiB limit.
+    const PREFIXES: usize = 1_200_000;
     let dir = tempfile::tempdir().unwrap();
     drop(partitioned(dir.path(), 3000, BuildOptions::default()));
     let s = any_prefixes(dir.path(), None);
@@ -628,7 +630,7 @@ fn a_prefix_map_above_the_grant_is_refused_by_the_full_build() {
     s.bind_bulk_pool(&pool);
     s.add_prefixes(
         (0..PREFIXES)
-            .map(|i| (format!("p{i:07}"), "urn:x".to_string()))
+            .map(|i| (format!("p{i:07}"), format!("urn:{}", "x".repeat(29))))
             .collect(),
     )
     .unwrap();

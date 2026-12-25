@@ -1843,7 +1843,7 @@ impl Builder {
         );
         stats.write_files(&self.dir)?;
         // Only the directory outlives the phases.
-        drop((stats, stats_credit, resident, batches));
+        drop((stats_credit, resident, batches));
         let mut held = memory::pool(self.memory.bytes)
             .reserve(self.full.as_ref().map_or(0, Full::directory_bytes))
             .map_err(memory::refused)?;
