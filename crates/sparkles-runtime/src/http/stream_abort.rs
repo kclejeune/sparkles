@@ -51,30 +51,28 @@ impl Abort {
         self.0.lock().aborted
     }
 
-    /// Settle why the body is aborted, before [`fire`](Self::fire) announces it. The first
-    /// cause stays.
-    pub fn record(&self, outcome: Outcome) {
-        self.0.lock().cause.get_or_insert(outcome);
-    }
-
     /// Why the body is aborted, also while the abort is still being announced.
     pub fn cause(&self) -> Option<Outcome> {
         self.0.lock().cause
     }
 
-    /// Record that the body failed. Returns whether it did so before the client dropped it.
-    pub fn latch_failure(&self) -> bool {
-        self.latch(End::Failed) == End::Failed
+    /// Record that the body failed and why, before [`fire`](Self::fire) announces it. The
+    /// cause is `outcome`, or `after_drop` when the client dropped the body first. The first
+    /// end and the first cause stay. Both are settled in one step, so whoever finds the
+    /// failure finds its cause. Returns whether the body failed before the client dropped it.
+    pub fn latch_failure(&self, outcome: Outcome, after_drop: Outcome) -> bool {
+        let mut state = self.0.lock();
+        let failed = *state.end.get_or_insert(End::Failed) == End::Failed;
+        state
+            .cause
+            .get_or_insert(if failed { outcome } else { after_drop });
+        failed
     }
 
     /// Record that the client dropped the body. Returns whether it did so before the body
     /// failed.
     pub fn latch_drop(&self) -> bool {
-        self.latch(End::Dropped) == End::Dropped
-    }
-
-    fn latch(&self, end: End) -> End {
-        *self.0.lock().end.get_or_insert(end)
+        *self.0.lock().end.get_or_insert(End::Dropped) == End::Dropped
     }
 
     pub fn bind_admission(&self, callback: impl FnOnce() + Send + 'static) {
@@ -164,7 +162,7 @@ impl Abort {
     }
 
     /// Announce that the body was aborted, with `outcome` as the cause unless one was
-    /// [recorded](Self::record). Only the first call has an effect.
+    /// [latched](Self::latch_failure). Only the first call has an effect.
     pub fn fire(&self, outcome: Outcome) {
         let (callbacks, registration, outcome) = {
             let mut state = self.0.lock();

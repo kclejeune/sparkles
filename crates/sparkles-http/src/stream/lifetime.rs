@@ -76,12 +76,11 @@ impl Shared {
             return None;
         }
         state.aborted = true;
-        // The observer reads this if the body is dropped before `complete_abort` runs its
-        // callback. A drop that it has already recorded stays the first end.
-        self.abort.latch_failure();
         let outcome = Outcome::of(state.failure.as_ref().unwrap_or(error));
-        // before the body's owner can drop it, which would tell of a client that left
-        self.abort.record(outcome);
+        // The observer and the query's registration read this if the body is dropped before
+        // `complete_abort` runs their callbacks. A drop that the observer has already
+        // recorded stays the first end.
+        self.abort.latch_failure(outcome, outcome);
         Some(AbortAction {
             receiver: state.receiver.take(),
             waker: state.waker.take(),
@@ -121,8 +120,13 @@ impl Shared {
             };
             tracing::debug!(target: "sparkles::http::stream::lifetime", limit, "streamed response deadline expired");
             // The observer can have recorded the client's drop just before the receiver's
-            // own drop gets here. That body did not time out.
-            let error = if self.abort.latch_failure() {
+            // own drop gets here. That body did not time out. A failure that was remembered
+            // before either is the cause in both cases.
+            let earlier = state.failure.as_ref().map(Outcome::of);
+            let error = if self.abort.latch_failure(
+                earlier.unwrap_or(Outcome::Timeout),
+                earlier.unwrap_or(Outcome::Cancelled),
+            ) {
                 sparkles::Error::Timeout
             } else {
                 sparkles::Error::Cancelled

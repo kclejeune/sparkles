@@ -874,6 +874,31 @@ async fn the_first_end_of_a_body_decides_between_timeout_and_cancelled() {
     }
 }
 
+/// A failure that the producer reported before a limit expired is the cause of the abort,
+/// whether or not the client had dropped the body.
+#[tokio::test(start_paused = true)]
+async fn an_expired_limit_keeps_the_cause_of_an_earlier_failure() {
+    for dropped_first in [true, false] {
+        let (shared, tx) = shared(timeouts());
+        tx.try_send(Ok(axum::body::Bytes::from_static(b"queued")))
+            .unwrap();
+        let (action, _) = shared.arm(&mut shared.state.lock(), Instant::now());
+        shared.complete_abort(action);
+        Shared::remember(
+            &mut shared.state.lock(),
+            &sparkles::Error::Io(io::Error::other("earlier")),
+        );
+        if dropped_first {
+            assert!(shared.abort.latch_drop());
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let action = shared.expire_locked(&mut shared.state.lock(), Instant::now());
+        assert_eq!(shared.abort.cause(), Some(Outcome::Error));
+        shared.complete_abort(action);
+        assert_eq!(shared.abort.cause(), Some(Outcome::Error));
+    }
+}
+
 /// Whoever ends a request with its aborted body hears of the first failure, whether it
 /// bound before the abort or after it.
 #[test]

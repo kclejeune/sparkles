@@ -641,7 +641,8 @@ mod tests {
         let abort = StreamAbort::default();
         held.end_on(&abort);
         held.answering();
-        abort.record(Outcome::Timeout);
+        // the cause is there as soon as the failure is
+        assert!(abort.latch_failure(Outcome::Timeout, Outcome::Cancelled));
         drop(held);
         assert_eq!(progress.snapshot().outcome, Some(Outcome::Timeout));
         abort.fire(Outcome::Cancelled);
@@ -683,7 +684,7 @@ mod tests {
                 if round % 2 == 0 {
                     abort.fire(Outcome::Timeout);
                 } else {
-                    abort.record(Outcome::Timeout);
+                    abort.latch_failure(Outcome::Timeout, Outcome::Cancelled);
                 }
                 drop(held);
                 stop.store(true, Ordering::Relaxed);

@@ -197,7 +197,7 @@ fn a_dropped_body_logs_the_end_that_was_latched_first() {
         let report = deferred.clone();
         abort.bind_end_observation(move |dropped| report.abort_body(dropped));
         let outcome = if limit_first {
-            assert!(abort.latch_failure());
+            assert!(abort.latch_failure(cause, cause));
             Outcome::Timeout
         } else {
             if callback_first {
