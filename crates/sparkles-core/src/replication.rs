@@ -18,6 +18,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod registry;
 pub mod v2;
 
 /// Persistent state file inside a dataset root. Excluded from backups and clones.

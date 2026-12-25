@@ -38,7 +38,8 @@ const MAX_WAIT_SECS: u64 = 60;
 
 /// Followed settings file paths relative to a dataset root on `main` (spec F10 §4.6, R14a).
 /// `prefixes.json` and `prefixes-removed.json` travel in the typed `prefixes` and
-/// `removedPrefixes` fields of [`FollowedSettingsPayload`].
+/// `removedPrefixes` fields of [`FollowedSettingsPayload`]. A test keeps this list equal to
+/// the followed files of [`sparkles::replication::registry`].
 pub const FOLLOWED_SETTINGS_FILES: &[&str] = &[
     "queries.json",
     "reasoning.json",
@@ -1706,4 +1707,36 @@ fn replication_preflight_configuration_history_surplus() {
     });
     rejected.push(m.validate_staged(&stage).is_err());
     assert_eq!(rejected, [true; 3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::replication::registry::{Placement, REGISTRY, Subject};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn followed_settings_match_the_registry() {
+        let registered: BTreeSet<_> = REGISTRY
+            .iter()
+            .filter(|(_, placement)| *placement == Placement::Followed)
+            .map(|(subject, _)| match subject {
+                Subject::Dataset(name) => *name,
+                Subject::DatasetDir(dir) => {
+                    assert!(is_allowed_followed_settings_path(&format!(
+                        "{dir}/shapes.ttl"
+                    )));
+                    *dir
+                }
+                other => panic!("{other:?} cannot be a followed setting"),
+            })
+            .collect();
+        let served: BTreeSet<_> = FOLLOWED_SETTINGS_FILES
+            .iter()
+            .copied()
+            // the validation directory, and the typed fields of the payload
+            .chain(["validation", "prefixes.json", "prefixes-removed.json"])
+            .collect();
+        assert_eq!(registered, served);
+    }
 }
