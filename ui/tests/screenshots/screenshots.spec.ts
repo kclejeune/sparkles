@@ -17,13 +17,17 @@ const test = base.extend({
       throw new Error('SPARKLES_SCREENSHOTS_URL is not set: run `mise run docs:screenshots`');
     await use(url);
   },
-  page: async ({ page }, use) => {
+  page: async ({ page, colorScheme }, use) => {
     // the stored theme wins over the browser's preference, so set both; and the dataset the
     // query page starts on
-    await page.addInitScript((ds) => {
-      localStorage.setItem('sparkles.theme', 'dark');
-      localStorage.setItem('sparkles.dataset', ds);
-    }, DATASET);
+    const theme = colorScheme === 'light' ? 'light' : 'dark';
+    await page.addInitScript(
+      ([ds, t]) => {
+        localStorage.setItem('sparkles.theme', t);
+        localStorage.setItem('sparkles.dataset', ds);
+      },
+      [DATASET, theme] as const,
+    );
     await page.addInitScript(seedLayout);
     await use(page);
   },
@@ -303,19 +307,23 @@ test('palette', async ({ page }) => {
   await shoot(page, 'palette-commands', { focus: true });
 });
 
-test('palette-phone', async ({ browser }) => {
+test('palette-phone', async ({ browser, colorScheme }) => {
+  const theme = colorScheme === 'light' ? 'light' : 'dark';
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    colorScheme: 'dark',
+    colorScheme: theme,
     baseURL: process.env.SPARKLES_SCREENSHOTS_URL,
   });
-  await ctx.addInitScript((ds) => {
-    localStorage.setItem('sparkles.theme', 'dark');
-    localStorage.setItem('sparkles.dataset', ds);
-  }, DATASET);
+  await ctx.addInitScript(
+    ([ds, t]) => {
+      localStorage.setItem('sparkles.theme', t);
+      localStorage.setItem('sparkles.dataset', ds);
+    },
+    [DATASET, theme] as const,
+  );
   const page = await ctx.newPage();
   await page.goto(`/ui/workbench/ontology?ds=${DATASET}`);
   await expect(page.getByRole('heading', { name: 'Ontology', exact: true })).toBeVisible();
@@ -336,19 +344,23 @@ test('shell-medium', async ({ page }) => {
   await shoot(page, 'shell-medium');
 });
 
-test('shell-phone', async ({ browser }) => {
+test('shell-phone', async ({ browser, colorScheme }) => {
+  const theme = colorScheme === 'light' ? 'light' : 'dark';
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    colorScheme: 'dark',
+    colorScheme: theme,
     baseURL: process.env.SPARKLES_SCREENSHOTS_URL,
   });
-  await ctx.addInitScript((ds) => {
-    localStorage.setItem('sparkles.theme', 'dark');
-    localStorage.setItem('sparkles.dataset', ds);
-  }, DATASET);
+  await ctx.addInitScript(
+    ([ds, t]) => {
+      localStorage.setItem('sparkles.theme', t);
+      localStorage.setItem('sparkles.dataset', ds);
+    },
+    [DATASET, theme] as const,
+  );
   const page = await ctx.newPage();
   await page.goto(`/ui/datasets/${DATASET}`);
   await expect(page.getByRole('heading', { name: 'Top classes' })).toBeVisible();
@@ -490,16 +502,17 @@ test.describe('browse', () => {
     await shoot(page, 'ontology-metrics');
   });
 
-  test('browse-phone', async ({ browser }) => {
+  test('browse-phone', async ({ browser, colorScheme }) => {
+    const theme = colorScheme === 'light' ? 'light' : 'dark';
     const ctx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       deviceScaleFactor: 2,
       isMobile: true,
       hasTouch: true,
-      colorScheme: 'dark',
+      colorScheme: theme,
       baseURL: process.env.SPARKLES_SCREENSHOTS_URL,
     });
-    await ctx.addInitScript(() => localStorage.setItem('sparkles.theme', 'dark'));
+    await ctx.addInitScript((t) => localStorage.setItem('sparkles.theme', t), theme);
     const page = await ctx.newPage();
     await page.goto(term);
     await expect(page.getByRole('heading', { level: 1, name: 'mitochondrion' })).toBeVisible();
@@ -545,16 +558,17 @@ test.describe('browse', () => {
     await shoot(page, 'browse-edit-preview');
   });
 
-  test('browse-edit-phone', async ({ browser }) => {
+  test('browse-edit-phone', async ({ browser, colorScheme }) => {
+    const theme = colorScheme === 'light' ? 'light' : 'dark';
     const ctx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       deviceScaleFactor: 2,
       isMobile: true,
       hasTouch: true,
-      colorScheme: 'dark',
+      colorScheme: theme,
       baseURL: process.env.SPARKLES_SCREENSHOTS_URL,
     });
-    await ctx.addInitScript(() => localStorage.setItem('sparkles.theme', 'dark'));
+    await ctx.addInitScript((t) => localStorage.setItem('sparkles.theme', t), theme);
     const page = await ctx.newPage();
     await page.goto(`${term}&edit=1`);
     await expect(page.getByRole('toolbar', { name: 'Edit mode' })).toBeVisible();
