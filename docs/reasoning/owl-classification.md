@@ -62,6 +62,8 @@ Persistent datasets and branches store class taxonomies, bounded property hierar
 
 Large ontologies run as durable `classify` server jobs with lease renewal. Automatic classification debounces post-commit runs without reclassifying its own writes ([automatic classification API](../API.md#automatic-classification)). Asserted and inferred hierarchies can be compared side by side in the [Ontology workbench](../visualization/ontology-workbench.md#ontology-editor).
 
+![Ontology workbench showing the asserted tree beside the kept inferred hierarchy with Professor under Teacher](../images/ontology-inferred.png)
+
 ## DL Query and ROBOT commands
 
 The [ontology review API](../API.md#ontology-review-and-refactoring) formats whole Manchester documents, checks axiom supports, and compares classified hierarchies across commits and branches. An operator-installed sandbox can run an external DL adapter.

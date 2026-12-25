@@ -43,6 +43,8 @@ curl -X POST 'http://localhost:3030/ds/shacl?graph=default' \
 sparkles shacl validate --loc db --shapes shapes.shaclc --format text
 ```
 
+![Workbench SHACL shapes editor displaying PersonShape and an EmployerShape sequence path with commit preview controls](../images/shape-editor.png)
+
 ### SHACL rules
 
 The `shacl-af` reasoning profile materializes SHACL Advanced Features (`sh:TripleRule`, `sh:SPARQLRule`) and `spin:rule` queries ([input graphs API](../API.md#input-graphs-and-imports)).
@@ -133,5 +135,7 @@ curl 'http://localhost:3030/$/schema/ds/shapes?format=shaclc'
 sparkles schema --loc db --draft-shapes --support 0.95 --closed > shapes.ttl
 sparkles schema --loc db --draft-shapes --format shaclc > shapes.shaclc
 ```
+
+![Explore Schema tab listing observed classes, undeclared types, and the Person property profile with Draft shapes](../images/schema.png)
 
 Cursor pagination pins one snapshot, budgets fail without truncating, reports update incrementally, and datasets over 10 million quads ground Ask from index statistics.

@@ -10,14 +10,24 @@ Sparkles derives facts through materialized rule closures, Fuseki-compatible RDF
 
 ## Choosing a reasoning mode
 
-Stored materialization, query-time derivation, and query rewriting trade write cost, memory, and query latency against each other.
+Stored materialization, query-time derivation, and query rewriting trade write cost, memory, and query latency against each other. When does each mode execute relative to writes and queries?
+
+```mermaid
+flowchart LR
+    write["Commit / Refresh"] --> mat["Rule closure refresh<br/>(rdfs, owl-rl, Jena, Datalog)"]
+    mat --> inf["urn:x-sparkles:inferred"]
+    inf --> query["SPARQL Query"]
+    query --> rdfs["RDFS on read<br/>(schema overlay)"]
+    query --> demand["Demand derivation<br/>(pattern-scoped rules)"]
+    query --> ql["OWL 2 QL rewriting<br/>(union over asserted data)"]
+```
 
 | Mode | When inference runs | Best fit |
 |---|---|---|
-| Materialized (`rdfs`, `owl-rl`, Jena, Datalog) | At refresh time or after commits, stored incrementally in `urn:x-sparkles:inferred`. | Read-heavy workloads needing fast cached queries over rule closures. |
-| RDFS on read | At query time against a configured schema graph or uploaded Turtle file, with no write cost. | Fuseki-compatible RDFS deployments migrating from Fuseki schema overlays. |
-| Query-time demand | On the fly during query execution for only the facts a query's patterns need. | Ad-hoc queries, caller-restricted views, backward rules, or write-heavy datasets. |
-| OWL 2 QL rewriting | Rewrites SPARQL basic graph patterns into unions over asserted data with no derived facts stored. | Ontology-based data access over OWL 2 QL schemas with existential queries. |
+| Materialized (`rdfs`, `owl-rl`, Jena, Datalog) | At refresh or after commits. | Read-heavy workloads over cached rule closures. |
+| RDFS on read | At query time against a schema graph or Turtle file. | Fuseki-compatible RDFS overlays without write cost. |
+| Query-time demand | During execution for needed patterns only. | Ad-hoc queries, restricted views, backward rules, write-heavy stores. |
+| OWL 2 QL rewriting | Rewrites basic graph patterns over asserted data. | Ontology-based data access with existential queries. |
 
 ## Reasoning from the command line
 
@@ -116,6 +126,8 @@ sparkles query --loc db --reasoning demand --profile owl-rl \
   'PREFIX ex: <https://example.org/> SELECT ?x { ?x a ex:Person }'
 ```
 
+![Query editor options popover running Demand reasoning with the RDFS profile and reporting 322 derived facts](../images/query-reasoning.png)
+
 Rule files support hybrid Jena backward rules alongside `.decl` Datalog relations, stratified negation, head-and-body clauses, and wildcards. Declared relations remain internal, negation-free programs maintain incrementally, and relation facts cap at four times the inferred-triple limit during materialization (while query-time `maxDerived` counts triples and relation facts together).
 
 ```text
@@ -136,6 +148,8 @@ curl -X POST http://localhost:3030/$/reason/ds/explain \
 
 sparkles infer --loc db --why 'ex:alice a ex:Employee'
 ```
+
+![Explore graph highlighting inferred edges with a derivation tree tracing Alice Ng from ex:Manager through ex:Employee to ex:Person](../images/explore-why.png)
 
 Entailment diffs compare commits or branches under one rule program, including write and merge previews ([entailment diffs API](../API.md#entailment-diffs)). Minimal justifications explain inconsistencies and unsatisfiable classes ([minimal justifications API](../API.md#minimal-justifications)). Enabling `ReasonOptions::witnesses` retains minimal input-quad witnesses in memory at added runtime cost ([reasoning benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
 

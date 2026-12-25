@@ -30,11 +30,18 @@ The per-branch index folds case, diacritics, and punctuation across labels, syno
 
 ### Vector search and embeddings
 
-Sparkles stores dense vectors as RDF literals and pairs exact scoring with memory-mapped filtered HNSW indexes and reciprocal rank fusion.
+Sparkles stores dense vectors as RDF literals and pairs exact scoring with memory-mapped filtered HNSW indexes. How does hybrid search combine keyword relevance with semantic similarity in one SPARQL query?
+
+```mermaid
+flowchart LR
+    text["Full-text BM25<br/>(text:query)"] --> rrf["Reciprocal rank fusion<br/>(spk:hybridSearch)"]
+    vec["Filtered HNSW<br/>(spk:vectorSearch)"] --> rrf
+    rrf --> join["SPARQL join & top-k"]
+```
 
 - **Literals and exact scoring:** `spk:vector` and `spk:vectorB64` literals support cosine, dot-product, and Euclidean similarity. Ordering by descending similarity with a limit runs exact search, while `spk:vectorSearch` returns top-k matches.
 - **Filtered HNSW indexes:** per-predicate `.spkv` v2 files are memory-mapped and configurable via HTTP or CLI ([vector indexes API](../API.md#vector-indexes)). Quantization defaults to 8-bit scalar (`sq8`) and also supports 32-bit float, 16-bit float, binary, and product quantization, with exact `f32` rescoring, graph-filtered traversal, and a 32 MiB per-generation cache.
-- **Embeddings and hybrid fusion:** background workers embed changed literals through OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [embeddings API](../API.md#embeddings-on-write)). The `spk:hybridSearch` operator fuses full-text and vector results with reciprocal rank fusion ([hybrid search API](../API.md#hybrid-text-and-vector-search)).
+- **Embeddings:** background workers embed changed literals through OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [embeddings API](../API.md#embeddings-on-write)). See the [hybrid search API](../API.md#hybrid-text-and-vector-search) for tuning parameters.
 
 In `candidates:join` mode, only bound input subjects enter the ranking, and each input row receives its compatible hits in rank order. Unbound subjects match any ranked hit. Two identical input rows for a subject with three matching vectors therefore produce six solutions. The row limit applies to those six solutions, and the memory budget covers buffers as they grow.
 
