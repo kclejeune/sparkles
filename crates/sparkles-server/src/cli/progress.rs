@@ -625,6 +625,7 @@ mod tests {
             "index text rebuild --loc db",
             "index geo build --loc db",
             "index geo rebuild --loc db",
+            "index geo status --loc db",
             "index vector create --loc db --name v --predicate urn:p",
             "index vector rebuild --loc db --name v",
             "views --loc db put v ASK{}",
@@ -637,6 +638,15 @@ mod tests {
                 "infer run --loc db",
                 "infer export --loc db --count-only",
                 "reason run --loc db",
+            ]);
+        }
+        if cfg!(feature = "ontology") {
+            commands.extend(["ontology check --loc db", "ontology classify --loc db"]);
+        }
+        if cfg!(all(feature = "reasoning", feature = "ontology")) {
+            commands.extend([
+                "reason classify --loc db",
+                "reason run --profile owl-el --loc db",
             ]);
         }
         if cfg!(feature = "backup") {

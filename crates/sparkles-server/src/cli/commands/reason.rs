@@ -387,6 +387,7 @@ impl OwlOptions {
                 inferences: false,
                 no_assertions: self.no_assertions,
                 max_violations: 1000,
+                quiet: run.quiet,
                 format: run.format,
                 output: vec![],
                 rest: vec![],
@@ -409,6 +410,7 @@ impl OwlOptions {
                 partial: self.partial,
                 strict: self.strict,
                 expansion: "cautious".into(),
+                quiet: run.quiet,
                 format: run.format,
                 rest: vec![],
             })
@@ -597,6 +599,22 @@ mod tests {
             assert_eq!(c.threads, 3);
             assert_eq!(c.format, "ofn");
             assert_eq!(c.output, [PathBuf::from("out.ofn")]);
+            assert!(!c.quiet.quiet);
+        }
+        for profile in ["owl-el", "owl-dl", "owl-ql"] {
+            for flag in ["-q", "--quiet"] {
+                let args = ["run", "--profile", profile, "--file", "a.ofn", flag];
+                let quiet = match parse(&args).unwrap() {
+                    Cmd::Ontology {
+                        cmd: OntologyCmd::Classify(c),
+                    } => c.quiet,
+                    Cmd::Ontology {
+                        cmd: OntologyCmd::Check { quiet, .. },
+                    } => quiet,
+                    _ => panic!("{profile} is not routed to an ontology command"),
+                };
+                assert!(quiet.quiet, "{profile} {flag}");
+            }
         }
         let Cmd::Ontology {
             cmd: OntologyCmd::Check { profile, at, .. },

@@ -84,6 +84,8 @@ pub enum GeoCmd {
         /// Database directory
         #[arg(long)]
         loc: PathBuf,
+        #[command(flatten)]
+        quiet: QuietArg,
     },
     /// Turn the spatial index off and remove its saved settings and index files
     Disable {
@@ -100,9 +102,8 @@ impl From<GeoCmd> for IndexArgs {
         let disable = matches!(&cmd, GeoCmd::Disable { .. });
         let (loc, config, quiet) = match cmd {
             GeoCmd::Build(args) | GeoCmd::Rebuild(args) => (args.loc, args.config, args.quiet),
-            GeoCmd::Status { loc } | GeoCmd::Disable { loc } => {
-                (loc, GeoConfigArgs::default(), QuietArg::default())
-            }
+            GeoCmd::Status { loc, quiet } => (loc, GeoConfigArgs::default(), quiet),
+            GeoCmd::Disable { loc } => (loc, GeoConfigArgs::default(), QuietArg::default()),
         };
         Self {
             loc,

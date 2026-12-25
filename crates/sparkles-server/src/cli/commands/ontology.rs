@@ -4,6 +4,7 @@
 //! file without a database.
 
 use super::ontology_chain;
+use crate::cli::progress::{Bar, QuietArg};
 use crate::http::ontology::{
     AxiomQuery, ClassifyQuery, MAX_LIMIT, axiom_page, check_body, classify_body, edit_body,
     mentioned, page_body, summary_body,
@@ -139,6 +140,8 @@ pub enum OntologyCmd {
         /// The most violations each report lists
         #[arg(long, default_value_t = 1000)]
         max_violations: usize,
+        #[command(flatten)]
+        quiet: QuietArg,
         /// text or json
         #[arg(long, default_value = "text")]
         format: String,
@@ -278,6 +281,8 @@ pub struct ClassifyArgs {
     /// The expansion strategy of the disjunctive rules: cautious or eager
     #[arg(long, default_value = "cautious")]
     pub expansion: String,
+    #[command(flatten)]
+    pub quiet: QuietArg,
     /// ofn, owx, omn, obo, obographs, json or text
     #[arg(long, default_value = "ofn")]
     pub format: String,
@@ -732,6 +737,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             profile,
             no_assertions,
             max_violations,
+            quiet,
             format,
             rest,
         } => {
@@ -755,17 +761,20 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             } else {
                 local(&at)?
             };
+            let bar = Bar::new(quiet.quiet);
             let j = match (file, loc) {
                 (Some(f), Some(_)) => {
                     not_a_chain(&f)?;
                     bail!("check a FILE or a database (--loc), not both")
                 }
-                (Some(f), None) => check_file(&f, &read, &check)?,
+                (Some(f), None) => check_file(&f, &read, &check, &bar)?,
                 (None, Some(loc)) => {
                     let ds = crate::cli::common::open_dataset(loc, opts.clone())?;
                     let mut req = read.request()?;
                     req.inferences = inferences;
+                    bar.report(0.0, READING);
                     let o = ds.ontology().open(&req, &Default::default())?;
+                    bar.report(0.3, CHECKING);
                     let reports = check_opened(&o, &check, &Default::default())?;
                     check_body(
                         &name_of(loc),
@@ -785,9 +794,11 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         json!(profiles.iter().map(|p| p.as_str()).collect::<Vec<_>>());
                     body["assertions"] = json!(!no_assertions);
                     body["maxViolations"] = json!(check.max_violations);
+                    bar.report(0.0, CHECKING);
                     remote_post(&at, "/check", &body)?
                 }
             };
+            bar.finish();
             let ok = finish_check(&j, &format)?;
             match chain {
                 Some(f) => ontology_chain::resume(&f, &read, 0, output, rest, ok, opts),
@@ -812,6 +823,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             partial,
             strict,
             expansion,
+            quiet,
             format,
             rest,
         }) => {
@@ -878,8 +890,10 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             } else {
                 local(&at)?
             };
+            let bar = Bar::new(quiet.quiet);
             let local_run = |ds: &sparkles::Dataset, name: &str| -> Result<(J, String)> {
                 let req = read.request()?;
+                bar.report(0.3, CLASSIFYING);
                 let out = ds.ontology().classify(&req, &c, &qopts)?;
                 let r = renderer(ds);
                 let j = classify_body(name, &out, &req, &r, &q)?;
@@ -905,9 +919,11 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 }
                 (Some(f), None) => {
                     let req = read.request()?;
+                    bar.report(0.0, READING);
                     match OntologyFile::read_with_iri_mode(&f, &req, 0, read.iri_mode)? {
                         // the file's axioms, read without a database
                         Some(file) => {
+                            bar.report(0.3, CLASSIFYING);
                             classify_body_of_file(&file, &c, &read, about.clone(), &format, &qopts)?
                         }
                         None => {
@@ -950,6 +966,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         Some(t) => format!("/classify?timeout={t}"),
                         None => "/classify".to_string(),
                     };
+                    bar.report(0.0, CLASSIFYING);
                     let j = remote_post(&at, &path, &body)?;
                     let doc = if is_doc_format(&format) {
                         // the kept classification answers the second request
@@ -974,6 +991,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     (j, doc)
                 }
             };
+            bar.finish();
             let ok = finish_classify(&j, &doc, &format, allow_unsatisfiable)?;
             match chain {
                 Some(f) => ontology_chain::resume(&f, &read, threads, output, rest, ok, opts),
@@ -1735,12 +1753,19 @@ fn axioms_of(files: &[PathBuf]) -> Result<Vec<Axiom>> {
     Ok(out)
 }
 
+// The steps of a check and of a classification. Neither has a known length.
+const READING: &str = "reading the ontology";
+const CHECKING: &str = "checking the profiles";
+const CLASSIFYING: &str = "classifying the ontology";
+
 /// Check an ontology file: read its axioms without a database when the file is one
 /// graph, else read it into a database in memory and check its graphs. The imports of a
 /// file are followed only to the graphs of the file.
-fn check_file(f: &Path, read: &Read, check: &CheckRequest) -> Result<J> {
+fn check_file(f: &Path, read: &Read, check: &CheckRequest, bar: &Bar) -> Result<J> {
     let req = read.request()?;
+    bar.report(0.0, READING);
     if let Some(file) = OntologyFile::read_with_iri_mode(f, &req, 0, read.iri_mode)? {
+        bar.report(0.3, CHECKING);
         let reports = file.check(check, &Default::default())?;
         return Ok(reports_body(
             &file.name,
@@ -1753,6 +1778,7 @@ fn check_file(f: &Path, read: &Read, check: &CheckRequest) -> Result<J> {
     }
     let ds = load_file_dataset(f, read.iri_mode)?;
     let o = ds.ontology().open(&req, &Default::default())?;
+    bar.report(0.3, CHECKING);
     let reports = check_opened(&o, check, &Default::default())?;
     Ok(check_body(
         &f.display().to_string(),
