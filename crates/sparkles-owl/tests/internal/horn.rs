@@ -1211,7 +1211,12 @@ fn a_cancellation_polled_once_stops_a_horn_run_wherever_it_comes() {
     let out = Classifier::of(&ax).classify(&limits).unwrap();
     assert_eq!(out.stats.tier, Tier::Horn);
     let polls = n.load(std::sync::atomic::Ordering::Relaxed);
-    for k in 1..=polls {
+    // The run polls about 3,500 times, mostly inside the same few loops. The test stops at
+    // each of the first and last 64 polls and at every seventh between them, and
+    // SPARKLES_EVERY_STOP=1 makes it stop at every poll.
+    let every = std::env::var_os("SPARKLES_EVERY_STOP").is_some();
+    assert!(polls > 1000, "{polls} polls");
+    for k in (1..=polls).filter(|k| every || *k <= 64 || *k + 64 > polls || k % 7 == 0) {
         let (_, limits) = counting(k);
         let r = Classifier::of(&ax).classify(&limits);
         assert!(
