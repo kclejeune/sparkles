@@ -712,6 +712,11 @@ impl QueryResult {
         self.output_budget().decode(id)
     }
 
+    /// The kind of term an id of this result stands for, without decoding the term.
+    pub fn term_kind(&self, id: Id) -> ctx::TermKind {
+        self.inner.ctx.kind(id)
+    }
+
     /// The original receiving account for explicit, independently owned copies.
     pub fn output_budget(&self) -> output::OutputBudget {
         output::OutputBudget::new(self.inner.ctx.clone())
