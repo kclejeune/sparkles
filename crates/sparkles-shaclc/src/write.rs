@@ -173,7 +173,11 @@ impl<'g> Writer<'g> {
         }
     }
 
-    fn literal(&mut self, l: &Literal) -> String {
+    /// `None` for a literal with a base direction, which the compact syntax cannot write.
+    fn literal(&mut self, l: &Literal) -> Option<String> {
+        if l.direction().is_some() {
+            return None;
+        }
         let v = l.value();
         let dt = l.datatype();
         let bare = (dt == xsd::BOOLEAN && (v == "true" || v == "false"))
@@ -181,23 +185,23 @@ impl<'g> Writer<'g> {
             || (dt == xsd::DECIMAL && is_decimal(v))
             || (dt == xsd::DOUBLE && is_double(v));
         if bare {
-            return v.to_string();
+            return Some(v.to_string());
         }
         let s = quote(v);
-        if let Some(lang) = l.language() {
+        Some(if let Some(lang) = l.language() {
             format!("{s}@{lang}")
         } else if dt == xsd::STRING {
             s
         } else {
             format!("{s}^^{}", self.iri(dt.as_str()))
-        }
+        })
     }
 
     /// An `iriOrLiteral`.
     fn simple(&mut self, t: &Term) -> Option<String> {
         match t {
             Term::NamedNode(n) => Some(self.iri(n.as_str())),
-            Term::Literal(l) => Some(self.literal(l)),
+            Term::Literal(l) => self.literal(l),
             _ => None,
         }
     }

@@ -327,3 +327,22 @@ fn the_ordered_parse_returns_the_graphs_triples_and_document_keeps_its_fields() 
     };
     assert_eq!(shape(&triples), shape(&again));
 }
+
+/// The compact syntax has no base direction, so a literal with one is not written
+/// without it.
+#[test]
+fn a_literal_with_a_direction_is_not_compact() {
+    let shape = |v: &str| {
+        turtle(
+            &format!(
+                "{TTL_PREFIXES}ex:S a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:hasValue {v} ] ."
+            ),
+            None,
+        )
+    };
+    assert!(write(&shape("\"x\"@en"), &[]).is_ok());
+    for v in ["\"x\"@en--ltr", "\"x\"@ar--rtl"] {
+        let r = write(&shape(v), &[]);
+        assert!(r.is_err(), "{}", r.unwrap());
+    }
+}
