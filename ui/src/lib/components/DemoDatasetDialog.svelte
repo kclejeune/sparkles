@@ -254,8 +254,11 @@
   /** Learn the datasets after a load. One that it created may be gone again. */
   async function refreshAfter(name: string, created: boolean, current: () => boolean) {
     const session = recovery();
+    const entry = session?.get(name);
     await app.refreshDatasets();
     if (!created || app.datasetsError || app.datasets.some((d) => d.name === name)) return;
+    // a later request for the name has recorded its own outcome, which this list may predate
+    if (session?.get(name) !== entry) return;
     // do not move on to whichever dataset comes first
     if (current() && kind === 'existing' && existing === name) kind = 'new';
     session?.delete(name);

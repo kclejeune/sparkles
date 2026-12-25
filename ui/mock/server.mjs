@@ -2064,6 +2064,17 @@ async function handleUpload(req, res, ds, url) {
   send(res, 200, out, 'application/json', headers);
 }
 
+/**
+ * Whether a write asks for a dry run, in the header or in any `dryRun` parameter. A value the
+ * server would refuse counts too, so that it never becomes a real write.
+ */
+function asksDryRun(req, search) {
+  const flags = search.getAll('dryRun');
+  const header = req.headers['sparkles-dry-run'];
+  if (header !== undefined) flags.push(header);
+  return flags.some((v) => !['false', '0'].includes(v.trim().toLowerCase()));
+}
+
 /** `PUT /{ds}/data` without a graph: every graph is replaced in one commit. */
 function handleReplace(req, res, ds, p, media) {
   const precondition = ifMatchFails(req, ds);
@@ -3490,7 +3501,7 @@ const server = http.createServer(async (req, res) => {
         !url.searchParams.has('graph') &&
         !url.searchParams.has('default')
       ) {
-        if (!['false', null].includes(url.searchParams.get('dryRun')))
+        if (asksDryRun(req, url.searchParams))
           return fail(res, 501, 'A dry run of a PUT is not mocked');
         return handleReplace(req, res, ds, p, media);
       }
