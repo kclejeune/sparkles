@@ -231,41 +231,8 @@ pub(super) mod path_ops {
 
     #[cfg(windows)]
     fn same_file(a: &File, b: &File) -> io::Result<bool> {
-        use std::os::windows::io::AsRawHandle;
-        #[repr(C)]
-        #[derive(PartialEq, Default)]
-        struct FileIdInfo {
-            volume: u64,
-            file_id: [u8; 16],
-        }
-        // SAFETY: `GetFileInformationByHandleEx` matches the documented Win32 `kernel32` ABI signature.
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetFileInformationByHandleEx(
-                handle: *mut std::ffi::c_void,
-                class: i32,
-                info: *mut FileIdInfo,
-                size: u32,
-            ) -> i32;
-        }
-        fn id(file: &File) -> io::Result<FileIdInfo> {
-            let mut info = FileIdInfo::default();
-            // SAFETY: FileIdInfo (18) requests precisely the FILE_ID_INFO structure.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle(),
-                    18,
-                    &mut info,
-                    std::mem::size_of::<FileIdInfo>() as u32,
-                )
-            };
-            if ok == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(info)
-            }
-        }
-        Ok(id(a)? == id(b)?)
+        use crate::fsutil::windows::file_id;
+        Ok(file_id(a)? == file_id(b)?)
     }
     #[cfg(not(windows))]
     fn same_file(_: &File, _: &File) -> io::Result<bool> {

@@ -262,30 +262,7 @@ pub(super) fn install_absent_noclobber(
 }
 
 #[cfg(windows)]
-pub(super) fn rename_path_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-    }
-    let wide = |p: &Path| -> io::Result<Vec<u16>> {
-        let mut name: Vec<_> = p.as_os_str().encode_wide().collect();
-        if name.contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        name.push(0);
-        Ok(name)
-    };
-    let src = wide(src)?;
-    let dst = wide(dst)?;
-    // SAFETY: both paths are NUL-terminated and live for the call. Zero flags prohibit
-    // replacement and cross-volume copy/delete emulation, including for symlink leaves.
-    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
+pub(super) use crate::fsutil::windows::rename_noreplace as rename_path_noreplace;
 
 #[cfg(not(any(windows, unix)))]
 pub(super) fn rename_path_noreplace(_: &Path, _: &Path) -> io::Result<()> {
