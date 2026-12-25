@@ -134,8 +134,17 @@ A download into the cache runs on a thread of its own, and every reader of the r
 waits for it with its own cancellation and deadline. The last reader to leave cancels the
 download, which removes its staging file and returns its reserved space. A reader that
 arrives after that starts a new download. A query passes its cancellation to the leaves
-that Rayon runs, while a wait inside a library call without a `Control` ends only with the
-download.
+that Rayon runs, to the preparation of its plan and to a result that is collected at once.
+A wait inside a library call without a `Control` ends only with the download. At most 16
+downloads run at the same time, each on one thread. Further readers wait for a turn on
+their own threads and can leave that wait too.
+
+`Store::tier_current_with` passes its cancellation and deadline to every remote request and
+to the waits for the writer lock and the branch fence. It checks them and the dataset's
+replication role again under the writer lock before it pins or publishes a range, so a
+cancelled transfer or a demoted dataset publishes nothing more. The caller receives the
+ranges and bytes that moved also when the transfer fails. A range larger than the cache
+stays local, and `TierStatus` counts it as oversized.
 
 `S3SegmentBackend` in `sparkles-backup` implements the backend with the S3 client,
 credential sources and encryption settings of the backup repositories. It writes an object
@@ -149,17 +158,21 @@ writer can replace, since multipart uploads take no such condition on every serv
 A compaction then publishes without transferring, and a scheduler starts a cancellable
 task for each dataset or branch whose current generation has local ranges to move. It
 waits for compactions, bulk loads and restores of the dataset, for the configured number
-of transfers and for a free task slot, and backs off after a failure. Replicas and
+of transfers and for a free task slot, and backs off after a failure. Its state follows the
+dataset and branch ids, so a rename neither loses nor repeats a transfer. The task queue
+admits a transfer only into a free slot, and never queues one. Replicas and
 read-only servers move nothing. `GET /$/tiering/{ds}`, five metric families and the
 Storage page report the state, and only a server admin sees the shared cache. The
 [usage guide](../../USAGE.md#segment-tier) gives the file and the bucket's requirements.
 
-Crash tests copy the dataset, the cache and the bucket at each step of a transfer, of a
-cold read and of a compaction that inherits receipts, and also abort a process there.
-Every image must open, answer from all sort orders, finish its transfer and pass the
-store's check.
+Crash tests copy the dataset, the cache and the bucket together at each step of a transfer,
+of a cold read and of a compaction that inherits receipts. The steps include the points
+before and after each remote write, so an image holds only the objects that existed then.
+Another test aborts a process during the remote writes, the publication of a receipt, a
+download and the reuse of receipts by a compaction. Every state must open, answer from all
+permutations, finish its transfer and pass the store's check.
 
-[Item 1798](../../ROADMAP-DETAILS.md#tier-5-backlog) holds offline access to a dataset
+[Item 1800](../../ROADMAP-DETAILS.md#tier-5-backlog) holds offline access to a dataset
 with cold ranges, a command that brings them back and the removal of unused objects.
 [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
 still covers crash images for lazy open and idle unload, Intel query comparisons, the X07

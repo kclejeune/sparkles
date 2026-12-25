@@ -226,7 +226,9 @@
 - `GET /$/tiering/{ds}` reports what has moved, what waits and why, and the Storage page of
   the web UI shows it. Metrics count transfers, moved bytes and cache downloads.
 - A download of a cold range stops once every query that waits for it has ended, and each
-  waiting query keeps its own timeout and cancellation.
+  waiting query keeps its own timeout and cancellation. At most 16 downloads run at the
+  same time.
+- A range larger than the segment cache stays on local disk, and the status reports it.
 - `sparkles_backup::S3SegmentBackend` gives library users the same backend.
 
 ### Internal errors

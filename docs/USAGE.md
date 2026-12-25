@@ -3106,7 +3106,9 @@ The backend also takes `endpoint`, `path_style`, `allow_http`, `sse`, `kms_key_i
 `max_concurrency`, with the meaning they have for an S3
 [backup repository](#backup-repositories). Credentials use the same sources except
 `named`, and never appear in the file. The server reads the file at startup, so a change
-needs a restart.
+needs a restart, and `--watch-config` does not watch it. `serve --dry-run` checks every
+setting of the file without reading the credentials, creating the cache or contacting the
+bucket.
 
 After a compaction or a load publishes a generation, a background task uploads the data
 files of every sort order but SPO, which updates read. Each upload is read back
@@ -3117,11 +3119,16 @@ page of the web UI shows.
 
 A query that needs a range which is not in the cache downloads the whole range, checks it
 and maps it like any other index file. Queries that need the same range share one
-download, and it stops when all of them have ended. The first query on a cold range
-therefore waits for the download, and later ones read local files. When
-the cache is full, it drops the ranges it downloaded first. A range in use stays on disk
-until its last reader is done, so the disk can briefly hold more than `cache_mb`. The cache must have room for the largest
-range that a query reads.
+download, and it stops when all of them have ended. At most 16 downloads run at the same
+time, and further queries wait for their turn within their own timeout. The first query on
+a cold range therefore waits for the download, and later ones read local files. When the
+cache is full, it drops the ranges it downloaded first. A range in use stays on disk until
+its last reader is done, so the disk can briefly hold more than `cache_mb`.
+
+A range larger than `cache_mb` could never be read back, so a transfer leaves it on local
+disk and the status counts it as oversized. A larger `cache_mb` lets the next transfer move
+it. Lowering `cache_mb` below the size of a range that has already moved makes the queries
+that need that range fail until the setting is raised again.
 
 **The bucket.** Versioning must be on, because every read names the exact version that the
 server checked. A service that returns no object versions, such as Cloudflare R2, is
@@ -3136,7 +3143,7 @@ transfer, up to the 5 GiB limit of one S3 upload.
 ranges, so they must stay the same while any dataset uses them. A dataset with cold ranges
 cannot be read without the option, and one server at a time can use a cache directory.
 The offline commands have no such option, so they do not read a dataset with cold
-ranges ([item 1798](ROADMAP-DETAILS.md#tier-5-backlog)). To leave the tier, make
+ranges ([item 1800](ROADMAP-DETAILS.md#tier-5-backlog)). To leave the tier, make
 a backup through the running server, which includes the cold ranges, and restore it on a
 server without the option. A backup repository does not depend on the bucket.
 

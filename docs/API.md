@@ -1317,13 +1317,15 @@ of `partitioned` generations to an S3 bucket and reads them through a local cach
 each second looks for datasets and branches whose current generation still has local
 ranges to move, and starts a cancellable task of kind `tier` for each. Reads and writes go
 on during a transfer. Each range moves on its own, so a cancelled or failed transfer keeps
-what it moved, and the next one continues from there.
+what it moved, and the next one continues from there. A cancellation also ends a request
+to the bucket that is under way.
 
 A transfer waits for a compaction, a bulk load or a restore of the same dataset, because
 each of them replaces the generation it would read. It waits when the configured number of
 transfers already run or no `--max-tasks` slot is free, and never queues behind other
 tasks. After a failed or cancelled transfer the next one waits a minute, which doubles
-with each failure up to an hour. A replica and a read-only server move no ranges.
+with each failure up to an hour. A replica and a read-only server move no ranges, and a
+branch waits while its dataset is a replica.
 
 `GET /$/tiering/{ds}` needs `read` on the dataset and takes `branch`. It looks at local
 files and never contacts the bucket.
@@ -1341,6 +1343,7 @@ type TieringStatus = {
   generation?: string;             // the current generation, absent without a segment tier
   tieredRanges: number; tieredBytes: number;    // in the bucket
   pendingRanges: number; pendingBytes: number;  // local, and can move
+  oversizedRanges: number; oversizedBytes: number;  // local, and larger than the cache
   failures: number;                // consecutive failed tries
   last?: { startedAt: string; finishedAt: string; seconds: number;
            outcome: "done" | "superseded" | "cancelled" | "failed";
@@ -1353,8 +1356,10 @@ type TieringStatus = {
 The state is `blocked` when nothing of the current generation can move. The `blocker` is
 `memory` for an in-memory dataset, `format` for a generation in another index format,
 `linked` for a branch that reads its parent's index and `runs` for an `lsm` generation with
-runs left to merge. A transfer whose generation was replaced meanwhile ends with
-`superseded`, and the new generation gets its own.
+runs left to merge. It is `idle` when no range is pending, also when oversized ranges stay
+local. A transfer ends with `superseded` when its generation was replaced meanwhile or the
+dataset became a replica. The `ranges` and `bytes` of `last` count what moved, whatever the
+outcome.
 
 The `cache` object describes the cache that all datasets share, so only a caller with
 `server-admin` gets it. Its `backend` is the `id` of the configuration file. `fills`

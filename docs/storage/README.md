@@ -158,14 +158,14 @@ previous head intact on failure.
 bucket after each compaction or load, except for the SPO order that updates read. The
 vocabulary, SPO, the statistics, the log and the delta stay local. A query that needs a
 range outside the local cache downloads the whole range, verifies it and maps it, so its
-first use waits for the download. The cache has a fixed limit, and each running transfer
-holds one range in memory. The bucket must keep object versions, and the server never
-deletes from it. The [usage guide](../USAGE.md#segment-tier) describes the file, the bucket
-and how a dataset leaves the tier, and [`/$/tiering/{ds}`](../API.md#segment-tier) reports
-the transfers.
+first use waits for the download. The cache has a fixed limit, and a range larger than
+that limit stays local. Each running transfer holds one range in memory. The bucket must
+keep object versions, and the server never deletes from it. The [usage
+guide](../USAGE.md#segment-tier) describes the file, the bucket and how a dataset leaves
+the tier, and [`/$/tiering/{ds}`](../API.md#segment-tier) reports the transfers.
 
 Offline commands cannot read a dataset with cold ranges, which
-[item 1798](../ROADMAP-DETAILS.md#tier-5-backlog) tracks. In-memory datasets, `flat`
+[item 1800](../ROADMAP-DETAILS.md#tier-5-backlog) tracks. In-memory datasets, `flat`
 indexes, `lsm` generations with unmerged runs and replicas keep every file local. No
 timing on quiet hardware has been recorded for cold reads
 ([item 455](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)).
