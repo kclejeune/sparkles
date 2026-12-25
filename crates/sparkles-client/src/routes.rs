@@ -621,7 +621,14 @@ mod tests {
             Some("boolean") => json!(true),
             Some("null") => Value::Null,
             Some("array") => {
-                if depth > 16 {
+                if let Some(items) = s["prefixItems"].as_array() {
+                    return items
+                        .iter()
+                        .map(|item| sample(doc, item, all, depth + 1))
+                        .collect();
+                }
+                // Derivation trees nest without end, so deep arrays stay empty.
+                if depth > 8 {
                     return json!([]);
                 }
                 json!([sample(doc, &s["items"], all, depth + 1)])
@@ -668,7 +675,7 @@ mod tests {
         check::<crate::types::Commit>(&doc, "Commit");
         check::<CommitList>(&doc, "CommitList");
         check::<ReceiptBody>(&doc, "Receipt");
-        check::<Task>(&doc, "Task");
+        check::<crate::types::Task>(&doc, "Task");
         check::<DatasetInfo>(&doc, "DatasetInfo");
         check::<ServerInfo>(&doc, "ServerInfo");
         check::<Whoami>(&doc, "Whoami");
@@ -689,6 +696,42 @@ mod tests {
         check::<BranchList>(&doc, "BranchList");
         check::<Branch>(&doc, "Branch");
         check::<Diff>(&doc, "Diff");
+        check::<ChangeFeed>(&doc, "ChangeFeed");
+        check::<CloneRequest>(&doc, "CloneRequest");
+        check::<BranchPatch>(&doc, "BranchPatch");
+        check::<BranchSettings>(&doc, "BranchSettings");
+        check::<MergeRequest>(&doc, "MergeRequest");
+        check::<PickRequest>(&doc, "PickRequest");
+        check::<MergeResult>(&doc, "MergeResult");
+        check::<ConflictReport>(&doc, "ConflictReport");
+        check::<TextHits>(&doc, "TextHits");
+        check::<TextStatus>(&doc, "TextStatus");
+        check::<TextConfig>(&doc, "TextConfig");
+        check::<VectorStatus>(&doc, "VectorStatus");
+        check::<VectorIndexStatus>(&doc, "VectorIndexStatus");
+        check::<VectorIndexConfig>(&doc, "VectorIndexConfig");
+        check::<VectorIndexCreated>(&doc, "VectorIndexCreated");
+        check::<LinkEntitiesRequest>(&doc, "LinkEntitiesRequest");
+        check::<LinkEntitiesResult>(&doc, "LinkEntitiesResult");
+        check::<RecallRequest>(&doc, "RecallRequest");
+        check::<RecallResult>(&doc, "RecallResult");
+        check::<ReasoningStatus>(&doc, "ReasoningStatus");
+        check::<ReasonRequest>(&doc, "ReasonRequest");
+        check::<AutoReasonRequest>(&doc, "AutoReasonRequest");
+        check::<QueryReasoningSetting>(&doc, "QueryReasoningSetting");
+        check::<RdfsStatus>(&doc, "RdfsStatus");
+        check::<RdfsRequest>(&doc, "RdfsRequest");
+        check::<InferenceExplainRequest>(&doc, "InferenceExplainRequest");
+        check::<Explanation>(&doc, "Explanation");
+        check::<ValidationStatus>(&doc, "ValidationStatus");
+        check::<ValidationConfigRequest>(&doc, "ValidationConfigRequest");
+        check::<ShexReport>(&doc, "ShexReport");
+        check::<DatasetSettings>(&doc, "DatasetSettings");
+        check::<SettingsKind>(&doc, "SettingsKind");
+        check::<DatasetQuota>(&doc, "DatasetQuota");
+        check::<QuotaRequest>(&doc, "QuotaRequest");
+        check::<CompactionStatus>(&doc, "CompactionStatus");
+        check::<CompactionPolicy>(&doc, "CompactionPolicy");
     }
 
     /// The schema of an operation's first 2xx response: `Name`, or `[Name]` for an array.

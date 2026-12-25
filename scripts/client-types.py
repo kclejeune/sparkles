@@ -20,7 +20,25 @@ ROOTS = (
     "SchemaSummary", "DatasetStats", "FusekiStats", "StoredQuery",
     "StoredQueryList", "BackupList", "BackupFiles",
     "SnapshotList", "NamedSnapshot", "SnapshotRequest", "BranchList", "Branch", "BranchCreate", "Diff",
+    "ChangeFeed", "CloneRequest",
+    "BranchPatch", "BranchSettings", "MergeRequest", "PickRequest", "MergeResult", "ConflictReport",
+    "TextHits", "TextStatus", "TextConfig",
+    "VectorStatus", "VectorIndexStatus", "VectorIndexConfig", "VectorIndexCreated",
+    "LinkEntitiesRequest", "LinkEntitiesResult", "RecallRequest", "RecallResult",
+    "ReasoningStatus", "ReasonRequest", "AutoReasonRequest", "QueryReasoningSetting",
+    "RdfsStatus", "RdfsRequest", "InferenceExplainRequest", "Explanation",
+    "ValidationStatus", "ValidationConfigRequest", "ShexReport",
+    "DatasetSettings", "SettingsKind",
+    "DatasetQuota", "QuotaRequest", "CompactionStatus", "CompactionPolicy",
 )
+
+# Request models with required members, which get a `new` that takes only those.
+CONSTRUCTORS = {
+    "CloneRequest", "CloneRequestRemote", "MergeRequest", "GateOverride",
+    "LinkEntitiesRequest", "LinkEntitiesRequestMentionsItem",
+    "AutoReasonRequest", "RdfsRequest", "InferenceExplainRequest", "InferenceExplainRequestTriple",
+    "VectorIndexConfig", "VectorIndexConfigEmbedding", "ValidationConfig",
+}
 
 
 def pascal(name):
@@ -41,11 +59,16 @@ def snake(name):
     return name
 
 
+def unboxed(ty):
+    return ty[4:-1] if ty.startswith("Box<") else ty
+
+
 class Generator:
     def __init__(self, schemas):
         self.schemas = schemas
         self.definitions = {}
         self.shapes = {}
+        self.aliases = set()
 
     def model(self, name, schema):
         if name in self.shapes:
@@ -63,17 +86,27 @@ class Generator:
     def rust_type(self, schema, name):
         if not isinstance(schema, dict):
             raise ValueError(f"{name}: expected a schema object")
-        supported = {"$ref", "type", "properties", "required", "items", "additionalProperties", "oneOf", "anyOf", "description", "externalDocs", "enum", "const", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems", "minLength", "maxLength", "pattern", "default", "examples", "title", "deprecated", "readOnly", "writeOnly"}
+        supported = {"$ref", "type", "properties", "required", "items", "additionalProperties", "oneOf", "anyOf", "description", "externalDocs", "enum", "const", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems", "minLength", "maxLength", "pattern", "default", "examples", "title", "deprecated", "readOnly", "writeOnly", "prefixItems", "propertyNames", "maxProperties"}
         if unknown := schema.keys() - supported:
             raise ValueError(f"{name}: unsupported schema keywords {sorted(unknown)}")
-        if any(key in schema for key in ("allOf", "not", "if", "then", "else", "patternProperties", "prefixItems")):
+        if any(key in schema for key in ("allOf", "not", "if", "then", "else", "patternProperties")):
             raise ValueError(f"{name}: unsupported schema composition")
         if "$ref" in schema:
             ref = schema["$ref"]
-            if not ref.startswith("#/components/schemas/") or len(schema) != 1:
+            # OpenAPI 3.1 lets a description sit beside a reference.
+            if not ref.startswith("#/components/schemas/") or schema.keys() - {"$ref", "description"}:
                 raise ValueError(f"{name}: unsupported reference {schema}")
             target = ref.rsplit("/", 1)[1]
+            if self.schemas[target].get("type") == "array":
+                self.aliases.add(target)
+                return self.rust_type(self.schemas[target], target)
+            # A model that is still being defined refers to itself. A direct field
+            # needs a box for a finite size, and collections already allocate.
+            if self.definitions.get(target) == "":
+                return f"Box<{target}>"
             return self.model(target, self.schemas[target])
+        if schema.keys() == {"description"}:
+            return "serde_json::Value"  # Documented as any JSON value.
         for key in ("oneOf", "anyOf"):
             if key in schema:
                 choices = schema[key]
@@ -94,14 +127,19 @@ class Generator:
             kind = "boolean" if isinstance(value, bool) else "integer" if isinstance(value, int) else "string" if isinstance(value, str) else None
         if kind in {"string", "integer", "number", "boolean", "null"}:
             return {"string": "String", "integer": "i128", "number": "f64", "boolean": "bool", "null": "()"}[kind]
+        if kind == "array" and "prefixItems" in schema:
+            items = schema["prefixItems"]
+            if any(item != items[0] for item in items) or not schema.get("minItems") == schema.get("maxItems") == len(items):
+                raise ValueError(f"{name}: unsupported tuple {schema}")
+            return f"[{self.rust_type(items[0], name + 'Item')}; {len(items)}]"
         if kind == "array":
-            return f"Vec<{self.rust_type(schema['items'], name + 'Item')}>"
+            return f"Vec<{unboxed(self.rust_type(schema['items'], name + 'Item'))}>"
         if kind == "object":
             if schema.get("properties"):
                 return self.model(name, schema)
             additional = schema.get("additionalProperties", True)
             if isinstance(additional, dict):
-                return f"std::collections::BTreeMap<String, {self.rust_type(additional, name + 'Value')}>"
+                return f"std::collections::BTreeMap<String, {unboxed(self.rust_type(additional, name + 'Value'))}>"
             if additional is True:
                 return "serde_json::Map<String, serde_json::Value>"
             raise ValueError(f"{name}: unsupported closed map")
@@ -123,16 +161,20 @@ class Generator:
             # Prefer specific alternatives so a general page cannot swallow a dataset
             # listing into its extra map before the typed dataset variant is tried.
             ordered = sorted(enumerate(choices, 1), key=lambda item: -len(item[1].get("required", [])))
-            lines += ["#[serde(untagged)]", f"pub enum {name} {{"]
+            # Boxing a variant would complicate matching for a value read once per call.
+            lines += ["#[serde(untagged)]", "#[allow(clippy::large_enum_variant)]", f"pub enum {name} {{"]
             for index, choice in ordered:
                 variant = f"Alternative{index}"
                 lines.append(f"    {variant}({self.rust_type(choice, name + variant)}),")
             return "\n".join(lines + ["}"])
         if schema.get("type") != "object" or not schema.get("properties"):
             raise ValueError(f"{name}: named models must be objects or alternatives")
-        lines.append(f"pub struct {name} {{")
         required = set(schema.get("required", []))
+        if not required:  # A request without required members starts from its defaults.
+            lines[1] = lines[1].replace("PartialEq,", "PartialEq, Default,")
+        lines.append(f"pub struct {name} {{")
         used = {"extra"}
+        arguments, members = {}, []
         for key, child in sorted(schema["properties"].items()):
             field = snake(key)
             if field in used:
@@ -152,13 +194,24 @@ class Generator:
             if field.removeprefix("r#") != key:
                 lines.append(f"    #[serde(rename = {json.dumps(key)})]")
             lines.append(f"    pub {field}: {ty},")
+            if key in required:
+                arguments[key] = f"{field}: {'impl Into<String>' if ty == 'String' else ty}"
+                members.append(f"{field}: {field}.into()" if ty == "String" else field)
+            else:
+                members.append(f"{field}: None")
         lines += ["    #[serde(flatten)]", "    pub extra: serde_json::Map<String, serde_json::Value>,", "}"]
+        if name in CONSTRUCTORS:
+            lines += ["", f"impl {name} {{", "    /// The required members, with every optional member left out.",
+                      f"    pub fn new({', '.join(arguments[key] for key in schema['required'])}) -> Self {{",
+                      f"        Self {{ {', '.join(members)}, extra: Default::default() }}", "    }", "}"]
         return "\n".join(lines)
 
     def generate(self):
         for name in ROOTS:
             self.model(name, self.schemas[name])
-        selected = {name: self.schemas[name] for name in self.shapes if name in self.schemas}
+        if missing := CONSTRUCTORS - self.definitions.keys():
+            raise ValueError(f"constructors of unknown models: {sorted(missing)}")
+        selected = {name: self.schemas[name] for name in self.shapes.keys() | self.aliases if name in self.schemas}
         digest = hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         source = "// Generated by scripts/client-types.py. Run mise run client:types.\n"
         source += f"// Selected OpenAPI schemas SHA-256: {digest}\n"

@@ -86,7 +86,7 @@ mod types;
 #[cfg(feature = "blocking")]
 pub mod blocking;
 
-/// Generated response models for typed administration calls.
+/// Generated request and response models for typed administration calls.
 /// Open objects use JSON maps and string enums remain extensible strings.
 pub use types::generated as admin_types;
 

@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("client_types", Path(__file__).with_name("client-types.py"))
 module = importlib.util.module_from_spec(spec)
@@ -61,6 +62,52 @@ class GeneratorTests(unittest.TestCase):
         output = self.generator.definitions["RequiredNullable"]
         self.assertIn('    #[serde(deserialize_with = "deserialize_required_nullable")]\n    pub class: Option<String>,', output)
         self.assertIn('    #[serde(default, skip_serializing_if = "Option::is_none")]\n    pub optional: Option<String>,', output)
+
+    def test_recursive_models_are_boxed_only_outside_collections(self):
+        generator = module.Generator({
+            "Term": {"type": "object", "properties": {
+                "triple": {"$ref": "#/components/schemas/Triple"},
+                "parts": {"type": "array", "items": {"$ref": "#/components/schemas/Term"}},
+                "named": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Term"}},
+            }},
+            "Triple": {"type": "object", "properties": {"subject": {"$ref": "#/components/schemas/Term"}}, "required": ["subject"]},
+        })
+        self.assertEqual(generator.rust_type({"$ref": "#/components/schemas/Term"}, "Root"), "Term")
+        self.assertIn("pub subject: Box<Term>,", generator.definitions["Triple"])
+        self.assertIn("pub parts: Option<Vec<Term>>,", generator.definitions["Term"])
+        self.assertIn("pub named: Option<std::collections::BTreeMap<String, Term>>,", generator.definitions["Term"])
+
+    def test_described_references_and_uniform_tuples(self):
+        generator = module.Generator({
+            "Term": {"type": "object", "properties": {"value": {"type": "string"}}},
+            "Terms": {"type": "array", "minItems": 3, "maxItems": 3, "prefixItems": [{"$ref": "#/components/schemas/Term"}] * 3},
+        })
+        self.assertEqual(generator.rust_type({"$ref": "#/components/schemas/Term", "description": "A term."}, "Root"), "Term")
+        self.assertEqual(generator.rust_type({"$ref": "#/components/schemas/Terms"}, "Root"), "[Term; 3]")
+        self.assertEqual(generator.aliases, {"Terms"})
+        self.assertEqual(generator.rust_type({"description": "Any JSON value."}, "Root"), "serde_json::Value")
+        for schema in [
+            {"$ref": "#/components/schemas/Term", "deprecated": True},
+            {"type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [{"type": "string"}, {"type": "integer"}]},
+            {"type": "array", "minItems": 1, "maxItems": 2, "prefixItems": [{"type": "string"}] * 2},
+        ]:
+            with self.subTest(schema=schema), self.assertRaises(ValueError):
+                generator.rust_type(schema, "Unsupported")
+
+    def test_only_models_without_required_members_have_a_default(self):
+        self.generator.model("Optional", {"type": "object", "properties": {"name": {"type": "string"}}})
+        self.generator.model("Required", {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]})
+        self.assertIn("Default", self.generator.definitions["Optional"].splitlines()[1])
+        self.assertNotIn("Default", self.generator.definitions["Required"].splitlines()[1])
+
+    def test_constructors_take_only_required_members(self):
+        with mock.patch.object(module, "CONSTRUCTORS", {"Request"}):
+            self.generator.model("Request", {"type": "object", "required": ["on", "name"], "properties": {
+                "name": {"type": "string"}, "on": {"type": "boolean"}, "note": {"type": "string"},
+            }})
+        output = self.generator.definitions["Request"]
+        self.assertIn("pub fn new(on: bool, name: impl Into<String>) -> Self", output)
+        self.assertIn("Self { name: name.into(), note: None, on, extra: Default::default() }", output)
 
     def test_keyword_names_are_valid_identifiers(self):
         self.assertEqual(module.snake("type"), "r#type")
