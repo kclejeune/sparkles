@@ -17,7 +17,7 @@ use sparkles::guard::quality::{
 use sparkles::guard::{GuardLanguage, Severity, WriteOptions};
 use sparkles::history::At;
 use sparkles::write_guard::QualityModel;
-use sparkles_runtime::state::TaskHandle;
+use sparkles_runtime::state::{TaskFailure, TaskHandle};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -871,7 +871,9 @@ fn run_backfill(
         validated = Some((validated.map_or(commit, |(first, _)| first), commit));
     }
     let Some((first, last)) = validated else {
-        anyhow::bail!("the commits before the record can no longer be read");
+        return Err(TaskFailure::error(
+            "the commits before the record can no longer be read",
+        ));
     };
     h.begin_publication()?;
     rec.log.set_backfill(&old, last, || rec.current(ds))?;

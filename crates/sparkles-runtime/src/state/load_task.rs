@@ -1,6 +1,6 @@
 //! Lists a load that a request waits for as a task, so that other requests can follow it.
 
-use super::{AppState, Dataset, Task, TaskHandle, finish, now, task_state};
+use super::{AppState, Dataset, Task, TaskFailure, TaskHandle, finish, now, task_state};
 use parking_lot::Mutex;
 use sparkles::task::{LoadFileState, LoadObserver, LoadProgress, display_name};
 use std::sync::atomic::AtomicBool;
@@ -92,7 +92,7 @@ impl LoadTask {
         self.inner.finish(match result {
             Ok(n) => Ok(format!("loaded {n} quads")),
             Err(sparkles::Error::Cancelled) => Err(sparkles::Error::Cancelled.into()),
-            Err(_) => Err(anyhow::anyhow!("load failed")),
+            Err(_) => Err(TaskFailure::error("load failed")),
         });
     }
 }
@@ -103,7 +103,7 @@ impl Drop for LoadTask {
             timer.abort();
         }
         // This does nothing after an explicit `finish`.
-        self.inner.finish(Err(anyhow::anyhow!("load failed")));
+        self.inner.finish(Err(TaskFailure::error("load failed")));
     }
 }
 
@@ -426,9 +426,22 @@ mod tests {
     #[test]
     fn a_failed_load_does_not_quote_its_error() {
         let (_dir, state, ds) = server();
-        for (error, end) in [
-            (sparkles::Error::invalid("secret"), task_state::FAILED),
-            (sparkles::Error::Cancelled, task_state::CANCELLED),
+        for (error, end, message) in [
+            (
+                sparkles::Error::invalid("secret"),
+                task_state::FAILED,
+                "load failed",
+            ),
+            (
+                sparkles::Error::Corrupt("secret".into()),
+                task_state::FAILED,
+                "load failed",
+            ),
+            (
+                sparkles::Error::Cancelled,
+                task_state::CANCELLED,
+                "cancelled",
+            ),
         ] {
             let task = LoadTask::new(&state, &ds, None);
             task.report(&progress(LoadPhase::Parsing, 0.1, 2, None));
@@ -436,13 +449,16 @@ mod tests {
             let tasks = state.tasks.lock();
             let last = tasks.last().unwrap();
             assert_eq!(last.state, end);
-            assert!(!last.message.as_deref().unwrap().contains("secret"));
+            assert_eq!(last.message.as_deref(), Some(message));
             assert!(last.detail.as_ref().unwrap().get("requestId").is_none());
         }
         // A panic in the load drops the task.
         let task = LoadTask::new(&state, &ds, None);
         task.report(&progress(LoadPhase::Parsing, 0.1, 2, None));
         drop(task);
-        assert_eq!(state.tasks.lock().last().unwrap().state, task_state::FAILED);
+        let tasks = state.tasks.lock();
+        let last = tasks.last().unwrap();
+        assert_eq!(last.state, task_state::FAILED);
+        assert_eq!(last.message.as_deref(), Some("load failed"));
     }
 }

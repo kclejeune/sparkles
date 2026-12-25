@@ -76,6 +76,14 @@ fn compiled(ds: &Dataset) -> Result<Option<Arc<Compiled>>, ApiError> {
     })
 }
 
+/// The id that the server gave the request, which its log events carry.
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(&sparkles_runtime::obs::X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
 /// Put the request's id into the internal errors of a GraphQL response, where the other
 /// routes answer `requestId`, so that the operator can find the logged cause.
 fn add_request_id(body: &mut J, id: Option<&str>) {
@@ -275,10 +283,7 @@ pub(super) async fn run(
     };
     let resolved: Arc<Mutex<Option<Resolved>>> = Arc::new(Mutex::new(None));
     let result_limit = asked.result_limit(st.limits.max_result_bytes);
-    let request_id = headers
-        .get(&sparkles_runtime::obs::X_REQUEST_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let request_id = request_id(&headers);
     let (r, bytes) = {
         let (ds, resolved) = (ds.clone(), resolved.clone());
         blocking(move || {
@@ -404,17 +409,18 @@ async fn mutation(m: Mutation) -> ApiResult {
 }
 
 async fn admitted_mutation(m: Mutation) -> Response {
-    let ct = m.ct;
+    let (ct, request_id) = (m.ct, request_id(&m.headers));
     match run_mutation(m).await {
         Ok(r) => r,
-        Err(e) => refusal(e, ct),
+        Err(e) => refusal(e, ct, request_id.as_deref()),
     }
 }
 
 /// A refused write as a GraphQL error. The status is the one `/{ds}/update` answers with,
 /// for either media type, and the members of its body are in the error's `extensions`. A
-/// `403` keeps the plain body that every `403` of this route has.
-fn refusal(e: ApiError, ct: &'static str) -> Response {
+/// `403` keeps the plain body that every `403` of this route has. An internal error names
+/// the request `request_id`.
+fn refusal(e: ApiError, ct: &'static str, request_id: Option<&str>) -> Response {
     let status = e.0;
     if status == StatusCode::FORBIDDEN {
         return e.into_response();
@@ -450,7 +456,9 @@ fn refusal(e: ApiError, ct: &'static str) -> Response {
     let error = body
         .into_iter()
         .fold(GqlError::new(code, message), |e, (k, v)| e.with(&k, v));
-    let bytes = json!({ "errors": [error.to_json()] }).to_string();
+    let mut body = json!({ "errors": [error.to_json()] });
+    add_request_id(&mut body, request_id);
+    let bytes = body.to_string();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts
         .headers
@@ -535,6 +543,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
         query: qopts,
     };
     let result_limit = asked.result_limit(st.limits.max_result_bytes);
+    let request_id = request_id(&headers);
     blocking(move || {
         let _feed = feed;
         let mut r = match sparkles_graphql::mutate(&schema, &ds.store, &req, &opts, write) {
@@ -550,6 +559,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
             sparkles_runtime::otel::commit(receipt);
             describe_receipt(&mut r.body, &ds.name, &source.name, restricted);
         }
+        add_request_id(&mut r.body, request_id.as_deref());
         let memory = sparkles_runtime::linked_data::MemoryCharge::new(
             opts.query.grant.clone(),
             opts.query.max_memory_bytes,
@@ -560,6 +570,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
             // the write is committed, so the answer still says so
             Err(e) => {
                 let mut body = json!({"errors":[GqlError::from_engine(e).to_json()]});
+                add_request_id(&mut body, request_id.as_deref());
                 if r.receipt.is_some() {
                     body["data"] = J::Null;
                     body["extensions"] = r.body["extensions"].take();

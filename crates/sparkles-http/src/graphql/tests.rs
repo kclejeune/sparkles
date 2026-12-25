@@ -35,6 +35,34 @@ fn internal_errors_are_redacted_and_name_the_request() {
     assert!(user["extensions"].get("requestId").is_none(), "{body}");
 }
 
+/// A mutation that fails unexpectedly is redacted and names the request, and a refusal
+/// that the caller can act on keeps its message.
+#[tokio::test]
+async fn a_failed_mutation_is_redacted_and_names_the_request() {
+    let marker = "/srv/marker-secret/databases/org";
+    let refused = async |e: sparkles::Error| {
+        let r = super::refusal(e.into(), "application/json", Some("req-7"));
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), 64 << 10).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let (status, text) = refused(sparkles::Error::Corrupt(marker.into())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    assert!(!text.contains("marker-secret"), "{text}");
+    let body: J = serde_json::from_str(&text).unwrap();
+    let e = &body["errors"][0];
+    assert_eq!(e["message"], sparkles::error::INTERNAL_MESSAGE);
+    assert_eq!(e["extensions"]["code"], "INTERNAL_SERVER_ERROR");
+    assert_eq!(e["extensions"]["requestId"], "req-7");
+
+    let (status, text) = refused(sparkles::Error::invalid("the pattern is wrong")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    let body: J = serde_json::from_str(&text).unwrap();
+    let e = &body["errors"][0];
+    assert_eq!(e["message"], "the pattern is wrong");
+    assert!(e["extensions"].get("requestId").is_none(), "{text}");
+}
+
 /// The `org` fixture: 40 people with one name each, an age, zero to three emails, people
 /// they know, an employer and English and French labels; employees are people; one org
 /// has a population over 32 bits.
