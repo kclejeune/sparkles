@@ -32,7 +32,9 @@ fn settings(d: &DatasetPlan) -> String {
 }
 
 /// The GeoSPARQL and inference examples that only query are refused as they are, since a
-/// Sparkles dataset takes writes. With an update endpoint they convert as at startup.
+/// Sparkles dataset takes writes. With an update endpoint they convert as at startup. All
+/// of them infer, which a build without the reasoner refuses.
+#[cfg(feature = "reasoning")]
 #[test]
 fn a10_query_only_examples_convert_with_an_update_endpoint() {
     for name in [
@@ -100,10 +102,11 @@ fn the_server_timeout_example_is_refused() {
 /// converter makes a dataset of the same name, type, indexes, inference and data files.
 #[test]
 fn a10_agrees_with_assembler_bodies() {
-    let mut checked = 0;
+    let root = jena();
+    let mut checked: Vec<String> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for sub in SUBDIRS {
-        for e in std::fs::read_dir(jena().join(sub)).unwrap() {
+        for e in std::fs::read_dir(root.join(sub)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "ttl") {
                 files.push(p);
@@ -152,10 +155,24 @@ fn a10_agrees_with_assembler_bodies() {
             (false, true) => assert!(p.server.union_default_graph, "{}", f.display()),
             _ => {}
         }
-        checked += 1;
+        checked.push(f.strip_prefix(&root).unwrap().display().to_string());
     }
-    eprintln!("compared {checked} configurations");
-    // the SHACL example is refused by the assembler in a build without SHACL
-    let least = if cfg!(feature = "shacl") { 8 } else { 7 };
-    assert!(checked >= least, "only {checked} configurations compared");
+    // every other file is refused, and a build without the reasoner or SHACL also refuses
+    // the example that needs it
+    let expected: Vec<&str> = [
+        ("examples/config-1-mem.ttl", true),
+        ("examples/config-2-mem-old.ttl", true),
+        (
+            "examples/config-inference-2.ttl",
+            cfg!(feature = "reasoning"),
+        ),
+        ("examples/config-shacl.ttl", cfg!(feature = "shacl")),
+        ("examples/config-text-tdb2.ttl", true),
+        ("examples/rdfs/config-rdfs.ttl", true),
+        ("testing/FusekiBuild/config-context-path.ttl", true),
+    ]
+    .into_iter()
+    .filter_map(|(name, accepted)| accepted.then_some(name))
+    .collect();
+    assert_eq!(checked, expected);
 }
