@@ -382,7 +382,9 @@ fn a_batch_whose_results_exceed_the_byte_ceiling_ends_the_query() {
 }
 
 /// The arguments are plain variables, whose terms are charged directly. A refusal of that
-/// charge while an earlier row is waiting must run the earlier row and try again.
+/// charge while an earlier row is waiting must run the earlier row and try again. Decoding
+/// the long literal takes eight times its length, which sets the least budget that one row
+/// at a time needs. A waiting row then needs its own text on top.
 #[test]
 fn a_waiting_row_does_not_cost_the_next_one_its_memory() {
     let length = || {
@@ -391,7 +393,7 @@ fn a_waiting_row_does_not_cost_the_next_one_its_memory() {
             _ => Err(ScalarError::Expression),
         })
     };
-    let (short, long) = (60_000, 500_000);
+    let (short, long) = (100_000, 500_000);
     let text = format!(
         "SELECT ?y {{ VALUES ?x {{ '{}' '{}' }} BIND(<{F}>(?x) AS ?y) }}",
         "a".repeat(short),
@@ -405,17 +407,26 @@ fn a_waiting_row_does_not_cost_the_next_one_its_memory() {
             .ok()
             .and_then(|result| result.rows().ok().map(|rows| rows.iter().count()))
     };
-    let mut fits = 0;
-    for budget in (500_000..4_000_000).step_by(20_000) {
-        let mut single = length();
-        single.rows = 1;
-        if answer(&single, budget).is_some() {
-            fits += 1;
-            // The batch's own columns take a little more.
-            assert_eq!(answer(&length(), budget + 16_384), Some(2), "{budget}");
-        }
+    let single = |budget: u64| {
+        let mut f = length();
+        f.rows = 1;
+        answer(&f, budget)
+    };
+    let least = (4_000_000..16_000_000)
+        .step_by(20_000)
+        .find(|&budget| single(budget).is_some())
+        .expect("a budget that fits one row at a time");
+    let mut sizes = Vec::new();
+    for budget in (least..least + 200_000).step_by(20_000) {
+        assert_eq!(single(budget), Some(2), "{budget}");
+        let f = length();
+        // The batch's own columns take a little more.
+        assert_eq!(answer(&f, budget + 16_384), Some(2), "{budget}");
+        sizes.push(f.sizes());
     }
-    assert!(fits > 0);
+    // The budgets reach from a refusal of the second row to room for both.
+    assert_eq!(sizes.first().unwrap(), &[1, 1]);
+    assert_eq!(sizes.last().unwrap(), &[2]);
 }
 
 #[test]
