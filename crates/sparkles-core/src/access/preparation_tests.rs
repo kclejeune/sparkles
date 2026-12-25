@@ -575,3 +575,100 @@ fn c29_sorted_final_comparison_observes_cancellation() {
     });
     assert!(matches!(result, Err(Error::Cancelled)));
 }
+
+/// Counts what it admitted, and refuses past `limit`.
+struct CountedExternal {
+    limit: u64,
+    held: std::cell::Cell<u64>,
+}
+
+impl CountedExternal {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            held: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl ExternalBudget for CountedExternal {
+    fn admit_external(&self, bytes: u64) -> Result<()> {
+        let next = self.held.get() + bytes;
+        if next > self.limit {
+            return Err(Error::Cancelled);
+        }
+        self.held.set(next);
+        Ok(())
+    }
+
+    fn release_external(&self, bytes: u64) {
+        self.held.set(self.held.get() - bytes);
+    }
+}
+
+#[test]
+fn external_budget_tokens_charge_their_own_scope_when_scopes_nest() {
+    let outer = CountedExternal::new(100);
+    let inner = CountedExternal::new(100);
+    with_external_budget(&outer, |outer_token| {
+        outer_token.admit(10).unwrap();
+        let ended = with_external_budget(&inner, |inner_token| {
+            inner_token.admit(20).unwrap();
+            // The enclosing scope's token still finds its budget under the inner scope.
+            outer_token.admit(30).unwrap();
+            outer_token.release(5);
+            inner_token
+        });
+        assert!(ended.admit(1).is_err());
+        ended.release(20);
+        outer_token.admit(1).unwrap();
+        assert!(matches!(outer_token.admit(100), Err(Error::Cancelled)));
+    });
+    assert_eq!(outer.held.get(), 36);
+    assert_eq!(inner.held.get(), 20);
+}
+
+#[test]
+fn external_budget_token_admits_nothing_after_its_scope_or_on_another_thread() {
+    let budget = CountedExternal::new(100);
+    let escaped = with_external_budget(&budget, |token| {
+        std::thread::scope(|threads| {
+            threads
+                .spawn(move || {
+                    assert!(token.admit(1).is_err());
+                    token.release(1);
+                    // Nor does it reach a scope of the other thread.
+                    let other = CountedExternal::new(100);
+                    with_external_budget(&other, |_| assert!(token.admit(1).is_err()));
+                    assert_eq!(other.held.get(), 0);
+                })
+                .join()
+                .unwrap();
+        });
+        token
+    });
+    assert!(escaped.admit(1).is_err());
+    escaped.release(1);
+    assert_eq!(budget.held.get(), 0);
+}
+
+#[test]
+fn external_budget_scope_ends_on_unwind_and_restores_the_enclosing_one() {
+    let outer = CountedExternal::new(100);
+    let inner = CountedExternal::new(100);
+    let escaped = std::cell::Cell::new(None);
+    with_external_budget(&outer, |outer_token| {
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_external_budget(&inner, |inner_token| {
+                escaped.set(Some(inner_token));
+                panic!("inner scope unwind");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(escaped.get().unwrap().admit(1).is_err());
+        outer_token.admit(7).unwrap();
+    });
+    assert!(!ACTIVE_EXTERNAL.is_set());
+    assert_eq!(outer.held.get(), 7);
+    assert_eq!(inner.held.get(), 0);
+}

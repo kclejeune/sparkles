@@ -81,91 +81,68 @@ pub(crate) struct ExternalBudgetToken {
     thread_id: std::thread::ThreadId,
 }
 
-struct ActiveExternal {
+/// One active [`with_external_budget`] call, linked to the calls that enclose it on
+/// this thread. A token names its own frame, which need not be the innermost one.
+struct ExternalFrame<'a> {
     id: u64,
-    // Erased lifetime of the `&dyn ExternalBudget` live on the stack of the
-    // enclosing `with_external_budget` frame on this thread. Removed by
-    // `ExternalPopGuard::drop` before `with_external_budget` returns or unwinds.
-    budget: *const (dyn ExternalBudget + 'static),
+    budget: &'a dyn ExternalBudget,
+    outer: Option<&'a ExternalFrame<'a>>,
 }
 
-std::thread_local! {
-    static ACTIVE_EXTERNAL: std::cell::RefCell<Vec<ActiveExternal>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+scoped_tls_hkt::scoped_thread_local!(static ACTIVE_EXTERNAL: for<'a> &'a ExternalFrame<'a>);
 
 static NEXT_EXTERNAL_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Lend `budget` to the preparations that `f` makes with the token it gets. The token
+/// admits nothing once this call returns or unwinds, or on another thread.
 pub(crate) fn with_external_budget<R>(
     budget: &dyn ExternalBudget,
     f: impl FnOnce(ExternalBudgetToken) -> R,
 ) -> R {
-    let id = NEXT_EXTERNAL_ID.fetch_add(1, Ordering::Relaxed);
-    let thread_id = std::thread::current().id();
-    // SAFETY: `ptr` erases only the lifetime of `&dyn ExternalBudget`. Every
-    // lookup occurs strictly on `thread_id` while `ActiveExternal { id, .. }`
-    // remains in `ACTIVE_EXTERNAL`, and `ExternalPopGuard::drop` removes this
-    // entry before `with_external_budget` returns or unwinds, so `budget` is
-    // guaranteed live and immutably borrowed for every dereference.
-    #[allow(clippy::transmute_ptr_to_ptr)]
-    let ptr: *const (dyn ExternalBudget + 'static) = unsafe {
-        std::mem::transmute::<*const dyn ExternalBudget, *const (dyn ExternalBudget + 'static)>(
-            budget as *const dyn ExternalBudget,
-        )
-    };
-    ACTIVE_EXTERNAL.with(|stack| stack.borrow_mut().push(ActiveExternal { id, budget: ptr }));
-    struct ExternalPopGuard {
-        id: u64,
+    fn enter<R>(
+        budget: &dyn ExternalBudget,
+        outer: Option<&ExternalFrame<'_>>,
+        f: impl FnOnce(ExternalBudgetToken) -> R,
+    ) -> R {
+        let id = NEXT_EXTERNAL_ID.fetch_add(1, Ordering::Relaxed);
+        let token = ExternalBudgetToken {
+            id,
+            thread_id: std::thread::current().id(),
+        };
+        ACTIVE_EXTERNAL.set(&ExternalFrame { id, budget, outer }, || f(token))
     }
-    impl Drop for ExternalPopGuard {
-        fn drop(&mut self) {
-            ACTIVE_EXTERNAL.with(|stack| {
-                let mut stack = stack.borrow_mut();
-                if let Some(pos) = stack.iter().rposition(|entry| entry.id == self.id) {
-                    stack.remove(pos);
-                }
-            });
-        }
+    if ACTIVE_EXTERNAL.is_set() {
+        ACTIVE_EXTERNAL.with(|outer| enter(budget, Some(outer), f))
+    } else {
+        enter(budget, None, f)
     }
-    let _guard = ExternalPopGuard { id };
-    f(ExternalBudgetToken { id, thread_id })
 }
 
 impl ExternalBudgetToken {
-    fn lookup(self) -> Option<*const (dyn ExternalBudget + 'static)> {
-        if std::thread::current().id() != self.thread_id {
+    /// Run `f` on this token's budget, or return `None` when its scope has ended or
+    /// belongs to another thread.
+    fn with_budget<R>(self, f: impl FnOnce(&dyn ExternalBudget) -> R) -> Option<R> {
+        if std::thread::current().id() != self.thread_id || !ACTIVE_EXTERNAL.is_set() {
             return None;
         }
-        ACTIVE_EXTERNAL.with(|stack| {
-            stack
-                .borrow()
-                .iter()
-                .rev()
-                .find(|entry| entry.id == self.id)
-                .map(|entry| entry.budget)
+        ACTIVE_EXTERNAL.with(|innermost| {
+            std::iter::successors(Some(innermost), |frame| frame.outer)
+                .find(|frame| frame.id == self.id)
+                .map(|frame| f(frame.budget))
         })
     }
 
     fn admit(self, bytes: u64) -> Result<()> {
-        let Some(ptr) = self.lookup() else {
-            return Err(Error::invalid(
-                "external temporary preparation escaped its synchronous scope",
-            ));
-        };
-        // SAFETY: `lookup` only returns `ptr` on `self.thread_id` while the
-        // enclosing `with_external_budget` frame is still active on this
-        // thread's stack, and `ACTIVE_EXTERNAL`'s `RefCell` borrow has already
-        // been dropped before calling into `budget`.
-        unsafe { (*ptr).admit_external(bytes) }
+        self.with_budget(|budget| budget.admit_external(bytes))
+            .unwrap_or_else(|| {
+                Err(Error::invalid(
+                    "external temporary preparation escaped its synchronous scope",
+                ))
+            })
     }
 
     fn release(self, bytes: u64) {
-        let Some(ptr) = self.lookup() else {
-            return;
-        };
-        // SAFETY: same as `admit`; `budget` is guaranteed live on this thread's
-        // stack for the entire duration of the call.
-        unsafe { (*ptr).release_external(bytes) }
+        self.with_budget(|budget| budget.release_external(bytes));
     }
 }
 
