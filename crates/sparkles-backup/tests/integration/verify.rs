@@ -615,6 +615,48 @@ fn dump(dir: &std::path::Path) -> (u64, Vec<String>) {
     (s.head_commit().seq, lines)
 }
 
+/// The default level downloads nothing, and still reports what it reads and checks.
+#[tokio::test]
+async fn an_existence_check_reports_its_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("ds");
+    make_db(&db);
+    let (repo, _) = memory_repo().await;
+    for name in ["b1", "b2"] {
+        repo.create(closed_source(&db), &opts(name, "ds"))
+            .await
+            .unwrap();
+    }
+    let reports = Reports::default();
+    let options = || VerifyOptions {
+        ctl: reports.ctl(),
+        ..Default::default()
+    };
+    for names in [vec![], vec!["b1".to_string(), "b2".to_string()]] {
+        let v = repo.verify(&names, &options()).await.unwrap();
+        assert_eq!(v.level, VerifyLevel::Exists);
+        assert_eq!(v.status, VerifyStatus::Ok, "{v:?}");
+        let messages = reports.rising();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("reading manifests · ") && m.ends_with(" of 2 backups")),
+            "{messages:?}"
+        );
+        // the whole repository is checked against a listing, which has no known length
+        let checked = if names.is_empty() {
+            "listing blobs"
+        } else {
+            "checking that blobs exist · "
+        };
+        assert!(
+            messages.iter().any(|m| m.starts_with(checked)),
+            "{messages:?}"
+        );
+        assert_eq!(messages.last().unwrap(), "verified");
+    }
+}
+
 /// Verification levels on an `fs` repository: a missing blob, then a damaged one.
 #[cfg(feature = "fs")]
 #[tokio::test]

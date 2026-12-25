@@ -28,6 +28,17 @@ pub(crate) fn plausible_size(plain: u64, stored: u64) -> bool {
     stored == h + plain || (plain > 0 && stored > h && (stored - h) * 10 <= plain * 9)
 }
 
+/// Where the manifests are read, the blobs are checked and each backup is examined, as
+/// fractions of a verification: the ends of the first two steps. The third ends at 1.
+fn stages(level: VerifyLevel) -> (f32, f32) {
+    match level {
+        VerifyLevel::Exists => (0.4, 0.95),
+        VerifyLevel::Data => (0.05, 0.95),
+        // the backups are restored after their blobs were checked
+        VerifyLevel::Restore => (0.05, 0.5),
+    }
+}
+
 /// One backup under verification.
 struct Item {
     name: String,
@@ -98,11 +109,15 @@ impl Repository {
         let security = self.security().await?;
         let whole_repo = names.is_empty();
         let concurrency = self.config.concurrency();
+        let (read, checked) = stages(o.level);
+        let reading = ctl.part(0.0, read);
+        let checking = ctl.part(read, checked);
 
         // the manifests
+        reading.report(0.0, "reading manifests");
         let mut items: Vec<Item> = Vec::new();
         if whole_repo {
-            let (entries, gets) = self.scan_manifests().await?;
+            let (entries, gets) = self.scan_manifests_with(&reading).await?;
             req.list += 1;
             req.get += gets;
             for e in entries {
@@ -122,11 +137,11 @@ impl Repository {
             items.sort_by(|a, b| a.name.cmp(&b.name));
         } else {
             let mut seen = HashSet::new();
-            for name in names {
-                if !seen.insert(name.as_str()) {
-                    continue;
-                }
+            let distinct = names.iter().filter(|name| seen.insert(name.as_str()));
+            let distinct: Vec<&String> = distinct.collect();
+            for (i, &name) in distinct.iter().enumerate() {
                 ctl.check()?;
+                crate::repo::report_manifests(&reading, i, distinct.len());
                 req.get += 1;
                 items.push(match self.manifest(name).await {
                     Ok(m) => Item {
@@ -180,6 +195,8 @@ impl Repository {
         if list_blobs {
             ctl.check()?;
             guard.check_live().await?;
+            // The number of stored blobs is not known before the listing ends.
+            checking.report(0.0, "listing blobs");
             let listed: HashMap<String, u64> = self
                 .store
                 .list(Some(&Key::from(layout::BLOBS)))
@@ -209,7 +226,15 @@ impl Repository {
             }
         } else if o.level == VerifyLevel::Exists {
             let security = &security;
-            let heads: Vec<(String, bool)> = guard
+            let total = needed.len() as u64;
+            let report = |found: u64| {
+                checking.report(
+                    found as f32 / total.max(1) as f32,
+                    &counted("checking that blobs exist", found, total, "blobs"),
+                );
+            };
+            report(0);
+            let heads = guard
                 .read_batches(&needed, concurrency, ctl)
                 .map_ok(|(id, &size)| async move {
                     ctl.check()?;
@@ -219,11 +244,15 @@ impl Repository {
                         Err(e) => Err(BackupError::from(e)),
                     }
                 })
-                .try_buffer_unordered(concurrency)
-                .try_collect()
-                .await?;
-            req.head += heads.len() as u64;
-            missing.extend(heads.into_iter().filter(|(_, ok)| !ok).map(|(id, _)| id));
+                .try_buffer_unordered(concurrency);
+            futures::pin_mut!(heads);
+            while let Some((id, present)) = heads.try_next().await? {
+                req.head += 1;
+                if !present {
+                    missing.insert(id);
+                }
+                report(req.head);
+            }
         }
 
         // data: download and hash every blob not already known missing
@@ -258,16 +287,18 @@ impl Repository {
                     }
                 }
                 done += 1;
-                ctl.report(
-                    done as f32 / total.max(1) as f32 * 0.9,
+                checking.report(
+                    done as f32 / total.max(1) as f32,
                     &counted("checking", done as u64, total as u64, "blobs"),
                 );
             }
         }
 
         // per backup
+        let examining = ctl.part(checked, 1.0);
+        examining.report(0.0, "checking backups");
         let mut backups = Vec::with_capacity(items.len());
-        for it in &items {
+        for (i, it) in items.iter().enumerate() {
             let Some(m) = &it.manifest else {
                 backups.push(BackupVerify {
                     name: it.name.clone(),
@@ -331,8 +362,12 @@ impl Repository {
             if o.level == VerifyLevel::Restore && v.status == VerifyStatus::Ok {
                 // only a backup whose blobs all check out is restored
                 guard.check_live().await?;
-                ctl.report(0.9, &format!("restoring {}", it.name));
-                backups.push(self.verify_restore(&it.name, o).await?);
+                let restoring = VerifyOptions {
+                    ctl: examining.step(i, items.len()),
+                    ..o.clone()
+                };
+                restoring.ctl.report(0.0, &format!("restoring {}", it.name));
+                backups.push(self.verify_restore(&it.name, &restoring).await?);
             } else {
                 backups.push(v);
             }
@@ -346,6 +381,7 @@ impl Repository {
         } else {
             VerifyStatus::Ok
         };
+        ctl.report(1.0, "verified");
         Ok(VerifyReport {
             level: o.level,
             status,

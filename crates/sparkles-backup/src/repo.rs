@@ -40,6 +40,7 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, PutResult,
 };
 use sparkles_core::outbound::OutboundPolicy;
+use sparkles_core::task::counted;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -1377,6 +1378,11 @@ impl Repository {
     /// left out; a manifest that does not parse, or whose `name` is not its key's, is an
     /// `Err` in its entry. Also returns the number of `GET`s made.
     pub(crate) async fn scan_manifests(&self) -> Result<(Vec<ManifestEntry>, u64)> {
+        self.scan_manifests_with(&Ctl::default()).await
+    }
+
+    /// [`scan_manifests`](Self::scan_manifests), reporting the manifests read to `ctl`.
+    pub(crate) async fn scan_manifests_with(&self, ctl: &Ctl) -> Result<(Vec<ManifestEntry>, u64)> {
         let security = self.security().await?;
         let metas: Vec<ObjectMeta> = self
             .store
@@ -1407,7 +1413,10 @@ impl Repository {
         }
         let gets = misses.len() as u64;
         let security = &security;
-        let fetched: Vec<ManifestEntry> = futures::stream::iter(misses)
+        let total = hits.len() + misses.len();
+        let mut read = hits.len();
+        report_manifests(ctl, read, total);
+        let entries = futures::stream::iter(misses)
             .map(|(name, meta)| async move {
                 let manifest =
                     crate::manifest::fetch_with_security(self, &name, Some(&meta), security)
@@ -1416,9 +1425,14 @@ impl Repository {
                         .map(Arc::new);
                 ManifestEntry { name, manifest }
             })
-            .buffer_unordered(self.config.concurrency())
-            .collect()
-            .await;
+            .buffer_unordered(self.config.concurrency());
+        futures::pin_mut!(entries);
+        let mut fetched = Vec::new();
+        while let Some(entry) = entries.next().await {
+            read += 1;
+            report_manifests(ctl, read, total);
+            fetched.push(entry);
+        }
         // a backend failure (not a bad manifest) fails the listing; a manifest deleted
         // since the listing is left out
         for e in fetched {
@@ -1598,6 +1612,16 @@ pub(crate) fn read_only(repo: &str) -> BackupError {
         Code::RepositoryReadOnly,
         format!("repository {repo} is read-only"),
     )
+}
+
+/// `read` of the `total` manifests are read.
+pub(crate) fn report_manifests(ctl: &Ctl, read: usize, total: usize) {
+    if ctl.progress.is_some() {
+        ctl.report(
+            read as f32 / total.max(1) as f32,
+            &counted("reading manifests", read as u64, total as u64, "backups"),
+        );
+    }
 }
 
 /// `m`, if it is stored under its own name (a manifest copied or renamed to another

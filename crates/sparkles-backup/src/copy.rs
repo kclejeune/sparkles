@@ -175,8 +175,11 @@ impl Repository {
             added_bytes: 0,
             added_blobs: 0,
         };
-        let total = manifests.len();
-        for (done, source) in manifests.into_iter().enumerate() {
+        // The backups to copy are counted before the first of them is copied.
+        ctl.report(0.0, "selecting backups");
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        for source in manifests {
             ctl.check()?;
             if options.dataset.as_ref().is_some_and(|dataset| {
                 !source.datasets().iter().any(|m| dataset == &m.dataset.name)
@@ -191,8 +194,17 @@ impl Repository {
                     continue;
                 }
             }
+            let existing = find_manifest(destination, &source.name).await;
+            total += u64::from(matches!(existing, Ok(None)));
+            // A backup whose destination cannot be read ends the copy in its turn, after
+            // the ones before it.
+            selected.push((source, existing));
+        }
+        let mut done = 0u64;
+        for (source, existing) in selected {
+            ctl.check()?;
             check_manifest(self, &source, ctl)?;
-            if let Some(existing) = find_manifest(destination, &source.name).await? {
+            if let Some(existing) = existing? {
                 verify_existing(
                     destination,
                     &source,
@@ -209,8 +221,9 @@ impl Repository {
             transfer.until = destination.retention_deadline(guards.1)?;
             ctl.report(
                 done as f32 / total as f32,
-                &counted("copying", done as u64, total as u64, "backups"),
+                &counted("copying", done, total, "backups"),
             );
+            done += 1;
             let mut members = std::mem::take(&mut copied.members);
             for (copied, source) in std::iter::once((&mut copied, source.as_ref()))
                 .chain(members.iter_mut().zip(&source.members))

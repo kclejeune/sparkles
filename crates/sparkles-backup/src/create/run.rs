@@ -1,5 +1,6 @@
 use super::*;
 use crate::run;
+use sparkles_core::task::counted_bytes;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -48,12 +49,15 @@ impl Repository {
         let input = Arc::new(run::capture(server, &selection)?);
         let mut members = Vec::new();
         let mut stats = ManifestStats::default();
-        for (source, member) in sources {
+        let datasets = o.ctl.part(0.0, 0.95);
+        let total = sources.len();
+        for (i, (source, member)) in sources.into_iter().enumerate() {
             o.ctl.check()?;
             guard.check_live().await?;
             let opts = CreateOptions {
                 dataset_name: member.dataset_name,
                 extra: member.extra,
+                ctl: datasets.step(i, total),
                 ..o.clone()
             };
             let (mut m, _lease) = self
@@ -82,6 +86,9 @@ impl Repository {
             Arc::new(Mutex::new(HashSet::new())),
         );
         let mut files = Vec::new();
+        // the manifest is written at 0.97
+        let own = o.ctl.part(0.95, 0.97);
+        let (mut done, all) = (0, input.iter().map(|f| f.len).sum::<u64>());
         for (file, f) in input.iter().enumerate() {
             let mut blobs = Vec::new();
             let mut hash = Hasher::new();
@@ -104,6 +111,11 @@ impl Repository {
                     .await?;
                 hash.update(&up.plain.expect("requested file hash"));
                 blobs.push(up.blob);
+                done += len;
+                own.report(
+                    done as f32 / all.max(1) as f32,
+                    &counted_bytes("uploading server files", done, all),
+                );
                 if let Some(n) = up.created {
                     stats.added_bytes += n;
                     stats.new_blobs += 1;

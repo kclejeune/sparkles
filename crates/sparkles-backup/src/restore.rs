@@ -339,22 +339,28 @@ impl Repository {
         )?;
         let mut m = m;
         let members = std::mem::take(&mut m.members);
-        self.download(&m, tmp, &o.ctl, &reader, lock, space).await?;
+        // The server's own files are small beside its datasets.
+        let own = o.ctl.part(0.0, 0.05);
+        self.download(&m, tmp, &own, &reader, lock, space).await?;
         m.members = members;
         crate::run::check_download(tmp, &m)?;
         sync_tree(tmp)?;
         let paused = tmp.join("restore-paused");
         let databases = tmp.join("databases");
         std::fs::create_dir(&databases)?;
-        let member_options = RestoreOptions {
-            identity: Identity::Keep,
-            ..o.clone()
-        };
+        let datasets = o.ctl.part(0.05, 1.0);
         let mut checks = serde_json::Map::new();
-        for ds in std::mem::take(&mut m.members) {
+        let members = std::mem::take(&mut m.members);
+        let total = members.len();
+        for (i, ds) in members.into_iter().enumerate() {
             o.ctl.check()?;
             let path = databases.join(&ds.dataset.name);
             std::fs::create_dir(&path)?;
+            let member_options = RestoreOptions {
+                identity: Identity::Keep,
+                ctl: datasets.step(i, total),
+                ..o.clone()
+            };
             let report = self
                 .restore_dataset(ds, &path, &member_options, &reader, lock, Some(&paused))
                 .await?;
@@ -366,6 +372,7 @@ impl Repository {
         sync_dir(&databases)?;
         sync_dir(tmp)?;
         lock.check_live().await?;
+        o.ctl.report(1.0, "restored");
         Ok(RestoreReport {
             backup: m.summary(&self.config.name),
             dataset_id: m.id,

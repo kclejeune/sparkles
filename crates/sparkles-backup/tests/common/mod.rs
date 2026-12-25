@@ -335,3 +335,30 @@ impl ObjectStore for Faulty {
         self.inner.copy_opts(from, to, options).await
     }
 }
+
+/// The reports of an operation, in order.
+#[derive(Clone, Default)]
+pub struct Reports(std::sync::Arc<std::sync::Mutex<Vec<(f32, String)>>>);
+
+impl Reports {
+    pub fn ctl(&self) -> sparkles_backup::Ctl {
+        let reports = self.0.clone();
+        sparkles_backup::Ctl {
+            progress: Some(std::sync::Arc::new(move |p: f32, m: &str| {
+                reports.lock().unwrap().push((p, m.to_string()));
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// The messages, after a check that the progress never fell.
+    pub fn rising(&self) -> Vec<String> {
+        let reports = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut last = 0.0;
+        for (p, m) in &reports {
+            assert!(*p >= last - 1e-5, "{p} after {last} at {m:?}: {reports:?}");
+            last = *p;
+        }
+        reports.into_iter().map(|(_, m)| m).collect()
+    }
+}

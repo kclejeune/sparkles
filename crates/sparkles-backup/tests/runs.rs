@@ -1,5 +1,5 @@
 mod common;
-use common::{closed_source, make_db, memory_repo};
+use common::{Reports, closed_source, make_db, memory_repo};
 use object_store::ObjectStoreExt;
 use sparkles_backup::{
     CopyOptions, CreateOptions, GcOptions, RestoreOptions, Source, VerifyLevel, VerifyOptions,
@@ -298,4 +298,45 @@ async fn server_restore_pauses_external_work_and_preserves_configuration() {
             body
         );
     }
+}
+
+/// Each member of a run, and each backup that a verification restores, takes its own part
+/// of the progress.
+#[tokio::test]
+async fn progress_rises_through_the_members_of_a_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (repo, _) = memory_repo().await;
+    fs::write(root.join("models.json"), br#"{"format":1,"providers":{}}"#).unwrap();
+    let input = vec![member(root, "one"), member(root, "two")];
+    let reports = Reports::default();
+    let opts = CreateOptions {
+        name: "nightly".into(),
+        ctl: reports.ctl(),
+        ..Default::default()
+    };
+    repo.create_run(input, Some(root), &opts).await.unwrap();
+    let messages = reports.rising();
+    let own = "uploading server files · ";
+    assert!(messages.iter().any(|m| m.starts_with(own)), "{messages:?}");
+
+    let restore = RestoreOptions {
+        ctl: reports.ctl(),
+        ..Default::default()
+    };
+    repo.restore_run("nightly", &root.join("out"), &restore)
+        .await
+        .unwrap();
+    assert_eq!(reports.rising().last().unwrap(), "restored");
+
+    let verify = VerifyOptions {
+        level: VerifyLevel::Restore,
+        ctl: reports.ctl(),
+        ..Default::default()
+    };
+    let report = repo.verify(&[], &verify).await.unwrap();
+    assert_eq!(report.status, VerifyStatus::Ok, "{report:?}");
+    let messages = reports.rising();
+    assert!(messages.iter().any(|m| m == "restoring nightly"));
+    assert_eq!(messages.last().unwrap(), "verified");
 }

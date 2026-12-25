@@ -309,3 +309,43 @@ async fn filtering_requires_readable_manifests_unless_names_are_explicit() {
         ["selected"]
     );
 }
+
+/// The count of a copy leaves out the backups that the filter drops and those that the
+/// destination already holds.
+#[tokio::test]
+async fn the_progress_of_a_copy_counts_only_the_backups_to_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    make_db(&db);
+    let (source, _) = memory_repo().await;
+    let (target, _) = memory_repo().await;
+    for (name, dataset) in [("a", "ds"), ("b", "ds"), ("c", "ds"), ("d", "other")] {
+        source
+            .create(closed_source(&db), &opts(name, dataset))
+            .await
+            .unwrap();
+    }
+    let first = CopyOptions {
+        names: vec!["a".into()],
+        ..Default::default()
+    };
+    source.copy_to(&target, &first).await.unwrap();
+    let reports = Reports::default();
+    let options = CopyOptions {
+        dataset: Some("ds".into()),
+        ctl: reports.ctl(),
+        ..Default::default()
+    };
+    let report = source.copy_to(&target, &options).await.unwrap();
+    assert_eq!(report.copied.len(), 2);
+    assert_eq!(report.already_present.len(), 1);
+    let messages = reports.rising();
+    let counts: Vec<_> = messages
+        .iter()
+        .filter(|m| m.ends_with(" backups") && m.starts_with("copying · "))
+        .collect();
+    assert_eq!(
+        counts,
+        ["copying · 0 of 2 backups", "copying · 1 of 2 backups"]
+    );
+}

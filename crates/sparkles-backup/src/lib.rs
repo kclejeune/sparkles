@@ -165,6 +165,18 @@ impl Ctl {
         }
     }
 
+    /// The control of a step of the operation, whose reports from 0 to 1 become reports
+    /// from `from` to `to` of this one.
+    pub fn part(&self, from: f32, to: f32) -> Ctl {
+        Ctl::from(&self.control().part(from, to))
+    }
+
+    /// The control of step `i` of `n` equal ones.
+    pub(crate) fn step(&self, i: usize, n: usize) -> Ctl {
+        let at = |i: usize| i as f32 / n.max(1) as f32;
+        self.part(at(i), at(i + 1))
+    }
+
     /// Report progress (a no-op without a callback).
     pub fn report(&self, fraction: f32, msg: &str) {
         if let Some(p) = &self.progress {
