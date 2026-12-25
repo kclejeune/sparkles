@@ -614,3 +614,128 @@ async fn a_reviewed_update_is_refused_on_main() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
 }
+
+/// The ages of the people, each person one fact.
+fn ages(status: &str) -> J {
+    json!({
+        "query": "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age ?knows WHERE { ?p ex:age ?age BIND(EXISTS { ?p ex:knows ?o } AS ?knows) }",
+        "description": "The total age",
+        "metric": {
+            "aggregate": "sum", "measure": "age", "unit": "years", "grain": ["p"],
+            "dimensions": ["knows"], "status": status
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_metric_answers_its_approved_version() {
+    let s = server();
+    let r = put(&s.app, "ages", ages("draft"), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(r.json()["metric"]["fanOut"], "refuse");
+    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.json()["code"], "metric-not-approved");
+    // a named version runs as it is, so that a reviewer can check it
+    let r = get(&s.app, "/t/queries/ages?version=1", "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["status"], "draft");
+    put(&s.app, "ages", ages("approved"), &[]).await;
+    // a later draft changes no answer
+    let mut draft = ages("draft");
+    draft["metric"]["unit"] = "months".into();
+    put(&s.app, "ages", draft, &[]).await;
+    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let head = s.state.datasets()["t"].store.head_commit().seq;
+    assert_eq!(r.header("content-type"), "application/json");
+    assert_eq!(r.header("sparkles-query-version"), "2");
+    assert_eq!(r.header("sparkles-commit"), head.to_string());
+    let j = r.json();
+    assert_eq!(r.header("sparkles-query-digest"), j["digest"]);
+    assert_eq!(j["dataset"], "t");
+    assert_eq!(j["metric"], "ages");
+    assert_eq!(j["version"], 2);
+    assert_eq!(j["commit"], head);
+    assert_eq!(j["unit"], "years");
+    assert_eq!(j["rows"][0]["value"], "92");
+    assert_eq!(j["rows"][0]["facts"], 3);
+}
+
+#[tokio::test]
+async fn a_metric_groups_by_its_dimensions() {
+    let s = server();
+    put(&s.app, "ages", ages("approved"), &[]).await;
+    let json_run = |body: J| {
+        send(
+            &s.app,
+            Request::post("/t/queries/ages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let r = get(&s.app, "/t/queries/ages?by=knows", "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let j = r.json();
+    let rows: Vec<(&J, &J)> = j["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["dimensions"]["knows"]["value"], &r["value"]))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (&json!("false"), &json!("17")),
+            (&json!("true"), &json!("75"))
+        ]
+    );
+    assert_eq!(
+        json_run(json!({"by": ["knows"]})).await.json()["rows"],
+        j["rows"]
+    );
+    for (query, status, code) in [
+        ("by=p", StatusCode::BAD_REQUEST, "metric-dimension"),
+        (
+            "by=knows,knows",
+            StatusCode::BAD_REQUEST,
+            "metric-dimension",
+        ),
+    ] {
+        let r = get(&s.app, &format!("/t/queries/ages?{query}"), "*/*").await;
+        assert_eq!(r.status, status, "{query}: {}", r.body);
+        assert_eq!(r.json()["code"], code, "{query}");
+    }
+    for query in [
+        "format=csv",
+        "reasoning=false",
+        "default-graph-uri=http://ex.org/g",
+        "nope=1",
+    ] {
+        let r = get(&s.app, &format!("/t/queries/ages?{query}"), "*/*").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}: {}", r.body);
+    }
+    assert_eq!(
+        json_run(json!({"by": [1]})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn a_metric_refuses_a_fact_it_would_count_twice() {
+    let s = server();
+    put(&s.app, "ages", ages("approved"), &[]).await;
+    let ds = s.state.datasets()["t"].clone();
+    let before = ds.store.head_commit().seq;
+    ds.dataset
+        .update("INSERT DATA { <http://ex.org/a> <http://ex.org/age> 31 }")
+        .unwrap();
+    let r = get(&s.app, "/t/queries/ages", "*/*").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.json()["code"], "metric-fan-out");
+    // the earlier commit still answers
+    let r = get(&s.app, &format!("/t/queries/ages?at={before}"), "*/*").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["commit"], before);
+}

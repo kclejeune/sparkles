@@ -58,7 +58,8 @@ fn document(def: &Definition, prefixes: &BTreeMap<String, String>) -> String {
         d.push_str(&names.join(" "));
         d.push('\n');
     }
-    for q in &def.questions {
+    let aliases = def.metric.iter().flat_map(|m| &m.aliases);
+    for q in def.questions.iter().chain(aliases) {
         d.push_str(q);
         d.push('\n');
     }
@@ -103,6 +104,8 @@ impl Tools<'_> {
                     s.definition.mcp
                         && match s.definition.check() {
                             Ok(sparkles::stored::Kind::Update) => tools.contains_key(n),
+                            // a metric is the tool of its approved version alone
+                            Ok(_) if s.definition.metric.is_some() => tools.contains_key(n),
                             Ok(_) => true,
                             Err(_) => false,
                         }
@@ -111,6 +114,16 @@ impl Tools<'_> {
         } else {
             Vec::new()
         };
+        for (name, s) in &mut candidates {
+            if s.definition.metric.is_some()
+                && let Ok(approved) = ds
+                    .dataset
+                    .queries()
+                    .approved_metric(name, p.viewer(&ds.name, None))
+            {
+                *s = approved;
+            }
+        }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         let docs: Vec<String> = candidates
             .iter()

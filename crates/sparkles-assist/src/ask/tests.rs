@@ -1655,3 +1655,93 @@ fn redirect_grounding_follows_visible_links_without_guessing() {
         }
     }
 }
+
+/// The people of each team as a metric.
+fn put_headcount(s: &McpServer, status: &str) {
+    let d: sparkles::stored::Definition = serde_json::from_value(json!({
+        "query": "PREFIX ex: <http://example.org/ontology#>\nSELECT ?person ?team WHERE { ?person ex:memberOf ?team }",
+        "metric": {
+            "aggregate": "count", "unit": "people", "grain": ["person"],
+            "dimensions": ["team"], "aliases": ["head count"], "status": status
+        }
+    }))
+    .unwrap();
+    s.state.datasets()["org"]
+        .queries
+        .put(
+            "headcount",
+            d,
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
+        .unwrap();
+}
+
+/// A question that names an approved metric is answered by it, without a model.
+#[test]
+fn a_named_metric_answers_without_a_model() {
+    let s = server(ORG);
+    put_headcount(&s, "approved");
+    // a connection to this unused local port would fail
+    let m = models("http://127.0.0.1:1", json!({}));
+    let (out, events) = run(&s, &m, &opts("What is the head count by team?"));
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    assert_eq!(events, ["run", "result", "usage"]);
+    assert_eq!(out["usage"]["modelCalls"], 0);
+    let r = &out["result"];
+    assert_eq!(r["metric"]["metric"], "headcount");
+    assert_eq!(r["metric"]["version"], 1);
+    assert_eq!(r["metric"]["by"], json!(["team"]));
+    assert_eq!(r["metric"]["commit"], r["commit"]);
+    assert_eq!(r["results"]["rows"].as_array().unwrap().len(), 2, "{r:#}");
+    assert!(r["metric"].get("rows").is_none());
+    // the ask's own choice of reasoning does not change a governed value
+    let again = AskOptions {
+        reasoning: Some(false),
+        ..opts("headcount")
+    };
+    let (out, _) = run(&s, &m, &again);
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+}
+
+/// A metric that refuses to run fails the ask, and no model writes another query.
+#[test]
+fn a_metric_that_refuses_is_not_replaced_by_a_draft() {
+    let s = server(ORG);
+    put_headcount(&s, "approved");
+    s.state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(
+            b"<http://example.org/resource/ana> <http://example.org/ontology#memberOf> <http://example.org/resource/platform> ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let m = models("http://127.0.0.1:1", json!({}));
+    let (out, _) = run(&s, &m, &opts("headcount by team"));
+    assert_eq!(out["outcome"], "failed", "{out:#}");
+    assert_eq!(out["error"]["code"], "metric-fan-out");
+    assert_eq!(out["usage"]["modelCalls"], 0);
+    // each person counts once when no team is asked for
+    let (out, _) = run(&s, &m, &opts("headcount"));
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+}
+
+/// A draft of a metric answers nothing, so the question goes to the model as before.
+#[test]
+fn an_unapproved_metric_does_not_answer() {
+    let s = server(ORG);
+    put_headcount(&s, "draft");
+    let mock = scripted(
+        vec![draft(&format!(
+            "{PREFIXES}SELECT (COUNT(?p) AS ?n) WHERE {{ ?p ex:memberOf ?t }}"
+        ))],
+        json!({ "text": "Two [1].", "citations": [1] }),
+    );
+    let m = models(&mock.url(), json!({}));
+    let (out, _) = run(&s, &m, &opts("headcount"));
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    assert!(out["result"].get("metric").is_none(), "{out:#}");
+    assert!(out["usage"]["modelCalls"].as_u64().unwrap() > 0);
+}

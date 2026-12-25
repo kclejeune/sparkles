@@ -84,6 +84,12 @@ pub fn category(error: &Error) -> ErrorCategory {
         Error::Component(c) if c.component == "backup" => ErrorCategory::Backup,
         // A strict classification that would leave axioms out, matching OWL API behavior.
         Error::Component(c) if c.component == "classifier" => ErrorCategory::Unsupported,
+        Error::Component(c) if c.component == "metric" => {
+            match crate::stored::metric::status(&c.code) {
+                409 => ErrorCategory::Conflict,
+                _ => ErrorCategory::Invalid,
+            }
+        }
         Error::Component(c) if c.code == "invalid-manchester" => ErrorCategory::Invalid,
         Error::Component(c) => code_category(&c.code),
         Error::DryRun(_) | Error::ReadReplica { .. } | Error::Demoted | Error::Diverged(_) => {

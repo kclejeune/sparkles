@@ -73,7 +73,9 @@ Manage versioned definitions at `/$/queries/{ds}` (`If-Match` on edits) or with 
 [stored query CLI](../USAGE.md#stored-queries), and invoke them at `/{ds}/queries/{name}`.
 Parameters bind RDF terms under caller grants and budgets. A stored update can require
 ASK or SHACL [preconditions](../API.md#guarded-stored-updates), pin its head and definition
-and write only to a branch for review. Definitions live in
+and write only to a branch for review. A stored query can define a
+[governed metric](../API.md#governed-metrics) with an approved version and a grain that
+prevents double counting. Definitions live in
 `queries.json`, survive backups and clones, and expose MCP tools
 ([API.md](../API.md#stored-queries)).
 

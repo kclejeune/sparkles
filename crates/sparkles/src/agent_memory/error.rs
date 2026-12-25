@@ -249,6 +249,10 @@ impl ErrorContext<'_> {
             Error::Managed(m) => ToolError::new(m.code, m.status(), m.message.clone())
                 .hint("nothing was written: managed graphs change only through their profile's operations"),
             Error::Cancelled => ToolError::new("cancelled", 499, "call cancelled"),
+            Error::Component(c) if c.component == "metric" => {
+                let status = crate::stored::metric::status(&c.code);
+                ToolError::new(c.code.as_str(), status, c.message.clone())
+            }
             e => {
                 tracing::error!(target: "sparkles::agent_memory::error", request_id = self.request_id, "agent memory call failed: {e}");
                 ToolError::internal(self.request_id)

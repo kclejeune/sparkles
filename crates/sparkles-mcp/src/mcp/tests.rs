@@ -1144,6 +1144,71 @@ async fn stored_queries_are_tools() {
     );
 }
 
+#[tokio::test]
+async fn an_approved_metric_is_a_tool() {
+    let server = fixture_server();
+    let ds = server.state.datasets()["t"].clone();
+    let put = |name: &str, status: &str, unit: &str| {
+        let d: sparkles::stored::Definition = serde_json::from_value(json!({
+            "query": "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age WHERE { ?p ex:age ?age }",
+            "description": "How old everyone is together.",
+            "metric": {
+                "aggregate": "sum", "measure": "age", "unit": unit, "grain": ["p"],
+                "dimensions": ["p"], "status": status
+            }
+        }))
+        .unwrap();
+        ds.queries
+            .put(
+                name,
+                d,
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
+            .unwrap();
+    };
+    put("ages", "approved", "years");
+    put("ages", "draft", "months");
+    put("pending", "draft", "years");
+    let mut c = Client::start(server);
+    let r = c.request(2, "tools/list", json!({"_meta": m()})).await;
+    let tools = r["result"]["tools"].as_array().unwrap();
+    assert!(
+        !tools.iter().any(|t| t["name"] == "t__pending"),
+        "{tools:?}"
+    );
+    let t = tools.iter().find(|t| t["name"] == "t__ages").unwrap();
+    let text = t["description"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "How old everyone is together. A governed metric, the sum of age in years"
+        ),
+        "{text}"
+    );
+    let props = &t["inputSchema"]["properties"];
+    assert_eq!(props["by"]["items"]["enum"], json!(["p"]));
+    assert!(props.get("format").is_none() && props.get("cursor").is_none());
+    let whole = c.structured("t__ages", json!({})).await;
+    assert_eq!(whole["metric"], "ages");
+    assert_eq!(whole["dataset"], "t");
+    assert_eq!(whole["version"], 1);
+    assert_eq!(whole["unit"], "years");
+    assert_eq!(whole["truncated"], false);
+    assert!(whole["commit"].is_u64(), "{whole}");
+    let first = c
+        .structured(
+            "t__ages",
+            json!({"by": ["p"], "maxRows": 1, "atCommit": whole["commit"]}),
+        )
+        .await;
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first["truncated"], true);
+    let (_, meta) = c.error("t__ages", json!({"by": ["age"]})).await;
+    assert_eq!(meta["code"], "metric-dimension");
+    let (msg, meta) = c.error("t__ages", json!({"format": "json"})).await;
+    assert_eq!(meta["code"], "bad-argument", "{msg}");
+}
+
 #[test]
 fn stored_tool_names_fit_clients() {
     use super::stored::tool_name;

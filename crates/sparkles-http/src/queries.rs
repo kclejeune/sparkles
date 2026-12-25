@@ -21,6 +21,8 @@ use sparkles_runtime::state::{AppState, Dataset};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod metric;
+
 pub use sparkles_runtime::http::queries_ctx::{
     SPARKLES_QUERY_OWNER, SPARKLES_QUERY_VERSION, owner_header, resolve_run, run_target,
     version_param,
@@ -541,8 +543,12 @@ pub(super) async fn run(
     let queries = ds.dataset.queries();
     // one lookup resolves the name for the caller and checks the requested version's own
     // visibility, and the run binds exactly that version
-    let stored = resolve_run(&st, &ds, &p, &name, version, owner.as_deref())
+    let mut stored = resolve_run(&st, &ds, &p, &name, version, owner.as_deref())
         .ok_or_else(|| not_found(&ds.name, &name))?;
+    // a run that names no version of a metric uses its newest approved one
+    if stored.definition.metric.is_some() && version.is_none() {
+        stored = queries.approved_metric(&name, p.viewer(&ds.name, owner.as_deref()))?;
+    }
     // Check the very definition we bind below. A name and version alone can
     // identify an update after a delete followed by a new definition.
     let mut digests = headers.get_all(SPARKLES_QUERY_DIGEST).iter();
@@ -660,6 +666,20 @@ pub(super) async fn run(
         ));
     }
     let given = values(&params, json_body, false)?;
+    if stored.definition.metric.is_some() {
+        return metric::run(
+            st.0.clone(),
+            ds,
+            p,
+            uri,
+            headers,
+            params,
+            name,
+            stored,
+            given,
+        )
+        .await;
+    }
     let bindings = queries.bind_stored(&stored, &given)?;
     // the definition's result format, unless the request names one
     let accept = headers

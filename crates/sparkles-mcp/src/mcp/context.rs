@@ -378,7 +378,7 @@ impl McpServer {
             Kind::Query => {
                 let t = self.stored(&call, &ds, query.unwrap_or_default())?;
                 let def = &t.stored.definition;
-                let text = json!({
+                let mut text = json!({
                     "dataset": ds.name,
                     "name": t.query,
                     "tool": t.name,
@@ -387,6 +387,9 @@ impl McpServer {
                     "query": def.query,
                     "parameters": def.parameters,
                 });
+                if let Some(m) = &def.metric {
+                    text["metric"] = json!(m);
+                }
                 Ok((kind, text.to_string()))
             }
             Kind::QueryResults => {

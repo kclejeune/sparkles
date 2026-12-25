@@ -46,6 +46,7 @@ pub use cli::{AskArgs, run_cli};
 
 use crate::auth::Principal;
 use crate::mcp::errors::ToolError;
+use crate::mcp::metric::MetricAnswer;
 use crate::mcp::{Call, McpServer};
 use crate::models::{
     AbandonedUsage, CallOptions, Level, Models, Pair, Prompt, Role, StepError, StepRecord,
@@ -1017,13 +1018,27 @@ impl Asking<'_, '_> {
     }
 
     fn run_query_unprofiled(&self, query: &str) -> Result<(Value, Option<Value>), ToolError> {
+        let (m, call, cap) = self.query_call(query)?;
+        self.run_query_call(m, call, cap)
+    }
+
+    /// The `sparql_query` call that runs `query` for the ask.
+    fn query_call(&self, query: &str) -> Result<(Map<String, Value>, Call, Instant), ToolError> {
         let args = json!({
             "query": query,
             "format": "json",
             "maxRows": self.o.max_rows.min(self.server.cfg().max_rows),
             "maxBytes": self.server.cfg().max_bytes,
         });
-        let (m, mut call, cap) = self.tool_call("sparql_query", args, true, self.deadline)?;
+        self.tool_call("sparql_query", args, true, self.deadline)
+    }
+
+    fn run_query_call(
+        &self,
+        m: Map<String, Value>,
+        mut call: Call,
+        cap: Instant,
+    ) -> Result<RunResult, ToolError> {
         let bounded = self.server.with_deadline(cap);
         if self.o.full_results {
             let (o, full) = crate::mcp::tools::sparql_query_full(&bounded, m, &mut call)?;
@@ -1036,6 +1051,102 @@ impl Asking<'_, '_> {
                 None,
             ))
         }
+    }
+
+    /// The metric that the question names, evaluated as its tool evaluates it, and its
+    /// values as the result of `sparql_query` on the same commit. A metric is read under
+    /// the dataset's own reasoning, whatever the ask selects.
+    fn metric_answer(&self) -> Result<Option<(MetricAnswer, RunResult)>, ToolError> {
+        let governed = |m: &mut Map<String, Value>| {
+            m.remove("reasoning");
+            m.remove("reasoningProfile");
+        };
+        let (mut m, mut call, cap) = self.query_call("")?;
+        governed(&mut m);
+        for k in ["query", "format", "maxBytes"] {
+            m.remove(k);
+        }
+        let bounded = self.server.with_deadline(cap);
+        let Some(answer) =
+            crate::mcp::metric::ask_metric(&bounded, &self.o.question, m, &mut call)?
+        else {
+            return Ok(None);
+        };
+        let (mut m, call, cap) = self.query_call(&answer.query)?;
+        governed(&mut m);
+        if !m.contains_key("at") {
+            m.insert("atCommit".into(), answer.json["commit"].clone());
+        }
+        let ran = self.run_query_call(m, call, cap)?;
+        Ok(Some((answer, ran)))
+    }
+
+    /// Answer a question that names an approved metric with that metric (item 1328). No
+    /// model takes part, so the same question on the same commit has the same answer. A
+    /// metric that refuses to run fails the ask, and no drafted query replaces it.
+    fn governed(&mut self) -> Option<Value> {
+        let o = self.o;
+        let plain = o.run
+            && o.mode != AskMode::Global
+            && o.draft_start.is_none_or(|k| k == 0)
+            && o.clarification.is_none()
+            && o.about_iri.is_none()
+            && o.review_policy.is_none()
+            && o.matching_policy.is_none();
+        if !plain {
+            return None;
+        }
+        let (answer, (doc, full)) = match self.metric_answer() {
+            Ok(found) => found?,
+            Err(e) => {
+                let error = json!({"code": e.code, "message": e.message});
+                self.emit("run", &json!({"attempt": 0, "error": error}));
+                return Some(json!({
+                    "outcome": "failed",
+                    "result": { "query": null, "issues": [], "attempt": 0 },
+                    "error": error,
+                }));
+            }
+        };
+        let mut metric = answer.json;
+        if let Some(m) = metric.as_object_mut() {
+            // the result holds the rows
+            m.remove("rows");
+        }
+        let d = Draft {
+            query: answer.query.clone(),
+            explanation: format!(
+                "The approved metric {}, version {}.",
+                metric["metric"].as_str().unwrap_or_default(),
+                metric["version"]
+            ),
+            assumptions: Vec::new(),
+            clarify: None,
+            graph: None,
+        };
+        let check = json!({"ok": true, "issues": []});
+        let mut r = result(&d, &answer.query, &check, Some(&doc), false, 0);
+        if let Some(f) = full {
+            r["results"] = f;
+        }
+        if metric["truncated"] == true {
+            r["truncated"] = true.into();
+        }
+        r["metric"] = metric;
+        let rows = doc["total"]
+            .as_u64()
+            .or_else(|| doc["returned"].as_u64())
+            .unwrap_or(0);
+        self.emit(
+            "run",
+            &json!({"attempt": 0, "commit": doc["commit"], "rows": rows, "truncated": !doc["truncated"].is_null(), "elapsedMs": doc["elapsedMs"]}),
+        );
+        self.emit("result", &r);
+        if rows == 0 {
+            r["empty"] = true.into();
+            return Some(json!({ "outcome": "empty", "result": r }));
+        }
+        Some(json!({ "outcome": "answered", "result": r }))
     }
 
     /// Parse a query with the dataset's prefixes.
@@ -1096,6 +1207,9 @@ impl Asking<'_, '_> {
         }
         if let Some(q) = self.o.query.clone() {
             return self.given(&q);
+        }
+        if let Some(answer) = self.governed() {
+            return answer;
         }
         // C22 §7 / C25 item 811: the reports a global answer may use, and the explicit
         // global mode. Explicit global loads findings and resolves report identities up

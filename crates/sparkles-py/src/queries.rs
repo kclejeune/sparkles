@@ -46,7 +46,7 @@ impl PyStoredQueries {
             }),
         )
     }
-    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None,kind="query",owner=None,preconditions=None,review=false))]
+    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None,kind="query",owner=None,preconditions=None,review=false,metric=None))]
     #[allow(clippy::too_many_arguments)]
     fn put<'py>(
         &self,
@@ -64,6 +64,7 @@ impl PyStoredQueries {
         owner: Option<String>,
         preconditions: Option<&Bound<'py, PyAny>>,
         review: bool,
+        metric: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.write(py)?;
         let def = sparkles::stored::Definition {
@@ -89,6 +90,9 @@ impl PyStoredQueries {
                 .transpose()?
                 .unwrap_or_default(),
             review,
+            metric: metric
+                .map(|m| admin::from_py(m, "metric"))
+                .transpose()?,
         };
         let change = sparkles::stored::Change {
             author: author.clone(),
@@ -204,6 +208,11 @@ impl PyStoredQueries {
         if stored.definition.kind == sparkles::stored::DefKind::Update {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "'{name}' is a stored update: run it with queries.update"
+            )));
+        }
+        if stored.definition.metric.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "'{name}' is a metric: run it over HTTP, MCP or the command line"
             )));
         }
         let kwargs = match query_kwargs {

@@ -5158,6 +5158,7 @@ in-memory dataset keeps them in memory.
 | `visibility` | `"dataset"` (the default) for every reader of the dataset, or `"private"` for its owner and the dataset's admins. |
 | `preconditions` | Up to 16 conditions of a stored update, each `{ask, message}` or `{shapes, message}`. See [Guarded stored updates](#guarded-stored-updates). |
 | `review` | `true` makes a stored update write branches only, so that a merge brings its changes to `main`. The default is `false`. |
+| `metric` | Makes a stored SELECT query a governed metric with a measure, a grain, dimensions and an approval status. See [Governed metrics](#governed-metrics). |
 
 A parameter has a `type`, and optionally a `description`, a `default`, `required`
 (which defaults to `true` without a default), and `enum`, the values a run may give. A
@@ -5310,6 +5311,110 @@ remove. A governed run without a `message` commits as `stored update NAME (versi
 Each run that is not a preview is written to the `sparkles::audit` log as `stored_update`
 with the principal, the branch, the definition's version and digest, the outcome and the
 commit. The record leaves out the parameter values.
+
+#### Governed metrics
+
+A stored SELECT query with a `metric` is the approved way to compute one number. The
+query returns facts, and the `metric` says how they add up. An administrator stores the
+following definition as `net-revenue`.
+
+```json
+{
+  "query": "PREFIX ex: <http://ex.org/> SELECT ?order ?amount ?country WHERE { ?order ex:net ?amount ; ex:country ?country }",
+  "description": "Revenue after refunds",
+  "metric": {
+    "aggregate": "sum",
+    "measure": "amount",
+    "unit": "EUR",
+    "grain": ["order"],
+    "fanOut": "refuse",
+    "dimensions": ["country"],
+    "aliases": ["net sales"],
+    "review": "independent",
+    "status": "draft"
+  }
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `aggregate` | `sum`, `count`, `avg`, `min` or `max`. |
+| `measure` | The variable that holds the number of a fact. A `count` counts facts and has no measure. |
+| `unit` | The unit of the value, at most 64 characters. The server reports it and converts nothing. |
+| `grain` | The 1 to 8 variables that identify one fact. |
+| `fanOut` | `refuse` (the default) refuses a run that would count a fact twice, and `allocate` splits the fact evenly over its groups. Only a `sum` or a `count` can be allocated. |
+| `dimensions` | Up to 16 variables that a run may group by. |
+| `aliases` | Up to 32 other names of the metric, which [Ask](#asking-in-the-server) and `similar_queries` match. |
+| `review` | `none` (the default) or `independent`, which requires a second administrator to approve a version. |
+| `status` | `draft` (the default), `approved` or `deprecated`. |
+| `view` | An [incremental view](#incremental-views) in `table` mode with the same query text, which a run can read in place of the query. |
+
+The query projects every variable that the metric names. It has no `FROM` clause, no
+`SERVICE` and no outer `LIMIT` or `OFFSET`. The definition is visible to the dataset and
+sets no `results`. Its parameters bind single values, and none of them is called `by`.
+
+**Approval.** A run without `version` uses the newest approved version, so storing a draft
+changes no answer. A metric without an approved version answers `409` with the code
+`metric-not-approved`, and one that was deprecated after its last approval answers
+`metric-deprecated`. A run that names a `version` evaluates it whatever its status, which
+lets a reviewer check a draft, and the answer reports the status.
+
+With `review: "independent"` a version is approved in two steps. One administrator stores
+the draft, and another stores the same definition with `status: "approved"`. The server
+answers `409 metric-review` when the two have the same author, when either has none or
+when the approved text differs from the draft. The rule stays in force while a kept
+version of the name has it, so a new version cannot lift it.
+
+**Running a metric.** `GET` or `POST /{ds}/queries/{name}?by=country` groups the value by
+the listed dimensions. `by` can be repeated, hold names separated by commas, or be an
+array in a JSON body. An undeclared dimension answers `400 metric-dimension`. The answer
+is always JSON.
+
+```json
+{
+  "metric": "net-revenue", "version": 2, "digest": "5f0c…", "status": "approved",
+  "dataset": "sales", "commit": 41,
+  "aggregate": "sum", "unit": "EUR", "measure": "amount", "grain": ["order"],
+  "fanOut": "refuse", "by": ["country"],
+  "rows": [
+    { "dimensions": { "country": { "type": "literal", "value": "DE" } },
+      "value": "1250.5", "datatype": "http://www.w3.org/2001/XMLSchema#decimal", "facts": 7 }
+  ],
+  "truncated": false, "source": "facts", "restricted": false
+}
+```
+
+`version`, `digest` and `commit` identify the definition and the state behind the value,
+and `at` repeats a run on an earlier commit. `value` is the lexical form of the number.
+It is `null` when an average, a least or a greatest value has no facts. `facts` counts the
+facts of the row, and an allocated fact counts in each of its groups. A run returns at
+most 10,000 rows in the order of the dimensions, and `truncated` reports a cut. The run
+applies the caller's graph view, and `restricted` is `true` when the caller reads only
+some graphs, since the value then covers those graphs. `parameters` lists the bound
+values of a definition with parameters.
+
+`default-graph-uri`, `named-graph-uri`, `reasoning`, `reasoningProfile`, `maxDerived` and
+`aggregate-errors` would change what the number means, so a run that sends one answers
+`400`. The dataset's own reasoning settings apply.
+
+**Refusals.** A run checks the facts before it aggregates them and answers `422` with the
+grain of the first fact that does not fit.
+
+| Code | Meaning |
+|---|---|
+| `metric-fan-out` | A fact has several rows, such as an order with two countries in a run by country. With `allocate` only several measures for one fact are refused. |
+| `metric-grain` | A variable of the grain is unbound. |
+| `metric-measure` | The measure is unbound or not a number, or the aggregate has no value. |
+
+The check applies to the dimensions of the run. An order with two countries is one fact in
+a run without `by`, and it is refused in a run by country. With `allocate` each of the two
+countries receives half of the order, and the parts are rounded as SPARQL decimals.
+
+The check and the aggregation each evaluate the stored query, and `allocate` evaluates it
+a third time. A `view` avoids that work. A run reads the view when the caller has no access
+restriction, the run reads the head under the dataset's default settings, and the view is
+maintained, belongs to no principal and has the same query text. Any other run evaluates
+the query. `source` reports `facts` or `view`. A metric with a `view` takes no parameters.
 
 **Private definitions.** A definition with `visibility: "private"` belongs to the caller
 that stores it, and any caller with `read` through the `query` endpoint keeps private
@@ -15679,6 +15784,11 @@ parameter has the same name. A call binds its arguments as a run over HTTP does 
 answers like `sparql_query`. A value that does not fit is `bad-argument`, and the
 message names the parameter.
 
+A [governed metric](#governed-metrics) is offered as the tool of its newest approved
+version, and a metric without one has no tool. Beside its parameters the tool takes `by`,
+`maxRows`, `atCommit`, `at` and `timeoutSeconds`, and it returns the document that a run
+over HTTP returns. `similar_queries` matches the aliases of a metric.
+
 **Validation tools.** `validate_shacl` and `validate_shex` read one snapshot, and take
 `atCommit` and `reasoning` like the other tools. They write nothing and fetch nothing.
 There are no imports, and no SERVICE, which SHACL-SPARQL refuses as it does over HTTP.
@@ -18377,6 +18487,20 @@ draft role. A request over a daily token cap of the dataset or the caller is a `
 with code `budget-exceeded` and the `resetAt` time, and no model is called. A
 `tryHarder` id that the caller did not ask is a `404` with code `unknown-ask`, and one
 whose draft pair was the last is a `409` with code `no-later-pair`.
+
+**Governed metrics.** A question that names an approved
+[metric](#governed-metrics) is answered by that metric, and no model is called. The
+question matches when it is the metric's name, an alias or one of its `questions`,
+whatever the case and punctuation. A name or an alias can follow an opening such as
+`what is the` or `show me`, and can be followed by `by` and declared dimensions, as in
+`What is the net revenue by country?`. A question that fits two metrics goes to the
+model. `result.metric` holds the metric's version, digest, commit and rules, `query` holds
+the compiled query, and there is no summary. When the metric refuses to run, the ask fails
+with the metric's code and no drafted query replaces it.
+
+This routing covers metrics without parameters that are offered as MCP tools. It applies
+to asks that run a query, and not to those with `run: false`, `mode: "global"`, `about`,
+`tryHarder`, `clarification`, `reviewPolicy` or `matchingPolicy`.
 
 **Global answers.** A dataset with [GraphRAG](#graphrag) reports can use them to
 [answer questions about the whole dataset](specs/C22-graph-rag-community-summaries.md#7-global-answering).

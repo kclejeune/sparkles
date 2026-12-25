@@ -699,3 +699,69 @@ fn a_governed_update_is_audited_without_its_values() {
         assert!(!r.to_string().contains("ex.org"), "{r}");
     }
 }
+
+/// The subjects of `wiki`, counted by graph.
+fn count(status: &str, review: &str) -> String {
+    serde_json::json!({
+        "query": "SELECT ?s ?g WHERE { { ?s ?p ?o BIND(\"default\" AS ?g) } UNION { GRAPH ?n { ?s ?p ?o } BIND(STR(?n) AS ?g) } }",
+        "metric": {
+            "aggregate": "count", "grain": ["s", "g"], "dimensions": ["g"],
+            "status": status, "review": review
+        }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_metric_covers_what_its_caller_reads() {
+    let s = build(Fixture {
+        extra: format!(
+            r#"
+[[users]]
+name = "part"
+password = "{}"
+[[users.grants]]
+dataset = "wiki"
+level = "read"
+graphs = ["http://ex.org/metric"]
+"#,
+            user_pw("part")
+        ),
+        ..Default::default()
+    });
+    let form = "application/x-www-form-urlencoded";
+    s.state.datasets()["wiki"]
+        .dataset
+        .update("INSERT DATA { GRAPH <http://ex.org/metric> { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 } }")
+        .unwrap();
+    let r = put(
+        &s.app,
+        "/$/queries/wiki/subjects",
+        "carol",
+        &count("approved", "none"),
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let whole = post(&s.app, "/wiki/queries/subjects", "bob", form, "").await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.text());
+    let whole: J = serde_json::from_str(&whole.text()).unwrap();
+    assert_eq!(whole["restricted"], false);
+    let part = post(&s.app, "/wiki/queries/subjects", "part", form, "by=g").await;
+    assert_eq!(part.status, StatusCode::OK, "{}", part.text());
+    let part: J = serde_json::from_str(&part.text()).unwrap();
+    assert_eq!(part["restricted"], true, "{part}");
+    assert_eq!(part["rows"].as_array().unwrap().len(), 1, "{part}");
+    assert_eq!(part["rows"][0]["value"], "2");
+}
+
+#[tokio::test]
+async fn an_author_does_not_approve_an_independent_metric() {
+    let s = server();
+    let uri = "/$/queries/wiki/subjects";
+    let r = put(&s.app, uri, "carol", &count("draft", "independent"), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r = put(&s.app, uri, "carol", &count("approved", "independent"), &[]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert!(r.text().contains("metric-review"), "{}", r.text());
+}

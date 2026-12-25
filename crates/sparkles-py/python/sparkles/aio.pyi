@@ -474,6 +474,7 @@ class StoredQueries:
         owner: str | None = None,
         preconditions: Sequence[Mapping[str, str]] | None = None,
         review: bool = False,
+        metric: Mapping[str, Any] | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]: ...

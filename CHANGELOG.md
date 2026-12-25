@@ -153,6 +153,22 @@
 - **Format.** `watches.json` is written as format 3 while a watch uses `inferred` or
   `mailOwn` or holds a match made under triple protections. Older releases refuse format 3.
 
+### Governed metrics
+
+- A stored SELECT query can carry a `metric` with its aggregate, measure, unit, grain,
+  dimensions, aliases and approval status. Runs group by declared dimensions with `by`, or
+  with `sparkles queries run --by`, and answer JSON that names the metric version, its
+  digest and the dataset commit.
+- A run that would count a fact twice answers `422 metric-fan-out`, or splits the fact over
+  its groups with `fanOut: "allocate"`.
+- Runs use the newest approved version, so a draft changes no answer.
+  `review: "independent"` requires a second administrator to approve the exact draft.
+- MCP offers each approved metric as a tool. Ask answers a question that names one, by its
+  name, an alias or an example question, without calling a model.
+- A metric can name an incremental view that holds its facts, which unrestricted runs at
+  the head read in place of the query.
+- The `metric` field is part of format 3 of `queries.json`.
+
 ### Guarded stored updates
 
 - A stored update can carry `preconditions`, which are ASK queries or SHACL shapes with a

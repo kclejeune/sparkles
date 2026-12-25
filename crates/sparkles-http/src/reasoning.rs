@@ -703,7 +703,6 @@ pub(super) async fn reason_diagnostics() -> ApiResult {
 
 /// Add `Sparkles-Inferences` to a read of commit `seq` that `included` the inferred
 /// graph, when those inferences are not known to be fresh.
-#[cfg(any(feature = "shacl", feature = "shex"))]
 pub(super) fn with_inferences(mut r: Response, ds: &Dataset, included: bool, seq: u64) -> Response {
     if included && let Some(v) = sparkles_runtime::reasoning::inferences_header(ds, seq) {
         r.headers_mut()

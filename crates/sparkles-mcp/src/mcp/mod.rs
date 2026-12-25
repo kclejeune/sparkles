@@ -49,6 +49,7 @@ pub mod http;
 #[cfg(feature = "reasoning")]
 mod infer;
 pub mod memory;
+pub mod metric;
 pub mod notify;
 #[cfg(feature = "ontology")]
 mod ontology;

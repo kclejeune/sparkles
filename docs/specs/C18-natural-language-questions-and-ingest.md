@@ -423,3 +423,7 @@ See the [section in its current document](C18-natural-language-questions-and-ing
 ### Entity evidence bounds, item 263
 
 See the [delivery record](C18-natural-language-questions-and-ingest/OUTCOME.md#entity-evidence-bounds-item-263).
+
+### Governed metrics, item 1328
+
+See the [delivery record](C18-natural-language-questions-and-ingest/OUTCOME.md#governed-metrics-item-1328).

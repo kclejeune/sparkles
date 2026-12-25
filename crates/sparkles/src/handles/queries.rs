@@ -122,6 +122,44 @@ impl StoredQueries {
         self.ds.query_with(&stored.definition.query, &opts)
     }
 
+    /// The version of the metric `name` that a run without a version uses, as `v` sees it
+    /// (see [`Catalog::approved_metric`](crate::stored::Catalog::approved_metric)).
+    pub fn approved_metric(&self, name: &str, v: Viewer<'_>) -> Result<Stored> {
+        self.ds.state().queries.approved_metric(name, v)
+    }
+
+    /// Run the metric `name` on the head, grouped by the dimensions `by`. Without a
+    /// `version` the newest approved version runs. A named version runs whatever its
+    /// status, so that a reviewer can check a draft, and the answer names the status.
+    pub fn metric(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        by: &[String],
+        params: &BTreeMap<String, serde_json::Value>,
+        opts: &QueryOptions,
+    ) -> Result<crate::metric::Answer> {
+        let stored = match version {
+            None => self.approved_metric(name, Viewer::TRUSTED)?,
+            Some(_) => self
+                .get(name, version)
+                .ok_or_else(|| Error::NotFound(format!("no stored query '{name}'")))?,
+        };
+        let bindings = self.bind_stored(&stored, params)?;
+        crate::metric::evaluate(
+            &self.ds,
+            &self.ds.store().snapshot(),
+            &crate::metric::Run {
+                name,
+                stored: &stored,
+                by,
+                bindings: &bindings,
+                limit: crate::metric::MAX_ROWS,
+            },
+            &self.ds.with_query_defaults(opts),
+        )
+    }
+
     /// Run the stored update `name` at `version` (or its latest version) with parameter
     /// values `params`, through [`Dataset::update_with`] with `opts`. Its preconditions
     /// and its review policy apply (see [`crate::stored_update`]). A stored query is
@@ -191,6 +229,11 @@ impl StoredQueries {
         let stored = self
             .get(name, version)
             .ok_or_else(|| Error::NotFound(format!("no stored query '{name}'")))?;
+        if stored.definition.metric.is_some() {
+            return Err(Error::invalid(format!(
+                "'{name}' is a metric, and its query gives facts without the metric's rules: run it as a metric"
+            )));
+        }
         let bindings = self.bind_stored(&stored, params)?;
         Ok((stored, bindings))
     }

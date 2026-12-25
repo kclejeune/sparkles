@@ -371,7 +371,7 @@ impl ComponentError {
         }
         match self.component {
             "reasoner" | "classifier" | "owl" | "preview" | "path:search" | "schema"
-            | "graphql" => false,
+            | "graphql" | "metric" => false,
             "backup" | "memory" => self.code == INTERNAL_CODE,
             "views" => !PUBLIC_VIEW_CODES.contains(&self.code.as_str()),
             _ => true,
@@ -633,6 +633,7 @@ mod tests {
             component("views", "declassify-required"),
             component("views", "view-graph"),
             component("reasoner", "inferred-limit"),
+            component("metric", "metric-not-approved"),
             component("backup", "repository-locked"),
             component("vector", "index-degraded"),
         ] {

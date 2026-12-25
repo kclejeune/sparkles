@@ -240,7 +240,7 @@ fn asking(put: &mut dyn FnMut(&str, J)) {
         *"dataset": string(),
         *"question": string(),
         *"outcome": string_enum(&["answered", "empty", "checked", "not-run", "clarify", "unanswerable", "failed", "error"]),
-        "result": any_object("The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form."),
+        "result": any_object("The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form. An answer from a governed metric has `metric`, a `MetricResult` without its rows."),
         "mode": string_enum(&["local", "global"]) => "Whether the answer came from the data or from community reports.",
         "summary": obj_schema! {
             *"text": string(),

@@ -484,6 +484,10 @@ impl From<Error> for ApiError {
             {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
+            Error::Component(c) if c.component == "metric" => {
+                StatusCode::from_u16(sparkles::stored::metric::status(&c.code))
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            }
             // a strict classification whose answer would not be complete
             Error::Component(c) if c.component == "classifier" => StatusCode::UNPROCESSABLE_ENTITY,
             // the internal errors returned above, and the other components
@@ -516,7 +520,7 @@ impl From<Error> for ApiError {
             }
             Error::GateMissing(_) => json!({ "error": msg, "code": "gate-missing" }),
             Error::Managed(m) => json!({ "error": m.message, "code": m.code }),
-            Error::Component(c) if c.component == "views" => {
+            Error::Component(c) if matches!(c.component, "views" | "metric") => {
                 json!({ "error": c.message, "code": c.code })
             }
             Error::Conflict(m) if m.starts_with("derived-graph:") => {

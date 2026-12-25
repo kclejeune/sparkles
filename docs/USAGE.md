@@ -2260,6 +2260,22 @@ curl -X POST 'localhost:3030/books@review/queries/finish?ifVersion=1' \
   --data-urlencode 'book=<http://ex.org/b1>'
 ```
 
+A stored SELECT query with a `metric` is a governed metric. The definition names the
+measure, the unit, the variables that identify one fact and the dimensions a run may group
+by. A run refuses to count a fact twice, and its JSON answer names the approved version and
+the commit behind the value. A metric is stored from a JSON definition, and `--by` groups
+the run. [Governed metrics](API.md#governed-metrics) describes the definition, the review
+of new versions and the refusals.
+
+```sh
+sparkles queries put net-revenue --loc db --json net-revenue.json
+sparkles queries run net-revenue --loc db --by country
+curl 'localhost:3030/sales/queries/net-revenue?by=country'
+```
+
+Ask answers a question that names an approved metric or one of its aliases, such as
+"net revenue by country", with that metric and without calling a model.
+
 A parameter with `list: true` takes several values, as `?city=a&city=b` or a JSON array,
 and an empty list matches nothing. A definition with `visibility: "private"` belongs to
 the caller that stores it and is shown to nobody else but the dataset's admins.

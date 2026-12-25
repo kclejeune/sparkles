@@ -819,10 +819,11 @@ pub(super) fn queries(p: &mut Paths) {
         ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
             .params(&["format", "queryReasoningCompat", "reasoningProfile", "maxDerived", "nocache", "at", "send", "execution"])
             .q_int("version", "Run an older version.")
+            .query("by", strings(), "A metric: the dimensions to group by, repeated or separated by commas.")
             .hdr_str("Sparkles-Query-Digest", "Run only the saved read with this digest. A mismatch or an update returns 412.")
             .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         o = progress_header(o);
@@ -870,7 +871,7 @@ pub(super) fn queries(p: &mut Paths) {
                 );
             let mut content = query_results();
             if let Some(cm) = content.as_object_mut() {
-                cm.insert("application/json".into(), props! { "schema": any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")]) });
+                cm.insert("application/json".into(), props! { "schema": any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport"), sref("MetricResult")]) });
                 cm.insert(
                     "application/x-sparkles+json".into(),
                     props! { "schema": any_of([sref("SparklesResult"), sref("UpdateResult")]) },
@@ -881,22 +882,29 @@ pub(super) fn queries(p: &mut Paths) {
                 .extra("Sparkles-Query-Version", ver_hdr)
                 .extra("Sparkles-Read-Receipt", super::read_receipt_header());
             o = o
-                .resp_h("200", "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
+                .resp_h("200", "A stored query's results, the values of a metric, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
                 .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 507])
                 .pipe(super::write_source);
         } else {
+            let mut content = query_results();
+            if let Some(cm) = content.as_object_mut() {
+                cm.insert(
+                    "application/json".into(),
+                    props! { "schema": sref("MetricResult") },
+                );
+            }
             o = o
                 .params(&["timeout", "receipt"])
                 .resp_h(
                     "200",
-                    "The results.",
-                    Some(query_results()),
+                    "The results, or the values of a metric.",
+                    Some(content),
                     headers! {
                         "Sparkles-Query-Version": ver_hdr,
                         "Sparkles-Read-Receipt": super::read_receipt_header(),
                     },
                 )
-                .errors(&[400, 403, 404, 405, 408, 412, 422, 507]);
+                .errors(&[400, 403, 404, 405, 408, 409, 412, 422, 507]);
         }
         p.add(o);
     }

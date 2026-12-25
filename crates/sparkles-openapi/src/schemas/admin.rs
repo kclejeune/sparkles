@@ -202,6 +202,44 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "shapes": string() => "SHACL shapes in Turtle.",
         *"message": string() => "What a refused run answers.",
     };
+    put_obj! { put, "Metric", "The metric that the rows of a stored SELECT query are the facts of. A run answers one `MetricResult`.", "governed-metrics" => {
+        *"aggregate": string_enum(&["sum", "count", "avg", "min", "max"]) => "How the measures of the facts combine.",
+        "measure": string() => "The variable of the number of a fact. A `count` has none.",
+        "unit": string() => "The unit of the value, such as `EUR`.",
+        *"grain": strings().max_items(8) => "The variables that identify one fact.",
+        "fanOut": string_enum(&["refuse", "allocate"]) => "What a run does with a fact that falls into several groups: `refuse` the run (the default), or `allocate` the fact evenly over its groups, for a `sum` or a `count`.",
+        "dimensions": strings().max_items(16) => "The variables a run may group by.",
+        "aliases": strings().max_items(32) => "Other names of the metric, which Ask matches.",
+        "review": string_enum(&["none", "independent"]) => "Who may approve a version. With `independent`, an approval repeats the draft before it and has another author.",
+        "status": string_enum(&["draft", "approved", "deprecated"]) => "Where the version is in its life, `draft` by default. A run that names no version uses the newest approved one.",
+        "view": string() => "An incremental `table` view of the same query, which a run on the head may read in place of evaluating the query.",
+    }};
+    let row = obj_schema! {
+        *"dimensions": any_object("The value of each dimension as in SPARQL JSON results, or null."),
+        *"value": nullable("string") => "The lexical form of the value, or null when no facts have one.",
+        *"datatype": nullable("string") => "The datatype IRI of the value.",
+        *"facts": int() => "The number of facts in the row.",
+    };
+    put_obj! { put, "MetricResult", "The values of a governed metric, with the version of its definition and the commit they were computed on.", "governed-metrics" => {
+        *"dataset": string(),
+        *"metric": string() => "The name of the metric.",
+        *"version": int() => "The version of the definition that ran.",
+        *"digest": string() => "The digest of that version.",
+        *"status": string_enum(&["draft", "approved", "deprecated"]) => "The status of that version.",
+        *"commit": int() => "The dataset commit the values were computed on.",
+        *"aggregate": string_enum(&["sum", "count", "avg", "min", "max"]),
+        *"unit": nullable("string"),
+        *"measure": nullable("string"),
+        *"grain": strings(),
+        *"fanOut": string_enum(&["refuse", "allocate"]),
+        *"by": strings() => "The dimensions of the run.",
+        *"rows": array(row) => "The values in the order of the dimensions, at most 10,000.",
+        *"truncated": boolean() => "Whether the metric has more rows than the run returned.",
+        *"source": string_enum(&["facts", "view"]) => "Whether the run evaluated the query or read the view.",
+        "view": string() => "The view the run read.",
+        *"restricted": boolean() => "Whether the caller reads only some graphs of the dataset, so that the values cover those graphs alone.",
+        "parameters": any_object("The bound parameters in SPARQL syntax."),
+    }};
     let members = props! {
         "name": string(),
         "dataset": string(),
@@ -216,6 +254,7 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "questions": strings().max_items(20) => "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them.",
         "preconditions": array(condition).max_items(16) => "Conditions of a stored update, checked in order on the head it would change. Each has a `message` and exactly one of `ask`, an ASK query that must answer true, and `shapes`, SHACL shapes in Turtle that the dataset must conform to. A failed one answers `412` with its message.",
         "review": boolean() => "Whether a stored update is staged for review: a run on `main` answers `409` with code `review-required`, and a run on a branch commits there.",
+        "metric": sref("Metric"),
         "version": version,
         "changed": boolean() => "On a PUT: whether a new version was stored.",
     };

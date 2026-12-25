@@ -37,6 +37,7 @@ pub mod git;
 pub mod handles;
 pub mod jobs;
 mod lookup;
+pub mod metric;
 pub mod overview;
 pub mod prepared;
 pub mod progress;

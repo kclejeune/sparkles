@@ -2267,3 +2267,20 @@ OpenAI input and model-specific read prices, and logs cache usage by role at
 debug level. The paid proxy supports optional Anthropic cache diagnostics.
 Offline fixtures cover these changes. Paired QALD-9-plus and db25 accuracy,
 provider hit rates and unseen-question effects remain unmeasured.
+
+### Governed metrics, item 1328
+
+Ask answers a question that names an approved metric of
+[C16](../C16-stored-queries.md#item-1328-governed-metrics) before any grounding or model
+step. `match_question` compares the normalized question with the name, the aliases and the
+example questions of the metrics that the caller can run as MCP tools. It accepts a fixed
+list of openings and a trailing `by` with declared dimensions. A question that fits two
+metrics fits none and goes to the model. No similarity score takes part, so the same
+question on the same commit always reaches the same definition.
+
+The metric runs as its tool does, and its compiled query then runs on the same commit for
+the rows of the answer. `result.metric` carries the version, digest, commit and rules. A
+metric that refuses its facts fails the ask, because a drafted query would return a number
+that the definition does not allow. Metrics with parameters are not matched. Offline tests
+in `crates/sparkles-assist/src/ask/tests.rs` cover the match, a refusal and an unapproved
+metric.

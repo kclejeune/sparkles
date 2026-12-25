@@ -26,11 +26,14 @@ use spargebra::{Query, SparqlParser};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub mod metric;
+
 /// The file of a database directory that holds its stored queries.
 pub const FILE: &str = "queries.json";
 
 /// Version of the file's JSON shape. Format 2 adds `kind`, list parameters, `owner`
-/// and `visibility`. Format 3 adds `preconditions` and `review` of stored updates.
+/// and `visibility`. Format 3 adds `preconditions` and `review` of stored updates, and
+/// `metric`.
 pub const FORMAT: u32 = 3;
 
 /// Versions kept per query; older ones are dropped.
@@ -430,6 +433,9 @@ pub struct Definition {
     /// branch and is refused on `main`, where only a preview runs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub review: bool,
+    /// The metric that the query's rows are the facts of (see [`metric`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<metric::Metric>,
 }
 
 /// The kind of a stored definition's SPARQL text after checking.
@@ -656,6 +662,9 @@ impl Definition {
         for (i, c) in self.preconditions.iter().enumerate() {
             c.check(&self.parameters)
                 .map_err(|e| invalid(format!("preconditions[{i}]: {e}")))?;
+        }
+        if let Some(m) = &self.metric {
+            m.check(self).map_err(|e| invalid(format!("metric: {e}")))?;
         }
         let reserved_extra = match self.kind {
             DefKind::Update => RESERVED_UPDATE,
@@ -1634,6 +1643,21 @@ impl Catalog {
         Self::version_visible(s, v).then(|| s.clone())
     }
 
+    /// The version of the metric `name` that a run without a version uses, as `v`
+    /// resolves the name: the newest approved one. A metric without one is
+    /// `metric-not-approved` or `metric-deprecated`.
+    pub fn approved_metric(&self, name: &str, v: Viewer<'_>) -> Result<Stored> {
+        let doc = self.doc.read();
+        let missing = || Error::NotFound(format!("no stored query '{name}'"));
+        let slot = Self::resolve(&doc, name, v).ok_or_else(missing)?;
+        let e = Self::entry(&doc, name, &slot).ok_or_else(missing)?;
+        let s = metric::approved(name, &e.versions)?;
+        if !Self::version_visible(s, v) {
+            return Err(missing());
+        }
+        Ok(s.clone())
+    }
+
     /// The kept versions of query `name` as `v` resolves it that `v` may see, newest
     /// first.
     pub fn versions_visible(&self, name: &str, v: Viewer<'_>) -> Option<Vec<Version>> {
@@ -1813,6 +1837,11 @@ impl Catalog {
                 created: false,
             });
         }
+        let history = from
+            .as_ref()
+            .and_then(|s| Self::entry(&doc, name, s))
+            .map_or(&[][..], |e| e.versions.as_slice());
+        metric::check_review(name, history, &def, &change)?;
         let version = Version {
             version: have + 1,
             parent: (have > 0).then_some(have),

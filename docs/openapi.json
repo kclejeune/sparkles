@@ -2468,7 +2468,7 @@
           },
           "result": {
             "additionalProperties": true,
-            "description": "The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form.",
+            "description": "The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form. An answer from a governed metric has `metric`, a `MetricResult` without its rows.",
             "type": "object"
           },
           "summary": {
@@ -22045,6 +22045,251 @@
         ],
         "type": "object"
       },
+      "Metric": {
+        "description": "The metric that the rows of a stored SELECT query are the facts of. A run answers one `MetricResult`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#governed-metrics"
+        },
+        "properties": {
+          "aggregate": {
+            "description": "How the measures of the facts combine.",
+            "enum": [
+              "sum",
+              "count",
+              "avg",
+              "min",
+              "max"
+            ],
+            "type": "string"
+          },
+          "aliases": {
+            "description": "Other names of the metric, which Ask matches.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "dimensions": {
+            "description": "The variables a run may group by.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "fanOut": {
+            "description": "What a run does with a fact that falls into several groups: `refuse` the run (the default), or `allocate` the fact evenly over its groups, for a `sum` or a `count`.",
+            "enum": [
+              "refuse",
+              "allocate"
+            ],
+            "type": "string"
+          },
+          "grain": {
+            "description": "The variables that identify one fact.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
+          "measure": {
+            "description": "The variable of the number of a fact. A `count` has none.",
+            "type": "string"
+          },
+          "review": {
+            "description": "Who may approve a version. With `independent`, an approval repeats the draft before it and has another author.",
+            "enum": [
+              "none",
+              "independent"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "Where the version is in its life, `draft` by default. A run that names no version uses the newest approved one.",
+            "enum": [
+              "draft",
+              "approved",
+              "deprecated"
+            ],
+            "type": "string"
+          },
+          "unit": {
+            "description": "The unit of the value, such as `EUR`.",
+            "type": "string"
+          },
+          "view": {
+            "description": "An incremental `table` view of the same query, which a run on the head may read in place of evaluating the query.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "aggregate",
+          "grain"
+        ],
+        "type": "object"
+      },
+      "MetricResult": {
+        "description": "The values of a governed metric, with the version of its definition and the commit they were computed on.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#governed-metrics"
+        },
+        "properties": {
+          "aggregate": {
+            "enum": [
+              "sum",
+              "count",
+              "avg",
+              "min",
+              "max"
+            ],
+            "type": "string"
+          },
+          "by": {
+            "description": "The dimensions of the run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commit": {
+            "description": "The dataset commit the values were computed on.",
+            "type": "integer"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "digest": {
+            "description": "The digest of that version.",
+            "type": "string"
+          },
+          "fanOut": {
+            "enum": [
+              "refuse",
+              "allocate"
+            ],
+            "type": "string"
+          },
+          "grain": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "measure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metric": {
+            "description": "The name of the metric.",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": true,
+            "description": "The bound parameters in SPARQL syntax.",
+            "type": "object"
+          },
+          "restricted": {
+            "description": "Whether the caller reads only some graphs of the dataset, so that the values cover those graphs alone.",
+            "type": "boolean"
+          },
+          "rows": {
+            "description": "The values in the order of the dimensions, at most 10,000.",
+            "items": {
+              "properties": {
+                "datatype": {
+                  "description": "The datatype IRI of the value.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dimensions": {
+                  "additionalProperties": true,
+                  "description": "The value of each dimension as in SPARQL JSON results, or null.",
+                  "type": "object"
+                },
+                "facts": {
+                  "description": "The number of facts in the row.",
+                  "type": "integer"
+                },
+                "value": {
+                  "description": "The lexical form of the value, or null when no facts have one.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "dimensions",
+                "value",
+                "datatype",
+                "facts"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "source": {
+            "description": "Whether the run evaluated the query or read the view.",
+            "enum": [
+              "facts",
+              "view"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "The status of that version.",
+            "enum": [
+              "draft",
+              "approved",
+              "deprecated"
+            ],
+            "type": "string"
+          },
+          "truncated": {
+            "description": "Whether the metric has more rows than the run returned.",
+            "type": "boolean"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "The version of the definition that ran.",
+            "type": "integer"
+          },
+          "view": {
+            "description": "The view the run read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "metric",
+          "version",
+          "digest",
+          "status",
+          "commit",
+          "aggregate",
+          "unit",
+          "measure",
+          "grain",
+          "fanOut",
+          "by",
+          "rows",
+          "truncated",
+          "source",
+          "restricted"
+        ],
+        "type": "object"
+      },
       "MetricsSnapshot": {
         "description": "The counters of `/$/metrics` as JSON (`?format=json`).",
         "externalDocs": {
@@ -35687,6 +35932,9 @@
             "description": "Whether the MCP server offers it as a tool.",
             "type": "boolean"
           },
+          "metric": {
+            "$ref": "#/components/schemas/Metric"
+          },
           "name": {
             "type": "string"
           },
@@ -35815,6 +36063,9 @@
           "mcp": {
             "description": "Whether the MCP server offers it as a tool.",
             "type": "boolean"
+          },
+          "metric": {
+            "$ref": "#/components/schemas/Metric"
           },
           "name": {
             "type": "string"
@@ -35948,6 +36199,9 @@
                 "mcp": {
                   "description": "Whether the MCP server offers it as a tool.",
                   "type": "boolean"
+                },
+                "metric": {
+                  "$ref": "#/components/schemas/Metric"
                 },
                 "name": {
                   "type": "string"
@@ -86086,7 +86340,7 @@
     },
     "/{ds}/queries/{name}": {
       "get": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -86131,6 +86385,17 @@
             }
           },
           {
+            "description": "A metric: the dimensions to group by, repeated or separated by commas.",
+            "in": "query",
+            "name": "by",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
             "description": "Run only the saved read with this digest. A mismatch or an update returns 412.",
             "in": "header",
             "name": "Sparkles-Query-Digest",
@@ -86164,6 +86429,11 @@
         "responses": {
           "200": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetricResult"
+                }
+              },
               "application/ld+json": {
                 "schema": {
                   "type": "string"
@@ -86243,7 +86513,7 @@
                 }
               }
             },
-            "description": "The results.",
+            "description": "The results, or the values of a metric.",
             "headers": {
               "Sparkles-Query-Version": {
                 "description": "The version run.",
@@ -86277,6 +86547,9 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
           },
@@ -86297,7 +86570,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -86339,6 +86612,17 @@
             "name": "version",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "A metric: the dimensions to group by, repeated or separated by commas.",
+            "in": "query",
+            "name": "by",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           {
@@ -86585,6 +86869,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/DryRunReport"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MetricResult"
                     }
                   ]
                 }
@@ -86680,7 +86967,7 @@
                 }
               }
             },
-            "description": "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.",
+            "description": "A stored query's results, the values of a metric, or a stored update's statistics with a receipt or a dry run's report when asked.",
             "headers": {
               "Sparkles-Branch": {
                 "description": "The branch, when it is not `main`.",

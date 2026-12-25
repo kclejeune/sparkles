@@ -244,7 +244,7 @@ sparkles queries --loc DB get NAME [--version N]
 sparkles queries --loc DB put NAME --query FILE [--param NAME:TYPE[=DEFAULT]]…
                  [--description TEXT] [--results FORMAT] [--no-mcp] [--message TEXT]
 sparkles queries --loc DB delete NAME
-sparkles queries --loc DB run NAME [--set NAME=VALUE]… [--results FORMAT]
+sparkles queries --loc DB run NAME [--set NAME=VALUE]… [--by DIMENSION]… [--results FORMAT]
 ```
 
 `put` can also read the whole definition as JSON with `--json FILE`. `run` prints the
@@ -516,6 +516,38 @@ parameters ([C11](C11-mcp-server.md#outcome)).
 
 Calling external systems and running imperative scripts stay outside the database. The
 web console does not show or edit the new fields, which is item 1796.
+
+### Item 1328: governed metrics
+
+**Delivered on 2026-12-25.**
+
+- **Definition.** `Definition` gains `metric` with `aggregate`, `measure`, `unit`, `grain`,
+  `fanOut`, `dimensions`, `aliases`, `review`, `status` and `view`. The stored text is a
+  SELECT of facts, and `Metric::check` requires it to project every variable that the
+  metric names. The field belongs to format 3 of `queries.json`, which no release had
+  written before.
+- **Compilation.** `Metric::check_query` and `Metric::value_query` wrap the stored text in
+  SPARQL. A caller chooses among declared dimensions and never contributes query text. Both
+  queries run on one snapshot and share the deadline and the budgets of the run.
+- **Grain.** The check query groups the distinct facts by the grain and looks for one that
+  has several rows, an unbound grain or a measure that is not a number. `fanOut: allocate`
+  divides a fact by the number of its groups and still refuses several measures.
+- **Approval.** `Catalog::approved_metric` resolves a run without a version to the newest
+  approved one. `check_review` requires an approved version under `independent` review to
+  repeat the preceding draft with another author, and reads the rule from every kept
+  version.
+- **Provenance.** Each answer carries the version, digest, status and commit, and says
+  whether the caller's grants restricted the facts.
+- **View backing.** A run reads an F13 `table` view of the same text through
+  `urn:x-sparkles:view#read` when the caller and the run have the view's reading of the
+  data. The answer names the source, and every other run evaluates the query.
+- **Surfaces.** `sparkles::metric::evaluate` serves HTTP, MCP, the CLI and Ask. The routing
+  of questions is in the [C18 outcome](C18-natural-language-questions-and-ingest/OUTCOME.md#governed-metrics-item-1328).
+
+A metric combines the facts of one query. Ratios of two metrics, unit conversion and time
+grains that the query does not project are outside this item. Metric runs in the language
+bindings are item 1797, and the web console is item 1796. No timing was measured. Queries
+without a metric take one added branch on the definition.
 
 ### Scope changes
 

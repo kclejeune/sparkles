@@ -6,6 +6,7 @@ use serde_json::Value;
 use sparkles::sparql::QueryKind;
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::store::StoreOptions;
+use sparkles::stored::metric::BY;
 use sparkles::stored::{Catalog, Change, Definition, ParamType, Parameter};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -92,6 +93,9 @@ pub enum QueriesCmd {
         /// A parameter value: NAME=VALUE (repeatable)
         #[arg(long = "set", value_name = "NAME=VALUE")]
         set: Vec<String>,
+        /// A dimension to group a metric by (repeatable, or separated by commas)
+        #[arg(long, value_name = "DIMENSION", value_delimiter = ',')]
+        by: Vec<String>,
         /// Run an older version
         #[arg(long)]
         version: Option<u64>,
@@ -324,6 +328,7 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                         visibility: Default::default(),
                         preconditions: Vec::new(),
                         review: false,
+                        metric: None,
                     }
                 }
             };
@@ -373,6 +378,7 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
         QueriesCmd::Run {
             name,
             set,
+            by,
             version,
             results: fmt,
             timeout,
@@ -403,6 +409,9 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                 .transpose()
                 .context("invalid timeout")?;
             let Some(loc) = loc else {
+                if !by.is_empty() {
+                    given.insert(BY.into(), serde_json::json!(by));
+                }
                 return remote(
                     "run",
                     Some(&name),
@@ -420,12 +429,25 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                 .queries()
                 .get(&name, version)
                 .with_context(|| format!("no stored query '{name}'"))?;
+            if s.definition.metric.is_none() && !by.is_empty() {
+                bail!("--by groups a metric, and '{name}' has none");
+            }
             // the run fills in the dataset's query defaults (RDFS on read, the inferred
             // overlay and DESCRIBE), as on the server
             let qopts = sparkles::sparql::QueryOptions {
                 timeout: duration,
                 ..Default::default()
             };
+            if s.definition.metric.is_some() {
+                if let Some(f) = fmt.as_deref().filter(|f| *f != "json") {
+                    bail!("a metric answers json, not {f}");
+                }
+                let answer = ds.queries().metric(&name, version, &by, &given, &qopts)?;
+                serde_json::to_writer_pretty(&mut out, &answer.json)?;
+                writeln!(out)?;
+                out.flush()?;
+                return Ok(());
+            }
             if s.definition.kind == sparkles::stored::DefKind::Update {
                 let stats =
                     ds.queries()

@@ -355,3 +355,44 @@ fn stored_queries_over_http() {
     remote(&["delete", "number"]);
     assert!(!remote(&["list"]).contains("number"));
 }
+
+#[test]
+fn metrics_from_the_command_line() {
+    let dir = setup();
+    let d = dir.path();
+    let def = |status: &str| {
+        serde_json::json!({
+            "query": "PREFIX ex: <http://ex.org/> SELECT ?who ?age WHERE { ?who ex:age ?age }",
+            "metric": {
+                "aggregate": "sum", "measure": "age", "unit": "years", "grain": ["who"],
+                "dimensions": ["who"], "status": status
+            }
+        })
+        .to_string()
+    };
+    let put = |status: &str| {
+        std::fs::write(d.join("age.json"), def(status)).unwrap();
+        expect(
+            d,
+            &["queries", "put", "--loc", "db", "age", "--json", "age.json"],
+            0,
+        );
+    };
+    let run = |args: &[&str], code: i32| {
+        let mut a = vec!["queries", "run", "--loc", "db", "age"];
+        a.extend_from_slice(args);
+        expect(d, &a, code)
+    };
+    put("draft");
+    run(&[], 1);
+    put("approved");
+    let j: serde_json::Value = serde_json::from_str(&out(&run(&["--by", "who"], 0))).unwrap();
+    assert_eq!(j["version"], 2);
+    assert_eq!(j["rows"][0]["value"], "41");
+    assert_eq!(
+        j["rows"][0]["dimensions"]["who"]["value"],
+        "http://ex.org/al"
+    );
+    run(&["--by", "age"], 1);
+    run(&["--results", "csv"], 1);
+}

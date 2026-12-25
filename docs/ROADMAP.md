@@ -121,8 +121,8 @@ combining newly scoped operational work with items promoted from later tiers.
   with opt-in proactive rate-limit pacing from the `RateLimit` header (47). Close
   the remaining JSON-LD 1.1 processing and framing gaps (1782).
 - **Product, AI, ontology and web workbench:** measure the overhead of live query
-  profiling and ship verified rewrites (27), governed metrics (1328), compiled
-  agent memory briefs (1332) and locality modules for grounding (1731).
+  profiling and ship verified rewrites (27), compiled agent memory briefs (1332)
+  and locality modules for grounding (1731).
 - **Security, authentication and tiered operations:** finish the
   client-certificate work with a PKCS#11 fixture in CI and acceptance on CAC, PIV
   and YubiKey hardware (63). Finish the encryption phases beyond repository key

@@ -5216,13 +5216,13 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Run a stored query
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         get: operations["runStoredQuery"];
         put?: never;
         /**
          * Run a stored query or update (POST)
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         post: operations["runStoredQueryPost"];
         delete?: never;
@@ -5800,7 +5800,7 @@ export interface components {
             resolution?: {
                 [key: string]: unknown;
             };
-            /** @description The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form. */
+            /** @description The checked query with `explanation`, `assumptions`, `terms`, `graph`, `commit`, `attempt`, `verdict` and `results` in the `application/x-sparkles+json` form. An answer from a governed metric has `metric`, a `MetricResult` without its rows. */
             result?: {
                 [key: string]: unknown;
             };
@@ -11562,6 +11562,95 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** @description The metric that the rows of a stored SELECT query are the facts of. A run answers one `MetricResult`. */
+        Metric: {
+            /**
+             * @description How the measures of the facts combine.
+             * @enum {string}
+             */
+            aggregate: "sum" | "count" | "avg" | "min" | "max";
+            /** @description Other names of the metric, which Ask matches. */
+            aliases?: string[];
+            /** @description The variables a run may group by. */
+            dimensions?: string[];
+            /**
+             * @description What a run does with a fact that falls into several groups: `refuse` the run (the default), or `allocate` the fact evenly over its groups, for a `sum` or a `count`.
+             * @enum {string}
+             */
+            fanOut?: "refuse" | "allocate";
+            /** @description The variables that identify one fact. */
+            grain: string[];
+            /** @description The variable of the number of a fact. A `count` has none. */
+            measure?: string;
+            /**
+             * @description Who may approve a version. With `independent`, an approval repeats the draft before it and has another author.
+             * @enum {string}
+             */
+            review?: "none" | "independent";
+            /**
+             * @description Where the version is in its life, `draft` by default. A run that names no version uses the newest approved one.
+             * @enum {string}
+             */
+            status?: "draft" | "approved" | "deprecated";
+            /** @description The unit of the value, such as `EUR`. */
+            unit?: string;
+            /** @description An incremental `table` view of the same query, which a run on the head may read in place of evaluating the query. */
+            view?: string;
+        };
+        /** @description The values of a governed metric, with the version of its definition and the commit they were computed on. */
+        MetricResult: {
+            /** @enum {string} */
+            aggregate: "sum" | "count" | "avg" | "min" | "max";
+            /** @description The dimensions of the run. */
+            by: string[];
+            /** @description The dataset commit the values were computed on. */
+            commit: number;
+            dataset: string;
+            /** @description The digest of that version. */
+            digest: string;
+            /** @enum {string} */
+            fanOut: "refuse" | "allocate";
+            grain: string[];
+            measure: string | null;
+            /** @description The name of the metric. */
+            metric: string;
+            /** @description The bound parameters in SPARQL syntax. */
+            parameters?: {
+                [key: string]: unknown;
+            };
+            /** @description Whether the caller reads only some graphs of the dataset, so that the values cover those graphs alone. */
+            restricted: boolean;
+            /** @description The values in the order of the dimensions, at most 10,000. */
+            rows: {
+                /** @description The datatype IRI of the value. */
+                datatype: string | null;
+                /** @description The value of each dimension as in SPARQL JSON results, or null. */
+                dimensions: {
+                    [key: string]: unknown;
+                };
+                /** @description The number of facts in the row. */
+                facts: number;
+                /** @description The lexical form of the value, or null when no facts have one. */
+                value: string | null;
+            }[];
+            /**
+             * @description Whether the run evaluated the query or read the view.
+             * @enum {string}
+             */
+            source: "facts" | "view";
+            /**
+             * @description The status of that version.
+             * @enum {string}
+             */
+            status: "draft" | "approved" | "deprecated";
+            /** @description Whether the metric has more rows than the run returned. */
+            truncated: boolean;
+            unit: string | null;
+            /** @description The version of the definition that ran. */
+            version: number;
+            /** @description The view the run read. */
+            view?: string;
+        };
         /** @description The counters of `/$/metrics` as JSON (`?format=json`). */
         MetricsSnapshot: {
             /** @description Requests in progress, by operation. */
@@ -15785,6 +15874,7 @@ export interface components {
             kind?: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
+            metric?: components["schemas"]["Metric"];
             name?: string;
             /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
             owner?: string;
@@ -15835,6 +15925,7 @@ export interface components {
             kind?: "query" | "update" | "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
+            metric?: components["schemas"]["Metric"];
             name?: string;
             /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
             owner?: string;
@@ -15887,6 +15978,7 @@ export interface components {
                 kind: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
                 /** @description Whether the MCP server offers it as a tool. */
                 mcp?: boolean;
+                metric?: components["schemas"]["Metric"];
                 name: string;
                 /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
                 owner?: string;
@@ -36873,6 +36965,8 @@ export interface operations {
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description A metric: the dimensions to group by, repeated or separated by commas. */
+                by?: string[];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
                 /** @description A write adds its commit receipt to the body. A SPARQL query or a Graph Store read adds a `ReadReceiptV1`, which names the commit, the evidence, the reasoning in effect and whether the answer is whole. The Sparkles JSON format carries it as `meta.readReceipt`, and every other format as the `Sparkles-Read-Receipt` header. */
@@ -36896,7 +36990,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The results. */
+            /** @description The results, or the values of a metric. */
             200: {
                 headers: {
                     /** @description The version run. */
@@ -36906,6 +37000,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
+                    "application/json": components["schemas"]["MetricResult"];
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -36929,6 +37024,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
@@ -36956,6 +37052,8 @@ export interface operations {
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description A metric: the dimensions to group by, repeated or separated by commas. */
+                by?: string[];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
@@ -37047,7 +37145,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked. */
+            /** @description A stored query's results, the values of a metric, or a stored update's statistics with a receipt or a dry run's report when asked. */
             200: {
                 headers: {
                     /** @description The branch, when it is not `main`. */
@@ -37065,7 +37163,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
+                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["MetricResult"];
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;

@@ -22,6 +22,7 @@ Sparkles serves MCP over stdio, Streamable HTTP via `serve --mcp` at `/$/mcp` (r
 - **Grounding and auth:** grounding checks (query verification, entity linking, recall, and similar-query lookup) run bounded with `SERVICE` disabled. HTTP runs as the authenticated caller; OAuth 2.1 publishes RFC 9728 metadata and enforces sign-in with `--mcp-require-auth` ([OAuth guide](../USAGE.md#connecting-with-oauth)).
 - **Guarded writes:** writes require opt-in flags and grants, reject `LOAD`, enforce validation guards, and support dry-run, `ifHead`, and RDF Patch. Setting `sparqlUpdates` to review mode redirects `main` updates, including stored updates, to a per-agent proposal branch.
 - **Typed actions:** a stored update is a tool of its own, and its definition can require ASK or SHACL [preconditions](../API.md#guarded-stored-updates) and review on a branch. `ifHead`, `ifVersion` and `ifDigest` pin what the agent reviewed.
+- **Governed metrics:** an approved [metric](../API.md#governed-metrics) is a tool whose result carries the metric version and the commit. Ask answers a question that names one, such as "net revenue by country", with that metric and without a model call.
 - **Scratch branches and resources:** branch tools create, preview-merge, delete, and hand off branches to up to 16 reviewers, expiring idle branches via TTL unless kept. The server also exposes schemas, prefixes, stored queries, inboxes, change URIs, and 8 workflow prompts.
 
 ## Questions in plain language
