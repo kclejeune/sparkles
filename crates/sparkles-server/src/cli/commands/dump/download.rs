@@ -20,7 +20,7 @@ impl<'a> Transfer<'a> {
         remote: &'a Remote,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
+            .tls_backend_preconfigured(sparkles_runtime::client_tls()?)
             .connect_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

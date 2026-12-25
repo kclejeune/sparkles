@@ -254,6 +254,7 @@ pub struct ClientBuilder {
     user_agent: Option<String>,
     headers: Vec<(String, String)>,
     http: Option<HttpConfig>,
+    tls: Option<sparkles_tls::ClientTls>,
 }
 
 enum HttpConfig {
@@ -304,7 +305,9 @@ impl ClientBuilder {
     }
 
     /// The token `sparkles auth login` saved for the base URL, or `SPARKLES_TOKEN` when it
-    /// is set. Without either, requests go without credentials.
+    /// is set. Without either, requests go without credentials. The TLS profile and the
+    /// client certificate come from the `SPARKLES_TLS_*` variables unless [`Self::tls`]
+    /// gives them.
     pub fn saved_credentials(mut self) -> Self {
         self.saved = true;
         self
@@ -349,6 +352,14 @@ impl ClientBuilder {
     /// A header sent with every request.
     pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// The TLS profile and the client certificate (default: TLS 1.3 with a post-quantum
+    /// hybrid key exchange, and no certificate). A client given with
+    /// [`Self::http_client`] or [`Self::http_client_builder`] has its own.
+    pub fn tls(mut self, tls: sparkles_tls::ClientTls) -> Self {
+        self.tls = Some(tls);
         self
     }
 
@@ -411,10 +422,15 @@ impl ClientBuilder {
                             .map_err(|e| Error::config(format!("header {k}: {e}")))?,
                     );
                 }
+                let tls = match self.tls {
+                    Some(tls) => Ok(tls.config()),
+                    None if self.saved => sparkles_tls::client::ambient_config(),
+                    None => sparkles_tls::ClientOptions::default()
+                        .load()
+                        .map(|tls| tls.config()),
+                };
                 let builder = reqwest::Client::builder()
-                    .tls_certs_merge(
-                        sparkles_tls::fallback_roots().map_err(|e| Error::config(e.to_string()))?,
-                    )
+                    .tls_backend_preconfigured(tls.map_err(|e| Error::config(e.to_string()))?)
                     .connect_timeout(self.connect_timeout.unwrap_or(Duration::from_secs(30)))
                     .user_agent(self.user_agent.unwrap_or_else(|| {
                         concat!("sparkles-client/", env!("CARGO_PKG_VERSION")).into()

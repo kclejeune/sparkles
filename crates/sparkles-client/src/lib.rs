@@ -106,7 +106,7 @@ mod cursor;
 pub use cursor::{BoundedCursor, CursorError, CursorLimits, CursorStep, Detached};
 pub mod credentials;
 #[doc(hidden)]
-pub use sparkles_tls::fallback_roots;
+pub use sparkles_tls::{self as tls, ClientTls, fallback_roots};
 mod dataset;
 mod endpoint;
 mod error;

@@ -5,6 +5,7 @@ pub(crate) mod common;
 mod discovery;
 mod report;
 pub(crate) mod target;
+mod tls;
 
 #[cfg(feature = "auth")]
 use crate::auth;
@@ -58,6 +59,16 @@ const STORE_FLAGS: &[&str] = &[
 
 /// The help heading of [`STORE_FLAGS`] on the commands that read them.
 const STORE_HEADING: &str = "Store and engine options";
+
+/// The help heading of the client TLS flags on the commands that connect to a server.
+const TLS_HEADING: &str = "TLS options";
+
+/// Commands that connect to a server although they have no `--server` at their level.
+const CONNECTING_COMMANDS: &[&str] = &["auth", "memory", "mcp", "rsparql", "rupdate"];
+
+fn is_tls_flag(id: &str) -> bool {
+    id == tls::PROFILE_FLAG || tls::IDENTITY_FLAGS.contains(&id)
+}
 
 /// Command paths that open no database of their own and so ignore [`STORE_FLAGS`] and
 /// `--branch`, with every command below them. `log` takes `--branch`. The file tools
@@ -119,7 +130,8 @@ fn scoped(mut cmd: clap::Command) -> clap::Command {
     // tables that building made valid.
     cmd.build();
     cmd.mut_args(|a| {
-        if STORE_FLAGS.contains(&a.get_id().as_str()) {
+        let id = a.get_id().as_str();
+        if STORE_FLAGS.contains(&id) || is_tls_flag(id) {
             a.hide(true)
         } else {
             a
@@ -160,11 +172,24 @@ fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
     } else {
         cmd
     };
+    let serves = path[0] == "serve";
+    let connects = CONNECTING_COMMANDS.contains(&names[0])
+        || cmd
+            .get_arguments()
+            .any(|a| a.get_id() == "server" || a.get_id() == "service");
     cmd.mut_args(|a| {
         if !a.is_global_set() {
             return a;
         }
         let id = a.get_id().as_str();
+        if is_tls_flag(id) {
+            let read = connects || serves && id == tls::PROFILE_FLAG;
+            return if read {
+                a.help_heading(TLS_HEADING)
+            } else {
+                a.hide(true)
+            };
+        }
         if ignores && (STORE_FLAGS.contains(&id) || (branch && id == "branch")) {
             a.hide(true)
         } else if STORE_FLAGS.contains(&id) {
@@ -213,9 +238,11 @@ pub(crate) struct Cli {
     /// Refuse commands that would prompt, open an editor or start interactive login.
     /// See `config commands` for the installed commands and their requirements.
     #[arg(long, global = true)]
-    non_interactive: bool,
+    pub(crate) non_interactive: bool,
     #[command(flatten)]
     pub(crate) store: StoreArgs,
+    #[command(flatten)]
+    pub(crate) tls: tls::TlsArgs,
     /// Log format on stderr: text, or json (one object per line)
     #[arg(long, global = true, value_enum, default_value_t = common::LogFormat::Text)]
     pub(crate) log_format: common::LogFormat,

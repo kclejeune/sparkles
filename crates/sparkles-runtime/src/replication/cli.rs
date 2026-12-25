@@ -152,7 +152,7 @@ fn http_call(
         .build()?;
     rt.block_on(async {
         let client = reqwest::Client::builder()
-            .tls_certs_merge(sparkles::outbound::fallback_roots()?)
+            .tls_backend_preconfigured(crate::client_tls()?)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut req = client.request(method, url);

@@ -98,35 +98,22 @@ pub fn build_client(
         builder = builder.no_proxy().dns_resolver(policy.dns_resolver());
     }
 
-    let roots = sparkles::outbound::fallback_roots()?;
-    if let Some(ca_path) = &spec.ca_file {
-        let pem = std::fs::read(ca_path)
-            .with_context(|| format!("reading replication CA {}", ca_path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
-            .with_context(|| format!("parsing replication CA {}", ca_path.display()))?;
-        builder = builder.add_root_certificate(cert);
-    } else {
-        builder = builder.tls_certs_merge(roots);
-    }
-
-    if let (Some(cert_path), Some(key_path)) = (&spec.client_cert_file, &spec.client_key_file) {
-        let mut combined = std::fs::read(cert_path)
-            .with_context(|| format!("reading client cert {}", cert_path.display()))?;
-        if !combined.ends_with(b"\n") {
-            combined.push(b'\n');
-        }
-        let key_bytes = std::fs::read(key_path)
-            .with_context(|| format!("reading client key {}", key_path.display()))?;
-        combined.extend_from_slice(&key_bytes);
-        let ident = reqwest::Identity::from_pem(&combined).with_context(|| {
-            format!(
-                "building mTLS client identity from {} and {}",
-                cert_path.display(),
-                key_path.display()
-            )
-        })?;
-        builder = builder.identity(ident);
-    }
+    let (identity, identity_key) = match (&spec.client_cert_file, &spec.client_key_file) {
+        (Some(cert), Some(key)) => (Some(cert.clone()), Some(key.clone())),
+        _ => (None, None),
+    };
+    let tls = sparkles_tls::ClientOptions {
+        profile: sparkles_tls::client::ambient_profile()?,
+        ca: spec.ca_file.clone(),
+        identity,
+        identity_key,
+        ..Default::default()
+    };
+    builder = builder.tls_backend_preconfigured(
+        tls.load()
+            .context("TLS of the replication client")?
+            .config(),
+    );
 
     builder.build().context("building replication HTTP client")
 }

@@ -147,6 +147,7 @@ unsafe fn run() -> Result<ExitCode> {
     let serve_matches = matches.subcommand_matches("serve").cloned();
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| err.format(&mut command).exit());
+    cli.tls.install(cli.non_interactive);
     if let Some(m) = serve_matches {
         // SAFETY: only the command line has been parsed since `run` was entered, and the
         // caller guarantees that no other thread existed then. Telemetry, the query pool
