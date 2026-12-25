@@ -427,6 +427,53 @@ async fn backchannel_logout_ends_sessions() {
     assert_eq!(session_kind(&s, &c2).await, "anonymous");
 }
 
+#[tokio::test]
+async fn frontchannel_logout_ends_the_session_in_a_frame() {
+    let (s, m) = oidc_server_with("").await;
+    for sid in ["sid-1", "sid-2"] {
+        m.behavior.lock().claims.insert("sid".into(), sid.into());
+        full_login(&s).await;
+    }
+    let (_, cookie) = full_login(&s).await;
+    let iss = m.issuer.clone();
+    let logout = |query: String| {
+        let app = s.app.clone();
+        async move {
+            let uri = format!("/$/auth/oidc/frontchannel-logout{query}");
+            call(&app, "GET", &uri, &[], "").await
+        }
+    };
+    for query in [
+        "",
+        "?sid=sid-2",
+        &format!("?iss={iss}"),
+        &format!("?iss={iss}&sid="),
+    ] {
+        let r = logout(query.to_string()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    // another provider or session ends nothing, and its answer does not say so
+    for query in [
+        "?iss=https://evil.example&sid=sid-2".to_string(),
+        format!("?iss={iss}&sid=unknown"),
+    ] {
+        let r = logout(query).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.is_empty());
+    }
+    assert_eq!(session_kind(&s, &cookie).await, "oidc");
+
+    let r = logout(format!("?iss={iss}&sid=sid-2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.body.is_empty());
+    assert_eq!(r.header("cache-control"), "no-store");
+    assert_eq!(
+        r.header("content-security-policy"),
+        format!("default-src 'none'; frame-ancestors {iss}")
+    );
+    assert_eq!(session_kind(&s, &cookie).await, "anonymous");
+}
+
 // ------------------------------------------------------------- Cloudflare Access ------
 
 fn cf_config(m: &Mock) -> String {

@@ -391,6 +391,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/auth/oidc/login", &["GET"]),
     ("/$/auth/oidc/callback", &["GET"]),
     ("/$/auth/oidc/backchannel-logout", &["POST"]),
+    ("/$/auth/oidc/frontchannel-logout", &["GET"]),
     ("/$/auth/tokens", &["GET", "POST", "DELETE"]),
     ("/$/auth/tokens/{id}", &["DELETE"]),
     ("/$/auth/device", &["POST"]),
@@ -532,6 +533,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/auth/oidc/login"
         | "/$/auth/oidc/callback"
         | "/$/auth/oidc/backchannel-logout"
+        | "/$/auth/oidc/frontchannel-logout"
         | "/$/auth/device"
         | "/$/auth/token" => Public,
         "/$/auth/logout" => Caller,

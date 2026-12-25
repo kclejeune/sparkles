@@ -1264,6 +1264,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("oidcLogin", Credentials),
         server_only!("oidcCallback", Credentials),
         server_only!("oidcBackchannelLogout", Credentials),
+        server_only!("oidcFrontchannelLogout", Credentials),
         server_only!("listTokens", Credentials),
         server_only!("createToken", Credentials),
         server_only!("revokeToken", Credentials),

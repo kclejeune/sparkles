@@ -45,6 +45,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(oidc_backchannel_logout),
         )
         .route(
+            "/$/auth/oidc/frontchannel-logout",
+            get(oidc_frontchannel_logout),
+        )
+        .route(
             "/$/auth/tokens",
             get(list_tokens).post(mint_token).delete(revoke_by_owner),
         )
@@ -767,6 +771,62 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout")
         }
     }
+}
+
+#[derive(Deserialize)]
+struct FrontchannelLogout {
+    iss: Option<String>,
+    sid: Option<String>,
+}
+
+/// `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` (OpenID Connect Front-Channel
+/// Logout 1.0): a page of the provider embeds this in a frame, which ends the session
+/// with that `sid`. The browser sends no cookie to a cross-site frame, so the `sid`,
+/// which only the provider and this server know, is what selects the session.
+async fn oidc_frontchannel_logout(
+    State(st): St,
+    axum::extract::Query(q): axum::extract::Query<FrontchannelLogout>,
+) -> Response {
+    let auth = match auth_of(&st) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let policy = auth.policy();
+    let Some(oidc) = &policy.oidc else {
+        return not_found();
+    };
+    let (Some(iss), Some(sid)) = (q.iss, q.sid.filter(|s| !s.is_empty())) else {
+        return oauth_error("invalid_request", "iss and sid are required");
+    };
+    // An unknown `sid` starts no revocation, which would make other requests
+    // authenticate again. Its answer is the same, so it tells nothing about sessions.
+    let known = iss == oidc.issuer && auth.sessions.has_sid(&sid);
+    if known {
+        match auth.sessions.end_oidc(Some(&sid), None) {
+            Ok(n) => tracing::info!(
+                target: "sparkles::audit",
+                event = "frontchannel_logout",
+                sessions = n,
+            ),
+            Err(e) => {
+                tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout");
+            }
+        }
+    }
+    let mut r = no_store(StatusCode::OK.into_response());
+    if !known {
+        r.extensions_mut().insert(AuthFailed);
+    }
+    // browsers follow `frame-ancestors` and then ignore `X-Frame-Options`
+    let origin = url::Url::parse(&oidc.issuer).map(|u| u.origin().ascii_serialization());
+    if let Ok(origin) = origin
+        && let Ok(v) =
+            HeaderValue::from_str(&format!("default-src 'none'; frame-ancestors {origin}"))
+    {
+        r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    r
 }
 
 // ------------------------------------------------------------------------- tokens ------

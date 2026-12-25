@@ -501,6 +501,14 @@ impl SessionStore {
         Ok(r)
     }
 
+    /// Whether a session has the provider session `sid`.
+    pub fn has_sid(&self, sid: &str) -> bool {
+        self.inner
+            .lock()
+            .values()
+            .any(|s| s.method == Method::Oidc && s.sid.as_deref() == Some(sid))
+    }
+
     /// End the OIDC sessions a back-channel logout names: the one with provider session
     /// `sid` (of subject `sub` when both are given), or every session of `sub`. Returns
     /// how many ended. An error means what it does for [`remove`](Self::remove).

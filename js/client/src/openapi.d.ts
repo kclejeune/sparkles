@@ -261,6 +261,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/auth/oidc/frontchannel-logout": {
+        parameters: EmptyParameters;
+        /**
+         * OIDC front-channel logout
+         * @description OpenID Connect Front-Channel Logout 1.0: a page of the provider embeds this address in a frame, which ends the session with that `sid`. An unknown `sid` gets the same answer.
+         */
+        get: operations["oidcFrontchannelLogout"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/auth/oidc/login": {
         parameters: EmptyParameters;
         /**
@@ -17895,6 +17910,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    oidcFrontchannelLogout: {
+        parameters: {
+            query?: {
+                /** @description The provider's issuer. */
+                iss?: string;
+                /** @description The provider's session id. */
+                sid?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description An empty page. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A missing parameter. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthError"];
+                };
             };
             default: components["responses"]["Error"];
         };

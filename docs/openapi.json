@@ -41059,6 +41059,74 @@
     },
     "/$/auth/oidc/login": {
       "get": {
+    "/$/auth/oidc/frontchannel-logout": {
+      "get": {
+        "description": "OpenID Connect Front-Channel Logout 1.0: a page of the provider embeds this address in a frame, which ends the session with that `sid`. An unknown `sid` gets the same answer.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#web-ui-sign-in-and-sessions"
+        },
+        "operationId": "oidcFrontchannelLogout",
+        "parameters": [
+          {
+            "description": "The provider's issuer.",
+            "in": "query",
+            "name": "iss",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The provider's session id.",
+            "in": "query",
+            "name": "sid",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "An empty page."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "A missing parameter."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "OIDC front-channel logout",
+        "tags": [
+          "Authentication"
+        ],
+        "x-sparkles-permission": "public"
+      }
+    },
         "description": "Redirects to the identity provider (authorization code flow with PKCE).",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#web-ui-sign-in-and-sessions"

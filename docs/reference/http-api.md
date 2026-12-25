@@ -141,7 +141,7 @@ details.
 |---|---|---|---|
 | `/$/auth/config`, `/$/whoami` | `GET` | `public` | Sign-in methods and caller permissions. |
 | `/$/auth/login`, `/$/auth/logout` | `POST` | `public` / `any caller` | Start or end a browser session. |
-| `/$/auth/oidc/login`, `/$/auth/oidc/callback`, `/$/auth/oidc/backchannel-logout` | `GET`, `POST` | `public` | OIDC authorization code flow and logout. |
+| `/$/auth/oidc/login`, `/$/auth/oidc/callback`, `/$/auth/oidc/backchannel-logout`, `/$/auth/oidc/frontchannel-logout` | `GET`, `POST` | `public` | OIDC authorization code flow and logout. |
 | `/$/auth/device`, `/$/auth/token`, `/$/auth/cli/authorize` | `POST` | `public` / `web session` | RFC 8628 device flow and CLI tokens. |
 | `/$/auth/tokens`, `/$/auth/tokens/{id}` | `GET`, `POST`, `DELETE` | `signed in` / `server-admin` | Create, list or revoke personal bearer tokens. |
 | `/$/mcp` | `GET`, `POST`, `DELETE` | `any caller` | Streamable HTTP MCP endpoint (JSON-RPC). |

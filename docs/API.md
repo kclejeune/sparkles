@@ -14167,6 +14167,15 @@ audience = "<the AUD tag of the Access application>"   # a string or a list
 ```
 
 The assertion must be signed with RS256 by a key of `{team_domain}/cdn-cgi/access/certs`,
+* `GET /$/auth/oidc/frontchannel-logout?iss=…&sid=…` is the target of OpenID Connect
+  Front-Channel Logout 1.0, for a provider without back-channel logout. The provider's
+  logout page embeds it in a frame. Register
+  `{public_url}/$/auth/oidc/frontchannel-logout` at the provider and turn on its option to
+  send the session, since a request without `iss` and `sid` gets `400`. The session the
+  provider opened under that `sid` ends. The answer is an empty `200` with
+  `Cache-Control: no-store`, whether or not such a session existed, and only the
+  provider's origin may embed it. Back-channel logout is more reliable, because
+  front-channel logout depends on the browser loading the frame.
 name `team_domain` as `iss` and one of `audience` in `aud`, and be unexpired. A user's
 assertion names the account by `email`, and the principal is `proxy:{email}`. The edge
 attaches the assertion to every request of the browser, so the CSRF rules of proxy
@@ -14314,7 +14323,8 @@ origins = ["https://yasgui.example.org"]     # default: none
 
 The OIDC redirect URI to register at the provider is
 `{public_url}/$/auth/oidc/callback`, and the back-channel logout URI is
-`{public_url}/$/auth/oidc/backchannel-logout`.
+`{public_url}/$/auth/oidc/backchannel-logout`. A provider that supports only front-channel
+logout takes `{public_url}/$/auth/oidc/frontchannel-logout`.
 
 **Forward-auth proxies.** The proxy must overwrite or strip client-supplied identity
 headers on every route, including routes it lets through without authentication. Trust
