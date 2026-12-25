@@ -361,9 +361,8 @@ impl FromNapiValue for PrivateBytes {
         }
         // SAFETY: the view's `len` bytes at `data` belong to an `ArrayBuffer` that no
         // other thread can reach, and JavaScript cannot run while this call copies them.
-        Ok(PrivateBytes(
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec(),
-        ))
+        let view = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+        Ok(PrivateBytes(view.to_vec()))
     }
 }
 struct Chunks {

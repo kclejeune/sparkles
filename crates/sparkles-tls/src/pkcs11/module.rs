@@ -150,9 +150,8 @@ impl Module {
             .map_err(|e| error(format!("loading the PKCS#11 module {shown}: {e}")))?;
         let library = Box::leak(Box::new(library));
         // SAFETY: the specification gives this symbol this type.
-        let get: libloading::Symbol<'_, GetFunctionList> =
-            unsafe { library.get(b"C_GetFunctionList\0") }
-                .map_err(|_| error(format!("{shown} is not a PKCS#11 module")))?;
+        let get = unsafe { library.get::<GetFunctionList>(b"C_GetFunctionList\0") }
+            .map_err(|_| error(format!("{shown} is not a PKCS#11 module")))?;
         let mut list: *const FunctionList = null();
         // SAFETY: `list` is valid for the write of one pointer.
         check(unsafe { get(&mut list) }, "C_GetFunctionList")?;
