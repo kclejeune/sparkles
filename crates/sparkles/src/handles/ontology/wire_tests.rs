@@ -581,3 +581,50 @@ fn document_rendering_obeys_the_combined_escaped_output_budget_and_deadline() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn the_metadata_of_a_read_is_measured_before_it_is_copied() {
+    use sparkles_reasoner::inputs::Import;
+    let long = "g".repeat(5000);
+    let inferences = super::super::Inferences {
+        profile: "owl-rl".into(),
+        graph: 0,
+        stale: Some(true),
+        commits_since: Some(3),
+        reason: Some(long.clone()),
+    };
+    let req = OntologyRequest {
+        inferences: true,
+        ..Default::default()
+    };
+    for n in [0, 1, 7, 300] {
+        let graphs: Vec<GraphRef> = (0..n)
+            .map(|i| GraphRef::Named(format!("http://ex.org/{long}{i}")))
+            .collect();
+        let imports: Vec<Import> = (0..n)
+            .map(|i| Import {
+                iri: format!("http://ex.org/{long}{i}"),
+                location: None,
+                graph: (i % 2 == 0).then(|| long.clone()),
+            })
+            .collect();
+        let warnings = vec![long.clone(); n];
+        for (graphs, imports, warnings) in [
+            (&graphs[..], &imports[..0], &warnings[..0]),
+            (&graphs[..0], &imports[..], &warnings[..0]),
+            (&graphs[..0], &imports[..0], &warnings[..]),
+            (&graphs[..], &imports[..], &warnings[..]),
+        ] {
+            let view = ReadView {
+                commit: 1,
+                graphs,
+                imports,
+                closure: &[],
+                warnings,
+                inferences: Some(&inferences),
+            };
+            let written = tree_bytes(&read_json("d", &view, &req));
+            assert!(read_bytes("d", &view, &req) >= written, "{n}: {written}");
+        }
+    }
+}

@@ -82,6 +82,25 @@ pub fn read_json(name: &str, o: &ReadView<'_>, req: &OntologyRequest) -> J {
     j
 }
 
+/// The most bytes that [`read_json`] holds at once, found without a copy. `json!` copies the
+/// list of the imports, and the other lists are collected before they are written.
+fn read_bytes(name: &str, o: &ReadView<'_>, req: &OntologyRequest) -> u64 {
+    // a value, its place in the list it is collected from and a short text
+    const VALUE: usize = size_of::<J>() + size_of::<&str>() + 64;
+    let graphs = o.graphs.iter().map(|g| VALUE + g.as_str().len());
+    let imports = o.imports.iter().map(|i| {
+        let text = i.iri.len() + i.graph.as_ref().map_or(0, String::len);
+        2 * (VALUE + MAP_NODE + text)
+    });
+    let warnings = o.warnings.iter().map(|w| VALUE + w.len());
+    let inferences = o.inferences.filter(|_| req.inferences).map_or(0, |i| {
+        o.graph_name(i.graph).len() + i.profile.len() + i.reason.as_ref().map_or(0, String::len)
+    });
+    let lists = graphs.chain(imports).chain(warnings).sum::<usize>();
+    // the object and the one of the inferences, with the members of a fixed size
+    (4 * MAP_NODE + 16 * VALUE + name.len() + lists + inferences) as u64
+}
+
 fn inference_json<'a>(info: Option<&super::Inferences>, graph: impl Fn(u32) -> &'a str) -> J {
     match info {
         None => json!({ "included": false }),
@@ -2800,8 +2819,12 @@ impl Body {
         super::check(opts)?;
         let overlap = o.request_bytes.saturating_add(held);
         let mut memory = crate::reasoning::memory::Memory::query_after(opts, overlap);
+        // the names, the imports and the warnings are admitted before they are copied
+        memory.grow(read_bytes(name, &o.view(), req))?;
         let json = opened_json(name, o, req);
-        memory.grow(tree_bytes(&json))?;
+        let held = tree_bytes(&json);
+        memory.cover(held)?;
+        memory.shrink_to(held);
         Ok(Body {
             json,
             work: std::sync::Arc::new(parking_lot::Mutex::new(memory)),

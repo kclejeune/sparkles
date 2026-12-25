@@ -243,14 +243,17 @@ pub(in super::super) fn individual_axioms(
     }
     names.sort_unstable();
     names.dedup();
-    for (i, iri) in names.iter().enumerate() {
+    let typed = |iri: &str| Axiom::class_assertion(Class::thing(), Individual::named(iri));
+    // what the assertion of an empty name takes, to which each name adds its length
+    let bare = 2 * sparkles_owl::classify::axiom_copy_bytes(&typed("").kind) as u64;
+    for (i, &iri) in names.iter().enumerate() {
         if i & 1023 == 0 {
             check(opts)?;
         }
-        let ax = Axiom::class_assertion(Class::thing(), Individual::named(*iri));
-        stage_assertion(work, &ax)?;
+        // an IRI has no length limit, so its copy is admitted before it is made
+        work.lock().grow(bare + 2 * iri.len() as u64)?;
         stage_axioms(work, 1)?;
-        out.push(ax);
+        out.push(typed(iri));
     }
     drop(names);
     let held = work.lock().bytes();

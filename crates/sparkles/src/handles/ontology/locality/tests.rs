@@ -221,6 +221,44 @@ fn the_declared_individuals_are_charged_as_they_are_listed() {
 }
 
 #[test]
+fn a_declared_individual_is_charged_by_the_length_of_its_name() {
+    let long = ex(&"i".repeat(100_000));
+    let ds = dataset(&format!(
+        "<{long}> a owl:NamedIndividual . :short a owl:NamedIndividual ."
+    ));
+    let opts = QueryOptions::default();
+    let o = ds
+        .ontology()
+        .open(&OntologyRequest::default(), &opts)
+        .unwrap();
+    let list = |limit| {
+        let work: Working = Arc::new(parking_lot::Mutex::new(
+            crate::reasoning::memory::Memory::new(limit, None),
+        ));
+        let axioms = individual_axioms(&o, &mut Unmapped::default(), &opts, &work);
+        let held = work.lock().bytes();
+        (axioms, held)
+    };
+    let (axioms, held) = list(None);
+    let axioms = axioms.unwrap();
+    assert_eq!(axioms.len(), 2);
+    // what is admitted before the copies is what the assertions take
+    let expected: Working = Arc::new(parking_lot::Mutex::new(
+        crate::reasoning::memory::Memory::new(None, None),
+    ));
+    for a in &axioms {
+        stage_assertion(&expected, a).unwrap();
+        stage_axioms(&expected, 1).unwrap();
+    }
+    assert_eq!(held, expected.lock().bytes());
+
+    let (refused, held) = list(Some(100_000));
+    let e = refused.unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+    assert!(held < 100_000, "{held}");
+}
+
+#[test]
 fn a_module_names_what_it_cannot_cover() {
     // a SWRL predicate declared an annotation property leaves a triple without an axiom
     let ds = dataset(&format!(
