@@ -5556,9 +5556,10 @@ existing entity instead of a new one, **Edit value** replaces a fact's object, a
 
 **Preview withdrawal** answers what stops being true if a source is removed. The
 **Sources** card of the Memory page offers it for each cited source, the **Graphs** table
-of a dataset for each named graph, and **Admin > Sources** for each graph of a load. The
-same dialog accepts a claim by its IRI, which **Withdraw a claim** on the Memory page
-opens. A preview writes nothing.
+of a dataset for each named graph, and **Admin > Sources** for each graph of a load.
+**Preview a claim withdrawal** on the Memory page opens the same dialog for a claim IRI.
+A preview writes nothing, but it is a dry run of the write, so the server refuses it to a
+caller without `write` permission.
 
 The dialog puts each dependent fact, inference and registered answer in one list.
 
@@ -5570,22 +5571,24 @@ The dialog puts each dependent fact, inference and registered answer in one list
 
 A list states how many results it leaves out, or that they were not counted. **Show
 proof** opens the derivations of an inference. One preview lists up to 100 facts of a
-source and reads the derivations of up to 40 related inferences.
+source or graph and reads the derivations of up to 40 related inferences.
 
 Registered answers stay unknown until **Compare answers on a draft branch** runs. It
 creates a draft branch, withdraws the target there and runs up to 20 stored queries of up
-to 1,000 rows on both states. Queries with parameters stay unknown, and the draft branch
+to 1,000 rows on both states. An answer stays unknown when its query takes parameters or
+changes during the comparison, or when it used outdated inferences. The draft branch
 remains until someone deletes it.
 
-**Withdraw** needs write access and an explicit consent. A commit made after the preview
+**Withdraw** needs an explicit consent. A commit made after the preview
 clears the consent, and the server refuses the write if the branch has moved. What the
 withdrawal writes depends on the target.
 
 - A source keeps its records. The facts that only it supports are deleted, and the source
   and their reifiers get `prov:invalidatedAtTime`. A source withdrawn earlier does not
-  count as support.
+  count as support, and neither do passages of its renditions.
 - A named graph is dropped.
-- A claim is withdrawn through `POST /{ds}/claims/withdraw`.
+- A claim is only previewed. `POST /{ds}/claims/withdraw` accepts an expected commit but
+  not an expected branch identity, so the page cannot tie the write to the preview.
 
 With `conversationFacts: "review"` for an agent in the memory settings, that agent's
 writes to `main` land on its branch `proposals.{agent}.inbox` and wait in the inbox.

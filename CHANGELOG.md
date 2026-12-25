@@ -12,8 +12,8 @@
 
 - Added **Preview withdrawal** to the web UI for cited sources, named graphs and claims.
   It lists dependent facts, inferences and registered answers as lost, surviving or
-  unknown, and withdraws the target after consent while the previewed commit is still the
-  head of the branch.
+  unknown, and withdraws a source or graph after consent while the previewed commit is
+  still the head of the branch. Claims are previewed only.
 
 ### Console replication and storage pages
 

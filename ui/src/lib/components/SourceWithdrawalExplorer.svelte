@@ -429,7 +429,7 @@
           </section>
         {/each}
 
-        {#if preview.queries.length && canWrite && !failure}
+        {#if preview.queries.length && preview.canApply && canWrite && !failure}
           <section class="answers" aria-label="Registered answers">
             <p>
               Comparing registered answers creates a draft branch, withdraws the target there and

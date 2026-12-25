@@ -466,7 +466,7 @@
             {#if !at}<button
                 class="btn sm"
                 onclick={() => (withdrawal = { ds: target, target: { kind: 'claim', iri: '' } })}
-                >Withdraw a claim</button
+                >Preview a claim withdrawal</button
               >{/if}
           </div>
           <div class="panel-body card-body">

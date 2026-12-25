@@ -22,6 +22,8 @@ type State = {
   /** Lost inferences that the comparison counts. It lists one. */
   lost: number;
   queries: { name: string; kind: string }[];
+  /** Whether the server has claims. */
+  claims?: boolean;
   /** Answer a preview in another way. */
   onpreview?: (route: Route, update: string) => Promise<unknown> | undefined;
   onapply?: (route: Route) => Promise<unknown>;
@@ -33,8 +35,14 @@ async function serve(page: Page, over: Partial<State> = {}) {
   const applied: { path: string; ifMatch: string; update: string }[] = [];
   let draft = '';
 
-  const table = (vars: string[], rows: (Term | null)[][]) => ({
-    json: { queryType: 'SELECT', vars, rows, meta: { totalRows: rows.length, status: 'complete' } },
+  const version = { version: 1, digest: 'sha256:v1', created: '2026-10-08T00:00:00Z' };
+  const table = (vars: string[], rows: (Term | null)[][], state = {}) => ({
+    json: {
+      queryType: 'SELECT',
+      vars,
+      rows,
+      meta: { totalRows: rows.length, status: 'complete', ...state },
+    },
   });
 
   await page.route(
@@ -52,7 +60,8 @@ async function serve(page: Page, over: Partial<State> = {}) {
           return route.fulfill({ json: { name: draft, id: DRAFT, head: s.head, from } });
         }
         const main = { name: 'main', id: ID, ordinal: 0, head: s.head, from: null };
-        return route.fulfill({ json: { dataset: 'org', datasetId: ID, branches: [main] } });
+        const branches = draft ? [main, { ...main, name: draft, id: DRAFT }] : [main];
+        return route.fulfill({ json: { dataset: 'org', datasetId: ID, branches } });
       }
       if (path === '/$/reason/org')
         return route.fulfill({
@@ -101,14 +110,33 @@ async function serve(page: Page, over: Partial<State> = {}) {
           },
         });
       }
-      if (path === '/$/queries/org') return route.fulfill({ json: { queries: s.queries } });
+      if (path === '/$/queries/org')
+        return route.fulfill({ json: { queries: s.queries.map((q) => ({ ...q, version })) } });
       if (path.startsWith('/$/queries/org/'))
-        return route.fulfill({ json: { query: 'SELECT ?member { ?member a ?type }' } });
+        return route.fulfill({ json: { query: 'SELECT ?member { ?member a ?type }', version } });
       if (path.endsWith('/claims/resolve'))
+        return s.claims
+          ? route.fulfill({ json: { resolved: [{ record: { recordDigest: 'sha256:c' } }] } })
+          : route.fulfill({ status: 501, json: { error: 'Claims are not supported.' } });
+      if (path.endsWith('/claims/dependents'))
+        return route.fulfill({ json: { commit: s.head, dependents: [], reports: [] } });
+      if (path.endsWith('/claims/withdraw')) {
+        // only a dry run is ever sent
+        expect(JSON.parse(body).dryRun).toBe(true);
         return route.fulfill({
-          status: 501,
-          json: { error: 'Claims are not supported.', code: 'x' },
+          json: {
+            commit: s.head,
+            committed: false,
+            branchId: ID,
+            withdrawals: [{ target: 'urn:claim', existing: false }],
+            changed: {
+              supportsEnded: ['urn:support'],
+              removed: [{ output: `${EX}out`, triple: `<${EX}a> <${EX}is> <${EX}Claimed>` }],
+            },
+            dryRun: { wouldCommit: true, inserted: 2, deleted: 1, error: null },
+          },
         });
+      }
       if (path.includes('/sparql')) {
         if (body.includes('?supported ?elsewhere'))
           return route.fulfill(
@@ -122,6 +150,13 @@ async function serve(page: Page, over: Partial<State> = {}) {
               ]),
             ),
           );
+        if (body.includes('?elsewhere'))
+          return route.fulfill(
+            table(
+              ['s', 'p', 'o', 'elsewhere'],
+              [[...isA('direct'), { type: 'literal', value: 'false' }]],
+            ),
+          );
         if (body.includes('?d prov:wasDerivedFrom ?r'))
           return route.fulfill(table(['g', 's', 'p', 'o'], []));
         if (body.includes('SELECT DISTINCT ?s ?p ?o') && body.includes('urn:x-sparkles:inferred'))
@@ -131,6 +166,9 @@ async function serve(page: Page, over: Partial<State> = {}) {
             table(
               ['member'],
               ['a', ...(path.startsWith('/org@') ? [] : ['b'])].map((x) => [uri(EX + x)]),
+              path.startsWith('/org@')
+                ? { commit: s.head + 1, datasetId: DRAFT }
+                : { commit: s.head, datasetId: ID },
             ),
           );
         return route.fallback();
@@ -376,10 +414,10 @@ test('a late preview of the previous target is ignored', async ({ page }) => {
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('a claim is checked by its own route', async ({ page }) => {
-  await serve(page);
+test('a claim is previewed by its own route and never written', async ({ page }) => {
+  const { state } = await serve(page, { queries: [{ name: 'members', kind: 'SELECT' }] });
   await page.goto('/ui/memory?ds=org');
-  await page.getByRole('button', { name: 'Withdraw a claim' }).click();
+  await page.getByRole('button', { name: 'Preview a claim withdrawal' }).click();
   await settled(page, 'idle');
   await page.getByRole('button', { name: 'Preview withdrawal', exact: true }).last().click();
   await expect(page.getByRole('alert')).toContainText('Enter an IRI.');
@@ -387,10 +425,24 @@ test('a claim is checked by its own route', async ({ page }) => {
   await iri.fill('https://example.org/claims/1');
   await iri.press('Enter');
   await settled(page, 'unsupported');
+
+  // a server with claims previews one, and nothing on the page can write it
+  state.claims = true;
+  await page.getByRole('button', { name: 'Preview again' }).click();
+  await expect(bucket(page, 'lost')).toContainText('http://example.org/Claimed');
+  await expect(dialog(page)).toContainText('only previews the withdrawal of a claim');
+  await expect(page.getByRole('checkbox', { name: /I want to withdraw/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Compare answers/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled();
 });
 
-test('a reader sees the consequences and cannot withdraw', async ({ page }) => {
-  await serve(page, { queries: [{ name: 'members', kind: 'SELECT' }] });
+test('a reader is refused the preview, because a dry run needs write permission', async ({
+  page,
+}) => {
+  await serve(page, {
+    onpreview: (route) =>
+      route.fulfill({ status: 403, json: { error: 'reader may not write org' } }),
+  });
   await page.route('**/$/whoami', (route) =>
     route.fulfill({
       json: {
@@ -405,8 +457,9 @@ test('a reader sees the consequences and cannot withdraw', async ({ page }) => {
     }),
   );
   await open(page);
-  await settled(page, 'incomplete');
-  await expect(dialog(page)).toContainText('needs write access');
+  await settled(page, 'unauthorized');
+  await expect(page.getByRole('alert')).toContainText('needs write permission');
+  await expect(bucket(page, 'survives')).toHaveCount(0);
   await expect(page.getByRole('checkbox', { name: /I want to withdraw/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Compare answers/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled();
@@ -419,6 +472,7 @@ test('the graphs of a dataset and of a source load offer the preview', async ({ 
   await graph.click();
   await settled(page, 'ready');
   await expect(dialog(page).getByRole('combobox', { name: 'Target' })).toHaveValue('graph');
+  await expect(bucket(page, 'lost')).toContainText('No other graph states it.');
   await page.keyboard.press('Escape');
   await expect(graph).toBeFocused();
 

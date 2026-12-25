@@ -47,14 +47,11 @@ export type WithdrawalItem = {
 /** Results that a limit or a failed read keeps off the list. A null count is unknown. */
 export type Gap = { verdict: Verdict; count: number | null; reason: string };
 
-export type Withdrawal =
-  | { via: 'update'; update: string }
-  | { via: 'claim'; iri: string; digest: string; key: string };
-
 export type WithdrawalPreview = {
   target: WithdrawalTarget;
   revision: Revision;
-  write: Withdrawal;
+  /** The update that withdraws the target, or an empty string for a claim. */
+  update: string;
   /** Quads the withdrawal deletes and adds. */
   removed: number;
   recorded: number;
@@ -102,22 +99,46 @@ export function targetProblem({ kind, iri }: WithdrawalTarget): string {
 const PREFIXES = `PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX spk: <urn:x-sparkles:>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 `;
 
 const iriRef = (value: string) => patchTerm({ type: 'uri', value });
 
+/** The IRI of a citation without the RFC 5147 range of a passage. */
+const passageBase = (v: string) => `REPLACE(STR(${v}), "#char=[0-9]+,[0-9]+$", "")`;
+
 /**
- * A reifier that cites `source` and no other that still stands. The passages it cites
- * (`#char=`) belong to a rendition of the source, and a reifier it derives from is another
- * fact, so neither is a second source. A source withdrawn earlier supports nothing.
+ * A reifier that cites `source`, or a passage of a rendition recorded as derived from it.
+ * The shape of an IRI alone proves nothing: a source may itself have `#char=` in its name.
  */
-const solely = (v: string, source: string) => `?${v} prov:wasDerivedFrom ${source} .
+const cites = (v: string, source: string) => `{ ?${v} prov:wasDerivedFrom ${source} } UNION {
+      GRAPH ?${v}CiteG { ?${v}CiteR a spk:TextRendition ; prov:wasDerivedFrom ${source} }
+      ?${v} prov:wasDerivedFrom ?${v}Cite .
+      FILTER(${passageBase(`?${v}Cite`)} = STR(?${v}CiteR))
+    }`;
+
+/**
+ * A reifier that cites `source` and nothing else that still stands. A fact it derives from is
+ * not a second source, a source withdrawn earlier supports nothing, and a rendition or a
+ * passage of one stands only while another source of that rendition does. A citation with
+ * no recorded rendition stands for itself.
+ */
+const solely = (v: string, source: string) => `${cites(v, source)}
     FILTER NOT EXISTS {
       ?${v} prov:wasDerivedFrom ?${v}Alt .
-      FILTER(?${v}Alt != ${source} && !CONTAINS(STR(?${v}Alt), "#char="))
+      BIND(COALESCE(IRI(${passageBase(`?${v}Alt`)}), ?${v}Alt) AS ?${v}AltR)
+      FILTER(?${v}Alt != ${source})
       FILTER NOT EXISTS { ?${v}Alt rdf:reifies ?${v}Fact }
       FILTER NOT EXISTS { GRAPH ?${v}AltG { ?${v}Alt prov:invalidatedAtTime ?${v}AltAt } }
+      FILTER(
+        !EXISTS { GRAPH ?${v}RendG { ?${v}AltR a spk:TextRendition ; prov:wasDerivedFrom ?${v}Doc } }
+        || EXISTS {
+          GRAPH ?${v}OwnG { ?${v}AltR prov:wasDerivedFrom ?${v}Own }
+          FILTER(?${v}Own != ${source})
+          FILTER NOT EXISTS { GRAPH ?${v}OwnAtG { ?${v}Own prov:invalidatedAtTime ?${v}OwnAt } }
+        }
+      )
     }`;
 const live = (v: string) => `FILTER NOT EXISTS { ?${v} prov:wasInvalidatedBy ?${v}Done }`;
 /** Another live reifier in the same graph that the withdrawal leaves alone. */
@@ -157,7 +178,7 @@ INSERT { GRAPH ?g {
   ${source} prov:invalidatedAtTime ${at} .
 } }
 WHERE {
-  GRAPH ?g { ?r rdf:reifies ?fact ; prov:wasDerivedFrom ${source} . ${live('r')} }
+  GRAPH ?g { ?r rdf:reifies ?fact . ${cites('r', source)} ${live('r')} }
   FILTER NOT EXISTS { GRAPH ?any { ${source} prov:invalidatedAtTime ?before } }
 } ;
 INSERT { GRAPH ?g {
@@ -173,18 +194,44 @@ WHERE {
 }`;
 }
 
-/** The current facts that cite a source, and what else supports each one. */
+/** Another copy of a fact, in the default graph or in a named graph that people write. */
+const elsewhere = (graph: string, stands = '') => `(
+    EXISTS { GRAPH <urn:x-arq:DefaultGraph> { ?s ?p ?o } }
+    || EXISTS {
+      GRAPH ?h { ?s ?p ?o }
+      FILTER(?h != ${graph} && !STRSTARTS(STR(?h), "urn:x-sparkles:"))
+      ${stands}
+    }
+  )`;
+
+/** The facts of a graph, and whether a copy remains without the graph. */
+export const graphFactsQuery = (iri: string) => `SELECT ?s ?p ?o ?elsewhere
+WHERE {
+  GRAPH ${iriRef(iri)} { ?s ?p ?o }
+  BIND(${elsewhere(iriRef(iri))} AS ?elsewhere)
+}
+LIMIT ${FACT_LIMIT + 1}`;
+
+/**
+ * The current facts that cite a source, and what else supports each one. A copy in another
+ * graph counts only when the withdrawal does not delete it too.
+ */
 export function sourceFactsQuery(iri: string): string {
   const source = iriRef(iri);
+  const stands = `FILTER(
+        !EXISTS { GRAPH ?h { ?q rdf:reifies <<( ?s ?p ?o )>> . ${solely('q', source)} ${live('q')} } }
+        || EXISTS { GRAPH ?h { ${otherSupport(source)} } }
+      )`;
   return `${PREFIXES}SELECT DISTINCT ?g ?s ?p ?o ?supported ?elsewhere
 WHERE {
   GRAPH ?g {
-    ?r rdf:reifies <<( ?s ?p ?o )>> ; prov:wasDerivedFrom ${source} .
+    ?r rdf:reifies <<( ?s ?p ?o )>> .
+    ${cites('r', source)}
     ${live('r')}
     ?s ?p ?o .
   }
   BIND(EXISTS { GRAPH ?g { ${otherSupport(source)} } } AS ?supported)
-  BIND(EXISTS { GRAPH ?h { ?s ?p ?o } FILTER(?h != ?g && ?h != <${INFERRED}>) } AS ?elsewhere)
+  BIND(${elsewhere('?g', stands)} AS ?elsewhere)
 }
 LIMIT ${FACT_LIMIT + 1}`;
 }
@@ -203,7 +250,7 @@ WHERE {
     ?d prov:wasDerivedFrom ?r ; rdf:reifies <<( ?s ?p ?o )>> .
     ${live('d')}
     ?s ?p ?o .
-    FILTER NOT EXISTS { ?d prov:wasDerivedFrom ${source} }
+    FILTER NOT EXISTS { ${cites('d', source)} }
   }
 }
 LIMIT ${FACT_LIMIT + 1}`;
@@ -217,8 +264,8 @@ export type InferenceEvidence = {
   removed: ReadonlySet<string>;
   /** The diff names every removed inference. */
   complete: boolean;
-  /** Whether the withdrawal deletes an asserted leaf. */
-  touches: (leaf: Derivation) => boolean;
+  /** Whether the withdrawal deletes an asserted leaf, or null when that is not known. */
+  touches: (leaf: Derivation) => boolean | null;
 };
 
 type Judgement = { verdict: Verdict; reason: string };
@@ -239,14 +286,16 @@ export function judgeInference(
       reason: 'The recorded inferences are not current, so this derivation may be out of date.',
     };
   const nodes = trees.map((tree) => walk(tree));
-  const used = nodes.some((tree) => tree.some((n) => n.kind === 'asserted' && evidence.touches(n)));
+  const used = nodes.some((tree) =>
+    tree.some((n) => n.kind === 'asserted' && evidence.touches(n) !== false),
+  );
   const independent = nodes.some((tree) =>
     tree.every(
       (n) =>
         !n.missing &&
         (n.kind === 'axiom' ||
           n.kind === 'derived' ||
-          (n.kind === 'asserted' && !evidence.touches(n))),
+          (n.kind === 'asserted' && evidence.touches(n) === false)),
     ),
   );
   if (independent)
@@ -260,7 +309,7 @@ export function judgeInference(
     };
   return {
     verdict: 'unknown',
-    reason: 'The derivations found all use the target, and the search did not rule out others.',
+    reason: 'No derivation was found that is known to avoid the target.',
   };
 }
 
@@ -369,6 +418,10 @@ export type Failure = {
   message: string;
 };
 
+/** Why a claim is only previewed. */
+export const CLAIM_PREVIEW_ONLY =
+  'This page only previews the withdrawal of a claim. The server cannot tie that write to the branch that was previewed.';
+
 export const STALE =
   'The dataset changed after this preview was made. Preview the withdrawal again before confirming it.';
 
@@ -377,7 +430,10 @@ export function failureOf(e: unknown): Failure {
   if (e instanceof Error && e.message === changed) return { state: 'stale', message: STALE };
   if (e instanceof api.ApiError) {
     if (e.status === 401 || e.status === 403)
-      return { state: 'unauthorized', message: `This withdrawal is not permitted. ${message}` };
+      return {
+        state: 'unauthorized',
+        message: `Previewing a withdrawal needs write permission. ${message}`,
+      };
     if (
       e.status === 412 ||
       ['head-changed', 'target-changed', 'authority-changed'].includes(e.code ?? '')
@@ -419,21 +475,58 @@ const isTrue = (t: Term | undefined) => t?.type === 'literal' && /^(true|1)$/.te
 const graphOf = (t: Term | undefined) => (t?.type === 'uri' ? t.value : undefined);
 const factId = (kind: string, t: WhyTriple, graph = '') => `${kind} ${tripleKey(t)} ${graph}`;
 
-async function sourceFacts(ds: string, iri: string, signal: AbortSignal) {
+const unlisted = (count: number): Gap => ({
+  verdict: 'unknown',
+  count,
+  reason: 'The withdrawal deletes these quads, but whether a copy remains was not examined.',
+});
+
+/** The facts a dropped graph states, of which the dry run counts `removed`. */
+async function graphFacts(ds: string, iri: string, removed: number, signal: AbortSignal) {
+  const rows = await api.select(ds, graphFactsQuery(iri), { signal, send: FACT_LIMIT + 1 });
+  const items = rows.slice(0, FACT_LIMIT).flatMap((row): WithdrawalItem[] => {
+    const triple = tripleOf(row);
+    if (!triple) return [];
+    const kept = isTrue(row.elsewhere);
+    return [
+      {
+        id: factId('fact', triple, iri),
+        kind: 'fact',
+        verdict: kept ? 'survives' : 'lost',
+        reason: kept ? 'A copy in another graph remains.' : 'No other graph states it.',
+        triple,
+        graph: iri,
+      },
+    ];
+  });
+  return { items, gaps: removed > items.length ? [unlisted(removed - items.length)] : [] };
+}
+
+async function sourceFacts(ds: string, iri: string, removed: number, signal: AbortSignal) {
   const items: WithdrawalItem[] = [];
   const gaps: Gap[] = [];
   const [facts, resting] = await Promise.all([
     api.select(ds, sourceFactsQuery(iri), { signal, send: FACT_LIMIT + 1 }),
     api.select(ds, restingFactsQuery(iri), { signal, send: FACT_LIMIT + 1 }),
   ]);
+  // Support that was itself derived from a withdrawn fact leaves the fact unknown.
+  const rests = new Set(
+    resting.flatMap((row) => {
+      const triple = tripleOf(row);
+      return triple ? [`${tripleKey(triple)} ${graphOf(row.g)}`] : [];
+    }),
+  );
+  let deleted = 0;
   for (const row of facts.slice(0, FACT_LIMIT)) {
+    if (!isTrue(row.supported)) deleted++;
     const triple = tripleOf(row);
     if (!triple) continue;
     const graph = graphOf(row.g);
+    if (isTrue(row.supported) && rests.has(`${tripleKey(triple)} ${graph}`)) continue;
     const reason = isTrue(row.supported)
       ? 'Another source supports it in this graph.'
       : isTrue(row.elsewhere)
-        ? 'Another graph also states it.'
+        ? 'A copy in another graph remains.'
         : '';
     items.push({
       id: factId('fact', triple, graph),
@@ -444,6 +537,7 @@ async function sourceFacts(ds: string, iri: string, signal: AbortSignal) {
       graph,
     });
   }
+  if (removed > deleted) gaps.push(unlisted(removed - deleted));
   if (facts.length > FACT_LIMIT)
     gaps.push({
       verdict: 'unknown',
@@ -502,7 +596,7 @@ type Deleted = { subject: string; object: string };
 
 async function inferences(
   ds: string,
-  total: number,
+  { inferred: total, stale }: Pick<api.ReasoningStatus, 'inferred' | 'stale'>,
   deleted: readonly Deleted[],
   diff: api.EntailmentDiff | null,
   touches: InferenceEvidence['touches'],
@@ -513,7 +607,7 @@ async function inferences(
   const lost = (diff?.sample.removed ?? []).map(([s, p, o]): WhyTriple => ({ s, p, o }));
   const evidence: InferenceEvidence = {
     removed: new Set(lost.map(tripleKey)),
-    complete: !!diff && lost.length === diff.removed,
+    complete: !!diff && !diff.sampleTruncated && lost.length === diff.removed,
     touches,
   };
   const push = (triple: WhyTriple, judged: Judgement) =>
@@ -533,7 +627,7 @@ async function inferences(
       .filter((t) => /^<[^\s<>"{}|^`\\]+>$/.test(t))
       .slice(0, SEED_LIMIT);
     const rows =
-      total > INFERENCE_LIMIT && !seeds.length
+      !total || (total > INFERENCE_LIMIT && !seeds.length)
         ? []
         : await api.select(ds, candidatesQuery(total > INFERENCE_LIMIT ? seeds : null), {
             signal,
@@ -558,6 +652,13 @@ async function inferences(
       reason: `The related inferences could not be read. ${api.errorMessage(e)}`,
     });
   }
+  if (stale !== false)
+    gaps.push({
+      verdict: 'unknown',
+      count: null,
+      reason:
+        'The recorded inferences are not current, so others may depend on the target without being recorded.',
+    });
   const rest = Math.max(0, total - examined.size);
   if (rest)
     gaps.push({
@@ -594,23 +695,17 @@ const post = <T>(path: string, body: unknown, signal?: AbortSignal) =>
     signal,
   });
 
-function withdrawClaim(
-  ds: string,
-  write: Extract<Withdrawal, { via: 'claim' }>,
-  head: number,
-  extra: { dryRun: true } | { idempotencyKey: string },
-  signal?: AbortSignal,
-) {
-  return post<ClaimWithdrawal>(
+/** Preview a claim withdrawal. Its route has no precondition on the branch identity. */
+const claimPreview = (ds: string, iri: string, digest: string, head: number, signal: AbortSignal) =>
+  post<ClaimWithdrawal>(
     `/${enc(ds)}/claims/withdraw`,
     {
-      withdrawals: [{ key: 'claim', target: write.iri, targetDigest: write.digest }],
+      withdrawals: [{ key: 'claim', target: iri, targetDigest: digest }],
       ifHead: head,
-      ...extra,
+      dryRun: true,
     },
     signal,
   );
-}
 
 async function resolveClaim(ds: string, iri: string, signal: AbortSignal): Promise<string> {
   const { resolved } = await post<{ resolved: { record?: { recordDigest: string | null } }[] }>(
@@ -706,7 +801,7 @@ export async function previewWithdrawal(
   const out: WithdrawalPreview = {
     target,
     revision,
-    write: { via: 'update', update: '' },
+    update: '',
     removed: 0,
     recorded: 0,
     items: [],
@@ -723,18 +818,13 @@ export async function previewWithdrawal(
   };
 
   let deleted: Deleted[] = [];
-  let touches: InferenceEvidence['touches'] = () => false;
+  let touches: InferenceEvidence['touches'] = () => null;
   let diff: api.EntailmentDiff | null = null;
   let writes: boolean;
+  let unread = false;
   if (target.kind === 'claim') {
-    const write = {
-      via: 'claim' as const,
-      iri: target.iri,
-      digest: await resolveClaim(ds, target.iri, signal),
-      key: crypto.randomUUID(),
-    };
-    out.write = write;
-    const found = await withdrawClaim(ds, write, revision.commit, { dryRun: true }, signal);
+    const digest = await resolveClaim(ds, target.iri, signal);
+    const found = await claimPreview(ds, target.iri, digest, revision.commit, signal);
     if (found.commit !== revision.commit || found.branchId !== revision.branchId)
       throw new Error(changed);
     if (found.committed || !found.dryRun)
@@ -742,13 +832,14 @@ export async function previewWithdrawal(
     out.removed = found.dryRun.deleted;
     out.recorded = found.dryRun.inserted;
     writes = found.dryRun.wouldCommit;
-    out.canApply = writes;
     if (found.withdrawals.some((w) => w.existing)) out.blocked = 'This claim is already withdrawn.';
     else if (!writes) out.blocked = found.dryRun.error ?? 'The withdrawal would change nothing.';
+    else out.blocked = CLAIM_PREVIEW_ONLY;
     const gone = new Set<string>();
     for (const { output, triple: text } of found.changed.removed) {
       const triple = parseTriple(text);
       if (!triple) {
+        unread = true;
         out.gaps.push({
           verdict: 'lost',
           count: 1,
@@ -767,7 +858,8 @@ export async function previewWithdrawal(
       });
       deleted.push({ subject: patchTerm(triple.s), object: patchTerm(triple.o) });
     }
-    touches = (leaf) => gone.has(`${tripleKey(leaf.triple)} ${leaf.graph}`);
+    touches = (leaf) =>
+      gone.has(`${tripleKey(leaf.triple)} ${leaf.graph}`) || (unread || !leaf.graph ? null : false);
     const kept = found.changed.supportsEnded.length - found.changed.removed.length;
     if (kept > 0)
       out.notes.push(
@@ -787,7 +879,7 @@ export async function previewWithdrawal(
       activity: `urn:uuid:${crypto.randomUUID()}`,
       at: new Date().toISOString(),
     });
-    out.write = { via: 'update', update };
+    out.update = update;
     const { report, canApply, refused } = await dryRun(ds, update, revision, !!status, signal);
     writes = report.wouldCommit;
     out.canApply = canApply;
@@ -805,14 +897,15 @@ export async function previewWithdrawal(
     const quads = (report.changes?.quads ?? []).filter((q) => q.op === '-');
     deleted = quads;
     const gone = new Set(quads.map((q) => `${q.subject} ${q.predicate} ${q.object} ${q.graph}`));
-    touches = (leaf) =>
-      target.kind === 'graph'
-        ? leaf.graph === target.iri
-        : gone.has(
-            `${[leaf.triple.s, leaf.triple.p, leaf.triple.o].map(patchTerm).join(' ')} ${
-              leaf.graph && leaf.graph !== 'default' ? iriRef(leaf.graph) : null
-            }`,
-          );
+    const listed = !!report.changes && !report.changes.truncated;
+    touches = (leaf) => {
+      if (!leaf.graph) return null;
+      if (target.kind === 'graph') return leaf.graph === target.iri;
+      const terms = [leaf.triple.s, leaf.triple.p, leaf.triple.o].map(patchTerm).join(' ');
+      const graph = leaf.graph === 'default' ? null : iriRef(leaf.graph);
+      // A cut list of deletions proves that a premise goes, and never that it stays.
+      return gone.has(`${terms} ${graph}`) || (listed ? false : null);
+    };
     if (status && writes && !diff)
       out.notes.push(
         `The server did not compare the inferences before and after the withdrawal. ${
@@ -824,11 +917,17 @@ export async function previewWithdrawal(
         `The withdrawal adds ${fmtInt(diff.newFindings.length)} consistency finding${diff.newFindings.length === 1 ? '' : 's'}.`,
       );
     if (diff) out.notes.push(...diff.warnings);
-    if (target.kind === 'source') add(await sourceFacts(ds, target.iri, signal));
+    if (target.kind === 'source') add(await sourceFacts(ds, target.iri, out.removed, signal));
+    else if (writes) add(await graphFacts(ds, target.iri, out.removed, signal));
   }
 
-  if (writes && status?.inferred && (target.kind !== 'claim' || deleted.length))
-    add(await inferences(ds, status.inferred, deleted, diff, touches, signal));
+  if (
+    writes &&
+    status &&
+    (status.inferred || diff?.removed || status.stale !== false) &&
+    (target.kind !== 'claim' || deleted.length || unread)
+  )
+    add(await inferences(ds, status, deleted, diff, touches, signal));
   if (!status) out.notes.push('No inferences are recorded for this dataset.');
 
   if (writes) {
@@ -840,7 +939,9 @@ export async function previewWithdrawal(
           kind: 'answer',
           name: q.name,
           verdict: 'unknown',
-          reason: 'Not compared. The comparison needs a draft branch.',
+          reason: out.canApply
+            ? 'Not compared. The comparison needs a draft branch.'
+            : 'Not compared. This withdrawal cannot be written to a draft branch.',
         });
     } catch (e) {
       if (isAbort(e)) throw e;
@@ -869,9 +970,33 @@ export async function previewStands(ds: string, p: WithdrawalPreview, signal: Ab
 
 // --- registered answers -------------------------------------------------------------
 
+/** Read one exact state, or fail when the server does not confirm that it did. */
+async function pinned(
+  ds: string,
+  text: string,
+  { branchId, commit }: Revision,
+  opts: api.QueryOptions,
+): Promise<SparklesResult> {
+  const { result, identityConflict } = await api.queryWithReplay(ds, text, {
+    ...opts,
+    at: `commit:${commit}`,
+  });
+  if (identityConflict || result.meta.commit !== commit || result.meta.datasetId !== branchId)
+    throw new Error('The server did not confirm which state it read.');
+  if (result.inferences) throw new Error('The answer used inferences that are out of date.');
+  return result;
+}
+
+const sameVersion = (a: StoredQuery, b: StoredQuery | undefined) =>
+  !!a.version?.digest &&
+  a.version.digest === b?.version?.digest &&
+  a.version.version === b.version.version;
+const QUERY_CHANGED = 'The stored query changed during the comparison.';
+
 async function compareAnswer(
   ds: string,
   draft: string,
+  at: Revision,
   query: StoredQuery,
   p: WithdrawalPreview,
   signal: AbortSignal,
@@ -881,19 +1006,23 @@ async function compareAnswer(
   if (Object.keys(query.parameters ?? {}).length)
     return unknown('The query takes parameters, so it has no single answer to compare.');
   try {
-    const { name } = splitTarget(ds);
     // A branch does not carry stored queries, so the draft runs the text.
-    const text = (await api.storedQuery(name, query.name)).query;
+    const definition = await api.storedQuery(splitTarget(ds).name, query.name);
+    if (!sameVersion(query, definition)) return unknown(QUERY_CHANGED);
+    const text = definition.query;
     if (!text) return unknown('The text of the query is not readable.');
-    const at = `commit:${p.revision.commit}`;
     const read = { send: ROW_LIMIT, signal };
     // The draft's materialized inferences are those of the state before the withdrawal, so
     // both sides derive at query time, and the registered answer checks that this agrees.
-    const reasoning = p.materialized ? { reasoning: 'demand' as const } : {};
+    const derive = {
+      ...read,
+      ...(p.materialized ? { reasoning: 'demand' as const } : {}),
+      nocache: true,
+    };
     const [registered, before, after] = await Promise.all([
-      api.query(ds, text, { ...read, at }),
-      api.query(ds, text, { ...read, ...reasoning, at, nocache: true }),
-      api.query(draft, text, { ...read, ...reasoning, nocache: true }),
+      pinned(ds, text, p.revision, read),
+      pinned(ds, text, p.revision, derive),
+      pinned(draft, text, at, derive),
     ]);
     return { ...item, ...judgeAnswer(registered, before, after) };
   } catch (e) {
@@ -904,8 +1033,10 @@ async function compareAnswer(
 
 /**
  * Run the registered queries on a draft branch that has the withdrawal, and judge each one.
- * The draft is a real branch, reported through `ondraft` as soon as it exists, and stays
- * after the comparison because a branch cannot be deleted conditionally on its identity.
+ * Every read names the commit it is of, and the draft and the queries are identified again
+ * after the last one. The draft is a real branch, reported through `ondraft` as soon as it
+ * exists, and stays after the comparison because a branch cannot be deleted conditionally
+ * on its identity.
  */
 export async function compareAnswers(
   ds: string,
@@ -913,6 +1044,7 @@ export async function compareAnswers(
   signal: AbortSignal,
   ondraft: (branch: string) => void,
 ): Promise<WithdrawalPreview> {
+  if (!p.canApply) throw new Error('This withdrawal cannot be written to a draft branch.');
   const { name, branch: source } = splitTarget(ds);
   await headStands(ds, p.revision, signal);
   const requested = `withdrawal-${crypto.randomUUID().slice(0, 13)}`;
@@ -930,12 +1062,31 @@ export async function compareAnswers(
     throw new Error('The server returned an unexpected branch, so nothing was withdrawn on it.');
   signal.throwIfAborted();
   const draft = `${name}@${branch.name}`;
-  await write(draft, p, { ...p.revision, branchId: branch.id });
+  const created = { ...p.revision, branchId: branch.id };
+  const at = { ...created, commit: await write(draft, p, created) };
   const judged = await pool(p.queries.slice(0, ANSWER_LIMIT), (q) =>
-    compareAnswer(ds, draft, q, p, signal),
+    compareAnswer(ds, draft, at, q, p, signal),
   );
-  const byId = new Map(judged.map((i) => [i.id, i]));
-  await headStands(ds, p.revision, signal);
+  const [branches, definitions] = await Promise.all([
+    api.branches(name, signal),
+    api.storedQueries(name, signal),
+  ]);
+  signal.throwIfAborted();
+  if (!sameRevision(listedRevision(ds, branches), p.revision)) throw new Error(changed);
+  if (!branches?.branches.some((b) => b.name === branch.name && b.id === branch.id))
+    throw new Error('The draft branch was removed or replaced during the comparison.');
+  const now = new Map(definitions.map((q) => [q.name, q]));
+  const byId = new Map(
+    judged.map((i, n): [string, WithdrawalItem] => {
+      const q = p.queries[n];
+      return [
+        i.id,
+        i.verdict === 'unknown' || sameVersion(q, now.get(q.name))
+          ? i
+          : { id: i.id, kind: i.kind, name: i.name, verdict: 'unknown', reason: QUERY_CHANGED },
+      ];
+    }),
+  );
   return {
     ...p,
     items: p.items.map((i) =>
@@ -954,19 +1105,11 @@ export async function compareAnswers(
 
 /** Publish the previewed withdrawal on `ds`, only while `revision` is its head. */
 async function write(ds: string, p: WithdrawalPreview, revision: Revision): Promise<number> {
-  if (p.write.via === 'update') {
-    const res = await applyUpdate(ds, p.write.update, revision);
-    const receipt = await confirmedReceipt(ds, revision, res);
-    if (!receipt.committed) throw new Error('The withdrawal changed nothing.');
-    return receipt.commit.seq;
-  }
-  // A draft and its source are different operations, so the key names the branch too.
-  const done = await withdrawClaim(ds, p.write, revision.commit, {
-    idempotencyKey: `${p.write.key}:${revision.branchId}`,
-  });
-  if (!done.committed || done.branchId !== revision.branchId)
-    throw new Error('The server did not confirm the withdrawal.');
-  return done.commit;
+  if (!p.update) throw new Error(CLAIM_PREVIEW_ONLY);
+  const res = await applyUpdate(ds, p.update, revision);
+  const receipt = await confirmedReceipt(ds, revision, res);
+  if (!receipt.committed) throw new Error('The withdrawal changed nothing.');
+  return receipt.commit.seq;
 }
 
 export type Applied =
@@ -983,6 +1126,12 @@ export async function confirmWithdrawal(
   p: WithdrawalPreview,
   signal: AbortSignal,
 ): Promise<Applied> {
+  if (!p.update)
+    return {
+      ok: false,
+      uncertain: false,
+      failure: { state: 'unsupported', message: CLAIM_PREVIEW_ONLY },
+    };
   try {
     await headStands(ds, p.revision, signal);
   } catch (e) {

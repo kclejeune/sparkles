@@ -4,11 +4,13 @@ import { ApiError, type SparklesResult, type Term } from './api';
 import { changed } from './reviewed-revision';
 import {
   ANSWER_LIMIT,
+  CLAIM_PREVIEW_ONLY,
   bucket,
   candidatesQuery,
   compareAnswers,
   confirmWithdrawal,
   failureOf,
+  graphFactsQuery,
   isIncomplete,
   judgeAnswer,
   judgeInference,
@@ -92,6 +94,12 @@ describe('judging an inference', () => {
     for (const stale of [true, null])
       expect(verdict(why([tree(leaf('urn:h'))], { stale }))).toBe('unknown');
     expect(verdict({ ok: false, kind: 'budget', message: 'limit' })).toBe('unknown');
+  });
+
+  it('does not take a premise as remaining when the deletions are cut', () => {
+    const cut = evidence({ complete: false, touches: (n) => n.graph === G || null });
+    expect(verdict(why([tree(leaf(G)), tree(leaf('urn:h'))]), cut)).toBe('unknown');
+    expect(verdict(why([tree(leaf('urn:h'))]), cut)).toBe('unknown');
   });
 
   it('leaves out an inference whose every derivation avoids the target', () => {
@@ -189,6 +197,7 @@ describe('the SPARQL of a source', () => {
          ${reifier('r4', 'both', 'one', 'two')}
          ${reifier('r5', 'resting', 'r1')}
          ${reifier('r6', 'elsewhere', 'one')}
+         <urn:rendition> a <urn:x-sparkles:TextRendition> ; prov:wasDerivedFrom <urn:one> .
        }
        GRAPH <urn:n> { <urn:ana> <urn:on> <urn:elsewhere> }
        GRAPH <urn:x-sparkles:inferred> {
@@ -243,6 +252,85 @@ describe('the SPARQL of a source', () => {
     expect(s.size).toBe(size);
   });
 
+  const loaded = (trig: string) => {
+    const s = new ox.Store();
+    s.load(
+      `PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+       PREFIX prov: <http://www.w3.org/ns/prov#>
+       PREFIX spk: <urn:x-sparkles:>
+       ${trig}`,
+      { format: 'application/trig' },
+    );
+    return s;
+  };
+  const cited = (r: string, o: string, from: string) =>
+    `<urn:ana> <urn:on> <urn:${o}> . <urn:${r}> rdf:reifies <<( <urn:ana> <urn:on> <urn:${o}> )>> ;
+      prov:wasDerivedFrom ${from} .`;
+  const support = (s: ox.Store, iri: string) =>
+    rows(s, sourceFactsQuery(iri))
+      .map((r) =>
+        [r.get('g')!, r.get('o')!, r.get('supported')!, r.get('elsewhere')!]
+          .map((t) => t.value.replace('urn:', ''))
+          .join(' '),
+      )
+      .sort();
+
+  it('does not count a copy that the same withdrawal deletes', () => {
+    const s = loaded(`
+      GRAPH <urn:g1> { ${cited('a1', 'gone', '<urn:one>')} ${cited('b1', 'kept', '<urn:one>')} }
+      GRAPH <urn:g2> { ${cited('a2', 'gone', '<urn:one>')} ${cited('b2', 'kept', '<urn:one>, <urn:two>')} }`);
+    expect(support(s, 'urn:one')).toEqual([
+      'g1 gone false false',
+      'g1 kept false true',
+      'g2 gone false false',
+      'g2 kept true false',
+    ]);
+    withdraw(s, 'urn:one');
+    const left = s.match(null, ox.namedNode('urn:on'), null, null);
+    expect(left.map((q) => `${q.graph.value} ${q.object.value}`)).toEqual(['urn:g2 urn:kept']);
+  });
+
+  it('discounts only the passages of a rendition the source owns', () => {
+    const legacy = '<urn:legacy:document#char=1,3>';
+    const trig = `GRAPH <urn:m> {
+      ${cited('r1', 'legacy', `<urn:one>, ${legacy}`)}
+      ${cited('r2', 'span', '<urn:one>, <urn:rend#char=0,4>')}
+      ${cited('r3', 'spanonly', '<urn:rend#char=5,9>')}
+      ${cited('r4', 'shared', '<urn:one>, <urn:both#char=0,4>')}
+      ${cited('r5', 'other', '<urn:one>, <urn:rend2#char=0,4>')}
+      <urn:rend> a spk:TextRendition ; prov:wasDerivedFrom <urn:one> .
+      <urn:both> a spk:TextRendition ; prov:wasDerivedFrom <urn:one>, <urn:two> .
+      <urn:rend2> a spk:TextRendition ; prov:wasDerivedFrom <urn:two> .
+    }`;
+    const s = loaded(trig);
+    expect(support(s, 'urn:one')).toEqual([
+      'm legacy true false',
+      'm other true false',
+      'm shared true false',
+      'm span false false',
+      'm spanonly false false',
+    ]);
+    withdraw(s, 'urn:one');
+    expect(facts(s)).toEqual(['legacy', 'other', 'shared']);
+    // the passages of a source withdrawn earlier support nothing either
+    withdraw(s, 'urn:two');
+    expect(facts(s)).toEqual(['legacy']);
+    withdraw(s, 'urn:legacy:document#char=1,3');
+    expect(facts(s)).toEqual([]);
+  });
+
+  it('lists the facts of a graph and the copies that remain', () => {
+    const s = loaded(`
+      GRAPH <urn:g1> { <urn:a> <urn:p> <urn:b>, <urn:c> }
+      GRAPH <urn:g2> { <urn:a> <urn:p> <urn:c> }
+      GRAPH <urn:x-sparkles:inferred> { <urn:a> <urn:p> <urn:b> }`);
+    const found = rows(s, graphFactsQuery('urn:g1'));
+    expect(found.map((r) => [r.get('o')!.value, r.get('elsewhere')!.value]).sort()).toEqual([
+      ['urn:b', 'false'],
+      ['urn:c', 'true'],
+    ]);
+  });
+
   it('finds the inferences that share a subject or an object with a deleted quad', () => {
     const found = rows(store(), candidatesQuery(['<urn:ana>'])).map((r) => r.get('s')!.value);
     expect(found.sort()).toEqual(['urn:ana', 'urn:kai']);
@@ -280,20 +368,39 @@ const draftId = '12345678-0000-4000-a000-000000000002';
 const digest = `sha256:${'a'.repeat(64)}`;
 const APPLY = 'application/vnd.sparkles.update-apply+json';
 
+const version = { version: 1, digest: 'sha256:v1', created: '' };
+
 type Server = {
   head?: number;
   removed?: WhyTriple[];
   removedCount?: number;
   inferred?: number;
   refuseDiff?: boolean;
-  queries?: { name: string; kind?: string; parameters?: object }[];
+  stale?: boolean | null;
+  leafGraph?: string;
+  queries?: { name: string; kind?: string; parameters?: object; version?: object }[];
+  /** The facts of the graph, the version of a query's text and the state a read reports. */
+  facts?: number;
+  definition?: (name: string) => object;
+  served?: (path: string) => object;
+  draftId?: string;
   claim?: object;
   onapply?: () => Response;
 };
 
 /** Answers the routes a withdrawal reads, and records each request. */
 function serve(o: Server = {}) {
-  const s = { head: 3, removed: [], inferred: 1, queries: [], ...o };
+  const s = {
+    head: 3,
+    removed: [],
+    inferred: 1,
+    stale: false,
+    facts: 1,
+    leafGraph: G,
+    draftId,
+    ...o,
+    queries: (o.queries ?? []).map((q) => ({ version, ...q })),
+  };
   const calls: { path: string; body: string; headers: Headers }[] = [];
   let draft = '';
   const json = (body: unknown, headers: Record<string, string> = {}, status = 200) =>
@@ -314,17 +421,21 @@ function serve(o: Server = {}) {
         });
       }
       const main = { name: 'main', id: datasetId, head: s.head };
-      return json({ dataset: 'ds', datasetId, branches: [main] });
+      const branches = draft ? [main, { name: draft, id: s.draftId, head: s.head + 1 }] : [main];
+      return json({ dataset: 'ds', datasetId, branches });
     }
     if (path === '/$/reason/ds')
       return json(
-        s.inferred
-          ? { profile: 'rdfs', inferred: s.inferred, head: s.head, commit: s.head, stale: false }
+        s.inferred || s.stale !== false || s.removed.length
+          ? { profile: 'rdfs', inferred: s.inferred, head: s.head, commit: s.head, stale: s.stale }
           : { reasoning: null, head: s.head },
       );
-    if (path === '/$/reason/ds/explain') return json(why([tree(leaf(G))]).explanation);
+    if (path === '/$/reason/ds/explain') return json(why([tree(leaf(s.leafGraph))]).explanation);
     if (path === '/$/queries/ds') return json({ queries: s.queries });
-    if (path.startsWith('/$/queries/ds/')) return json({ query: 'SELECT ?x { ?x ?p ?o }' });
+    if (path.startsWith('/$/queries/ds/')) {
+      const name = path.split('/').at(-1)!;
+      return json({ name, query: 'SELECT ?x { ?x ?p ?o }', version, ...s.definition?.(name) });
+    }
     if (path.includes('/sparql')) {
       if (body.includes('urn:x-sparkles:inferred> { ?s ?p ?o }')) {
         const t = triple('urn:kept');
@@ -334,7 +445,20 @@ function serve(o: Server = {}) {
           meta: { totalRows: 1, sentRows: 1 },
         });
       }
-      return json(result(path.startsWith('/ds@') ? ['urn:a'] : ['urn:a', 'urn:b']));
+      if (body.includes('?elsewhere')) {
+        const rows = Array.from({ length: s.facts }, (_, i) => {
+          const t = triple(`urn:fact${i}`);
+          return [t.s, t.p, t.o, { type: 'literal', value: String(i % 2 === 1) }];
+        });
+        return json({ vars: ['s', 'p', 'o', 'elsewhere'], rows, meta: {} });
+      }
+      const onDraft = path.startsWith('/ds@');
+      const state = {
+        commit: onDraft ? s.head + 1 : s.head,
+        datasetId: onDraft ? draftId : datasetId,
+        ...s.served?.(path),
+      };
+      return json(result(onDraft ? ['urn:a'] : ['urn:a', 'urn:b'], state));
     }
     if (path.endsWith('/claims/resolve'))
       return json({ resolved: [{ key: 'claim', record: { recordDigest: digest } }] });
@@ -382,8 +506,15 @@ function serve(o: Server = {}) {
           committed: false,
           outcome: 'commit',
           wouldCommit: true,
-          commit: { seq: s.head + 1, parent: s.head, inserted: 0, deleted: 1 },
-          changes: { limit: 200, total: 1, truncated: false, quads: [quad] },
+          commit: { seq: s.head + 1, parent: s.head, inserted: 0, deleted: s.facts },
+          changes: {
+            limit: 200,
+            total: s.facts,
+            truncated: s.facts > 200,
+            quads: Array.from({ length: Math.min(200, s.facts) }, (_, i) =>
+              i ? { ...quad, subject: `<urn:leaf${i}>` } : quad,
+            ),
+          },
           ...(compare
             ? {
                 entailments: {
@@ -406,7 +537,7 @@ function serve(o: Server = {}) {
     }
     throw new Error(`Unexpected request ${path}`);
   });
-  return { calls, set: (over: Server) => Object.assign(s, over) };
+  return { calls, set: (over: Partial<Server>) => Object.assign(s, over) };
 }
 
 const live = () => new AbortController().signal;
@@ -429,11 +560,44 @@ describe('a preview', () => {
   it('keeps capped counts explicit', async () => {
     serve({ removed: [triple('urn:gone')], removedCount: 9, inferred: 500 });
     const p = await previewWithdrawal('ds', graph, live());
-    expect(bucket(p, 'lost').total).toBe(9);
+    expect(bucket(p, 'lost').total).toBe(1 + 9);
     // the derivation of the examined one uses the graph, and the diff is cut
     expect(verdicts(p, 'inference')['urn:kept']).toBe('unknown');
     expect(bucket(p, 'unknown').total).toBe(1 + 498);
     expect(bucket(p, 'survives').total).toBe(0);
+  });
+
+  it('does not read a cut list of deletions as proof that a premise stays', async () => {
+    const source = { kind: 'source' as const, iri: 'urn:s' };
+    const of = async (facts: number) => {
+      serve({ removed: [triple('urn:gone')], removedCount: 9, facts, leafGraph: 'urn:h' });
+      return verdicts(await previewWithdrawal('ds', source, live()), 'inference')['urn:kept'];
+    };
+    expect(await of(300)).toBe('unknown');
+    // a whole list shows that the only derivation avoids the source
+    expect(await of(2)).toBeUndefined();
+  });
+
+  it('lists the facts of a graph and counts the ones it leaves out', async () => {
+    serve({ inferred: 0, facts: 101 });
+    const p = await previewWithdrawal('ds', graph, live());
+    expect(bucket(p, 'lost').total).toBe(50);
+    expect(bucket(p, 'survives').total).toBe(50);
+    serve({ inferred: 0, facts: 5 });
+    const small = await previewWithdrawal('ds', graph, live());
+    expect(verdicts(small, 'fact')['urn:fact1']).toBe('survives');
+    expect(bucket(small, 'lost').total).toBe(3);
+    expect(bucket(p, 'unknown').total).toBe(1);
+  });
+
+  it('reports losses when no inference was recorded, and stale coverage as unknown', async () => {
+    serve({ inferred: 0, removed: [triple('urn:gone')] });
+    const p = await previewWithdrawal('ds', graph, live());
+    expect(verdicts(p, 'inference')).toMatchObject({ 'urn:gone': 'lost' });
+    serve({ inferred: 0, stale: true });
+    const stale = await previewWithdrawal('ds', graph, live());
+    expect(bucket(stale, 'unknown').open).toBe(true);
+    expect(isIncomplete(stale)).toBe(true);
   });
 
   it('falls back to a preview without the comparison and calls the inference unknown', async () => {
@@ -456,7 +620,7 @@ describe('a preview', () => {
   });
 
   it('previews a claim with its projections and dependents', async () => {
-    serve({
+    const server = serve({
       inferred: 0,
       claim: {
         commit: 3,
@@ -474,6 +638,15 @@ describe('a preview', () => {
     expect(verdicts(p, 'fact')).toEqual({ 'urn:s': 'lost' });
     expect(verdicts(p, 'report')).toEqual({ 'urn:report': 'unknown' });
     expect(p.notes[0]).toContain('1 ended support removed no projected triple');
+    // its route cannot check the branch identity, so nothing is written, on a draft either
+    expect(p).toMatchObject({ canApply: false, blocked: CLAIM_PREVIEW_ONLY });
+    const calls = server.calls.length;
+    expect(await confirmWithdrawal('ds', p, live())).toMatchObject({
+      ok: false,
+      failure: { state: 'unsupported' },
+    });
+    await expect(compareAnswers('ds', p, live(), () => {})).rejects.toThrow('draft branch');
+    expect(server.calls).toHaveLength(calls);
   });
 });
 
@@ -501,12 +674,66 @@ describe('registered answers', () => {
     );
   });
 
+  it('reads every state at its commit', async () => {
+    const server = serve({ inferred: 0, queries: [{ name: 'all' }] });
+    const p = await previewWithdrawal('ds', graph, live());
+    await compareAnswers('ds', p, live(), () => {});
+    const reads = server.calls.filter((c) => c.body === 'SELECT ?x { ?x ?p ?o }');
+    expect(reads.map((c) => /at=commit(?::|%3A)(\d+)/.exec(c.path)?.[1])).toEqual(['3', '3', '4']);
+  });
+
+  it('is unknown when a read, a query or its inferences are not those compared', async () => {
+    const answer = async (over: Partial<Server>, during: Partial<Server> = {}) => {
+      const server = serve({ inferred: 0, queries: [{ name: 'all' }], ...over });
+      const p = await previewWithdrawal('ds', graph, live());
+      const done = await compareAnswers('ds', p, live(), () => server.set(during));
+      return done.items.find((i) => i.kind === 'answer')!;
+    };
+    expect((await answer({})).verdict).toBe('lost');
+    const wrong = { verdict: 'unknown', reason: expect.stringContaining('which state') };
+    expect(
+      await answer({ served: (path) => (path[3] === '@' ? { commit: 9 } : {}) }),
+    ).toMatchObject(wrong);
+    expect(
+      await answer({ served: (path) => (path[3] === '@' ? { datasetId: 'x' } : {}) }),
+    ).toMatchObject(wrong);
+    const moved = { verdict: 'unknown', reason: expect.stringContaining('query changed') };
+    const v2 = { version: 2, digest: 'sha256:v2', created: '' };
+    expect(await answer({ definition: () => ({ version: v2 }) })).toMatchObject(moved);
+    // the listing after the reads names another version
+    expect(await answer({}, { queries: [{ name: 'all', version: v2 }] })).toMatchObject(moved);
+  });
+
+  it('is unknown when an answer used stale inferences', async () => {
+    serve({ inferred: 0, queries: [{ name: 'all' }] });
+    const p = await previewWithdrawal('ds', graph, live());
+    const stub = globalThis.fetch;
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      const res = await stub(path, init);
+      if (path.includes('/sparql')) res.headers.set('Sparkles-Inferences', 'stale');
+      return res;
+    });
+    const done = await compareAnswers('ds', p, live(), () => {});
+    expect(done.items.find((i) => i.kind === 'answer')).toMatchObject({
+      verdict: 'unknown',
+      reason: expect.stringContaining('out of date'),
+    });
+  });
+
+  it('gives no verdict when the draft branch was replaced', async () => {
+    const server = serve({ inferred: 0, queries: [{ name: 'all' }] });
+    const p = await previewWithdrawal('ds', graph, live());
+    await expect(
+      compareAnswers('ds', p, live(), () => server.set({ draftId: datasetId })),
+    ).rejects.toThrow('removed or replaced');
+  });
+
   it('leaves queries past the limit unknown', async () => {
     const queries = Array.from({ length: ANSWER_LIMIT + 1 }, (_, i) => ({ name: `q${i}` }));
     serve({ inferred: 0, queries });
     const p = await previewWithdrawal('ds', graph, live());
     const done = await compareAnswers('ds', p, live(), () => {});
-    expect(bucket(done, 'lost').total).toBe(ANSWER_LIMIT);
+    expect(bucket(done, 'lost').total).toBe(1 + ANSWER_LIMIT);
     expect(verdicts(done, 'answer')[`q${ANSWER_LIMIT}`]).toBe('unknown');
   });
 });
