@@ -11,6 +11,7 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -173,20 +174,40 @@ class Advisories(unittest.TestCase):
 
     def test_the_bundled_packages_are_scanned_with_the_production_ones(self):
         for lock, notices in advisories.BUNDLED.items():
-            names = advisories.bundled_packages((ROOT / notices).read_text(), notices)
+            # this also checks that the lockfile holds every version of the table
+            packages = advisories.bundled_packages(
+                (ROOT / notices).read_text(), (ROOT / lock).read_text(), notices)
+            names = {name for name, _ in packages}
             self.assertLessEqual({"svelte", "@sveltejs/kit", "devalue", "sigma"}, names)
             self.assertNotIn("Package", names)
-            packages = (ROOT / lock).read_text()
-            for name in names:
-                self.assertRegex(packages, rf"(?m)^  '?{re.escape(name)}@")
+        table = "| svelte | 5.0.0 | MIT | LICENSE |\n| @sveltejs/kit | 2.0.0 | MIT | LICENSE |\n"
+        lock = "packages:\n\n  '@sveltejs/kit@2.0.0':\n    x: y\n\n  svelte@5.0.0:\n"
+        self.assertEqual(advisories.bundled_packages(table, lock, "x"),
+                         {("svelte", "5.0.0"), ("@sveltejs/kit", "2.0.0")})
         with self.assertRaisesRegex(advisories.ScanError, "names no svelte"):
-            advisories.bundled_packages("| sigma | 3.0.3 | MIT | LICENSE |", "x")
+            advisories.bundled_packages("| sigma | 3.0.3 | MIT | LICENSE |", lock, "x")
+        with self.assertRaisesRegex(advisories.ScanError, "not in the lockfile: svelte@5.0.0;"):
+            advisories.bundled_packages(table, lock.replace("svelte@5.0.0", "svelte@5.0.1"), "x")
 
-        def finding(package, advisory="GHSA-aaaa-bbbb-cccc"):
-            return {"id": advisory, "package": package}
-        found = advisories.bundled_findings(
-            [finding("sigma")], [finding("sigma"), finding("svelte"), finding("typescript")], {"sigma", "svelte"})
-        self.assertEqual([f["package"] for f in found], ["sigma", "svelte"])
+    def test_a_bundled_finding_names_the_versions_that_ship(self):
+        def finding(package, *versions, advisory="GHSA-aaaa-bbbb-cccc"):
+            return {"id": advisory, "package": package, "versions": list(versions)}
+        production = [finding("sigma", "3.0.0")]
+        everything = [
+            # one version is a production dependency, one is bundled and one is a build tool's
+            finding("sigma", "1.0.0", "2.0.0", "3.0.0"),
+            finding("svelte", "4.0.0", "5.0.0"),
+            finding("svelte", "5.0.0", advisory="GHSA-dddd-eeee-ffff"),
+            # only a version that is not bundled is affected
+            finding("devalue", "1.0.0"),
+            finding("typescript", "5.0.0"),
+        ]
+        bundled = {("sigma", "2.0.0"), ("svelte", "5.0.0"), ("devalue", "5.0.0")}
+        found = advisories.bundled_findings(production, everything, bundled)
+        self.assertEqual([(f["id"][5:9], f["package"], f["versions"]) for f in found],
+                         [("aaaa", "sigma", ["2.0.0", "3.0.0"]), ("aaaa", "svelte", ["5.0.0"]),
+                          ("dddd", "svelte", ["5.0.0"])])
+        self.assertEqual(production, [finding("sigma", "3.0.0")])
 
     def test_debian_packages_fail_once_debian_has_a_fix(self):
         for state, count in (("fixed", 1), ("not-fixed", 0), ("wont-fix", 0), ("unknown", 0)):
@@ -209,7 +230,7 @@ class Advisories(unittest.TestCase):
                 self.assertRaisesRegex(advisories.ScanError, "docker or podman"):
             advisories.scan_image(ROOT, pathlib.Path("unused"))
 
-        def scan(status):
+        def scan(status, packages="adduser 3.134 all\nlibssl3 3.0.22-1 arm64\n"):
             calls = []
 
             def run(command, *_, **__):
@@ -217,7 +238,7 @@ class Advisories(unittest.TestCase):
                 if "build" in command:
                     (out / "image.id").write_text("sha256:abc\n")
                 if "run" in command:
-                    return "libssl3 3.0.22-1 amd64\n"
+                    return packages
                 return json.dumps({**debian("not-fixed"), "descriptor": {"db": {"status": status}}})
             with tempfile.TemporaryDirectory() as d:
                 out = pathlib.Path(d)
@@ -231,13 +252,93 @@ class Advisories(unittest.TestCase):
                         cleanup.assert_called_once()
                         self.assertEqual(cleanup.call_args.args[0], ["docker", "rmi", "sha256:abc"])
 
-        (found, sources), calls = scan({"built": "2026-12-09T00:00:00Z", "valid": True})
-        self.assertEqual(len(found), 1)
-        self.assertEqual(sources["Dockerfile"]["packages"], ["libssl3 3.0.22-1 amd64"])
+        current = {"built": "2026-12-09T00:00:00Z", "valid": True}
+        (found, sources), calls = scan(current)
+        self.assertEqual([f["architectures"] for f in found], [["arm64"]])
+        self.assertEqual(sources["Dockerfile"]["packages"],
+                         {"arm64": ["adduser 3.134 all", "libssl3 3.0.22-1 arm64"]})
         self.assertIn("--no-cache", calls[0])
-        for status in ({}, {"built": "2026-12-09T00:00:00Z", "valid": False}):
+        for status in ({}, {**current, "valid": False}):
             with self.assertRaisesRegex(advisories.ScanError, "no valid database"):
                 scan(status)
+        for packages in ("adduser 3.134 all\n", "libssl3 3.0.22-1 riscv64\n"):
+            with self.assertRaisesRegex(advisories.ScanError, "unexpected architectures"):
+                scan(current, packages)
+
+    def images(self, **docs):
+        """The findings of one grype document for each architecture."""
+        with tempfile.TemporaryDirectory() as d:
+            for i, (arch, doc) in enumerate(docs.items(), 1):
+                status = {"built": f"2026-12-0{i}T00:00:00Z", "valid": True}
+                (pathlib.Path(d) / f"{arch}.json").write_text(json.dumps(
+                    {"packages": [f"libssl3 1 {arch}"], "grype": {**doc, "descriptor": {"db": {"status": status}}}}))
+            return advisories.scan_image(ROOT, pathlib.Path("unused"), pathlib.Path(d))
+
+    def test_a_fix_for_one_architecture_fails_the_scan(self):
+        clean = {**debian(), "matches": []}
+        found, sources = self.images(amd64=clean, arm64=debian())
+        self.assertIn("high severity on arm64", self.judge(found)[0])
+        self.assertEqual(sources["Dockerfile"]["packages"], {a: [f"libssl3 1 {a}"] for a in ("amd64", "arm64")})
+        self.assertEqual(sources["Dockerfile"]["database"]["last-updated"], "2026-12-01T00:00:00Z")
+        # Debian has built the fix for one architecture only
+        found, _ = self.images(amd64=debian("not-fixed"), arm64=debian())
+        self.assertEqual([(f["class"], f["architectures"]) for f in found],
+                         [("not-fixed", ["amd64"]), ("fixed", ["arm64"])])
+        self.assertEqual(len(self.judge(found)), 1)
+        # one defect in two versions is one finding
+        newer = debian()
+        newer["matches"][0]["artifact"]["version"] = "3.0.22-1+b1"
+        found, _ = self.images(amd64=debian(), arm64=newer)
+        self.assertEqual([(f["versions"], f["architectures"]) for f in found],
+                         [(["3.0.22-1", "3.0.22-1+b1"], ["amd64", "arm64"])])
+
+    def test_the_images_of_every_released_architecture_are_needed(self):
+        for docs in ({}, {"amd64": debian()}, {"amd64": debian(), "arm64": debian(), "riscv64": debian()}):
+            with self.assertRaisesRegex(advisories.ScanError, "needs the inventories of amd64 and arm64"):
+                self.images(**docs)
+        released = (ROOT / ".github/workflows/server-artifacts.yml").read_text().split("\n  images:\n")[1]
+        released = re.findall(r"\{arch: (\w+), .*runner: ([\w.-]+)\}", released)
+        self.assertEqual([arch for arch, _ in released], list(advisories.IMAGE_ARCHITECTURES))
+        workflow = (ROOT / ".github/workflows/advisories.yml").read_text()
+        image, scan = workflow.split("\n  image:\n")[1].split("\n  scan:\n")
+        self.assertEqual(re.findall(r"\{arch: (\w+), runner: ([\w.-]+)\}", image), released)
+        self.assertIn("advisories.py --image-only\n", image)
+        self.assertIn("    needs: image\n", scan)
+        self.assertRegex(scan, r"advisories\.py --images \S+\n")
+
+    def test_an_exception_for_another_architecture_is_not_stale(self):
+        text = POLICY + EXCEPTION.replace("RUSTSEC-2026-0001", "CVE-2026-10001").replace("Cargo.lock", "Dockerfile")
+        policy = self.policy(text)
+        self.assertEqual(advisories.judge([], *policy, TODAY, ("Dockerfile",)), [])
+        self.assertIn("matches nothing", advisories.judge([], *policy, TODAY)[0])
+
+    def test_the_settings_of_the_host_do_not_reach_a_scanner(self):
+        settings = {"GRYPE_ONLY_NOTFIXED": "true", "GRYPE_EXCLUDE": "/var", "npm_config_audit_level": "critical",
+                    "PNPM_CONFIG_DEV": "true"}
+        with mock.patch.dict(advisories.os.environ, {**settings, "KEPT": "yes"}):
+            code = "import json, os; print(json.dumps(dict(os.environ)))"
+            env = json.loads(advisories.run([sys.executable, "-c", code], ROOT, "x", env={"GRYPE_DB_CACHE_DIR": "db"}))
+        self.assertEqual({k for k in env if k.upper().startswith(("GRYPE_", "NPM_", "PNPM_"))}, {"GRYPE_DB_CACHE_DIR"})
+        self.assertEqual(env["KEPT"], "yes")
+
+        calls = []
+
+        def run(command, cwd, *_, env=None, **__):
+            calls.append((command, cwd, env))
+            return json.dumps({"advisories": {}} if command[0] == "pnpm" else cargo())
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(advisories, "run", run), \
+                mock.patch.object(advisories, "cargo_audit", return_value=pathlib.Path("cargo-audit")):
+            home = pathlib.Path(d) / "cargo-home"
+            home.mkdir()
+            (home / "audit.toml").write_text('[advisories]\nignore = ["RUSTSEC-2026-0001"]\n')
+            advisories.scan_cargo(ROOT, pathlib.Path(d))
+            self.assertEqual(list(home.iterdir()), [])
+            for _, cwd, env in calls:
+                self.assertEqual((cwd, env), (home, {"CARGO_HOME": str(home)}))
+            calls.clear()
+            advisories.scan_npm(ROOT, pathlib.Path(d))
+        for command, _, _ in calls:
+            self.assertEqual(command[command.index("--audit-level") + 1], "low")
 
     def test_every_cargo_scan_fetches_the_database(self):
         # cargo-audit names the database's commit and date only in a scan that fetches it

@@ -1568,23 +1568,32 @@ tracked lockfile outside `testsuite` is in neither list.
 
 Svelte and SvelteKit are development dependencies that `--prod` leaves out, although their
 code is in the UI bundle. The UI build writes `THIRD_PARTY_LICENSES-UI.md` from the packages
-it puts in the bundle, and CI compares the two, so the scan takes the names from that file.
+it puts in the bundle, and CI compares the two, so the scan takes the names and versions
+from that file. It stops when a version there is not in the lockfile. A finding lists the
+affected versions that are in the bundle or among the production dependencies.
 The list also contains Vite and Rolldown, which add small helpers to the bundle. An advisory
 for the development server of Vite therefore fails the scan until Vite is updated or an
 exception accepts it.
 
 The image scan needs Docker or Podman. It builds the `base` stage without the layer cache,
 so it sees the packages that a release would install at that moment. Every image starts from
-that stage and adds no Debian packages, which a test checks. The scan runs for the
-architecture of its host. Debian gives both released architectures the same package
-versions, apart from a short delay when one of them builds later.
+that stage and adds no Debian packages, which a test checks. Debian can publish a fixed
+package for one architecture before the other, so the workflow scans the amd64 and arm64
+images on a native runner each, with `--image-only`. Its last job reads both inventories
+with `--images` and stops when one is missing. A finding names its architectures, and it
+fails when Debian has fixed it in either. A local run scans only the architecture that its
+host builds, so it does not replace the workflow before a release.
+
+The settings of the host do not change the result. The script removes the environment
+variables that configure `grype` and `pnpm`, gives `grype` an empty configuration and
+`cargo-audit` an empty Cargo home, and sets the audit level of `pnpm` itself.
 
 The scan exits with status 1 when a finding needs a decision and with status 2 when a
 scanner could not run, so an unreachable registry never counts as a clean result.
 `.artifacts/advisories/report.json` records the findings, the date of each database, the
 commit of the RustSec database, the time of each registry query and the versions of the
-Debian packages. The workflow keeps the report and the scanners' own output as an artifact
-for 90 days.
+Debian packages. The workflow keeps the report, the image inventories and the scanners' own
+output as artifacts for 90 days.
 
 A server release waits for the scan before it builds anything. The publish jobs of
 `python-wheels.yml`, `jvm-bindings.yml` and `node-packages.yml` also wait for it, so a

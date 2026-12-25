@@ -8,6 +8,10 @@ matches the Debian packages of the container images, for which the image stage t
 image starts from is built with Docker or Podman. No project code is compiled. The policy
 and the accepted findings are in `.github/advisory-exceptions.toml`.
 
+A run scans the image of the architecture that its host builds. The workflow runs
+`--image-only` on a host of each released architecture and gives the results to one full
+scan with `--images`, so that both are judged together.
+
 The exit status is 0 when nothing needs a decision, 1 for a finding or an exception that
 does, and 2 when a scan could not run. The report, the scanners' own output and the age
 of the databases go to `.artifacts/advisories`.
@@ -52,6 +56,9 @@ VENDORED = ["vendor/oxrdfxml/Cargo.toml", "vendor/spargebra/Cargo.toml"]
 # and that no later stage installs Debian packages.
 IMAGE = "Dockerfile"
 IMAGE_STAGE = "base"
+# The architectures of the released images. Debian can build a package later for one of them,
+# so each has its own packages and its own fixes. A test compares this with the release.
+IMAGE_ARCHITECTURES = ("amd64", "arm64")
 SCANNED = [*CARGO, *VENDORED, *NPM, IMAGE]
 # Tracked lockfiles that no release ships. A test checks that every tracked lockfile is
 # in CARGO, NPM or this list.
@@ -77,6 +84,10 @@ GRYPE_SHA256 = {
     "darwin_amd64": "99d9e657523dd7299c7ec382ce1ee42749bbd8a1dce9f04dc4fcd4d35b83422e",
     "darwin_arm64": "0b7a3ebc5060c8b5d45c3f888c8d51c7d07b722326618c4bd3b1cfcffc5ed2e8",
 }
+
+# Prefixes of the environment variables that configure the scanners. A setting of the host
+# such as GRYPE_ONLY_NOTFIXED would hide findings, so no scanner sees one.
+SCANNER_SETTINGS = ("GRYPE_", "NPM_CONFIG_", "PNPM_CONFIG_")
 
 CARGO_KINDS = {"vulnerability", "unsound", "unmaintained", "yanked", "notice"}
 NPM_SEVERITIES = {"info", "low", "moderate", "high", "critical"}
@@ -247,19 +258,31 @@ def debian_findings(doc, source):
         raise ScanError(f"{source}: unexpected grype output: {e!r}") from e
 
 
-def bundled_packages(text, source):
-    """The npm packages in the table of the UI's license notices."""
-    names = set(re.findall(r"^\| ((?:@[^\s/|]+/)?[^\s/|]+) \| \d[^|]* \|", text, re.M))
+def bundled_packages(text, lockfile, source):
+    """The names and versions of the npm packages in the table of the UI's license notices,
+    each of which must be in the text of the LOCKFILE."""
+    packages = set(re.findall(r"^\| ((?:@[^\s/|]+/)?[^\s/|]+) \| (\d[^\s|]*) \|", text, re.M))
     # the framework is in every bundle, so its absence means that the table was not read
-    if not {"svelte", "@sveltejs/kit"} <= names:
+    if not {"svelte", "@sveltejs/kit"} <= {name for name, _ in packages}:
         raise ScanError(f"{source}: the package table names no svelte or @sveltejs/kit")
-    return names
+    # an old table would match none of the versions that the audit reports
+    locked = set(re.findall(r"^  '?((?:@[^\s/@]+/)?[^\s/@]+)@(\d[^\s:'(]*)'?:", lockfile, re.M))
+    if stale := sorted(packages - locked):
+        raise ScanError(f"{source}: not in the lockfile: {', '.join('@'.join(p) for p in stale)}; "
+                        "run `mise run licenses`")
+    return packages
 
 
 def bundled_findings(production, everything, bundled):
-    """PRODUCTION, and the findings of EVERYTHING in the BUNDLED packages that it lacks."""
-    seen = {(f["id"], f["package"]) for f in production}
-    return production + [f for f in everything if f["package"] in bundled and (f["id"], f["package"]) not in seen]
+    """PRODUCTION, and the findings of EVERYTHING in the BUNDLED names and versions. A finding
+    of both is listed once with the versions of both."""
+    merged = {(f["id"], f["package"]): dict(f) for f in production}
+    for f in everything:
+        versions = {v for v in f["versions"] if (f["package"], v) in bundled}
+        if versions:
+            kept = merged.setdefault((f["id"], f["package"]), {**f, "versions": []})
+            kept["versions"] = sorted({*kept["versions"], *versions})
+    return list(merged.values())
 
 
 def vendored_lockfile(manifest, source):
@@ -279,8 +302,9 @@ def fail_key(source):
     return "npm-fail" if source in NPM else "cargo-fail"
 
 
-def judge(findings, policy, exceptions, today):
-    """Give each finding a status, and return the problems that need a decision."""
+def judge(findings, policy, exceptions, today, partial=()):
+    """Give each finding a status, and return the problems that need a decision. An exception
+    may match nothing in the sources of PARTIAL, which were not scanned completely."""
     problems, used = [], set()
     for f in findings:
         failing = policy[fail_key(f["lockfile"])]
@@ -298,7 +322,7 @@ def judge(findings, policy, exceptions, today):
     problems += [f"{EXCEPTIONS}: {p}" for p in date_problems(exceptions, today)]
     for i, x in enumerate(exceptions):
         for lock in x["lockfiles"]:
-            if (i, lock) not in used:
+            if (i, lock) not in used and lock not in partial:
                 problems.append(f"{EXCEPTIONS}: the exception for {x['id']} matches nothing in {lock}; remove it")
     return problems
 
@@ -360,10 +384,12 @@ def grype(out):
 
 def run(command, cwd, what, statuses=(0, 1), quiet=False, env=None):
     """The standard output of a scanner, which exits 1 when it finds something. A QUIET
-    command may print nothing."""
+    command may print nothing. ENV is added to the environment of this process, without the
+    variables that configure a scanner."""
+    inherited = {k: v for k, v in os.environ.items() if not k.upper().startswith(SCANNER_SETTINGS)}
     try:
         p = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, text=True, timeout=600,
-                           env={**os.environ, **(env or {})})
+                           env={**inherited, **(env or {})})
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ScanError(f"{what}: {e}") from e
     if p.returncode not in statuses or not (quiet or p.stdout.strip()):
@@ -378,11 +404,17 @@ def raw_name(source):
 def scan_cargo(root, out):
     findings, sources = [], {}
     binary = cargo_audit(out)
+    # cargo-audit reads the ignored advisories of an audit.toml in Cargo's home and below the
+    # working directory, so both are a directory that holds none
+    home = out / "cargo-home"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
 
     def audit(source, lockfile):
         # Every scan fetches the database, because cargo-audit names its commit and date
         # only then.
-        text = run([binary, "audit", "--json", "--db", out / "advisory-db", "--file", lockfile], root, source)
+        text = run([binary, "audit", "--json", "--db", out / "advisory-db", "--file", lockfile], home, source,
+                   env={"CARGO_HOME": str(home)})
         (out / raw_name(source)).write_text(text)
         doc = parse_json(text, source)
         findings.extend(cargo_findings(doc, source))
@@ -406,13 +438,14 @@ def scan_npm(root, out):
     findings, sources = [], {}
     for lock in NPM:
         def audit(name, *args):
-            text = run(["pnpm", "audit", *args, "--json"], (root / lock).parent, lock)
+            # the level is explicit, since an .npmrc can raise it
+            text = run(["pnpm", "audit", *args, "--audit-level", "low", "--json"], (root / lock).parent, lock)
             (out / raw_name(name)).write_text(text)
             return npm_findings(parse_json(text, lock), lock)
 
         found, scanner = audit(lock, "--prod"), "pnpm audit --prod"
         if notices := BUNDLED.get(lock):
-            bundled = bundled_packages((root / notices).read_text(), notices)
+            bundled = bundled_packages((root / notices).read_text(), (root / lock).read_text(), notices)
             found = bundled_findings(found, audit(f"{lock}-all"), bundled)
             scanner += f", and pnpm audit for the packages of {notices}"
         findings += found
@@ -420,8 +453,9 @@ def scan_npm(root, out):
     return findings, sources
 
 
-def scan_image(root, out):
-    """The Debian packages of the image stage that every container image starts from."""
+def image_inventory(root, out):
+    """Build the image stage that every container image starts from, and write its Debian
+    packages and their vulnerabilities to a file named by the architecture."""
     engine = next((e for e in ("docker", "podman") if shutil.which(e)), None)
     if engine is None:
         raise ScanError(f"{IMAGE}: building the image stage needs docker or podman")
@@ -447,22 +481,61 @@ def scan_image(root, out):
         archive.unlink(missing_ok=True)
         image_id.unlink(missing_ok=True)
         subprocess.run([engine, "rmi", image], capture_output=True, check=False)
-    (out / raw_name(IMAGE)).write_text(text)
-    doc = parse_json(text, IMAGE)
-    status = ((doc.get("descriptor") or {}).get("db") or {}).get("status") or {}
-    if not status.get("built") or not status.get("valid"):
-        raise ScanError(f"{IMAGE}: grype names no valid database")
-    findings = debian_findings(doc, IMAGE)
-    source = {"scanner": f"grype {GRYPE}", "database": {"last-updated": status["built"], "from": status.get("from")},
-              "distribution": doc["distro"].get("version"), "packages": packages}
+    # the image is asked, because the engine can build for another architecture than the host's
+    names = {p.split()[-1] for p in packages} - {"all"}
+    if len(names) != 1 or not names <= set(IMAGE_ARCHITECTURES):
+        raise ScanError(f"{IMAGE}: packages of unexpected architectures: {', '.join(sorted(names))}")
+    path = out / "images" / f"{names.pop()}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"packages": packages, "grype": parse_json(text, IMAGE)}) + "\n")
+    return path
+
+
+def image_findings(paths):
+    """The findings of the inventories at PATHS, one for each architecture. A finding of
+    several architectures is listed once, unless Debian has fixed it in only some of them."""
+    merged, databases, packages = {}, [], {}
+    for path in paths:
+        try:
+            inventory = parse_json(path.read_text(), path.name)
+            doc, packages[path.stem] = inventory["grype"], inventory["packages"]
+            status = doc["descriptor"]["db"]["status"]
+        except (OSError, KeyError, TypeError) as e:
+            raise ScanError(f"{IMAGE}: cannot read the inventory {path.name}: {e!r}") from e
+        if not status.get("built") or not status.get("valid"):
+            raise ScanError(f"{IMAGE}: grype names no valid database")
+        databases.append({"last-updated": status["built"], "from": status.get("from")})
+        for f in debian_findings(doc, IMAGE):
+            kept = merged.setdefault((f["id"], f["package"], f["class"]), {**f, "architectures": []})
+            for key, values in (("versions", f["versions"]), ("patched", f["patched"]),
+                                ("architectures", [path.stem])):
+                kept[key] = sorted({*kept[key], *values})
+    findings = list(merged.values())
+    for f in findings:
+        f["title"] += f" on {' and '.join(f['architectures'])}"
+    # the older database, since the report states how old the advisories are
+    source = {"scanner": f"grype {GRYPE}", "database": min(databases, key=lambda d: d["last-updated"]),
+              "packages": packages}
     return findings, {IMAGE: source}
 
 
-def scan(root, out):
+def scan_image(root, out, images=None):
+    """The Debian packages of the images, from the inventories in the directory IMAGES, or
+    of the architecture that this host builds."""
+    if images is None:
+        return image_findings([image_inventory(root, out)])
+    paths = sorted(images.glob("*.json"))
+    if [p.stem for p in paths] != sorted(IMAGE_ARCHITECTURES):
+        raise ScanError(f"{IMAGE}: needs the inventories of {' and '.join(IMAGE_ARCHITECTURES)}, "
+                        f"not of {', '.join(p.stem for p in paths) or 'none'}")
+    return image_findings(paths)
+
+
+def scan(root, out, images=None):
     """Every finding of what a release ships, and where the advisories came from."""
     findings, sources = [], {}
-    for part in (scan_cargo, scan_npm, scan_image):
-        found, origin = part(root, out)
+    for part, args in ((scan_cargo, ()), (scan_npm, ()), (scan_image, (images,))):
+        found, origin = part(root, out, *args)
         findings += found
         sources.update(origin)
     return findings, sources
@@ -488,6 +561,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--check-policy", action="store_true",
                         help="check the exception file and its dates without a scan or the network")
+    parser.add_argument("--image-only", action="store_true",
+                        help="only write the inventory of this host's image to .artifacts/advisories/images")
+    parser.add_argument("--images", type=pathlib.Path, metavar="DIR",
+                        help="read the image inventories of every released architecture from DIR")
     args = parser.parse_args(argv)
     today = datetime.datetime.now(datetime.timezone.utc).date()
     try:
@@ -501,14 +578,18 @@ def main(argv=None):
         out.mkdir(parents=True, exist_ok=True)
         # a failed scan must not leave an earlier run's report
         (out / "report.json").unlink(missing_ok=True)
-        findings, sources = scan(ROOT, out)
+        if args.image_only:
+            print(image_inventory(ROOT, out))
+            return 0
+        findings, sources = scan(ROOT, out, args.images)
     except PolicyError as e:
         print(f"advisories: {EXCEPTIONS}: {e}", file=sys.stderr)
         return 1
     except ScanError as e:
         print(f"advisories: the scan did not run: {e}", file=sys.stderr)
         return 2
-    problems = judge(findings, policy, exceptions, today)
+    # an exception for another architecture's image is not stale
+    problems = judge(findings, policy, exceptions, today, () if args.images else (IMAGE,))
     report = {"scannedAt": now(), "owner": policy["owner"], "sources": sources,
               "problems": problems, "findings": findings}
     (out / "report.json").write_text(json.dumps(report, indent=2, default=str) + "\n")

@@ -272,6 +272,8 @@
   the UI bundle, which include Svelte and SvelteKit, and the vendored `spargebra` and
   `oxrdfxml`. The Python, JVM and npm packages wait for a clean scan before they are
   published.
+- The scan covers the amd64 and arm64 images, and a fix that Debian has published for only
+  one of them fails it. Settings of the host for the scanners no longer change its result.
 - Fixed the scan, which stopped after the first Cargo lockfile with "cargo-audit names no
   database date" and so reported no findings.
 - The workflows that publish packages, images and releases pin their GitHub Actions to

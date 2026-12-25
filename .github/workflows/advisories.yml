@@ -36,7 +36,34 @@ permissions:
   contents: read
 
 jobs:
+  # Debian can publish a fix for one architecture before the other, so the packages of both
+  # released images are scanned, each on a runner that builds it without emulation.
+  image:
+    name: Scan image packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to commits, and the comment names the tag each came from.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/advisories.py --image-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: advisories-image-${{ matrix.arch }}
+          path: .artifacts/advisories/images/${{ matrix.arch }}.json
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 90
+
   scan:
+    needs: image
     name: Scan shipped dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -51,7 +78,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - run: python3 scripts/advisories.py
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {pattern: 'advisories-image-*', path: .artifacts/images, merge-multiple: true}
+      - run: python3 scripts/advisories.py --images .artifacts/images
       # The report names the age of each database and the date of each query.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
