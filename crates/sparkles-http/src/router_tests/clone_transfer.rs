@@ -425,9 +425,10 @@ async fn an_export_takes_the_deadline_it_is_given() {
 async fn an_exports_deadline_includes_its_wait_for_memory() {
     let dir = tempfile::tempdir().unwrap();
     let timeout = Duration::from_secs(600);
+    // the bulk load of the data reserves at least 128 MiB of the pool
+    let memory = Some(256 << 20);
     let mut st =
-        AppState::with_memory(dir.path(), StoreOptions::default(), timeout, Some(64 << 20))
-            .unwrap();
+        AppState::with_memory(dir.path(), StoreOptions::default(), timeout, memory).unwrap();
     st.admission.wait = timeout;
     st.stream_idle_timeout = timeout;
     let st = Arc::new(st);
