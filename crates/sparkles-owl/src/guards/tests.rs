@@ -48,7 +48,7 @@ fn holds(g: &Guards, parts: &[&str]) {
 }
 
 #[track_caller]
-fn skipped(axiom: &str, reason: &str) {
+fn skipped(axiom: &str, reason: &'static str) {
     let g = guards(axiom);
     assert_eq!(g.shapes, 0, "{}", g.turtle);
     assert_eq!(g.enforced, 0);
