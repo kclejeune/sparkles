@@ -103,7 +103,9 @@ fn orient_first_row(ctx: &Ctx, node: &mut Node) {
 /// Turn the inner hash join below the projections of `node` into a symmetric one, which
 /// reads both inputs a few rows at a time, and tell whether it did. The symmetric join
 /// changes which pairs arrive first, so its inputs may have no effects. With spill, the
-/// join keeps the bounded partitioned path for a long search that finds too few pairs.
+/// join keeps the bounded partitioned path for a long search that finds too few pairs, and
+/// under a memory budget it stays unless both growing indexes fit
+/// ([`super::cursor::ripple::fits`]).
 fn ripple_join(ctx: &Ctx, node: &mut Node) -> bool {
     let join = below_projections(node);
     let key = match &join.kind {
@@ -125,6 +127,7 @@ fn ripple_join(ctx: &Ctx, node: &mut Node) -> bool {
             .iter()
             .any(|v| *v != key && join.children[1].vars.contains(v))
         || !plain(join, &mut MAX_NODES.clone())
+        || !super::cursor::ripple::fits(ctx, join)
     {
         return false;
     }

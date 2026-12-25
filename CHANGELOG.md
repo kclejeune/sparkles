@@ -256,8 +256,9 @@
   equality with a constant string.
 - A `LIMIT` of a few rows over an inner join of two large inputs reads both inputs a few
   rows at a time in a query that cannot spill, as `LIMIT 1` and `ASK` did, when the
-  estimates say that short prefixes hold enough rows. Such a join now also bounds the rows
-  it holds of its larger input, so a long search needs less memory.
+  estimates say that short prefixes hold enough rows and the memory budget has room. Such
+  a join now also bounds the rows it holds of its larger input, so a long search needs
+  less memory.
 
 ### Performance recovery
 

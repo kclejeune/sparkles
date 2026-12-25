@@ -800,6 +800,52 @@ fn exists_batch_does_not_suppress_observable_cache_rm() {
 }
 
 #[test]
+fn id_decided_filter_does_not_suppress_observable_cache_rm() {
+    // Regression (Astra P1): running the id-decided `?x = ?y` first would drop every row
+    // before `se:cacheRm()` ran.
+    use crate::sparql::svccache::{Parts, Rows, Slice, key};
+    use oxrdf::Literal;
+
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..3000usize {
+        ttl.push_str(&format!("ex:s{i} ex:from ex:a{i} ; ex:to ex:b{i} .\n"));
+    }
+    let s = store_ttl(&ttl);
+    let snap = s.snapshot();
+    let cache_key = key("", "http://e/sparql", "?s ?p ?o .", &[]);
+    for filter in [
+        "se:cacheRm() >= 0 && ?x = ?y",
+        "?x != ?y && se:cacheRm() >= 0 && ?x = ?y",
+    ] {
+        snap.results.service.put(
+            cache_key.clone(),
+            Parts::of("", "http://e/sparql", "?s ?p ?o ."),
+            Slice::ALL,
+            Arc::new(Rows {
+                vars: vec!["x".into()],
+                rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+            }),
+        );
+        assert!(snap.results.service.get(&cache_key, Slice::ALL).is_some());
+        let q = format!(
+            "PREFIX se: <http://jena.apache.org/service-enhancer#> \
+             SELECT ?s {{ ?s ex:from ?x ; ex:to ?y FILTER({filter}) }}"
+        );
+        let opts = QueryOptions {
+            no_cache: true,
+            service_cache_mgmt: true,
+            ..Default::default()
+        };
+        let (res, ..) = run_with_mode(snap.clone(), &q, &opts, false);
+        assert_eq!(res.len(), 0, "{filter}");
+        assert!(
+            snap.results.service.get(&cache_key, Slice::ALL).is_none(),
+            "se:cacheRm() must run before the rows are dropped: {filter}"
+        );
+    }
+}
+
+#[test]
 fn bind_exists_preserves_undef_on_fallback_error_in_mixed_batch() {
     // Regression (Sol P2):
     // 1. Mixed batched + fallback rows in `BIND(EXISTS/NOT EXISTS ...)` match per-row.

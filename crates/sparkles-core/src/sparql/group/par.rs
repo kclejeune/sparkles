@@ -157,6 +157,16 @@ mod slot_test_hook {
 }
 
 #[cfg(test)]
+pub(crate) const SCATTERED: u8 = 4;
+#[cfg(test)]
+pub(crate) const FOLDING: u8 = 5;
+#[cfg(test)]
+pub(crate) const ASSEMBLING: u8 = 6;
+
+/// Call `f` at the test points of a parallel grouping in `ctx`, with the phase: 1 to 3 are
+/// those of the low-cardinality `DISTINCT` path, and the key-hash path has [`SCATTERED`],
+/// [`FOLDING`] and [`ASSEMBLING`].
+#[cfg(test)]
 pub(crate) fn observe_low_card_distinct_slot_chunks(
     ctx: &Ctx,
     f: impl Fn(u8, usize, usize, u64) + Send + Sync + 'static,
@@ -3851,6 +3861,8 @@ fn run_hash_partitioned(
                     }
                 }
             }
+            #[cfg(test)]
+            slot_test_hook::observe(ctx, SCATTERED, end - start, 0);
             Ok(buckets)
         })
         .collect();
@@ -4027,6 +4039,8 @@ fn run_hash_partitioned(
                         ct.len = chunk.len();
                     }
 
+                    #[cfg(test)]
+                    slot_test_hook::observe(ctx, FOLDING, chunk.len(), chunk_cap);
                     let mut last_gathered_col: Option<usize> = None;
                     for (a, values) in computed_slice.iter().enumerate() {
                         if abort.load(Ordering::Relaxed) {
@@ -4187,6 +4201,8 @@ fn run_hash_partitioned(
             written += 1;
         }
     }
+    #[cfg(test)]
+    slot_test_hook::observe(ctx, ASSEMBLING, total_groups, 0);
     sort_order_map(ctx, &mut order_map, (len - 1) as u32)?;
 
     let mut out = Table::new(vars.to_vec());

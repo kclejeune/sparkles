@@ -6372,8 +6372,9 @@ fn hash_partitions_group_triple_terms_unbound_keys_and_equal_values_as_one_threa
     };
     let mut table = Table::new(vec![v_k, v_g, v_x]);
     for i in 0..20_000usize {
-        // integers, doubles and floats of equal value, triple terms and unbound keys
-        let n = i * 7 % 900;
+        // Each number is a key as an integer, a double, a float and in a triple term, and
+        // the fifth row of each run leaves the key unbound.
+        let n = i / 5 * 7 % 900;
         let key = match i % 5 {
             0 => int(&ctx, n as i64),
             1 => dbl(&ctx, n as f64),
@@ -6410,6 +6411,13 @@ fn hash_partitions_group_triple_terms_unbound_keys_and_equal_values_as_one_threa
         for charged in [false, true] {
             let label = format!("keys {keys:?}, charged {charged}");
             let (one, _) = run_whole_in_pool(1, &ctx, &table, keys, &aggs, charged).unwrap();
+            if keys.len() == 1 {
+                assert_eq!(
+                    one.len,
+                    4 * 900 + 1,
+                    "{label}: equal values are distinct keys"
+                );
+            }
             let (four, _, _, path) =
                 run_parallel_observing_path(4, &ctx, &table, keys, &aggs, charged).unwrap();
             assert_eq!(path, DispatchPath::KeyHash, "{label}");
@@ -6473,16 +6481,19 @@ fn hash_partitions_answer_or_refuse_under_every_memory_limit() {
     }
 }
 
-/// A query cancelled while its partitions scatter, fold or assemble gives the whole
-/// answer or `Cancelled`, never a partial one, and releases what it charged (item 1066).
+/// A query cancelled once its partitions are scattered, while they fold or before their
+/// groups are assembled ends with `Cancelled`, never with a partial answer, and releases
+/// what it charged (item 1066).
 #[test]
 fn hash_partitions_cancelled_while_running_release_their_memory() {
-    use std::sync::atomic::Ordering;
+    use super::group::par::{ASSEMBLING, DispatchPath, FOLDING, SCATTERED};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let base = ctx();
     let mut table = Table::new(vec![0, 1]);
-    for i in 0..200_000usize {
+    for i in 0..40_000usize {
         table.push_row(&[
-            int(&base, (i * 7 % 50_000) as i64),
+            int(&base, (i * 7 % 10_000) as i64),
             int(&base, (i % 17) as i64),
         ]);
     }
@@ -6491,25 +6502,31 @@ fn hash_partitions_cancelled_while_running_release_their_memory() {
         (11, over(AggregateFunction::Sum, 1, false)),
         (12, over(AggregateFunction::Count, 1, true)),
     ];
-    let (expected, _) = run_whole_in_pool(1, &base, &table, &[0], &aggs, false).unwrap();
-    for micros in [0, 100, 500, 2_000, 5_000, 10_000, 20_000] {
+    let (_, _, _, path) =
+        run_parallel_observing_path(4, &base, &table, &[0], &aggs, false).unwrap();
+    assert_eq!(path, DispatchPath::KeyHash);
+    for phase in [SCATTERED, FOLDING, ASSEMBLING] {
         let c = ctx().into_shared();
         let baseline = c.live_bytes();
         let cancel = c.cancel.clone();
-        let result = std::thread::scope(|s| {
-            s.spawn(move || {
-                std::thread::sleep(std::time::Duration::from_micros(micros));
-                cancel.store(true, Ordering::Relaxed);
+        let reached = Arc::new(AtomicUsize::new(0));
+        let seen = reached.clone();
+        let guard =
+            super::group::par::observe_low_card_distinct_slot_chunks(&c, move |at, _, _, live| {
+                if at == phase {
+                    assert!(live > baseline, "phase {at} holds charged memory");
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    cancel.store(true, Ordering::Relaxed);
+                }
             });
-            run_whole_in_pool(4, &c, &table, &[0], &aggs, true)
-        });
-        match result {
-            Ok((got, _)) => {
-                assert_tables_exact_eq(&c, &got, &expected, &format!("{micros} µs"));
-            }
-            Err(crate::error::Error::Cancelled) => {}
-            Err(other) => panic!("{micros} µs: {other:?}"),
-        }
-        assert_eq!(c.live_bytes(), baseline, "{micros} µs");
+        let result = run_whole_in_pool(4, &c, &table, &[0], &aggs, true);
+        drop(guard);
+        assert!(reached.load(Ordering::Relaxed) > 0, "phase {phase}");
+        assert!(
+            matches!(result, Err(crate::error::Error::Cancelled)),
+            "phase {phase}: {:?}",
+            result.map(|(t, _)| t.len)
+        );
+        assert_eq!(c.live_bytes(), baseline, "phase {phase}");
     }
 }

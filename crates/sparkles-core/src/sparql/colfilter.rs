@@ -1670,20 +1670,36 @@ impl CompiledFilter {
 /// Most conjuncts of one filter that [`decided`] tries.
 const MAX_DECIDED: usize = 16;
 
+/// What [`decided`] made of a filter, with the memory that holds it.
+pub(super) struct Decided<'c> {
+    /// The rows that pass every conjunct that the ids decide.
+    pub(super) keep: Vec<bool>,
+    /// The other conjuncts, in their order.
+    pub(super) rest: Vec<Expr>,
+    /// Covers `keep`.
+    pub(super) mask_charge: Charge<'c>,
+    /// Covers `rest`, and is held until those conjuncts have run.
+    pub(super) rest_charge: Charge<'c>,
+}
+
 /// The conjuncts of `exprs` that the raw ids of `t` decide on every row: the mask of the
 /// rows that pass them all, and the other conjuncts, which then read the terms of those
-/// rows only. `None` when there is no such conjunct or the table is small. A conjunct
-/// with one exceptional row is left whole to the general filter, which reads each
-/// distinct term once. The masks are optional memory, and a budget without room for
-/// them leaves the filter as it was.
-pub(super) fn decided(
-    ctx: &Ctx,
-    t: &Table,
-    exprs: &[Expr],
-) -> Result<Option<(Vec<bool>, Vec<Expr>)>> {
-    // An application callback in a conjunct must run in the conjunction's order, on the
-    // rows the generic filter gives it (spec P03 section 4).
-    if !ctx.opt.expr_cache || ctx.calls_extensions || t.len() < super::exprcache::MIN_ROWS {
+/// rows only. `None` when there is no such conjunct, the table is small, or evaluating a
+/// conjunct for fewer rows could be observed. A conjunct with one exceptional row is left
+/// whole to the general filter, which reads each distinct term once. The masks and the
+/// copies of the other conjuncts are optional memory, and a budget without room for them
+/// leaves the filter as it was.
+pub(super) fn decided<'c>(ctx: &'c Ctx, t: &Table, exprs: &[Expr]) -> Result<Option<Decided<'c>>> {
+    // An application callback, `se:cacheRm()` or another observable call in a conjunct
+    // must run in the conjunction's order, on the rows the generic filter gives it (spec
+    // P03 section 4).
+    if !ctx.opt.expr_cache
+        || ctx.calls_extensions
+        || t.len() < super::exprcache::MIN_ROWS
+        || exprs
+            .iter()
+            .any(|e| super::exprcache::observable(ctx, e).is_some())
+    {
         return Ok(None);
     }
     // The conjuncts in their order, from a stack that a long chain does not outgrow.
@@ -1698,11 +1714,11 @@ pub(super) fn decided(
             _ => conj.push(e),
         }
     }
-    let Some(_masks) = ctx.try_charge_optional(t.len() as u64 * 2) else {
+    let Some(mask_charge) = ctx.try_charge_optional(t.len() as u64 * 2) else {
         return Ok(None);
     };
     let mut keep: Option<Vec<bool>> = None;
-    let mut rest = Vec::new();
+    let mut rest: Vec<&Expr> = Vec::new();
     let mut mask = Vec::new();
     for e in conj {
         if !exact_mask(ctx, t, e, &mut mask)? {
@@ -1714,7 +1730,20 @@ pub(super) fn decided(
             Some(keep) => keep.iter_mut().zip(&mask).for_each(|(k, m)| *k &= *m),
         }
     }
-    Ok(keep.map(|keep| (keep, rest.into_iter().cloned().collect())))
+    let Some(keep) = keep else {
+        return Ok(None);
+    };
+    let copies = super::checked_layout::expressions_owned_bytes(rest.iter().copied())
+        .saturating_add((rest.len() * size_of::<Expr>()) as u64);
+    let Some(rest_charge) = ctx.try_charge_optional(copies) else {
+        return Ok(None);
+    };
+    Ok(Some(Decided {
+        keep,
+        rest: rest.into_iter().cloned().collect(),
+        mask_charge,
+        rest_charge,
+    }))
 }
 
 /// Evaluate `e` into `mask` when every row of `t` meets its preconditions, and say
@@ -2660,7 +2689,7 @@ mod tests {
             assert_matches_scalar(&ctx, t, &exprs, f);
             match decided(&ctx, t, &exprs).unwrap() {
                 None => false,
-                Some((mut keep, rest)) => {
+                Some(Decided { mut keep, rest, .. }) => {
                     // the rest decides the rows that are left
                     if !rest.is_empty() {
                         let after =
@@ -2728,8 +2757,18 @@ mod tests {
             };
             let t = table_from_cols(vec![vx, vy], vec![ints(|i| i), ints(|i| i * 7 % 1000)]);
             let exprs = parse_filter(&ctx, "?x > ?y && STRLEN(STR(?x)) > 2 && ?y >= 10");
-            let (keep, rest) = decided(&ctx, &t, &exprs).unwrap().unwrap();
-            assert_eq!(rest.len(), 1);
+            let live = ctx.live_bytes();
+            let split = decided(&ctx, &t, &exprs).unwrap().unwrap();
+            assert_eq!(split.rest.len(), 1);
+            // the copy of `STRLEN(STR(?x)) > 2` boxes both operands of its comparison
+            assert!(split.rest_charge.bytes() >= 3 * size_of::<Expr>() as u64);
+            assert_eq!(
+                ctx.live_bytes() - live,
+                split.mask_charge.bytes() + split.rest_charge.bytes()
+            );
+            let keep = split.keep.clone();
+            drop(split);
+            assert_eq!(ctx.live_bytes(), live);
             let expected: Vec<bool> = (0..n as i64)
                 .map(|i| i > i * 7 % 1000 && i * 7 % 1000 >= 10)
                 .collect();
@@ -2743,6 +2782,20 @@ mod tests {
             assert!(decided(&ctx, &short, &gt).unwrap().is_none());
         }
         let store = Store::in_memory(StoreOptions::default());
+        // room for the masks and not for a copy of the other conjunct leaves the filter
+        // whole
+        let mut narrow = Ctx::new(store.snapshot());
+        narrow.mem_limit = 2 * 4096 + 16;
+        let vx = narrow.var("x");
+        let t = table_from_cols(vec![vx], vec![vec![Id::from_i64(1).unwrap(); 4096]]);
+        let both = parse_filter(&narrow, "?x > 0 && STRLEN(STR(?x)) > 2");
+        assert!(decided(&narrow, &t, &both).unwrap().is_none());
+        assert!(!narrow.has_memory_failure());
+        assert!(
+            decided(&narrow, &t, &parse_filter(&narrow, "?x > 0"))
+                .unwrap()
+                .is_some()
+        );
         let mut tight = Ctx::new(store.snapshot());
         tight.mem_limit = 1024;
         let vx = tight.var("x");
@@ -2758,6 +2811,34 @@ mod tests {
             decided(&ctx, &t, &gt),
             Err(crate::Error::Cancelled)
         ));
+    }
+
+    /// A conjunct whose evaluation can be observed keeps the filter whole, wherever it
+    /// stands and however it is nested, since the rows that the other conjuncts drop would
+    /// not reach it.
+    #[test]
+    fn observable_conjuncts_keep_the_filter_whole() {
+        use crate::sparql::expr::Func;
+        let (_s, ctx) = make_ctx();
+        let vx = ctx.var("x");
+        let t = table_from_cols(vec![vx], vec![vec![Id::from_i64(1).unwrap(); 4096]]);
+        let gt = || parse_filter(&ctx, "?x > 5").remove(0);
+        assert!(decided(&ctx, &t, &[gt()]).unwrap().is_some());
+        let remove = || {
+            Expr::Call(
+                Func::Ext(crate::sparql::svcfn::CACHE_RM.to_string()),
+                Vec::new(),
+            )
+        };
+        for exprs in [
+            vec![remove(), gt()],
+            vec![gt(), remove()],
+            vec![Expr::And(Box::new(remove()), Box::new(gt()))],
+            vec![gt(), Expr::Not(Box::new(remove()))],
+            parse_filter(&ctx, "?x > 5 && RAND() < 2"),
+        ] {
+            assert!(decided(&ctx, &t, &exprs).unwrap().is_none());
+        }
     }
 
     /// Whole queries over joined columns agree with the reference evaluator, and with

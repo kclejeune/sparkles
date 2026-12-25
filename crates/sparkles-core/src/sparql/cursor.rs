@@ -41,7 +41,7 @@ pub(super) use joinspill::row_hash;
 mod merge;
 mod pathsearch;
 mod propertyfn;
-mod ripple;
+pub(super) mod ripple;
 mod seeded;
 mod service;
 pub(super) use service::{

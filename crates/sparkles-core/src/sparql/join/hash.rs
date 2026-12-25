@@ -293,10 +293,13 @@ pub(crate) struct KeyMembers {
 
 type MemberSet = HashSet<u64, IdBuildHasher>;
 
-/// The bytes a [`MemberSet`] with room for `keys` keys allocates, with its last group
-/// of control bytes and the buckets that the smallest tables round up to.
+/// The bytes of a [`MemberSet`] made for `keys` keys: its header in the list of the
+/// partitions, and its table with the buckets and control bytes that a small table
+/// rounds up to.
 fn member_bytes(keys: usize) -> u64 {
-    map_bytes(keys, 8).saturating_add(64)
+    use sparkles_budget::sizes::{table_bytes_for, table_capacity};
+    (size_of::<MemberSet>() as u64)
+        .saturating_add(table_bytes_for::<u64>(table_capacity(keys)) as u64)
 }
 
 impl KeyMembers {
@@ -1475,6 +1478,30 @@ mod tests {
         assert!(!KeyMembers::decides(Mode::Minus, &shared, Some(0)));
         assert!(!KeyMembers::decides(Mode::Inner, &shared, None));
         assert!(!KeyMembers::decides(Mode::Optional, &shared, None));
+    }
+
+    /// The charge of a set covers its table and its header at every size, also where a
+    /// small table rounds up to eight buckets.
+    #[test]
+    fn a_small_key_set_charges_its_header_and_rounded_buckets() {
+        use sparkles_budget::sizes::table_bytes_for;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        for rows in 0..=130usize {
+            let keys: Vec<Id> = (0..rows).map(|i| Id::from_i64(i as i64).unwrap()).collect();
+            let members = KeyMembers::new(&ctx, &keys, 0).unwrap();
+            assert_eq!(members.parts.len(), 1);
+            let set = &members.parts[0];
+            let allocated = size_of::<MemberSet>() + table_bytes_for::<u64>(set.capacity());
+            assert!(
+                members.bytes().unwrap() >= allocated as u64,
+                "{rows} keys: {:?} for {allocated}",
+                members.bytes()
+            );
+        }
     }
 
     /// The set holds and reserves less than the index over the same keys, answers under a

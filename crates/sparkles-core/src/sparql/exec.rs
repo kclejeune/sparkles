@@ -8403,18 +8403,27 @@ pub(super) fn apply_filter(ctx: &Ctx, t: &mut Table, exprs: &[Expr]) -> Result<E
     // Conjuncts that the term ids decide go first, so that the others decode the terms
     // of the rows that are left.
     let undecided = match super::colfilter::decided(ctx, t, exprs)? {
-        Some((keep, rest)) => {
+        Some(super::colfilter::Decided {
+            keep,
+            rest,
+            mask_charge,
+            rest_charge,
+        }) => {
             if !keep.iter().all(|k| *k) {
                 t.filter_rows(&keep);
             }
             if rest.is_empty() || t.is_empty() {
                 return Ok(report);
             }
-            Some(rest)
+            drop(keep);
+            drop(mask_charge);
+            Some((rest, rest_charge))
         }
         None => None,
     };
-    let exprs = undecided.as_deref().unwrap_or(exprs);
+    let exprs = undecided
+        .as_ref()
+        .map_or(exprs, |(rest, _charge)| rest.as_slice());
     if let Some((keep, rest)) = super::rangemask::mask(ctx, t, exprs, &mut report)? {
         t.filter_rows(&keep);
         t.sorted = sorted;
