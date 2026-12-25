@@ -552,7 +552,7 @@ async fn unreadable_records_are_reported_and_not_shown_as_empty() {
         json!([super::STATE_UNREADABLE, super::LEDGER_UNREADABLE]),
         "{st}"
     );
-    assert_eq!(st["budget"]["usedToday"], Value::Null, "{st}");
+    assert!(st["budget"].get("usedToday").is_none(), "{st}");
     assert!(st["budget"]["tokensPerDay"].is_number(), "{st}");
     assert!(st.get("anomalies").is_none(), "{st}");
     let (s, i) = inbox().await;

@@ -342,8 +342,11 @@ async fn get_status(
             out["budget"] = json!({
                 "tokensPerBuild": s.budget.tokens_per_build,
                 "tokensPerDay": s.budget.tokens_per_day,
-                "usedToday": used,
             });
+            // left out when it is not known, since the member is an integer
+            if let Some(used) = used {
+                out["budget"]["usedToday"] = json!(used);
+            }
         }
         Ok(out)
     })

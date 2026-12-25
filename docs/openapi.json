@@ -16109,6 +16109,13 @@
             "description": "Whether the caller may read the reports graph. When it is `false`, nothing else derived from the reports is listed.",
             "type": "boolean"
           },
+          "errors": {
+            "description": "The parts of the answer that could not be read and are left out. Absent when every part was read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "reports": {
             "description": "Up to 50 unreviewed reports, highest rating first.",
             "items": {
@@ -16363,6 +16370,7 @@
                 "type": "integer"
               },
               "usedToday": {
+                "description": "Absent when the token ledger cannot be read.",
                 "type": "integer"
               }
             },
@@ -16373,6 +16381,13 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "errors": {
+            "description": "The parts of the answer that could not be read and are left out. Absent when every part was read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "lastBuild": {
             "properties": {

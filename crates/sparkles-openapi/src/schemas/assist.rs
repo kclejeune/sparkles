@@ -1192,8 +1192,9 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
             "tokens": int(),
             "pending": int() => "The communities the last run left for a later one.",
         },
-        "budget": obj_schema! { "tokensPerBuild": int(), "tokensPerDay": int(), "usedToday": int() } => "For a dataset admin only.",
+        "budget": obj_schema! { "tokensPerBuild": int(), "tokensPerDay": int(), "usedToday": int() => "Absent when the token ledger cannot be read." } => "For a dataset admin only.",
         "anomalies": array(any_object("An accounting anomaly with the pair, the counting source and both figures.")) => "For a dataset admin only.",
+        "errors": strings() => "The parts of the answer that could not be read and are left out. Absent when every part was read.",
     }};
     let report_ref =
         obj_schema! { *"iri": string(), "title": string(), "status": statuses(), "rating": int() };
@@ -1273,6 +1274,7 @@ fn graphrag(put: &mut dyn FnMut(&str, J)) {
         }) => "Up to 50 unreviewed reports, highest rating first.",
         "truncated": boolean(),
         "anomalies": array(any_object("An accounting anomaly.")) => "For a dataset admin only.",
+        "errors": strings() => "The parts of the answer that could not be read and are left out. Absent when every part was read.",
     }};
     put_obj! { put, "GraphragReviewResult" => {
         *"report": string(),

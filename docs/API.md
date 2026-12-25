@@ -4053,8 +4053,11 @@ are removed first. The files hold neither the caller's scope nor the user inform
 query string and fragment of the endpoint's URL. Backups and clones leave the directory
 out, `POST /$/cache/clear/{ds}` empties it, and turning `disk` off removes it. A file
 from a newer release is neither read nor overwritten. A file whose read fails answers
-nothing and stays in place, with a warning in the server log. A read-only server leaves the
-directory as it is and does not read it.
+nothing and stays in place, with a warning in the server log. While it cannot be read, a
+new response does not replace it, and `se:cacheRm` neither removes nor counts it. Later
+requests read it again, and a file that proves to be one of the caller's entries is then
+used, replaced or removed as any other. A read-only server leaves the directory as it is
+and does not read it.
 
 Jena's management functions list and remove the caller's own entries:
 
@@ -17084,9 +17087,9 @@ reports by status, the communities per level and the last build. The last build 
 only when it wrote the configured reports graph, and to a restricted caller only while
 that build's footprint is in the graph. A dataset admin also
 gets the budget used today and the accounting anomalies. When the record of the last
-build or the token ledger cannot be read, the answer leaves that part out, reports
-`usedToday` as `null` for an unreadable ledger, and names each failure in `errors`. The
-server log holds the cause. A caller for whom the reports
+build or the token ledger cannot be read, the answer leaves that part out, which for the
+ledger is `usedToday` and the anomalies, and names each failure in `errors`. The server
+log holds the cause. A caller for whom the reports
 graph is not proven, because its access does not cover everything the build read, gets
 `"available": false` and nothing derived from the reports.
 

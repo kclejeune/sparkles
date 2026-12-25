@@ -9581,6 +9581,8 @@ export interface components {
             }[];
             /** @description Whether the caller may read the reports graph. When it is `false`, nothing else derived from the reports is listed. */
             available: boolean;
+            /** @description The parts of the answer that could not be read and are left out. Absent when every part was read. */
+            errors?: string[];
             /** @description Up to 50 unreviewed reports, highest rating first. */
             reports?: {
                 community: string;
@@ -9643,10 +9645,13 @@ export interface components {
             budget?: {
                 tokensPerBuild?: number;
                 tokensPerDay?: number;
+                /** @description Absent when the token ledger cannot be read. */
                 usedToday?: number;
             };
             dataset: string;
             enabled: boolean;
+            /** @description The parts of the answer that could not be read and are left out. Absent when every part was read. */
+            errors?: string[];
             lastBuild?: {
                 branch?: string;
                 /** Format: date-time */

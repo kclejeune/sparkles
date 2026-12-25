@@ -310,9 +310,11 @@ fn status_text(v: &Value) -> String {
         ));
     }
     if let Some(b) = v["budget"].as_object() {
+        let used = b.get("usedToday").and_then(Value::as_u64);
+        let used = used.map_or("an unknown number".to_string(), |n| n.to_string());
         t.push_str(&format!(
-            "\n  budget: {} of {} tokens used today, {} per build",
-            b["usedToday"], b["tokensPerDay"], b["tokensPerBuild"]
+            "\n  budget: {used} of {} tokens used today, {} per build",
+            v["budget"]["tokensPerDay"], v["budget"]["tokensPerBuild"]
         ));
     }
     let anomalies = v["anomalies"].as_array().map_or(0, Vec::len);
@@ -320,6 +322,9 @@ fn status_text(v: &Value) -> String {
         t.push_str(&format!(
             "\n  {anomalies} accounting anomalies: a provider reported more usage than its reservation"
         ));
+    }
+    for e in v["errors"].as_array().into_iter().flatten() {
+        t.push_str(&format!("\n  error: {}", e.as_str().unwrap_or("")));
     }
     t
 }
@@ -344,4 +349,40 @@ fn reports_text(v: &Value) -> String {
         t.push_str("no communities");
     }
     t.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_names_what_could_not_be_read() {
+        let mut v = json!({
+            "dataset": "ds",
+            "enabled": true,
+            "available": true,
+            "reportsGraph": "urn:reports",
+            "budget": { "tokensPerBuild": 10, "tokensPerDay": 20, "usedToday": 5 },
+        });
+        let t = status_text(&v);
+        assert!(
+            t.contains("budget: 5 of 20 tokens used today, 10 per build"),
+            "{t}"
+        );
+        assert!(!t.contains("error"), "{t}");
+        v["budget"] = json!({ "tokensPerBuild": 10, "tokensPerDay": 20 });
+        v["errors"] = json!(["the token ledger cannot be read"]);
+        let t = status_text(&v);
+        assert!(
+            t.contains("budget: an unknown number of 20 tokens used today"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("\n  error: the token ledger cannot be read"),
+            "{t}"
+        );
+        // an answer of an earlier release may hold no figures at all
+        v["budget"] = json!({});
+        status_text(&v);
+    }
 }
