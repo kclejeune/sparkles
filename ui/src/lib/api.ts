@@ -399,6 +399,9 @@ export type TaskKind =
   | 'graphrag'
   | 'backup-policy'
   | 'vector-projection'
+  | 'view-build'
+  | 'algo-run'
+  | 'algo-view'
   | 'backfill'
   | 'introduced';
 /** `queued`: waiting for a task slot; `cancelled`: stopped by `DELETE /$/tasks/{id}`. */
@@ -415,9 +418,9 @@ export type Task = {
   finishedAt?: string;
   message?: string;
   progress?: number;
-  /** The step a running load is in, such as `parsing` or `indexing`. */
+  /** The step a running task is in, such as `indexing` or `uploading`. */
   phase?: string;
-  /** The predicted time to the end of a running load, absent while there is none. */
+  /** The predicted time to the end of a running task, absent while there is none. */
   estimatedRemainingMs?: number;
   /** `DELETE /$/tasks/{id}` may stop it; absent on servers that predate cancellation. */
   cancellable?: boolean;

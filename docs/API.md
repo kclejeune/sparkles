@@ -961,9 +961,8 @@ type Task = {
   startedAt: string; finishedAt?: string; progress?: number /*0..1*/;
   message?: string;         // absolute paths cut to "…/" and their last component,
                             // except for callers with server-admin
-  phase?: "parsing" | "vocabulary" | "sorting" | "indexing" | "writing";
-                            // the step of a running load
-  estimatedRemainingMs?: number; // the predicted time to the end of a running load
+  phase?: string;           // the step of a running task; see Task progress
+  estimatedRemainingMs?: number; // the predicted time to the end of a running task
   cancellable: boolean;     // DELETE /$/tasks/{id} would be accepted now
   detail?: object;          // a typed result, for task kinds that have one
   // Fuseki's names
@@ -985,6 +984,32 @@ their own `--backup-max-tasks` slots instead. Starting a task while 1000 already
 returns `503`. The task list keeps every queued and running task and the 200 most recent
 finished ones. An automatic compaction starts only when a slot is free, and never waits as
 `queued`.
+
+### Task progress
+
+A running task of any kind can carry `progress`, `message`, `phase` and
+`estimatedRemainingMs`. The last two are absent once the task has ended.
+
+`phase` names the step that the task is in, such as `uploading` or `merging permutations`.
+It is a text for people, and clients should not depend on the names. It is absent when the
+message names no single step. A step that counts its work puts the count after the phase
+in `message`, as in `uploading · 120 of 310 MB · 14 new blobs · 3 reused` or
+`writing quads · 1.2M of 8.4M quads`.
+
+`estimatedRemainingMs` is only present while a task does counted work, since a prediction
+needs a known total. It follows the average speed since that work started and is smoothed
+over a few seconds. It is absent in the first second and below 2% of the counted work. The
+time that later steps without a count need is not part of it.
+
+| Tasks | Counted work | Phase only |
+|---|---|---|
+| Backup repository tasks (`backup-*`) | Bytes uploaded or downloaded, blobs checked or deleted, and backups copied | Planning, publishing the manifest and the check after a restore |
+| `backup` | Quads written | Finishing the file |
+| `compact` and rebases of a snapshot | Quads read and rows merged by a full compaction, and quads of a rebase | Partial compactions, statistics and publication |
+| `clone` | Quads or bytes copied | Full-text index and publication |
+| `text-rebuild`, `geo-index` and vector index builds | Quads or vectors indexed | None |
+| `algo-run` with a write | Batches written | The computation of the algorithm |
+| `reason`, `view-build` | None | All steps |
 
 ### Running queries
 
@@ -1160,7 +1185,7 @@ in `indexing · 1.2M quads`. A stored mapping run reports the phase of its load 
 `estimatedRemainingMs` follows the average speed of the load so far and is smoothed over
 a few seconds. It is absent in the first second, below 2% progress and when the size of
 the input is not known. The phases take different shares of the time on different data, so
-the estimate can move when a new phase starts. All three fields are updated at most five
+the estimate can move when a new phase starts. `progress`, `phase` and `estimatedRemainingMs` are updated at most five
 times a second within a phase, and `phase` and `estimatedRemainingMs` are absent once the
 task has ended.
 

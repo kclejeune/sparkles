@@ -556,6 +556,30 @@
 - Fixed `BranchDeleteOptions::release_holds`, which panicked in debug builds because the
   client's operation table did not list its parameter.
 
+### Progress of long-running operations
+
+- Backups, restores, verifications, dumps, clones, compactions, snapshot rebases, index
+  builds, reasoning runs, graph algorithms and view builds draw a progress bar on standard
+  error when it is a terminal. Each of these commands takes `--quiet` (`-q`), which turns
+  the bar off. Backup commands with `--server` and `dataset clone --server` draw the
+  progress of the server's task.
+- The `phase` and `estimatedRemainingMs` fields of `/$/tasks` are now set for every kind of
+  task and not only for loads. The estimate is present while a task does counted work. A
+  reasoning run, a view build and the computation of a graph algorithm have no known total
+  and report their phase alone.
+- Compactions, clones, dumps, full-text and spatial index builds and the writes of graph
+  algorithms report the part of their work that is done, where they reported a few fixed
+  steps or nothing before.
+- The messages of backup, clone and algorithm tasks now have the form
+  `uploading · 120 of 310 MB`, with the phase first. Clients that parsed the old texts need
+  a change.
+- The backup commands no longer print progress lines when standard error is not a
+  terminal, and `algo run --write-graph` no longer prints a line per batch.
+- `sparkles compact` hides its informational log messages on a terminal and with
+  `--quiet`, unless `RUST_LOG` asks for them.
+- Added `task::OperationTracker`, `Store::backup_controlled`, `progress::observed` and
+  `build_progress` on the index handles to the Rust API.
+
 ### Load progress and predicted time remaining
 
 - `sparkles load` shows a progress bar on a terminal with the phase, the number of quads

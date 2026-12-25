@@ -88,7 +88,7 @@ underlying OpenTelemetry crates.
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
-| `RUST_LOG` | `sparkles=info,sparkles_server=info,tower_http=warn` for `serve`, `load`, and `compact`. `warn` for `load --quiet` and for a local `load` on a terminal. `warn,sparkles::audit=info` for `dataset` and `branch`. `warn` otherwise. | `tracing_subscriber` filter directives | `crates/sparkles-server/src/lib.rs` | Sets log level and target filters written to standard error. |
+| `RUST_LOG` | `sparkles=info,sparkles_server=info,tower_http=warn` for `serve`, `load`, and `compact`. `warn` for `load` and `compact` with `--quiet`, and for `compact` and a local `load` on a terminal. `warn,sparkles::audit=info` for `dataset` and `branch`. `warn` otherwise. | `tracing_subscriber` filter directives | `crates/sparkles-server/src/lib.rs` | Sets log level and target filters written to standard error. |
 | `OTEL_SDK_DISABLED` | `false` | Case-insensitive `true` disables export. Other values allow initialization to proceed. | `crates/sparkles-runtime/src/otel/sdk.rs` | Disables all OpenTelemetry exporters even when configured. Export otherwise still requires `--otel`, an OTLP endpoint, or an `otlp` exporter setting. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Unset | Collector URL | `crates/sparkles-runtime/src/otel/sdk.rs` | Sets the shared OTLP collector endpoint and activates OpenTelemetry export. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Unset | Collector URL | `crates/sparkles-runtime/src/otel/sdk.rs` | Sets the trace-specific OTLP endpoint and activates OpenTelemetry export. |

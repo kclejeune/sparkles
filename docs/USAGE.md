@@ -1287,10 +1287,12 @@ dataset when its base is empty.
 
 A local load shows its phase, the percentage done and the predicted remaining time on
 standard error, and `--quiet` turns this off. With several files, a terminal also shows a
-bar for each file, or for up to eight of them and a count of the rest. The
-[command reference](reference/cli.md#data-queries-and-updates) describes the output. A
-load over HTTP appears in the [task list](API.md#load-progress) with the same fields, and
-the **Upload data** panel of the web console shows the progress of each file.
+bar for each file, or for up to eight of them and a count of the rest. Backups, dumps,
+clones, compactions, index builds, reasoning runs, graph algorithms and view builds draw
+the same bar on a terminal. The [command reference](reference/cli.md#progress-on-standard-error)
+describes the output. A load over HTTP and the background tasks of a server appear in the
+[task list](API.md#task-progress) with the same fields, and the **Upload data** panel of the
+web console shows the progress of each file.
 
 Standard input streams through the local parser or into a single remote request.
 The local parser refuses `--parse-mode buffered` for stdin. A second pass for
@@ -3180,7 +3182,9 @@ Credentials never go in URLs. They come from the environment or a credentials fi
 
 Only `backup repo add` and `backup create` initialize an empty location. The other commands
 attach to an existing repository. Manifests are cached in
-`$XDG_CACHE_HOME/sparkles/backup/`, and progress goes to stderr. Ctrl-C cancels, and a
+`$XDG_CACHE_HOME/sparkles/backup/`. On a terminal, the commands that move or check data draw
+a [progress bar](reference/cli.md#progress-on-standard-error) on standard error, also while
+they wait for the task of a remote server, and `--quiet` turns it off. Ctrl-C cancels, and a
 second Ctrl-C quits. The commands that print a result take `--format json` (or
 `--json`). The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as
 orphaned blobs in `backup repo verify`.

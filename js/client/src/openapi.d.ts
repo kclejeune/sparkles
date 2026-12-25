@@ -16166,7 +16166,7 @@ export interface components {
             } & {
                 [key: string]: unknown;
             };
-            /** @description The predicted time until a running load ends. Absent while there is no estimate. */
+            /** @description The predicted time until a running task ends. Absent while there is no estimate, and for work without a known total. */
             estimatedRemainingMs?: number;
             finished?: string;
             /** Format: date-time */
@@ -16190,7 +16190,7 @@ export interface components {
              */
             kind: string;
             message?: string;
-            /** @description The phase of a running load: `parsing`, `vocabulary`, `sorting`, `indexing` or `writing`. */
+            /** @description The step that a running task is in, such as `uploading`. A load uses `parsing`, `vocabulary`, `sorting`, `indexing` and `writing`. Absent when the message names no step. */
             phase?: string;
             progress?: number;
             started?: string;
