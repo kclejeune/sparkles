@@ -81,6 +81,9 @@ const summaries = new Map([
   ["Audience named graphs (RDF 1.2 claims + quotes)", "Redacted documents produce RDF 1.2 claims in audience-scoped graphs, and engine-enforced grants filter local retrieval and GraphRAG answers."],
   ["Ontology edit (.ofn or workbench)", "Ontology edits pass strict OWL 2 classification for satisfiability and separate SHACL metadata checks before a release merge gate."],
   ["Outage coordinate (WKT)", "A single query maps an outage coordinate through the Hilbert R-tree to the faulted substation and computes the shortest weighted feeder path from reserve power."],
+  ["Single writer + validation guards", "Writes pass a single writer, validation guards, and WAL sync before advancing the head, while reads pin a snapshot under the caller’s access view."],
+  ["participant S as Sparkles (/live or /live/ws)", "A live client subscribes with an optional resume ID, replaces its answer only after the final page of a snapshot or reset, and resumes from the last complete ID after a disconnect."],
+  ["Three-way merge preview (base / ours / theirs)", "A branch forks zero-copy from main, accumulates isolated commits, previews a three-way merge with conflict resolution, and publishes only after protected-branch gates pass."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
