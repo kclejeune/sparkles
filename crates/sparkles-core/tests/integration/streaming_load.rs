@@ -147,7 +147,7 @@ fn a_large_rdf_xml_file_loads_in_pieces_with_one_blank_node_scope() {
     let mut loaded = Vec::new();
     for mode in [ParseMode::Streaming, ParseMode::Auto, ParseMode::Buffered] {
         let store = Store::open(
-            dir.path().join(format!("{mode:?}")),
+            &dir.path().join(format!("{mode:?}")),
             StoreOptions {
                 bulk_threshold: 0,
                 ..Default::default()
