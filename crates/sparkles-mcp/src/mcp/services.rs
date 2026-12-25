@@ -318,14 +318,25 @@ impl Tools<'_> {
                             }
                             def.principal = Some(p.name.to_string());
                         }
-                        json!({"view":views.put_authorized(&ds.store,view,def,authorize).map_err(error)?})
+                        let info = views
+                            .put_authorized(&ds.store, view, def, authorize)
+                            .map_err(error)?;
+                        sparkles_runtime::http::views_ctx::declassified(
+                            name,
+                            view,
+                            &info.definition,
+                            p,
+                        );
+                        json!({ "view": info })
                     }
                     "rebuild_view" => {
                         views.rebuild_authorized(view, authorize).map_err(error)?;
                         json!({"rebuilt":view})
                     }
                     _ => {
-                        views.delete_authorized(view, authorize).map_err(error)?;
+                        views
+                            .remove(&ds.store, view, false, authorize)
+                            .map_err(error)?;
                         json!({"deleted":view})
                     }
                 };

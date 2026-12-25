@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Graph views
+
+- A CONSTRUCT view with `mode: graph` keeps its result as the triples of a named graph,
+  written after each commit in commits of the new kind `view`. Other writes to that graph
+  are refused with `view-graph`, and `?dropGraph=true` deletes its triples with the view.
+- On a dataset whose policy restricts reads, a graph view needs `declassify: true`. A graph
+  that a view wrote without it is readable only by administrators, now and at past commits,
+  until one releases it with `POST /$/view-graphs/{ds}/declassify`.
+- `GET /$/view-graphs/{ds}`, `sparkles views graphs` and `sparkles views declassify` manage
+  the marked graphs, and `sparkles views put --as-graph` defines a graph view. The Python,
+  Node.js and JVM libraries gained the same operations.
+- The `view-build` task of a view can be cancelled, which suspends the view until a
+  rebuild, and it now fails when the view is suspended or failed.
+- A dataset with a graph view needs dataset reader 21, so older releases refuse to open it.
+  A primary refuses to replicate a dataset that has an undeclassified view graph.
+
 ### JSON-LD 1.1 algorithms and framing
 
 - Added the JSON-LD 1.1 expansion, compaction, flattening, RDF conversion and framing

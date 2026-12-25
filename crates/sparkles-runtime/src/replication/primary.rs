@@ -543,6 +543,22 @@ fn prepare_history_gone_for_epoch(
     Ok(err)
 }
 
+/// Refuse to replicate a dataset with a graph that a view wrote without `declassify`. A
+/// replica gets the triples and not the mark, so it would show them to readers that this
+/// server refuses (spec F13 §6.1).
+fn undeclassified(store: &sparkles::store::Store) -> Result<Option<Response>, ApiError> {
+    let marks = store.undeclassified_view_graphs()?;
+    let Some(graph) = marks.first() else {
+        return Ok(None);
+    };
+    let body = json!({
+        "error": format!("the view graph <{graph}> is not declassified, and a replica would not restrict it"),
+        "code": "declassify-required",
+        "graph": graph,
+    });
+    Ok(Some((StatusCode::CONFLICT, Json(body)).into_response()))
+}
+
 fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
     let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -585,6 +601,10 @@ pub async fn commits(
             });
             return Ok((StatusCode::CONFLICT, Json(body)).into_response());
         }
+    }
+
+    if let Some(refusal) = undeclassified(&dataset.store)? {
+        return Ok(refusal);
     }
 
     // 2. Reject ahead-of-primary cursors BEFORE recording any follower hold (P2-1).
@@ -661,6 +681,12 @@ pub async fn commits(
             "lineage": dataset.store.lineage(),
         });
         return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+
+    // A view that marked its graph before this follower was recorded did not see it, and
+    // one that marks later does.
+    if let Some(refusal) = undeclassified(&dataset.store)? {
+        return Ok(refusal);
     }
 
     let binary = headers
@@ -1032,6 +1058,9 @@ pub async fn create_capture(
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
     let dataset = open_dataset(&st, &ds)?;
+    if let Some(refusal) = undeclassified(&dataset.store)? {
+        return Ok(refusal);
+    }
     let cfg = st.replication.config.load_full();
     let id = uuid::Uuid::new_v4().to_string();
     let reservation = match st

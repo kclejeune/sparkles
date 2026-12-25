@@ -291,6 +291,18 @@ def test_aio_views_handle() -> None:
             assert len(rows["rows"]) == 1
             await ds.views.rebuild("items")
             assert await ds.views.delete("items") is True
+            definition = {
+                "query": "CONSTRUCT { ?s a <urn:C> } WHERE { ?s <urn:p> ?o }",
+                "mode": "graph",
+            }
+            await ds.views.put("typed", definition=definition, wait=10.0)
+            graph = "urn:x-sparkles:view:typed"
+            assert await ds.views.graphs() == [
+                {"graph": graph, "view": "typed", "undeclassified": True}
+            ]
+            assert await ds.views.delete("typed", drop_graph=True) is True
+            assert await ds.views.declassify_graph(graph) is True
+            assert await ds.views.graphs() == []
             assert await ds.views.get("items") is None
         await assert_no_owned_threads()
 

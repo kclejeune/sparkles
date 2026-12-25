@@ -438,7 +438,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"parent": nullable("integer"),
         *"ref": string().examples(json!(["commit:42"])),
         "timestamp": date_time(),
-        *"kind": string().examples(json!(["create", "baseline", "update", "gsp-put", "gsp-post", "gsp-delete", "upload", "load", "reason", "reason-clear", "transaction", "embed", "patch", "merge", "revert", "cherry-pick", "graphrag", "unknown"])),
+        *"kind": string().examples(json!(["create", "baseline", "update", "gsp-put", "gsp-post", "gsp-delete", "upload", "load", "reason", "reason-clear", "transaction", "embed", "patch", "merge", "revert", "cherry-pick", "graphrag", "view", "unknown"])),
         "inserted": int() => "Omitted when the caller's grants cover only part of the dataset.",
         "deleted": int() => "Omitted when the caller's grants cover only part of the dataset.",
         "quads": int() => "The dataset size after the commit; omitted for graph-restricted callers.",

@@ -1,12 +1,14 @@
 //! Incremental views (spec F13 §2.1): `/$/views/{ds}` lists a dataset's views with
 //! their state, `/$/views/{ds}/{name}` defines, reads and removes one, and
 //! `/$/views/{ds}/{name}/rebuild` evaluates one again. `SERVICE view:read` reads a
-//! view's rows inside a query.
+//! view's rows inside a query. `/$/view-graphs/{ds}` lists the output graphs of `graph`
+//! views and those marked as undeclassified, and `/$/view-graphs/{ds}/declassify`
+//! removes a mark.
 
 use super::{AdminBody, ApiError, ApiResult, St, blocking, dataset, err};
 use axum::Extension;
 use axum::Json;
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as J, json};
@@ -16,7 +18,7 @@ use sparkles_runtime::auth::{Endpoint, Principal};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use sparkles_runtime::http::views_ctx::{manage_refused, start, status};
+pub use sparkles_runtime::http::views_ctx::{declassified, manage_refused, start, status};
 
 fn info_json(ds: &str, v: &sparkles::incr::ViewInfo) -> J {
     let mut j = serde_json::to_value(v).unwrap_or_default();
@@ -172,6 +174,10 @@ pub(super) async fn put_view(
             "dataset",
             "state",
             "commit",
+            "commits",
+            "outputGraph",
+            "outputCommit",
+            "task",
             "columns",
             "rows",
             "stateBytes",
@@ -207,6 +213,7 @@ pub(super) async fn put_view(
     }
     let existed = ds.dataset.views().get(&name).is_some();
     let who = p.id();
+    let definer = p.clone();
     let ds2 = ds.clone();
     let n2 = name.clone();
     let info = blocking(move || {
@@ -227,32 +234,9 @@ pub(super) async fn put_view(
         view = name.as_str(),
         principal = who.as_str()
     );
+    declassified(&ds.name, &name, &info.definition, &definer);
     // the first evaluation, as a task the caller can follow
-    let ds3 = ds.clone();
-    let n3 = name.clone();
-    let task = st.start_task("view-build", &ds.name, move |_| {
-        let v = ds3
-            .dataset
-            .views()
-            .wait_built(&n3, Duration::from_secs(24 * 3600))?;
-        match &v.state {
-            sparkles::incr::ViewState::Failed { error } => {
-                // the evaluation's own error can name files, so only the log holds it
-                sparkles::error::report_internal(format_args!("view {n3}: {error}"));
-                Err(sparkles_runtime::state::TaskFailure::error(format!(
-                    "view {n3} could not be evaluated; GET /$/views/{}/{n3} shows its state",
-                    ds3.name
-                )))
-            }
-            sparkles::incr::ViewState::Suspended { reason } => Err(
-                sparkles_runtime::state::TaskFailure::error(reason.to_string()),
-            ),
-            _ => Ok(format!(
-                "view {n3} built at commit {}",
-                v.commit.unwrap_or(0)
-            )),
-        }
-    });
+    let task = build_task(&st, &ds, &name, info.definition.clone());
     let mut out = info_json(&ds.name, &info);
     out["task"] = task.id.into();
     let code = if existed {
@@ -263,10 +247,71 @@ pub(super) async fn put_view(
     Ok((code, Json(out)).into_response())
 }
 
+/// Follow the evaluation of view `name`, as `def` defines it, in a task. Cancelling the
+/// task suspends the view until a rebuild.
+fn build_task(
+    st: &Arc<sparkles_runtime::state::AppState>,
+    ds: &Arc<sparkles_runtime::state::Dataset>,
+    name: &str,
+    def: ViewDef,
+) -> sparkles_runtime::state::Task {
+    let followed = ds.clone();
+    let name = name.to_string();
+    st.start_task_opts(
+        st.next_task_id(),
+        "view-build",
+        &ds.name,
+        None,
+        true,
+        move |t| {
+            let runtime = &followed.dataset.inner_state().views;
+            let built = runtime.wait_built_checked(&name, Duration::from_secs(24 * 3600), &|| {
+                if t.is_cancelled() {
+                    return Err(sparkles::Error::Cancelled);
+                }
+                Ok(())
+            });
+            let v = match built {
+                Err(sparkles::Error::Cancelled) if t.is_cancelled() => {
+                    runtime.cancel_build(&name, Some(&def))?;
+                    return Err(sparkles::Error::Cancelled.into());
+                }
+                built => built?,
+            };
+            match &v.state {
+                sparkles::incr::ViewState::Failed { error } => {
+                    // the evaluation's own error can name files, so only the log holds it
+                    sparkles::error::report_internal(format_args!("view {name}: {error}"));
+                    Err(sparkles_runtime::state::TaskFailure::error(format!(
+                        "view {name} could not be evaluated; GET /$/views/{}/{name} shows its state",
+                        followed.name
+                    )))
+                }
+                sparkles::incr::ViewState::Suspended { reason } => Err(
+                    sparkles_runtime::state::TaskFailure::error(reason.to_string()),
+                ),
+                _ => Ok(format!(
+                    "view {name} built at commit {}",
+                    v.commit.unwrap_or(0)
+                )),
+            }
+        },
+    )
+}
+
+/// `?dropGraph=true`: whether a deleted `graph` view takes its triples along.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeleteQuery {
+    #[serde(default)]
+    drop_graph: bool,
+}
+
 /// `DELETE /$/views/{ds}/{name}`
 pub(super) async fn delete_view(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
+    Query(q): Query<DeleteQuery>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult<StatusCode> {
     if st.read_only {
@@ -277,11 +322,12 @@ pub(super) async fn delete_view(
     let n2 = name.clone();
     let admin = p.clone();
     blocking(move || {
-        Ok(ds2
-            .dataset
-            .inner_state()
-            .views
-            .delete_authorized(&n2, authorize_branches(&admin, &ds2.name, &n2))?)
+        Ok(ds2.dataset.inner_state().views.remove(
+            &ds2.store,
+            &n2,
+            q.drop_graph,
+            authorize_branches(&admin, &ds2.name, &n2),
+        )?)
     })
     .await?;
     tracing::info!(
@@ -291,6 +337,7 @@ pub(super) async fn delete_view(
         decision = "allow",
         dataset = ds.name.as_str(),
         view = name.as_str(),
+        drop_graph = q.drop_graph,
         principal = p.id().as_str()
     );
     Ok(StatusCode::NO_CONTENT)
@@ -320,23 +367,80 @@ pub(super) async fn rebuild(
         view = name.as_str(),
         principal = p.id().as_str()
     );
-    let ds3 = ds.clone();
-    let n3 = name.clone();
-    let task = st.start_task("view-build", &ds.name, move |_| {
-        let v = ds3
-            .dataset
-            .views()
-            .wait_built(&n3, Duration::from_secs(24 * 3600))?;
-        Ok(format!(
-            "view {n3} built at commit {}",
-            v.commit.unwrap_or(0)
-        ))
-    });
+    let def = ds.dataset.views().get(&name).map(|v| v.definition);
+    let task = build_task(&st, &ds, &name, def.unwrap_or_default());
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "dataset": ds.name, "name": name, "task": task.id })),
     )
         .into_response())
+}
+
+/// Refuse a caller who does not administer the whole dataset, since the record of view
+/// graphs covers every branch.
+fn whole_dataset(p: &Principal, ds: &str) -> ApiResult<()> {
+    if p.admin_everywhere(ds) {
+        return Ok(());
+    }
+    Err(err(
+        StatusCode::FORBIDDEN,
+        format!("admin access to every branch of /{ds} required"),
+    ))
+}
+
+/// `GET /$/view-graphs/{ds}`
+pub(super) async fn list_graphs(
+    st: St,
+    Path(ds_name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    let ds = dataset(&st, &ds_name)?;
+    whole_dataset(&p, &ds.name)?;
+    let graphs = ds.dataset.views().graphs()?;
+    Ok(Json(json!({ "dataset": ds.name, "graphs": graphs })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declassify {
+    graph: String,
+}
+
+/// `POST /$/view-graphs/{ds}/declassify`
+pub(super) async fn declassify(
+    st: St,
+    Path(ds_name): Path<String>,
+    Extension(p): Extension<Principal>,
+    AdminBody(body): AdminBody,
+) -> ApiResult<Json<J>> {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let ds = dataset(&st, &ds_name)?;
+    whole_dataset(&p, &ds.name)?;
+    let asked: Declassify = serde_json::from_slice(&body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    let graph = asked.graph.clone();
+    let released = ds.clone();
+    let had = blocking(move || Ok(released.dataset.views().declassify_graph(&graph)?)).await?;
+    if !had {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            format!("graph <{}> of /{} is not marked", asked.graph, ds.name),
+        ));
+    }
+    tracing::info!(
+        target: "sparkles::audit",
+        event = "view_graph_declassified",
+        op = "manage",
+        decision = "allow",
+        dataset = ds.name.as_str(),
+        graph = asked.graph.as_str(),
+        principal = p.id().as_str()
+    );
+    Ok(Json(
+        json!({ "dataset": ds.name, "graph": asked.graph, "undeclassified": false }),
+    ))
 }
 
 #[cfg(test)]

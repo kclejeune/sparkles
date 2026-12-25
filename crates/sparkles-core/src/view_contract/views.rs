@@ -19,6 +19,8 @@ pub const FORMAT: u32 = 1;
 pub const PAUSED_FORMAT: u32 = 2;
 /// Extended definitions can also carry the restore pause.
 pub const EXTENDED_FORMAT: u32 = 3;
+/// The longest IRI that a definition may name as its output graph.
+const MAX_GRAPH_BYTES: usize = 2048;
 /// The default budget of a view's state: 256 MiB.
 pub const DEFAULT_MEMORY_BYTES: u64 = 256 << 20;
 
@@ -85,10 +87,11 @@ pub struct ViewDef {
     /// a stored query (C16) by name, in place of `query`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_query: Option<String>,
-    /// where the result lives: `table` (Phase 1) or `graph` (Phase 2)
+    /// where the result lives: in the view's own `table` (the default), or as the
+    /// triples of a named `graph` of the dataset, which needs a CONSTRUCT query
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ViewMode>,
-    /// the named graph of a `graph` view
+    /// the named graph of a `graph` view (`urn:x-sparkles:view:{name}` when absent)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<String>,
     /// whose view of the dataset the query reads (the definer, when absent)
@@ -109,8 +112,9 @@ pub struct ViewDef {
     /// do not know the member.
     #[serde(default, skip_serializing_if = "on_failure_is_default")]
     pub on_failure: Option<OnFailure>,
-    /// whether a `graph` view's output is released to whoever reads its graph (Phase
-    /// 2, `view.json` format 3). `false` is not written, as for `onFailure`.
+    /// whether a `graph` view's output is released to whoever reads its graph
+    /// (`view.json` format 3). A dataset whose policy restricts reads needs it. `false`
+    /// is not written, as for `onFailure`.
     #[serde(default, skip_serializing_if = "declassify_is_default")]
     pub declassify: Option<bool>,
 }
@@ -143,10 +147,42 @@ impl ViewDef {
         }
     }
 
+    /// A `graph` view of the CONSTRUCT query `query`.
+    pub fn graph(query: impl Into<String>) -> ViewDef {
+        ViewDef {
+            query: Some(query.into()),
+            mode: Some(ViewMode::Graph),
+            ..Default::default()
+        }
+    }
+
+    /// Whether the view writes its result to a named graph.
+    pub fn is_graph(&self) -> bool {
+        self.mode == Some(ViewMode::Graph)
+    }
+
+    /// The graph that this definition writes as the view `name`, `None` for a table
+    /// view.
+    pub fn output_graph(&self, name: &str) -> Option<String> {
+        self.is_graph().then(|| {
+            self.graph
+                .clone()
+                .unwrap_or_else(|| super::graphs::default_graph(name))
+        })
+    }
+
+    /// Whether the definer released the output to whoever reads the graph.
+    pub fn declassifies(&self) -> bool {
+        self.declassify == Some(true)
+    }
+
     fn extended(&self) -> bool {
         self.keep_commits != 0
             || self.branches != main_branch()
             || self.provenance != Provenance::None
+            || self.is_graph()
+            || self.graph.is_some()
+            || self.declassifies()
     }
 
     /// Check options at definition, restore and attachment.
@@ -176,8 +212,14 @@ impl ViewDef {
             }
             _ => {}
         }
-        if self.mode == Some(ViewMode::Graph) || self.graph.is_some() {
-            return no("a graph view");
+        if !self.is_graph() && (self.graph.is_some() || self.declassifies()) {
+            return Err(super::error(
+                "invalid-view",
+                "graph and declassify need mode graph",
+            ));
+        }
+        if let Some(g) = &self.graph {
+            check_output_graph(g)?;
         }
         if self.maintenance != Maintenance::Async {
             return no("maintenance at commit");
@@ -191,14 +233,32 @@ impl ViewDef {
         if self.on_failure.is_some_and(|f| f != OnFailure::Suspend) {
             return no("onFailure other than suspend");
         }
-        if self.declassify == Some(true) {
-            return no("declassify");
-        }
         if self.memory_bytes == 0 {
             return Err(super::error("invalid-view", "memoryBytes must be positive"));
         }
         Ok(())
     }
+}
+
+/// Refuse a graph that no view may write.
+fn check_output_graph(graph: &str) -> Result<()> {
+    let bad = |why: &str| {
+        Err(super::error(
+            "invalid-view",
+            format!("graph {graph:?} {why}"),
+        ))
+    };
+    if graph.len() > MAX_GRAPH_BYTES {
+        return bad("is too long");
+    }
+    // access rules read `*` in a graph's name as a pattern
+    if graph.contains('*') || oxrdf::NamedNode::new(graph).is_err() {
+        return bad("is not an absolute IRI without '*'");
+    }
+    if crate::managed::builtin(graph) || graph == crate::INFERRED_GRAPH {
+        return bad("belongs to the dataset itself");
+    }
+    Ok(())
 }
 
 /// What a view is doing.
@@ -213,7 +273,8 @@ pub enum ViewState {
     Behind {
         commits: u64,
     },
-    /// not maintained until a rebuild (`over-budget`, `pass-timeout`)
+    /// not maintained until a rebuild (`over-budget`, `pass-timeout`, `cancelled`,
+    /// `declassify-required`)
     Suspended {
         reason: String,
     },
@@ -233,6 +294,12 @@ pub struct ViewInfo {
     /// the commit the rows reflect
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<u64>,
+    /// the graph a `graph` view writes
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_graph: Option<String>,
+    /// the `view` commit that last changed the output graph since the dataset opened
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_commit: Option<u64>,
     /// the result's columns
     pub columns: Vec<String>,
     /// the number of rows, multiplicities counted
@@ -318,7 +385,7 @@ pub(crate) fn parse_value(
         serde_json::from_value(v).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
     if format < EXTENDED_FORMAT && def.extended() {
         return Err(Error::Corrupt(format!(
-            "{path}: branch selection, keepCommits and provenance need format 3"
+            "{path}: branch selection, keepCommits, provenance and graph views need format 3"
         )));
     }
     Ok((def, paused))

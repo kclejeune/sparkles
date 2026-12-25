@@ -268,13 +268,13 @@ fn views(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "ViewDefinition", "A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.", "incremental-views" => {
         "query": string() => "A SELECT or CONSTRUCT query; the dataset's prefixes apply.",
         "storedQuery": string() => "A stored query by name, in place of `query`.",
-        "mode": string_enum(&["table", "graph"]),
-        "graph": string(),
+        "mode": string_enum(&["table", "graph"]) => "`table`, the default, keeps the rows with the view. `graph` writes the triples of a CONSTRUCT query to a named graph.",
+        "graph": string() => "The graph that a `graph` view writes, `urn:x-sparkles:view:{name}` by default. Only the view changes it.",
         "principal": string() => "The user whose view of the dataset the query reads; the definer by default.",
         "provenance": string_enum(&["none", "count", "why", "lineage"]),
         "maintenance": string_enum(&["async", "commit"]),
         "onFailure": string_enum(&["suspend", "reject"]),
-        "declassify": boolean(),
+        "declassify": boolean() => "Release the output of a `graph` view to whoever may read its graph. A dataset whose policy restricts reads requires it.",
         "branches": strings(),
         "memoryBytes": int1() => "The budget of the view's state.",
         "keepCommits": int0(),
@@ -288,6 +288,8 @@ fn views(put: &mut dyn FnMut(&str, J)) {
         "reason": string() => "With `suspended`: why.",
         "error": string() => "With `failed`: why.",
         "commit": int() => "The commit its rows reflect.",
+        "outputGraph": string() => "The graph that a `graph` view writes.",
+        "outputCommit": int() => "The last commit that changed that graph since the dataset was opened.",
         "columns": strings(),
         "rows": int() => "Its rows, multiplicities counted.",
         "stateBytes": int(),
@@ -309,6 +311,25 @@ fn views(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "ViewList", "A dataset's views without their plans.", "incremental-views" => {
         *"dataset": string(),
         *"views": array(obj(&["name", "state"], brief)),
+    }};
+    let graph = props! {
+        "dataset": string(),
+        "graph": string() => "The graph's IRI.",
+        "view": string() => "The view that writes it. Absent once that view is gone.",
+        "undeclassified": boolean() => "Whether a view without `declassify` wrote it, and nobody declassified it since.",
+    };
+    put_obj! { put, "ViewGraph", "A graph that a view writes or wrote.", "incremental-views" => {
+        req: ["graph", "undeclassified"],
+        ..graph.clone(),
+    }};
+    let mut listed = graph;
+    listed.as_object_mut().expect("an object").remove("dataset");
+    put_obj! { put, "ViewGraphList", "The graphs of a dataset's views.", "incremental-views" => {
+        *"dataset": string(),
+        *"graphs": array(obj(&["graph", "undeclassified"], listed)),
+    }};
+    put_obj! { put, "ViewGraphRequest", "The graph to declassify.", "incremental-views" => {
+        *"graph": string() => "The graph's IRI.",
     }};
     put_obj! { put, "ViewTask", "A view's rebuild and the task that runs it.", "incremental-views" => {
         *"dataset": string(),

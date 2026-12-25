@@ -2459,12 +2459,36 @@ class Views(_HandleBase):
         self,
         name: str,
         *,
+        drop_graph: bool = False,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> Any:
-        """Delete an incremental view."""
+        """Delete an incremental view, and optionally the triples a graph view wrote."""
         return await self._call(
-            lambda ds: ds.views.delete(name),
+            lambda ds: ds.views.delete(name, drop_graph=drop_graph),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def graphs(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        """List the graphs that views write or wrote."""
+        return await self._call(
+            lambda ds: ds.views.graphs(), cancel=cancel, timeout=timeout
+        )
+
+    async def declassify_graph(
+        self,
+        graph: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Remove the mark of a graph that a view wrote without declassify."""
+        return await self._call(
+            lambda ds: ds.views.declassify_graph(graph),
             cancel=cancel,
             timeout=timeout,
             write=True,

@@ -39,6 +39,19 @@ pub struct Views {
     pub(crate) ds: Dataset,
 }
 
+/// A graph that a `graph` view writes or wrote (from [`Views::graphs`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewGraphInfo {
+    /// the graph's IRI
+    pub graph: String,
+    /// the view that writes it, absent once that view is gone
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// whether a view without `declassify` wrote it, and nobody declassified it since
+    pub undeclassified: bool,
+}
+
 /// What the embedded library tells the runtime: every principal reads every quad,
 /// the dataset's prefixes apply and stored queries resolve from its catalog.
 struct LibraryHost {
@@ -360,9 +373,17 @@ impl Views {
         self.rt().put(&self.ds.inner.store, name, def)
     }
 
-    /// Remove view `name` and its state; whether it existed.
+    /// Remove view `name` and its state; whether it existed. The triples that a `graph`
+    /// view wrote stay in its graph, which then belongs to no view.
     pub fn delete(&self, name: &str) -> Result<bool> {
-        match self.rt().delete(name) {
+        self.delete_with(name, false)
+    }
+
+    /// [`delete`](Self::delete), and with `drop_graph` also the triples of a `graph`
+    /// view's output graph on every branch.
+    pub fn delete_with(&self, name: &str, drop_graph: bool) -> Result<bool> {
+        let store = &self.ds.inner.store;
+        match self.rt().remove(store, name, drop_graph, |_| Ok(())) {
             Ok(()) => Ok(true),
             Err(Error::Component(c)) if c.code == "view-not-found" => Ok(false),
             Err(e) => Err(e),
@@ -374,9 +395,47 @@ impl Views {
         self.rt().rebuild(name)
     }
 
-    /// Wait until view `name` has been evaluated, at most `timeout`.
+    /// Stop the first evaluation or the rebuild of view `name`, which stays suspended as
+    /// `cancelled` until it is rebuilt. Whether it was still building.
+    pub fn cancel_build(&self, name: &str) -> Result<bool> {
+        self.rt().cancel_build(name, None)
+    }
+
+    /// The output graphs of `graph` views and those that hold undeclassified data, in
+    /// IRI order.
+    pub fn graphs(&self) -> Result<Vec<ViewGraphInfo>> {
+        let (graphs, _) = crate::incr::graphs::read(&self.ds.inner.store)?;
+        Ok(graphs
+            .graphs
+            .into_iter()
+            .map(|(graph, g)| ViewGraphInfo {
+                graph,
+                view: g.view,
+                undeclassified: g.undeclassified,
+            })
+            .collect())
+    }
+
+    /// Remove the mark of `graph`, so that a policy that restricts reads no longer hides
+    /// it, now and in the past, from readers whom its rules admit. Whether it was marked.
+    pub fn declassify_graph(&self, graph: &str) -> Result<bool> {
+        self.rt().declassify_graph(&self.ds.inner.store, graph)
+    }
+
+    /// Wait until view `name` has been evaluated, at most `timeout`. A `graph` view has
+    /// then also written its graph.
     pub fn wait_built(&self, name: &str, timeout: Duration) -> Result<ViewInfo> {
         self.rt().wait_built(name, timeout)
+    }
+
+    /// [`wait_built`](Self::wait_built), ended early by an error of `check`.
+    pub fn wait_built_checked(
+        &self,
+        name: &str,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ViewInfo> {
+        self.rt().wait_built_checked(name, timeout, check)
     }
 
     /// The rows of view `name` at the head commit, waiting for it as `SERVICE

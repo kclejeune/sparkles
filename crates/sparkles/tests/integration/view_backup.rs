@@ -388,3 +388,60 @@ fn damaged_definition_entries_are_refused_before_publishing() {
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// Wait until the graph of the view `out` holds `n` triples.
+fn wait_output(ds: &Dataset, n: usize) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = ds
+            .construct("CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:out> { ?s ?p ?o } }")
+            .unwrap()
+            .len();
+        if held == n {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "{held} triples, not {n}: {:?}",
+            ds.views().list()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The reservation of a graph view's output and the mark of an undeclassified graph
+/// travel with backups and clones, and the resumed view goes on from the copied graph.
+#[test]
+fn copies_keep_view_graphs_and_their_marks() {
+    let f = fixture();
+    let ds = f.cat.create("wiki", &Default::default()).unwrap();
+    ds.update("INSERT DATA { <urn:a> <urn:in> <urn:t1> }")
+        .unwrap();
+    let mut def = ViewDef::graph("CONSTRUCT { ?p <urn:with> ?t } WHERE { ?p <urn:in> ?t }");
+    def.graph = Some("urn:out".into());
+    ds.views().put("out", def).unwrap();
+    wait_output(&ds, 1);
+    backup(&f, &ds, "b1");
+    let restored = restore(&f, "b1", "restored").unwrap();
+    let cloned = f
+        .cat
+        .clone_dataset(
+            "wiki",
+            "cloned",
+            &CloneRequest::default(),
+            &Default::default(),
+        )
+        .unwrap();
+    for (copy, reason) in [(restored, "restored"), (cloned, "cloned")] {
+        assert_paused(&copy, reason);
+        assert_eq!(copy.views().graphs().unwrap(), ds.views().graphs().unwrap());
+        assert!(copy.views().graphs().unwrap()[0].undeclassified);
+        wait_output(&copy, 1);
+        let e = copy.update("CLEAR GRAPH <urn:out>").unwrap_err();
+        assert_eq!(e.code(), "view-graph", "{e}");
+        copy.update("INSERT DATA { <urn:b> <urn:in> <urn:t1> }")
+            .unwrap();
+        copy.views().rebuild("out").unwrap();
+        wait_output(&copy, 2);
+    }
+}

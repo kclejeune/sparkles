@@ -16,7 +16,9 @@ This page consolidates the current technical and operational boundaries across a
 - Unprofiled joins use distinct-value estimates.
 - [Read receipts](API.md#read-receipts) cover SPARQL queries, stored-query runs and Graph Store reads. A streamed answer with a row limit or a `SERVICE SILENT` call has a receipt only in Sparkles JSON, and the meaning digest, valid time, invalidation token and signature have no values.
 - Adaptive replanning and general factorized results remain unavailable.
-- Sparkles maintains asynchronous `table` views across branches and inferred data with `view:witness` and `view:why` provenance, while `mode: graph`, `onFailure: reject`, and `declassify: true` return `unsupported-option`.
+- Sparkles maintains asynchronous `table` and `graph` views across branches and inferred data with `view:witness` and `view:why` provenance, while `maintenance: commit` and `onFailure: reject` return `unsupported-option`.
+- A graph view needs `mode: graph`, since a CONSTRUCT view without a mode stays a table view. Graph views that read each other's output can keep writing commits, because Sparkles does not detect such cycles ([1785](ROADMAP-DETAILS.md)).
+- Replicas do not receive the marks of undeclassified view graphs, so a primary refuses to replicate a dataset that has one until an administrator declassifies it.
 - Live queries support SSE and WebSocket (`/{ds}/live/ws`), with view and live-query controls across MCP, Python, Node.js, JVM, and the web UI.
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.

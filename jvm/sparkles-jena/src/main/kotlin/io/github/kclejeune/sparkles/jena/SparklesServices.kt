@@ -113,6 +113,14 @@ public class SparklesViews internal constructor(private val owner: DatasetGraphS
     public fun put(name: String, definition: JsonObject): JsonObject =
         owner.operation("views.put", true, args("name" to name, "definition" to definition)).asObject
     public fun delete(name: String): Boolean = owner.operation("views.delete", true, args("name" to name)).asBoolean.value()
+    /** Remove a view, and with [dropGraph] also the triples that a graph view wrote. */
+    public fun delete(name: String, dropGraph: Boolean): Boolean =
+        owner.operation("views.delete", true, args("name" to name, "dropGraph" to dropGraph)).asBoolean.value()
+    /** The graphs that views write or wrote, with whether each is marked undeclassified. */
+    public fun graphs(): JsonArray = owner.operation("views.graphs", false, args()).asArray
+    /** Remove the mark of a graph that a view wrote without `declassify`. */
+    public fun declassifyGraph(graph: String): Boolean =
+        owner.operation("views.declassifyGraph", true, args("graph" to graph)).asBoolean.value()
     public fun rebuild(name: String) { owner.operation("views.rebuild", true, args("name" to name)) }
     public fun read(name: String): JsonObject = owner.operation("views.read", false, args("name" to name)).asObject
     public fun explain(query: String): JsonObject = owner.operation("views.explain", false, args("query" to query)).asObject

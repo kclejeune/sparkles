@@ -79,7 +79,9 @@ endpoints = ["replication"]
 
 ### Views, MCP and metrics
 
-Incremental view grants still require query endpoint access. Metrics scraping and outbound
+Incremental view grants still require query endpoint access. A protection or a grant
+limited to some graphs also restricts [graph views](../querying/incremental-views.md#read-restrictions-and-declassification):
+administrators alone read a graph that a view wrote without declassification. Metrics scraping and outbound
 federation (`SERVICE`, HTTP `LOAD`) use separate `metrics` and `federate` grants.
 
 HTTP MCP filters tools by caller profile and requires `--mcp-allow-update` plus write

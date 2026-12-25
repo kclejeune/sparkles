@@ -1,12 +1,12 @@
 # F13: Incremental views, live queries and fact provenance
 
-> **Status:** implemented in part (asynchronous table, branch and inferred views, SSE and WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance).
+> **Status:** implemented in part (asynchronous table, graph, branch and inferred views, SSE and WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance).
 >
-> **Phases:** Asynchronous table views, branch views with `keepCommits`, inferred views,
+> **Phases:** Asynchronous table and graph views, branch views with `keepCommits`, inferred views,
 > SSE and WebSocket live queries, parallel passes, checkpoints, `view:witness`/`view:why`
 > provenance, the library API, the CLI and recomputation fallbacks are available.
-> MCP, Python, Node.js, the JVM and the web UI expose views and live queries. Asynchronous graph
-> views (`420`), commit-time maintenance (`421`, `422`)
+> MCP, Python, Node.js, the JVM and the web UI expose views and live queries.
+> Commit-time maintenance (`421`, `422`), the graph-view follow-ups (`1785`)
 > and compiled C12b protections (`428`) remain open, and GraphQL
 > subscriptions are deferred until a workload asks for them. The remaining work is tracked
 > under roadmap item 17.
@@ -119,7 +119,7 @@ PUT /$/views/{ds}/{name}
 | Field | Values | Default | Meaning |
 |---|---|---|---|
 | `query` | SPARQL text | required | A SELECT or CONSTRUCT query. Prefixes declared for the dataset (C20) apply. |
-| `mode` | `table`, `graph` | `table` for SELECT, `graph` for CONSTRUCT | Where the result lives (§2.2). |
+| `mode` | `table`, `graph` | `table` | Where the result lives (§2.2). A `graph` view is a CONSTRUCT query. |
 | `graph` | an IRI | `urn:x-sparkles:view:{name}` | The named graph of a `graph` view. |
 | `principal` | a principal name | the caller | Whose view of the dataset the query reads (§6). |
 | `provenance` | `none`, `count`, `why`, `lineage` | `none` | The annotation kept per row (§5). |
@@ -935,9 +935,9 @@ Wave E (`E7`) delivered WebSocket live queries (`423`), multi-threaded maintenan
 passes (`223`), branch views with `keepCommits` (`427`), inferred views (`221`),
 `view.json` format 3 and `view:witness`/`view:why` provenance (`429`). Remaining
 open work under [ROADMAP](../ROADMAP.md) item 17 covers write-screen
-verification (`226`), asynchronous graph
-views (`420`), commit-time maintenance (`421`, `422`) and compiled C12b
-protections (`428`).
+verification (`226`), commit-time maintenance (`421`, `422`), compiled C12b
+protections (`428`) and the follow-ups of
+[asynchronous graph views](#asynchronous-graph-views) (`1785`).
 
 - `crates/sparkles-core/src/incr/` holds the core. `zset.rs` keeps rows of ids with
   `i64` weights. `compile.rs` compiles the spargebra algebra into a circuit of the
@@ -1102,10 +1102,10 @@ protections (`428`).
 **Load-time checks.** `Runtime::open` and every attach check a definition as `PUT`
 does. Every definition enters the runtime through `ViewEntry::new`, which applies
 `ViewDef::check`, whether it comes from disk or from `PUT`. A `view.json` of format 1
-that holds an option a later phase adds, such as `mode: graph`, a `graph` name,
-`maintenance: commit`, `onFailure: reject`, `declassify: true`, other branches,
-`keepCommits` or provenance, is listed as failed with `unsupported-option` and never
-runs. Such a file can come from a hand edit or from a release that supports the option
+that holds an option of format 3, such as `mode: graph`, a `graph` name, `declassify:
+true`, other branches, `keepCommits` or provenance, is listed as failed because it needs
+that format. An option that no release runs yet, such as `maintenance: commit` or
+`onFailure: reject`, is listed as failed with `unsupported-option`. Neither view runs. Such a file can come from a hand edit or from a release that supports the option
 at the same format. `onFailure` and `declassify` are part of the definition schema, so a
 file that names them fails only its own view and does not make the whole set
 unreadable. Their defaults, `suspend` and `false`, mean what Phase 1 does and run, and they are
@@ -1296,8 +1296,8 @@ that no module under `http`, `mcp` or `auth` names `InternalAccess`.
 
 **Write benchmarks.** `scripts/nsc-writes.sh --views none|async:N|commit:Q|graph:N`
 defines views on every store before the writes. `async:N` defines N table views over the
-writers' literal predicate, each its own circuit. `commit:Q` and `graph:N` are refused
-until items 421 and 420 add commit-time maintenance and graph views.
+writers' literal predicate, each its own circuit, and `graph:N` defines N graph views over
+it. `commit:Q` is refused until item 421 adds commit-time maintenance.
 
 **Measurements.** Namespace screens compared release builds of 04d49b57 and of the
 item's code, both built on atlas, on 8-vCPU instances with 1.05M triples. The commit path
@@ -2055,11 +2055,69 @@ definitions into in-memory clones. Pre-v1 simplification S3 and S5 bounded the d
 `views_memory` budget and renamed the server flag and setting from `--views-memory` /
 `viewsMemory` to `--views-memory-mb` / `viewsMemoryMb`.
 
+### Asynchronous graph views
+
+Item 420 delivers `mode: graph` for asynchronous views, with the reserved graphs, the
+`view` commits and the declassification rules of §2.2, §4.6 and §6.1.
+
+- **Output.** `crates/sparkles-incremental/src/runtime/graphs.rs` writes the outputs at
+  the end of a maintenance round. It takes each view's net rows from the circuit's history
+  since the commit its graph reflects and applies those of every view in one transaction
+  of the new `CommitKind::View` (code 17). After a restart, a rebuild or a gap in that
+  history it compares the whole result with the graph, and the sets of that comparison are
+  reserved from the view's `memoryBytes`. A round without net changes writes no commit.
+- **Self-reads.** A view's access leaves out the graph it writes, so `GRAPH ?g` patterns
+  do not see the view's own output and a view never runs because of its own commit.
+- **Reservation.** The managed-graph registry of C25 gains the owner `views`. Writes by
+  anyone else fail with `409 view-graph`, on every branch and through every write path. A
+  view does not take over a graph that already holds triples.
+- **Marks.** `view-graphs.json` (format 1, profile 1) records, by graph IRI, the view that
+  a graph is reserved for and whether it is marked as undeclassified. The dataset requires
+  reader 21 before the file is first written, so an older release refuses to open the
+  dataset. `crates/sparkles-core/src/view_contract/graphs.rs` defines the format, and
+  backups and clones carry the file.
+- **Enforcement.** A policy restricts reads of a dataset when a protection matches it or
+  any grant for it names graphs. `crates/sparkles-runtime/src/auth/view_graphs.rs` then
+  removes the marked graphs from the view of every principal below `admin`, at the head
+  and at past commits, and shows no graph when the marks cannot be read. A policy reload
+  suspends the undeclassified graph views of the restricted datasets before it installs
+  the new policy, and each view asks the policy again when it attaches and before it
+  writes. The marks also hide the graphs from the writes of those principals.
+- **Declassification.** `PUT` with `declassify: true` is audited as `view_declassified`.
+  `POST /$/view-graphs/{ds}/declassify` removes an existing mark and is audited as
+  `view_graph_declassified`. A new definition with `declassify: true` leaves an earlier
+  mark in place, because the graph's history still holds the undeclassified triples.
+- **Branches.** Each selected branch writes the graph from its own data. Merges, reverts
+  and cherry-picks leave view graphs out on both sides. The record of marks belongs to
+  main, so a view that selects other branches marks its graph when it is defined.
+- **Tasks.** The `view-build` task ends once the graph is written, fails with the reason
+  when the view is suspended or failed, and can be cancelled. A cancelled view stays
+  suspended until a rebuild. The task follows the view on main only, and the suspension
+  is not persisted, so a restart evaluates the view again.
+
+Three points differ from the design. A CONSTRUCT view without a `mode` stays a table view,
+because format 1 definitions already have that meaning, so §2.1 now gives `table` as the
+default. A primary refuses to replicate a dataset with a marked graph, because replicas do
+not receive the marks, and an undeclassified view is refused while replicas follow the
+dataset. Roadmap item 66 owns the replication of the marks. A `CLEAR ALL` or `DROP ALL`
+fails with `409 view-graph` while a view graph holds triples.
+
+The tests cover A11 of §10, restarts and rebuilds, branches and merges, backups and
+clones, cancellation, the memory budget, and the policy transition over a populated graph,
+over a view without output and after deletion with and without `dropGraph`. They are in
+`graph_view_tests.rs` of `sparkles-incremental`, `views_tests.rs` and `view_backup.rs` of
+`sparkles`, and the router tests of `sparkles-http`. The cost of view commits on the write
+path has not been measured, and `--views graph:N` of the write screen measures it.
+
 ### Scope changes
 
 **RSP-QL windows and complex event processing.** The non-goal in §1 excluded stream reasoning and windows over time, as in RSP-QL or C-SPARQL, so that a commit stayed the only unit of change. RSP-QL windows and complex event processing are now planned under [ROADMAP](../ROADMAP.md) item 467 in this spec's Roadmap follow-ups.
 
 ### Roadmap follow-ups
+
+**Graph view follow-ups.** [ROADMAP](../ROADMAP-DETAILS.md) item 1785 detects graph views
+that read each other's output in a cycle, evaluates `SERVICE view:read` at past commits for
+templates that mint nodes, and measures the write path with `graph:N`.
 
 #### Operations and streaming workstream
 

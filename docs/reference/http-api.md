@@ -73,6 +73,7 @@ Long-running routes return a task ID tracked under `/$/tasks`.
 | `/$/running`, `/$/running/{id}` | `GET`, `DELETE` | `any caller` | List running queries with their live progress, or cancel one. |
 | `/$/tasks`, `/$/tasks/{id}` | `GET`, `DELETE` | `any caller` | List, inspect or cancel background tasks. |
 | `/$/views/{ds}`, `/$/views/{ds}/{name}`, `/$/views/{ds}/{name}/rebuild` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage and rebuild incremental views. |
+| `/$/view-graphs/{ds}`, `/$/view-graphs/{ds}/declassify` | `GET`, `POST` | `admin` | List the output graphs of views and declassify one. |
 | `/$/format`, `/$/lint` | `POST` | `any caller` | Format or lint SPARQL and RDF documents. |
 
 See [server](../API.md#server) and [datasets admin](../API.md#datasets-admin) for

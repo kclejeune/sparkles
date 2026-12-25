@@ -50,6 +50,7 @@ mod cell;
 mod chunks;
 pub use chunks::ViewChunks;
 mod contain;
+mod graphs;
 mod internal;
 pub(crate) mod key;
 mod pool;
@@ -266,6 +267,12 @@ pub trait Host: Send + Sync {
     fn aggregate_errors(&self) -> sparkles_core::sparql::AggregateErrors {
         sparkles_core::sparql::AggregateErrors::default()
     }
+    /// Whether the policy hides some data of the dataset from some reader. A `graph`
+    /// view then runs only with `declassify`, since its output graph would show what its
+    /// inputs hide.
+    fn restricts_reads(&self) -> bool {
+        false
+    }
     /// Record a decision on reading a view (spec F13 §6.1) in the audit log. The
     /// default writes it to the `sparkles::audit` target without naming the dataset.
     /// The runtime calls it without holding its locks.
@@ -310,6 +317,11 @@ pub struct Runtime {
     host_seq: AtomicU64,
     /// Orders mode observations taken concurrently outside the registry.
     next_mode_sample: AtomicU64,
+    /// Serializes the writes of output graphs with the changes of their reservations
+    /// and marks. Taken before `reg`, and held while waiting for the store's writer.
+    publish: Mutex<()>,
+    /// whether the reservations of removed views were released since the open
+    reconciled: AtomicBool,
     reg: Mutex<Registry>,
     predicates: Mutex<super::footprint::Subscriptions>,
     /// Atomic mirror of `reg.mode_gen` updated under `reg` so readers and rounds can
@@ -426,6 +438,8 @@ impl Runtime {
             host: RwLock::new(None),
             host_seq: AtomicU64::new(0),
             next_mode_sample: AtomicU64::new(0),
+            publish: Mutex::new(()),
+            reconciled: AtomicBool::new(false),
             reg: Mutex::new(reg),
             predicates: Mutex::default(),
             mode_gen: AtomicU64::new(0),

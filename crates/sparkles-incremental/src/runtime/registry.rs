@@ -24,6 +24,8 @@ pub(super) struct ViewEntry {
     pub(super) checkpointed_ev_key: Option<String>,
     /// restored or cloned and not resumed: its `view.json` is the paused format
     pub(super) paused: bool,
+    /// what a graph view last wrote to its graph
+    pub(super) output: graphs::Output,
 }
 
 /// A subscription can keep its queue and circuit alive after the registry drops
@@ -82,7 +84,7 @@ fn paused_reason(p: &definitions::Paused) -> String {
 }
 
 /// Why definition `def` does not run in this release, as `{code}: {message}`: an
-/// option a later phase adds, such as a graph view or maintenance at commit
+/// option a later phase adds, such as maintenance at commit
 /// (`unsupported-option`), or a definition that is not valid (`invalid-view`). `put`
 /// refuses such a definition, and a `view.json` on disk that holds one, written by
 /// hand or by another release at the same format, is marked failed instead of running
@@ -116,6 +118,7 @@ impl ViewEntry {
             checkpointed: 0,
             checkpointed_ev_key: None,
             paused: paused.is_some(),
+            output: Default::default(),
         }
     }
 }

@@ -857,7 +857,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run, the evaluation of a view, an archive export, a vector projection, or a backfill or search of the data quality history. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, an archive export or a validation backfill, `read` on the whole dataset for a `vector-projection`, `read` on the branch for a search for introducing commits, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) or a stored mapping run may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -5279,7 +5279,10 @@ directory as `views/{name}/view.json`, and the state is checkpointed beside them
 | `storedQuery` | The name of a stored query, in place of `query`. The view follows its current version when the view is attached. |
 | `principal` | The user whose view of the dataset the query reads. The default is the definer. A definer whose grants cover every graph defines a view without a principal, which reads every quad. |
 | `memoryBytes` | The budget of the view's state, 256 MiB by default. A view over its budget is suspended. |
-| `mode`, `graph`, `maintenance`, `onFailure`, `declassify` | Sparkles accepts asynchronous table views with no output graph, suspension on failure and no graph declassification. |
+| `mode` | `table` (the default) keeps the rows in the view. `graph` writes the triples of a CONSTRUCT query to a named graph, as [Graph views](#graph-views) describes. |
+| `graph` | The IRI of a graph view's named graph, `urn:x-sparkles:view:{name}` by default. |
+| `declassify` | `true` releases a graph view's triples to whoever may read its graph. A dataset whose policy restricts reads requires it. |
+| `maintenance`, `onFailure` | Sparkles accepts asynchronous maintenance and suspension on failure, which are the defaults. |
 | `branches`, `keepCommits` | Branch names and globs select separate results. The defaults are `["main"]` and zero additional commits of in-memory history. |
 | `provenance` | The default is `none`. The other modes are `count`, `lineage` and `why`. See [reading witnesses](querying/incremental-views.md#reading-witnesses). |
 
@@ -5313,8 +5316,8 @@ reason.
 |---|---|---|---|
 | GET | `/$/views/{ds}` | `read` | `{dataset, views: [...]}`, each view with its definition and state but without its plan. |
 | GET | `/$/views/{ds}/{name}` | `read` | The view with its state, its columns, its rows counted with multiplicity, `stateBytes`, the passes run and skipped, `passMs`, `recomputeMs`, `evaluation` and its plan. A caller who may not read the view's rows gets neither `rows` nor `stateBytes`, here or in the list. |
-| PUT | `/$/views/{ds}/{name}` | `admin` | Defines or replaces the view and starts its first evaluation as a `view-build` task. `201` for a new view, `200` otherwise, with the plan and `task`. A definition larger than 1 MiB is `400 invalid-view`. |
-| DELETE | `/$/views/{ds}/{name}` | `admin` | Removes the view and its state (`204`). |
+| PUT | `/$/views/{ds}/{name}` | `admin` | Defines or replaces the view and starts its first evaluation as a `view-build` task. `201` for a new view, `200` otherwise, with the plan and `task`. Cancelling the task suspends the view until a rebuild. A definition larger than 1 MiB is `400 invalid-view`. |
+| DELETE | `/$/views/{ds}/{name}` | `admin` | Removes the view and its state (`204`). The triples of a graph view stay in an ordinary graph unless `?dropGraph=true` deletes them on every branch. |
 | POST | `/$/views/{ds}/{name}/rebuild` | `admin` | Evaluates the view again from scratch as a task and lifts a suspension (`202`), including the pause of a restored or cloned view. A `--read-only` server answers `403`. |
 
 A view's `state` is `building` while it is evaluated, `current` at the head commit,
@@ -5325,6 +5328,39 @@ a dataset share `--views-memory-mb` (defaulting to a quarter of available memory
 relevant commit evaluates the whole query again, with the reason in `evaluationReason`,
 such as `RDFS on read`, `materialized inferences` or `protections that depend on the
 data`. It is `incremental` otherwise.
+
+### Graph views
+
+A view with `"mode": "graph"` keeps the result of its CONSTRUCT query as the triples of a
+named graph. Each maintenance round writes the net changes of every graph view in one
+commit of kind `view` by the author `urn:x-sparkles:principal:views`, whose message names
+the views and the commit they reflect. The view's answers add `outputGraph`, and
+`outputCommit` once a commit has changed the graph since the dataset opened. The view is
+`current` when its graph reflects the head commit.
+
+The graph is reserved for its view, and every other write to it is `409 view-graph`. A
+definition gets the same answer when the graph belongs to another view or already holds
+triples. A blank node of the CONSTRUCT template becomes the IRI
+`urn:x-sparkles:view:{name}:{hash}`, which the same solution always receives.
+
+A policy restricts reads of a dataset when a protection applies to it or some grant covers
+only some of its graphs. A graph view without `declassify` is then `403
+declassify-required`, and existing ones are suspended with that reason before the policy
+takes effect. The audit log records each definition with `declassify` as
+`view_declassified`, with the view, its query, the graph and the caller.
+
+A view without `declassify` marks its graph when it first writes it, or when it is defined
+if it selects branches other than `main`. Under a policy that restricts reads, callers
+below `admin` see a marked graph as a graph that does not exist, at the head and at past
+commits. The mark outlives the view and the graph's triples. While a dataset has a marked
+graph, its [replication](#replication) feed and captures answer `409 declassify-required`.
+
+| Method | Path | Needs | Description |
+|---|---|---|---|
+| GET | `/$/view-graphs/{ds}` | `admin` on every branch | `{dataset, graphs: [{graph, view?, undeclassified}]}`, the graphs reserved for views and those that are marked. |
+| POST | `/$/view-graphs/{ds}/declassify` | `admin` on every branch | Removes the mark of `{"graph": IRI}` and records `view_graph_declassified` in the audit log. `404` when the graph is not marked, and `409 view-graph` while a view without `declassify` writes it. |
+
+### Reading and keeping views
 
 **Reading a view.** A query reads a view's rows with the local service `view:read`.
 
@@ -5400,13 +5436,13 @@ Backups and persistent clones carry the view definitions but not their checkpoin
 restored or cloned view is suspended with the reason `restored` or `cloned`, answers
 reads with `503 view-suspended`, and stays suspended across restarts until
 `POST /$/views/{ds}/{name}/rebuild` or a new definition resumes it. A suspended
-definition uses `view.json` format 2 unless branch selection, retained history or
-provenance requires format 3. Both formats preserve the suspension. A `--read-only` server refuses rebuilds with `403`. The view then
+definition uses `view.json` format 2 unless branch selection, retained history,
+provenance or a graph view requires format 3. Both formats preserve the suspension. A `--read-only` server refuses rebuilds with `403`. The view then
 resolves its principal and its stored query under the server's current policy, and is
 `failed` when either no longer resolves. In-memory clones carry the definitions suspended
 in the same way.
 
-`sparkles views --loc DB list|get|put|delete|rebuild|explain` manages the views of a
+`sparkles views --loc DB list|get|put|delete|rebuild|explain|graphs|declassify` manages the views of a
 database directory or, with `--server`, of a server (see
 [Usage](USAGE.md#incremental-views)). The Rust API is `Dataset::views()` and
 `sparkles::incr`.
@@ -6165,7 +6201,7 @@ type Commit = {
   timestamp: string;             // RFC 3339 UTC with milliseconds, never decreasing
   kind: "create" | "baseline" | "update" | "gsp-put" | "gsp-post" | "gsp-delete"
       | "upload" | "load" | "reason" | "reason-clear" | "transaction" | "embed" | "patch"
-      | "merge" | "revert" | "cherry-pick" | "unknown";
+      | "merge" | "revert" | "cherry-pick" | "graphrag" | "view" | "unknown";
   inserted?: number; deleted?: number; // net change; omitted for graph-restricted callers
   quads?: number;                       // dataset size; omitted for graph-restricted callers
   generation: string;                   // index generation it was made in

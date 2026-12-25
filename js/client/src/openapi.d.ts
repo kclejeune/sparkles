@@ -4358,6 +4358,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/view-graphs/{ds}": {
+        parameters: EmptyParameters;
+        /**
+         * List the graphs of views
+         * @description The output graphs of `graph` views, and the graphs that a view without `declassify` wrote. Needs `admin` on every branch of the dataset.
+         */
+        get: operations["listViewGraphs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/view-graphs/{ds}/declassify": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Declassify the graph of a view
+         * @description Removes the mark of a graph that a view without `declassify` wrote. While a policy restricts reads of the dataset, only its administrators read a marked graph, now and in past commits, also after the view is deleted. The audit log records the graph and the administrator. Needs `admin` on every branch of the dataset. The graph of a view that would mark it again is refused with `409 view-graph`.
+         */
+        post: operations["declassifyViewGraph"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/views/{ds}": {
         parameters: EmptyParameters;
         /**
@@ -4379,13 +4409,13 @@ export interface paths {
         get: operations["getView"];
         /**
          * Define a view
-         * @description Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and Phase 2 options with `400 unsupported-option`.
+         * @description Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and an option that this release does not support with `400 unsupported-option`. A `graph` view needs `declassify: true` where the policy restricts reads (`403 declassify-required`), and its graph must be empty and belong to no other view (`409 view-graph`). Cancelling the task suspends the view until a rebuild.
          */
         put: operations["putView"];
         post?: never;
         /**
          * Delete a view
-         * @description Removes the view and its state. Needs `admin` on the dataset.
+         * @description Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set.
          */
         delete: operations["deleteView"];
         options?: never;
@@ -16476,6 +16506,10 @@ export interface components {
             /** @description With `recompute`: why the whole query is evaluated again. */
             evaluationReason?: string;
             name: string;
+            /** @description The last commit that changed that graph since the dataset was opened. */
+            outputCommit?: number;
+            /** @description The graph that a `graph` view writes. */
+            outputGraph?: string;
             passMs?: number;
             passes?: number;
             /** @description The view's plan: each node has its `operator`, its `mode` (`incremental` or `recompute`), its `vars`, a `detail` that gives a recompute node's reason, and its `children`. */
@@ -16499,14 +16533,19 @@ export interface components {
         /** @description A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget. */
         ViewDefinition: {
             branches?: string[];
+            /** @description Release the output of a `graph` view to whoever may read its graph. A dataset whose policy restricts reads requires it. */
             declassify?: boolean;
+            /** @description The graph that a `graph` view writes, `urn:x-sparkles:view:{name}` by default. Only the view changes it. */
             graph?: string;
             keepCommits?: number;
             /** @enum {string} */
             maintenance?: "async" | "commit";
             /** @description The budget of the view's state. */
             memoryBytes?: number;
-            /** @enum {string} */
+            /**
+             * @description `table`, the default, keeps the rows with the view. `graph` writes the triples of a CONSTRUCT query to a named graph.
+             * @enum {string}
+             */
             mode?: "table" | "graph";
             /** @enum {string} */
             onFailure?: "suspend" | "reject";
@@ -16518,6 +16557,33 @@ export interface components {
             query?: string;
             /** @description A stored query by name, in place of `query`. */
             storedQuery?: string;
+        };
+        /** @description A graph that a view writes or wrote. */
+        ViewGraph: {
+            dataset?: string;
+            /** @description The graph's IRI. */
+            graph: string;
+            /** @description Whether a view without `declassify` wrote it, and nobody declassified it since. */
+            undeclassified: boolean;
+            /** @description The view that writes it. Absent once that view is gone. */
+            view?: string;
+        };
+        /** @description The graphs of a dataset's views. */
+        ViewGraphList: {
+            dataset: string;
+            graphs: {
+                /** @description The graph's IRI. */
+                graph: string;
+                /** @description Whether a view without `declassify` wrote it, and nobody declassified it since. */
+                undeclassified: boolean;
+                /** @description The view that writes it. Absent once that view is gone. */
+                view?: string;
+            }[];
+        };
+        /** @description The graph to declassify. */
+        ViewGraphRequest: {
+            /** @description The graph's IRI. */
+            graph: string;
         };
         /** @description A dataset's views without their plans. */
         ViewList: {
@@ -16540,6 +16606,10 @@ export interface components {
                 /** @description With `recompute`: why the whole query is evaluated again. */
                 evaluationReason?: string;
                 name: string;
+                /** @description The last commit that changed that graph since the dataset was opened. */
+                outputCommit?: number;
+                /** @description The graph that a `graph` view writes. */
+                outputGraph?: string;
                 passMs?: number;
                 passes?: number;
                 /** @description With `suspended`: why. */
@@ -32516,6 +32586,66 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listViewGraphs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The graphs in IRI order. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ViewGraphList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    declassifyViewGraph: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ViewGraphRequest"];
+            };
+        };
+        responses: {
+            /** @description The graph without its mark. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ViewGraph"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     listViews: {
         parameters: {
             query?: never;
@@ -32612,12 +32742,16 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
     deleteView: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Also delete the triples of a `graph` view's output graph on every branch. */
+                dropGraph?: boolean;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */

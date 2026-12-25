@@ -914,7 +914,13 @@ fn entries() -> Vec<(&'static str, Entry)> {
             ds.views().put("v", any());
         }),
         op!("deleteView", "views.delete", |ds| {
-            ds.views().delete("v");
+            ds.views().delete_with("v", true);
+        }),
+        op!("listViewGraphs", "views.graphs", |ds| {
+            ds.views().graphs();
+        }),
+        op!("declassifyViewGraph", "views.declassify_graph", |ds| {
+            ds.views().declassify_graph("urn:g");
         }),
         op!("rebuildView", "views.rebuild", |ds| {
             ds.views().rebuild("v");

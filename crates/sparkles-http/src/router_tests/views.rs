@@ -5,6 +5,10 @@ use futures_util::StreamExt;
 
 const TEAM: &str = "PREFIX ex: <http://example.org/> SELECT ?who (COUNT(?x) AS ?n) WHERE { ?who a ?x } GROUP BY ?who";
 
+const COPY: &str =
+    "PREFIX ex: <http://example.org/> CONSTRUCT { ?who ex:is ?x } WHERE { ?who a ?x }";
+const OUT: &str = "urn:x-sparkles:view:copy";
+
 fn req(method: &str, uri: &str, body: &str) -> Request<Body> {
     json_req(method, uri, body)
 }
@@ -56,7 +60,15 @@ async fn views_refuse_what_they_cannot_keep() {
         ),
         (
             serde_json::json!({ "query": TEAM, "mode": "graph" }),
-            "unsupported-option",
+            "invalid-view",
+        ),
+        (
+            serde_json::json!({ "query": COPY, "graph": "urn:out" }),
+            "invalid-view",
+        ),
+        (
+            serde_json::json!({ "query": COPY, "mode": "graph", "graph": "http://example.org/g1" }),
+            "view-graph",
         ),
         (
             serde_json::json!({ "query": TEAM, "maintenance": "commit" }),
@@ -64,7 +76,12 @@ async fn views_refuse_what_they_cannot_keep() {
         ),
     ] {
         let r = send(&s.app, req("PUT", "/$/views/ds/v", &body.to_string())).await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+        let status = if code == "view-graph" {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(r.status, status, "{}", r.text());
         assert_eq!(r.json()["code"], code, "{}", r.text());
     }
     let r = send(
@@ -86,6 +103,165 @@ async fn views_refuse_what_they_cannot_keep() {
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+}
+
+/// The number of triples in graph `graph` of `/ds`.
+fn held(s: &Server, graph: &str) -> usize {
+    let graph = oxrdf::NamedNode::new_unchecked(graph);
+    s.state
+        .get("ds")
+        .unwrap()
+        .dataset
+        .find(Some(graph.as_ref().into()), None, None, None)
+        .unwrap()
+        .len()
+}
+
+async fn wait_task(st: &AppState, id: &str) -> sparkles_runtime::state::Task {
+    wait_task_done(st, id, Duration::from_secs(30), Duration::from_millis(20)).await
+}
+
+/// A graph view is defined, followed through its task, kept current by `view` commits
+/// and removed with its triples.
+#[tokio::test]
+async fn graph_views_write_their_graph() {
+    let s = server();
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["outputGraph"], OUT, "{j}");
+    let task = wait_task(&s.state, j["task"].as_str().unwrap()).await;
+    assert_eq!(
+        (task.kind.as_str(), task.state.as_str()),
+        ("view-build", "done")
+    );
+    assert_eq!(held(&s, OUT), 2);
+    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    let j = r.json();
+    let ds = s.state.get("ds").unwrap();
+    let head = ds.store.head_commit();
+    assert_eq!(head.kind.name(), "view");
+    assert_eq!(j["outputCommit"], head.seq, "{j}");
+    // the definition of a GET answer can be sent back
+    let same = j["definition"].to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &same)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+
+    let update = |u: &str| {
+        Request::post("/ds/update")
+            .header("content-type", "application/sparql-update")
+            .body(Body::from(u.to_string()))
+            .unwrap()
+    };
+    let r = send(&s.app, update(&format!("CLEAR GRAPH <{OUT}>"))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(r.json()["code"], "view-graph", "{}", r.text());
+    let r = send(
+        &s.app,
+        update("INSERT DATA { <http://example.org/x> a <http://example.org/Person> }"),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    assert_eq!(held(&s, OUT), 3);
+
+    let r = send(&s.app, req("GET", "/$/view-graphs/ds", "")).await;
+    assert_eq!(
+        r.json()["graphs"],
+        serde_json::json!([{ "graph": OUT, "view": "copy", "undeclassified": true }])
+    );
+    let release = serde_json::json!({ "graph": OUT }).to_string();
+    let r = send(
+        &s.app,
+        req("POST", "/$/view-graphs/ds/declassify", &release),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    let r = send(&s.app, req("DELETE", "/$/views/ds/copy?dropGraph=true", "")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(held(&s, OUT), 0);
+    for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let r = send(
+            &s.app,
+            req("POST", "/$/view-graphs/ds/declassify", &release),
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.text());
+    }
+    let r = send(&s.app, req("GET", "/$/view-graphs/ds", "")).await;
+    assert_eq!(r.json()["graphs"], serde_json::json!([]));
+}
+
+/// A replica would not get the mark of an undeclassified graph, so the primary refuses to
+/// send the dataset until the graph is declassified.
+#[tokio::test]
+async fn undeclassified_view_graphs_are_not_replicated() {
+    let s = server_with_type(DbType::Persistent);
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    for (method, path) in [
+        ("GET", "/$/replication/ds/commits?after=0"),
+        ("POST", "/$/replication/ds/captures"),
+    ] {
+        let r = send(&s.app, req(method, path, "")).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.text());
+        assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());
+    }
+    let r = send(&s.app, req("DELETE", "/$/views/ds/copy", "")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let release = serde_json::json!({ "graph": OUT }).to_string();
+    let r = send(
+        &s.app,
+        req("POST", "/$/view-graphs/ds/declassify", &release),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = send(&s.app, req("POST", "/$/replication/ds/captures", "")).await;
+    assert_ne!(r.status, StatusCode::CONFLICT, "{}", r.text());
+}
+
+/// Cancelling the task of a first evaluation suspends the view, which writes nothing
+/// until it is rebuilt.
+#[tokio::test]
+async fn a_cancelled_view_build_is_suspended() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let views = ds.dataset.inner_state().views.clone();
+    let pause = views
+        .pause_worker(std::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let body = serde_json::json!({ "query": COPY, "mode": "graph" }).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/copy", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json()["state"], "building", "{}", r.text());
+    let id = r.json()["task"].as_str().unwrap().to_string();
+    let r = send(&s.app, req("DELETE", &format!("/$/tasks/{id}"), "")).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let task = wait_task(&s.state, &id).await;
+    assert_eq!(task.state, "cancelled", "{:?}", task.message);
+    drop(pause);
+    let r = send(&s.app, req("GET", "/$/views/ds/copy", "")).await;
+    assert_eq!(r.json()["state"], "suspended", "{}", r.text());
+    assert!(
+        r.json()["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("cancelled"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(held(&s, OUT), 0);
+    let r = send(&s.app, req("POST", "/$/views/ds/copy/rebuild", "")).await;
+    let task = wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    assert_eq!(held(&s, OUT), 2);
 }
 
 /// The next event's type, data and optional checkpoint.

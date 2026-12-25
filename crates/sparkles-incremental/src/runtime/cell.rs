@@ -78,6 +78,8 @@ pub(super) struct Sub {
 pub(crate) struct Slot {
     pub(super) query: Arc<Query>,
     pub(super) query_text_bytes: usize,
+    /// the graph view this circuit runs for, whose name its minted nodes hold
+    pub(super) graph: Option<Arc<str>>,
     /// why the access makes the whole query be evaluated again, when it does
     pub(super) whole: Option<String>,
     pub(super) vars: Arc<[String]>,
@@ -188,7 +190,7 @@ impl Slot {
     pub(super) fn fresh(&self, inference: Option<Arc<Inference>>) -> Result<Circuit> {
         let whole = self.whole_reason(inference.as_deref());
         let mut c = Circuit::new(
-            compile(&self.query, whole.as_deref())?,
+            graphs::compile_for(&self.query, self.graph.as_deref(), whole.as_deref())?,
             self.circuit.access.clone(),
         );
         // A fresh circuit may reserve scratch before its first pass. Carry the
@@ -196,7 +198,10 @@ impl Slot {
         c.set_provenance(self.circuit.provenance())?;
         c.set_local_limit(self.circuit.local_limit());
         c.version_pool = self.circuit.version_pool.clone();
-        if inference.is_some() && c.access.as_ref().is_none_or(|a| a.reads_everything()) {
+        if inference.is_some()
+            && self.graph.is_none()
+            && c.access.as_ref().is_none_or(|a| a.reads_everything())
+        {
             c.inferred_query = Some(self.query.clone());
         }
         c.inference = inference;
@@ -879,6 +884,7 @@ mod drop_order_tests {
         let mut slot = Slot {
             query: Arc::new(q),
             query_text_bytes: 0,
+            graph: None,
             whole: None,
             vars,
             history,

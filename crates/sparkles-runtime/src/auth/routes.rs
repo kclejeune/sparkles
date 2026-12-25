@@ -297,6 +297,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/views/{ds}", &["GET"]),
     ("/$/views/{ds}/{name}", &["GET", "PUT", "DELETE"]),
     ("/$/views/{ds}/{name}/rebuild", &["POST"]),
+    ("/$/view-graphs/{ds}", &["GET"]),
+    ("/$/view-graphs/{ds}/declassify", &["POST"]),
     ("/{ds}/live", &["GET"]),
     ("/{ds}/live/ws", &["GET"]),
     // graph algorithms (F14): a run that writes also needs write on the dataset
@@ -572,6 +574,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/views/{ds}" | "/{ds}/live" | "/{ds}/live/ws" => Dataset(Read),
         "/$/views/{ds}/{name}" if get => Dataset(Read),
         "/$/views/{ds}/{name}" | "/$/views/{ds}/{name}/rebuild" => Dataset(Admin),
+        // the marks cover every branch, which the handlers check
+        "/$/view-graphs/{ds}" | "/$/view-graphs/{ds}/declassify" => Dataset(Admin),
         "/$/queries/{ds}/suggestions" if *method == Method::POST => Dataset(Read),
         "/$/queries/{ds}/suggestions" => Dataset(Admin),
         "/$/memory/{ds}" => Dataset(Read),

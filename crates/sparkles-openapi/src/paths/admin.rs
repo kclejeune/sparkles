@@ -753,14 +753,15 @@ pub(super) fn queries(p: &mut Paths) {
             .errors(&[404]);
 
         PUT "/$/views/{ds}/{name}" => "putView", "Define a view"
-            .doc("Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and Phase 2 options with `400 unsupported-option`.")
+            .doc("Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and an option that this release does not support with `400 unsupported-option`. A `graph` view needs `declassify: true` where the policy restricts reads (`403 declassify-required`), and its graph must be empty and belong to no other view (`409 view-graph`). Cancelling the task suspends the view until a rebuild.")
             .json_req("ViewDefinition")
             .ok("Replaced.", "View")
             .created("Created.", "View")
-            .errors(&[400]);
+            .errors(&[400, 403, 409]);
 
         DELETE "/$/views/{ds}/{name}" => "deleteView", "Delete a view"
-            .doc("Removes the view and its state. Needs `admin` on the dataset.")
+            .doc("Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set.")
+            .query("dropGraph", boolean().default_val(false), "Also delete the triples of a `graph` view's output graph on every branch.")
             .no_content("Deleted.")
             .errors(&[404]);
 
@@ -768,6 +769,16 @@ pub(super) fn queries(p: &mut Paths) {
             .doc("Evaluates the view again from scratch as a task, and lifts a suspension. Needs `admin` on the dataset.")
             .accepted("The rebuild's task.", "ViewTask")
             .errors(&[404]);
+
+        GET "/$/view-graphs/{ds}" => "listViewGraphs", "List the graphs of views"
+            .doc("The output graphs of `graph` views, and the graphs that a view without `declassify` wrote. Needs `admin` on every branch of the dataset.")
+            .ok("The graphs in IRI order.", "ViewGraphList");
+
+        POST "/$/view-graphs/{ds}/declassify" => "declassifyViewGraph", "Declassify the graph of a view"
+            .doc("Removes the mark of a graph that a view without `declassify` wrote. While a policy restricts reads of the dataset, only its administrators read a marked graph, now and in past commits, also after the view is deleted. The audit log records the graph and the administrator. Needs `admin` on every branch of the dataset. The graph of a view that would mark it again is refused with `409 view-graph`.")
+            .json_req("ViewGraphRequest")
+            .ok("The graph without its mark.", "ViewGraph")
+            .errors(&[400, 403, 404, 409]);
 
         GET "/{ds}/live/ws" => "liveQueryWebSocket", "Live queries over WebSocket"
             .doc("Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.")

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
 use sparkles::incr::ViewDef;
+use sparkles::incr::views::ViewMode;
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,14 +58,37 @@ pub enum ViewsCmd {
         /// The user whose view of the dataset the query reads
         #[arg(long)]
         principal: Option<String>,
+        /// Keep the result of a CONSTRUCT query as the triples of a named graph
+        #[arg(long, conflicts_with = "def")]
+        as_graph: bool,
+        /// The graph of --as-graph (default: urn:x-sparkles:view:NAME)
+        #[arg(long, value_name = "IRI", requires = "as_graph")]
+        graph: Option<String>,
+        /// Release the graph of --as-graph to whoever may read it, which a server whose
+        /// policy restricts reads requires
+        #[arg(long, requires = "as_graph")]
+        declassify: bool,
         /// Wait this many seconds for the first evaluation (local databases)
         #[arg(long, default_value_t = 600.0)]
         wait: f64,
     },
     /// Remove a view and its state
-    Delete { name: String },
+    Delete {
+        name: String,
+        /// Also delete the triples a graph view wrote, on every branch
+        #[arg(long)]
+        drop_graph: bool,
+    },
     /// Evaluate a view again from scratch
     Rebuild { name: String },
+    /// List the output graphs of views and those marked as undeclassified
+    Graphs,
+    /// Remove the mark of a graph that a view wrote without declassify, so that readers
+    /// of a policy that restricts reads see it
+    Declassify {
+        /// The graph's IRI
+        graph: String,
+    },
     /// Show the plan a query would have as a view, with each operator's mode
     Explain {
         /// The query (or use --query-file)
@@ -93,6 +117,9 @@ fn definition(cmd: &ViewsCmd) -> Result<Option<ViewDef>> {
         query_file,
         def,
         principal,
+        as_graph,
+        graph,
+        declassify,
         ..
     } = cmd
     else {
@@ -103,6 +130,11 @@ fn definition(cmd: &ViewsCmd) -> Result<Option<ViewDef>> {
             .with_context(|| format!("{}: not a view definition", f.display()))?,
         None => ViewDef::table(query_text(query, query_file)?),
     };
+    if *as_graph {
+        d.mode = Some(ViewMode::Graph);
+        d.graph = graph.clone();
+        d.declassify = declassify.then_some(true);
+    }
     if principal.is_some() {
         d.principal = principal.clone();
     }
@@ -133,8 +165,8 @@ fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> 
             let v = views.wait_built(name, Duration::from_secs_f64(wait.max(0.0)))?;
             serde_json::to_value(v)?
         }
-        ViewsCmd::Delete { name } => {
-            if !views.delete(name)? {
+        ViewsCmd::Delete { name, drop_graph } => {
+            if !views.delete_with(name, *drop_graph)? {
                 bail!("no view {name}");
             }
             json!({ "deleted": name })
@@ -142,6 +174,13 @@ fn local(loc: &std::path::Path, a: &ViewsArgs, opts: StoreOptions) -> Result<J> 
         ViewsCmd::Rebuild { name } => {
             views.rebuild(name)?;
             serde_json::to_value(views.wait_built(name, Duration::from_secs(3600))?)?
+        }
+        ViewsCmd::Graphs => json!({ "graphs": views.graphs()? }),
+        ViewsCmd::Declassify { graph } => {
+            if !views.declassify_graph(graph)? {
+                bail!("graph <{graph}> is not marked");
+            }
+            json!({ "declassified": graph })
         }
         ViewsCmd::Explain { query, query_file } => {
             let (kind, plan) = views.explain(&query_text(query, query_file)?)?;
@@ -181,11 +220,12 @@ fn remote(a: &ViewsArgs) -> Result<J> {
                 Some(&body),
             )
         }
-        ViewsCmd::Delete { name } => {
+        ViewsCmd::Delete { name, drop_graph } => {
+            let drop = if *drop_graph { "?dropGraph=true" } else { "" };
             send_remote_request(
                 &r,
                 Method::DELETE,
-                &format!("{base}/{}", enc(name)),
+                &format!("{base}/{}{drop}", enc(name)),
                 Some(ds),
                 None,
             )?;
@@ -198,6 +238,16 @@ fn remote(a: &ViewsArgs) -> Result<J> {
             Some(ds),
             None,
         ),
+        ViewsCmd::Graphs => {
+            let path = format!("/$/view-graphs/{}", enc(ds));
+            send_remote_json(&r, Method::GET, &path, Some(ds), None)
+        }
+        ViewsCmd::Declassify { graph } => {
+            let path = format!("/$/view-graphs/{}/declassify", enc(ds));
+            let body = json!({ "graph": graph });
+            send_remote_json(&r, Method::POST, &path, Some(ds), Some(&body))?;
+            Ok(json!({ "declassified": graph }))
+        }
         ViewsCmd::Explain { .. } => {
             bail!(
                 "views explain runs on a local database (--loc); a server shows a view's plan in views get"
@@ -261,6 +311,30 @@ fn print(out: &J, format: &str) -> Result<()> {
                 sparkles::error::human_bytes(v["stateBytes"].as_u64().unwrap_or(0))
             );
         }
+        return Ok(());
+    }
+    if let Some(graphs) = out["graphs"].as_array() {
+        if graphs.is_empty() {
+            println!("no view graphs");
+        }
+        for g in graphs {
+            println!(
+                "{}  {}{}",
+                g["graph"].as_str().unwrap_or("?"),
+                g["view"]
+                    .as_str()
+                    .map_or("no view".into(), |v| format!("view {v}")),
+                if g["undeclassified"] == true {
+                    "  undeclassified"
+                } else {
+                    ""
+                }
+            );
+        }
+        return Ok(());
+    }
+    if let Some(g) = out["declassified"].as_str() {
+        println!("declassified graph <{g}>");
         return Ok(());
     }
     if let Some(d) = out["deleted"].as_str() {

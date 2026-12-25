@@ -1,0 +1,505 @@
+//! `graph` views (spec F13 §2.3 and §6.1): the commits that keep a view's named graph
+//! current, the graph's reservation, and the mark of an undeclassified graph.
+
+use super::graphs;
+use super::runtime::{Host, OpenHost, Runtime, RuntimeOptions};
+use super::views::{ViewDef, ViewState};
+use oxrdf::Term;
+use sparkles_core::access::GraphAccess;
+use sparkles_core::branch::BranchOptions;
+use sparkles_core::commit::CommitKind;
+use sparkles_core::sparql::{self, QueryOptions};
+use sparkles_core::store::{Store, StoreOptions};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const OUT: &str = "urn:x-sparkles:view:pairs";
+const PAIRS: &str = "CONSTRUCT { ?a <urn:with> ?t } WHERE { ?a <urn:in> ?t }";
+const THREE: &str = "INSERT DATA { <urn:a> <urn:in> <urn:t1> . <urn:b> <urn:in> <urn:t1> . <urn:c> <urn:in> <urn:t2> }";
+
+/// A host whose policy can start to restrict reads.
+#[derive(Default)]
+struct Policy {
+    restricts: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl Policy {
+    fn restrict(&self, on: bool) {
+        self.restricts.store(on, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Host for Policy {
+    fn access(&self, _: Option<&str>) -> sparkles_core::Result<Option<Arc<GraphAccess>>> {
+        Ok(None)
+    }
+    fn stored_query(&self, name: &str) -> sparkles_core::Result<String> {
+        OpenHost.stored_query(name)
+    }
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+    fn restricts_reads(&self) -> bool {
+        self.restricts.load(Ordering::SeqCst)
+    }
+}
+
+fn open(dir: &std::path::Path) -> Store {
+    Store::open(
+        dir,
+        StoreOptions {
+            change_log: true,
+            history_max_generations: 8,
+            ..Default::default()
+        },
+    )
+    .expect("open")
+}
+
+fn runtime(s: &Store, dir: &std::path::Path) -> Arc<Runtime> {
+    let rt = Runtime::open(
+        Some(dir.to_path_buf()),
+        s.dataset_id(),
+        RuntimeOptions::default(),
+    );
+    rt.set_host(Arc::new(OpenHost));
+    rt
+}
+
+fn try_upd(s: &Store, u: &str) -> sparkles_core::Result<()> {
+    sparql::update::update(s, u, &QueryOptions::default()).map(drop)
+}
+
+fn upd(s: &Store, u: &str) {
+    try_upd(s, u).expect(u);
+}
+
+/// The triples of `graph`, sorted.
+fn triples(s: &Store, graph: &str) -> Vec<String> {
+    let r = sparql::query(
+        s.snapshot(),
+        &format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}"),
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+    )
+    .expect("triples");
+    let mut out: Vec<String> = r
+        .test_application_rows()
+        .into_iter()
+        .map(|row| {
+            row.iter()
+                .map(|t| t.as_ref().map(Term::to_string).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn with(rows: &[(&str, &str)]) -> Vec<String> {
+    rows.iter()
+        .map(|(a, t)| format!("<urn:{a}> <urn:with> <urn:{t}>"))
+        .collect()
+}
+
+fn suspended(rt: &Runtime, s: &Store, name: &str) -> String {
+    match rt.get(s, name).unwrap().state {
+        ViewState::Suspended { reason } => reason,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn marked(s: &Store) -> Vec<String> {
+    s.undeclassified_view_graphs()
+        .unwrap()
+        .iter()
+        .map(|g| g.to_string())
+        .collect()
+}
+
+/// A11: a CONSTRUCT view in `graph` mode writes its three triples in one `view` commit,
+/// and an insertion yields a second commit with one triple. The view's own commits do
+/// not make it write again, and no other writer changes its graph.
+#[test]
+fn a11_a_graph_view_commits_its_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    let info = rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    assert_eq!(info.output_graph.as_deref(), Some(OUT));
+    assert!(matches!(info.state, ViewState::Building));
+    let source = s.head_commit().seq;
+    rt.round(&s);
+    let first = s.head_commit();
+    assert_eq!(first.seq, source + 1);
+    assert_eq!(first.kind, CommitKind::View);
+    assert_eq!((first.inserted, first.deleted), (3, 0));
+    let rows = [("a", "t1"), ("b", "t1"), ("c", "t2")];
+    assert_eq!(triples(&s, OUT), with(&rows));
+
+    for _ in 0..3 {
+        rt.round(&s);
+    }
+    assert_eq!(
+        s.head_commit().seq,
+        first.seq,
+        "the view does not follow itself"
+    );
+    let info = rt.get(&s, "pairs").unwrap();
+    assert!(matches!(info.state, ViewState::Current), "{:?}", info.state);
+    assert_eq!(info.output_commit, Some(first.seq));
+
+    upd(&s, "INSERT DATA { <urn:d> <urn:in> <urn:t2> }");
+    rt.round(&s);
+    let second = s.head_commit();
+    assert_eq!(second.kind, CommitKind::View);
+    assert_eq!((second.inserted, second.deleted), (1, 0));
+    upd(&s, "DELETE DATA { <urn:a> <urn:in> <urn:t1> }");
+    rt.round(&s);
+    let third = s.head_commit();
+    assert_eq!((third.inserted, third.deleted), (0, 1));
+    let rows = [("b", "t1"), ("c", "t2"), ("d", "t2")];
+    assert_eq!(triples(&s, OUT), with(&rows));
+
+    // a commit that the query does not read adds none
+    upd(&s, "INSERT DATA { <urn:a> <urn:other> 1 }");
+    let head = s.head_commit().seq;
+    rt.round(&s);
+    assert_eq!(s.head_commit().seq, head);
+
+    for u in [
+        format!("INSERT DATA {{ GRAPH <{OUT}> {{ <urn:x> <urn:y> 1 }} }}"),
+        format!("DELETE WHERE {{ GRAPH <{OUT}> {{ ?s ?p ?o }} }}"),
+        format!("CLEAR GRAPH <{OUT}>"),
+        format!("DROP GRAPH <{OUT}>"),
+    ] {
+        assert_eq!(try_upd(&s, &u).unwrap_err().code(), "view-graph", "{u}");
+    }
+    assert_eq!(s.head_commit().seq, head);
+    assert_eq!(triples(&s, OUT), with(&rows));
+    rt.close(&s);
+}
+
+/// One commit holds the changes that a round makes for every graph view.
+#[test]
+fn a_round_writes_every_view_in_one_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    let mut teams = ViewDef::graph("CONSTRUCT { ?t a <urn:Team> } WHERE { ?p <urn:in> ?t }");
+    teams.graph = Some("urn:teams".into());
+    rt.put(&s, "teams", teams).unwrap();
+    let source = s.head_commit().seq;
+    rt.round(&s);
+    let head = s.head_commit();
+    assert_eq!(head.seq, source + 1);
+    // the template's triples are distinct, so each team is written once
+    assert_eq!((head.inserted, head.deleted), (5, 0));
+    assert_eq!(triples(&s, "urn:teams").len(), 2);
+    rt.close(&s);
+}
+
+/// A restart and a rebuild compare the result with the graph and write only what
+/// differs, and the minted nodes keep their names.
+#[test]
+fn restarts_and_rebuilds_keep_the_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let minted = "CONSTRUCT { ?t <urn:has> [ <urn:member> ?p ] } WHERE { ?p <urn:in> ?t }";
+    let (before, head) = {
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        rt.put(&s, "pairs", ViewDef::graph(minted)).unwrap();
+        rt.round(&s);
+        let first = s.head_commit();
+        assert_eq!((first.kind, first.inserted), (CommitKind::View, 6));
+        rt.rebuild("pairs").unwrap();
+        rt.round(&s);
+        assert_eq!(
+            s.head_commit().seq,
+            first.seq,
+            "a rebuild writes nothing new"
+        );
+        rt.close(&s);
+        (triples(&s, OUT), first.seq)
+    };
+    let s = open(dir.path());
+    let refused = try_upd(
+        &s,
+        &format!("INSERT DATA {{ GRAPH <{OUT}> {{ <urn:x> <urn:y> 1 }} }}"),
+    );
+    assert_eq!(
+        refused.unwrap_err().code(),
+        "view-graph",
+        "the graph is reserved before the views start"
+    );
+    let rt = runtime(&s, dir.path());
+    rt.round(&s);
+    assert_eq!(s.head_commit().seq, head, "a restart writes nothing new");
+    assert_eq!(triples(&s, OUT), before);
+    rt.close(&s);
+    drop(rt);
+    // a change made while no runtime runs is written by the next one
+    upd(&s, "DELETE DATA { <urn:a> <urn:in> <urn:t1> }");
+    let rt = runtime(&s, dir.path());
+    rt.round(&s);
+    let head = s.head_commit();
+    assert_eq!((head.kind, head.deleted), (CommitKind::View, 2));
+    rt.close(&s);
+}
+
+/// A deleted view gives its graph up with or without its triples, and the mark of an
+/// undeclassified graph stays either way.
+#[test]
+fn deletion_keeps_the_mark() {
+    for drop_graph in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        upd(&s, THREE);
+        let rt = runtime(&s, dir.path());
+        rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+        assert!(marked(&s).is_empty(), "nothing was written");
+        rt.round(&s);
+        assert_eq!(marked(&s), [OUT]);
+        assert_eq!(rt.delete("pairs").unwrap_err().code(), "view-graph");
+        rt.remove(&s, "pairs", drop_graph, |_| Ok(())).unwrap();
+        assert!(rt.get(&s, "pairs").is_err());
+        assert_eq!(triples(&s, OUT).len(), if drop_graph { 0 } else { 3 });
+        assert_eq!(marked(&s), [OUT], "dropGraph {drop_graph}");
+        let (record, _) = graphs::read(&s).unwrap();
+        assert_eq!(record.view_of(OUT), None);
+        // the graph is an ordinary one again
+        upd(
+            &s,
+            &format!("INSERT DATA {{ GRAPH <{OUT}> {{ <urn:x> <urn:y> 1 }} }}"),
+        );
+        // so a view does not take it over with what it holds
+        let e = rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap_err();
+        assert_eq!(e.code(), "view-graph", "{e}");
+        assert!(rt.get(&s, "pairs").is_err());
+        upd(&s, &format!("CLEAR GRAPH <{OUT}>"));
+        rt.close(&s);
+        drop(rt);
+        drop(s);
+        let s = open(dir.path());
+        assert_eq!(marked(&s), [OUT], "the mark is durable");
+        let rt = runtime(&s, dir.path());
+        assert!(rt.declassify_graph(&s, OUT).unwrap());
+        assert!(!rt.declassify_graph(&s, OUT).unwrap());
+        assert!(marked(&s).is_empty());
+        rt.close(&s);
+    }
+}
+
+/// What a graph view may not be, each refused before it reserves anything.
+#[test]
+fn definitions_that_cannot_write_a_graph_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:full> { <urn:a> <urn:in> 1 } }",
+    );
+    let rt = runtime(&s, dir.path());
+    let named = |g: &str| {
+        let mut d = ViewDef::graph(PAIRS);
+        d.graph = Some(g.into());
+        d
+    };
+    let mut table = ViewDef::table(PAIRS);
+    table.graph = Some("urn:g".into());
+    for (def, code) in [
+        (
+            ViewDef::graph("SELECT ?a WHERE { ?a <urn:in> ?t }"),
+            "invalid-view",
+        ),
+        (table, "invalid-view"),
+        (named("urn:full"), "view-graph"),
+    ] {
+        let e = rt.put(&s, "v", def).unwrap_err();
+        assert_eq!(e.code(), code, "{e}");
+        assert!(rt.get(&s, "v").is_err());
+        let (record, _) = graphs::read(&s).unwrap();
+        assert!(record.graphs.is_empty(), "{record:?}");
+    }
+    rt.put(&s, "one", named("urn:g")).unwrap();
+    let e = rt.put(&s, "two", named("urn:g")).unwrap_err();
+    assert_eq!(e.code(), "view-graph", "{e}");
+    // a view moves to another graph, and back to a table
+    rt.put(&s, "one", named("urn:h")).unwrap();
+    let (record, _) = graphs::read(&s).unwrap();
+    assert_eq!(record.reserved(), ["urn:h"]);
+    rt.put(&s, "one", ViewDef::table(PAIRS)).unwrap();
+    let (record, _) = graphs::read(&s).unwrap();
+    assert!(record.reserved().is_empty());
+    rt.close(&s);
+}
+
+/// A cancelled first evaluation writes nothing and waits for a rebuild.
+#[test]
+fn a_cancelled_build_waits_for_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    let def = ViewDef::graph(PAIRS);
+    rt.put(&s, "pairs", def.clone()).unwrap();
+    assert!(
+        !rt.cancel_build("pairs", Some(&ViewDef::table(PAIRS)))
+            .unwrap(),
+        "another definition's build goes on"
+    );
+    assert!(rt.cancel_build("pairs", Some(&def)).unwrap());
+    let head = s.head_commit().seq;
+    rt.round(&s);
+    assert!(suspended(&rt, &s, "pairs").starts_with("cancelled"));
+    assert_eq!(s.head_commit().seq, head);
+    rt.rebuild("pairs").unwrap();
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 3);
+    assert!(
+        !rt.cancel_build("pairs", Some(&def)).unwrap(),
+        "nothing is left to cancel"
+    );
+    rt.close(&s);
+}
+
+/// A view over its budget is suspended and leaves its graph alone.
+#[test]
+fn a_view_over_its_budget_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    let mut def = ViewDef::graph(PAIRS);
+    def.memory_bytes = 1;
+    rt.put(&s, "pairs", def).unwrap();
+    let head = s.head_commit().seq;
+    rt.round(&s);
+    let reason = suspended(&rt, &s, "pairs");
+    assert!(reason.starts_with("over-budget"), "{reason}");
+    assert_eq!(s.head_commit().seq, head);
+    rt.close(&s);
+}
+
+/// Under a policy that restricts reads, a graph view needs `declassify`. Those without
+/// it are suspended before the policy applies, whether or not they wrote their graph.
+#[test]
+fn a_restricting_policy_needs_declassification() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    let policy = Arc::new(Policy::default());
+    rt.set_host(policy.clone());
+    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    let mut released = ViewDef::graph(PAIRS);
+    released.graph = Some("urn:released".into());
+    released.declassify = Some(true);
+    rt.put(&s, "released", released.clone()).unwrap();
+    rt.round(&s);
+    assert_eq!(marked(&s), [OUT], "only the undeclassified graph is marked");
+    let mut unwritten = ViewDef::graph(PAIRS);
+    unwritten.graph = Some("urn:unwritten".into());
+    rt.put(&s, "unwritten", unwritten.clone()).unwrap();
+
+    assert_eq!(rt.suspend_undeclassified(), ["pairs", "unwritten"]);
+    policy.restrict(true);
+    upd(&s, "INSERT DATA { <urn:d> <urn:in> <urn:t2> }");
+    rt.round(&s);
+    for name in ["pairs", "unwritten"] {
+        let reason = suspended(&rt, &s, name);
+        assert!(reason.starts_with("declassify-required"), "{reason}");
+    }
+    assert_eq!(triples(&s, OUT).len(), 3);
+    assert!(triples(&s, "urn:unwritten").is_empty());
+    assert_eq!(triples(&s, "urn:released").len(), 4);
+
+    // neither a rebuild nor a new definition gets past the policy
+    rt.rebuild("pairs").unwrap();
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 3);
+    let e = rt.put(&s, "unwritten", unwritten).unwrap_err();
+    assert_eq!(e.code(), "declassify-required", "{e}");
+    // the view would mark its graph again
+    let e = rt.declassify_graph(&s, OUT).unwrap_err();
+    assert_eq!(e.code(), "view-graph", "{e}");
+
+    // a definition that declassifies runs, and an earlier mark waits for its own release
+    let mut def = ViewDef::graph(PAIRS);
+    def.declassify = Some(true);
+    rt.put(&s, "pairs", def).unwrap();
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 4);
+    assert_eq!(marked(&s), [OUT]);
+    assert!(rt.declassify_graph(&s, OUT).unwrap());
+    assert!(marked(&s).is_empty());
+    rt.close(&s);
+}
+
+/// A policy that starts to restrict reads after a restart suspends the view when it
+/// attaches, so its graph is not written.
+#[test]
+fn a_restart_checks_the_policy_again() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let s = open(dir.path());
+        let rt = runtime(&s, dir.path());
+        rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+        rt.close(&s);
+    }
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = Runtime::open(
+        Some(dir.path().to_path_buf()),
+        s.dataset_id(),
+        RuntimeOptions::default(),
+    );
+    let policy = Arc::new(Policy::default());
+    policy.restrict(true);
+    rt.set_host(policy);
+    rt.round(&s);
+    let reason = suspended(&rt, &s, "pairs");
+    assert!(reason.starts_with("declassify-required"), "{reason}");
+    assert!(triples(&s, OUT).is_empty());
+    assert!(marked(&s).is_empty());
+    rt.close(&s);
+}
+
+/// A branch keeps the graph that main reserved closed to its own writers, and carries
+/// what the graph held when it was made.
+#[test]
+fn a_branch_shares_the_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    upd(&s, THREE);
+    let rt = runtime(&s, dir.path());
+    rt.put(&s, "pairs", ViewDef::graph(PAIRS)).unwrap();
+    rt.round(&s);
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    {
+        let dev = s.branch("dev").unwrap();
+        assert_eq!(triples(&dev, OUT).len(), 3);
+        let e = try_upd(&dev, &format!("CLEAR GRAPH <{OUT}>")).unwrap_err();
+        assert_eq!(e.code(), "view-graph", "{e}");
+        upd(&dev, "INSERT DATA { <urn:d> <urn:in> <urn:t2> }");
+        assert_eq!(marked(&dev), [OUT], "the mark covers every branch");
+    }
+    rt.round(&s);
+    assert_eq!(triples(&s, OUT).len(), 3, "main does not see the branch");
+    rt.remove(&s, "pairs", true, |_| Ok(())).unwrap();
+    assert!(triples(&s, OUT).is_empty());
+    assert!(
+        triples(&s.branch("dev").unwrap(), OUT).is_empty(),
+        "the graph is dropped on every branch"
+    );
+    rt.close(&s);
+}

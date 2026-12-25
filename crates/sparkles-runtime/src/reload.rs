@@ -238,6 +238,11 @@ impl Sources {
                 .transpose()
                 .map_err(|e| rejected("invalid backup registry", e))?;
             #[cfg(feature = "auth")]
+            let auth = auth.map(|(before, apply)| {
+                before();
+                apply
+            });
+            #[cfg(feature = "auth")]
             let update = st
                 .auth
                 .as_ref()

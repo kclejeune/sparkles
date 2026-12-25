@@ -78,6 +78,7 @@ pub fn writes(op: &str) -> bool {
             | "views.read"
             | "views.waitBuilt"
             | "views.explain"
+            | "views.graphs"
     )
 }
 
@@ -383,7 +384,12 @@ pub fn run_with_cancellation(
         "views.list" => json!(ds.views().list()),
         "views.get" => json!(ds.views().get(name()?)),
         "views.put" => json!(ds.views().put(name()?, decode(&a["definition"])?)?),
-        "views.delete" => json!(ds.views().delete(name()?)?),
+        "views.delete" => json!(
+            ds.views()
+                .delete_with(name()?, a["dropGraph"].as_bool().unwrap_or(false))?
+        ),
+        "views.graphs" => json!(ds.views().graphs()?),
+        "views.declassifyGraph" => json!(ds.views().declassify_graph(text("graph")?)?),
         "views.rebuild" => {
             ds.views().rebuild(name()?)?;
             Value::Null

@@ -147,6 +147,7 @@ impl Runtime {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
+        self.reconcile_outputs(store);
         self.attach_pending(store);
         let (target, cells) = {
             let reg = self.reg.lock();
@@ -230,6 +231,9 @@ impl Runtime {
         drop(over);
         drop(cells);
         self.gc();
+        if !mode_rotated && self.publish_outputs(store) {
+            worked = true;
+        }
         if !mode_rotated && self.state_root().is_some() {
             let due = self.last_checkpoint.lock().elapsed()
                 >= Duration::from_secs(self.opts.read().checkpoint_seconds);

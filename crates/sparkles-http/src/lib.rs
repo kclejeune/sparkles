@@ -514,6 +514,8 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                 .delete(views::delete_view),
         )
         .route("/$/views/{ds}/{name}/rebuild", post(views::rebuild))
+        .route("/$/view-graphs/{ds}", get(views::list_graphs))
+        .route("/$/view-graphs/{ds}/declassify", post(views::declassify))
         .route("/{ds}/live", get(live::live))
         .route("/{ds}/live/ws", get(live::websocket))
         .route("/$/commits/{ds}", get(list_commits))

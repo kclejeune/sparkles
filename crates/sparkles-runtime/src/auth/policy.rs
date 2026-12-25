@@ -6,6 +6,7 @@ use super::jwt::{self, CloudflareAccess, JwtError};
 use super::proxy::{Peer, ProxySettings};
 use super::session::{CookieMode, Keys, Method, SessionStore};
 use super::tokens::{TokenRecord, TokenStore};
+use super::view_graphs::{Restricting, ViewMarks};
 use super::{
     Access, Grants, Identity, Kind, Level, Principal, PrincipalInfo, Scheme, ServerPerm, crypto,
     store,
@@ -116,6 +117,8 @@ pub struct Policy {
     roles: HashMap<String, Grants>,
     /// the protections of triples, shared by every principal's grants
     protections: Option<Arc<super::Protections>>,
+    /// the datasets whose reads some rule restricts
+    restricting: Option<Restricting>,
     external: External,
     pub default_ttl: i64,
     pub max_ttl: i64,
@@ -146,6 +149,7 @@ fn grants_of(
     roles: &[String],
     role_grants: &HashMap<String, Grants>,
     protections: &Option<Arc<super::Protections>>,
+    restricting: &Option<Restricting>,
 ) -> Grants {
     let mut g = Grants {
         datasets: datasets.iter().map(|(k, v)| (k.clone(), *v)).collect(),
@@ -156,6 +160,7 @@ fn grants_of(
             .collect(),
         roles: roles.to_vec(),
         protections: protections.clone(),
+        restricting: restricting.clone(),
     };
     for s in server {
         if !g.server.contains(s) {
@@ -168,6 +173,33 @@ fn grants_of(
         }
     }
     g
+}
+
+/// The datasets that `cfg` lets some principal read only in part: those with a
+/// protection, and those of a grant limited to some graphs.
+fn restricting(cfg: &FileConfig, marks: &Arc<ViewMarks>) -> Option<Restricting> {
+    let grants = cfg
+        .anonymous
+        .grants
+        .iter()
+        .chain(cfg.roles.values().flat_map(|r| &r.grants))
+        .chain(cfg.users.iter().flat_map(|u| &u.grants))
+        .chain(cfg.tokens.iter().flat_map(|t| &t.grants))
+        .filter(|g| g.graphs.is_some())
+        .map(|g| &g.dataset);
+    let mut datasets: Vec<String> = cfg
+        .protections
+        .iter()
+        .map(|p| &p.dataset)
+        .chain(grants)
+        .cloned()
+        .collect();
+    datasets.sort();
+    datasets.dedup();
+    (!datasets.is_empty()).then(|| Restricting {
+        datasets: datasets.into(),
+        marks: marks.clone(),
+    })
 }
 
 fn summarize(g: &Grants) -> String {
@@ -264,7 +296,8 @@ impl Policy {
         out
     }
 
-    pub fn build(cfg: &FileConfig) -> Result<Policy> {
+    /// The policy of `cfg`, enforcing the marks of views that `marks` finds.
+    pub fn build(cfg: &FileConfig, marks: &Arc<ViewMarks>) -> Result<Policy> {
         let protections = (!cfg.protections.is_empty()).then(|| {
             Arc::new(super::Protections {
                 list: cfg
@@ -278,6 +311,7 @@ impl Policy {
                 },
             })
         });
+        let restricting = restricting(cfg, marks);
         let roles: HashMap<String, Grants> = cfg
             .roles
             .iter()
@@ -291,6 +325,7 @@ impl Policy {
                         &[],
                         &HashMap::new(),
                         &protections,
+                        &restricting,
                     ),
                 )
             })
@@ -302,6 +337,7 @@ impl Policy {
             &[],
             &roles,
             &protections,
+            &restricting,
         );
         let mut users = HashMap::new();
         for u in &cfg.users {
@@ -316,6 +352,7 @@ impl Policy {
                         &u.roles,
                         &roles,
                         &protections,
+                        &restricting,
                     ),
                     email: u.email.clone(),
                 },
@@ -331,6 +368,7 @@ impl Policy {
                 &t.roles,
                 &roles,
                 &protections,
+                &restricting,
             );
             let digest = config::parse_token_hash(&t.hash).context("token hash")?;
             let expires = t
@@ -378,6 +416,7 @@ impl Policy {
             static_list,
             roles,
             protections,
+            restricting,
             external,
             default_ttl: config::parse_duration(&cfg.tokens_policy.default_ttl)?,
             max_ttl: config::parse_duration(&cfg.tokens_policy.max_ttl)?,
@@ -399,6 +438,12 @@ impl Policy {
             dummy_hash,
             counts: (cfg.users.len(), cfg.tokens.len(), cfg.roles.len()),
         })
+    }
+
+    /// Whether a protection or a grant limited to some graphs hides data of `dataset`
+    /// from a reader.
+    pub fn restricts_reads(&self, dataset: &str) -> bool {
+        self.restricting.as_ref().is_some_and(|r| r.covers(dataset))
     }
 
     #[cfg(feature = "reasoning")]
@@ -454,6 +499,7 @@ impl Policy {
                 roles.extend(x.user_roles.get(&who.name).into_iter().flatten());
                 let mut grants = Grants {
                     protections: self.protections.clone(),
+                    restricting: self.restricting.clone(),
                     ..Default::default()
                 };
                 for r in roles {
@@ -748,6 +794,8 @@ pub struct Auth {
     /// invalidates prepared reads and asynchronous authentication lookups.
     authority: Arc<sparkles::access::authority::AuthorityRegistry>,
     policy: ArcSwap<Policy>,
+    /// the marked view graphs of the open datasets
+    view_marks: Arc<ViewMarks>,
     creds: Mutex<Creds>,
     argon: Argon,
     /// the auth layer's own limits ([`MINT`], [`DEVICE`], [`DEVICE_CODE`]) on the
@@ -802,7 +850,8 @@ impl Auth {
         let permits = std::thread::available_parallelism()
             .map_or(1, |n| n.get() / 2)
             .max(1);
-        let policy = Policy::build(cfg)?;
+        let view_marks = Arc::new(ViewMarks::default());
+        let policy = Policy::build(cfg, &view_marks)?;
         let now = store::unix_now();
         let oidc = super::oidc::OidcState::new(&policy)?;
         let throttle = crate::ratelimit::RateLimiter::new(&throttle_config(&policy))
@@ -814,6 +863,7 @@ impl Auth {
             authority: authority.clone(),
             path: None,
             policy: ArcSwap::from_pointee(policy),
+            view_marks,
             creds: Mutex::new(Creds::default()),
             argon: Argon {
                 permits: tokio::sync::Semaphore::new(permits),
@@ -934,20 +984,26 @@ impl Auth {
 
     pub fn check_file(path: &Path) -> Result<()> {
         let (cfg, _) = FileConfig::load(path)?;
-        let p = Policy::build(&cfg)?;
+        let p = Policy::build(&cfg, &Arc::default())?;
         super::oidc::OidcState::new(&p)?;
         rebuild_cloudflare(&Default::default(), &p)?;
         crate::ratelimit::RateLimiter::new(&throttle_config(&p)).map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
+    /// Read the configuration file again. The first function returned applies what the
+    /// new policy requires before it is in force, without holding the authority, and the
+    /// second installs the policy.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn prepare_reload(
         &self,
-    ) -> Result<impl FnOnce(&crate::replication::ReplicationManager, &AuthorityUpdate<'_>) + '_>
-    {
+    ) -> Result<(
+        impl FnOnce() + '_,
+        impl FnOnce(&crate::replication::ReplicationManager, &AuthorityUpdate<'_>) + '_,
+    )> {
         let bytes = std::fs::read(self.path.as_ref().context("no auth file")?)?;
         let cfg = FileConfig::parse(std::str::from_utf8(&bytes)?)?;
-        let p = Policy::build(&cfg)?;
+        let p = Arc::new(Policy::build(&cfg, &self.view_marks)?);
         let oidc = super::oidc::OidcState::new(&p)?;
         let cloudflare = parking_lot::RwLock::new(self.cloudflare.read().clone());
         rebuild_cloudflare(&cloudflare, &p)?;
@@ -955,19 +1011,33 @@ impl Auth {
             .throttle
             .prepare_reload(&throttle_config(&p))
             .map_err(anyhow::Error::msg)?;
-        Ok(
+        let next = p.clone();
+        Ok((
+            move || self.restrict_views(&next),
             move |replication: &crate::replication::ReplicationManager,
                   _update: &AuthorityUpdate<'_>| {
                 self.oidc.install(oidc);
                 *self.cloudflare.write() = cloudflare.into_inner();
                 throttle();
-                self.policy.store(Arc::new(p));
+                self.policy.store(p);
                 self.creds.lock().cache.clear();
                 replication.set_auth_policy_digest(Some(&bytes));
                 self.metrics.reloads[0].fetch_add(1, Ordering::Relaxed);
                 tracing::info!(target: "sparkles::audit", event = "auth_reloaded");
             },
-        )
+        ))
+    }
+
+    /// Suspend the graph views that lack `declassify` on the datasets that `next`
+    /// restricts, before `next` is in force. A view that is defined, rebuilt or written
+    /// from then on asks the policy itself.
+    fn restrict_views(&self, next: &Policy) {
+        self.view_marks.suspend(|ds| next.restricts_reads(ds));
+    }
+
+    /// The marked view graphs of the open datasets, which each dataset registers with.
+    pub(crate) fn view_marks(&self) -> &ViewMarks {
+        &self.view_marks
     }
 
     /// Re-read the configuration file. On error the old policy stays.
@@ -978,7 +1048,8 @@ impl Auth {
                 .as_ref()
                 .context("no configuration file to reload")?;
             let (cfg, warnings) = FileConfig::load(path)?;
-            let p = Policy::build(&cfg)?;
+            let p = Policy::build(&cfg, &self.view_marks)?;
+            self.restrict_views(&p);
             let _update = self.authority.begin_update();
             self.oidc.reconfigure(&p)?;
             rebuild_cloudflare(&self.cloudflare, &p)?;

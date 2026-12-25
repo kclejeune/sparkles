@@ -46,6 +46,7 @@ mod session;
 mod store;
 #[cfg(feature = "auth")]
 mod tokens;
+mod view_graphs;
 
 #[cfg(feature = "auth")]
 pub use api::maintain;
@@ -324,6 +325,9 @@ pub struct Grants {
     pub roles: Vec<String>,
     /// the policy's protections (`None`: there are none)
     pub protections: Option<Arc<Protections>>,
+    /// the datasets whose reads the policy restricts, where the marked graphs of views
+    /// are hidden below `admin` (`None`: it restricts none)
+    pub restricting: Option<view_graphs::Restricting>,
 }
 
 impl Grants {
@@ -488,6 +492,9 @@ impl Grants {
         }
         if self.protections.is_none() {
             self.protections = other.protections.clone();
+        }
+        if self.restricting.is_none() {
+            self.restricting = other.restricting.clone();
         }
         for g in &other.datasets {
             if !self.datasets.contains(g) {
@@ -1090,6 +1097,11 @@ impl Principal {
             None
         } else {
             self.access.view(&qualified, e, self.caller())
+        };
+        // the graph of a view that nobody declassified can restate what a rule hides
+        let view = match &self.access.grants.restricting {
+            Some(r) if !self.is_local() && !self.can(ds, Level::Admin) => r.hide(&qualified, view),
+            _ => view,
         };
         // reports graphs are readable only when the guard proves the view covers what
         // their builds read; an unrestricted view has nothing to prove

@@ -1999,6 +1999,17 @@ export class Administration {
         ),
       delete: (name: string, o?: OperationOptions) =>
         call<boolean>('views.delete', { name }, o, true),
+      deleteWithGraph: (name: string, o?: OperationOptions) =>
+        call<boolean>('views.delete', { name, dropGraph: true }, o, true),
+      graphs: (o?: OperationOptions) =>
+        call<{ graph: string; view?: string; undeclassified: boolean }[]>(
+          'views.graphs',
+          {},
+          o,
+          false,
+        ),
+      declassifyGraph: (graph: string, o?: OperationOptions) =>
+        call<boolean>('views.declassifyGraph', { graph }, o, true),
       rebuild: (name: string, o?: OperationOptions) =>
         call<void>('views.rebuild', { name }, o, true),
       waitBuilt: (name: string, timeoutMs = 60000, o?: OperationOptions) =>

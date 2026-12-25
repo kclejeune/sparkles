@@ -2265,8 +2265,9 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
 }
 
 /// Compile the set-valued CONSTRUCT of a graph view. Skolem identities
-/// depend on the solution, never the copy number of a repeated binding.
-pub fn compile_graph(q: &Query, name: &str) -> Result<Compiled> {
+/// depend on the solution, never the copy number of a repeated binding. `whole` is as for
+/// [`compile`].
+pub fn compile_graph(q: &Query, name: &str, whole: Option<&str>) -> Result<Compiled> {
     if !crate::views::valid_name(name) {
         return Err(crate::error("invalid-view", "invalid graph view name"));
     }
@@ -2280,7 +2281,7 @@ pub fn compile_graph(q: &Query, name: &str) -> Result<Compiled> {
     *pattern = GP::Distinct {
         inner: Box::new(pattern.clone()),
     };
-    let mut plan = compile(&q, None)?;
+    let mut plan = compile(&q, whole)?;
     let Op::Distinct(output) = &mut plan.root.op else {
         unreachable!()
     };

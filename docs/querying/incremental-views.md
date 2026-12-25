@@ -9,10 +9,10 @@ compiles [table views](../API.md#incremental-views) into incremental Z-set circu
 pushes live diffs over SSE and WebSocket
 ([design](../specs/F13-incremental-views-and-provenance.md), [Querying](README.md)).
 
-Asynchronous table views are core complete across branches, inferred data, provenance,
-MCP, language bindings, and the web UI. Graph views, `onFailure: reject`, and
-`declassify: true` return `unsupported-option`. Commit-time triggers and window witnesses
-remain open. Backups or clones restore views suspended
+Asynchronous table and [graph views](#graph-views) are core complete across branches,
+inferred data, provenance, MCP, language bindings, and the web UI. `maintenance: commit`
+and `onFailure: reject` return `unsupported-option`. Commit-time triggers and window
+witnesses remain open. Backups or clones restore views suspended
 ([feature index](../FEATURES.md#querying),
 [limits](../guides-limitations.md#querying)).
 
@@ -24,6 +24,7 @@ flowchart TD
     circuit --> state["Versioned Table / Window"]
     state -->|"checkpoint"| log["Change Log & State"]
     state --> read["SERVICE view:read"]
+    state -->|"graph views"| graph["view commit to a named graph"]
     state --> sse["GET /{ds}/live SSE / WS"]
 ```
 
@@ -75,6 +76,54 @@ sequenceDiagram
 
 Pages for different IDs may interleave. Unsubscribe with
 `{"id":"teams","unsubscribe":true}`, or close the socket to release all subscriptions.
+
+### Graph views
+
+A CONSTRUCT view with `"mode": "graph"` keeps its result as the triples of a named graph,
+so ordinary triple patterns, the Graph Store and exports read it. This definition writes
+`urn:x-sparkles:view:colleagues`:
+
+```sh
+curl -X PUT localhost:3030/$/views/org/colleagues -H 'content-type: application/json' -d '{
+  "query": "PREFIX org: <http://www.w3.org/ns/org#> CONSTRUCT { ?a <urn:colleague> ?b } WHERE { ?a org:memberOf ?t . ?b org:memberOf ?t }",
+  "mode": "graph"
+}'
+```
+
+Each maintenance round writes the net changes of every graph view in one commit of kind
+`view`, by the author `urn:x-sparkles:principal:views`. A view does not read its own
+output, so its commits do not make it run again. After a restart or a rebuild the view
+compares its whole result with the graph and writes only the difference.
+
+- **Reserved graph:** other writes to the graph fail with `409 view-graph`, including `CLEAR ALL` while the graph holds triples. `graph` names another IRI, and a graph that already holds data is refused.
+- **Minted nodes:** each distinct solution gives a template's blank node the same skolem IRI, `urn:x-sparkles:view:{name}:{hash}`, so commits never rename them.
+- **Tasks and memory:** the first evaluation runs as a `view-build` task, and cancelling it suspends the view until a rebuild. Comparing a result with its graph counts against `memoryBytes`, and a view over its budget is suspended and leaves its graph unchanged.
+- **Branches:** each selected branch writes the graph from its own data. Merges, reverts and cherry-picks leave view graphs out, and the target's view then writes the result of the merged data.
+- **Deletion:** `DELETE` keeps the triples in what becomes an ordinary graph. `?dropGraph=true` deletes them on every branch, and earlier commits still hold them.
+
+#### Read restrictions and declassification
+
+A graph view can restate data that a policy hides from some readers. While a protection or
+a grant limited to some graphs restricts reads of the dataset, a graph view therefore needs
+`"declassify": true`, and the audit log records who released which graph.
+
+A view without `declassify` marks its graph when it first writes it. Under a restricting
+policy only administrators read a marked graph, now or at a past commit, even after the
+view and its triples are deleted. Installing such a policy first suspends every graph view
+without `declassify`. `GET /$/view-graphs/{ds}` lists the marks, and
+`POST /$/view-graphs/{ds}/declassify` removes one and records it in the audit log.
+
+```mermaid
+flowchart TD
+    write["Undeclassified view writes its graph"] --> mark["Graph is marked"]
+    mark --> policy{"Policy restricts reads?"}
+    policy -->|"no"| all["Readers of the graph"]
+    policy -->|"yes"| admin["Administrators only"]
+    admin -->|"declassify, audited"| all
+```
+
+The marks live in `view-graphs.json`, which backups and clones carry. Replicas do not
+receive them, so a primary refuses to replicate a dataset that has a marked graph.
 
 ### Branches, history, and worker threads
 

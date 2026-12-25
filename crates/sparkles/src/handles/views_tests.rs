@@ -711,3 +711,97 @@ fn branch_views_do_not_link_a_rejected_fork_checkpoint() {
             .exists()
     );
 }
+
+const PAIRS: &str = "CONSTRUCT { ?s <urn:pair> ?o } WHERE { ?s <urn:p> ?o }";
+
+/// The objects of the triples in the default graph of view `pairs`, once the graph
+/// holds `n` of them. It starts the views of `ds`, which a branch opens without.
+fn written(ds: &Dataset, n: usize) -> Vec<String> {
+    let _ = ds.views().get("pairs");
+    let graph = oxrdf::NamedNode::new_unchecked("urn:x-sparkles:view:pairs");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let quads = ds
+            .find(Some(graph.as_ref().into()), None, None, None)
+            .unwrap();
+        if quads.len() == n || std::time::Instant::now() >= until {
+            let mut out: Vec<String> = quads.iter().map(|q| q.object.to_string()).collect();
+            out.sort();
+            assert_eq!(out.len(), n, "{out:?} {:?}", ds.views().get("pairs"));
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Each branch writes a graph view's output from its own data. A merge takes the data
+/// and not the output, which the target's own view then writes.
+#[test]
+fn graph_views_write_each_branch_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Dataset::open(dir.path()).unwrap();
+    main.update("INSERT DATA { <urn:a> <urn:p> <urn:1> }")
+        .unwrap();
+    let mut def = ViewDef::graph(PAIRS);
+    def.branches = vec!["main".into(), "dev*".into()];
+    main.views().put("pairs", def).unwrap();
+    // a branch cannot mark the graph, so the definition did
+    assert_eq!(
+        main.views().graphs().unwrap(),
+        [ViewGraphInfo {
+            graph: "urn:x-sparkles:view:pairs".into(),
+            view: Some("pairs".into()),
+            undeclassified: true,
+        }]
+    );
+    written(&main, 1);
+    main.create_branch("dev", &Default::default()).unwrap();
+    main.create_branch("other", &Default::default()).unwrap();
+    let dev = main.branch("dev").unwrap();
+    dev.update("INSERT DATA { <urn:a> <urn:p> <urn:2> }")
+        .unwrap();
+    assert_eq!(written(&dev, 2), ["<urn:1>", "<urn:2>"]);
+    written(&main, 1);
+    // no view writes the third branch, which keeps what it was made with
+    let other = main.branch("other").unwrap();
+    other
+        .update("INSERT DATA { <urn:a> <urn:p> <urn:3> }")
+        .unwrap();
+    assert!(other.views().get("pairs").is_none());
+    written(&other, 1);
+
+    main.update("INSERT DATA { <urn:a> <urn:p> <urn:4> }")
+        .unwrap();
+    assert_eq!(written(&main, 2), ["<urn:1>", "<urn:4>"]);
+    main.merge("dev", "main", &Default::default()).unwrap();
+    assert_eq!(written(&main, 3), ["<urn:1>", "<urn:2>", "<urn:4>"]);
+
+    main.views().delete_with("pairs", true).unwrap();
+    for ds in [&main, &dev, &other] {
+        written(ds, 0);
+    }
+    assert!(main.views().graphs().unwrap()[0].undeclassified);
+    assert!(
+        main.views()
+            .declassify_graph("urn:x-sparkles:view:pairs")
+            .unwrap()
+    );
+    assert!(main.views().graphs().unwrap().is_empty());
+}
+
+/// Changes of the whole dataset stop at the graph of a view, and an in-memory dataset
+/// reserves it too.
+#[test]
+fn whole_dataset_changes_keep_a_view_graph() {
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { <urn:a> <urn:p> <urn:1> . GRAPH <urn:g> { <urn:b> <urn:q> 1 } }")
+        .unwrap();
+    ds.views().put("pairs", ViewDef::graph(PAIRS)).unwrap();
+    written(&ds, 1);
+    for u in ["CLEAR ALL", "DROP NAMED", "CLEAR NAMED"] {
+        assert_eq!(ds.update(u).unwrap_err().code(), "view-graph", "{u}");
+    }
+    assert_eq!(ds.len(), 3);
+    ds.update("CLEAR DEFAULT").unwrap();
+    written(&ds, 0);
+}

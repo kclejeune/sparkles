@@ -7086,6 +7086,7 @@
               "revert",
               "cherry-pick",
               "graphrag",
+              "view",
               "unknown"
             ],
             "type": "string"
@@ -38474,6 +38475,14 @@
           "name": {
             "type": "string"
           },
+          "outputCommit": {
+            "description": "The last commit that changed that graph since the dataset was opened.",
+            "type": "integer"
+          },
+          "outputGraph": {
+            "description": "The graph that a `graph` view writes.",
+            "type": "string"
+          },
           "passMs": {
             "type": "number"
           },
@@ -38539,9 +38548,11 @@
             "type": "array"
           },
           "declassify": {
+            "description": "Release the output of a `graph` view to whoever may read its graph. A dataset whose policy restricts reads requires it.",
             "type": "boolean"
           },
           "graph": {
+            "description": "The graph that a `graph` view writes, `urn:x-sparkles:view:{name}` by default. Only the view changes it.",
             "type": "string"
           },
           "keepCommits": {
@@ -38561,6 +38572,7 @@
             "type": "integer"
           },
           "mode": {
+            "description": "`table`, the default, keeps the rows with the view. `graph` writes the triples of a CONSTRUCT query to a named graph.",
             "enum": [
               "table",
               "graph"
@@ -38596,6 +38608,90 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "ViewGraph": {
+        "description": "A graph that a view writes or wrote.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "graph": {
+            "description": "The graph's IRI.",
+            "type": "string"
+          },
+          "undeclassified": {
+            "description": "Whether a view without `declassify` wrote it, and nobody declassified it since.",
+            "type": "boolean"
+          },
+          "view": {
+            "description": "The view that writes it. Absent once that view is gone.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "graph",
+          "undeclassified"
+        ],
+        "type": "object"
+      },
+      "ViewGraphList": {
+        "description": "The graphs of a dataset's views.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "graphs": {
+            "items": {
+              "properties": {
+                "graph": {
+                  "description": "The graph's IRI.",
+                  "type": "string"
+                },
+                "undeclassified": {
+                  "description": "Whether a view without `declassify` wrote it, and nobody declassified it since.",
+                  "type": "boolean"
+                },
+                "view": {
+                  "description": "The view that writes it. Absent once that view is gone.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "graph",
+                "undeclassified"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dataset",
+          "graphs"
+        ],
+        "type": "object"
+      },
+      "ViewGraphRequest": {
+        "description": "The graph to declassify.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+        },
+        "properties": {
+          "graph": {
+            "description": "The graph's IRI.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "graph"
+        ],
         "type": "object"
       },
       "ViewList": {
@@ -38647,6 +38743,14 @@
                   "type": "string"
                 },
                 "name": {
+                  "type": "string"
+                },
+                "outputCommit": {
+                  "description": "The last commit that changed that graph since the dataset was opened.",
+                  "type": "integer"
+                },
+                "outputGraph": {
+                  "description": "The graph that a `graph` view writes.",
                   "type": "string"
                 },
                 "passMs": {
@@ -75651,6 +75755,127 @@
         "x-sparkles-permission": "admin"
       }
     },
+    "/$/view-graphs/{ds}": {
+      "get": {
+        "description": "The output graphs of `graph` views, and the graphs that a view without `declassify` wrote. Needs `admin` on every branch of the dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+        },
+        "operationId": "listViewGraphs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewGraphList"
+                }
+              }
+            },
+            "description": "The graphs in IRI order."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the graphs of views",
+        "tags": [
+          "Views"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/view-graphs/{ds}/declassify": {
+      "post": {
+        "description": "Removes the mark of a graph that a view without `declassify` wrote. While a policy restricts reads of the dataset, only its administrators read a marked graph, now and in past commits, also after the view is deleted. The audit log records the graph and the administrator. Needs `admin` on every branch of the dataset. The graph of a view that would mark it again is refused with `409 view-graph`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+        },
+        "operationId": "declassifyViewGraph",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ViewGraphRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewGraph"
+                }
+              }
+            },
+            "description": "The graph without its mark."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Declassify the graph of a view",
+        "tags": [
+          "Views"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
     "/$/views/{ds}": {
       "get": {
         "description": "The dataset's incremental views with their state: `building`, `current`, `behind` with the commits it lags, `suspended` with a reason, or `failed`.",
@@ -75696,7 +75921,7 @@
     },
     "/$/views/{ds}/{name}": {
       "delete": {
-        "description": "Removes the view and its state. Needs `admin` on the dataset.",
+        "description": "Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
         },
@@ -75707,6 +75932,15 @@
           },
           {
             "$ref": "#/components/parameters/name"
+          },
+          {
+            "description": "Also delete the triples of a `graph` view's output graph on every branch.",
+            "in": "query",
+            "name": "dropGraph",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -75794,7 +76028,7 @@
         "x-sparkles-permission": "read"
       },
       "put": {
-        "description": "Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and Phase 2 options with `400 unsupported-option`.",
+        "description": "Compiles the query, keeps the definition and starts the first evaluation as a task in `/$/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and an option that this release does not support with `400 unsupported-option`. A `graph` view needs `declassify: true` where the policy restricts reads (`403 declassify-required`), and its graph must be empty and belong to no other view (`409 view-graph`). Cancelling the task suspends the view until a rebuild.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
         },
@@ -75850,6 +76084,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "default": {
             "$ref": "#/components/responses/Error"

@@ -52,7 +52,10 @@ fn same_checkpoint(path: &std::path::Path, bytes: &[u8]) -> bool {
 }
 
 impl Runtime {
-    /// The cell of `q` read with `access`, created (and not built) when absent.
+    /// The cell of `q` read with `access`, created (and not built) when absent. A graph
+    /// view gives its name as `graph` and has a circuit of its own, since the nodes that
+    /// it mints depend on the name.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn cell_for(
         &self,
         reg: &mut Registry,
@@ -61,18 +64,18 @@ impl Runtime {
         access: Option<Arc<GraphAccess>>,
         max_memory_bytes: Option<u64>,
         provenance: crate::Provenance,
+        graph: Option<&str>,
     ) -> Result<(Arc<Cell>, bool)> {
         let whole = whole_reason(access.as_ref()).map(str::to_string);
-        let key = if provenance.is_none() {
+        let key = if provenance.is_none() && graph.is_none() {
             key_of(&q, text, access.as_ref(), whole.as_deref())
         } else {
-            key_with_compiler(
-                &format!("{COMPILER}:{}", provenance.name()),
-                &q,
-                text,
-                access.as_ref(),
-                whole.as_deref(),
-            )
+            let mut compiler = format!("{COMPILER}:{}", provenance.name());
+            if let Some(name) = graph {
+                compiler.push_str(":graph:");
+                compiler.push_str(name);
+            }
+            key_with_compiler(&compiler, &q, text, access.as_ref(), whole.as_deref())
         };
         if let Some(c) = reg.cells.get(&key) {
             return Ok((c.clone(), false));
@@ -83,14 +86,17 @@ impl Runtime {
             .or_else(|| inference.as_ref().map(|i| i.reason().to_string()));
         // Compile the same allocation that a rebuild will plan from.
         let q = Arc::new(q);
-        let compiled = compile(&q, mode.as_deref())?;
+        let compiled = graphs::compile_for(&q, graph, mode.as_deref())?;
         let history = Arc::new(Mutex::new(HistoryBuf::default()));
         let mut circuit = Circuit::new(compiled, access);
         circuit.set_provenance(provenance)?;
         circuit.set_runtime_pool(self.pool.clone(), self.circuit_parent());
         circuit.set_local_limit(max_memory_bytes);
         circuit.set_reclaim_external(Some(Slot::history_reclaim_hook(&history)));
-        if inference.is_some() && circuit.access.as_ref().is_none_or(|a| a.reads_everything()) {
+        if inference.is_some()
+            && graph.is_none()
+            && circuit.access.as_ref().is_none_or(|a| a.reads_everything())
+        {
             circuit.inferred_query = Some(q.clone());
         }
         circuit.inference = inference;
@@ -117,6 +123,7 @@ impl Runtime {
             state: Mutex::new(Slot {
                 query: q,
                 query_text_bytes: text.len(),
+                graph: graph.map(Arc::from),
                 whole,
                 vars,
                 history,
@@ -183,9 +190,14 @@ impl Runtime {
             return Ok(());
         }
         let def = entry.def.clone();
+        if def.is_graph() && !def.declassifies() && host.restricts_reads() {
+            persist(&def)?;
+            reg.views.get_mut(name).unwrap().suspended = Some(graphs::declassify_reason());
+            return Ok(());
+        }
         let text = Self::view_text(host.as_ref(), &def)?;
         let q = self.parse(host.as_ref(), &text)?;
-        let access = host.access(def.principal.as_deref())?;
+        let access = graphs::view_access(host.as_ref(), name, &def)?;
         let (cell, new) = self.cell_for(
             reg,
             q,
@@ -193,6 +205,7 @@ impl Runtime {
             access.clone(),
             Some(def.memory_bytes),
             def.provenance.into(),
+            def.is_graph().then_some(name),
         )?;
         let attached = {
             let mut st = cell.state.lock();
@@ -461,8 +474,10 @@ impl Runtime {
                 let stale = reloaded
                     || (e.resolved_under != install
                         && !(e.cell.is_some()
-                            && host
-                                .access(e.def.principal.as_deref())
+                            && !(e.def.is_graph()
+                                && !e.def.declassifies()
+                                && host.restricts_reads())
+                            && graphs::view_access(host.as_ref(), name, &e.def)
                                 .is_ok_and(|a| a == e.access)));
                 if !stale {
                     e.resolved_under = install;

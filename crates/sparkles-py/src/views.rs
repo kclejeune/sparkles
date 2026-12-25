@@ -57,9 +57,22 @@ impl PyViews {
             .py(py)?;
         admin::to_py(py, &info)
     }
-    fn delete(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+    /// Remove a view, and with `drop_graph` also the triples a graph view wrote.
+    #[pyo3(signature=(name, *, drop_graph=false))]
+    fn delete(&self, py: Python<'_>, name: &str, drop_graph: bool) -> PyResult<bool> {
         let ds = self.write(py)?;
-        py.detach(|| ds.views().delete(name)).py(py)
+        py.detach(|| ds.views().delete_with(name, drop_graph))
+            .py(py)
+    }
+    /// The graphs that views write or wrote, with whether each is marked undeclassified.
+    fn graphs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let ds = self.ds(py)?;
+        admin::to_py(py, &py.detach(|| ds.views().graphs()).py(py)?)
+    }
+    /// Remove the mark of a graph that a view wrote without `declassify`.
+    fn declassify_graph(&self, py: Python<'_>, graph: &str) -> PyResult<bool> {
+        let ds = self.write(py)?;
+        py.detach(|| ds.views().declassify_graph(graph)).py(py)
     }
     fn rebuild(&self, py: Python<'_>, name: &str) -> PyResult<()> {
         let ds = self.write(py)?;
@@ -344,6 +357,8 @@ mod tests {
             definition: ViewDef::table("SELECT * WHERE { ?s ?p ?o }"),
             state,
             commit: None,
+            output_graph: None,
+            output_commit: None,
             columns: vec![],
             rows: 0,
             state_bytes: 0,

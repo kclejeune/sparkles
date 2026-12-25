@@ -858,6 +858,16 @@ impl Runtime {
         evaluated_under: Option<sparkles_core::sparql::AggregateErrors>,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<OpenedView> {
+        if st.graph.is_some() && graphs::mints(&st.query) {
+            // an evaluation of its own would mint other nodes than the view's graph holds
+            return Err(crate::error(
+                "view-ahead",
+                format!(
+                    "the graph view {:?} cannot be evaluated again for commit {}; read its graph",
+                    open.read.name, snap.commit
+                ),
+            ));
+        }
         let union_default_graph = st
             .circuit
             .snap

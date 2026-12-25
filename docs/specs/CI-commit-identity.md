@@ -98,6 +98,7 @@ Each commit has an operation kind, with a JSON name and an on-disk code:
 | `reason` | 8 | inference materialization (`/$/reason`, `sparkles infer`) |
 | `reason-clear` | 9 | removal of inferences (`DELETE /$/reason`, `infer --clear`) |
 | `transaction` | 10 | library `Dataset::transaction/insert/remove/extend`, `WriteTxn` default |
+| `view` | 17 | the output graphs of `graph` views ([F13](F13-incremental-views-and-provenance.md#22-reading-a-view)) |
 | `unknown` | 255 | reconstructed legacy records (§5.6) |
 
 ### 2.3 Counts

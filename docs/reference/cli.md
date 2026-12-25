@@ -144,7 +144,7 @@ keeps running on the server.
 | `patch` | Apply RDF Patch files, one commit per file. | `--loc` or `--server --dataset`, `--dry-run`. | Write lock or HTTP patch. |
 | `dump` | Export database or graph in any RDF syntax. | `--loc` or `--server --dataset`, `--format nq`, `--compress`, `--at`. | Local lock or HTTP. |
 | `queries` | Stored SPARQL queries (`list`, `get`, `versions`, `put`, `delete`, `run`). | `--loc` or `--server --dataset`. | `list`/`get`/`versions` read-only; others lock or HTTP. |
-| `views` | Manage incremental materialized views. | `--loc` or `--server --dataset`. | Local lock or HTTP. |
+| `views` | Manage incremental materialized views and their output graphs. | `--loc` or `--server --dataset`, `--as-graph`, `--graph`, `--declassify`, `--drop-graph`. | Local lock or HTTP. |
 | `analysis` | Maintained analyses (`define`, `run`, `status`, `results`, `reconcile`). | `--loc` or `--server --dataset`; `--graph`, `--predicate`, `--plan FILE`, `--wait SECONDS`, `--format text\|json`. | Local lock or HTTP. |
 | `graphql` | Run GraphQL or manage schema (`run`, `schema`). | `--loc PATH`. | `schema get`/`versions` read-only; others lock. |
 | `describe-settings` | Show or set DESCRIBE mode (`cbd`, `scbd`, `outgoing`). | `--loc` or `--server --dataset`. | Local lock or HTTP. |

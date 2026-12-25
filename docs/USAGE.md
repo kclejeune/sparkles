@@ -2189,6 +2189,28 @@ shows the plan a query would have without defining it. The same commands work on
 server with `--server URL --dataset NAME`, where `put`, `delete` and `rebuild` need
 `admin` on the dataset.
 
+`put --as-graph` keeps the result of a CONSTRUCT query as the triples of a named graph,
+which ordinary queries read. `--graph` names the graph, and the default is
+`urn:x-sparkles:view:NAME`. Only the view writes the graph. `delete` leaves the triples in
+place unless `--drop-graph` is given.
+
+```sh
+sparkles views put --loc db colleagues --as-graph \
+    'PREFIX org: <http://www.w3.org/ns/org#> CONSTRUCT { ?a <urn:colleague> ?b } WHERE { ?a org:memberOf ?t . ?b org:memberOf ?t }'
+sparkles query --loc db 'SELECT * WHERE { GRAPH <urn:x-sparkles:view:colleagues> { ?a ?p ?b } }'
+sparkles views graphs --loc db
+sparkles views delete --loc db colleagues --drop-graph
+```
+
+A server keeps the graphs current after each commit. Commands on a local database update
+them only while `sparkles views` or a program that uses the views has it open, so the
+graph of a local database can be behind after `sparkles update`.
+
+A server whose policy restricts reads of the dataset requires `--declassify`, which
+releases the graph's triples to whoever may read the graph. `views graphs` lists the
+graphs that views wrote without it, and `views declassify IRI` releases one
+([graph views](querying/incremental-views.md#graph-views)).
+
 On a dataset with RDFS on read or materialized inferences, a view evaluates its whole
 query again with them at each commit that touches it, so its rows match the one-off
 query. `list` and `get` then show `recompute` and the reason. Turning RDFS on read or the
@@ -9635,14 +9657,14 @@ Sparkles is experimental, and its on-disk format may change between commits with
 migration path, so take a backup before upgrading.
 
 Each build reads a range of dataset versions. The `minimumReader` field in `dataset.json`
-names the oldest reader that can open the database, and this build accepts 5 to 20. It
+names the oldest reader that can open the database, and this build accepts 5 to 21. It
 refuses a higher value because the database needs a newer build. It refuses a lower value,
 or a file without the field, because the database predates the supported formats.
 
 Opening a supported database for writing records the build in `writtenBy` and keeps
 `minimumReader` as it is. Enabling a feature that needs a later reader raises the value,
-such as 6 for graphs managed through `managed.json` and 7 for durable source holds in
-`holds.json`. Builds that do not read the new value then refuse the database.
+such as 6 for graphs managed through `managed.json`, 7 for durable source holds in
+`holds.json` and 21 for the output graphs of views in `view-graphs.json`. Builds that do not read the new value then refuse the database.
 
 To move a refused database to this build, or to return to an older build, dump it with
 `sparkles dump` from a build that reads it and load the dump with the target build.

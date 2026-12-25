@@ -1331,6 +1331,11 @@ python = "Dataset.validation.shex"
 jvm = "DatasetGraphSparkles.validation().shex"
 node = "Dataset.validation.shex"
 
+["views.declassify_graph"]
+python = "Dataset.views.declassify_graph"
+jvm = "DatasetGraphSparkles.views().declassifyGraph"
+node = "Dataset.views.declassifyGraph"
+
 ["views.delete"]
 python = "Dataset.views.delete"
 jvm = "DatasetGraphSparkles.views().delete"
@@ -1340,6 +1345,11 @@ node = "Dataset.views.delete"
 python = "Dataset.views.get"
 jvm = "DatasetGraphSparkles.views().get"
 node = "Dataset.views.get"
+
+["views.graphs"]
+python = "Dataset.views.graphs"
+jvm = "DatasetGraphSparkles.views().graphs"
+node = "Dataset.views.graphs"
 
 ["views.list"]
 python = "Dataset.views.list"

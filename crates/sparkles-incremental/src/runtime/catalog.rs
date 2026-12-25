@@ -6,8 +6,19 @@ impl ViewEntry {
     pub(super) fn resume(&mut self) {
         self.suspended = None;
         self.error = None;
+        self.output.forget();
         if let Some(c) = &self.cell {
             c.info.lock().status = Status::Building;
+        }
+    }
+
+    /// Stop the view until a rebuild, for `reason`, and detach it from its circuit.
+    pub(super) fn suspend(&mut self, name: &str, reason: String, deferred: &mut DeferredDrops) {
+        self.suspended = Some(reason);
+        self.output.forget();
+        if let Some(c) = self.cell.take() {
+            c.release_view(name, &mut deferred.retired);
+            deferred.cells.push(c);
         }
     }
 }
@@ -29,6 +40,29 @@ impl Runtime {
         def: ViewDef,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<ViewInfo> {
+        // Only a change of a graph view waits for the store's writer, so the others keep
+        // working while a capture holds it. A definition that became a graph view
+        // meanwhile starts again.
+        loop {
+            let serial = (def.is_graph() || self.is_graph_view(name)).then(|| self.publish.lock());
+            if let Some(info) =
+                self.put_serialized(store, name, def.clone(), &authorize, serial.is_some())?
+            {
+                return Ok(info);
+            }
+        }
+    }
+
+    /// [`put_authorized`](Self::put_authorized) while `serial` says whether the caller
+    /// holds `publish`. `None` when the change needs it and the caller does not.
+    fn put_serialized(
+        &self,
+        store: &Store,
+        name: &str,
+        def: ViewDef,
+        authorize: &impl Fn(&ViewDef) -> Result<()>,
+        serial: bool,
+    ) -> Result<Option<ViewInfo>> {
         let _operation = Operation::enter();
         self.main_only()?;
         if !views::valid_name(name) {
@@ -57,16 +91,51 @@ impl Runtime {
                 "a view is a SELECT or CONSTRUCT query",
             ));
         }
-        let access = host.access(def.principal.as_deref())?;
-        compile(&q, whole_reason(access.as_ref()))?;
+        let output = def.output_graph(name);
+        if output.is_some() && !matches!(q, Query::Construct { .. }) {
+            return Err(crate::error(
+                "invalid-view",
+                "a graph view is a CONSTRUCT query",
+            ));
+        }
+        let access = graphs::view_access(host.as_ref(), name, &def)?;
+        graphs::compile_for(
+            &q,
+            output.is_some().then_some(name),
+            whole_reason(access.as_ref()),
+        )?;
+        if output.is_some() && !def.declassifies() && host.restricts_reads() {
+            return Err(graphs::declassify_error());
+        }
+        if let Some(old) = self.reg.lock().views.get(name) {
+            authorize(&old.def)?;
+        }
+        let reserved = match &output {
+            Some(graph) => Some(self.reserve_output(store, name, &def, graph)?),
+            None => None,
+        };
+        let mut was_graph = false;
         let mut deferred = DeferredDrops::default();
         let mut need_gc = false;
         self.refresh_mode();
         let (res, target, lagging) = {
             let mut reg = self.reg.lock();
-            reg.writable()?;
-            if let Some(old) = reg.views.get(name) {
-                authorize(&old.def)?;
+            let checked = reg.writable().and_then(|()| match reg.views.get(name) {
+                Some(old) => {
+                    was_graph = old.def.is_graph();
+                    authorize(&old.def)
+                }
+                None => Ok(()),
+            });
+            if let Err(e) = checked {
+                drop(reg);
+                if let Some(before) = &reserved {
+                    self.restore_output(store, name, before);
+                }
+                return Err(e);
+            }
+            if was_graph && !serial {
+                return Ok(None);
             }
             let (target, lagging) = self.lagging_cells(&mut reg);
             // a new definition is the operator's: it runs, and no longer waits for a check
@@ -112,13 +181,27 @@ impl Runtime {
         if need_gc {
             self.gc();
         }
-        res?;
+        if let Err(e) = res {
+            if let Some(before) = &reserved {
+                self.restore_output(store, name, before);
+            }
+            return Err(e);
+        }
         self.notify_branches();
+        if was_graph && output.is_none() {
+            // the graph the view wrote becomes an ordinary one
+            self.settle_followers();
+            sparkles_core::view_contract::graphs::update(store, |g| {
+                g.release(name);
+                Ok(())
+            })?;
+        }
         self.kick();
-        self.get(store, name)
+        self.get(store, name).map(Some)
     }
 
-    /// Remove view `name` and its state.
+    /// Remove the table view `name` and its state. A graph view also gives up its graph,
+    /// which [`remove`](Self::remove) does.
     pub fn delete(&self, name: &str) -> Result<()> {
         self.delete_authorized(name, |_| Ok(()))
     }
@@ -131,6 +214,17 @@ impl Runtime {
         name: &str,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<()> {
+        self.delete_installed(name, false, authorize)
+    }
+
+    /// [`delete_authorized`](Self::delete_authorized), also of a graph view when `graph`
+    /// is set, whose caller holds `publish` and releases the graph.
+    pub(super) fn delete_installed(
+        &self,
+        name: &str,
+        graph: bool,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<()> {
         self.main_only()?;
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
@@ -138,7 +232,14 @@ impl Runtime {
         {
             let mut reg = self.reg.lock();
             reg.writable()?;
-            authorize(&reg.views.get(name).ok_or_else(|| not_found(name))?.def)?;
+            let old = &reg.views.get(name).ok_or_else(|| not_found(name))?.def;
+            authorize(old)?;
+            if old.is_graph() && !graph {
+                return Err(crate::error(
+                    "view-graph",
+                    format!("the view {name:?} reserves a graph; remove it through its dataset"),
+                ));
+            }
             if let Some(root) = &self.root {
                 views::remove(root, name)?;
             }
@@ -221,6 +322,8 @@ impl Runtime {
             definition: e.def.clone(),
             state: ViewState::Building,
             commit: None,
+            output_graph: e.def.output_graph(name),
+            output_commit: e.output.commit,
             columns: Vec::new(),
             rows: 0,
             state_bytes: 0,
@@ -279,6 +382,17 @@ impl Runtime {
             },
             Status::Failed { message, .. } => ViewState::Failed { error: message },
         };
+        // a graph view is as current as its graph, which the round writes last
+        if v.output_graph.is_some()
+            && matches!(v.state, ViewState::Current | ViewState::Behind { .. })
+        {
+            v.commit = e.output.at();
+            v.state = match v.commit {
+                None => ViewState::Building,
+                Some(at) if at >= head => ViewState::Current,
+                Some(at) => ViewState::Behind { commits: head - at },
+            };
+        }
         v
     }
 
@@ -416,6 +530,17 @@ impl Runtime {
 
     /// Wait until view `name` has left `building`, at most `timeout`.
     pub fn wait_built(&self, name: &str, timeout: Duration) -> Result<ViewInfo> {
+        self.wait_built_checked(name, timeout, &|| Ok(()))
+    }
+
+    /// [`wait_built`](Self::wait_built), ended early by an error of `check`, which runs
+    /// before each step of the wait.
+    pub fn wait_built_checked(
+        &self,
+        name: &str,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ViewInfo> {
         let _operation = Operation::enter();
         let until = Instant::now() + timeout;
         let mut last_info: Option<ViewInfo> = None;
@@ -424,6 +549,7 @@ impl Runtime {
             if self.is_closed() {
                 return Err(crate::error("views-unavailable", "the dataset is closing"));
             }
+            check()?;
             let round_start = self.round_epoch();
             let now = Instant::now();
             let reg_guard = if final_check || now >= until {

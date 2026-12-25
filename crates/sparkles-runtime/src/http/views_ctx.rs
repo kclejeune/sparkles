@@ -12,7 +12,8 @@ pub fn status(code: &str) -> StatusCode {
     match code {
         "view-not-found" => StatusCode::NOT_FOUND,
         "invalid-view" | "unsupported-option" | "not-incremental" => StatusCode::BAD_REQUEST,
-        "view-access" | "forbidden" => StatusCode::FORBIDDEN,
+        "view-access" | "forbidden" | "declassify-required" => StatusCode::FORBIDDEN,
+        "view-graph" => StatusCode::CONFLICT,
         "view-behind" | "view-ahead" | "view-suspended" | "views-unavailable" | "pass-timeout" => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -62,6 +63,14 @@ impl Host for ServerHost {
         }
         let _ = principal;
         Ok(None)
+    }
+
+    fn restricts_reads(&self) -> bool {
+        #[cfg(feature = "auth")]
+        if let Some(a) = &self.auth {
+            return a.policy().restricts_reads(&self.dataset);
+        }
+        false
     }
 
     fn prefixes(&self) -> Vec<(String, String)> {
@@ -116,6 +125,13 @@ impl Host for ServerHost {
 pub fn start(st: &AppState, name: &str, ds: &sparkles::Dataset) {
     #[cfg(not(feature = "auth"))]
     let _ = name;
+    // the marks of the dataset's view graphs are its main store's, which its branches share
+    #[cfg(feature = "auth")]
+    if let Some(a) = &st.auth
+        && !ds.store().is_branch()
+    {
+        a.view_marks().register(name, ds.state_reference());
+    }
     ds.inner_state().views.set_options(st.views_options.clone());
     ds.start_views(Arc::new(ServerHost {
         #[cfg(feature = "auth")]
@@ -124,6 +140,25 @@ pub fn start(st: &AppState, name: &str, ds: &sparkles::Dataset) {
         dataset: name.to_string(),
         state: ds.state_reference(),
     }));
+}
+
+/// Record in the audit log that `p` released the output of view `view`, whose definition
+/// is `def`, to whoever reads its graph (spec F13 §6.1). A definition that does not
+/// declassify records nothing.
+pub fn declassified(ds: &str, view: &str, def: &sparkles::incr::ViewDef, p: &Principal) {
+    let Some(graph) = def.output_graph(view).filter(|_| def.declassifies()) else {
+        return;
+    };
+    tracing::info!(
+        target: "sparkles::audit",
+        event = "view_declassified",
+        dataset = ds,
+        view = view,
+        query = def.query.as_deref(),
+        stored_query = def.stored_query.as_deref(),
+        graph = graph.as_str(),
+        principal = p.id().as_str(),
+    );
 }
 
 /// Record a refused view management request (`PUT`, `DELETE` or `POST .../rebuild`) of

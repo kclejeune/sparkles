@@ -343,12 +343,14 @@ pub fn report_internal(context: impl std::fmt::Display) {
 
 /// The codes of a view's errors that describe its definition, its state or the caller's
 /// access. Every other code of a view reports a failure of the server.
-const PUBLIC_VIEW_CODES: [&str; 13] = [
+const PUBLIC_VIEW_CODES: [&str; 15] = [
     "invalid-view",
     "unsupported-option",
     "not-incremental",
     "view-access",
     "forbidden",
+    "declassify-required",
+    "view-graph",
     "view-not-found",
     "view-behind",
     "view-ahead",
@@ -628,6 +630,8 @@ mod tests {
                 requested: 2,
             }),
             component("views", "view-behind"),
+            component("views", "declassify-required"),
+            component("views", "view-graph"),
             component("reasoner", "inferred-limit"),
             component("backup", "repository-locked"),
             component("vector", "index-degraded"),

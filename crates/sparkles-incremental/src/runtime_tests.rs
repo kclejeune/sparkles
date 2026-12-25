@@ -1818,29 +1818,17 @@ fn closing_wakes_every_async_reader() {
 /// the dataset attach and run.
 #[test]
 fn unsupported_options_on_disk_do_not_run() {
-    use super::views::{Maintenance, ViewMode};
+    use super::views::Maintenance;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let s = persistent(dir.path(), true);
     load(&s);
     let base = || ViewDef::table(q(TEAM_SIZES));
-    let bad: Vec<(&str, ViewDef)> = vec![
-        ("graph-mode", {
-            let mut d = base();
-            d.mode = Some(ViewMode::Graph);
-            d
-        }),
-        ("graph-name", {
-            let mut d = base();
-            d.graph = Some("http://ex/g".into());
-            d
-        }),
-        ("at-commit", {
-            let mut d = base();
-            d.maintenance = Maintenance::Commit;
-            d
-        }),
-    ];
+    let bad: Vec<(&str, ViewDef)> = vec![("at-commit", {
+        let mut d = base();
+        d.maintenance = Maintenance::Commit;
+        d
+    })];
     for (name, def) in &bad {
         assert!(def.check().is_err(), "{name} is refused by put");
         // written as format 1, as an older or newer writer could leave it
@@ -1903,8 +1891,7 @@ fn unsupported_options_on_disk_do_not_run() {
 }
 
 /// The members that only format 3 holds (spec F13 §8.4), `onFailure` and `declassify`,
-/// in a format 1 `view.json` mark that view failed with `unsupported-option` unless
-/// they hold their defaults. They do not make the whole set unreadable, so the other
+/// in a format 1 `view.json` mark that view failed unless they hold their defaults. They do not make the whole set unreadable, so the other
 /// views of the dataset still run and can still be changed.
 #[test]
 fn later_members_in_format_1_fail_only_their_view() {
@@ -1914,15 +1901,31 @@ fn later_members_in_format_1_fail_only_their_view() {
     load(&s);
     let query = serde_json::Value::from(q(TEAM_SIZES));
     let bad = [
-        ("on-failure", "onFailure", serde_json::json!("reject")),
-        ("declassify", "declassify", serde_json::json!(true)),
+        (
+            "on-failure",
+            "onFailure",
+            serde_json::json!("reject"),
+            "unsupported-option",
+        ),
+        (
+            "declassify",
+            "declassify",
+            serde_json::json!(true),
+            "format 3",
+        ),
     ];
     // the defaults mean what Phase 1 does and run
     let defaults = [
         ("suspend", "onFailure", serde_json::json!("suspend")),
         ("not-declassified", "declassify", serde_json::json!(false)),
     ];
-    for (name, member, value) in bad.iter().chain(&defaults) {
+    let members = bad
+        .iter()
+        .map(|(name, member, value, _)| (name, member, value));
+    let defaulted = defaults
+        .iter()
+        .map(|(name, member, value)| (name, member, value));
+    for (name, member, value) in members.chain(defaulted) {
         let mut v = serde_json::json!({"format": 1, "query": query});
         v[*member] = value.clone();
         let d = root.join("views").join(name);
@@ -1944,10 +1947,10 @@ fn later_members_in_format_1_fail_only_their_view() {
         1,
         "the views that run share a circuit"
     );
-    for (name, ..) in &bad {
+    for (name, .., why) in &bad {
         match rt.get(&s, name).unwrap().state {
             ViewState::Failed { error } => {
-                assert!(error.starts_with("unsupported-option"), "{name}: {error}")
+                assert!(error.contains(why), "{name}: {error}")
             }
             other => panic!("{name}: {other:?}"),
         }
@@ -1979,11 +1982,11 @@ fn later_members_in_format_1_fail_only_their_view() {
     for k in written.as_object().unwrap().keys() {
         assert!(PHASE_1.contains(&k.as_str()), "{k} is written: {written}");
     }
-    // a definition with the member is refused, and one without it replaces the file
+    // a table view with the member is refused, and one without it replaces the file
     let def: ViewDef =
         serde_json::from_value(serde_json::json!({"query": query, "declassify": true})).unwrap();
     let e = rt.put(&s, "declassify", def).unwrap_err();
-    assert_eq!(e.code(), "unsupported-option", "{e}");
+    assert_eq!(e.code(), "invalid-view", "{e}");
     rt.put(&s, "declassify", ViewDef::table(q(TEAM_SIZES)))
         .unwrap();
     rt.round(&s);
@@ -3076,7 +3079,10 @@ fn graph_blank_nodes_are_stable_over_distinct_solutions() {
             &[],
         )
         .unwrap();
-        let mut c = super::Circuit::new(super::compile::compile_graph(&query, name).unwrap(), None);
+        let mut c = super::Circuit::new(
+            super::compile::compile_graph(&query, name, None).unwrap(),
+            None,
+        );
         c.build(s.snapshot(), &sparkles_core::task::Control::none())
             .unwrap();
         let rows = rows_of(&c.rows());

@@ -14,7 +14,7 @@
 pub(crate) mod test_alloc;
 
 pub(crate) use sparkles_core::view_contract::budget;
-pub use sparkles_core::view_contract::{persist, terms, views, zset};
+pub use sparkles_core::view_contract::{graphs, persist, terms, views, zset};
 
 pub mod circuit;
 pub mod compile;
@@ -37,6 +37,8 @@ mod definition_tests;
 mod fixpoint_tests;
 #[cfg(test)]
 mod r#gen;
+#[cfg(test)]
+mod graph_view_tests;
 #[cfg(test)]
 mod internal_tests;
 #[cfg(test)]

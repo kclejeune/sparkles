@@ -882,3 +882,226 @@ graphs = ["http://ex/a/*"]
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     }
 }
+
+const PAY: &str = r#"
+@prefix ex: <http://ex/> .
+ex:ann ex:salary 10 . ex:bea ex:salary 20 . ex:ann ex:name "Ann" .
+"#;
+const PAY_OUT: &str = "urn:x-sparkles:view:pay";
+
+/// `payreader` reads the whole dataset `pay`, and with `restricted` a protection hides
+/// `ex:salary` from everyone below `admin`.
+fn pay_users(restricted: bool) -> String {
+    let protection = if restricted {
+        r#"
+[[protections]]
+name = "salaries"
+dataset = "pay"
+predicates = ["http://ex/salary"]
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{protection}
+[[users]]
+name = "payreader"
+password = "{}"
+datasets = {{ pay = "write" }}
+"#,
+        super::user_pw("payreader")
+    )
+}
+
+fn pay_fixture(restricted: bool) -> Fixture {
+    Fixture {
+        extra: pay_users(restricted),
+        ..Default::default()
+    }
+}
+
+fn pay_server(restricted: bool) -> AuthServer {
+    super::build_with_dataset(
+        pay_users(restricted),
+        "pay",
+        DbType::Persistent,
+        PAY,
+        oxrdfio::RdfFormat::Turtle,
+    )
+}
+
+/// The number of triples of the output graph that `user` reads, now or at commit `at`.
+async fn pay_rows(s: &AuthServer, user: &str, at: Option<u64>) -> usize {
+    let q = enc(&format!(
+        "SELECT ?s ?o WHERE {{ GRAPH <{PAY_OUT}> {{ ?s ?p ?o }} }}"
+    ));
+    let at = at.map(|c| format!("&at=commit:{c}")).unwrap_or_default();
+    let r = call(
+        &s.app,
+        "GET",
+        &format!("/pay/sparql?query={q}{at}"),
+        &[("authorization", &b(user)), ("accept", "text/csv")],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{user} {at}: {}", r.text());
+    r.text().lines().count() - 1
+}
+
+async fn pay_admin(s: &AuthServer, method: &str, path: &str, body: serde_json::Value) -> R {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    call(
+        &s.app,
+        method,
+        path,
+        &[
+            ("authorization", &b("alice")),
+            ("content-type", "application/json"),
+        ],
+        &body,
+    )
+    .await
+}
+
+fn pay_view(predicate: &str) -> serde_json::Value {
+    serde_json::json!({
+        "query": format!("CONSTRUCT {{ ?s <http://ex/copied> ?o }} WHERE {{ ?s <http://ex/{predicate}> ?o }}"),
+        "mode": "graph",
+    })
+}
+
+async fn define(s: &AuthServer, name: &str, def: serde_json::Value) {
+    let r = pay_admin(s, "PUT", &format!("/$/views/pay/{name}"), def).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+}
+
+/// A protection that hides an input triple also hides what an undeclassified view
+/// copied from it, at the head and in the past, with the view and after it is deleted
+/// with or without its graph. Installing the protection suspends the views first, also
+/// one that has written nothing.
+#[tokio::test]
+async fn a_new_protection_hides_undeclassified_view_graphs() {
+    for drop_graph in [false, true] {
+        let s = pay_server(false);
+        define(&s, "pay", pay_view("salary")).await;
+        define(&s, "bonus", pay_view("bonus")).await;
+        let written = super::head(&s.state, "pay");
+        assert_eq!(pay_rows(&s, "payreader", None).await, 2);
+
+        s.write_config(&pay_fixture(true));
+        s.auth().reload().unwrap();
+        for view in ["pay", "bonus"] {
+            let r = pay_admin(&s, "GET", &format!("/$/views/pay/{view}"), J::Null).await;
+            assert_eq!(r.json()["state"], "suspended", "{}", r.text());
+            let reason = r.json()["reason"].as_str().unwrap().to_string();
+            assert!(reason.starts_with("declassify-required"), "{reason}");
+        }
+        let hidden = async |stage: &str| {
+            for at in [None, Some(written)] {
+                assert_eq!(pay_rows(&s, "payreader", at).await, 0, "{stage} {at:?}");
+            }
+            assert_eq!(pay_rows(&s, "alice", Some(written)).await, 2, "{stage}");
+        };
+        hidden("restricted").await;
+        let gsp = format!("/pay/data?graph={}", enc(PAY_OUT));
+        let r = get_as(&s.app, &gsp, Some(&b("payreader"))).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+
+        // neither view writes the rows of a later commit
+        let r = update_as(
+            &s.app,
+            "pay",
+            &b("alice"),
+            "INSERT DATA { <http://ex/cyd> <http://ex/salary> 30 ; <http://ex/bonus> 1 }",
+        )
+        .await;
+        assert!(r.status.is_success(), "{}", r.text());
+        for view in ["pay", "bonus"] {
+            let path = format!("/$/views/pay/{view}/rebuild");
+            let r = pay_admin(&s, "POST", &path, J::Null).await;
+            assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+            let task = super::wait_task(&s.state, r.json()["task"].as_str().unwrap()).await;
+            assert_eq!(task.state, "failed", "{:?}", task.message);
+        }
+        assert_eq!(pay_rows(&s, "alice", None).await, 2);
+
+        let path = format!("/$/views/pay/pay?dropGraph={drop_graph}");
+        let r = pay_admin(&s, "DELETE", &path, J::Null).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+        hidden("deleted").await;
+        let current = if drop_graph { 0 } else { 2 };
+        assert_eq!(pay_rows(&s, "alice", None).await, current);
+        // the mark survives a restart under the same policy
+        let s = s.restart();
+        assert_eq!(pay_rows(&s, "payreader", Some(written)).await, 0);
+
+        let body = serde_json::json!({ "graph": PAY_OUT });
+        let r = call(
+            &s.app,
+            "POST",
+            "/$/view-graphs/pay/declassify",
+            &[
+                ("authorization", &b("payreader")),
+                ("content-type", "application/json"),
+            ],
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        let r = pay_admin(&s, "POST", "/$/view-graphs/pay/declassify", body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(pay_rows(&s, "payreader", None).await, current);
+        assert_eq!(pay_rows(&s, "payreader", Some(written)).await, 2);
+    }
+}
+
+/// Under a restricting policy a graph view needs `declassify: true`, and both that
+/// definition and the later release of a marked graph are recorded in the audit log.
+#[test]
+fn declassification_is_required_and_audited() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = pay_server(true);
+    let r = rt.block_on(pay_admin(&s, "PUT", "/$/views/pay/pay", pay_view("salary")));
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json()["code"], "declassify-required", "{}", r.text());
+    let mut def = pay_view("salary");
+    def["declassify"] = true.into();
+    let lines = audited(|| rt.block_on(define(&s, "pay", def)));
+    let f = audit_fields(&lines, "view_declassified");
+    assert_eq!(f.len(), 1, "{lines:?}");
+    assert_eq!(f[0]["dataset"], "pay");
+    assert_eq!(f[0]["view"], "pay");
+    assert_eq!(f[0]["graph"], PAY_OUT);
+    assert!(f[0]["query"].as_str().unwrap().contains("salary"));
+    assert!(f[0]["principal"].as_str().unwrap().contains("alice"));
+    // the released graph is read like any other
+    assert_eq!(rt.block_on(pay_rows(&s, "payreader", None)), 2);
+
+    // a graph that was marked before is released by its own request
+    let s = pay_server(false);
+    rt.block_on(define(&s, "pay", pay_view("salary")));
+    let r = rt.block_on(pay_admin(&s, "DELETE", "/$/views/pay/pay", J::Null));
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    s.write_config(&pay_fixture(true));
+    s.auth().reload().unwrap();
+    assert_eq!(rt.block_on(pay_rows(&s, "payreader", None)), 0);
+    let lines = audited(|| {
+        let body = serde_json::json!({ "graph": PAY_OUT });
+        let r = rt.block_on(pay_admin(&s, "POST", "/$/view-graphs/pay/declassify", body));
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    });
+    let f = audit_fields(&lines, "view_graph_declassified");
+    assert_eq!(f.len(), 1, "{lines:?}");
+    assert_eq!(f[0]["graph"], PAY_OUT);
+    assert!(f[0]["principal"].as_str().unwrap().contains("alice"));
+    assert_eq!(rt.block_on(pay_rows(&s, "payreader", None)), 2);
+}
