@@ -2,7 +2,7 @@
 //! accepted from the manifest as paths.
 use crate::{
     Error,
-    budgeted::BudgetControl,
+    budgeted::{BudgetControl, Control},
     builder::{IndexMeta, VocabCodec},
     index::{Key, Perm},
 };
@@ -345,18 +345,19 @@ impl Codec {
 }
 
 impl Directory {
-    /// The boxed directory owns these allocations independently of the
-    /// opened vocabulary, range mappings and run views. Charge each allocation
-    /// through the reader's checked accumulator without building a file list.
-    pub(crate) fn charge_retained(&self, budget: &mut impl BudgetControl) -> Result<()> {
-        fn vector<T>(items: &Vec<T>, budget: &mut impl BudgetControl) -> Result<()> {
-            let bytes = items
-                .capacity()
-                .checked_mul(size_of::<T>())
-                .ok_or_else(|| bad("directory capacity overflow"))?;
-            budget.charge(bytes as u64)
-        }
-        budget.charge(size_of::<Self>() as u64)?;
+    /// The bytes that the boxed directory owns, independently of the opened
+    /// vocabulary, range mappings and run views. The sum is checked, and the caller
+    /// admits it, so an open can keep its parse allowance until the total is known.
+    pub(crate) fn retained_bytes(&self, control: &impl Control) -> Result<u64> {
+        let mut total = size_of::<Self>() as u64;
+        let mut add = |count: usize, size: usize| -> Result<()> {
+            control.check(0)?;
+            total = count
+                .checked_mul(size)
+                .and_then(|bytes| total.checked_add(bytes as u64))
+                .ok_or_else(|| control.refused())?;
+            Ok(())
+        };
         for file in [
             Some(&self.stats),
             self.stats_binary.as_ref(),
@@ -366,18 +367,18 @@ impl Directory {
         .into_iter()
         .flatten()
         {
-            budget.charge(file.sha256.capacity() as u64)?;
+            add(file.sha256.capacity(), 1)?;
         }
         if let Some(layout) = &self.layout {
-            vector(&layout.runs, budget)?;
+            add(layout.runs.capacity(), size_of::<runs::Run>())?;
             for run in &layout.runs {
-                budget.charge(run.file.sha256.capacity() as u64)?;
+                add(run.file.sha256.capacity(), 1)?;
             }
         }
-        vector(&self.partitions, budget)?;
+        add(self.partitions.capacity(), size_of::<Partition>())?;
         for p in &self.partitions {
-            budget.charge(p.first.capacity() as u64)?;
-            budget.charge(p.last.capacity() as u64)?;
+            add(p.first.capacity(), 1)?;
+            add(p.last.capacity(), 1)?;
             for file in [
                 Some(&p.dat),
                 Some(&p.off),
@@ -389,7 +390,7 @@ impl Directory {
             .into_iter()
             .flatten()
             {
-                budget.charge(file.sha256.capacity() as u64)?;
+                add(file.sha256.capacity(), 1)?;
             }
         }
         let perms = &self.permutations;
@@ -402,14 +403,14 @@ impl Directory {
             &perms.ops,
             &perms.gspo,
         ] {
-            vector(ranges, budget)?;
+            add(ranges.capacity(), size_of::<Range>())?;
             for range in ranges {
                 for file in [&range.dat, &range.meta, &range.seg] {
-                    budget.charge(file.sha256.capacity() as u64)?;
+                    add(file.sha256.capacity(), 1)?;
                 }
             }
         }
-        Ok(())
+        Ok(total)
     }
 
     fn has_packed_ranges(&self) -> bool {

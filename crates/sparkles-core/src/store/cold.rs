@@ -519,7 +519,8 @@ impl super::Generation {
         }
         let meta = &self.meta;
         if let Some(directory) = &meta.directory {
-            directory.charge_retained(&mut budget)?;
+            let bytes = directory.retained_bytes(&budget)?;
+            budget.charge(bytes)?;
         }
         budget.charge(
             meta.created.capacity() as u64
@@ -616,14 +617,15 @@ impl super::Generation {
         let bytes = control.read_file(&path)?;
         let meta = crate::format6::parse(&bytes, "meta.json", written_by, control)?;
         control.drop_vec(bytes);
+        // The parse allowance also covers the file list and the sets that this builds.
+        if let Some(d) = &meta.value.directory {
+            d.verify(dir, false, || control.check(0))?;
+        }
         let meta = if C::ACCOUNTS {
             retain_meta(meta, control)?
         } else {
             meta.value
         };
-        if let Some(d) = &meta.directory {
-            d.verify(dir, false, || control.check(0))?;
-        }
         let bytes = control.read_file(&dir.join("stats.json"))?;
         let mut stats: Loaded<builder::Stats> = control.json(&bytes, "stats.json")?;
         stats.value.map_sets(dir, meta.directory.as_deref())?;
@@ -809,13 +811,13 @@ fn retain_meta<C: crate::budgeted::BudgetControl>(
             .checked_add(why.capacity() as u64)
             .ok_or_else(|| budget.exhausted())?;
     }
-    // The parse admission ends here for every layout. A partitioned generation keeps
-    // its directory as well, which is far smaller than the admission of its JSON.
-    let meta = retain_parse(loaded, retained, budget)?;
     if let Some(directory) = &meta.directory {
-        directory.charge_retained(budget)?;
+        retained = retained
+            .checked_add(directory.retained_bytes(&*budget)?)
+            .ok_or_else(|| budget.exhausted())?;
     }
-    Ok(meta)
+    // One step from the parse allowance to the total, so live storage stays admitted.
+    retain_parse(loaded, retained, budget)
 }
 
 fn retain_stats<C: crate::budgeted::BudgetControl>(
@@ -1294,6 +1296,31 @@ mod tests {
 
     #[test]
     fn a_cold_partitioned_generation_retains_its_directory_and_not_its_parse_admission() {
+        use std::cell::{Cell, RefCell};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Held {
+            Checked(u64),
+            Released(u64),
+        }
+        /// Records the live bytes at every check and after every release.
+        #[derive(Default)]
+        struct Ledger(RefCell<Vec<Held>>);
+        impl crate::history::ReadControl for Ledger {
+            fn check_read(&self) -> Result<()> {
+                Ok(())
+            }
+            fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+                self.0.borrow_mut().push(Held::Checked(bytes));
+                Ok(())
+            }
+            fn sync_read_bytes(&self, bytes: u64) {
+                self.0.borrow_mut().push(Held::Released(bytes));
+            }
+            fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+                crate::access::Preparation::new(crate::task::Control::none(), memory_bytes)
+            }
+        }
+
         let root = tempfile::tempdir().unwrap();
         let store =
             crate::store::Store::open(&root.path().join("db"), crate::store::partitioned_options())
@@ -1307,30 +1334,69 @@ mod tests {
         store.compact().unwrap();
         let dir = store.snapshot().generation.dir.clone().unwrap();
         drop(store);
+        let parse =
+            std::fs::metadata(dir.join("meta.json")).unwrap().len() * JSON_PARSE_BYTES_PER_INPUT;
+        let members = std::fs::read_dir(&dir).unwrap().count();
 
-        let options = HistoryOptions::default();
+        let ledger = Ledger::default();
+        // meta.json is the first file read through the budget and stats.json the second.
+        let (reads, stats_at) = (Cell::new(0), Cell::new(0));
+        let observer = |stage: &str, _: usize| {
+            if stage == "immutable file length" {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    stats_at.set(ledger.0.borrow().len());
+                }
+            }
+        };
         let limit = ReadLimit {
-            options: &options,
+            options: &ledger,
             memory: Some(16 << 20),
             held: 0,
         };
         let mut budget = ColdBudget::new(limit).unwrap();
+        budget.observe_keys(&observer);
         let loaded =
             super::super::Generation::open_sealed_with(&dir, "gen-0001", None, &mut budget)
                 .unwrap();
         assert_eq!(loaded.charge, loaded.value.cold_bytes);
         assert_eq!(loaded.charge, budget.used());
-
-        let mut owned = ColdBudget::new(limit).unwrap();
-        let directory = loaded.value.meta.directory.as_ref().unwrap();
-        directory.charge_retained(&mut owned).unwrap();
-        assert!(loaded.charge > owned.used());
-        let parse =
-            std::fs::metadata(dir.join("meta.json")).unwrap().len() * JSON_PARSE_BYTES_PER_INPUT;
         assert!(
             loaded.charge < parse,
             "{} bytes stay charged for a generation whose metadata parse admits {parse}",
             loaded.charge
+        );
+
+        // The last release before stats.json is read is the surplus of the parse, and the
+        // one before it is the raw input. Verification runs between them.
+        let ledger_events = ledger.0.borrow()[..stats_at.get()].to_vec();
+        let releases: Vec<usize> = (0..ledger_events.len())
+            .filter(|&i| matches!(ledger_events[i], Held::Released(_)))
+            .collect();
+        let [.., input, surplus] = releases[..] else {
+            panic!("too few releases: {ledger_events:?}");
+        };
+        let Held::Released(kept) = ledger_events[surplus] else {
+            unreachable!()
+        };
+        let during = &ledger_events[input + 1..surplus];
+        assert!(during.len() > members, "verification ran without the parse");
+        assert!(
+            during
+                .iter()
+                .all(|held| matches!(held, Held::Checked(bytes) if *bytes >= parse)),
+            "{during:?} falls below {parse}"
+        );
+        let directory = loaded.value.meta.directory.as_ref().unwrap();
+        let owned = directory
+            .retained_bytes(&crate::budgeted::Unlimited)
+            .unwrap();
+        assert!(kept > owned && kept < parse);
+        // Nothing the generation still owns is charged after the release.
+        assert!(
+            ledger_events[surplus + 1..]
+                .iter()
+                .all(|held| *held == Held::Checked(kept))
         );
         drop(loaded.value);
         budget.release(loaded.charge);
