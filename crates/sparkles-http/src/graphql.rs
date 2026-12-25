@@ -1,6 +1,8 @@
 //! The GraphQL endpoint (C03): `GET` and `POST /{ds}/graphql` run a document against the
 //! installed schema, `/{ds}/graphql/schema` returns the API schema, and
 //! `/$/graphql/{ds}[/versions|/draft]` manages the configuration in `graphql.json`.
+//! A request names a stored GraphQL query with `extensions.sparkles.storedQuery` in place
+//! of a document, and `/{ds}/queries/{name}` runs one through [`run_stored`].
 //! Every fetch group runs with the query options `/{ds}/sparql` would build for the
 //! caller, so graph views, protections of triples, budgets and the result cache apply.
 //! A mutation is a write with the checks and options of `/{ds}/update`.
@@ -19,6 +21,7 @@ use axum::routing::get;
 use parking_lot::Mutex;
 use serde_json::{Map, Value as J, json};
 use sparkles::history::{At, Resolved};
+use sparkles::stored::Stored;
 use sparkles_graphql::{Change, Code, Compiled, Config, GqlError, Request};
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
 use sparkles_runtime::http::internal_error;
@@ -125,6 +128,28 @@ fn bad_request(msg: impl Into<String>) -> GqlError {
     GqlError::new(Code::BadRequest, msg)
 }
 
+/// What a request asks for: a document, or a stored query by name.
+struct Asked {
+    /// the document, empty when `stored` names one
+    request: Request,
+    stored: Option<String>,
+}
+
+/// The stored query that a request's `extensions` name (`sparkles.storedQuery`). Other
+/// extensions are ignored, as the GraphQL over HTTP draft requires.
+fn stored_query(extensions: Option<&J>) -> Result<Option<String>, (StatusCode, GqlError)> {
+    let bad = |m: &str| (StatusCode::BAD_REQUEST, bad_request(m));
+    match extensions {
+        None | Some(J::Null) => Ok(None),
+        Some(J::Object(o)) => match o.get("sparkles").and_then(|s| s.get("storedQuery")) {
+            None | Some(J::Null) => Ok(None),
+            Some(J::String(name)) => Ok(Some(name.clone())),
+            Some(_) => Err(bad("extensions.sparkles.storedQuery must be a string")),
+        },
+        Some(_) => Err(bad("extensions must be a JSON object")),
+    }
+}
+
 /// The GraphQL request of an HTTP request (GraphQL over HTTP): the query string of a
 /// `GET`, or a JSON body (`application/json`) or a document body (`application/graphql`)
 /// of a `POST`.
@@ -133,7 +158,7 @@ fn request(
     params: &Params,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<Request, (StatusCode, GqlError)> {
+) -> Result<Asked, (StatusCode, GqlError)> {
     let bad = |m: String| (StatusCode::BAD_REQUEST, bad_request(m));
     let json_param = |k: &str| -> Result<Option<J>, (StatusCode, GqlError)> {
         match params.get(k) {
@@ -150,16 +175,41 @@ fn request(
             Some(_) => Err(bad("variables must be a JSON object".into())),
         }
     };
-    if *method == Method::GET || *method == Method::HEAD || body.is_empty() && params.has("query") {
-        let query = params
-            .get("query")
-            .ok_or_else(|| bad("missing 'query' parameter".into()))?
-            .to_string();
-        return Ok(Request {
-            query,
-            operation_name: params.get("operationName").map(str::to_string),
-            variables: variables(json_param("variables")?)?,
-        });
+    // a request holds a document or names a stored query
+    let asked = |query: Option<String>,
+                 stored: Option<String>,
+                 operation_name: Option<String>,
+                 variables: Map<String, J>,
+                 missing: &str| {
+        let query = match (&stored, query) {
+            (None, None) => return Err(bad(missing.into())),
+            (Some(_), Some(_)) => {
+                return Err(bad(
+                    "give a document or extensions.sparkles.storedQuery, not both".into(),
+                ));
+            }
+            (_, query) => query.unwrap_or_default(),
+        };
+        Ok(Asked {
+            request: Request {
+                query,
+                operation_name,
+                variables,
+            },
+            stored,
+        })
+    };
+    if *method == Method::GET
+        || *method == Method::HEAD
+        || body.is_empty() && (params.has("query") || params.has("extensions"))
+    {
+        return asked(
+            params.get("query").map(str::to_string),
+            stored_query(json_param("extensions")?.as_ref())?,
+            params.get("operationName").map(str::to_string),
+            variables(json_param("variables")?)?,
+            "missing 'query' parameter",
+        );
     }
     match content_type(headers).as_str() {
         "application/json" => {
@@ -169,25 +219,31 @@ fn request(
                 return Err(bad("the body must be a JSON object".into()));
             };
             let query = match o.remove("query") {
-                Some(J::String(q)) => q,
-                _ => return Err(bad("the body has no 'query' string".into())),
+                None | Some(J::Null) => None,
+                Some(J::String(q)) => Some(q),
+                Some(_) => return Err(bad("the body has no 'query' string".into())),
             };
+            let stored = stored_query(o.get("extensions"))?;
             let operation_name = match o.remove("operationName") {
                 None | Some(J::Null) => None,
                 Some(J::String(s)) => Some(s),
                 Some(_) => return Err(bad("operationName must be a string".into())),
             };
-            Ok(Request {
+            asked(
                 query,
+                stored,
                 operation_name,
-                variables: variables(o.remove("variables"))?,
-            })
+                variables(o.remove("variables"))?,
+                "the body has no 'query' string",
+            )
         }
-        "application/graphql" => Ok(Request {
-            query: String::from_utf8_lossy(body).into_owned(),
-            operation_name: params.get("operationName").map(str::to_string),
-            variables: variables(json_param("variables")?)?,
-        }),
+        "application/graphql" => asked(
+            Some(String::from_utf8_lossy(body).into_owned()),
+            stored_query(json_param("extensions")?.as_ref())?,
+            params.get("operationName").map(str::to_string),
+            variables(json_param("variables")?)?,
+            "the body is empty",
+        ),
         ct => Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             bad_request(format!(
@@ -225,12 +281,44 @@ pub(super) async fn run(
         ));
     };
     let params = Params::from_query(&uri);
-    let req = match request(&method, &params, &headers, &body) {
+    let Asked { request, stored } = match request(&method, &params, &headers, &body) {
         Ok(r) => r,
         Err((status, e)) => return Ok(gql_error(status, ct, e)),
     };
-    sparkles_runtime::obs::log_query_text(&req.query);
-    if method == Method::POST && schema.is_mutation(&req) {
+    let (req, stored) = match stored {
+        None => (request, None),
+        Some(name) => {
+            // as `/{ds}/queries/{name}` resolves it: a hidden name answers as an unused one
+            let Some(s) = ds
+                .dataset
+                .queries()
+                .get_visible(&name, None, p.viewer(&ds.name, None))
+                .filter(|s| s.definition.is_graphql())
+            else {
+                return Ok(gql_error(
+                    StatusCode::NOT_FOUND,
+                    ct,
+                    bad_request(format!("no stored GraphQL query '{name}' in /{}", ds.name)),
+                ));
+            };
+            if request.operation_name.is_some()
+                && request.operation_name != s.definition.operation_name
+            {
+                return Ok(gql_error(
+                    StatusCode::BAD_REQUEST,
+                    ct,
+                    bad_request("operationName: the stored query names its operation"),
+                ));
+            }
+            match schema.stored_request(&name, &s.definition, request.variables) {
+                Ok(req) => (req, Some(s)),
+                Err(e) => return Ok(refused(ct, e)),
+            }
+        }
+    };
+    // a stored query is never a mutation
+    if stored.is_none() && method == Method::POST && schema.is_mutation(&req) {
+        sparkles_runtime::obs::log_query_text(&req.query);
         return mutation(Mutation {
             st: st.0,
             ds,
@@ -246,6 +334,72 @@ pub(super) async fn run(
         })
         .await;
     }
+    execute(st, ds, p, method, uri, headers, params, req, stored).await
+}
+
+/// The response of a request that fails before it runs, with the status of its code.
+fn refused(ct: &'static str, e: GqlError) -> Response {
+    let status = sparkles_graphql::Outcome::of(e.code).status(ct == GRAPHQL_RESPONSE);
+    gql_error(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        ct,
+        e,
+    )
+}
+
+/// Run the stored GraphQL query `stored` for `/{ds}/queries/{name}`, which the caller
+/// may see. `text` holds the values of the query string and a form, which take the types
+/// of the variables, and `json` those of a JSON body.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_stored(
+    st: St,
+    ds: Arc<Dataset>,
+    p: Principal,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    params: Params,
+    name: &str,
+    stored: Stored,
+    text: std::collections::BTreeMap<String, J>,
+    json: Map<String, J>,
+) -> ApiResult {
+    let ct = media_type(&headers);
+    let Some(schema) = compiled(&ds)? else {
+        return Ok(refused(
+            ct,
+            GqlError::new(Code::StoredQueryInvalid, not_installed(&ds.name).message)
+                .with("storedQuery", name),
+        ));
+    };
+    let req = schema
+        .stored_variables(name, &stored.definition, text)
+        .and_then(|mut variables| {
+            variables.extend(json);
+            schema.stored_request(name, &stored.definition, variables)
+        });
+    match req {
+        Ok(req) => execute(st, ds, p, method, uri, headers, params, req, Some(stored)).await,
+        Err(e) => Ok(refused(ct, e)),
+    }
+}
+
+/// Run a request with the caller's budgets, view and `at`. `stored` is the definition it
+/// comes from, whose version the response names.
+#[allow(clippy::too_many_arguments)]
+async fn execute(
+    st: St,
+    ds: Arc<Dataset>,
+    p: Principal,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    params: Params,
+    req: Request,
+    stored: Option<Stored>,
+) -> ApiResult {
+    let ct = media_type(&headers);
+    sparkles_runtime::obs::log_query_text(&req.query);
     let mut qopts =
         super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Graphql);
     let asked = match budgets::Overrides::parse(&params) {
@@ -274,6 +428,10 @@ pub(super) async fn run(
     let opts = sparkles_graphql::Options {
         limits: st.graphql_limits,
         admin: p.can(&ds.name, Level::Admin),
+        // a private query is its owner's own document, which nobody reviewed
+        stored: stored
+            .as_ref()
+            .is_some_and(|s| s.definition.visibility.is_dataset()),
         explain: params.get("explain").is_some_and(super::truthy),
         get: method == Method::GET || method == Method::HEAD,
         at,
@@ -328,6 +486,16 @@ pub(super) async fn run(
     let mut resp = (status, [(header::CONTENT_TYPE, ct)], bytes).into_response();
     if let Some(commit) = r.commit {
         resp = with_commit(resp, &ds, commit);
+    }
+    if let Some(s) = &stored {
+        resp.headers_mut().insert(
+            super::queries::SPARKLES_QUERY_VERSION,
+            HeaderValue::from(s.version.version),
+        );
+        if let Ok(h) = HeaderValue::from_str(&s.version.digest) {
+            resp.headers_mut()
+                .insert(super::queries::SPARKLES_QUERY_DIGEST, h);
+        }
     }
     let resolved = resolved.lock().take();
     resp = history::history_headers(resp, resolved.as_ref(), &uri);
@@ -536,6 +704,7 @@ async fn run_mutation(m: Mutation) -> ApiResult {
     let opts = sparkles_graphql::Options {
         limits: st.graphql_limits,
         admin: p.can(&ds.name, Level::Admin),
+        stored: false,
         explain: params.get("explain").is_some_and(super::truthy),
         get: false,
         at: None,
@@ -730,12 +899,21 @@ fn precondition(headers: &HeaderMap, exists: bool) -> ApiResult<Option<u64>> {
         })
 }
 
+/// `?force=true`: change the schema although stored GraphQL queries do not fit it.
+fn force(uri: &Uri) -> bool {
+    Params::from_query(uri)
+        .get("force")
+        .is_some_and(super::truthy)
+}
+
 /// `PUT /$/graphql/{ds}`: the configuration as JSON (with an optional `message`), or the
-/// SDL alone as `application/graphql`, which keeps the other fields.
+/// SDL alone as `application/graphql`, which keeps the other fields. A schema that breaks
+/// stored GraphQL queries answers `409` and names them, unless `force=true`.
 pub(super) async fn put_config(
     st: St,
     Path(ds_name): Path<String>,
     Extension(p): Extension<Principal>,
+    uri: Uri,
     headers: HeaderMap,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
@@ -743,6 +921,7 @@ pub(super) async fn put_config(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
+    let force = force(&uri);
     let mut message = None;
     let config: Config = match content_type(&headers).as_str() {
         "application/graphql" | "text/plain" => {
@@ -813,7 +992,7 @@ pub(super) async fn put_config(
             dataset_commit: Some(ds.store.snapshot().commit),
             if_version,
         };
-        match ds.dataset.graphql().put(config, change) {
+        match ds.dataset.graphql().put_with(config, change, force) {
             Ok((saved, warnings)) => {
                 let status = if saved.created {
                     StatusCode::CREATED
@@ -860,10 +1039,12 @@ fn sdl_errors(e: &sparkles::Error) -> Option<&[sparkles_graphql::mapping::SdlErr
     }
 }
 
-/// `DELETE /$/graphql/{ds}`
+/// `DELETE /$/graphql/{ds}`: `409` while stored GraphQL queries fit the schema, unless
+/// `force=true`.
 pub(super) async fn delete_config(
     st: St,
     Path(ds_name): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
@@ -872,8 +1053,9 @@ pub(super) async fn delete_config(
     let ds = dataset(&st, &ds_name)?;
     let exists = ds.dataset.graphql().get(None).is_some();
     let if_version = precondition(&headers, exists)?.filter(|v| *v > 0);
+    let force = force(&uri);
     blocking(move || {
-        if ds.dataset.graphql().reset(if_version)? {
+        if ds.dataset.graphql().reset_with(if_version, force)? {
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {
             Err(err(

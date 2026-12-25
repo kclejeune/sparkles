@@ -14,7 +14,9 @@ use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as J, json};
-use sparkles::stored::{Change, DefKind, Definition, RESERVED, RESERVED_UPDATE, Stored};
+use sparkles::stored::{
+    Change, DefKind, Definition, RESERVED, RESERVED_GRAPHQL, RESERVED_UPDATE, Stored,
+};
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
 use sparkles_runtime::ratelimit::StoredRun;
 use sparkles_runtime::state::{AppState, Dataset};
@@ -61,13 +63,16 @@ fn version_json(v: &sparkles::stored::Version) -> J {
     j
 }
 
-/// A stored version as JSON: the definition's fields, its name, kind and version.
+/// A stored version as JSON: the definition's fields, its name, kind and version. The
+/// kind is the SPARQL form, which a GraphQL definition does not have.
 pub fn stored_json(ds: &Dataset, name: &str, s: &Stored) -> J {
     let mut j = serde_json::to_value(&s.definition).unwrap_or_default();
     if let Some(o) = j.as_object_mut() {
         o.insert("name".into(), name.into());
         o.insert("dataset".into(), ds.name.clone().into());
-        if let Ok(kind) = s.definition.check() {
+        if s.definition.is_graphql() {
+            o.remove("kind");
+        } else if let Ok(kind) = s.definition.check() {
             o.insert("kind".into(), json!(kind));
         }
         o.insert("mcp".into(), s.definition.mcp.into());
@@ -76,14 +81,15 @@ pub fn stored_json(ds: &Dataset, name: &str, s: &Stored) -> J {
     j
 }
 
-/// `GET /$/queries/{ds}`: list stored queries visible to the caller.
+/// `GET /$/queries/{ds}`: list stored queries visible to the caller. GraphQL definitions
+/// are listed apart, so that a client of `queries` finds SPARQL there only.
 pub(super) async fn list(
     st: St,
     Path(ds_name): Path<String>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
-    let queries: Vec<J> = ds
+    let (graphql, queries): (Vec<J>, Vec<J>) = ds
         .dataset
         .queries()
         .list_visible(p.viewer(&ds.name, None))
@@ -96,8 +102,11 @@ pub(super) async fn list(
             }
             j
         })
-        .collect();
+        .partition(|j| j["language"] == "graphql");
     let mut out = json!({ "dataset": ds.name, "queries": queries });
+    if !graphql.is_empty() {
+        out["graphql"] = graphql.into();
+    }
     if let Some(e) = ds.dataset.queries().error() {
         out["warning"] = e.into();
     }
@@ -350,9 +359,10 @@ pub(super) async fn delete_query(
 }
 
 /// Whether `name` is a request parameter of a run rather than a parameter value:
-/// [`RESERVED`] for a query, and [`RESERVED_UPDATE`] as well for an update.
-fn reserved(name: &str, is_update: bool) -> bool {
-    RESERVED.contains(&name) || (is_update && RESERVED_UPDATE.contains(&name))
+/// [`RESERVED`] for a query, and `also` for the other definitions ([`RESERVED_UPDATE`] or
+/// [`RESERVED_GRAPHQL`]).
+fn reserved(name: &str, also: &[&str]) -> bool {
+    RESERVED.contains(&name) || also.contains(&name)
 }
 
 /// The parameter values of a run: the query string, a form body or a JSON object body,
@@ -360,15 +370,11 @@ fn reserved(name: &str, is_update: bool) -> bool {
 /// or form names are collected into JSON arrays (for list parameters). A name given in
 /// both the query string and the JSON body is an error, and so is a request parameter in
 /// the JSON body, which would otherwise be dropped without effect.
-fn values(
-    params: &Params,
-    json_body: Option<J>,
-    is_update: bool,
-) -> ApiResult<BTreeMap<String, J>> {
+fn values(params: &Params, json_body: Option<J>, also: &[&str]) -> ApiResult<BTreeMap<String, J>> {
     let mut out: BTreeMap<String, J> = BTreeMap::new();
     for (k, v) in &params.0 {
         let k = k.strip_prefix('$').unwrap_or(k.as_str());
-        if reserved(k, is_update) {
+        if reserved(k, also) {
             continue;
         }
         match out.entry(k.to_string()) {
@@ -393,7 +399,7 @@ fn values(
         };
         for (k, v) in o {
             let k = k.strip_prefix('$').unwrap_or(&k).to_string();
-            if reserved(&k, is_update) {
+            if reserved(&k, also) {
                 return Err(err(
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -559,6 +565,41 @@ pub(super) async fn run(
         ));
     }
 
+    if stored.definition.is_graphql() {
+        // as `/{ds}/graphql` needs
+        if !p.can_at(&ds.name, Endpoint::Graphql, Level::Read) {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "read access to the graphql endpoint of /{} required",
+                    ds.name
+                ),
+            ));
+        }
+        #[cfg(feature = "graphql")]
+        {
+            // both sources are checked together, then only the text is converted
+            let mut text = values(&params, json_body.clone(), RESERVED_GRAPHQL)?;
+            let json: serde_json::Map<String, J> = match json_body {
+                Some(J::Object(o)) => o
+                    .into_iter()
+                    .map(|(k, v)| (k.strip_prefix('$').unwrap_or(&k).to_string(), v))
+                    .collect(),
+                _ => Default::default(),
+            };
+            text.retain(|k, _| !json.contains_key(k));
+            return super::graphql::run_stored(
+                st, ds, p, method, uri, headers, params, &name, stored, text, json,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "graphql"))]
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            "this build has no GraphQL adapter",
+        ));
+    }
+
     // the route admits any reader of the dataset: a query needs the query endpoint
     if !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
         return Err(err(
@@ -566,7 +607,7 @@ pub(super) async fn run(
             format!("read access to the query endpoint of /{} required", ds.name),
         ));
     }
-    let given = values(&params, json_body, false)?;
+    let given = values(&params, json_body, &[])?;
     if stored.definition.metric.is_some() {
         return metric::run(
             st.0.clone(),
@@ -694,7 +735,7 @@ async fn run_update(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     super::history::reject_at(&params)?;
-    let given = values(&params, json_body, true)?;
+    let given = values(&params, json_body, RESERVED_UPDATE)?;
     let bindings = ds.dataset.queries().bind_stored(stored, &given)?;
     let controls = update_controls(&params)?;
     stored.check_pins(controls.if_version, controls.if_digest.as_deref())?;

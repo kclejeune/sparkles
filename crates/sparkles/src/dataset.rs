@@ -274,6 +274,10 @@ pub struct DatasetState {
     /// the classes and predicates of the views that Cypher queries read last
     #[cfg(feature = "cypher")]
     pub(crate) cypher_facts: sparkles_cypher::FactsCache,
+    /// held while a stored GraphQL query is checked and saved, and while the schema
+    /// changes, so that neither is checked against a state the other replaces
+    #[cfg(feature = "graphql")]
+    pub(crate) graphql_definitions: Mutex<()>,
     /// the record of the last materialization (`reasoning.json`)
     reasoning: RwLock<Arc<RecordedReasoning>>,
     // The RDF writer must never wait for record persistence or the import
@@ -979,6 +983,8 @@ impl Dataset {
             cypher,
             #[cfg(feature = "cypher")]
             cypher_facts: Default::default(),
+            #[cfg(feature = "graphql")]
+            graphql_definitions: Mutex::new(()),
             #[cfg(feature = "reasoning")]
             published_reasoning: Mutex::new(Arc::downgrade(&reasoning)),
             reasoning: RwLock::new(reasoning),

@@ -105,6 +105,15 @@ async fn stored_updates_need_write_through_the_update_endpoint() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let r = post(&s.app, "/wiki/queries/all", "upd", form, "").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = call(
+        &s.app,
+        "GET",
+        "/wiki/queries/all",
+        &[("authorization", &b("upd"))],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
 #[tokio::test]

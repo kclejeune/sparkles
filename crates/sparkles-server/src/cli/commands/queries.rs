@@ -7,7 +7,7 @@ use sparkles::sparql::QueryKind;
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::store::StoreOptions;
 use sparkles::stored::metric::BY;
-use sparkles::stored::{Catalog, Change, Definition, ParamType, Parameter};
+use sparkles::stored::{Catalog, Change, Definition, Language, ParamType, Parameter};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,7 +57,7 @@ pub enum QueriesCmd {
     /// Store a query (a new version when it changes)
     Put {
         name: String,
-        /// File with the SPARQL query
+        /// File with the SPARQL query, or with --graphql the GraphQL document
         #[arg(
             long,
             visible_alias = "file",
@@ -81,6 +81,12 @@ pub enum QueriesCmd {
         /// Do not offer the query as an MCP tool
         #[arg(long, conflicts_with = "json")]
         no_mcp: bool,
+        /// The file is a GraphQL document, checked against the installed GraphQL schema
+        #[arg(long, conflicts_with_all = ["json", "param", "results"])]
+        graphql: bool,
+        /// GraphQL: the operation to run, when the document has several
+        #[arg(long, requires = "graphql")]
+        operation: Option<String>,
         /// A message recorded with the version
         #[arg(long)]
         message: Option<String>,
@@ -282,6 +288,8 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
             description,
             results,
             no_mcp,
+            graphql,
+            operation,
             message,
         } => {
             let mut explicit_visibility = false;
@@ -323,6 +331,12 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                         results,
                         mcp: !no_mcp,
                         questions: Vec::new(),
+                        language: if graphql {
+                            Language::Graphql
+                        } else {
+                            Language::Sparql
+                        },
+                        operation_name: operation,
                         kind: Default::default(),
                         owner: None,
                         visibility: Default::default(),
@@ -468,6 +482,9 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
                 out.flush()?;
                 return Ok(());
             }
+            if s.definition.is_graphql() {
+                return run_graphql(&ds, &name, &s, given, qopts, &mut out);
+            }
             let r = ds
                 .queries()
                 .run_version(&name, Some(s.version.version), &given, &qopts)?;
@@ -502,6 +519,54 @@ pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// Run a stored GraphQL query and print its JSON response. A response with errors is an
+/// error of the command after it is printed.
+#[cfg(feature = "graphql")]
+fn run_graphql(
+    ds: &sparkles::Dataset,
+    name: &str,
+    s: &sparkles::stored::Stored,
+    given: BTreeMap<String, Value>,
+    query: sparkles::sparql::QueryOptions,
+    out: &mut impl Write,
+) -> Result<()> {
+    let schema = ds
+        .graphql()
+        .compiled()?
+        .context("no GraphQL schema is installed")?;
+    let variables = schema
+        .stored_variables(name, &s.definition, given)
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    let r = ds.graphql().run_stored(
+        name,
+        Some(s.version.version),
+        variables,
+        &sparkles::handles::graphql::Options {
+            query,
+            ..Default::default()
+        },
+    )?;
+    serde_json::to_writer_pretty(&mut *out, &r.body)?;
+    writeln!(out)?;
+    out.flush()?;
+    if let Some(e) = r.body["errors"][0]["message"].as_str() {
+        bail!("the GraphQL response has errors: {e}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "graphql"))]
+fn run_graphql(
+    _ds: &sparkles::Dataset,
+    name: &str,
+    _s: &sparkles::stored::Stored,
+    _given: BTreeMap<String, Value>,
+    _query: sparkles::sparql::QueryOptions,
+    _out: &mut impl Write,
+) -> Result<()> {
+    bail!("'{name}' is a stored GraphQL query, and this build has no GraphQL adapter")
 }
 
 /// The catalog of `loc`, read without the database's lock, so that `list`, `get` and
@@ -642,13 +707,15 @@ impl RemoteTarget<'_> {
                     result["query"].as_str().context("missing query")?
                 )?,
                 ("list", Some("text")) => {
-                    for item in result["queries"].as_array().context("missing query list")? {
+                    let sparql = result["queries"].as_array().context("missing query list")?;
+                    let graphql = result["graphql"].as_array();
+                    for item in sparql.iter().chain(graphql.into_iter().flatten()) {
                         writeln!(
                             out,
                             "{}  v{}  {}  {}",
                             item["name"].as_str().unwrap_or_default(),
                             item["version"]["version"],
-                            item["kind"].as_str().unwrap_or_default(),
+                            item["kind"].as_str().unwrap_or("GRAPHQL"),
                             item["description"].as_str().unwrap_or_default()
                         )?;
                     }

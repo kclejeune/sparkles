@@ -736,7 +736,7 @@ pub(super) fn queries(p: &mut Paths) {
             .json_h("200", "The definition.", "StoredQuery", headers! { "ETag" => "`\"v<N>\"`" });
 
         PUT "/$/queries/{ds}/{name}" => "putStoredQuery", "Store a query"
-            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.")
+            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`. With `language: \"graphql\"` the text is a GraphQL document, which is validated against the installed GraphQL schema, and without a schema the answer is `409`.")
             .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
             .q_str("owner", owner_desc)
             .json_req("StoredQueryInput")
@@ -819,7 +819,7 @@ pub(super) fn queries(p: &mut Paths) {
         ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`. A stored GraphQL query takes its operation's variables as parameters, needs read through the graphql endpoint, takes the parameters of `/{ds}/graphql` and answers with a GraphQL response. One that no longer fits the installed schema answers `409`.")
             .see("stored-queries")
             .params(&["format", "queryReasoningCompat", "reasoningProfile", "maxDerived", "nocache", "at", "send", "execution"])
             .q_int("version", "Run an older version.")
@@ -990,7 +990,7 @@ fn graphql_response() -> J {
 pub(super) fn graphql(p: &mut Paths) {
     let config = || {
         json_media(any_obj().open_obj().desc(
-            "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+            "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `persistedOnly`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
         ))
     };
     for (m, id, summary) in [
@@ -998,7 +998,7 @@ pub(super) fn graphql(p: &mut Paths) {
         (POST, "graphqlPost", "Run a GraphQL query or mutation"),
     ] {
         let mut o = op(m.clone(), "/{ds}/graphql", id, "GraphQL", summary)
-            .doc("Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.")
+            .doc("Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second. `extensions` with `{\"sparkles\": {\"storedQuery\": \"NAME\"}}` runs the stored GraphQL query NAME in place of a document. When the schema sets `persistedOnly`, a caller without `admin` runs dataset-visible stored queries only, and another document fails with `PERSISTED_QUERY_REQUIRED`.")
             .see("graphql")
             .params(&["timeout", "reasoning", "nocache", "at"])
             .q_bool("explain", "Add each fetch group's SPARQL, rows and time to `extensions.sparkles.plan`.");
@@ -1006,14 +1006,18 @@ pub(super) fn graphql(p: &mut Paths) {
             o = o
                 .q_str("query", "The GraphQL document.")
                 .q_str("operationName", "The operation to run.")
-                .q_str("variables", "The variables as a JSON object.");
+                .q_str("variables", "The variables as a JSON object.")
+                .q_str(
+                    "extensions",
+                    "The extensions as a JSON object, such as a stored query's name.",
+                );
         } else {
             o = o.body(
                 true,
-                "A GraphQL request: `query`, `operationName` and `variables` as JSON, or the document alone as `application/graphql`.",
+                "A GraphQL request: `query`, `operationName`, `variables` and `extensions` as JSON, or the document alone as `application/graphql`.",
                 media_content([
                     ("application/json", obj_schema! {
-                        *"query": string(),
+                        "query": nullable("string") => "The document. A request that names a stored query leaves it out.",
                         "operationName": nullable("string"),
                         "variables": nullable("object"),
                         "extensions": nullable("object"),
@@ -1023,13 +1027,14 @@ pub(super) fn graphql(p: &mut Paths) {
             )
             .doc("Runs a GraphQL document as `GET` does, from the body. When the configuration has `mutations`, a mutation runs as one write transaction. It needs `write` through the `update` endpoint and takes the write parameters of `/{ds}/update`, and `extensions.sparkles.receipt` has the commit receipt. A mutation that is refused answers with the status of an update and a GraphQL error. `dryRun=true` answers with the preview document of a dry run.")
             .params(&["ifMatch", "commitMessage", "dryRun", "validate"])
-            .resp("409", "A mutation that conflicts with the state of the dataset.", Some(graphql_response()))
+            .resp("409", "The stored query does not fit the installed schema, or a mutation conflicts with the state of the dataset.", Some(graphql_response()))
             .resp("412", "`If-Match` names another head than the one the mutation would change.", Some(graphql_response()));
         }
         let o = o
             .resp_h("200", "The response, with or without execution errors.", Some(graphql_response()), commit_headers())
             .resp("400", "A malformed request, or a document that does not parse.", Some(graphql_response()))
-            .resp("404", "No such dataset, or no schema installed.", Some(graphql_response()))
+            .resp("404", "No such dataset, no schema installed, or no such stored query.", Some(graphql_response()))
+            .resp("409", "The stored query does not fit the installed schema.", Some(graphql_response()))
             .resp("422", "A document that does not validate, or over a limit (`application/graphql-response+json`).", Some(graphql_response()))
             .errors(&[405, 408, 503, 507]);
         p.add(if m == POST { o.errors(&[415]) } else { o });
@@ -1049,8 +1054,9 @@ pub(super) fn graphql(p: &mut Paths) {
 
         PUT "/$/graphql/{ds}" => "putGraphqlConfig", "Install a GraphQL schema"
             .param("branch")
-            .doc("Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed.")
+            .doc("Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed. A schema that breaks stored GraphQL queries answers `409` and names them.")
             .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
+            .q_bool("force", "Install the schema although stored GraphQL queries do not fit it. Their runs answer `409` until they fit again.")
             .body(true, "", media_content([
                 ("application/json", any_obj().open_obj().extra("required", J::Array(vec!["sdl".into()]))),
                 ("application/graphql", text()),
@@ -1061,9 +1067,11 @@ pub(super) fn graphql(p: &mut Paths) {
 
         DELETE "/$/graphql/{ds}" => "deleteGraphqlConfig", "Remove the GraphQL configuration"
             .param("branch")
+            .doc("While stored GraphQL queries fit the schema the answer is `409`, which names them.")
             .param("ifMatch")
+            .q_bool("force", "Remove the schema although stored GraphQL queries need it.")
             .no_content("Removed with its versions.")
-            .errors(&[404, 412]);
+            .errors(&[404, 409, 412]);
 
         GET "/$/graphql/{ds}/versions" => "listGraphqlVersions", "List the versions of the GraphQL configuration"
             .param("branch")

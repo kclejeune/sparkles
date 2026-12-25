@@ -256,7 +256,9 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "dataset": string(),
         "query": string(),
         "description": string(),
-        "kind": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"]) => "The SPARQL form of the definition.",
+        "language": string_enum(&["sparql", "graphql"]) => "The language of the text, `sparql` by default. A GraphQL definition's parameters are the variables of its operation.",
+        "operationName": string() => "GraphQL: the operation to run, when the document has several.",
+        "kind": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"]) => "The SPARQL form of the definition. A GraphQL definition has none.",
         "visibility": string_enum(&["dataset", "private"]) => "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.",
         "owner": string() => "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it.",
         "parameters": any_object("The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default)."),
@@ -280,9 +282,12 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
     }};
     let mut brief = members;
     brief.as_object_mut().expect("an object").remove("query");
+    let mut graphql = brief.clone();
+    graphql.as_object_mut().expect("an object").remove("kind");
     put_obj! { put, "StoredQueryList", "A dataset's stored queries, without their text.", "stored-queries" => {
         *"dataset": string(),
-        *"queries": array(obj(&["name", "kind", "version"], brief)),
+        *"queries": array(obj(&["name", "kind", "version"], brief.clone())) => "The SPARQL definitions.",
+        "graphql": array(obj(&["name", "language", "version"], graphql)) => "The GraphQL definitions, when there are any.",
     }};
 
     let mapping_version = obj_schema! {

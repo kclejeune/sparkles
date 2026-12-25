@@ -227,6 +227,11 @@
         ><input type="checkbox" bind:checked={ctrl.form.introspection} /> Allow introspection to every
         reader</label
       >
+      <label
+        class="form-row"
+        title="Callers without admin access run only the stored GraphQL queries that every reader of the dataset sees"
+        ><input type="checkbox" bind:checked={ctrl.form.persistedOnly} /> Stored queries only</label
+      >
       <label class="form-row"
         ><input type="checkbox" bind:checked={ctrl.form.mutations} /> Generate mutations</label
       >

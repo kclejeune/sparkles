@@ -11,6 +11,8 @@ pub enum Code {
     BadUserInput,
     TooComplex,
     PersistedQueryRequired,
+    /// A stored query that no longer fits the installed schema.
+    StoredQueryInvalid,
     CursorInvalid,
     CursorExpired,
     BudgetExceeded,
@@ -48,6 +50,7 @@ impl Code {
             Code::BadUserInput => "BAD_USER_INPUT",
             Code::TooComplex => "QUERY_TOO_COMPLEX",
             Code::PersistedQueryRequired => "PERSISTED_QUERY_REQUIRED",
+            Code::StoredQueryInvalid => "STORED_QUERY_INVALID",
             Code::CursorInvalid => "CURSOR_INVALID",
             Code::CursorExpired => "CURSOR_EXPIRED",
             Code::BudgetExceeded => "BUDGET_EXCEEDED",
@@ -158,6 +161,8 @@ pub enum Outcome {
     ParseFailed,
     /// The document does not validate, or a limit of §7.1, or a bad variable.
     Invalid,
+    /// A stored query that no longer fits the installed schema.
+    Conflict,
     /// A mutation sent with `GET`.
     MethodNotAllowed,
     Budget,
@@ -174,6 +179,7 @@ impl Outcome {
             Code::ParseFailed => Outcome::ParseFailed,
             Code::BadRequest => Outcome::BadRequest,
             Code::MethodNotAllowed => Outcome::MethodNotAllowed,
+            Code::StoredQueryInvalid => Outcome::Conflict,
             Code::BudgetExceeded => Outcome::Budget,
             Code::Timeout => Outcome::Timeout,
             Code::Cancelled => Outcome::Cancelled,
@@ -192,6 +198,7 @@ impl Outcome {
             Outcome::Invalid if graphql_response => 422,
             Outcome::ParseFailed | Outcome::Invalid => 200,
             Outcome::MethodNotAllowed => 405,
+            Outcome::Conflict => 409,
             Outcome::Budget => 507,
             Outcome::Timeout => 408,
             Outcome::Cancelled => 503,

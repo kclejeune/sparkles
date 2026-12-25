@@ -16,9 +16,10 @@ use std::sync::Arc;
 /// The file of a database directory that holds the GraphQL configuration.
 pub const FILE: &str = "graphql.json";
 
-/// Newest version of the file's JSON shape. Format 2 adds `mutations`. A file none of
-/// whose versions enables them is still written as format 1, which older releases read.
-pub const FORMAT: u32 = 2;
+/// Newest version of the file's JSON shape. Format 2 adds `mutations`, and format 3
+/// `persistedOnly`. A file is written as the oldest format that holds its versions, so
+/// older releases read one that uses neither.
+pub const FORMAT: u32 = 3;
 
 /// Versions kept.
 pub const MAX_VERSIONS: usize = 20;
@@ -87,6 +88,9 @@ pub struct Config {
     pub reasoning: Option<bool>,
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub introspection: bool,
+    /// refuse documents that are not stored queries from callers without `admin` (§11)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persisted_only: bool,
     #[serde(default, skip_serializing_if = "Limits::is_empty")]
     pub limits: Limits,
     /// generate `createT`, `updateT` and `deleteT` for each object type (`None`: the
@@ -102,8 +106,20 @@ impl Config {
             data_graph: DataGraphSel::default(),
             reasoning: None,
             introspection: true,
+            persisted_only: false,
             limits: Limits::default(),
             mutations: None,
+        }
+    }
+
+    /// The oldest format of the file that holds this configuration.
+    fn format(&self) -> u32 {
+        if self.persisted_only {
+            3
+        } else if self.mutations.is_some() {
+            2
+        } else {
+            1
         }
     }
 
@@ -269,12 +285,15 @@ impl Catalog {
                     sparkles_core::formats::check_settings(FILE, &v)?;
                     let doc: FileDoc = serde_json::from_value(v)
                         .map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?;
-                    // a release that reads only format 1 would refuse or drop them
-                    if doc.format < 2
-                        && let Some(v) = doc.versions.iter().find(|v| v.config.mutations.is_some())
-                    {
+                    // a release that reads only an older format would refuse or drop them
+                    if let Some(v) = doc.versions.iter().find(|v| v.config.format() > doc.format) {
+                        let what = if v.config.persisted_only && doc.format < 3 {
+                            "persistedOnly"
+                        } else {
+                            "mutations"
+                        };
                         return Err(Error::Invalid(format!(
-                            "{FILE}: version {} has mutations, which format {} does not hold",
+                            "{FILE}: version {} has {what}, which format {} does not hold",
                             v.version.version, doc.format
                         )));
                     }
@@ -383,12 +402,8 @@ impl Catalog {
                 _ => Ok(()),
             };
         }
-        let format = if doc.versions.iter().any(|v| v.config.mutations.is_some()) {
-            FORMAT
-        } else {
-            1
-        };
-        let bytes = sparkles_core::formats::settings_to_vec_at(FILE, doc, format)?;
+        let format = doc.versions.iter().map(|v| v.config.format()).max();
+        let bytes = sparkles_core::formats::settings_to_vec_at(FILE, doc, format.unwrap_or(1))?;
         sparkles_core::guard::config::write_atomic(&path, &bytes)
     }
 
@@ -498,6 +513,22 @@ impl Catalog {
         ))
     }
 
+    /// [`put_checked`](Self::put_checked) that also asks `accept` whether the compiled
+    /// configuration may replace the current one. Its refusal publishes nothing.
+    pub fn put_accepted(
+        &self,
+        config: Config,
+        change: Change,
+        backing: &dyn Fn(&str, &str, bool) -> sparkles_core::Result<bool>,
+        accept: &dyn Fn(&Compiled) -> sparkles_core::Result<()>,
+    ) -> std::result::Result<(Saved, Vec<String>), crate::PutError> {
+        self.put_with(config, change, |config, version| {
+            let compiled = Compiled::new_checked(config, version, backing)?;
+            accept(&compiled.0).map_err(crate::PutError::Engine)?;
+            Ok(compiled)
+        })
+    }
+
     /// Remove the configuration and its versions; `false` when there was none.
     pub fn delete(&self, if_version: Option<u64>) -> Result<bool> {
         self.writable()?;
@@ -558,6 +589,33 @@ mod tests {
         let c = cat.compiled().unwrap().unwrap();
         assert!(!c.api_sdl.contains("type Mutation"));
         assert!(Arc::ptr_eq(&c, &cat.compiled().unwrap().unwrap()));
+    }
+
+    #[test]
+    fn persisted_only_has_a_format_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let cat = Catalog::open(Some(dir.path())).unwrap();
+        put(&cat, config("name", false));
+        assert_eq!(read()["format"], 1);
+        // a release that knows mutations and not `persistedOnly` must refuse the file
+        // instead of serving other documents
+        let mut c = config("name", true);
+        c.persisted_only = true;
+        put(&cat, c);
+        let doc = read();
+        assert_eq!(doc["format"], 3);
+        assert!(Catalog::open(Some(dir.path())).is_ok());
+        for format in [1, 2] {
+            let mut doc = doc.clone();
+            doc["format"] = format.into();
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let e = Catalog::open(Some(dir.path())).err().expect("a refusal");
+            assert!(e.to_string().contains("persistedOnly"), "{e}");
+        }
     }
 
     #[test]

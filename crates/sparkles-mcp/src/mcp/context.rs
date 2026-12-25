@@ -390,6 +390,10 @@ impl McpServer {
                 if let Some(m) = &def.metric {
                     text["metric"] = json!(m);
                 }
+                if def.is_graphql() {
+                    text["language"] = "graphql".into();
+                    text["operationName"] = def.operation_name.clone().into();
+                }
                 Ok((kind, text.to_string()))
             }
             Kind::QueryResults => {
@@ -541,6 +545,10 @@ impl McpServer {
                         params.push_str(&format!(": {d}"));
                     }
                     params.push('\n');
+                }
+                #[cfg(feature = "graphql")]
+                if t.stored.definition.is_graphql() {
+                    params = super::graphql::stored_variables(&t);
                 }
                 if params.is_empty() {
                     params.push_str("(none)\n");

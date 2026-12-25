@@ -347,3 +347,271 @@ async fn mutations_follow_branch_grants() {
     assert_eq!(data(&r)["updateT"]["p"], "new");
     assert_eq!(ds.store.head_commit().seq, before);
 }
+
+/// Nested windows, connections and counts see the edges and nodes of the caller's view.
+#[tokio::test]
+async fn nested_connections_run_with_the_callers_view() {
+    let s = server();
+    let q = r#"{ t(id: "http://ex/a1") {
+        q(first: 5) { id p }
+        qConnection(first: 1) { totalCount nodes { id p } pageInfo { hasNextPage } }
+        qOfConnection { totalCount nodes { id } }
+        last: qConnection(last: 1) { nodes { id } pageInfo { hasPreviousPage } } } }"#;
+    assert_eq!(
+        data(&gql(&s.app, "gq", "qfull", q).await)["t"],
+        json!({
+            "q": [{ "id": "http://ex/b1", "p": "secret" }, { "id": "http://ex/d", "p": "default" }],
+            "qConnection": { "totalCount": 2, "nodes": [{ "id": "http://ex/b1", "p": "secret" }], "pageInfo": { "hasNextPage": true } },
+            "qOfConnection": { "totalCount": 1, "nodes": [{ "id": "http://ex/b1" }] },
+            "last": { "nodes": [{ "id": "http://ex/d" }], "pageInfo": { "hasPreviousPage": true } },
+        })
+    );
+    // the edges of ex:a1 are in the view, as SPARQL shows them, and the values of its
+    // nodes and the edge back from the other graph are not
+    assert_eq!(
+        data(&gql(&s.app, "gq", "qa", q).await)["t"],
+        json!({
+            "q": [{ "id": "http://ex/b1", "p": null }, { "id": "http://ex/d", "p": null }],
+            "qConnection": { "totalCount": 2, "nodes": [{ "id": "http://ex/b1", "p": null }], "pageInfo": { "hasNextPage": true } },
+            "qOfConnection": { "totalCount": 0, "nodes": [] },
+            "last": { "nodes": [{ "id": "http://ex/d" }], "pageInfo": { "hasPreviousPage": true } },
+        })
+    );
+    // a filter, its count and the flags of its page say nothing of a hidden value
+    let secret = r#"{ t(id: "http://ex/a1") { qConnection(first: 1, filter: { p: { startsWith: "s" } }) { totalCount nodes { id } pageInfo { hasNextPage } } } }"#;
+    for (user, n, nodes) in [
+        ("qfull", 1, json!([{ "id": "http://ex/b1" }])),
+        ("qa", 0, json!([])),
+    ] {
+        assert_eq!(
+            data(&gql(&s.app, "gq", user, secret).await)["t"]["qConnection"],
+            json!({ "totalCount": n, "nodes": nodes, "pageInfo": { "hasNextPage": false } }),
+            "{user}"
+        );
+    }
+    // a cursor from a wider view gives nothing of that view away
+    let cursor = data(
+        &gql(
+            &s.app,
+            "gq",
+            "qfull",
+            r#"{ t(id: "http://ex/b1") { qConnection(first: 1) { pageInfo { endCursor } } } }"#,
+        )
+        .await,
+    )["t"]["qConnection"]["pageInfo"]["endCursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let after = format!(
+        r#"{{ t(id: "http://ex/b1") {{ qConnection(first: 5, after: "{cursor}") {{ totalCount nodes {{ id }} }} }} }}"#
+    );
+    assert_eq!(
+        data(&gql(&s.app, "gq", "qa", &after).await),
+        json!({ "t": null })
+    );
+    assert_eq!(
+        data(&gql(&s.app, "gq", "qfull", &after).await)["t"]["qConnection"],
+        json!({ "totalCount": 1, "nodes": [] })
+    );
+}
+
+/// Protections of triples hold inside a nested connection: a visible edge names its node,
+/// and a filter and its count see nothing of the node that is hidden.
+#[tokio::test]
+async fn nested_connections_follow_the_protections() {
+    let s = server();
+    let hr = s.state.get("hr").unwrap();
+    sparkles::sparql::update::update(
+        &hr.store,
+        "PREFIX ex: <http://ex/> INSERT DATA { ex:shelf a ex:Shelf ; ex:holds ex:d1, ex:d2 }",
+        &Default::default(),
+    )
+    .unwrap();
+    install(
+        &hr,
+        r#"extend schema @rdf(vocab: "http://ex/") @prefix(name: "ex", iri: "http://ex/")
+type Doc { title: String }
+type Shelf { holds: [Doc!]! }
+"#,
+        "default",
+    );
+    let q = "{ allShelf { nodes { holdsConnection(filter: { title: { exists: true } }) { totalCount nodes { id } } } } }";
+    for (user, want) in [
+        ("tadmin", json!(["http://ex/d1", "http://ex/d2"])),
+        ("tcarol", json!(["http://ex/d1"])),
+        ("tdoc", json!([])),
+    ] {
+        let d = data(&gql(&s.app, "hr", user, q).await);
+        let conn = &d["allShelf"]["nodes"][0]["holdsConnection"];
+        let ids: Vec<&J> = conn["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| &n["id"])
+            .collect();
+        assert_eq!(json!(ids), want, "{user}: {d:#}");
+        assert_eq!(conn["totalCount"], ids.len(), "{user}: {d:#}");
+    }
+}
+
+/// `persistedOnly` admits the dataset's stored queries and refuses other documents of
+/// callers without admin, and a stored query runs with the grants of its caller.
+#[tokio::test]
+async fn stored_queries_and_persisted_only() {
+    use sparkles::stored::{Change, Definition, Viewer};
+    let s = server();
+    let ds = s.state.get("gq").unwrap();
+    let put = |name: &str, extra: J, v: Viewer<'_>| {
+        let mut def = json!({ "language": "graphql", "query": "query($p: String) { allT(filter: { p: { startsWith: $p } }) { totalCount nodes { id } } }" });
+        def.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let def: Definition = serde_json::from_value(def).unwrap();
+        ds.dataset
+            .queries()
+            .put_as(name, def, Change::default(), v)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    };
+    put("ts", json!({}), Viewer::TRUSTED);
+    put(
+        "mine",
+        json!({ "visibility": "private", "owner": "user:qfull" }),
+        Viewer::TRUSTED.with_owner(Some("user:qfull")),
+    );
+    let run = async |user: &str, name: &str| {
+        call(
+            &s.app,
+            "GET",
+            &format!("/gq/queries/{name}"),
+            &[("authorization", &b(user))],
+            "",
+        )
+        .await
+    };
+    let by_extension = async |user: &str, name: &str| {
+        post_json_user(
+            &s.app,
+            user,
+            "/gq/graphql",
+            &json!({ "extensions": { "sparkles": { "storedQuery": name } } }).to_string(),
+        )
+        .await
+    };
+    let check_stored = async || {
+        for (user, n) in [("qfull", 3), ("qa", 1), ("qgql", 3), ("qquery", 3)] {
+            assert_eq!(
+                data(&run(user, "ts").await)["allT"]["totalCount"],
+                n,
+                "{user}"
+            );
+            assert_eq!(
+                data(&by_extension(user, "ts").await)["allT"]["totalCount"],
+                n,
+                "{user}"
+            );
+        }
+        // a private query of another user is a missing one
+        assert_eq!(run("qa", "mine").await.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            by_extension("qa", "mine").await.status,
+            StatusCode::NOT_FOUND
+        );
+    };
+    check_stored().await;
+    assert_eq!(data(&run("qfull", "mine").await)["allT"]["totalCount"], 3);
+
+    let mut cfg = sparkles_graphql::Config::new(SDL);
+    cfg.data_graph = sparkles::guard::config::DataGraphSel::Named("union".into());
+    cfg.persisted_only = true;
+    ds.dataset.graphql().put(cfg, Default::default()).unwrap();
+    check_stored().await;
+    let codes = |r: &R| r.json()["errors"][0]["extensions"]["code"].clone();
+    for user in ["qfull", "qa", "qgql", "qquery"] {
+        let r = gql(&s.app, "gq", user, "{ allT { totalCount } }").await;
+        assert_eq!(
+            codes(&r),
+            "PERSISTED_QUERY_REQUIRED",
+            "{user}: {}",
+            r.text()
+        );
+        assert!(r.json().get("data").is_none());
+    }
+    // nobody reviewed a private query
+    assert_eq!(
+        codes(&run("qfull", "mine").await),
+        "PERSISTED_QUERY_REQUIRED"
+    );
+}
+
+/// Write access does not admit a mutation that `persistedOnly` keeps from its caller.
+#[tokio::test]
+async fn persisted_only_refuses_the_mutations_of_writers() {
+    let s = writable(DbType::Mem, "http://ex/a/1");
+    let ds = s.state.get("gq").unwrap();
+    let mut cfg = ds.dataset.graphql().get(None).unwrap().config;
+    cfg.persisted_only = true;
+    ds.dataset.graphql().put(cfg, Default::default()).unwrap();
+    let before = ds.store.head_commit().seq;
+    let q = r#"mutation { updateT(id: "ex:a1", input: { p: "new" }) { p } }"#;
+    let r = gql(&s.app, "gq", "wfull", q).await;
+    assert_eq!(
+        r.json()["errors"][0]["extensions"]["code"],
+        "PERSISTED_QUERY_REQUIRED",
+        "{}",
+        r.text()
+    );
+    assert_eq!(ds.store.head_commit().seq, before);
+}
+
+/// A branch has its own schema and data: a grant limited to branches reads those alone,
+/// and nested connections see the branch's edges.
+#[tokio::test]
+async fn branches_answer_with_their_own_data() {
+    let s = build_extra(format!(
+        r#"
+[[users]]
+name = "bowner"
+password = "{bowner}"
+datasets = {{ gb = "admin" }}
+
+[[users]]
+name = "bdevs"
+password = "{bdevs}"
+[[users.grants]]
+dataset = "gb"
+level = "read"
+branches = ["dev*"]
+"#,
+        bowner = user_pw("bowner"),
+        bdevs = user_pw("bdevs"),
+    ));
+    let main = s.state.attach("gb", DbType::Persistent, None).unwrap();
+    load_rdf(&main.store, DATA, oxrdfio::RdfFormat::TriG);
+    install(&main, SDL, "union");
+    let r = post_json_user(&s.app, "bowner", "/$/branches/gb", r#"{"name":"dev"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    install(&dev, SDL, "union");
+    sparkles::sparql::update::update(
+        &dev.store,
+        "PREFIX ex: <http://ex/> INSERT DATA { GRAPH <http://ex/a/1> { ex:n a ex:T . ex:a1 ex:q ex:n } }",
+        &Default::default(),
+    )
+    .unwrap();
+    let q = r#"{ t(id: "http://ex/a1") { qConnection(last: 1) { totalCount nodes { id } } } }"#;
+    let of = |r: &R| data(r)["t"]["qConnection"].clone();
+    let on_dev = json!({ "totalCount": 3, "nodes": [{ "id": "http://ex/n" }] });
+    let on_main = json!({ "totalCount": 2, "nodes": [{ "id": "http://ex/d" }] });
+    assert_eq!(of(&gql(&s.app, "gb", "bowner", q).await), on_main);
+    assert_eq!(of(&gql(&s.app, "gb@dev", "bowner", q).await), on_dev);
+    assert_eq!(of(&gql(&s.app, "gb@dev", "bdevs", q).await), on_dev);
+    // main is not of the grant, and nothing of it answers
+    let r = gql(&s.app, "gb", "bdevs", q).await;
+    assert!(
+        matches!(r.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{}: {}",
+        r.status,
+        r.text()
+    );
+    assert!(!r.text().contains("http://ex/d"), "{}", r.text());
+}

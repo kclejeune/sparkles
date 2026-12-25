@@ -988,9 +988,9 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
         // a run of a stored query or update: the handler checks the query endpoint for
-        // a query, and write through the update endpoint for an update, once it knows
-        // which the definition is
-        "/{ds}/queries/{name}" if *method == Method::POST => return None,
+        // a SPARQL query, the graphql endpoint for a GraphQL one, and write through the
+        // update endpoint for an update, once it knows which the definition is
+        "/{ds}/queries/{name}" => return None,
         // keeping a private query needs the query endpoint, as C16 says
         "/$/queries/{ds}/{name}" if !get => Endpoint::Query,
         "/{ds}/sparql"
@@ -1012,7 +1012,6 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/memory/brief"
         | "/{ds}/text"
         | "/{ds}/geo"
-        | "/{ds}/queries/{name}"
         | "/{ds}/live" | "/{ds}/live/ws"
         | "/$/algo/{ds}/export"
         | "/$/graph/{ds}/groups"

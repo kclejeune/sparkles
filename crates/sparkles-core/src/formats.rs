@@ -1094,7 +1094,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     named(ds("query-reasoning.json", 2), "queryReasoningFormat"),
     named(ds("rdfs.json", 1), "rdfsFormat"),
     named(ds("origin.json", 1), "originFormat"),
-    ds("graphql.json", 2),
+    ds("graphql.json", 3),
     ds("cypher.json", 1),
     named(ds("restore.json", 1), "restoreFormat"),
     ds("assistant.json", 1),
@@ -1493,7 +1493,30 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// `watches.json` is format 3 when a watch has the scope `inferred`, mails its owner's
 /// own commits or holds a match made under triple protections, and otherwise format 2
 /// when a client certificate owns one of them.
+/// `queries.json` is format 4 when a kept version is a GraphQL definition, and otherwise
+/// format 3. The GraphQL catalog chooses the format of `graphql.json` itself.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
+    if s.name == "queries.json" {
+        let graphql = |entries: &serde_json::Value| {
+            entries.as_object().is_some_and(|entries| {
+                entries.values().any(|entry| {
+                    entry["versions"].as_array().is_some_and(|versions| {
+                        versions
+                            .iter()
+                            .any(|version| version["definition"]["language"] == "graphql")
+                    })
+                })
+            })
+        };
+        let private = v["private"]
+            .as_object()
+            .is_some_and(|owners| owners.values().any(graphql));
+        return if graphql(&v["queries"]) || private {
+            4
+        } else {
+            3
+        };
+    }
     if s.name == "reasoning.json" && v.get("storage").is_none() && v.get("equality").is_none() {
         return 3;
     }

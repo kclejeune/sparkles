@@ -451,6 +451,60 @@ async fn graphql_query() {
     assert_eq!(e["code"], "graphql-error");
 }
 
+/// A stored GraphQL query is a tool of its own, whose arguments are its variables, and the
+/// only GraphQL a dataset with `persistedOnly` runs for a caller without admin.
+#[cfg(feature = "graphql")]
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_graphql_tools() {
+    let server = fixture_server();
+    let ds = server.state.get("t").unwrap();
+    let sdl = "extend schema @rdf(vocab: \"http://ex.org/\") @prefix(name: \"ex\", iri: \"http://ex.org/\")\ntype Person { age: Int knows: [Person!]! }\n";
+    let mut config = sparkles_graphql::Config::new(sdl.to_string());
+    let install = |config: sparkles_graphql::Config| {
+        ds.graphql
+            .put(config, Default::default(), &|_, _, _| true)
+            .unwrap();
+    };
+    install(config.clone());
+    put_query(
+        &ds,
+        "older_than",
+        json!({"language": "graphql", "description": "People older than an age",
+               "query": "query($min: Int!, $ids: [ID!]) { allPerson(filter: { age: { gt: $min }, id: { in: $ids } }) { totalCount nodes { id } } }"}),
+    );
+    let mut c = Client::start(server.clone());
+    let r = c.request(1, "tools/list", json!({"_meta": m()})).await;
+    let tools = r["result"]["tools"].as_array().unwrap().clone();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"].as_str().unwrap().ends_with("older_than"))
+        .unwrap_or_else(|| panic!("{r}"));
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["properties"]["min"]["type"], "integer", "{schema}");
+    assert_eq!(schema["required"], json!(["min"]));
+    assert!(schema["properties"]["maxBytes"].is_object(), "{schema}");
+    assert!(
+        tool["description"].as_str().unwrap().contains("GraphQL"),
+        "{tool}"
+    );
+    let name = tool["name"].as_str().unwrap().to_string();
+    let run = async |c: &mut Client, args: Value| -> Value {
+        serde_json::from_str(&c.text(&name, args).await).unwrap()
+    };
+    let out = run(&mut c, json!({"min": 26})).await;
+    assert_eq!(out["data"]["allPerson"]["totalCount"], 1, "{out}");
+    let out = run(&mut c, json!({"min": 0, "ids": ["ex:bob"]})).await;
+    assert_eq!(
+        out["data"]["allPerson"]["nodes"],
+        json!([{"id": "http://ex.org/bob"}]),
+        "{out}"
+    );
+    config.persisted_only = true;
+    install(config);
+    let out = run(&mut c, json!({"min": 26})).await;
+    assert_eq!(out["data"]["allPerson"]["totalCount"], 1, "{out}");
+}
+
 /// Save a stored query of `ds`.
 fn put_query(ds: &crate::state::Dataset, name: &str, def: Value) {
     let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();

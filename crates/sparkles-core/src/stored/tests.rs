@@ -1589,3 +1589,58 @@ fn settings_bytes_copy_a_catalog() {
     assert!(Catalog::from_settings(b"{}").is_err());
     assert!(Catalog::from_settings(br#"{"format":99,"queries":{}}"#).is_err());
 }
+
+#[test]
+fn graphql_definitions() {
+    let of = |v: Value| serde_json::from_value::<Definition>(v).unwrap();
+    // `document` is another name of `query`
+    let d = of(json!({ "language": "graphql", "document": "{ a }", "operationName": "A" }));
+    assert_eq!(d.query, "{ a }");
+    assert_eq!(d.check().unwrap(), Kind::Graphql);
+    // no SPARQL path binds one
+    assert!(d.bind(&given(json!({})), &prefixes()).is_err());
+    for bad in [
+        json!({ "language": "graphql", "query": " " }),
+        json!({ "language": "graphql", "query": "{ a }", "kind": "update" }),
+        json!({ "language": "graphql", "query": "{ a }", "parameters": { "x": { "type": "string" } } }),
+        json!({ "language": "graphql", "query": "{ a }", "visibility": "private" }),
+        json!({ "language": "graphql", "query": "{ a }", "review": true }),
+        json!({ "language": "graphql", "query": "{ a }", "preconditions": [{ "ask": "ASK {}", "message": "m" }] }),
+        json!({ "language": "graphql", "query": "{ a }", "metric": { "aggregate": "sum", "measure": "amount", "grain": ["order"] } }),
+        json!({ "query": "ASK { ?s ?p ?o }", "operationName": "A" }),
+    ] {
+        assert!(of(bad.clone()).check().is_err(), "{bad}");
+    }
+    // a SPARQL definition is written as before
+    let j = serde_json::to_value(def("ASK { ?s ?p ?o }", json!({}))).unwrap();
+    assert!(j.get("language").is_none() && j.get("operationName").is_none());
+
+    // only a file that holds a GraphQL definition has the new format
+    let dir = tempfile::tempdir().unwrap();
+    let format = || -> Value {
+        let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["format"].clone()
+    };
+    let c = Catalog::open(Some(dir.path())).unwrap();
+    let put = |name: &str, d: Definition| {
+        c.put(name, d, Change::default(), Viewer::TRUSTED).unwrap();
+    };
+    put("s", def("ASK { ?s ?p ?o }", json!({})));
+    assert_eq!(format(), 3);
+    put("g", d.clone());
+    assert_eq!(format(), 4);
+    let again = Catalog::open(Some(dir.path())).unwrap();
+    assert_eq!(again.get("g", None).unwrap().definition, d);
+    // a later format is refused
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    std::fs::write(
+        dir.path().join(FILE),
+        text.replacen("\"format\": 4", "\"format\": 5", 1).replacen(
+            "\"format\":4",
+            "\"format\":5",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(Catalog::open(Some(dir.path())).is_err());
+}

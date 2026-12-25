@@ -656,6 +656,7 @@ export type GraphqlConfig = {
   dataGraph?: string | string[];
   reasoning?: boolean | null;
   introspection?: boolean;
+  persistedOnly?: boolean;
   limits?: GraphqlLimits;
   mutations?: { graph?: string } | null;
 };
@@ -683,6 +684,7 @@ export type ConfigForm = {
   graphs: string;
   reasoning: '' | 'true' | 'false';
   introspection: boolean;
+  persistedOnly: boolean;
   mutations: boolean;
   mutationGraph: string;
   limits: Record<keyof GraphqlLimits, string>;
@@ -696,6 +698,7 @@ export function configForm(c: GraphqlConfig | null): ConfigForm {
     graphs: graphs?.join('\n') ?? '',
     reasoning: c?.reasoning == null ? '' : c.reasoning ? 'true' : 'false',
     introspection: c?.introspection ?? true,
+    persistedOnly: c?.persistedOnly ?? false,
     mutations: !!c?.mutations,
     mutationGraph: c?.mutations?.graph ?? '',
     limits: Object.fromEntries(
@@ -727,6 +730,7 @@ export function formConfig(
       dataGraph: f.data === 'graphs' ? graphs : f.data,
       reasoning: f.reasoning === '' ? null : f.reasoning === 'true',
       introspection: f.introspection,
+      persistedOnly: f.persistedOnly,
       limits,
       mutations: f.mutations ? (graph ? { graph } : {}) : null,
     },

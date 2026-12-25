@@ -36150,13 +36150,21 @@
             "type": "string"
           },
           "kind": {
-            "description": "The SPARQL form of the definition.",
+            "description": "The SPARQL form of the definition. A GraphQL definition has none.",
             "enum": [
               "SELECT",
               "ASK",
               "CONSTRUCT",
               "DESCRIBE",
               "UPDATE"
+            ],
+            "type": "string"
+          },
+          "language": {
+            "description": "The language of the text, `sparql` by default. A GraphQL definition's parameters are the variables of its operation.",
+            "enum": [
+              "sparql",
+              "graphql"
             ],
             "type": "string"
           },
@@ -36168,6 +36176,10 @@
             "$ref": "#/components/schemas/Metric"
           },
           "name": {
+            "type": "string"
+          },
+          "operationName": {
+            "description": "GraphQL: the operation to run, when the document has several.",
             "type": "string"
           },
           "owner": {
@@ -36292,6 +36304,14 @@
             ],
             "type": "string"
           },
+          "language": {
+            "description": "The language of the text, `sparql` by default. A GraphQL definition's parameters are the variables of its operation.",
+            "enum": [
+              "sparql",
+              "graphql"
+            ],
+            "type": "string"
+          },
           "mcp": {
             "description": "Whether the MCP server offers it as a tool.",
             "type": "boolean"
@@ -36300,6 +36320,10 @@
             "$ref": "#/components/schemas/Metric"
           },
           "name": {
+            "type": "string"
+          },
+          "operationName": {
+            "description": "GraphQL: the operation to run, when the document has several.",
             "type": "string"
           },
           "owner": {
@@ -36404,7 +36428,106 @@
           "dataset": {
             "type": "string"
           },
+          "graphql": {
+            "description": "The GraphQL definitions, when there are any.",
+            "items": {
+              "properties": {
+                "changed": {
+                  "description": "On a PUT: whether a new version was stored.",
+                  "type": "boolean"
+                },
+                "dataset": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "language": {
+                  "description": "The language of the text, `sparql` by default. A GraphQL definition's parameters are the variables of its operation.",
+                  "enum": [
+                    "sparql",
+                    "graphql"
+                  ],
+                  "type": "string"
+                },
+                "mcp": {
+                  "description": "Whether the MCP server offers it as a tool.",
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "operationName": {
+                  "description": "GraphQL: the operation to run, when the document has several.",
+                  "type": "string"
+                },
+                "owner": {
+                  "description": "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it.",
+                  "type": "string"
+                },
+                "parameters": {
+                  "additionalProperties": true,
+                  "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default).",
+                  "type": "object"
+                },
+                "questions": {
+                  "description": "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "type": "array"
+                },
+                "results": {
+                  "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
+                  "type": "string"
+                },
+                "version": {
+                  "properties": {
+                    "author": {
+                      "type": "string"
+                    },
+                    "created": {
+                      "type": "string"
+                    },
+                    "datasetCommit": {
+                      "type": "integer"
+                    },
+                    "digest": {
+                      "description": "SHA-256 of the definition.",
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "created",
+                    "digest"
+                  ],
+                  "type": "object"
+                },
+                "visibility": {
+                  "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.",
+                  "enum": [
+                    "dataset",
+                    "private"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "language",
+                "version"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "queries": {
+            "description": "The SPARQL definitions.",
             "items": {
               "properties": {
                 "changed": {
@@ -36418,13 +36541,21 @@
                   "type": "string"
                 },
                 "kind": {
-                  "description": "The SPARQL form of the definition.",
+                  "description": "The SPARQL form of the definition. A GraphQL definition has none.",
                   "enum": [
                     "SELECT",
                     "ASK",
                     "CONSTRUCT",
                     "DESCRIBE",
                     "UPDATE"
+                  ],
+                  "type": "string"
+                },
+                "language": {
+                  "description": "The language of the text, `sparql` by default. A GraphQL definition's parameters are the variables of its operation.",
+                  "enum": [
+                    "sparql",
+                    "graphql"
                   ],
                   "type": "string"
                 },
@@ -36436,6 +36567,10 @@
                   "$ref": "#/components/schemas/Metric"
                 },
                 "name": {
+                  "type": "string"
+                },
+                "operationName": {
+                  "description": "GraphQL: the operation to run, when the document has several.",
                   "type": "string"
                 },
                 "owner": {
@@ -50593,6 +50728,7 @@
     },
     "/$/graphql/{ds}": {
       "delete": {
+        "description": "While stored GraphQL queries fit the schema the answer is `409`, which names them.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
         },
@@ -50606,6 +50742,14 @@
           },
           {
             "$ref": "#/components/parameters/ifMatch"
+          },
+          {
+            "description": "Remove the schema although stored GraphQL queries need it.",
+            "in": "query",
+            "name": "force",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -50620,6 +50764,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -50679,7 +50826,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `persistedOnly`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -50714,7 +50861,7 @@
         "x-sparkles-permission": "read"
       },
       "put": {
-        "description": "Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed.",
+        "description": "Checks the mapping schema and installs it as the next version. The body is the configuration as JSON, with an optional `message`, or the SDL alone as `application/graphql`, which keeps the other fields. The answer has `changed` and `warnings`, such as a non-null field no write-time guard backs. `If-Match: \"v<N>\"` installs only over version N, and `If-None-Match: *` only when none is installed. A schema that breaks stored GraphQL queries answers `409` and names them.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
         },
@@ -50734,6 +50881,14 @@
           },
           {
             "$ref": "#/components/parameters/commitMessage"
+          },
+          {
+            "description": "Install the schema although stored GraphQL queries do not fit it. Their runs answer `409` until they fit again.",
+            "in": "query",
+            "name": "force",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
@@ -50764,7 +50919,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `persistedOnly`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -50776,7 +50931,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
+                  "description": "The configuration: `sdl` (the mapping schema), `dataGraph`, `reasoning`, `introspection`, `persistedOnly`, `mutations` and `limits`, with the version's `version`, `parent`, `created`, `author`, `message`, `datasetCommit` and `digest`.",
                   "type": "object"
                 }
               }
@@ -66511,7 +66666,7 @@
         "x-sparkles-permission": "read"
       },
       "put": {
-        "description": "Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.",
+        "description": "Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`. With `language: \"graphql\"` the text is a GraphQL document, which is validated against the installed GraphQL schema, and without a schema the answer is `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -85334,7 +85489,7 @@
     },
     "/{ds}/graphql": {
       "get": {
-        "description": "Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second.",
+        "description": "Runs a GraphQL document against the dataset's installed schema, as the GraphQL over HTTP draft defines it. `GET` takes `query`, `operationName` and `variables` (JSON) in the query string and runs queries only. The parameters `at`, `timeout`, `reasoning`, `nocache`, `explain` and the budget overrides of `/{ds}/sparql` apply. The response is `application/graphql-response+json` when the client accepts it, else `application/json`; a document that does not validate answers `422` under the first and `200` under the second. `extensions` with `{\"sparkles\": {\"storedQuery\": \"NAME\"}}` runs the stored GraphQL query NAME in place of a document. When the schema sets `persistedOnly`, a caller without `admin` runs dataset-visible stored queries only, and another document fails with `PERSISTED_QUERY_REQUIRED`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#graphql"
         },
@@ -85383,6 +85538,14 @@
             "description": "The variables as a JSON object.",
             "in": "query",
             "name": "variables",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The extensions as a JSON object, such as a stored query's name.",
+            "in": "query",
+            "name": "extensions",
             "schema": {
               "type": "string"
             }
@@ -85572,13 +85735,64 @@
                 }
               }
             },
-            "description": "No such dataset, or no schema installed."
+            "description": "No such dataset, no schema installed, or no such stored query."
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "content": {
+              "application/graphql-response+json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "description": "A GraphQL response: `data`, `errors` with `extensions.code`, and `extensions.sparkles` with the commit read and, with `explain=true`, each fetch group's SPARQL, rows and time.",
+                  "properties": {
+                    "data": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "errors": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "extensions": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The stored query does not fit the installed schema."
           },
           "422": {
             "content": {
@@ -85715,7 +85929,11 @@
                     ]
                   },
                   "query": {
-                    "type": "string"
+                    "description": "The document. A request that names a stored query leaves it out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "variables": {
                     "type": [
@@ -85724,14 +85942,11 @@
                     ]
                   }
                 },
-                "required": [
-                  "query"
-                ],
                 "type": "object"
               }
             }
           },
-          "description": "A GraphQL request: `query`, `operationName` and `variables` as JSON, or the document alone as `application/graphql`.",
+          "description": "A GraphQL request: `query`, `operationName`, `variables` and `extensions` as JSON, or the document alone as `application/graphql`.",
           "required": true
         },
         "responses": {
@@ -85918,7 +86133,7 @@
                 }
               }
             },
-            "description": "No such dataset, or no schema installed."
+            "description": "No such dataset, no schema installed, or no such stored query."
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
@@ -85975,7 +86190,7 @@
                 }
               }
             },
-            "description": "A mutation that conflicts with the state of the dataset."
+            "description": "The stored query does not fit the installed schema, or a mutation conflicts with the state of the dataset."
           },
           "412": {
             "content": {
@@ -88003,7 +88218,7 @@
     },
     "/{ds}/queries/{name}": {
       "get": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`. A stored GraphQL query takes its operation's variables as parameters, needs read through the graphql endpoint, takes the parameters of `/{ds}/graphql` and answers with a GraphQL response. One that no longer fits the installed schema answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -88239,7 +88454,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects), `ifVersion` and `ifDigest` (the definition it expects) and `message`, and it answers as `/{ds}/update` does. Its `preconditions` are checked on the head with the writer lock held, and a failed one answers `412`. They read the whole dataset, so a caller limited to some graphs gets `403`. An update with `review` answers `409` with code `review-required` on `main`, except for a dry run. A definition with a `metric` answers a `MetricResult` as JSON, of its newest approved version when `version` is absent. It takes `by`, and it refuses other formats, dataset clauses and reasoning choices with `400`. It ignores `receipt=true` and returns no read receipt. A metric without an approved version answers `409`, and data that does not fit its grain or its measure answers `422`. A JSON body holds parameter values (and `by`) only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`. A stored GraphQL query takes its operation's variables as parameters, needs read through the graphql endpoint, takes the parameters of `/{ds}/graphql` and answers with a GraphQL response. One that no longer fits the installed schema answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },

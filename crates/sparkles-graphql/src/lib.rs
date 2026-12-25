@@ -27,6 +27,7 @@ pub mod mutate;
 pub mod names;
 pub mod plan;
 pub mod scalars;
+pub mod stored;
 
 use apollo_compiler::collections::HashMap as AHashMap;
 use apollo_compiler::executable::{Operation, OperationType};
@@ -312,8 +313,11 @@ pub struct Options {
     pub query: QueryOptions,
     /// the server's ceilings
     pub limits: plan::Limits,
-    /// the caller may administer the dataset (introspection when it is off)
+    /// the caller may administer the dataset (introspection when it is off, and any
+    /// document when the schema sets `persistedOnly`)
     pub admin: bool,
+    /// the document is a dataset-visible stored query, which `persistedOnly` admits
+    pub stored: bool,
     pub explain: bool,
     /// sent with `GET` (mutations answer 405)
     pub get: bool,
@@ -329,6 +333,7 @@ impl Default for Options {
             query: QueryOptions::default(),
             limits: plan::Limits::default(),
             admin: true,
+            stored: false,
             explain: false,
             get: false,
             at: None,
@@ -370,8 +375,34 @@ impl Response {
     }
 }
 
+impl Response {
+    /// The response of a request that fails before it runs.
+    pub fn refused(e: &GqlError) -> Response {
+        Response {
+            body: json!({ "errors": [e.to_json()] }),
+            outcome: Outcome::of(e.code),
+            commit: None,
+            groups: 0,
+            doc_hash: String::new(),
+            operation_name: None,
+            receipt: None,
+        }
+    }
+}
+
 /// The snapshot of an `at` selector (`None`: the head).
 pub type Resolve<'a> = &'a dyn Fn(Option<&At>) -> sparkles_core::Result<Arc<Snapshot>>;
+
+/// Refuse a document that `persistedOnly` keeps this caller from sending.
+fn admit_document(c: &Compiled, opts: &Options) -> Result<(), GqlError> {
+    if c.config.persisted_only && !opts.admin && !opts.stored {
+        return Err(GqlError::new(
+            Code::PersistedQueryRequired,
+            "this dataset runs stored GraphQL queries only; name one with extensions.sparkles.storedQuery",
+        ));
+    }
+    Ok(())
+}
 
 /// Run a request against the snapshots `resolve` gives (§6.1): the head, the request's
 /// `at`, or the commit its cursors name.
@@ -471,6 +502,7 @@ fn run(
     resp: &mut Response,
 ) -> Result<(), GqlError> {
     let started = Instant::now();
+    admit_document(c, opts)?;
     let doc = c.parse_document(&req.query, req.operation_name.as_deref(), opts.get)?;
     let op = operation(&doc, req)?;
     if op.is_mutation() {

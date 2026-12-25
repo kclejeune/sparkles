@@ -106,6 +106,8 @@ impl Tools<'_> {
                             Ok(sparkles::stored::Kind::Update) => tools.contains_key(n),
                             // a metric is the tool of its approved version alone
                             Ok(_) if s.definition.metric.is_some() => tools.contains_key(n),
+                            // the answers are examples of SPARQL
+                            Ok(sparkles::stored::Kind::Graphql) => false,
                             Ok(_) => true,
                             Err(_) => false,
                         }

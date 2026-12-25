@@ -56,10 +56,11 @@ impl StoredQueries {
     pub fn put(&self, name: &str, def: Definition, change: Change) -> Result<Saved> {
         let owner = def.owner.clone();
         let v = Viewer::TRUSTED.with_owner(owner.as_deref());
-        self.ds.state().queries.put(name, def, change, v)
+        self.put_as(name, def, change, v)
     }
 
-    /// Create or replace query `name` as `v`.
+    /// Create or replace query `name` as `v`. A GraphQL definition is validated against
+    /// the installed schema first, and without a schema it is [`Error::Conflict`].
     pub fn put_as(
         &self,
         name: &str,
@@ -67,12 +68,13 @@ impl StoredQueries {
         change: Change,
         v: Viewer<'_>,
     ) -> Result<Saved> {
-        self.ds.state().queries.put(name, def, change, v)
+        self.checked(&def, |q| q.put(name, def.clone(), change, v))
     }
 
     /// [`put_as`](Self::put_as) for a caller whose stable identity is `account`. A caller
     /// has one account whichever of its credentials it used, and an independent review
-    /// of a metric compares accounts.
+    /// of a metric compares accounts. A GraphQL definition is validated against the
+    /// installed schema first, and without a schema it is [`Error::Conflict`].
     pub fn put_by(
         &self,
         name: &str,
@@ -81,10 +83,36 @@ impl StoredQueries {
         v: Viewer<'_>,
         account: Option<String>,
     ) -> Result<Saved> {
-        self.ds
-            .state()
-            .queries
-            .put_by(name, def, change, v, account)
+        self.checked(&def, |q| q.put_by(name, def.clone(), change, v, account))
+    }
+
+    /// Save a definition with `save`. A GraphQL definition is validated first against the
+    /// installed schema, which stays as it is until the definition is saved.
+    fn checked(
+        &self,
+        def: &Definition,
+        save: impl FnOnce(&crate::stored::Catalog) -> Result<Saved>,
+    ) -> Result<Saved> {
+        let queries = &self.ds.state().queries;
+        if !def.is_graphql() {
+            return save(queries);
+        }
+        #[cfg(feature = "graphql")]
+        {
+            let _held = self.ds.state().graphql_definitions.lock();
+            let schema = self.ds.graphql().compiled()?.ok_or_else(|| {
+                Error::Conflict(
+                    "a stored GraphQL query needs an installed GraphQL schema to be checked against"
+                        .into(),
+                )
+            })?;
+            schema.check_stored(def)?;
+            save(queries)
+        }
+        #[cfg(not(feature = "graphql"))]
+        Err(Error::Unsupported(
+            "this build has no GraphQL adapter to check a stored GraphQL query".into(),
+        ))
     }
 
     /// Why `queries.json` could not be read, if it could not. The catalog is then empty

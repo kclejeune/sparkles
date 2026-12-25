@@ -35,6 +35,11 @@ schema_version = 1
 #   sparkles_backup::crypto::EncryptionOptions::write_only are new public fields, and
 #   sparkles_backup::Code::ReadCapabilityRequired is a new variant of a public enum
 #   (item 65, CHANGELOG).
+# - sparkles::sparql::QueryOptions::seed, stored::Definition::language and operation_name,
+#   sparkles_graphql::Config::persisted_only and Options::stored are new public fields of
+#   structs that callers may build with a literal. stored::Kind::Graphql and
+#   sparkles_graphql::Code::StoredQueryInvalid are new variants of exhaustive public
+#   enums (item 37, CHANGELOG).
 # Rust and binding checks cover source declarations. Item 60 also owns binding
 # build reports and the release comparisons that depend on items 58 and 59.
 enforced = ["http", "cli", "rust-source", "binding-source", "cli-json-exit"]

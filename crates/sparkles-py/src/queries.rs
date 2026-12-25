@@ -77,6 +77,8 @@ impl PyStoredQueries {
             results,
             mcp,
             questions: Vec::new(),
+            language: Default::default(),
+            operation_name: None,
             kind: serde_json::from_value(serde_json::json!(kind))
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
             visibility: if owner.is_some() {

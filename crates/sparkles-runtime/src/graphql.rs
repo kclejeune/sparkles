@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value as J};
-use sparkles::handles::graphql::{Backing, DraftRequest, draft_of};
+use sparkles::handles::graphql::{Backing, DraftRequest, draft_of, refuse_broken};
 use sparkles::history::{At, HistoryOptions};
 use sparkles::sparql::QueryOptions;
 use sparkles::store::{Store, StoreOptions};
@@ -102,9 +102,16 @@ enum SchemaCmd {
         /// A message recorded with the version
         #[arg(long)]
         message: Option<String>,
+        /// Install the schema although stored GraphQL queries do not fit it
+        #[arg(long)]
+        force: bool,
     },
     /// Remove the configuration and its versions
-    Delete,
+    Delete {
+        /// Remove it although stored GraphQL queries need it
+        #[arg(long)]
+        force: bool,
+    },
     /// List the kept versions
     Versions,
     /// Draft a mapping schema from SHACL shapes or from the data
@@ -138,6 +145,11 @@ fn open_catalog(loc: &std::path::Path) -> Result<Catalog> {
         bail!("{} is not a database directory", loc.display());
     }
     Ok(Catalog::open(Some(loc))?)
+}
+
+/// The current versions of the stored queries of `loc`.
+fn stored_queries(loc: &std::path::Path) -> Result<Vec<(String, sparkles::stored::Stored)>> {
+    Ok(sparkles::stored::Catalog::open(Some(loc))?.list())
 }
 
 pub fn run(args: GraphqlArgs, opts: StoreOptions) -> Result<()> {
@@ -234,7 +246,11 @@ pub fn run(args: GraphqlArgs, opts: StoreOptions) -> Result<()> {
                     }
                 }
             }
-            SchemaCmd::Put { file, message } => {
+            SchemaCmd::Put {
+                file,
+                message,
+                force,
+            } => {
                 let text = std::fs::read_to_string(&file)
                     .with_context(|| format!("reading {}", file.display()))?;
                 // the store's lock keeps a server from changing the configuration meanwhile
@@ -260,13 +276,21 @@ pub fn run(args: GraphqlArgs, opts: StoreOptions) -> Result<()> {
                     dataset_commit: Some(store.snapshot().commit),
                     if_version: None,
                 };
-                let (saved, warnings) =
-                    catalog
-                        .put_checked(config, change, &backs)
-                        .map_err(|e| match e {
-                            sparkles_graphql::PutError::Engine(e) => anyhow::Error::from(e),
-                            e => anyhow::anyhow!("the mapping schema is invalid: {}", e.message()),
-                        })?;
+                let queries = stored_queries(&loc)?;
+                let before = if force {
+                    None
+                } else {
+                    catalog.compiled().ok().flatten()
+                };
+                let accept = |after: &sparkles_graphql::Compiled| {
+                    refuse_broken(before.as_deref(), Some(after), &queries)
+                };
+                let (saved, warnings) = catalog
+                    .put_accepted(config, change, &backs, &accept)
+                    .map_err(|e| match e {
+                        sparkles_graphql::PutError::Engine(e) => anyhow::Error::from(e),
+                        e => anyhow::anyhow!("the mapping schema is invalid: {}", e.message()),
+                    })?;
                 for w in &warnings {
                     eprintln!("warning: {w}");
                 }
@@ -276,9 +300,13 @@ pub fn run(args: GraphqlArgs, opts: StoreOptions) -> Result<()> {
                     writeln!(out, "unchanged at version {}", saved.stored.version.version)?;
                 }
             }
-            SchemaCmd::Delete => {
+            SchemaCmd::Delete { force } => {
                 let _store = Store::open(&loc, opts)?;
-                if !open_catalog(&loc)?.delete(None)? {
+                let catalog = open_catalog(&loc)?;
+                if !force && let Some(before) = catalog.compiled().ok().flatten() {
+                    refuse_broken(Some(&before), None, &stored_queries(&loc)?)?;
+                }
+                if !catalog.delete(None)? {
                     bail!("no GraphQL schema is installed");
                 }
             }

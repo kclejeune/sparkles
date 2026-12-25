@@ -1012,3 +1012,169 @@ async fn a_read_only_server_refuses_mutations() {
     let r = gql(&s.app, "{ allPerson { totalCount } }").await;
     assert_eq!(r.json()["data"]["allPerson"]["totalCount"], 40);
 }
+
+async fn delete(app: &Router, uri: &str) -> Resp {
+    send(app, Request::delete(uri).body(Body::empty()).unwrap()).await
+}
+
+async fn post(app: &Router, uri: &str, body: J) -> Resp {
+    send(
+        app,
+        Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+/// A16: a stored GraphQL query runs by name on both routes, and a schema that would break
+/// it is refused unless forced.
+#[tokio::test]
+async fn stored_graphql_queries() {
+    let s = server();
+    let doc = "query People($name: String!, $n: Int = 5) { allPerson(first: $n, filter: { name: { eq: $name } }) { totalCount nodes { name knowsConnection(first: 1) { totalCount } } } }";
+    let def = json!({ "language": "graphql", "document": doc, "description": "People by name" })
+        .to_string();
+    let uri = "/$/queries/org/PeopleNamed";
+    // a definition is checked against the installed schema
+    let r = put(&s.app, uri, "application/json", &def).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(install(&s.app, SDL).await.status, StatusCode::CREATED);
+    let r = put(
+        &s.app,
+        uri,
+        "application/json",
+        &json!({ "language": "graphql", "query": "{ nope }" }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = put(&s.app, uri, "application/json", &def).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    // its answer can be sent back
+    let got = get(&s.app, uri).await;
+    // it has no SPARQL form, and the listing keeps it apart from the SPARQL definitions
+    assert!(got.json().get("kind").is_none(), "{}", got.body);
+    let listed = get(&s.app, "/$/queries/org").await.json();
+    assert_eq!(listed["queries"], json!([]), "{listed:#}");
+    assert_eq!(listed["graphql"][0]["name"], "PeopleNamed", "{listed:#}");
+    assert!(listed["graphql"][0].get("query").is_none());
+    assert_eq!(got.json()["language"], "graphql");
+    let r = put(&s.app, uri, "application/json", &got.body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let want = json!({ "allPerson": { "totalCount": 1, "nodes": [{ "name": "Ann", "knowsConnection": { "totalCount": 1 } }] } });
+    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann&n=2").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["data"], want, "{}", r.body);
+    assert_eq!(r.header("sparkles-query-version"), "1");
+    assert!(!r.header("sparkles-query-digest").is_empty());
+    let r = post(
+        &s.app,
+        "/org/queries/PeopleNamed",
+        json!({ "name": "Ann", "n": 2 }),
+    )
+    .await;
+    assert_eq!(r.json()["data"], want, "{}", r.body);
+    let named = |name: &str| json!({ "sparkles": { "storedQuery": name } });
+    let r = post(
+        &s.app,
+        "/org/graphql",
+        json!({ "extensions": named("PeopleNamed"), "variables": { "name": "Ann" } }),
+    )
+    .await;
+    assert_eq!(r.json()["data"], want, "{}", r.body);
+    assert_eq!(r.header("sparkles-query-version"), "1");
+    let enc =
+        |v: J| -> String { form_urlencoded::byte_serialize(v.to_string().as_bytes()).collect() };
+    let r = get(
+        &s.app,
+        &format!(
+            "/org/graphql?extensions={}&variables={}",
+            enc(named("PeopleNamed")),
+            enc(json!({ "name": "Ann" }))
+        ),
+    )
+    .await;
+    assert_eq!(r.json()["data"], want, "{}", r.body);
+    // a missing required variable and an unknown one
+    for q in ["", "?name=Ann&other=1", "?name=Ann&n=x"] {
+        let r = get(&s.app, &format!("/org/queries/PeopleNamed{q}")).await;
+        assert!(!r.codes().is_empty(), "{q}: {}", r.body);
+    }
+    for (body, status) in [
+        (
+            json!({ "query": "{ __typename }", "extensions": named("PeopleNamed") }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "extensions": named("Nobody") }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "extensions": { "sparkles": { "storedQuery": 1 } } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        // an APQ hash is an extension this server ignores, so the document is missing
+        (
+            json!({ "extensions": { "persistedQuery": { "version": 1, "sha256Hash": "ab" } } }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let r = post(&s.app, "/org/graphql", body).await;
+        assert_eq!(r.status, status, "{}", r.body);
+    }
+    // a SPARQL definition is not a GraphQL one
+    let r = put(
+        &s.app,
+        "/$/queries/org/sparql",
+        "application/json",
+        &json!({ "query": "ASK { ?s ?p ?o }" }).to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let r = post(
+        &s.app,
+        "/org/graphql",
+        json!({ "extensions": named("sparql") }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // a schema without Person.name breaks it
+    let without = SDL.replacen("  name: String\n", "", 1);
+    assert_ne!(without, SDL);
+    let r = install(&s.app, &without).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(r.body.contains("PeopleNamed"), "{}", r.body);
+    assert!(!r.body.contains("sparql"), "{}", r.body);
+    let r = delete(&s.app, "/$/graphql/org").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(get(&s.app, "/$/graphql/org").await.header("etag"), "\"v1\"");
+    let r = put(
+        &s.app,
+        "/$/graphql/org?force=true",
+        "application/graphql",
+        &without,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let run = Request::get("/org/queries/PeopleNamed?name=Ann")
+        .header(header::ACCEPT, "application/graphql-response+json")
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&s.app, run).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.codes(), ["STORED_QUERY_INVALID"]);
+    // the query is broken already, so it no longer holds the schema
+    let r = install(&s.app, &without.replace("  age: Int\n", "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // the first schema runs it again
+    assert_eq!(install(&s.app, SDL).await.status, StatusCode::OK);
+    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann").await;
+    assert_eq!(r.json()["data"], want, "{}", r.body);
+    let r = delete(&s.app, "/$/graphql/org?force=true").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    let r = get(&s.app, "/org/queries/PeopleNamed?name=Ann").await;
+    assert_eq!(r.codes(), ["STORED_QUERY_INVALID"], "{}", r.body);
+}

@@ -290,6 +290,7 @@ describe('the configuration form', () => {
       dataGraph: 'default',
       reasoning: null,
       introspection: true,
+      persistedOnly: false,
       limits: {},
       mutations: null,
     });
@@ -298,6 +299,7 @@ describe('the configuration form', () => {
       dataGraph: ['urn:a', 'urn:b'],
       reasoning: false,
       introspection: false,
+      persistedOnly: true,
       limits: { maxDepth: 4 },
       mutations: { graph: 'urn:a' },
     };

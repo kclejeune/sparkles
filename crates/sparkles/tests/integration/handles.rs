@@ -1062,6 +1062,51 @@ fn stats_count_graphs_predicates_and_classes() {
 }
 
 #[cfg(feature = "graphql")]
+#[test]
+fn stored_graphql_queries_hold_their_schema() {
+    use sparkles::handles::graphql::Config;
+    let (_dir, ds) = persistent();
+    ds.update(
+        "INSERT DATA { <http://ex.org/a> a <http://ex.org/P> ; <http://ex.org/name> \"Ann\" }",
+    )
+    .unwrap();
+    let def = |q: &str| -> sparkles::stored::Definition {
+        serde_json::from_value(serde_json::json!({ "language": "graphql", "query": q })).unwrap()
+    };
+    let doc = "query($n: String!) { allP(filter: { name: { eq: $n } }) { totalCount } }";
+    let put = |q: &str| ds.queries().put("people", def(q), Default::default());
+    assert!(matches!(put(doc), Err(sparkles::Error::Conflict(_))));
+    let sdl = "extend schema @rdf(vocab: \"http://ex.org/\")\ntype P { name: String age: Int }";
+    let gql = ds.graphql();
+    gql.put(Config::new(sdl), Default::default()).unwrap();
+    assert!(put("{ nope }").is_err());
+    put(doc).unwrap();
+    let run = |n: &str| {
+        let variables = serde_json::json!({ "n": n }).as_object().unwrap().clone();
+        gql.run_stored("people", None, variables, &Default::default())
+            .unwrap()
+            .body
+    };
+    assert_eq!(run("Ann")["data"]["allP"]["totalCount"], 1);
+    assert_eq!(run("Bob")["data"]["allP"]["totalCount"], 0);
+    let less = sdl.replace("name: String ", "");
+    let broken = gql.put(Config::new(less.clone()), Default::default());
+    assert!(
+        matches!(&broken, Err(sparkles::Error::Conflict(m)) if m.contains("people")),
+        "{:?}",
+        broken.err()
+    );
+    assert!(gql.reset(None).is_err());
+    gql.put_with(Config::new(less), Default::default(), true)
+        .unwrap();
+    assert_eq!(
+        run("Ann")["errors"][0]["extensions"]["code"],
+        "STORED_QUERY_INVALID"
+    );
+    assert!(gql.reset(None).unwrap());
+}
+
+#[cfg(feature = "graphql")]
 fn sparkles_graphql_request(q: &str) -> sparkles::handles::graphql::Request {
     sparkles::handles::graphql::Request {
         query: q.into(),

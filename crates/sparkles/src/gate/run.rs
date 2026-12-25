@@ -901,6 +901,12 @@ pub(super) fn resolve_stored(
             return Err(stopped.unwrap_or_else(|| ("input-missing", e.to_string())));
         }
     };
+    if s.definition.is_graphql() {
+        return Err((
+            "input-invalid",
+            format!("the stored query {name:?} is a GraphQL query, which a check cannot run"),
+        ));
+    }
     if !lint && !s.definition.parameters.is_empty() {
         return Err((
             "input-invalid",

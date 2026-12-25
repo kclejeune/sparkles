@@ -10,6 +10,7 @@ use crate::store::{Snapshot, Store};
 use crate::write_guard::WriteGuard;
 pub use sparkles_graphql::config::Saved;
 use sparkles_graphql::draft;
+pub use sparkles_graphql::stored::refuse_broken;
 pub use sparkles_graphql::{
     Change, Compiled, Config, Options, PutError, Request, Response, Stored, Version,
 };
@@ -34,23 +35,56 @@ impl GraphQl {
     }
 
     /// Remove the configuration and its versions (if its current version is
-    /// `if_version`, when given); whether there was one.
+    /// `if_version`, when given); whether there was one. While stored GraphQL queries fit
+    /// the schema this is [`Error::Conflict`], which names them.
     pub fn reset(&self, if_version: Option<u64>) -> Result<bool> {
-        self.ds.state().graphql.delete(if_version)
+        self.reset_with(if_version, false)
+    }
+
+    /// [`reset`](Self::reset), which with `force` leaves the stored GraphQL queries
+    /// without a schema. Their runs are refused until one is installed.
+    pub fn reset_with(&self, if_version: Option<u64>, force: bool) -> Result<bool> {
+        let state = self.ds.state();
+        let _held = state.graphql_definitions.lock();
+        if !force && let Some(before) = self.current() {
+            refuse_broken(Some(&before), None, &state.queries.list())?;
+        }
+        state.graphql.delete(if_version)
+    }
+
+    /// The compiled configuration, when there is one that compiles.
+    fn current(&self) -> Option<Arc<Compiled>> {
+        self.compiled().ok().flatten()
     }
 
     /// Install `config` as the next version, after it compiles, and return it with the
     /// warnings about non-null fields that the write guard does not back. An unchanged
     /// configuration adds no version. A mapping schema that does not compile is a
     /// `graphql` component error with the code `invalid-schema`, whose source is the
-    /// [`PutError`] with each error's line.
+    /// [`PutError`] with each error's line. A schema that breaks stored GraphQL queries is
+    /// [`Error::Conflict`], which names them.
     pub fn put(&self, config: Config, change: Change) -> Result<(Saved, Vec<String>)> {
+        self.put_with(config, change, false)
+    }
+
+    /// [`put`](Self::put), which with `force` installs a schema that breaks stored GraphQL
+    /// queries. Their runs are refused until they fit the installed schema again.
+    pub fn put_with(
+        &self,
+        config: Config,
+        change: Change,
+        force: bool,
+    ) -> Result<(Saved, Vec<String>)> {
+        let state = self.ds.state();
+        let _held = state.graphql_definitions.lock();
+        let before = if force { None } else { self.current() };
+        let accept =
+            |after: &Compiled| refuse_broken(before.as_deref(), Some(after), &state.queries.list());
         let backing = Backing::of(self.ds.write_guard(), self.ds.store(), &config.data_graph);
         let backs = |c: &str, p: &str, i: bool| backing.backs(c, p, i);
-        self.ds
-            .state()
+        state
             .graphql
-            .put_checked(config, change, &backs)
+            .put_accepted(config, change, &backs, &accept)
             .map_err(|e| match e {
                 PutError::Engine(e) => e,
                 e => Error::Component(Box::new(
@@ -128,6 +162,44 @@ impl GraphQl {
             }),
         };
         Ok(sparkles_graphql::execute(&c, req, &opts, resolve))
+    }
+
+    /// Run the stored GraphQL query `name` at its latest version, or at `version` while it
+    /// is kept, with `variables`. A definition that the installed schema no longer admits
+    /// answers with the error code `STORED_QUERY_INVALID`, and a missing or SPARQL
+    /// definition is an error.
+    pub fn run_stored(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        variables: serde_json::Map<String, serde_json::Value>,
+        opts: &Options,
+    ) -> Result<Response> {
+        let stored = self
+            .ds
+            .queries()
+            .get(name, version)
+            .ok_or_else(|| Error::NotFound(format!("no stored query '{name}'")))?;
+        if !stored.definition.is_graphql() {
+            return Err(Error::invalid(format!(
+                "'{name}' is a stored SPARQL definition"
+            )));
+        }
+        let schema = self.compiled()?.ok_or_else(|| {
+            Error::Conflict(format!(
+                "the stored query '{name}' needs a GraphQL schema, and none is installed"
+            ))
+        })?;
+        match schema.stored_request(name, &stored.definition, variables) {
+            Ok(req) => self.execute(
+                &req,
+                &Options {
+                    stored: stored.definition.visibility.is_dataset(),
+                    ..opts.clone()
+                },
+            ),
+            Err(e) => Ok(Response::refused(&e)),
+        }
     }
 
     /// A mapping schema drafted from SHACL shapes or from the data, with the commit it

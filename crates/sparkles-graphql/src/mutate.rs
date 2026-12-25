@@ -1141,6 +1141,7 @@ pub fn mutate(
     let limits = opts.limits.with(&c.config.limits);
     let graph = c.config.write_graph()?;
     let checked = (|| -> Result<_, Failure> {
+        crate::admit_document(c, opts)?;
         let doc = c.parse_document(&req.query, req.operation_name.as_deref(), opts.get)?;
         let op = crate::operation(&doc, req)?;
         let Some(graph) = graph.filter(|_| op.is_mutation()) else {

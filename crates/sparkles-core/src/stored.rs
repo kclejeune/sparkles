@@ -13,6 +13,11 @@
 //! message, the dataset's head commit when it was saved and a digest that chains the
 //! versions, in the manner of commit identity. The last [`MAX_VERSIONS`] versions are
 //! kept.
+//!
+//! A definition with `language: "graphql"` holds a GraphQL document (spec C03 §11). Its
+//! parameters are the operation's variables, and the GraphQL adapter validates it and
+//! runs it. This module checks its shape only, and [`Definition::bind`] refuses it, so no
+//! SPARQL path runs one.
 
 use crate::access::{Reservation, preparation::term_heap_bytes};
 use crate::error::{Error, Result};
@@ -33,8 +38,9 @@ pub const FILE: &str = "queries.json";
 
 /// Version of the file's JSON shape. Format 2 adds `kind`, list parameters, `owner`
 /// and `visibility`. Format 3 adds `preconditions` and `review` of stored updates, and
-/// `metric`.
-pub const FORMAT: u32 = 3;
+/// `metric`. Format 4 adds `language` and `operationName`, and only a file that holds a
+/// GraphQL definition is written as format 4.
+pub const FORMAT: u32 = 4;
 
 /// Versions kept per query; older ones are dropped.
 pub const MAX_VERSIONS: usize = 100;
@@ -122,6 +128,16 @@ pub const RESERVED_UPDATE: &[&str] = &[
     "geoDefaultGeometry",
     "maxInferred",
     "threads",
+];
+
+/// The further request parameters of a stored GraphQL query's run, over HTTP and MCP,
+/// which no variable of its operation may be named.
+pub const RESERVED_GRAPHQL: &[&str] = &[
+    "branch",
+    "explain",
+    "extensions",
+    "operationName",
+    "variables",
 ];
 
 /// The most list parameters one definition may declare. Each adds one `VALUES` join, so
@@ -303,6 +319,21 @@ impl DefKind {
     }
 }
 
+/// The language of a stored definition's text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Sparql,
+    Graphql,
+}
+
+impl Language {
+    pub fn is_sparql(&self) -> bool {
+        *self == Language::Sparql
+    }
+}
+
 /// Who may see a stored definition.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -394,7 +425,16 @@ impl UpdateCondition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Definition {
+    /// The SPARQL text, or the GraphQL document, which a client may also send as
+    /// `document`.
+    #[serde(alias = "document")]
     pub query: String,
+    /// `"sparql"` (default) or `"graphql"`.
+    #[serde(default, skip_serializing_if = "Language::is_sparql")]
+    pub language: Language,
+    /// GraphQL: the operation to run, when the document has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Parameters by variable name (without `?`).
@@ -438,7 +478,7 @@ pub struct Definition {
     pub metric: Option<metric::Metric>,
 }
 
-/// The kind of a stored definition's SPARQL text after checking.
+/// The kind of a stored definition's text after checking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Kind {
@@ -447,6 +487,8 @@ pub enum Kind {
     Construct,
     Describe,
     Update,
+    /// A GraphQL document, whose operation is a query.
+    Graphql,
 }
 
 /// A query name: `[A-Za-z0-9_-]`, starting with a letter or digit, at most
@@ -589,9 +631,47 @@ fn has_where_clause(ops: &[spargebra::GraphUpdateOperation]) -> bool {
 }
 
 impl Definition {
+    /// Whether the text is a GraphQL document.
+    pub fn is_graphql(&self) -> bool {
+        self.language == Language::Graphql
+    }
+
+    /// The checks of a GraphQL definition that need no schema. The adapter validates the
+    /// document against the installed schema.
+    fn check_graphql(&self) -> Result<Kind> {
+        if self.kind != DefKind::Query {
+            return Err(invalid(
+                "a GraphQL definition has kind \"query\"; mutations are not stored",
+            ));
+        }
+        if !self.preconditions.is_empty() || self.review {
+            return Err(invalid(
+                "preconditions and review apply to stored updates only",
+            ));
+        }
+        if self.metric.is_some() {
+            return Err(invalid("metric: the facts of a metric are a SPARQL SELECT"));
+        }
+        if self.query.trim().is_empty() {
+            return Err(invalid("the GraphQL document is empty"));
+        }
+        if !self.parameters.is_empty() {
+            return Err(invalid(
+                "parameters: the parameters of a GraphQL definition are the variables of its operation",
+            ));
+        }
+        if self.results.is_some() {
+            return Err(invalid(
+                "results: a GraphQL definition answers with a GraphQL response and has no result format",
+            ));
+        }
+        Ok(Kind::Graphql)
+    }
+
     /// Check the definition: the text is one query (or one update when `kind` is
     /// `"update"`), every parameter is a variable of it that the query does not assign,
-    /// and defaults, allowed values and the result format fit. Returns the kind.
+    /// and defaults, allowed values and the result format fit. Returns the kind. Of a
+    /// GraphQL definition this checks only what needs no schema.
     pub fn check(&self) -> Result<Kind> {
         if self.query.len() > MAX_QUERY_BYTES {
             return Err(invalid(format!("query: at most {MAX_QUERY_BYTES} bytes")));
@@ -610,6 +690,17 @@ impl Definition {
                     "questions: a question has at most {MAX_QUESTION_CHARS} characters"
                 )));
             }
+        }
+        if self.visibility == Visibility::Private && self.owner.is_none() {
+            return Err(invalid("a private definition must have an owner"));
+        }
+        if self.is_graphql() {
+            return self.check_graphql();
+        }
+        if self.operation_name.is_some() {
+            return Err(invalid(
+                "operationName applies to language \"graphql\" only",
+            ));
         }
         let (kind, assigns) = match self.kind {
             DefKind::Query => {
@@ -773,7 +864,7 @@ impl Definition {
         }
         if let Some(r) = &self.results {
             match kind {
-                Kind::Update => {
+                Kind::Update | Kind::Graphql => {
                     return Err(invalid(
                         "results: an update definition does not have a result format",
                     ));
@@ -795,9 +886,6 @@ impl Definition {
                     }
                 }
             }
-        }
-        if self.visibility == Visibility::Private && self.owner.is_none() {
-            return Err(invalid("a private definition must have an owner"));
         }
         Ok(kind)
     }
@@ -844,6 +932,11 @@ impl Definition {
         mut held: Option<&mut Reservation>,
         prefix_bytes: u64,
     ) -> Result<Bindings> {
+        if self.is_graphql() {
+            return Err(invalid(
+                "a stored GraphQL query does not run as SPARQL; run it through the GraphQL endpoint",
+            ));
+        }
         for k in given.keys() {
             if let Some(h) = &held {
                 h.preparation().check()?;
