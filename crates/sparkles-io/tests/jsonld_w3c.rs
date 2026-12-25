@@ -3,8 +3,8 @@
 //!
 //! `SPARKLES_JSONLD_SUITES` names a directory that holds the two checkouts as
 //! `json-ld-api` and `json-ld-framing`. Without it the tests read
-//! `.artifacts/test-suites/w3c`, where `scripts/fetch-test-suites.sh` puts them, and they
-//! are skipped when neither exists. `SPARKLES_JSONLD_FILTER=substr` restricts the run to
+//! `.artifacts/test-suites/w3c`, where `scripts/fetch-test-suites.sh` puts them, and are
+//! skipped when the suites are not there. With it, a missing manifest fails the run. `SPARKLES_JSONLD_FILTER=substr` restricts the run to
 //! ids such as `compact/t0001` that contain `substr`, and `SPARKLES_JSONLD_VERBOSE=1`
 //! also prints the skipped tests and the known failures.
 //!
@@ -18,15 +18,17 @@
 //!   redirects of a document loader that Sparkles does not have;
 //! * `html-manifest`, which tests JSON-LD in the script elements of HTML pages.
 //!
-//! Results compare as the suites define it. The order of map entries and of arrays
-//! matters only for `@list`, blank nodes match up to their labels, and the datasets of
-//! `toRdf` match by RDFC-1.0 canonicalization. A failure that
+//! Results compare as the suites define it. The order of an array matters only in `@list`
+//! and in a JSON literal, blank nodes match up to their labels, and the datasets of
+//! `toRdf` match by RDFC-1.0 canonicalization. A compacted document does not show which of
+//! its strings are blank nodes or which arrays are ordered, so it also has to expand to
+//! what the expected document expands to. A failure that
 //! `tests/jsonld-known-failures.txt` lists with its reason does not fail the run.
 
 use oxrdf::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
-use oxrdf::{Dataset, Quad};
+use oxrdf::{Dataset, GraphName, Quad};
 use oxrdfio::{RdfFormat, RdfParser};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sparkles_io::jsonld::{
     self, ContextLoader, JsonLdError, LoadError, Options, RdfDirection, RemoteDocument,
 };
@@ -157,8 +159,18 @@ impl Test<'_> {
 /// What a test produced, or how the algorithm failed.
 type Produced = Result<Value, JsonLdError>;
 
-/// Compare a JSON result with the expected file, or an error with the expected code.
+/// Compare an expanded result with the expected file, or an error with the expected code.
 fn check(test: &Test<'_>, produced: Produced) -> Result<(), String> {
+    check_with(test, produced, |actual, expected| {
+        Ok(canonical(actual) == canonical(expected))
+    })
+}
+
+fn check_with(
+    test: &Test<'_>,
+    produced: Produced,
+    same: impl FnOnce(&Value, &Value) -> Result<bool, String>,
+) -> Result<(), String> {
     if let Some(code) = test.text("expectErrorCode") {
         return match produced {
             Ok(v) => Err(format!("expected the error '{code}', got {v}")),
@@ -168,30 +180,27 @@ fn check(test: &Test<'_>, produced: Produced) -> Result<(), String> {
     }
     let actual = produced.map_err(|e| e.to_string())?;
     let expected = test.json("expect")?;
-    if canonical(&actual) == canonical(&expected) {
+    if same(&actual, &expected)? {
         Ok(())
     } else {
         Err(format!("expected {expected}\n    got      {actual}"))
     }
 }
 
-/// [`check`], and for a compacted result also the expansion of both sides, where the order
-/// of a list shows whatever term holds it.
+/// [`check`] for a compacted result: the documents have to be alike, and what they expand
+/// to the same, where each literal and the order of each list shows.
 fn check_compacted(test: &Test<'_>, options: &Options, produced: Produced) -> Result<(), String> {
-    let again = produced.as_ref().ok().cloned();
-    check(test, produced)?;
-    let Some(actual) = again else { return Ok(()) };
-    // a framed result can hold null where it stood for a missing value
-    let expand = |v: &Value| jsonld::expand(v, options).map_err(|e| format!("expanding: {e}"));
-    let expected = expand(&test.json("expect")?)?;
-    let actual = expand(&actual)?;
-    if canonical(&actual) == canonical(&expected) {
-        Ok(())
-    } else {
-        Err(format!(
-            "the result expands to {actual}\n    and not to {expected}"
-        ))
-    }
+    check_with(test, produced, |actual, expected| {
+        let expand = |v: &Value| jsonld::expand(v, options).map_err(|e| format!("expanding: {e}"));
+        let (long_actual, long_expected) = (expand(actual)?, expand(expected)?);
+        if canonical(&long_actual) != canonical(&long_expected) {
+            return Err(format!(
+                "the result expands to {long_actual}\n    and not to {long_expected}"
+            ));
+        }
+        Ok(canonical_compacted(actual, &long_actual)
+            == canonical_compacted(expected, &long_expected))
+    })
 }
 
 fn expand(test: &Test<'_>) -> Result<(), String> {
@@ -211,7 +220,10 @@ fn flatten(test: &Test<'_>) -> Result<(), String> {
     };
     let options = test.options()?;
     let result = jsonld::flatten(&test.json("input")?, context.as_ref(), &options);
-    check(test, result)
+    match context {
+        Some(_) => check_compacted(test, &options, result),
+        None => check(test, result),
+    }
 }
 
 fn frame(test: &Test<'_>) -> Result<(), String> {
@@ -243,7 +255,13 @@ fn to_rdf(test: &Test<'_>) -> Result<(), String> {
         jsonld::to_generalized_rdf(&input, &options).map(|quads| {
             quads
                 .iter()
-                .map(|q| format!("{} {} {} .\n", q.subject, q.predicate, q.object))
+                .map(|q| {
+                    let graph = match &q.graph_name {
+                        GraphName::DefaultGraph => String::new(),
+                        name => format!(" {name}"),
+                    };
+                    format!("{} {} {}{graph} .\n", q.subject, q.predicate, q.object)
+                })
                 .collect::<String>()
         })
     } else {
@@ -274,16 +292,43 @@ fn parse_quads(text: &str) -> Result<Vec<Quad>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The canonical dataset of N-Quads. A triple of generalized RDF, whose predicate is a
-/// blank node, stands as a node with the three terms, which RDF can hold.
+/// The terms of a line of N-Quads, without the final dot.
+fn terms(line: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() && !rest.starts_with(['.', '#']) {
+        // a literal goes on after its closing quote, and an IRI may hold no space
+        let mut escaped = false;
+        let mut quoted = false;
+        let end = rest.char_indices().find(|(_, c)| {
+            if quoted && escaped {
+                escaped = false;
+            } else if quoted && *c == '\\' {
+                escaped = true;
+            } else if *c == '"' {
+                quoted = !quoted;
+            }
+            !quoted && c.is_whitespace()
+        });
+        let (term, after) = rest.split_at(end.map_or(rest.len(), |(i, _)| i));
+        terms.push(term);
+        rest = after.trim_start();
+    }
+    terms
+}
+
+/// The canonical dataset of N-Quads. A quad of generalized RDF, whose predicate is a blank
+/// node, stands as a node with the three terms in the same graph, which RDF can hold.
 fn dataset(text: &str) -> Result<Dataset, String> {
     let mut plain = String::new();
     for (i, line) in text.lines().enumerate() {
-        let mut terms = line.trim().trim_end_matches('.').trim().splitn(3, ' ');
-        match (terms.next(), terms.next(), terms.next()) {
-            (Some(s), Some(p), Some(o)) if p.starts_with("_:") => {
+        match terms(line).as_slice() {
+            [s, p, o, graph @ ..] if p.starts_with("_:") => {
+                let graph = graph.first().copied().unwrap_or_default();
                 for (role, term) in [("s", s), ("p", p), ("o", o)] {
-                    plain.push_str(&format!("_:statement{i} <urn:{role}> {term} .\n"));
+                    plain.push_str(&format!(
+                        "_:generalized{i} <urn:generalized:{role}> {term} {graph} .\n"
+                    ));
                 }
             }
             _ => {
@@ -299,20 +344,53 @@ fn dataset(text: &str) -> Result<Dataset, String> {
     Ok(dataset)
 }
 
+#[test]
+fn generalized_quads_keep_their_graph_and_their_literals() {
+    let same = |a: &str, b: &str| dataset(a).unwrap() == dataset(b).unwrap();
+    let a = "<http://s/> _:p \"a \\\" . b\"@en <http://g/> .\n";
+    assert!(same(a, &a.replace("_:p", "_:q")));
+    assert!(!same(a, &a.replace("<http://g/> ", "")));
+    assert!(!same(a, &a.replace("http://g/", "http://h/")));
+    assert!(!same(a, &a.replace(" . b", " . c")));
+}
+
 // ------------------------------------------------------------ comparing JSON-LD ----
 
-/// A text that two documents share exactly when they are equal up to the order of what
-/// has none and the labels of blank nodes. Each label is replaced by a hash of what the
-/// document says about it, refined until the labels of neighbours count too.
+/// The hash that stands for each blank node label.
+type Colors = BTreeMap<String, u64>;
+
+/// A text that two expanded documents share exactly when they are equal up to the order of
+/// what has none and the labels of blank nodes. Each label is replaced by a hash of what
+/// the document says about it, refined until the labels of neighbours count too. A string
+/// is a label only where an identifier stands, and never in a literal.
 fn canonical(document: &Value) -> String {
+    write(document, Place::Expanded, &recolored(&colors(document)))
+}
+
+/// The same for a compacted document, given what it expands to. The strings that are
+/// labels in the expanded document count as labels wherever they stand here, and the order
+/// of every array but that of `@list` is left out. The expanded documents have to be
+/// compared for the rest.
+fn canonical_compacted(document: &Value, expanded: &Value) -> String {
+    write(document, Place::Compacted, &recolored(&colors(expanded)))
+}
+
+fn recolored(colors: &Colors) -> impl Fn(&str) -> String {
+    move |label| match colors.get(label) {
+        Some(color) => format!("_:{color:x}"),
+        None => label.to_string(),
+    }
+}
+
+fn colors(expanded: &Value) -> Colors {
     let mut labels = BTreeSet::new();
-    collect_labels(document, &mut labels);
-    let mut colors: BTreeMap<String, u64> = labels.into_iter().map(|l| (l, 0)).collect();
+    collect_labels(expanded, &mut labels);
+    let mut colors: Colors = labels.into_iter().map(|l| (l, 0)).collect();
     for _ in 0..4 {
         let mut next = BTreeMap::new();
         for label in colors.keys() {
             let mut around = Vec::new();
-            describe(document, label, &colors, &mut around);
+            describe(expanded, label, &colors, &mut around);
             around.sort();
             let mut hasher = DefaultHasher::new();
             around.hash(&mut hasher);
@@ -320,23 +398,42 @@ fn canonical(document: &Value) -> String {
         }
         colors = next;
     }
-    write(document, false, &|label| match colors.get(label) {
-        Some(color) => format!("_:{color:x}"),
-        None => label.to_string(),
-    })
+    colors
+}
+
+/// The entries of a map in an expanded document that can hold labels.
+fn labelled(map: &serde_json::Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    map.iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "@value" | "@index" | "@language" | "@direction"))
+}
+
+fn is_identifier(key: &str) -> bool {
+    matches!(key, "@id" | "@type")
+}
+
+/// The items of an array, or the value itself.
+fn items(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(a) => a,
+        v => std::slice::from_ref(v),
+    }
 }
 
 fn collect_labels(value: &Value, labels: &mut BTreeSet<String>) {
     match value {
-        Value::String(s) if s.starts_with("_:") => {
-            labels.insert(s.clone());
-        }
         Value::Array(a) => a.iter().for_each(|v| collect_labels(v, labels)),
         Value::Object(m) => {
-            for (k, v) in m {
-                if k.starts_with("_:") {
-                    labels.insert(k.clone());
-                }
+            for (k, v) in labelled(m) {
+                let identifiers = items(v)
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|_| is_identifier(k));
+                labels.extend(
+                    identifiers
+                        .chain([k.as_str()])
+                        .filter(|s| s.starts_with("_:"))
+                        .map(str::to_string),
+                );
                 collect_labels(v, labels);
             }
         }
@@ -344,17 +441,25 @@ fn collect_labels(value: &Value, labels: &mut BTreeSet<String>) {
     }
 }
 
+/// Whether the value of an entry is `label`, or refers to it directly or in a list.
+fn mentions(key: &str, value: &Value, label: &str) -> bool {
+    items(value).iter().any(|v| match v {
+        Value::String(s) => is_identifier(key) && s == label,
+        Value::Object(m) => {
+            m.get("@id").is_some_and(|id| id == label)
+                || m.get("@list").is_some_and(|l| mentions("@list", l, label))
+        }
+        _ => false,
+    })
+}
+
 /// The maps that name `label` in an entry or as a key, with that label marked.
-fn describe(value: &Value, label: &str, colors: &BTreeMap<String, u64>, out: &mut Vec<String>) {
+fn describe(value: &Value, label: &str, colors: &Colors, out: &mut Vec<String>) {
     match value {
         Value::Array(a) => a.iter().for_each(|v| describe(v, label, colors, out)),
         Value::Object(m) => {
-            let names = |v: &Value| match v {
-                Value::Array(a) => a.iter().any(|v| v == label),
-                v => v == label,
-            };
-            if m.iter().any(|(k, v)| k == label || names(v)) {
-                out.push(write(value, false, &|other| {
+            if labelled(m).any(|(k, v)| k == label || mentions(k, v, label)) {
+                out.push(write(value, Place::Expanded, &|other| {
                     if other == label {
                         return "_:this".to_string();
                     }
@@ -362,30 +467,75 @@ fn describe(value: &Value, label: &str, colors: &BTreeMap<String, u64>, out: &mu
                     format!("_:{color:x}")
                 }));
             }
-            m.values().for_each(|v| describe(v, label, colors, out));
+            labelled(m).for_each(|(_, v)| describe(v, label, colors, out));
         }
         _ => {}
     }
 }
 
-fn write(value: &Value, ordered: bool, label: &dyn Fn(&str) -> String) -> String {
-    let name = |s: &str| {
-        let s = match s.starts_with("_:") {
-            true => label(s),
-            false => s.to_string(),
-        };
-        Value::from(s).to_string()
+/// Where a value stands, which decides whether its strings are labels and its arrays
+/// ordered.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// In an expanded document, outside what the others name.
+    Expanded,
+    /// The items of `@list` in an expanded document.
+    List,
+    /// The value of `@id` or `@type`.
+    Identifier,
+    /// In a literal, where everything is what it says.
+    Literal,
+    /// In a compacted document, whose terms do not tell these apart.
+    Compacted,
+    /// The items of `@list` in a compacted document.
+    CompactedList,
+}
+
+impl Place {
+    /// The place of the value of an entry.
+    fn entry(self, key: &str) -> Place {
+        match (self, key) {
+            (Place::Literal, _) | (_, "@value" | "@index" | "@direction") => Place::Literal,
+            (Place::Compacted | Place::CompactedList, "@list") => Place::CompactedList,
+            (Place::Compacted | Place::CompactedList, _) => Place::Compacted,
+            (_, "@list") => Place::List,
+            (_, "@id" | "@type") => Place::Identifier,
+            _ => Place::Expanded,
+        }
+    }
+
+    /// The place of an item of an array.
+    fn item(self) -> Place {
+        match self {
+            Place::List => Place::Expanded,
+            Place::CompactedList => Place::Compacted,
+            place => place,
+        }
+    }
+}
+
+fn write(value: &Value, place: Place, label: &dyn Fn(&str) -> String) -> String {
+    let quote = |s: &str| Value::from(s).to_string();
+    let name = |s: &str, is_label: bool| match is_label && s.starts_with("_:") {
+        true => quote(&label(s)),
+        false => quote(s),
     };
     match value {
-        Value::String(s) => name(s),
+        Value::String(s) => name(
+            s,
+            matches!(
+                place,
+                Place::Identifier | Place::Compacted | Place::CompactedList
+            ),
+        ),
         // 1 and 1.0 are one JSON number
         Value::Number(n) => match n.as_f64() {
             Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
             _ => n.to_string(),
         },
         Value::Array(a) => {
-            let mut items: Vec<_> = a.iter().map(|v| write(v, false, label)).collect();
-            if !ordered {
+            let mut items: Vec<_> = a.iter().map(|v| write(v, place.item(), label)).collect();
+            if !matches!(place, Place::List | Place::CompactedList | Place::Literal) {
                 items.sort();
             }
             format!("[{}]", items.join(","))
@@ -395,12 +545,12 @@ fn write(value: &Value, ordered: bool, label: &dyn Fn(&str) -> String) -> String
                 .iter()
                 .map(|(k, v)| {
                     let v = match v {
-                        Value::String(s) if k == "@language" => {
-                            Value::from(s.to_lowercase()).to_string()
+                        Value::String(s) if k == "@language" && place != Place::Literal => {
+                            quote(&s.to_lowercase())
                         }
-                        v => write(v, k == "@list", label),
+                        v => write(v, place.entry(k), label),
                     };
-                    format!("{}:{v}", name(k))
+                    format!("{}:{v}", name(k, place != Place::Literal))
                 })
                 .collect();
             entries.sort();
@@ -412,14 +562,43 @@ fn write(value: &Value, ordered: bool, label: &dyn Fn(&str) -> String) -> String
 
 #[test]
 fn the_comparison_ignores_labels_and_order() {
-    let json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
-    let a = json(r#"[{"@id": "_:a", "p": [1, {"@id": "_:b"}]}, {"@id": "_:b", "q": 2.0}]"#);
-    let b = json(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:a"}, 1]}]"#);
-    let c = json(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:x"}, 1]}]"#);
+    let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let a = parse(r#"[{"@id": "_:a", "p": [1, {"@id": "_:b"}]}, {"@id": "_:b", "q": 2.0}]"#);
+    let b = parse(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:a"}, 1]}]"#);
+    let c = parse(r#"[{"@id": "_:a", "q": 2}, {"@id": "_:x", "p": [{"@id": "_:x"}, 1]}]"#);
     assert_eq!(canonical(&a), canonical(&b));
     assert_ne!(canonical(&a), canonical(&c));
-    let list = |s: &str| canonical(&json(&format!(r#"{{"@list": {s}}}"#)));
+    let list = |s: &str| canonical(&parse(&format!(r#"{{"@list": {s}}}"#)));
     assert_ne!(list("[1, 2]"), list("[2, 1]"));
+}
+
+#[test]
+fn the_comparison_reads_literals_as_they_are() {
+    let value = |v: Value| canonical(&json!([{"@id": "_:a", "p": [{"@value": v}]}]));
+    assert_ne!(value(json!("_:a")), value(json!("_:b")));
+    let literal =
+        |v: Value| canonical(&json!([{"@id": "_:a", "p": [{"@type": "@json", "@value": v}]}]));
+    assert_ne!(literal(json!([1, 2])), literal(json!([2, 1])));
+    assert_ne!(
+        literal(json!({"@id": "_:a"})),
+        literal(json!({"@id": "_:b"}))
+    );
+    assert_ne!(
+        literal(json!({"@list": [[1, 2]]})),
+        literal(json!({"@list": [[2, 1]]}))
+    );
+    assert_eq!(
+        literal(json!({"a": 1, "b": 2.0})),
+        literal(json!({"b": 2, "a": 1}))
+    );
+    // two nodes that differ only in what refers to them
+    let refer = |x: &str, y: &str| {
+        canonical(&json!([
+            {"@id": "http://a/", "p": [{"@id": x}], "q": [{"@list": [{"@id": y}, {"@id": x}]}]},
+            {"@id": "http://b/", "p": [{"@id": "_:x"}]}
+        ]))
+    };
+    assert_ne!(refer("_:x", "_:y"), refer("_:y", "_:x"));
 }
 
 // ----------------------------------------------------------------- the manifests ----
@@ -453,7 +632,13 @@ fn skip_reason(group: &str, test: &Test<'_>) -> Option<&'static str> {
 
 fn run(group: &str, base: &str, f: fn(&Test<'_>) -> Result<(), String>) {
     let manifest = format!("{base}{group}-manifest.jsonld");
-    if !file_of(&manifest).is_some_and(|p| p.is_file()) {
+    let file = file_of(&manifest).unwrap();
+    if !file.is_file() {
+        assert!(
+            std::env::var_os("SPARKLES_JSONLD_SUITES").is_none(),
+            "SPARKLES_JSONLD_SUITES has no {}",
+            file.display()
+        );
         eprintln!("JSON-LD suites not found (set SPARKLES_JSONLD_SUITES); skipping {group}");
         return;
     }
