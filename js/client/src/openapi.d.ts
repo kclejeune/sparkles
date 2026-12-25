@@ -3570,7 +3570,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Inspect a running query
-         * @description One active query of the caller, or of anyone for a server administrator. A query that was sent with `Sparkles-Progress: true` also has its plan, the counts of its operators and the operators that take the most time, and stays readable for 60 seconds after its end with `state: "ended"`. `Accept: text/event-stream` follows such a query. A `plan` event holds the planned tree, a `progress` event every 250 ms holds the operators that changed, and an `end` event holds the outcome, every operator and the executed plan. An `error` event with code `access-changed` ends the stream of a caller who lost access. The stream waits up to 5 seconds for a query that has not arrived, and answers `409` with code `no-progress` for a query without the header.
+         * @description One active query of the caller, or of anyone for a server administrator. A query that was sent with `Sparkles-Progress: true` also has its plan, the counts of its operators and the operators that take the most time, and stays readable for 60 seconds after its end with `state: "ended"`. `Accept: text/event-stream` follows such a query. A `plan` event holds the planned tree, a `progress` event every 250 ms holds the operators that changed, and an `end` event holds the outcome, every operator and the executed plan. An `error` event with code `access-changed` ends the stream of a caller who may no longer read everything that the query could when it was sent. Such a caller gets the JSON entry of an active query without its progress, `403` with that code for a stream, and `404` for an ended query. The stream waits up to 5 seconds for a query that has not arrived, and answers `409` with code `no-progress` for a query without the header.
          */
         get: operations["getRunningQuery"];
         put?: never;
@@ -34038,7 +34038,7 @@ export interface operations {
                 default?: components["parameters"]["gspDefault"];
             };
             header?: {
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
@@ -34273,7 +34273,7 @@ export interface operations {
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
                 "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
@@ -36774,7 +36774,7 @@ export interface operations {
                 "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
             };
             path: {
@@ -36901,7 +36901,7 @@ export interface operations {
                 "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
@@ -37076,7 +37076,7 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
@@ -37178,7 +37178,7 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
@@ -37530,7 +37530,7 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];
@@ -37632,7 +37632,7 @@ export interface operations {
                 "force-accept"?: string;
             };
             header?: {
-                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`. */
+                /** @description `true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`. */
                 "Sparkles-Progress"?: boolean;
                 /** @description Header form of `minCommit`: minimum commit sequence a read must observe. */
                 "Sparkles-Min-Commit"?: components["parameters"]["sparklesMinCommit"];

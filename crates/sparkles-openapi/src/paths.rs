@@ -107,7 +107,7 @@ pub(super) fn progress_header(o: Op) -> Op {
     o.header(
         "Sparkles-Progress",
         boolean(),
-        "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`.",
+        "`true` makes the query report its operators while it runs, at `GET /$/running/{id}` under the `X-Request-Id` of the request. Any value but `true` and `false` answers `400`, and so does `true` with `provenance`.",
     )
 }
 
