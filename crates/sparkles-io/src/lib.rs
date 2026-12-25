@@ -1,9 +1,11 @@
 //! Standalone RDF/SPARQL format parsing, serialization, compression codecs, nesting
-//! depth guards, Jena binary/XML formats, and streaming/parallel RDF I/O.
+//! depth guards, Jena binary/XML formats, the JSON-LD 1.1 algorithms, and streaming/parallel
+//! RDF I/O.
 
 pub mod codec;
 pub mod io;
 pub mod jena_formats;
+pub mod jsonld;
 #[doc(hidden)]
 pub mod mapping;
 pub mod nesting;

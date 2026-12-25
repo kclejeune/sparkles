@@ -6180,6 +6180,7 @@ dependencies = [
  "serde_json",
  "spargebra",
  "sparkles-ontology",
+ "stacker",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

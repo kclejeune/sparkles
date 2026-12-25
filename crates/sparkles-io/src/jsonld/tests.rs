@@ -1,0 +1,1094 @@
+use super::*;
+use oxrdf::{BlankNode, GraphName, Literal, NamedNode, Term, Triple};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+fn options() -> Options {
+    Options::default()
+}
+
+fn expanded(input: Value) -> Value {
+    expand(&input, &options()).unwrap()
+}
+
+/// Compact without the `@context` entry of the result.
+fn compacted(input: Value, context: Value) -> Value {
+    let mut result = compact(&input, &context, &options()).unwrap();
+    result.as_object_mut().unwrap().remove("@context");
+    result
+}
+
+fn framed(input: Value, frame_: Value) -> Value {
+    let mut result = frame(&input, &frame_, &options()).unwrap();
+    result.as_object_mut().unwrap().remove("@context");
+    result
+}
+
+#[track_caller]
+fn expand_fails(input: Value, code: ErrorCode) {
+    let error = expand(&input, &options()).unwrap_err();
+    assert_eq!(error.code(), Some(code), "{error}");
+}
+
+fn iri(s: &str) -> NamedNode {
+    NamedNode::new(s).unwrap()
+}
+
+fn quad(s: &str, p: &str, o: impl Into<Term>) -> Quad {
+    let subject: NamedOrBlankNode = match s.strip_prefix("_:") {
+        Some(b) => BlankNode::new(b).unwrap().into(),
+        None => iri(s).into(),
+    };
+    Quad::new(subject, iri(p), o, GraphName::DefaultGraph)
+}
+
+fn blank(s: &str) -> BlankNode {
+    BlankNode::new(s).unwrap()
+}
+
+fn lines(quads: &[Quad]) -> BTreeSet<String> {
+    quads.iter().map(ToString::to_string).collect()
+}
+
+mod contexts {
+    use super::*;
+
+    #[test]
+    fn vocab_base_language_and_direction_apply() {
+        let result = expanded(json!({
+            "@context": {
+                "@vocab": "http://v.test/", "@base": "http://b.test/dir/",
+                "@language": "en", "@direction": "ltr",
+                "plain": {"@language": null, "@direction": null}
+            },
+            "@id": "../x", "@type": "T", "name": "n", "plain": "p"
+        }));
+        assert_eq!(
+            result,
+            json!([{
+                "@id": "http://b.test/x",
+                "@type": ["http://v.test/T"],
+                "http://v.test/name": [{"@value": "n", "@language": "en", "@direction": "ltr"}],
+                "http://v.test/plain": [{"@value": "p"}]
+            }])
+        );
+    }
+
+    #[test]
+    fn terms_can_refer_to_terms_defined_later() {
+        let result = expanded(json!({
+            "@context": {"a": "z:a", "z": "http://z.test/"},
+            "a": 1
+        }));
+        assert_eq!(result, json!([{"http://z.test/a": [{"@value": 1}]}]));
+    }
+
+    #[test]
+    fn cyclic_definitions_fail() {
+        expand_fails(
+            json!({"@context": {"a": "b:x", "b": "a:y"}, "a": 1}),
+            ErrorCode::CyclicIriMapping,
+        );
+    }
+
+    #[test]
+    fn protected_terms_cannot_change() {
+        let protected = json!({"@protected": true, "a": "http://a.test/"});
+        expand_fails(
+            json!({"@context": [protected, {"a": "http://b.test/"}], "a": 1}),
+            ErrorCode::ProtectedTermRedefinition,
+        );
+        expand_fails(
+            json!({"@context": [protected, null], "a": 1}),
+            ErrorCode::InvalidContextNullification,
+        );
+        // the same definition is no change
+        expanded(json!({"@context": [protected, {"a": "http://a.test/"}], "a": 1}));
+        // a property-scoped context may change it
+        let result = expanded(json!({
+            "@context": {
+                "@protected": true,
+                "a": "http://a.test/",
+                "p": {"@id": "http://p.test/", "@context": {"a": "http://c.test/"}}
+            },
+            "p": {"a": 1}
+        }));
+        assert_eq!(
+            result,
+            json!([{"http://p.test/": [{"http://c.test/": [{"@value": 1}]}]}])
+        );
+    }
+
+    #[test]
+    fn type_scoped_contexts_stop_at_nested_nodes_unless_they_propagate() {
+        let document = |propagate: Value| {
+            json!({
+                "@context": {
+                    "@vocab": "http://v.test/",
+                    "T": {"@context": {"@propagate": propagate, "x": "http://scoped.test/x"}}
+                },
+                "@type": "T", "x": 1, "p": {"x": 2}
+            })
+        };
+        assert_eq!(
+            expanded(document(json!(false)))[0]["http://v.test/p"],
+            json!([{"http://v.test/x": [{"@value": 2}]}])
+        );
+        assert_eq!(
+            expanded(document(json!(true)))[0]["http://v.test/p"],
+            json!([{"http://scoped.test/x": [{"@value": 2}]}])
+        );
+    }
+
+    #[test]
+    fn version_must_be_1_1() {
+        expand_fails(
+            json!({"@context": {"@version": 1.0}}),
+            ErrorCode::InvalidVersionValue,
+        );
+    }
+
+    #[test]
+    fn imports_merge_below_the_importing_context() {
+        let mut loader = MapLoader::new();
+        loader.insert(
+            "http://c.test/base",
+            json!({"@context": {"a": "http://a.test/", "b": "http://b.test/"}}),
+        );
+        let options = Options {
+            loader: Arc::new(loader),
+            ..options()
+        };
+        let input = json!({
+            "@context": {"@import": "http://c.test/base", "b": "http://own.test/"},
+            "a": 1, "b": 2
+        });
+        assert_eq!(
+            expand(&input, &options).unwrap(),
+            json!([{"http://a.test/": [{"@value": 1}], "http://own.test/": [{"@value": 2}]}])
+        );
+    }
+
+    #[test]
+    fn keywords_cannot_be_defined() {
+        expand_fails(
+            json!({"@context": {"@id": "http://a.test/"}}),
+            ErrorCode::KeywordRedefinition,
+        );
+        expand_fails(
+            json!({"@context": {"a": {"@id": "http://a.test/", "@container": ["@list", "@set"]}}}),
+            ErrorCode::InvalidContainerMapping,
+        );
+    }
+}
+
+mod security {
+    use super::*;
+
+    #[test]
+    fn no_remote_context_loads_by_default() {
+        let input = json!({"@context": "https://schema.org/", "name": "x"});
+        let error = expand(&input, &options()).unwrap_err();
+        assert!(matches!(error, JsonLdError::Load { .. }), "{error}");
+        assert_eq!(error.code(), Some(ErrorCode::LoadingRemoteContextFailed));
+    }
+
+    #[test]
+    fn contexts_that_load_each_other_end_at_the_limit() {
+        let mut loader = MapLoader::new();
+        loader
+            .insert("http://c.test/1", json!({"@context": "http://c.test/2"}))
+            .insert("http://c.test/2", json!({"@context": "http://c.test/1"}));
+        let options = Options {
+            loader: Arc::new(loader),
+            ..options()
+        };
+        let error = expand(&json!({"@context": "http://c.test/1"}), &options).unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::ContextOverflow));
+    }
+
+    #[test]
+    fn origins_match_whole() {
+        let mut policy = RemotePolicy::default();
+        assert!(!policy.permits("https://example.org/c"));
+        policy.allow_origin("https://example.org").unwrap();
+        assert!(policy.permits("https://example.org/c"));
+        assert!(policy.permits("https://EXAMPLE.org:443/c"));
+        for refused in [
+            "http://example.org/c",
+            "https://example.org.evil.test/c",
+            "https://example.org@evil.test/c",
+            "https://example.org:8443/c",
+            "file:///etc/passwd",
+            "//example.org/c",
+        ] {
+            assert!(!policy.permits(refused), "{refused}");
+        }
+        for invalid in ["https://example.org/path", "file:///", "example.org"] {
+            assert!(policy.allow_origin(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn redirects_out_of_the_policy_are_refused() {
+        let mut policy = RemotePolicy::default();
+        policy.allow_origin("https://example.org").unwrap();
+        let loader = PolicyLoader::new(policy, |_: &str| {
+            Ok(RemoteDocument {
+                document_url: "http://169.254.169.254/latest".into(),
+                document: Arc::new(json!({"@context": {}})),
+            })
+        });
+        assert!(loader.load("https://example.org/c").is_err());
+    }
+
+    #[test]
+    fn private_addresses_are_not_public() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fd00::1",
+            "2002:0a00:0001::",
+        ] {
+            let address = private.parse().unwrap();
+            assert!(!RemotePolicy::is_public_address(address), "{private}");
+        }
+        for public in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(
+                RemotePolicy::is_public_address(public.parse().unwrap()),
+                "{public}"
+            );
+        }
+    }
+
+    fn nested(depth: usize) -> Value {
+        (0..depth).fold(
+            json!({"http://p.test/": 1}),
+            |v, _| json!({"http://p.test/": v}),
+        )
+    }
+
+    #[test]
+    fn depth_steps_and_bytes_are_bounded() {
+        let error = expand(&nested(600), &options()).unwrap_err();
+        assert!(matches!(error, JsonLdError::Limit { .. }), "{error}");
+        expand(&nested(200), &options()).unwrap();
+        for limits in [
+            Limits {
+                max_steps: 20,
+                ..Limits::default()
+            },
+            Limits {
+                max_bytes: 500,
+                ..Limits::default()
+            },
+        ] {
+            let options = Options {
+                limits,
+                ..options()
+            };
+            let error = expand(&nested(50), &options).unwrap_err();
+            assert!(matches!(error, JsonLdError::Limit { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_set_flag_cancels() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let options = options().with_cancel_flag(flag);
+        let error = expand(&nested(1), &options).unwrap_err();
+        assert!(matches!(error, JsonLdError::Cancelled), "{error}");
+    }
+}
+
+mod expansion {
+    use super::*;
+
+    #[test]
+    fn containers_expand() {
+        let context = json!({
+            "@vocab": "http://v.test/",
+            "list": {"@container": "@list"},
+            "lang": {"@container": "@language"},
+            "index": {"@container": "@index"},
+            "id": {"@container": "@id"},
+            "type": {"@container": "@type"},
+            "graph": {"@container": "@graph"},
+            "by": {"@container": "@index", "@index": "key"}
+        });
+        let result = expanded(json!({
+            "@context": context,
+            "list": ["a", ["b"]],
+            "lang": {"en": "hi", "@none": "x"},
+            "index": {"i": "v"},
+            "id": {"http://i.test/": {"p": 1}},
+            "type": {"T": {"p": 1}},
+            "graph": {"p": 1},
+            "by": {"k": {"p": 1}}
+        }));
+        let p = json!([{"@value": 1}]);
+        assert_eq!(
+            result,
+            json!([{
+                "http://v.test/list": [{"@list": [{"@value": "a"}, {"@list": [{"@value": "b"}]}]}],
+                "http://v.test/lang": [{"@value": "x"}, {"@value": "hi", "@language": "en"}],
+                "http://v.test/index": [{"@value": "v", "@index": "i"}],
+                "http://v.test/id": [{"@id": "http://i.test/", "http://v.test/p": p}],
+                "http://v.test/type": [{"@type": ["http://v.test/T"], "http://v.test/p": p}],
+                "http://v.test/graph": [{"@graph": [{"http://v.test/p": p}]}],
+                "http://v.test/by": [{"http://v.test/key": [{"@value": "k"}], "http://v.test/p": p}]
+            }])
+        );
+    }
+
+    #[test]
+    fn nest_reverse_included_and_json_expand() {
+        let result = expanded(json!({
+            "@context": {
+                "@vocab": "http://v.test/",
+                "nested": "@nest",
+                "child": {"@reverse": "parent"},
+                "data": {"@type": "@json"}
+            },
+            "@id": "http://a.test/",
+            "nested": {"p": 1},
+            "child": {"@id": "http://b.test/"},
+            "data": {"@id": [null, 1.5]},
+            "@included": {"@id": "http://c.test/", "p": 2}
+        }));
+        assert_eq!(
+            result,
+            json!([{
+                "@id": "http://a.test/",
+                "http://v.test/p": [{"@value": 1}],
+                "@reverse": {"http://v.test/parent": [{"@id": "http://b.test/"}]},
+                "http://v.test/data": [{"@value": {"@id": [null, 1.5]}, "@type": "@json"}],
+                "@included": [{"@id": "http://c.test/", "http://v.test/p": [{"@value": 2}]}]
+            }])
+        );
+    }
+
+    #[test]
+    fn free_floating_values_disappear() {
+        assert_eq!(
+            expanded(json!(["a", {"@value": 1}, {"@id": "http://a.test/"}])),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn malformed_documents_fail() {
+        let p = "http://p.test/";
+        for (value, code) in [
+            (json!({"@id": 1}), ErrorCode::InvalidIdValue),
+            (json!({"@type": 1}), ErrorCode::InvalidTypeValue),
+            (
+                json!({p: {"@value": []}}),
+                ErrorCode::InvalidValueObjectValue,
+            ),
+            (
+                json!({p: {"@value": 1, "@language": "en"}}),
+                ErrorCode::InvalidLanguageTaggedValue,
+            ),
+            (
+                json!({p: {"@value": "a", "http://q.test/": 1}}),
+                ErrorCode::InvalidValueObject,
+            ),
+            (
+                json!({p: {"@list": [], "http://q.test/": 1}}),
+                ErrorCode::InvalidSetOrListObject,
+            ),
+            (json!({"@included": "a"}), ErrorCode::InvalidIncludedValue),
+            (json!({"@reverse": "a"}), ErrorCode::InvalidReverseValue),
+            (
+                json!({"@context": {"id": "@id"}, "@id": "http://a.test/", "id": "http://b.test/"}),
+                ErrorCode::CollidingKeywords,
+            ),
+        ] {
+            expand_fails(value, code);
+        }
+    }
+
+    #[test]
+    fn the_expand_context_applies_first() {
+        let options = Options {
+            expand_context: Some(json!({"@context": {"a": "http://a.test/"}})),
+            ..options()
+        };
+        assert_eq!(
+            expand(&json!({"a": 1}), &options).unwrap(),
+            json!([{"http://a.test/": [{"@value": 1}]}])
+        );
+    }
+}
+
+mod compaction {
+    use super::*;
+
+    #[test]
+    fn the_most_specific_term_is_chosen() {
+        let context = json!({
+            "p": "http://p.test/",
+            "p_en": {"@id": "http://p.test/", "@language": "en"},
+            "p_date": {"@id": "http://p.test/", "@type": "http://date.test/"},
+            "p_id": {"@id": "http://p.test/", "@type": "@id"},
+            "p_list": {"@id": "http://p.test/", "@container": "@list"}
+        });
+        let result = compacted(
+            json!([{"http://p.test/": [
+                {"@value": "plain"},
+                {"@value": "hi", "@language": "en"},
+                {"@value": "2020", "@type": "http://date.test/"},
+                {"@id": "http://x.test/"},
+                {"@list": [{"@value": 1}, {"@value": 2}]}
+            ]}]),
+            context,
+        );
+        assert_eq!(
+            result,
+            json!({
+                "p": "plain", "p_en": "hi", "p_date": "2020",
+                "p_id": "http://x.test/", "p_list": [1, 2]
+            })
+        );
+    }
+
+    #[test]
+    fn containers_round_trip() {
+        let context = json!({
+            "@vocab": "http://v.test/",
+            "lang": {"@container": "@language"},
+            "index": {"@container": "@index"},
+            "id": {"@container": "@id"},
+            "type": {"@container": "@type"},
+            "graph": {"@container": "@graph"},
+            "graphs": {"@container": ["@graph", "@id"]},
+            "by": {"@container": "@index", "@index": "key"},
+            "nested": {"@nest": "@nest"},
+            "child": {"@reverse": "parent"},
+            "set": {"@container": "@set"}
+        });
+        let body = json!({
+            "@id": "http://a.test/",
+            "@type": "T",
+            "lang": {"en": ["a", "b"], "de": "c"},
+            "index": {"i": "v", "@none": "w"},
+            "id": {"http://i.test/": {"p": 1}},
+            "type": {"T": {"p": 1}, "U": "http://u.test/"},
+            "graph": {"p": 1},
+            "graphs": {"http://g.test/": {"p": 1}},
+            "by": {"k": {"p": 1}},
+            "@nest": {"nested": 1},
+            "child": {"@id": "http://b.test/"},
+            "set": [1]
+        });
+        let mut document = body.clone();
+        document["@context"] = context.clone();
+        assert_eq!(compacted(document, context), body);
+    }
+
+    #[test]
+    fn iris_are_relative_to_the_base() {
+        let input = json!([{"@id": "http://b.test/x", "http://p.test/": [{"@value": 1}]}]);
+        let relative = Options {
+            base: Some("http://b.test/".into()),
+            ..options()
+        };
+        assert_eq!(compact(&input, &json!({}), &relative).unwrap()["@id"], "x");
+        let absolute = Options {
+            compact_to_relative: false,
+            ..relative
+        };
+        assert_eq!(
+            compact(&input, &json!({}), &absolute).unwrap()["@id"],
+            "http://b.test/x"
+        );
+    }
+
+    #[test]
+    fn arrays_stay_when_asked() {
+        let options = Options {
+            compact_arrays: false,
+            ..options()
+        };
+        let input = json!([{"http://p.test/": [{"@value": 1}]}]);
+        assert_eq!(
+            compact(&input, &json!({"p": "http://p.test/"}), &options).unwrap(),
+            json!({"@context": {"p": "http://p.test/"}, "@graph": [{"p": [1]}]})
+        );
+    }
+
+    #[test]
+    fn json_literals_keep_their_shape() {
+        let context = json!({"e": {"@id": "http://e.test/", "@type": "@json"}});
+        for literal in [json!([{"a": 1}]), json!(null), json!([]), json!("s")] {
+            let input = json!([{"http://e.test/": [{"@value": literal, "@type": "@json"}]}]);
+            assert_eq!(
+                compacted(input, context.clone()),
+                json!({"e": literal}),
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_list_is_not_lost() {
+        let context = json!({"l": {"@id": "http://l.test/", "@container": "@list"}});
+        let input = json!([{"http://l.test/": [
+            {"@list": [{"@value": 1}]}, {"@list": [{"@value": 2}]}
+        ]}]);
+        let result = compact(&input, &context, &options()).unwrap();
+        assert_eq!(result["l"], json!([1]));
+        assert_eq!(result["http://l.test/"], json!({"@list": [2]}));
+        let mut again = expanded(result);
+        let lists = again[0]["http://l.test/"].as_array_mut().unwrap();
+        lists.sort_by_key(ToString::to_string);
+        assert_eq!(json!(lists), input[0]["http://l.test/"]);
+    }
+
+    #[test]
+    fn a_language_map_does_not_hide_a_direction() {
+        let context = json!({"l": {"@id": "http://l.test/", "@container": "@language"}});
+        let value = json!({"@value": "a", "@language": "ar", "@direction": "rtl"});
+        let result = compacted(json!([{"http://l.test/": [value]}]), context);
+        assert_eq!(result, json!({"http://l.test/": value}));
+    }
+
+    #[test]
+    fn an_iri_that_reads_as_a_compact_iri_fails() {
+        let context = json!({"tag": {"@id": "http://t.test/", "@prefix": true}});
+        let input = json!([{"@id": "http://a.test/", "tag:x": [{"@value": 1}]}]);
+        let error = compact(&input, &context, &options());
+        // the input itself has no context, so `tag:x` is an absolute IRI
+        assert_eq!(
+            error.unwrap_err().code(),
+            Some(ErrorCode::IriConfusedWithPrefix)
+        );
+    }
+
+    #[test]
+    fn nothing_compacts_to_an_empty_map() {
+        assert_eq!(
+            compact(&json!([]), &json!({}), &options()).unwrap(),
+            json!({})
+        );
+    }
+}
+
+mod flattening {
+    use super::*;
+
+    #[test]
+    fn nodes_merge_and_blank_nodes_get_new_labels() {
+        let input = json!([
+            {"@id": "http://a.test/", "http://p.test/": [
+                {"@value": 1},
+                {"@id": "_:z", "http://q.test/": [{"@value": 2}]}
+            ]},
+            {"@id": "http://a.test/", "@type": ["_:z"], "http://p.test/": [
+                {"@value": 1}, {"@list": [{"http://q.test/": [{"@value": 3}]}]}
+            ]}
+        ]);
+        assert_eq!(
+            flatten(&input, None, &options()).unwrap(),
+            json!([
+                {"@id": "_:b0", "http://q.test/": [{"@value": 2}]},
+                {"@id": "_:b1", "http://q.test/": [{"@value": 3}]},
+                {"@id": "http://a.test/", "@type": ["_:b0"], "http://p.test/": [
+                    {"@value": 1}, {"@id": "_:b0"}, {"@list": [{"@id": "_:b1"}]}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn named_graphs_and_reverse_properties_flatten() {
+        let input = json!([{
+            "@id": "http://g.test/",
+            "@graph": [{"@id": "http://a.test/", "http://p.test/": [{"@value": 1}]}],
+            "@reverse": {"http://r.test/": [{"@id": "http://b.test/"}]}
+        }]);
+        assert_eq!(
+            flatten(&input, None, &options()).unwrap(),
+            json!([
+                {"@id": "http://b.test/", "http://r.test/": [{"@id": "http://g.test/"}]},
+                {"@id": "http://g.test/",
+                 "@graph": [{"@id": "http://a.test/", "http://p.test/": [{"@value": 1}]}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_context_compacts_into_a_graph() {
+        let input = json!({"@id": "http://a.test/", "http://p.test/": 1});
+        let context = json!({"p": "http://p.test/"});
+        assert_eq!(
+            flatten(&input, Some(&context), &options()).unwrap(),
+            json!({"@context": context, "@graph": [{"@id": "http://a.test/", "p": 1}]})
+        );
+    }
+
+    #[test]
+    fn two_indexes_of_a_node_conflict() {
+        let input = json!([
+            {"@id": "http://a.test/", "@index": "x", "http://p.test/": 1},
+            {"@id": "http://a.test/", "@index": "y", "http://p.test/": 1}
+        ]);
+        let error = flatten(&input, None, &options()).unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::ConflictingIndexes));
+    }
+}
+
+mod to_quads {
+    use super::*;
+
+    fn object_of(value: Value, options: &Options) -> String {
+        let input = json!({"@id": "http://a.test/", "http://p.test/": value});
+        let quads = to_rdf(&input, options).unwrap();
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        quads[0].object.to_string()
+    }
+
+    #[test]
+    fn values_become_literals() {
+        for (value, literal) in [
+            (json!("s"), "\"s\"".to_string()),
+            (json!(true), format!("\"true\"^^<{XSD}boolean>")),
+            (json!(5), format!("\"5\"^^<{XSD}integer>")),
+            (json!(5.0), format!("\"5\"^^<{XSD}integer>")),
+            (json!(-0.0), format!("\"0\"^^<{XSD}integer>")),
+            (json!(5.5), format!("\"5.5E0\"^^<{XSD}double>")),
+            (json!(1e21), format!("\"1.0E21\"^^<{XSD}double>")),
+            (
+                json!({"@value": 5, "@type": format!("{XSD}double")}),
+                format!("\"5.0E0\"^^<{XSD}double>"),
+            ),
+            (
+                json!({"@value": {"b": 1.0, "a": [2e21]}, "@type": "@json"}),
+                format!("\"{{\\\"a\\\":[2e+21],\\\"b\\\":1}}\"^^<{RDF}JSON>"),
+            ),
+            (json!({"@value": "x", "@language": "en"}), "\"x\"@en".into()),
+            (
+                json!({"@value": "x", "@language": "en", "@direction": "rtl"}),
+                "\"x\"@en".into(),
+            ),
+            (json!({"@list": []}), format!("<{RDF}nil>")),
+        ] {
+            assert_eq!(object_of(value, &options()), literal);
+        }
+    }
+
+    #[test]
+    fn directions_take_the_chosen_form() {
+        let value = json!({"@value": "x", "@language": "AR", "@direction": "rtl"});
+        let i18n = Options {
+            rdf_direction: Some(RdfDirection::I18nDatatype),
+            ..options()
+        };
+        assert_eq!(
+            object_of(value.clone(), &i18n),
+            "\"x\"^^<https://www.w3.org/ns/i18n#ar_rtl>"
+        );
+        let compound = Options {
+            rdf_direction: Some(RdfDirection::CompoundLiteral),
+            ..options()
+        };
+        let input = json!({"@id": "http://a.test/", "http://p.test/": value});
+        let quads = to_rdf(&input, &compound).unwrap();
+        assert_eq!(quads.len(), 4);
+        let back = from_rdf(&quads, &compound).unwrap();
+        assert_eq!(
+            back,
+            json!([{"@id": "http://a.test/", "http://p.test/": [
+                {"@value": "x", "@language": "ar", "@direction": "rtl"}
+            ]}])
+        );
+    }
+
+    #[test]
+    fn malformed_terms_are_dropped() {
+        let input = json!([
+            {"@id": "relative", "http://p.test/": 1},
+            {"@id": "http://a.test/", "@type": ["bad iri:x"], "http://p.test/": [
+                {"@id": "relative"}, {"@value": "x", "@language": "not a tag"}
+            ]}
+        ]);
+        assert!(to_rdf(&input, &options()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blank_predicates_need_generalized_rdf() {
+        let input = json!([{"@id": "http://a.test/", "_:p": [{"@value": 1}]}]);
+        assert!(to_rdf(&input, &options()).unwrap().is_empty());
+        assert_eq!(to_generalized_rdf(&input, &options()).unwrap().len(), 1);
+    }
+}
+
+mod from_quads {
+    use super::*;
+
+    fn list_quads() -> Vec<Quad> {
+        let first = format!("{RDF}first");
+        let rest = format!("{RDF}rest");
+        vec![
+            quad("http://a.test/", "http://p.test/", blank("l1")),
+            quad("_:l1", &first, blank("inner")),
+            quad("_:l1", &rest, blank("l2")),
+            quad("_:l2", &first, Literal::from("b")),
+            quad("_:l2", &rest, iri(&format!("{RDF}nil"))),
+            quad("_:inner", &first, Literal::from("a")),
+            quad("_:inner", &rest, iri(&format!("{RDF}nil"))),
+        ]
+    }
+
+    #[test]
+    fn collections_become_nested_lists() {
+        let expected = json!([{"@id": "http://a.test/", "http://p.test/": [
+            {"@list": [{"@list": [{"@value": "a"}]}, {"@value": "b"}]}
+        ]}]);
+        let mut quads = list_quads();
+        assert_eq!(from_rdf(&quads, &options()).unwrap(), expected);
+        // the order of the quads and a repeated quad make no difference
+        quads.reverse();
+        quads.push(quads[6].clone());
+        assert_eq!(from_rdf(&quads, &options()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_shared_list_stays_a_chain_of_nodes() {
+        let mut quads = list_quads();
+        quads.push(quad("http://b.test/", "http://p.test/", blank("l1")));
+        let result = from_rdf(&quads, &options()).unwrap();
+        let ids: Vec<_> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| &n["@id"])
+            .collect();
+        assert!(ids.contains(&&json!("_:l1")), "{result}");
+        let again = to_rdf(&result, &options()).unwrap();
+        assert_eq!(again.len(), quads.len());
+    }
+
+    #[test]
+    fn a_list_node_described_in_another_graph_keeps_its_label() {
+        let mut quads = list_quads();
+        let mut other = quad("_:l2", "http://q.test/", Literal::from("x"));
+        other.graph_name = iri("http://g.test/").into();
+        quads.push(other);
+        let result = from_rdf(&quads, &options()).unwrap();
+        assert!(result.to_string().contains("_:l2"), "{result}");
+        assert_eq!(to_rdf(&result, &options()).unwrap().len(), quads.len());
+    }
+
+    #[test]
+    fn lists_that_hold_each_other_stay_nodes() {
+        let first = format!("{RDF}first");
+        let rest = format!("{RDF}rest");
+        let nil = iri(&format!("{RDF}nil"));
+        let quads = [
+            quad("_:a", &first, blank("b")),
+            quad("_:a", &rest, nil.clone()),
+            quad("_:b", &first, blank("a")),
+            quad("_:b", &rest, nil),
+        ];
+        let result = from_rdf(&quads, &options()).unwrap();
+        assert_eq!(to_rdf(&result, &options()).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn native_types_are_opt_in_and_exact() {
+        let typed = |v: &str, t: &str| Literal::new_typed_literal(v, iri(&format!("{XSD}{t}")));
+        let native = Options {
+            use_native_types: true,
+            ..options()
+        };
+        let value = |l: &Literal, options: &Options| {
+            let quads = [quad("http://a.test/", "http://p.test/", l.clone())];
+            from_rdf(&quads, options).unwrap()[0]["http://p.test/"][0].clone()
+        };
+        let one = typed("1", "integer");
+        assert_eq!(
+            value(&one, &options()),
+            json!({"@value": "1", "@type": format!("{XSD}integer")})
+        );
+        assert_eq!(value(&one, &native), json!({"@value": 1}));
+        assert_eq!(
+            value(&typed("true", "boolean"), &native),
+            json!({"@value": true})
+        );
+        assert_eq!(
+            value(&typed("5.5E0", "double"), &native),
+            json!({"@value": 5.5})
+        );
+        for (lexical, ty) in [
+            ("99999999999999999999999", "integer"),
+            ("one", "integer"),
+            ("INF", "double"),
+            ("TRUE", "boolean"),
+        ] {
+            assert_eq!(
+                value(&typed(lexical, ty), &native),
+                json!({"@value": lexical, "@type": format!("{XSD}{ty}")})
+            );
+        }
+    }
+
+    #[test]
+    fn rdf_type_can_stay_a_property() {
+        let quads = [quad(
+            "http://a.test/",
+            &format!("{RDF}type"),
+            iri("http://t.test/"),
+        )];
+        assert_eq!(
+            from_rdf(&quads, &options()).unwrap(),
+            json!([{"@id": "http://a.test/", "@type": ["http://t.test/"]}])
+        );
+        let options = Options {
+            use_rdf_type: true,
+            ..options()
+        };
+        assert_eq!(
+            from_rdf(&quads, &options).unwrap(),
+            json!([{"@id": "http://a.test/", format!("{RDF}type"): [{"@id": "http://t.test/"}]}])
+        );
+    }
+
+    #[test]
+    fn invalid_json_literals_and_triple_terms_fail() {
+        let literal = Literal::new_typed_literal("{", iri(&format!("{RDF}JSON")));
+        let error = from_rdf(
+            [quad("http://a.test/", "http://p.test/", literal)],
+            &options(),
+        );
+        assert_eq!(
+            error.unwrap_err().code(),
+            Some(ErrorCode::InvalidJsonLiteral)
+        );
+        let triple = Triple::new(
+            iri("http://s.test/"),
+            iri("http://p.test/"),
+            Literal::from("o"),
+        );
+        let term = Term::Triple(Box::new(triple));
+        let error = from_rdf([quad("http://a.test/", "http://p.test/", term)], &options());
+        assert!(matches!(error, Err(JsonLdError::Unsupported(_))));
+    }
+
+    #[test]
+    fn a_dataset_round_trips() {
+        let mut quads = vec![
+            quad("http://a.test/", "http://p.test/", Literal::from("x")),
+            quad("http://a.test/", "http://p.test/", iri("http://b.test/")),
+        ];
+        let mut named = quad("http://b.test/", "http://p.test/", Literal::from(true));
+        named.graph_name = iri("http://g.test/").into();
+        quads.push(named);
+        let context = json!({"p": {"@id": "http://p.test/", "@container": "@set"}});
+        let compact = transform_rdf(&quads, &Form::Compacted(context), &options()).unwrap();
+        let again = to_rdf(&compact, &options()).unwrap();
+        assert_eq!(lines(&again), lines(&quads));
+    }
+}
+
+mod framing {
+    use super::*;
+
+    fn library() -> Value {
+        json!({
+            "@context": {"@vocab": "http://v.test/", "contains": {"@type": "@id"}},
+            "@graph": [
+                {"@id": "http://l.test/", "@type": "Library", "contains": "http://b.test/"},
+                {"@id": "http://b.test/", "@type": "Book", "title": "B",
+                 "contains": "http://c.test/"},
+                {"@id": "http://c.test/", "@type": "Chapter", "title": "C"}
+            ]
+        })
+    }
+
+    fn vocab() -> Value {
+        json!({"@vocab": "http://v.test/"})
+    }
+
+    #[test]
+    fn nodes_embed_below_the_match() {
+        assert_eq!(
+            framed(library(), json!({"@context": vocab(), "@type": "Library"})),
+            json!({
+                "@id": "http://l.test/", "@type": "Library",
+                "contains": {
+                    "@id": "http://b.test/", "@type": "Book", "title": "B",
+                    "contains": {"@id": "http://c.test/", "@type": "Chapter", "title": "C"}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn explicit_frames_leave_out_what_they_do_not_name() {
+        assert_eq!(
+            framed(
+                library(),
+                json!({
+                    "@context": vocab(), "@type": "Book", "@explicit": true,
+                    "title": {}, "isbn": {"@default": "none"}, "year": {},
+                    "author": {"@omitDefault": true}
+                })
+            ),
+            json!({
+                "@id": "http://b.test/", "@type": "Book",
+                "title": "B", "isbn": "none", "year": null
+            })
+        );
+    }
+
+    #[test]
+    fn embed_never_and_wildcards() {
+        let result = framed(
+            library(),
+            json!({"@context": vocab(), "contains": {"@embed": "@never"}, "title": {}}),
+        );
+        assert_eq!(
+            result["@graph"],
+            json!([
+                {"@id": "http://b.test/", "@type": "Book", "title": "B",
+                 "contains": {"@id": "http://c.test/"}},
+                {"@id": "http://c.test/", "@type": "Chapter", "title": "C", "contains": null},
+                {"@id": "http://l.test/", "@type": "Library", "title": null,
+                 "contains": {"@id": "http://b.test/"}}
+            ])
+        );
+        let all = json!({"@context": vocab(), "@requireAll": true, "contains": {}, "title": {}});
+        assert_eq!(framed(library(), all)["@id"], "http://b.test/");
+    }
+
+    #[test]
+    fn once_and_always_differ_at_the_second_reference() {
+        let input = json!({
+            "@context": vocab(),
+            "@id": "http://a.test/", "@type": "T",
+            "p": {"@id": "http://x.test/", "n": 1},
+            "q": {"@id": "http://x.test/"}
+        });
+        let frame = |embed: &str| json!({"@context": vocab(), "@type": "T", "@embed": embed});
+        let full = json!({"@id": "http://x.test/", "n": 1});
+        let once = framed(input.clone(), frame("@once"));
+        assert_eq!(
+            (&once["p"], &once["q"]),
+            (&full, &json!({"@id": "http://x.test/"}))
+        );
+        let always = framed(input, frame("@always"));
+        assert_eq!((&always["p"], &always["q"]), (&full, &full));
+    }
+
+    #[test]
+    fn cycles_end_with_a_reference() {
+        let input = json!({
+            "@context": vocab(),
+            "@id": "http://a.test/", "@type": "T",
+            "p": {"@id": "http://b.test/", "p": {"@id": "http://a.test/"}}
+        });
+        assert_eq!(
+            framed(
+                input,
+                json!({"@context": vocab(), "@type": "T", "@embed": "@always"})
+            ),
+            json!({
+                "@id": "http://a.test/", "@type": "T",
+                "p": {"@id": "http://b.test/", "p": {"@id": "http://a.test/"}}
+            })
+        );
+    }
+
+    #[test]
+    fn reverse_properties_embed_the_referring_nodes() {
+        let result = framed(
+            library(),
+            json!({
+                "@context": {
+                    "@vocab": "http://v.test/", "within": {"@reverse": "contains"}
+                },
+                "@type": "Chapter", "within": {"@embed": "@never"}
+            }),
+        );
+        assert_eq!(
+            result,
+            json!({
+                "@id": "http://c.test/", "@type": "Chapter", "title": "C",
+                "within": {"@id": "http://b.test/"}
+            })
+        );
+    }
+
+    #[test]
+    fn values_and_nodes_match_by_pattern() {
+        let titled = json!({"@context": vocab(), "title": "C"});
+        assert_eq!(framed(library(), titled)["@id"], "http://c.test/");
+        let deep = json!({"@context": vocab(), "contains": {"@type": "Chapter"}});
+        assert_eq!(framed(library(), deep)["@id"], "http://b.test/");
+        let absent = json!({"@context": vocab(), "contains": []});
+        assert_eq!(framed(library(), absent)["@id"], "http://c.test/");
+        let by_id = json!({"@context": vocab(), "@id": ["http://b.test/"]});
+        assert_eq!(framed(library(), by_id)["@id"], "http://b.test/");
+    }
+
+    #[test]
+    fn blank_identifiers_used_once_are_pruned() {
+        let input = json!({"@context": vocab(), "@type": "T", "p": {"n": 1}});
+        let frame_ = json!({"@context": vocab(), "@type": "T"});
+        assert_eq!(
+            framed(input.clone(), frame_.clone()),
+            json!({"@type": "T", "p": {"n": 1}})
+        );
+        let keep = Options {
+            prune_blank_node_identifiers: false,
+            omit_graph: false,
+            ..options()
+        };
+        let result = frame(&input, &frame_, &keep).unwrap();
+        assert_eq!(result["@graph"][0]["@id"], "_:b0");
+    }
+
+    #[test]
+    fn a_graph_in_the_frame_selects_the_default_graph() {
+        let input = json!({
+            "@context": vocab(),
+            "@id": "http://g.test/", "@type": "G",
+            "@graph": {"@id": "http://a.test/", "@type": "A", "n": 1}
+        });
+        let merged = json!({"@context": vocab(), "@type": "A"});
+        assert_eq!(framed(input.clone(), merged)["@id"], "http://a.test/");
+        let default = json!({"@context": vocab(), "@graph": {"@type": "A"}});
+        assert_eq!(framed(input.clone(), default), json!({}));
+        let nested = json!({"@context": vocab(), "@type": "G", "@graph": {"@type": "A"}});
+        assert_eq!(
+            framed(input, nested)["@graph"],
+            json!([{"@id": "http://a.test/", "@type": "A", "n": 1}])
+        );
+    }
+
+    #[test]
+    fn invalid_frames_fail() {
+        for (invalid, code) in [
+            (json!([{}, {}]), ErrorCode::InvalidFrame),
+            (json!("x"), ErrorCode::InvalidFrame),
+            (json!({"@id": "_:b0"}), ErrorCode::InvalidFrame),
+            (json!({"@type": "_:b0"}), ErrorCode::InvalidFrame),
+            (json!({"@embed": "@last"}), ErrorCode::InvalidEmbedValue),
+        ] {
+            let error = frame(&library(), &invalid, &options()).unwrap_err();
+            assert_eq!(error.code(), Some(code), "{invalid}");
+        }
+    }
+}
