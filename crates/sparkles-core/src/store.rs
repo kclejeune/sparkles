@@ -11,6 +11,7 @@
 //!   `CURRENT` (TDB2 `Data-NNNN` compaction).
 
 mod backup;
+mod batch_probe;
 pub(crate) mod bound_read_source;
 #[cfg(test)]
 mod branch_ops_tests;

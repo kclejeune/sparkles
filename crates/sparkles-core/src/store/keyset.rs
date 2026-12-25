@@ -650,6 +650,14 @@ impl KeySet {
             }
     }
 
+    /// A reader that answers [`contains`](Self::contains) for keys in ascending order.
+    pub(crate) fn ascending(&self) -> Ascending<'_> {
+        Ascending {
+            root: self.root.as_deref(),
+            leaf: None,
+        }
+    }
+
     pub fn contains(&self, k: &Key) -> bool {
         self.root.as_ref().is_some_and(|r| r.contains(k))
     }
@@ -1093,6 +1101,36 @@ fn seek(n: &Node, before: impl Fn(&Key) -> bool) -> Option<(&[Key], usize)> {
     seek_leaf(n, before).map(|(v, pos)| (v.as_slice(), pos))
 }
 
+/// Membership of keys that are asked for in ascending order. It keeps the leaf of the
+/// last key and descends from the root again only for a key past that leaf.
+pub(crate) struct Ascending<'a> {
+    /// the tree's root, `None` once a key was past every key of the set
+    root: Option<&'a Node>,
+    /// the leaf of the last key asked for, and the leaf's own last key
+    leaf: Option<(&'a Leaf, Key)>,
+}
+
+impl Ascending<'_> {
+    /// Whether the set has `k`, which is not less than the key asked for before it.
+    pub(crate) fn contains(&mut self, k: &Key) -> bool {
+        // No key of the set lies between the previous one asked for and the start of the
+        // kept leaf, so a key up to the leaf's end is in that leaf or in none.
+        let leaf = match self.leaf {
+            Some((leaf, last)) if *k <= last => leaf,
+            _ => {
+                let Some(leaf) = self.root.and_then(|r| seek_leaf(r, |x| x < k)) else {
+                    self.root = None;
+                    return false;
+                };
+                let leaf = leaf.0;
+                self.leaf = Some((leaf, leaf.key(leaf.len() - 1)));
+                leaf
+            }
+        };
+        leaf.binary_search(k).is_ok()
+    }
+}
+
 /// The keys of a [`KeySet`] range, in order. It keeps no path: the next leaf is found by
 /// a descent from the root past the last key of the current one, which costs a few
 /// binary searches per leaf of up to 64 keys.
@@ -1176,6 +1214,28 @@ impl<'a> Iterator for Iter<'a> {
         }
         self.pos += 1;
         Some(k)
+    }
+}
+
+#[cfg(test)]
+mod ascending_tests {
+    use super::*;
+
+    #[test]
+    fn ascending_membership_agrees_with_contains() {
+        let key = |i: u64| [i / 50, i % 50, 0, 0];
+        for len in [0, 1, 64, 65, 5000] {
+            let set: KeySet = (0..len).map(|i| key(3 * i + 1)).collect();
+            for step in [1, 2, 7, 400] {
+                let mut ascending = set.ascending();
+                for i in (0..3 * len + 5).step_by(step) {
+                    let k = key(i);
+                    assert_eq!(ascending.contains(&k), set.contains(&k), "{len} {step} {i}");
+                    // a repeat is not less than itself
+                    assert_eq!(ascending.contains(&k), set.contains(&k), "{len} {step} {i}");
+                }
+            }
+        }
     }
 }
 

@@ -86,6 +86,11 @@ const SPARSE_SEGMENTS_DIV: usize = 4;
 /// share of its segments.
 const DENSE_SEGMENTS_DIV: usize = 4;
 
+/// A full key to look up and the position of its answer in the caller's batch.
+pub(crate) type KeyProbe = (Key, usize);
+/// Probes of a sorted batch answered between two checks of its control.
+pub(crate) const PROBE_CHECK_STRIDE: usize = 1024;
+
 /// Read hints for the memory-mapped index and vocabulary files (on by default, `off` in
 /// `SPARKLES_IO_HINTS` turns them off for a process).
 ///
@@ -721,6 +726,40 @@ impl Block {
             }
         }
         (start, lo)
+    }
+    /// Set `found` at the position of each probe whose key is a row of the block. The keys
+    /// ascend, so each search gallops forward from the row where the last one ended.
+    fn contains_sorted<C: crate::budgeted::Control>(
+        &self,
+        probes: &[KeyProbe],
+        found: &mut [bool],
+        limit: &C,
+        held: u64,
+    ) -> Result<()> {
+        let n = self.len();
+        let mut row = 0;
+        for run in probes.chunks(PROBE_CHECK_STRIDE) {
+            limit.check(held)?;
+            for (key, at) in run {
+                let less = |i: usize| self.cmp_prefix(i, key).is_lt();
+                let (mut end, mut step) = (row, 1);
+                while end < n && less(end) {
+                    row = end + 1;
+                    end += step;
+                    step *= 2;
+                }
+                let from = row;
+                row = from + partition(end.min(n) - from, |i| less(from + i));
+                if row == n {
+                    // every later key is past the block too
+                    return Ok(());
+                }
+                if self.cmp_prefix(row, key).is_eq() {
+                    found[*at] = true;
+                }
+            }
+        }
+        Ok(())
     }
     /// A block of `rows` keys from its columns, each of which holds `rows` values or is
     /// empty, as a column a reader did not ask for is.
@@ -3734,6 +3773,104 @@ impl PermIndex {
         Ok(answers)
     }
 
+    /// Point lookups of full keys in ascending order. Sets `found` at the position each
+    /// probe carries when the index has its key, and leaves the others as they are. The
+    /// blocks are visited once, in order, and a decoded block or segment is held until
+    /// its last probe, so the cache is asked for it once however many keys fall in it.
+    ///
+    /// `held` is what the caller holds. An accounting carrier admits one segment at a
+    /// time beside it, and any other carrier reads through the shared cache.
+    pub(crate) fn contains_sorted<C: crate::budgeted::Control>(
+        &self,
+        cache: &BlockCache,
+        probes: &[KeyProbe],
+        found: &mut [bool],
+        limit: &C,
+        held: u64,
+    ) -> Result<()> {
+        debug_assert!(probes.is_sorted_by_key(|(key, _)| *key));
+        let mut rest = probes;
+        let mut b = 0;
+        while let Some((key, _)) = rest.first() {
+            limit.check(held)?;
+            b += self.blocks[b..].partition_point(|m| m.last < *key);
+            let Some(meta) = self.blocks.get(b) else {
+                break;
+            };
+            let (upto, after) = rest.split_at(rest.partition_point(|(k, _)| *k <= meta.last));
+            // keys between the previous block and this one are in neither
+            let inside = &upto[upto.partition_point(|(k, _)| *k < meta.first)..];
+            if !inside.is_empty() {
+                self.contains_in_block(cache, b, inside, found, limit, held)?;
+            }
+            rest = after;
+        }
+        Ok(())
+    }
+
+    /// The probes of [`contains_sorted`](Self::contains_sorted) that fall in block `b`.
+    /// The block is read whole when the cache holds it whole or when the probes need more
+    /// of its segments than a sparse range read decodes one by one.
+    fn contains_in_block<C: crate::budgeted::Control>(
+        &self,
+        cache: &BlockCache,
+        b: usize,
+        probes: &[KeyProbe],
+        found: &mut [bool],
+        limit: &C,
+        held: u64,
+    ) -> Result<()> {
+        let segments = self.segs.count(b);
+        // the segment of the first probe, and how many probes fall in it
+        let next = |probes: &[KeyProbe]| {
+            let s = self.segs.containing(b, &probes[0].0);
+            let n = if s + 1 < segments {
+                let past = self.segs.first_key(b, s + 1);
+                probes.partition_point(|(k, _)| *k < past)
+            } else {
+                probes.len()
+            };
+            (s, n)
+        };
+        if !C::ACCOUNTS {
+            let whole = match cache.get_cols_cached(self, b, ALL_COLS) {
+                Some(block) => Some(block),
+                None => {
+                    let sparse = (segments / SPARSE_SEGMENTS_DIV).max(1);
+                    let mut rest = probes;
+                    let mut needed = 0;
+                    while !rest.is_empty() && needed <= sparse {
+                        rest = &rest[next(rest).1..];
+                        needed += 1;
+                    }
+                    if segments <= 1 || needed > sparse {
+                        Some(cache.get(self, b)?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(block) = whole {
+                return block.contains_sorted(probes, found, limit, held);
+            }
+        }
+        let mut rest = probes;
+        while !rest.is_empty() {
+            limit.check(held)?;
+            let (s, n) = next(rest);
+            let (inside, after) = rest.split_at(n);
+            let block = if C::ACCOUNTS {
+                self.read_part_with(cache, b, s, ALL_COLS, limit, held)?
+            } else {
+                cache.get_point_segment(self, b, s)?
+            };
+            let rows = (block.len() * size_of::<Key>()) as u64;
+            block.contains_sorted(inside, found, limit, held.saturating_add(rows))?;
+            rest = after;
+        }
+        Ok(())
+    }
+
     /// Point lookup of a full key.
     pub fn contains(&self, cache: &BlockCache, key: &Key) -> Result<bool> {
         self.contains_with(cache, key, &crate::budgeted::Unlimited, 0)
@@ -3846,6 +3983,72 @@ mod tests {
         assert!(!idx.contains(&cache, &[5, 5, 10, 0]).unwrap());
         let est = idx.estimate(&[7]);
         assert!(est > 0);
+    }
+
+    /// A sorted batch answers each key as a point lookup does, and asks the cache for a
+    /// block or a segment once however many of its keys are in the batch.
+    #[test]
+    fn a_sorted_batch_reads_each_block_once() {
+        use crate::budgeted::Unlimited;
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PermWriter::create(dir.path(), Perm::Spo).unwrap();
+        // even objects only, so that the odd ones miss between two rows
+        let row = |i: usize| [1 + i as u64 / 500, 7, (i as u64 % 500) * 2, 0];
+        let rows = 2 * BLOCK_ROWS + BLOCK_ROWS / 2;
+        for i in 0..rows {
+            w.push(row(i)).unwrap();
+        }
+        w.finish(dir.path(), Perm::Spo).unwrap();
+        let idx = PermIndex::open(dir.path(), Perm::Spo).unwrap();
+        let columns = 4 * idx.blocks.len() as u64;
+        assert!(columns > 4);
+        assert!(idx.segs.count(0) >= 8);
+        let probes = |keys: &[Key]| -> Vec<KeyProbe> {
+            let mut probes: Vec<_> = keys.iter().copied().zip(0..).collect();
+            probes.sort_unstable();
+            probes
+        };
+        let answer = |cache: &BlockCache, keys: &[Key]| {
+            let mut found = vec![false; keys.len()];
+            idx.contains_sorted(cache, &probes(keys), &mut found, &Unlimited, 0)
+                .unwrap();
+            found
+        };
+
+        // before the first row, past the last one, every row's neighbour, and repeats,
+        // from the last key to the first
+        let mut keys = vec![[0; 4], [u64::MAX; 4], [1, 7, 0, 1]];
+        for i in (0..rows).step_by(37) {
+            let hit = row(i);
+            keys.extend([hit, [hit[0], 7, hit[2] + 1, 0], hit]);
+        }
+        for block in idx.blocks.iter() {
+            keys.extend([block.first, block.last]);
+        }
+        keys.reverse();
+        let cache = BlockCache::new(64 << 20);
+        let one_by_one: Vec<bool> = keys
+            .iter()
+            .map(|k| idx.contains(&cache, k).unwrap())
+            .collect();
+        assert!(one_by_one.contains(&true) && one_by_one.contains(&false));
+
+        // cold: the four columns of every block, whole
+        let cache = BlockCache::new(64 << 20);
+        assert_eq!(answer(&cache, &keys), one_by_one);
+        assert_eq!((cache.hits(), cache.misses()), (0, columns));
+        // warm: one hit for each of those columns
+        assert_eq!(answer(&cache, &keys), one_by_one);
+        assert_eq!((cache.hits(), cache.misses()), (columns, columns));
+
+        // cold, with many keys in one segment: that segment alone
+        let cache = BlockCache::new(64 << 20);
+        let few: Vec<Key> = (0..100).map(row).collect();
+        assert_eq!(answer(&cache, &few), [true; 100]);
+        assert_eq!((cache.hits(), cache.misses()), (0, 4));
+
+        assert!(answer(&cache, &[]).is_empty());
+        assert_eq!((cache.hits(), cache.misses()), (0, 4));
     }
 
     /// The same sorted keys written segmented, as every generation is, and in the
