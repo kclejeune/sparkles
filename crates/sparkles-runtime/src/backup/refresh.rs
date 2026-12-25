@@ -130,11 +130,20 @@ impl Refreshes {
         }
     }
 
-    /// The datasets are open and the server is ready: report what failed before.
+    /// The datasets are open and the server is ready: report what failed before, unless
+    /// another repository has taken the name since. Its own refreshes count from zero.
     pub(crate) fn started(&self, st: &Arc<AppState>, b: &BackupState, now: DateTime<Utc>) {
         for (name, r) in self.repos.lock().iter_mut() {
-            if std::mem::take(&mut r.deferred) {
+            if !std::mem::take(&mut r.deferred) {
+                continue;
+            }
+            let same = (b.registry.repos.read().get(name))
+                .is_some_and(|e| r.config.same_location(&e.config));
+            if same {
                 report(st, b, name, r, now);
+            } else {
+                *r = Repo::default();
+                events::repository_refreshed(st, name);
             }
         }
     }

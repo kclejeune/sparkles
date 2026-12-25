@@ -99,7 +99,8 @@ skipped for a full task queue is reported.
 
 - The enabled time is set when the policy is created enabled, when it is enabled again,
   and when its schedule or time zone changes. A disabled policy has none and is never
-  overdue. A reload of the backup configuration records the change when it takes effect.
+  overdue. A reload of the backup configuration records the change when it takes effect,
+  and a scheduler step that is under way then does not undo it.
   A policy that the server sees for the first time, such as one from the backup
   config file or from a release that did not record the time, counts from that moment.
 - The enabled time is kept with the scheduler's state in `policy-state.json`, so a
@@ -121,7 +122,8 @@ refresh. A backup request that is refused before its task starts refreshes nothi
 - The failures of a repository are counted in the process. A success sets the count to
   zero, and so do a restart and a repository at another location that takes the name.
 - The refreshes at the start run while the datasets still open. Their failures count, and
-  the event they lead to is raised once the server is ready.
+  the event they lead to is raised once the server is ready, unless a repository at
+  another location has taken the name by then.
 - A repository concerns a dataset when an enabled backup policy selects the dataset and
   names the repository. At each failed refresh the event is raised for every such dataset
   whose `backup.refresh.notifyAfterFailures` (§5.4) is at most the count. A dataset

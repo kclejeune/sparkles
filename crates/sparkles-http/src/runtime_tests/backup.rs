@@ -2857,6 +2857,62 @@ async fn a_refresh_that_fails_during_the_start_is_reported_when_ready() {
     assert_eq!(sent.len(), 1, "{sent:?}");
 }
 
+/// A failure during the start is the replaced repository's own: once the server is ready,
+/// nothing is reported for the one that took its name and has not been refreshed
+/// (spec C21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_during_the_start_is_not_reported_for_a_replacement() {
+    use refresh::Outcome;
+    let (s, _outside, _block) = failing_repository().await;
+    notify_after(&s, "ds", json!(1)).await;
+    let Srv { dir, st, app } = s;
+    drop(app);
+    drop(st);
+    let (mut st, pending) = AppState::deferred(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    sparkles_runtime::notify::enable_for_tests(&mut st, dir.path());
+    st.backup = Some(Arc::new(BackupState::new(dir.path(), None, 2).unwrap()));
+    let st = Arc::new(st);
+    let b = st.backup.clone().unwrap();
+    b.refreshes.report_to(&st);
+    b.refresh("gone").await;
+    let mut config = b.registry.config("gone").unwrap();
+    config.path = Some("/srv/other".into());
+    let entry = registry::RepoEntry::new(config, ConfigSource::Api);
+    b.registry.repos.write().insert("gone".into(), entry);
+    let opening = sparkles_runtime::startup::spawn(
+        st.clone(),
+        pending,
+        sparkles_runtime::startup::Options::default(),
+        |_, _| Ok(()),
+        |e| panic!("fatal: {e}"),
+    );
+    for _ in 0..1000 {
+        if st.phase() == sparkles_runtime::obs::Phase::Ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(st.phase(), sparkles_runtime::obs::Phase::Ready);
+    // the thread reports what it deferred before it ends
+    opening.stop_and_join();
+    let none: [&str; 0] = [];
+    assert_eq!(refresh_events(&st), none);
+    // the replacement's own first failure is reported, with a count of one
+    let failed = Outcome::Failed("no route to host".into());
+    let entry = (b.generation("gone").unwrap(), 1000);
+    b.refreshes
+        .finish(&b, "gone", entry, failed, chrono::Utc::now());
+    assert_eq!(refresh_events(&st), ["repository.refresh.failed/gone/ds"]);
+    let sent = notified(&st, "repository.refresh.failed", 1).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
 /// A run over several datasets that fails refreshes the repository, as a failed backup
 /// of one dataset does (spec C21).
 #[cfg(unix)]

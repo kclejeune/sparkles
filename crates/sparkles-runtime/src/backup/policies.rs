@@ -25,7 +25,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 use sparkles_backup::policy::{self, NameCtx, Schedule, Tz};
 use sparkles_backup::{
@@ -543,12 +543,30 @@ impl Policies {
         self.save_state(&inner);
     }
 
-    /// Record a created, edited or reloaded policy as enabled or disabled from now on.
-    fn track_enabled(&self, p: &PolicyConfig) {
+    /// The scheduler state, locked, with what `read` takes from the published policies.
+    /// The state is locked before the policies are released, so a change of them that is
+    /// published later also records its enabled times later. What a caller read earlier
+    /// may be out of date and must not be recorded.
+    fn lock_with<R>(
+        &self,
+        registry: &Registry,
+        read: impl FnOnce(&BTreeMap<String, PolicyEntry>) -> R,
+    ) -> (MutexGuard<'_, Inner>, R) {
+        // in this order everywhere: a view locks the state under the policies
+        let policies = registry.policies.read();
+        let inner = self.inner.lock();
+        let r = read(&policies);
+        (inner, r)
+    }
+
+    /// Record the created or edited policy `name` as enabled or disabled from now on.
+    fn track_enabled(&self, registry: &Registry, name: &str) {
         let now = self.now();
-        let mut inner = self.inner.lock();
+        let (mut inner, p) =
+            self.lock_with(registry, |all| all.get(name).map(|e| e.config.clone()));
+        let Some(p) = p else { return };
         let state = inner.state.policies.entry(p.name.clone()).or_default();
-        if state.track_enabled(p, now) {
+        if state.track_enabled(&p, now) {
             self.save_state(&inner);
         }
     }
@@ -557,33 +575,21 @@ impl Policies {
     /// published. A policy that one reload disables and the next enables starts over, even
     /// when the scheduler does not step between them. The caller serializes reloads.
     pub(crate) fn reconcile(&self, registry: &Registry) {
-        let (all, configured): (Vec<PolicyConfig>, Vec<PolicyConfig>) = {
-            let policies = registry.policies.read();
-            let all = policies.values().map(|e| e.config.clone()).collect();
+        let now = self.now();
+        let (mut inner, (names, configured)) = self.lock_with(registry, |all| {
+            let names: Vec<String> = all.keys().cloned().collect();
             // an edit through the API records its own change
-            let configured = policies
+            let configured: Vec<PolicyConfig> = all
                 .values()
                 .filter(|e| e.source == ConfigSource::Config)
                 .map(|e| e.config.clone())
                 .collect();
-            (all, configured)
-        };
-        self.untrack_absent(&all);
+            (names, configured)
+        });
+        let mut changed = untrack_absent(&mut inner, &names);
         for p in &configured {
-            self.track_enabled(p);
-        }
-    }
-
-    /// A policy that is not in `entries` (one taken out of the config file) is not
-    /// enabled, so it starts over when it comes back.
-    fn untrack_absent(&self, entries: &[PolicyConfig]) {
-        let mut inner = self.inner.lock();
-        let mut changed = false;
-        for (name, state) in &mut inner.state.policies {
-            if state.enabled.is_some() && !entries.iter().any(|p| p.name == *name) {
-                state.enabled = None;
-                changed = true;
-            }
+            let state = inner.state.policies.entry(p.name.clone()).or_default();
+            changed |= state.track_enabled(p, now);
         }
         if changed {
             self.save_state(&inner);
@@ -613,31 +619,44 @@ impl Policies {
             }
             return None;
         }
-        let entries: Vec<PolicyConfig> = b
+        let names = {
+            let (mut inner, names) = self.lock_with(&b.registry, |all| {
+                all.keys().cloned().collect::<Vec<String>>()
+            });
+            if untrack_absent(&mut inner, &names) {
+                self.save_state(&inner);
+            }
+            names
+        };
+        let next = names
+            .iter()
+            .filter_map(|name| self.evaluate(st, &b.registry, name, now))
+            .min();
+        // the policies may have changed since the step began
+        let policies: Vec<PolicyConfig> = b
             .registry
             .policies
             .read()
             .values()
             .map(|e| e.config.clone())
             .collect();
-        self.untrack_absent(&entries);
-        let next = entries
-            .iter()
-            .filter_map(|p| self.evaluate(st, p, now))
-            .min();
-        self.check_overdue(st, &entries, now);
+        self.check_overdue(st, &policies, now);
         next
     }
 
-    /// Scheduler step of one policy (see [`evaluate_all`](Self::evaluate_all)).
+    /// Scheduler step of the policy `name`, with the settings it has now (see
+    /// [`evaluate_all`](Self::evaluate_all)).
     fn evaluate(
         &self,
         st: &Arc<AppState>,
-        p: &PolicyConfig,
+        registry: &Registry,
+        name: &str,
         now: DateTime<Utc>,
     ) -> Option<DateTime<Utc>> {
+        let (mut inner, p) =
+            self.lock_with(registry, |all| all.get(name).map(|e| e.config.clone()));
+        let p = &p?;
         let (s, tz) = policy::check_policy(p).ok()?;
-        let mut inner = self.inner.lock();
         let since = inner
             .state
             .policies
@@ -748,6 +767,19 @@ impl Policies {
         let names: Vec<&str> = policies.iter().map(|p| p.name.as_str()).collect();
         crate::notify::events::backup_policies_present(st, &names);
     }
+}
+
+/// A policy that is not in `names` (one taken out of the config file) is not enabled, so it
+/// starts over when it comes back. Returns whether the state changed.
+fn untrack_absent(inner: &mut Inner, names: &[String]) -> bool {
+    let mut changed = false;
+    for (name, state) in &mut inner.state.policies {
+        if state.enabled.is_some() && !names.contains(name) {
+            state.enabled = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn result_str(r: RunResult) -> &'static str {
@@ -1398,7 +1430,7 @@ fn create_policy_entry(b: &BackupState, bytes: Bytes) -> Res {
     b.policies.reset_schedule(&name, &s, tz);
     audit(&name, "created");
     let saved = entry(b, &name)?;
-    b.policies.track_enabled(&saved.config);
+    b.policies.track_enabled(&b.registry, &name);
     let view = b.policies.view(&saved);
     let mut r = (StatusCode::CREATED, Json(view)).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/$/backup-policies/{name}")) {
@@ -1502,7 +1534,7 @@ fn put_policy_entry(b: &BackupState, name: String, bytes: Bytes) -> Res {
     }
     audit(&name, "changed");
     let saved = entry(b, &name)?;
-    b.policies.track_enabled(&saved.config);
+    b.policies.track_enabled(&b.registry, &name);
     Ok(Json(b.policies.view(&saved)).into_response())
 }
 
