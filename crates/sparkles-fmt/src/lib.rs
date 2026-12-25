@@ -55,6 +55,7 @@ pub mod shaclc;
 pub mod sparql;
 #[doc(hidden)]
 pub mod syntax;
+pub mod terminology;
 #[doc(hidden)]
 pub mod tree;
 #[doc(hidden)]

@@ -1000,7 +1000,7 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
         ToolDef::read(
             "check_query",
             "Check a SPARQL query against the schema",
-            "Parse a SPARQL query and compare its terms with what your view of the dataset contains, without running it. Reports syntax errors with line and column, unknown predicates and classes (errors, with suggestions from the schema), and warnings for unknown terms, class and predicate mismatches, literals without the usual language tag or datatype, and projected variables the pattern never binds. ok is false only when an issue is an error. Call it before sparql_query when you wrote the query yourself.",
+            "Parse a SPARQL query and compare its terms with what your view of the dataset contains, without running it. Reports syntax errors with line and column, unknown predicates and classes (errors, with suggestions from the schema), patterns that the declared disjoint classes, domains and ranges leave without a match (errors unless the data disagrees), and warnings for unknown terms, class and predicate mismatches, literals without the usual language tag or datatype, and projected variables the pattern never binds. ok is false only when an issue is an error. Call it before sparql_query when you wrote the query yourself.",
             rq(input_obj("query")
                 .with_read_snapshot(cfg)
                 .p("query", query_str().desc("A SPARQL query; the dataset prefixes are predeclared"))

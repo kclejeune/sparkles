@@ -609,7 +609,8 @@ capabilities and remaining work are described by the spec status and Outcome.
   Gradle lock and verification files and `nix/jvm-deps.json`.
 - **Closed-world guards (item 1330):** written from the W3C SHACL recommendation (2017), the
   OWL 2 Structural Specification and XML Schema Part 2, cited from working knowledge, and
-  the Sparkles code. No OWL-to-SHACL converter was read or copied.
+  the Sparkles code. No OWL-to-SHACL converter was read or copied. The satisfiability check
+  is written from the OWL 2 Structural Specification and SPARQL 1.1 Query in the same way.
 - **Rejected** (spec §13):
   - a native implementation of `jena-ontapi`'s interfaces in the JVM binding;
   - an ontology store separate from the triples;
@@ -689,6 +690,16 @@ shape with `sh:xone`, whose size is linear in their number.
 The compiler polls its caller, admits each growth of its state before it allocates, and
 answers an error when a bound ends it. The shapes read `rdfs:subClassOf` from the
 validated graphs, as SHACL defines `sh:class`, and property hierarchies are not expanded.
+
+### Static query satisfiability
+
+Item 1330 also adds `sparkles_fmt::terminology`, which finds the patterns of a query that no
+data consistent with an ontology matches, without running the query. `sparkles lint
+--ontology` reports them as [`unsatisfiable-pattern`](X04-linter.md#35-patterns-without-a-match),
+and `check_query` as an [issue](C17-agent-memory.md) that Ask repairs. The analysis asks a
+`Vocabulary` for class and property axioms, so the linter reads them from files and
+`check_query` from the schema report of the caller's view. It polls the caller's deadline and
+ends at a fixed number of steps. Item 1788 covers the forms it does not read.
 
 ### DL-safe SWRL rule axioms
 

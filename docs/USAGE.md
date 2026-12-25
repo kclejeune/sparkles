@@ -2627,6 +2627,7 @@ sparkles lint --fix queries/              # apply the safe fixes in place
 sparkles lint --strict --format json .    # warnings fail too; a JSON report
 sparkles lint --rule cartesian-product=error --rule single-use-variable=off q.rq
 sparkles lint --stdin-filepath q.rq < q.rq
+sparkles lint --ontology school.ttl q.rq   # patterns the ontology leaves without a match
 sparkles lint --list-rules                # every rule with its default severity
 ```
 
@@ -2647,6 +2648,7 @@ stdin, the fixed text goes to stdout and the remaining findings go to stderr.
 | `ungrouped-variable` | error | A projected variable that is neither grouped nor aggregated. |
 | `filter-scope` | warning | A FILTER in a nested group that tests a variable bound only outside the group, so it removes every row. |
 | `filter-equality` | hint | `FILTER(?v = <iri>)` where the IRI could go in the triple pattern. |
+| `unsatisfiable-pattern` | warning | A pattern that no data consistent with the `--ontology` files matches. |
 | `iri-space` | warning | An IRI, an `IRI("…")` argument or an `xsd:anyURI` that holds whitespace. |
 | `language-tag-case` | warning | A language tag not written as BCP 47 recommends (`en-US`). `--fix` rewrites it. |
 | `deprecated-language-tag` | warning | A deprecated language tag or subtag, with its replacement. |
@@ -2655,6 +2657,14 @@ stdin, the fixed text goes to stdout and the remaining findings go to stderr.
 | `deprecated-syntax` | warning | Jena's old `jena.hpl.hp.com` function namespaces, or `owl:DataRange`. |
 | `unused-context-term` | hint | A term of a JSON-LD `@context` that no key, value or other definition uses. `--fix` removes it. |
 | `unmapped-key` | warning | A JSON-LD key that no context in effect maps, which JSON-LD drops without a word. |
+
+`unsatisfiable-pattern` reads the classes and properties of each `--ontology FILE`, which
+may be repeated, and reports nothing without one. It finds a node typed with disjoint
+classes, a type that contradicts the domain or range of a property, and a literal where a
+resource is needed. The files are Turtle, TriG, N-Triples, N-Quads or JSON-LD, and imports
+are not followed. The rule compares the query with the ontology alone, so data that
+disagrees with the ontology may still match. The MCP tool `check_query` makes the same
+check against the classes and properties declared in a dataset.
 
 The prefix rules apply to SPARQL, Turtle, TriG and SHACLC, and the variable and scope
 rules to SPARQL. The term rules (`iri-space`, the language tag and datatype rules, and

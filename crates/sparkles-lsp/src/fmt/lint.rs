@@ -13,6 +13,7 @@ use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value as J, json};
 use sparkles_fmt::lint::{self, Diagnostic, LintOptions};
+use sparkles_fmt::terminology::Terminology;
 use sparkles_fmt::{Detection, Language};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,10 @@ pub struct LintArgs {
     /// file's [lint] table)
     #[arg(long = "rule", value_name = "RULE=LEVEL")]
     pub rules: Vec<String>,
+    /// An ontology in Turtle, TriG, N-Triples, N-Quads or JSON-LD that the
+    /// unsatisfiable-pattern rule checks queries against (repeatable)
+    #[arg(long, value_name = "FILE")]
+    pub ontology: Vec<PathBuf>,
     /// Apply the safe fixes: rewrite files in place, or print the fixed stdin
     #[arg(long)]
     pub fix: bool,
@@ -63,6 +68,40 @@ pub struct LintArgs {
 }
 
 impl LintArgs {
+    /// The axioms of the `--ontology` files, or `None` without one.
+    fn terminology(&self) -> Result<Option<Arc<Terminology>>> {
+        if self.ontology.is_empty() {
+            return Ok(None);
+        }
+        let mut all = Terminology::default();
+        for path in &self.ontology {
+            let name = path.display();
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|f| {
+                    f.take(self.max_bytes.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                })
+                .with_context(|| format!("--ontology {name}"))?;
+            if bytes.len() as u64 > self.max_bytes {
+                bail!("--ontology {name}: larger than --max-bytes");
+            }
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("--ontology {name}: not UTF-8 text"))?;
+            let language = match sparkles_fmt::detect(Some(path), &text) {
+                Detection::Lang(l) => l,
+                Detection::RdfXml => bail!(
+                    "--ontology {name}: RDF/XML is not read; convert it to Turtle with sparkles convert"
+                ),
+                _ => bail!("--ontology {name}: cannot tell the language"),
+            };
+            if let Err(e) = all.add(&text, language) {
+                bail!("--ontology {name}: {e}");
+            }
+        }
+        Ok(Some(Arc::new(all)))
+    }
+
     /// `base` with the `--rule` flags applied.
     fn options_over(&self, mut base: LintOptions) -> Result<LintOptions, String> {
         for r in &self.rules {
@@ -126,6 +165,12 @@ fn run_inner(args: &LintArgs) -> Result<i32> {
     if let Err(e) = args.options_over(LintOptions::default()) {
         bail!(e);
     }
+    let terminology = args.terminology()?;
+    let options_over = |base: LintOptions| {
+        let mut o = args.options_over(base).ok()?;
+        o.terminology = terminology.clone();
+        Some(o)
+    };
     let mut batch = match walk::BatchDiscovery::open(
         args.config.as_deref(),
         args.no_config,
@@ -155,7 +200,7 @@ fn run_inner(args: &LintArgs) -> Result<i32> {
             return Ok(0);
         }
         let opts = batch
-            .options_in(&stdin.dir, |c| &c.lint, |b| args.options_over(b).ok())
+            .options_in(&stdin.dir, |c| &c.lint, options_over)
             .ok_or(());
         jobs.push(Job {
             name: stdin.name,
@@ -171,7 +216,7 @@ fn run_inner(args: &LintArgs) -> Result<i32> {
             ("lint", "linted"),
             &EXTENSIONS,
             |c| &c.lint,
-            |b| args.options_over(b).ok(),
+            options_over,
         );
         errors += walk_errors;
         for f in files {
@@ -437,6 +482,7 @@ mod tests {
                 "unused-prefix=off".into(),
                 "cartesian-product = error".into(),
             ],
+            ontology: Vec::new(),
             fix: false,
             strict: false,
             format: "text".into(),

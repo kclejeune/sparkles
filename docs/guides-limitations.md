@@ -23,6 +23,7 @@ This page consolidates the current technical and operational boundaries across a
 - View maintenance gives the shared worker pool to one dataset's round at a time. Other datasets run their passes one after another on their own threads meanwhile, as many datasets at once as the pool has threads.
 - Backups and persistent or in-memory clones restore views suspended.
 - Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
+- [Query satisfiability checks](USAGE.md#linting) read class disjointness, domains, ranges and property hierarchies. They ignore restrictions, property disjointness, imports and `FILTER` constants, and `check_query` reads only `owl:disjointWith`.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
 - Function maps support every SPARQL 1.1 function except `EXISTS`, and SPARQL 1.2 functions need a CONSTRUCT template. Virtual graphs, PostgreSQL and DuckDB remain open.
 - The server keeps only the last run of a stored mapping. The run history on the Mappings page comes from the commit messages of the selected branch, so it omits runs that changed nothing or that set their own message.

@@ -15,12 +15,14 @@ pub use embedded::lint_shapes;
 mod jsonld;
 mod lines;
 mod prefixes;
+mod satisfiable;
 mod shaclc;
 mod sparql;
 mod terms;
 
 use crate::lex::{LexMode, Token, TokenKind, lex};
 use crate::sparql::Unit;
+use crate::terminology::Terminology;
 use crate::tree::{Element, NodeId, TokenId, Tree};
 use crate::{FormatError, Language};
 use std::collections::BTreeMap;
@@ -193,6 +195,14 @@ pub const RULES: &[Rule] = &[
         summary: "`FILTER(?v = <iri>)` where the IRI could be written in the triple pattern, which an index answers directly.",
     },
     Rule {
+        id: "unsatisfiable-pattern",
+        languages: SPARQL,
+        embedded: false,
+        default: Severity::Warning,
+        safe_fix: false,
+        summary: "A pattern that no data consistent with a given ontology matches: disjoint classes, or a domain or range that contradicts another pattern. It needs `--ontology`.",
+    },
+    Rule {
         id: "iri-space",
         languages: ALL,
         embedded: true,
@@ -272,12 +282,16 @@ pub struct LintOptions {
     pub levels: BTreeMap<String, Option<Severity>>,
     /// give up with [`LintError::Timeout`] after this instant
     pub deadline: Option<Instant>,
+    /// the ontology that `unsatisfiable-pattern` checks queries against, without which
+    /// the rule finds nothing
+    pub terminology: Option<std::sync::Arc<Terminology>>,
 }
 
 impl PartialEq for LintOptions {
     fn eq(&self, other: &Self) -> bool {
         self.levels == other.levels
             && self.deadline == other.deadline
+            && self.terminology == other.terminology
             && match (&self.cancel, &other.cancel) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -841,11 +855,12 @@ fn lint_sparql(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
     });
     out.deadline()?;
     match (reference, tree) {
-        (Ok(_), Ok(tree)) => {
+        (Ok(r), Ok(tree)) => {
             let c = Cst::new(&tree);
             prefixes::run(&c, out, &Default::default());
             sparql::run(&c, out)?;
             terms::run(&c, out)?;
+            satisfiable::run(&c, &r.algebra, out)?;
         }
         (Ok(_), Err(e)) => out.syntax(&e),
         // the tree's parser takes what fails only on variable scoping: the scope rules

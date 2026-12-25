@@ -86,7 +86,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "check_query",
-        "cad134a6a1030b6911c13a32bfbaf71d793c9b45f2a7e3962c5d8a479a830336",
+        "3c307fad9d394fd58ea6ff3a8ad9618e18c0e98f6b9c165aba80dd113d482de4",
     ),
     (
         "similar_queries",

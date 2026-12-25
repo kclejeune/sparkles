@@ -21,6 +21,8 @@ pub mod pending;
 pub mod policy;
 pub mod recall;
 pub mod review;
+#[cfg(feature = "fmt")]
+mod satisfiable;
 mod similar;
 pub mod text;
 

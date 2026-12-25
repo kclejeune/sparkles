@@ -194,3 +194,58 @@ fn list_rules() {
         "{text}"
     );
 }
+
+#[test]
+fn an_ontology_flags_patterns_without_a_match() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(
+        dir.join("o.ttl"),
+        "@prefix ex: <http://x/> .\nex:Person <http://www.w3.org/2002/07/owl#disjointWith> ex:Course .\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("more.nt"),
+        "<http://x/teaches> <http://www.w3.org/2000/01/rdf-schema#domain> <http://x/Person> .\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("q.rq"),
+        "PREFIX ex: <http://x/>\nSELECT ?x ?y { ?x a ex:Course ; ex:teaches ?y }\n",
+    )
+    .unwrap();
+    // without an ontology, and with one that says too little
+    for args in [
+        &["lint", "q.rq"][..],
+        &["lint", "--ontology", "o.ttl", "q.rq"],
+    ] {
+        let o = run(dir, args);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert_eq!(out(&o), "");
+    }
+    let both = ["lint", "--ontology", "o.ttl", "--ontology", "more.nt"];
+    let o = run(dir, &[&both[..], &["q.rq"]].concat());
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let text = out(&o);
+    assert!(
+        text.starts_with("q.rq:2:33: warning [unsatisfiable-pattern] ?x has to be a ex:Course"),
+        "{text}"
+    );
+    let o = run(
+        dir,
+        &[
+            &both[..],
+            &["--rule", "unsatisfiable-pattern=error", "q.rq"],
+        ]
+        .concat(),
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    // an ontology that cannot be read stops the run
+    std::fs::write(dir.join("bad.ttl"), "ex:a ex:b").unwrap();
+    std::fs::write(dir.join("o.rdf"), "<rdf:RDF/>").unwrap();
+    for file in ["bad.ttl", "o.rdf", "missing.ttl"] {
+        let o = run(dir, &["lint", "--ontology", file, "q.rq"]);
+        assert_eq!(o.status.code(), Some(2), "{file}: {}", err(&o));
+        assert!(err(&o).contains(file), "{}", err(&o));
+    }
+}

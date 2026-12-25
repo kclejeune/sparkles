@@ -297,6 +297,98 @@ async fn check_query_class_lookup_names_its_terms() {
     );
 }
 
+/// Patterns that the declared classes and properties leave without a match are errors
+/// while the data keeps to the declarations, and warnings otherwise.
+#[cfg(feature = "fmt")]
+#[tokio::test(flavor = "multi_thread")]
+async fn check_query_flags_patterns_without_a_match() {
+    const CODE: &str = "unsatisfiable-pattern";
+    let server = server_with(&[], McpConfig::default());
+    let ds = server.state.attach("school", DbType::Mem, None).unwrap();
+    load_trig(
+        &ds,
+        "@prefix ex: <http://example.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:Person a owl:Class ; owl:disjointWith ex:Course .
+ex:Course a owl:Class .
+ex:Student a owl:Class ; rdfs:subClassOf ex:Person .
+ex:Pupil a owl:Class ; owl:equivalentClass ex:Student .
+ex:teaches a owl:ObjectProperty ; rdfs:domain ex:Person ; rdfs:range ex:Course .
+ex:taughtBy a owl:ObjectProperty ; owl:inverseOf ex:teaches .
+ex:name a owl:DatatypeProperty .
+ex:ada a ex:Person ; ex:teaches ex:logic ; ex:name \"Ada\" .
+ex:logic a ex:Course ; ex:name \"Logic\" .
+",
+    );
+    let mut c = Client::start(server);
+    let mut check = async |q: &str| {
+        let q = format!("PREFIX ex: <http://example.org/> {q}");
+        c.structured("check_query", json!({"query": q})).await
+    };
+    for q in [
+        "SELECT ?x { ?x a ex:Student , ex:Course }",
+        "SELECT ?x { ?x a ex:Pupil , ex:Course }",
+        "SELECT ?x { ?x a ex:Course ; ex:teaches ?y }",
+        "SELECT ?x { ?x a ex:Person ; ex:taughtBy ?y }",
+        "SELECT ?x { ?x ex:name ?n . ?n a ex:Course }",
+        "SELECT ?x { ?x ex:teaches \"Logic\" }",
+    ] {
+        let s = check(q).await;
+        assert_eq!(s["ok"], false, "{q}: {s}");
+        assert!(
+            issues(&s).contains(&(CODE.into(), "error".into())),
+            "{q}: {s}"
+        );
+    }
+    let s = check("SELECT ?x { ?x a ex:Person , ex:Course }").await;
+    let i = &s["issues"][0];
+    assert_eq!(i["code"], CODE, "{s}");
+    assert_eq!(i["term"], "ex:Course", "{s}");
+    assert_eq!(i["line"], 1, "{s}");
+    assert!(
+        i["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("?x has to be a ex:Person by its type and a ex:Course by its type"),
+        "{s}"
+    );
+    // a part of the query, and a yes or no question
+    for q in [
+        "SELECT ?x { ?x a ex:Person OPTIONAL { ?x a ex:Course } }",
+        "ASK { ?x a ex:Person , ex:Course }",
+    ] {
+        let s = check(q).await;
+        assert_eq!(s["ok"], true, "{q}: {s}");
+        assert!(
+            issues(&s).contains(&(CODE.into(), "warning".into())),
+            "{q}: {s}"
+        );
+    }
+    for q in [
+        "SELECT ?x { ?x a ex:Person ; ex:teaches ?y . ?y a ex:Course }",
+        "SELECT ?x { ?x a ex:Person FILTER NOT EXISTS { ?x a ex:Course } }",
+    ] {
+        let s = check(q).await;
+        assert_eq!(s["issues"], json!([]), "{q}: {s}");
+    }
+    // data that disagrees with the declarations
+    load_trig(
+        &ds,
+        "@prefix ex: <http://example.org/> . ex:odd a ex:Person , ex:Course .",
+    );
+    let s = check("SELECT ?x { ?x a ex:Person , ex:Course }").await;
+    assert_eq!(s["ok"], true, "{s}");
+    assert_eq!(issues(&s), [(CODE.into(), "warning".into())], "{s}");
+    assert!(
+        s["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("The dataset holds data that disagrees with it"),
+        "{s}"
+    );
+}
+
 /// A class whose instances are blank nodes still gets a profile in a class-mismatch
 /// warning, since blank nodes cannot be written into the profile query.
 #[tokio::test(flavor = "multi_thread")]

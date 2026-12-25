@@ -66,7 +66,7 @@ follow Jena by default, which matters when porting a query from another engine.
 | Keep a result current | [Incremental views](querying/incremental-views.md) maintain table queries. Live queries stream changes over SSE or WebSocket and resume from the last complete answer. |
 | Run Jena ARQ queries | [ARQ extensions](querying/README.md#jena-arq-extensions) include `LATERAL`, `EXISTS` group elements, path ranges, `shortest(…)` paths and composite datatypes. [`DESCRIBE`](API.md#describe) has three modes and accepts stored queries or library callbacks. |
 | Query another endpoint | `SERVICE` calls remote endpoints through a configurable [cache](API.md#service-cache). Response size and total transfer are [capped by default](USAGE.md#outbound-requests-service-and-load). |
-| Check a query before running it | The [command-line tools](querying/formats-and-tooling.md#command-line) and [editor support](querying/formats-and-tooling.md#formatter-and-editor-support) format, lint and explain SPARQL. |
+| Check a query before running it | The [command-line tools](querying/formats-and-tooling.md#command-line) and [editor support](querying/formats-and-tooling.md#formatter-and-editor-support) format, lint and explain SPARQL. The linter can check patterns [against an ontology](USAGE.md#linting). |
 | Consume results in a UI | The [native JSON format](API.md#applicationx-sparklesjson-ui-result-format) returns tables, triples or quads in collected and streamed answers. |
 
 The [planner](querying/README.md#planning-and-execution) orders joins from stored statistics

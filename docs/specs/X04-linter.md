@@ -136,6 +136,7 @@ the fix is one undoable change.
 | `ungrouped-variable` | SPARQL | error | no | A projected variable that is neither grouped nor aggregated. |
 | `filter-scope` | SPARQL | warning | no | A FILTER in a nested group that tests a variable bound only outside the group. |
 | `filter-equality` | SPARQL | hint | no | `FILTER(?v = <iri>)` where the IRI could be written in the pattern. |
+| `unsatisfiable-pattern` | SPARQL | warning | no | A pattern that no data consistent with the ontology given by `--ontology` matches. |
 | `iri-space` | all | warning | no | An IRI, an `IRI("…")` argument or an `xsd:anyURI` with whitespace. |
 | `language-tag-case` | all | warning | yes | A language tag not in BCP 47's recommended case. The fix rewrites it. |
 | `deprecated-language-tag` | all | warning | no | A deprecated language, region or whole tag, with its replacement. |
@@ -191,6 +192,27 @@ binary and string-family types. Integer types are checked against their ranges, 
 `xsd:integer` and `xsd:decimal` by their grammar, so large values are not refused. Leading
 or trailing whitespace in a numeric or temporal literal is reported, because RDF compares
 the lexical form as written.
+
+### 3.5 Patterns without a match
+
+`unsatisfiable-pattern` (item 1330) reads the classes and properties of the files given by
+`sparkles lint --ontology`, and reports nothing without one. Each node of a pattern has to
+be an instance of the classes it is typed with, of the domains of the properties it is a
+subject of and of the ranges of those it is a value of, together with their superclasses,
+superproperties and inverses. A node has no match when two of those classes are disjoint,
+when one of them has no instances, or when it has to be a literal and a resource at once.
+
+What a group requires holds in its `OPTIONAL`, `UNION` and `EXISTS` parts, and what a part
+requires does not hold in the group. A subquery passes on what it says of the variables it
+projects. Patterns under `MINUS`, `NOT EXISTS` and `SERVICE` are not read, because a query may
+look for the absence of a contradiction and a remote dataset need not follow the ontology.
+Requirements that differ between the branches of a `UNION`, and those of `FILTER` and
+`VALUES`, are not combined.
+
+The ontology's class expressions contribute the named classes of an intersection and the
+complement of a named class. Other restrictions, property disjointness and imports are not
+read, so the rule misses some contradictions, and what it reports follows from the axioms.
+One check takes at most 200,000 steps and keeps what it found until then.
 
 ## 4. Architecture
 

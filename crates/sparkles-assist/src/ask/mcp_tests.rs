@@ -3090,3 +3090,43 @@ async fn ask_predicate_use_grounding_preserved_under_short_timeout() {
         "predicate-use grounding must reach the draft prompt when remaining time is in (0.5s, 5s): {body}"
     );
 }
+
+/// A draft that the declared classes leave without a match is repaired before it runs.
+#[cfg(feature = "fmt")]
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_repairs_a_draft_the_ontology_leaves_without_a_match() {
+    let model = scripted(vec![
+        draft_json("SELECT ?t WHERE { ?t a ex:Team , ex:Person }"),
+        draft_json(TEAMS_QUERY),
+    ]);
+    let pair = json!({ "provider": "cheap", "model": "m" });
+    let models = make_models(
+        &model.url(),
+        &model.url(),
+        json!({ "draft": [pair], "repair": [pair], "summarize": [pair] }),
+    );
+    let st = make_state(Some(models));
+    let axiom = "<http://example.org/ontology#Team> <http://www.w3.org/2002/07/owl#disjointWith> <http://example.org/ontology#Person> .";
+    st.get("org")
+        .unwrap()
+        .store
+        .load(&[Source::from_bytes(
+            axiom.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    put_assistant(&st, "org", json!({ "enabled": true, "send": "rows" })).await;
+    let mut c = Client::start(McpServer::new(st.clone(), McpConfig::default()));
+    let out = c
+        .structured("ask", json!({ "question": "Which teams exist?" }))
+        .await;
+    assert_eq!(out["outcome"], "answered", "{out}");
+    let attempts = out["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{out}");
+    assert_eq!(
+        attempts[0]["check"]["issues"][0]["code"], "unsatisfiable-pattern",
+        "{out}"
+    );
+    assert!(attempts[0].get("run").is_none(), "{out}");
+}

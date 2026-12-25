@@ -345,6 +345,7 @@ The checks, each with its issue code and severity, are these.
 | `syntax` | error | The query does not parse. The message gives the line and column. An undefined prefix suggests the dataset prefix of the same name, or the prefixes whose namespace ends with that name. |
 | `unknown-predicate` | error | A constant IRI in a predicate position, including each step of a property path, has no triples in the view and is not declared as a property in the declared graphs the caller may read. |
 | `unknown-class` | error | A constant object of `rdf:type` has no instances in the view and is not declared as a class. |
+| `unsatisfiable-pattern` | error or warning | The classes and properties declared in the view leave a node of the pattern without a match, through disjoint classes, a class without instances, or a domain or range that contradicts another pattern (item 1330). |
 | `unknown-term` | warning | Another constant IRI of a triple pattern does not occur in the view. This is the existing warning of `explain_query`. |
 | `class-mismatch` | warning | A variable typed with class C in the same group is the subject of predicate p, and the subject classes of p include no triple with a subject of class C. The suggestions are the predicates that C's profile lists. |
 | `datatype-mismatch` | warning | A literal constant is matched or compared with the objects of p, and none of p's objects has that literal's datatype. |
@@ -1220,6 +1221,15 @@ recorded after Phase 1a below. Phase 2 is not built.
   classes, and its suggestions come from the predicates of a sample of 200 instances,
   with `why: "class-profile"`. The suggestions of `datatype-mismatch` are the
   predicate's datatypes, with `why: "datatype"`.
+- `unsatisfiable-pattern` runs the analysis of `sparkles lint --ontology`
+  ([X04](X04-linter.md#35-patterns-without-a-match)) over the schema report. One `ASK` for each
+  finding, within the same 200 lookups, looks for a node that meets both requirements. A
+  finding about the whole pattern is an error when there is none, so Ask repairs the draft
+  before it runs. It is a warning when the data holds such a node, when the lookup passed its
+  budget, when it needs the class hierarchy, when only an optional part, a branch or an
+  `EXISTS` is concerned, and in an `ASK` query, which rightly answers `false`. The report
+  holds the disjointness that `owl:disjointWith` states between named classes, and no other
+  form. The check needs the `info` endpoint and a build with the `fmt` feature.
 - `similar_queries` builds the BM25 index on each call instead of keeping one per
   catalog version, since the catalog is small. Each document's embedding is looked up
   in the provider's cache, which is keyed by the input text, instead of a cache keyed by

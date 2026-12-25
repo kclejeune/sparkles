@@ -173,6 +173,15 @@
 - The page shows the last run with its warnings and the earlier runs that the branch's commits
   record.
 
+### Queries that an ontology leaves without a match
+
+- Added the lint rule `unsatisfiable-pattern` and `sparkles lint --ontology FILE`. The rule
+  reports patterns that need an instance of disjoint classes, contradict a domain or range,
+  or use a literal where a resource is needed.
+- `check_query` makes the same check against the classes and properties declared in the
+  dataset. A finding about the whole pattern is an error unless the data disagrees, so Ask
+  repairs such a draft before it runs.
+
 ### SHACL guards from OWL axioms
 
 - Added `sparkles ontology guards` and `POST /$/ontology/{ds}/guards`. They compile domains,

@@ -682,6 +682,18 @@ impl Tools<'_> {
                 }
             }
         }
+        // patterns that the declared classes and properties leave without a match
+        #[cfg(feature = "fmt")]
+        if let Some(rep) = &report {
+            let at = super::satisfiable::Lookups {
+                used: &mut lookups,
+                max: MAX_LOOKUPS,
+            };
+            issues.extend(
+                super::satisfiable::issues(&r, rep, &parsed, &a.query, &prefix_map, at, &mut terms)
+                    .map_err(|e| ctx.engine(e))?,
+            );
+        }
         // projected variables bound nowhere
         if let Query::Select { pattern, .. } = &parsed
             && let Some((vars, inner)) = projection(pattern)
@@ -1027,7 +1039,7 @@ pub fn prefix_at(q: &str, line: usize, col: usize) -> Option<String> {
     Some(name.to_string())
 }
 
-fn pattern(q: &Query) -> &GraphPattern {
+pub(super) fn pattern(q: &Query) -> &GraphPattern {
     match q {
         Query::Select { pattern, .. }
         | Query::Ask { pattern, .. }
@@ -1178,7 +1190,7 @@ pub(super) fn literal_issue(
 }
 
 /// A lookup that passed one of its budgets, which a diagnostic treats as no answer.
-fn over_budget(e: &Error) -> bool {
+pub(super) fn over_budget(e: &Error) -> bool {
     matches!(
         e,
         Error::BudgetExceeded(b) if matches!(

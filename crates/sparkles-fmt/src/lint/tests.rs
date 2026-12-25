@@ -357,3 +357,55 @@ fn every_rule_is_documented_once() {
     assert!(RULES.iter().all(|r| !r.summary.is_empty()));
     assert!(RULES.iter().all(|r| !r.languages.is_empty()));
 }
+
+#[test]
+fn patterns_an_ontology_leaves_without_a_match() {
+    let ontology = Terminology::read(
+        "@prefix ex: <http://x/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         ex:Person owl:disjointWith ex:Course . ex:teaches rdfs:domain ex:Person .",
+        Language::Turtle,
+    )
+    .unwrap();
+    let mut o = LintOptions {
+        terminology: Some(std::sync::Arc::new(ontology)),
+        ..Default::default()
+    };
+    let run = |text: &str, o: &LintOptions| -> Vec<(Severity, String, String)> {
+        lint(text, Language::Sparql, o)
+            .unwrap()
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.rule == "unsatisfiable-pattern")
+            .map(|d| (d.severity, text[d.start..d.end].to_string(), d.message))
+            .collect()
+    };
+    let q = "PREFIX ex: <http://x/>\nSELECT ?x ?y { ?x a ex:Course ; ex:teaches ?y }";
+    let found = run(q, &o);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].0, found[0].1.as_str()),
+        (Severity::Warning, "ex:teaches")
+    );
+    assert_eq!(
+        found[0].2,
+        "?x has to be a ex:Course by its type and a ex:Person as a subject of ex:teaches, and \
+         those classes are disjoint; the pattern matches nothing in data that agrees with the \
+         ontology"
+            .replace("ex:Person", "<http://x/Person>")
+    );
+    // the pattern of an update
+    let u = "PREFIX ex: <http://x/>\nDELETE { ?x ex:p 1 } WHERE { ?x a ex:Course , ex:Person }";
+    let found = run(u, &o);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, "ex:Person");
+    // a query that agrees with the ontology
+    let ok = "PREFIX ex: <http://x/>\nSELECT ?x ?y { ?x a ex:Person ; ex:teaches ?y }";
+    assert!(run(ok, &o).is_empty());
+    // no ontology, and the rule turned off
+    assert!(run(q, &LintOptions::default()).is_empty());
+    o.set("unsatisfiable-pattern", "error").unwrap();
+    assert_eq!(run(q, &o)[0].0, Severity::Error);
+    o.set("unsatisfiable-pattern", "off").unwrap();
+    assert!(run(q, &o).is_empty());
+}
