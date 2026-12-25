@@ -575,6 +575,9 @@ mod tests {
                 query_file: None,
                 def: None,
                 principal: None,
+                as_graph: false,
+                graph: None,
+                declassify: false,
                 wait: 30.0,
             }),
             StoreOptions::default(),
@@ -611,6 +614,7 @@ mod tests {
             &db,
             &args(ViewsCmd::Delete {
                 name: "sizes".into(),
+                drop_graph: false,
             }),
             StoreOptions::default(),
         )
