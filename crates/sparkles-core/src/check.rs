@@ -939,12 +939,15 @@ impl Checker<'_> {
             .unwrap_or_default();
         names.sort();
         // generations kept on purpose: named snapshots and the retention window
-        let mut retention_known = true;
+        // without the dataset's id, which an error above reports, nothing is known of them
+        let mut retention_known = false;
         let retained = match (self.dataset_id, cur_no) {
             (Some(id), Some(c)) => match crate::history::retained_offline(root, id, c) {
-                Ok(kept) => kept,
+                Ok(kept) => {
+                    retention_known = true;
+                    kept
+                }
                 Err(e) => {
-                    retention_known = false;
                     run.add(Issue::error(format!(
                         "the generations that snapshots and the retention window keep cannot be determined: {e}"
                     )));

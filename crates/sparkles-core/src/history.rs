@@ -2264,6 +2264,16 @@ pub(crate) fn scan_generations(
     root: &Path,
     dataset_id: uuid::Uuid,
 ) -> Result<Vec<(u32, String, CommitInfo)>> {
+    scan_generations_to(root, dataset_id, 0)
+}
+
+/// [`scan_generations`], failing on a generation numbered from 1 to `known` whose
+/// `commit.json` is missing or cannot be read, since what it holds is then unknown.
+fn scan_generations_to(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    known: u32,
+) -> Result<Vec<(u32, String, CommitInfo)>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(root)? {
         let e = e?;
@@ -2275,8 +2285,19 @@ pub(crate) fn scan_generations(
             continue;
         }
         let no = commit::generation_number(&name);
+        let required = (1..=known).contains(&no);
         match commit::read_gen_commit(&e.path()) {
             Ok(Some((id, c, _))) if id == dataset_id => out.push((no, name, c)),
+            Ok(None) if required => {
+                return Err(Error::Corrupt(format!("{name}/commit.json is missing")));
+            }
+            Err(Error::Io(e)) if required => {
+                return Err(Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{name}/commit.json: {e}"),
+                )));
+            }
+            Err(e) if required => return Err(e),
             _ => tracing::warn!(
                 target: "sparkles::history",
                 "{}: not a generation of this dataset; left alone",
@@ -2290,7 +2311,8 @@ pub(crate) fn scan_generations(
 
 /// The non-current generations that named snapshots or the retention window keep,
 /// with what holds each, computed from the files alone (for read-only tools such as
-/// `sparkles check`), with the default generation limit.
+/// `sparkles check`), with the default generation limit. An error means that what is kept
+/// could not be determined, so no generation may be taken for one that nothing keeps.
 pub fn retained_offline(
     root: &Path,
     dataset_id: uuid::Uuid,
@@ -2311,7 +2333,7 @@ pub fn retained_offline(
         .unwrap_or_default();
     let head = recs.last().map_or(0, |c| c.seq);
     let mut h = HistoryState::new(pins, retention);
-    for (no, name, base) in scan_generations(root, dataset_id)? {
+    for (no, name, base) in scan_generations_to(root, dataset_id, current)? {
         if no > current {
             continue;
         }
@@ -2319,11 +2341,10 @@ pub fn retained_offline(
         let end = if no == current {
             head
         } else {
-            recs.iter()
-                .rev()
-                .find(|c| c.generation == no)
-                .map(|c| c.seq.max(base.seq))
-                .unwrap_or_else(|| crate::store::wal_end(&dir, &base))
+            match recs.iter().rev().find(|c| c.generation == no) {
+                Some(c) => c.seq.max(base.seq),
+                None => crate::store::try_wal_end(&dir, &base)?,
+            }
         };
         h.gens.insert(
             no,
@@ -2367,7 +2388,10 @@ fn offline_holds(root: &Path, store: uuid::Uuid) -> Option<Arc<[u64]>> {
         Some(p)
             if p.file_name()
                 .is_some_and(|n| n == crate::store::BRANCHES_DIR)
-                && root.join(crate::store::BRANCH_FILE_NAME).exists() =>
+                && root
+                    .join(crate::store::BRANCH_FILE_NAME)
+                    .try_exists()
+                    .ok()? =>
         {
             p.parent()?.to_path_buf()
         }
@@ -2383,10 +2407,20 @@ fn offline_holds(root: &Path, store: uuid::Uuid) -> Option<Arc<[u64]>> {
 
 /// The readable commits of a database, from its files alone (no lock): the ranges of
 /// the current generation and of the older ones still on disk. A generation that the
-/// next collection would remove still counts.
+/// next collection would remove still counts. A missing `CURRENT` leaves none, and one
+/// that cannot be read or names no generation is an error.
 pub fn reconstructable_offline(root: &Path, dataset_id: uuid::Uuid) -> Result<Vec<(u64, u64)>> {
-    let current = match std::fs::read_to_string(root.join("CURRENT")) {
-        Ok(s) => commit::generation_number(s.trim()),
+    let current = match std::fs::read(root.join("CURRENT")) {
+        Ok(b) => {
+            let text = String::from_utf8_lossy(&b);
+            let name = text.trim();
+            if !crate::store::valid_generation_name(name) {
+                return Err(Error::Corrupt(format!(
+                    "CURRENT names an invalid generation {name:?}"
+                )));
+            }
+            commit::generation_number(name)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };

@@ -763,6 +763,48 @@ fn an_unreadable_history_never_makes_a_generation_safe_to_remove() {
     assert!(!text.contains("an old generation whose removal"), "{text}");
 }
 
+/// The same when the dataset's id or the pinned generation's own metadata is unreadable,
+/// so that nothing says which generations the snapshot keeps.
+#[test]
+fn unreadable_metadata_never_makes_a_pinned_generation_safe_to_remove() {
+    let (_dir, root, s) = setup();
+    s.create_snapshot("p", &At::Commit(1), None).unwrap();
+    s.compact().unwrap();
+    drop(s);
+    let old = gens(&root)[0].clone();
+    let report = || {
+        crate::check::check(&root, &Default::default())
+            .unwrap()
+            .to_text()
+    };
+    let intact = report();
+    assert!(!intact.contains("an old generation"), "{intact}");
+    for file in ["dataset.json".to_string(), format!("{old}/commit.json")] {
+        let path = root.join(&file);
+        let good = std::fs::read(&path).unwrap();
+        // a file that does not parse, one whose read fails and one that is gone
+        std::fs::write(&path, b"{").unwrap();
+        let unparsed = report();
+        std::fs::remove_file(&path).unwrap();
+        let missing = report();
+        std::fs::create_dir(&path).unwrap();
+        let failed = report();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, good).unwrap();
+        for text in [unparsed, missing, failed] {
+            assert!(
+                text.contains("an old generation that a snapshot"),
+                "{file}: {text}"
+            );
+            assert!(
+                !text.contains("an old generation whose removal"),
+                "{file}: {text}"
+            );
+        }
+    }
+    assert!(!report().contains("an old generation"), "{}", report());
+}
+
 #[test]
 fn readable_commits_report_an_unreadable_current() {
     let (_dir, root, s) = setup();
@@ -773,6 +815,15 @@ fn readable_commits_report_an_unreadable_current() {
     let current = root.join("CURRENT");
     std::fs::remove_file(&current).unwrap();
     assert!(readable().unwrap().is_empty(), "no generation is current");
+    for name in ["", "garbage", "gen-", "gen-0000", "gen-1x"] {
+        std::fs::write(&current, name).unwrap();
+        assert!(
+            matches!(readable(), Err(Error::Corrupt(_))),
+            "{name:?}: {:?}",
+            readable()
+        );
+    }
+    std::fs::remove_file(&current).unwrap();
     std::fs::create_dir(&current).unwrap();
     assert!(readable().is_err());
 }

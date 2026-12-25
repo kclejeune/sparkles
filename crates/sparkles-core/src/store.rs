@@ -16320,15 +16320,22 @@ fn delta_ids_end<'a>(quads: impl IntoIterator<Item = &'a [Id; 4]>) -> u64 {
         .unwrap_or(0)
 }
 
-/// The last commit in a generation's WAL, from its commit records alone.
+/// The last commit in a generation's WAL, from its commit records alone, or the base's
+/// when the log cannot be read.
 pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> u64 {
-    let Ok(buf) = std::fs::read(dir.join("wal.log")) else {
-        return base.seq;
+    try_wal_end(dir, base).unwrap_or(base.seq)
+}
+
+/// [`wal_end`], with an error for a log that is there and cannot be read.
+pub(crate) fn try_wal_end(dir: &Path, base: &CommitInfo) -> Result<u64> {
+    let path = dir.join("wal.log");
+    let buf = match std::fs::read(&path) {
+        Ok(buf) => buf,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base.seq),
+        Err(e) => return Err(e.into()),
     };
     let recs = buf.as_chunks::<WAL_REC>().0;
-    let Ok(version) = wal::committed_version_of(&buf, &dir.join("wal.log")) else {
-        return base.seq;
-    };
+    let version = wal::committed_version_of(&buf, &path)?;
     let (mut end, mut txn_start) = (base.seq, 0usize);
     for (i, rec) in recs.iter().enumerate() {
         match rec[0] {
@@ -16355,7 +16362,7 @@ pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> u64 {
             _ => break,
         }
     }
-    end
+    Ok(end)
 }
 
 /// Bytes examined during one startup replay. The extent includes preallocated
