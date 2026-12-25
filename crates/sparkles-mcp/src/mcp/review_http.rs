@@ -14,7 +14,7 @@
 //! `assert_facts` or the guard as the request's principal, so the grants on the graphs
 //! and branches it touches decide, as they do for an agent.
 
-use super::memory::ingest::{INGEST_FILE, MAX_PROFILES, ProfileSpec, ingest_settings, profiles};
+use super::memory::ingest::{INGEST_FILE, MAX_PROFILES, ProfileSpec, ingest_settings};
 use super::rest::{Mode, config, tool_error};
 use super::{Call, McpServer, Outcome};
 use crate::auth::Principal;
@@ -27,7 +27,6 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -224,25 +223,30 @@ action!(edit, "memory_edit");
 
 // --- ingest settings ----------------------------------------------------------------
 
-/// Replace the profiles of `ingest.json` and keep its settings members. The caller holds
-/// the lock that serializes writes to the dataset's ingest settings.
-fn store_profiles(
+/// Change the stored profiles of `ingest.json` and keep its other members. `change` edits
+/// the JSON as it is stored, so a profile that this release cannot read stays as it is.
+/// The caller holds the lock that serializes writes to the dataset's ingest settings.
+fn change_profiles(
     st: &AppState,
     ds: &crate::state::Dataset,
-    profiles: &BTreeMap<String, ProfileSpec>,
+    change: impl FnOnce(&mut Map<String, Value>) -> ApiResult<()>,
 ) -> ApiResult<()> {
     let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let not_object =
+        |what: &str| internal(anyhow::anyhow!("{INGEST_FILE}: {what} is not an object"));
     let mut m = match crate::assist::read_file(st, ds, INGEST_FILE).map_err(internal)? {
         Some(Value::Object(m)) => m,
-        _ => Map::new(),
+        Some(_) => return Err(not_object("the file")),
+        None => Map::new(),
     };
-    if profiles.is_empty() {
-        m.remove("profiles");
-    } else {
-        m.insert(
-            "profiles".into(),
-            serde_json::to_value(profiles).unwrap_or_default(),
-        );
+    let mut list = match m.remove("profiles") {
+        Some(Value::Object(l)) => l,
+        None | Some(Value::Null) => Map::new(),
+        Some(_) => return Err(not_object("profiles")),
+    };
+    change(&mut list)?;
+    if !list.is_empty() {
+        m.insert("profiles".into(), list.into());
     }
     if m.is_empty() {
         crate::assist::remove_file(st, ds, INGEST_FILE).map_err(internal)
@@ -322,16 +326,19 @@ async fn put_profile(
     blocking(move || {
         let lock = st.settings.write_lock(&ds.name, &crate::settings::INGEST);
         let _g = lock.lock();
-        let mut list = profiles(&st, &ds);
-        list.insert(profile, spec.clone());
-        if list.len() > MAX_PROFILES {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                format!("at most {MAX_PROFILES} profiles"),
-            ));
-        }
-        store_profiles(&st, &ds, &list)?;
-        Ok(Json(serde_json::to_value(&spec).unwrap_or_default()))
+        let stored = serde_json::to_value(&spec)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        change_profiles(&st, &ds, |list| {
+            list.insert(profile, stored.clone());
+            if list.len() > MAX_PROFILES {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("at most {MAX_PROFILES} profiles"),
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(Json(stored))
     })
     .await
 }
@@ -348,14 +355,13 @@ async fn delete_profile(
     blocking(move || {
         let lock = st.settings.write_lock(&ds.name, &crate::settings::INGEST);
         let _g = lock.lock();
-        let mut list = profiles(&st, &ds);
-        if list.remove(&profile).is_none() {
-            return Err(err(
+        change_profiles(&st, &ds, |list| match list.remove(&profile) {
+            Some(_) => Ok(()),
+            None => Err(err(
                 StatusCode::NOT_FOUND,
                 format!("no profile {profile} in dataset {}", ds.name),
-            ));
-        }
-        store_profiles(&st, &ds, &list)?;
+            )),
+        })?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await

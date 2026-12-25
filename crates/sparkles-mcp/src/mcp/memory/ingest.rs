@@ -279,17 +279,29 @@ pub fn ingest_settings(st: &AppState, ds: &Dataset) -> IngestSettings {
     }
 }
 
-/// The profiles of `ingest.json`, which the `ingest` settings kind leaves out.
+/// The profiles of `ingest.json`, which the `ingest` settings kind leaves out. A profile
+/// that does not read is logged and left out, and the others are used.
 pub fn profiles(st: &AppState, ds: &Dataset) -> BTreeMap<String, ProfileSpec> {
     let main = ds.main();
     let main: &Dataset = main.as_deref().unwrap_or(ds);
     match crate::assist::read_file(st, main, INGEST_FILE) {
-        Ok(Some(v)) => serde_json::from_value(v.get("profiles").cloned().unwrap_or(Value::Null))
-            .map(Option::unwrap_or_default)
-            .unwrap_or_else(|e| {
-                tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{INGEST_FILE}: profiles: {e}");
+        Ok(Some(v)) => match v.get("profiles") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(list)) => list
+                .iter()
+                .filter_map(|(name, p)| match ProfileSpec::deserialize(p) {
+                    Ok(p) => Some((name.clone(), p)),
+                    Err(e) => {
+                        tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{INGEST_FILE}: profile {name}: {e}");
+                        None
+                    }
+                })
+                .collect(),
+            Some(_) => {
+                tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{INGEST_FILE}: profiles is not an object");
                 BTreeMap::new()
-            }),
+            }
+        },
         Ok(None) => BTreeMap::new(),
         Err(e) => {
             tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{e:#}");

@@ -275,6 +275,74 @@ async fn ingest_settings_and_read_tools() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
 }
 
+/// Writing one profile leaves the others as they are stored, one that this release
+/// cannot read included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_write_keeps_a_sibling_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = crate::configure_builder(crate::state::AppStateBuilder::new(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+    ))
+    .build()
+    .unwrap();
+    let state = Arc::new(st);
+    attach_org(&state);
+    let app = router(state.clone());
+    let ds = state.get("mem").unwrap();
+    let stored = || {
+        sparkles_runtime::assist::read_file(&state, &ds, "ingest.json")
+            .unwrap()
+            .map_or(J::Null, |v| v["profiles"].clone())
+    };
+    let write = |v: J| {
+        sparkles_runtime::assist::write_file(&state, &ds, "ingest.json", &v).unwrap();
+    };
+    write(json!({"profiles": {"a": {"language": "en"}, "b": {"note": "x"}}}));
+    let one = |m: &str, name: &str| {
+        Request::builder()
+            .method(m)
+            .uri(format!("/$/ingest/mem/profiles/{name}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(if m == "PUT" {
+                r#"{"language":"de"}"#
+            } else {
+                ""
+            }))
+            .unwrap()
+    };
+    let r = send(&app, one("PUT", "c")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        stored(),
+        json!({"a": {"language": "en"}, "b": {"note": "x"}, "c": {"language": "de"}})
+    );
+    // the profiles that read are served beside the one that does not
+    for (name, status) in [
+        ("a", StatusCode::OK),
+        ("b", StatusCode::NOT_FOUND),
+        ("c", StatusCode::OK),
+    ] {
+        assert_eq!(send(&app, one("GET", name)).await.status, status, "{name}");
+    }
+    let r = send(&app, one("DELETE", "a")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        stored(),
+        json!({"b": {"note": "x"}, "c": {"language": "de"}})
+    );
+    // the unreadable one can be replaced or deleted
+    let r = send(&app, one("DELETE", "b")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(stored(), json!({"c": {"language": "de"}}));
+    // a member that is not an object is not replaced
+    write(json!({"profiles": ["a"]}));
+    let r = send(&app, one("PUT", "c")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    assert_eq!(stored(), json!(["a"]));
+}
+
 /// The ingest and consolidation workflows as prompts.
 #[tokio::test(flavor = "multi_thread")]
 async fn ingest_and_consolidation_prompts() {
