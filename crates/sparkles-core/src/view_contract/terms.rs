@@ -397,6 +397,11 @@ impl Terms {
         self.detached_bytes
     }
 
+    /// Freeze the current local term table into an immutable snapshot.
+    pub fn snapshot(&self) -> ViewTerms {
+        self.frozen(None, &mut |_| None).0
+    }
+
     fn frozen(
         &self,
         pool: Option<&Arc<AtomicU64>>,

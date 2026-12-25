@@ -52,6 +52,8 @@ pub const FILE_VERSION_V1: u32 = 1;
 /// v2 format: v1 layout plus optional persisted quantization metadata and payload sections.
 pub const FILE_VERSION_V2: u32 = 2;
 pub(super) const FILE_VERSION_V3: u32 = 3;
+/// Base format version (v1); retained for compatibility with callers and v1 config hashes.
+pub const FILE_VERSION: u32 = FILE_VERSION_V1;
 const HEADER: usize = 64;
 const FOOTER: usize = 32;
 const ALIGN: usize = 64;
