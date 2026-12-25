@@ -27,3 +27,21 @@ fn the_shared_fixtures_agree() {
         assert!(mismatch(&doc, schema, r, "$").is_some(), "{name}");
     }
 }
+
+/// Only a schema with the canonical pattern asks for lowercase. A temporal select request
+/// takes a UUID in any case.
+#[test]
+fn other_uuid_members_keep_their_spelling() {
+    let doc: J = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let upper = J::from("3F1C9A2E-7B4D-4C1E-9A55-0C2B8E61D7AA");
+    for key in ["datasetId", "branchId"] {
+        let refused = |name: &str| {
+            let schema = &schemas[name]["properties"][key];
+            assert_eq!(schema["format"], "uuid", "{name}.{key}");
+            mismatch(&doc, schema, &upper, "$").is_some()
+        };
+        assert!(!refused("TemporalSelectRequest"), "{key}");
+        assert!(refused("ReadReceiptV1"), "{key}");
+    }
+}

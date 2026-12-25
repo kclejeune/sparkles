@@ -19,14 +19,16 @@ use std::fmt;
 /// Times go down to its negative. Writing or reading an integer outside is an error.
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 
-/// Read the listed types from the one JSON form that the contract describes. Serde's
-/// derived code also takes a struct as an array and a unit variant as an object. With
-/// `remote = "Self"` the derived code becomes inherent functions, which these call.
+/// Read and write each type through its private mirror, from the one JSON form that the
+/// contract describes. Serde's derived code also takes a struct as an array and a unit
+/// variant as an object, so only the mirrors derive it and the public types have no way
+/// around these implementations. A mirror whose members differ from its type's does not
+/// compile.
 macro_rules! wire_form {
-    ($expecting:literal, $method:ident, $visit:ident, $($ty:ident)*) => {$(
+    ($expecting:literal, $method:ident, $visit:ident, $($ty:ident: $wire:ident),*) => {$(
         impl Serialize for $ty {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                $ty::serialize(self, s)
+                $wire::serialize(self, s)
             }
         }
 
@@ -38,7 +40,7 @@ macro_rules! wire_form {
                     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                         f.write_str($expecting)
                     }
-                    $visit!($ty);
+                    $visit!($ty, $wire);
                 }
                 d.$method(V)
             }
@@ -46,22 +48,19 @@ macro_rules! wire_form {
     )*};
 }
 macro_rules! from_object {
-    ($ty:ident) => {
+    ($ty:ident, $wire:ident) => {
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$ty, A::Error> {
-            $ty::deserialize(MapAccessDeserializer::new(map))
+            $wire::deserialize(MapAccessDeserializer::new(map))
         }
     };
 }
 macro_rules! from_string {
-    ($ty:ident) => {
+    ($ty:ident, $wire:ident) => {
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<$ty, E> {
-            $ty::deserialize(v.into_deserializer())
+            $wire::deserialize(v.into_deserializer())
         }
     };
 }
-wire_form!("an object", deserialize_map, from_object, EffectiveReasoning ReadCaps ReceiptSignature ReadReceiptV1);
-wire_form!("a string", deserialize_str, from_string, EvidenceSource ReasoningFreshness CompletionStatus);
-
 /// An optional member that is present, so `null` is refused.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -150,8 +149,7 @@ impl TryFrom<u64> for ReadReceiptVersion {
 
 /// The facts an answer was computed from. The set is open: a reader keeps a value it does
 /// not know as [`EvidenceSource::Other`] and shows it as given.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvidenceSource {
     /// stored statements only, without the inferred graph
@@ -168,13 +166,11 @@ pub enum EvidenceSource {
     /// not pin. It takes precedence over the other values.
     External,
     /// a value that a later release added
-    #[serde(untagged)]
     Other(String),
 }
 
 /// Whether the inferences an answer used were current at its commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningFreshness {
     Fresh,
     /// a commit since the materialization changed an input
@@ -186,19 +182,13 @@ pub enum ReasoningFreshness {
 }
 
 /// The reasoning in effect for a read, after the server resolved defaults and `auto`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EffectiveReasoning {
     /// the resolved profile, such as `rdfs` or `owl-rl`, or `none`
     pub profile: String,
     pub freshness: ReasoningFreshness,
     /// the commits since the materialization, when stale and countable
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_count"
-    )]
     pub commits_since: Option<u64>,
 }
 
@@ -221,8 +211,7 @@ impl EffectiveReasoning {
 
 /// Whether an answer is whole. When several reasons apply, a producer reports the first of
 /// `timedOut`, `partial` and `truncated`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionStatus {
     /// everything the request asked for
     Complete,
@@ -237,36 +226,19 @@ pub enum CompletionStatus {
 /// The limits that applied to a read, each the smallest of the server's, the caller's and
 /// the request's. An absent member means that no limit applied, and zero is a limit of
 /// zero. A `LIMIT` in the query text is part of the question and not a cap.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadCaps {
     /// result rows, triples or items
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_count"
-    )]
     pub rows: Option<u64>,
     /// bytes of the serialized result
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_count"
-    )]
     pub bytes: Option<u64>,
     /// the deadline in milliseconds
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_count"
-    )]
     pub time_ms: Option<u64>,
 }
 
 /// A signature over a receipt. Reserved: version 1 defines the members and no algorithm.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiptSignature {
     /// names the signature scheme and the canonical form of the signed bytes
@@ -290,31 +262,19 @@ impl ReceiptSignature {
 }
 
 /// What a read answered from (spec C35 §2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadReceiptV1 {
     pub version: ReadReceiptVersion,
     /// the dataset's name at the time of the read, without a branch
     pub dataset: String,
     /// the durable id, which a rename keeps
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "canonical_uuid"
-    )]
     pub dataset_id: Option<DatasetId>,
     /// the branch's name, `main` included
     pub branch: String,
     /// the branch's durable id, which on `main` is the dataset's
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "canonical_uuid"
-    )]
     pub branch_id: Option<DatasetId>,
     /// the sequence number of the commit the read resolved to, never a selector
-    #[serde(with = "count")]
     pub commit: u64,
     pub evidence_source: EvidenceSource,
     pub effective_reasoning: EffectiveReasoning,
@@ -322,29 +282,13 @@ pub struct ReadReceiptV1 {
     pub caps: ReadCaps,
     /// Reserved: the digest of the meaning reference the read was evaluated under, as
     /// `<algorithm>:<lowercase hex>`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub meaning_digest: Option<String>,
     /// Reserved: the valid time the read selected. Leave it `None` rather than
     /// [`ValidTimeSelection::Any`], which the wire contract does not have.
-    #[serde(default, skip_serializing_if = "no_valid_time", with = "valid_time")]
     pub valid_time: Option<ValidTimeSelection>,
     /// Reserved: an opaque digest of the read's footprint.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub invalidation_token: Option<String>,
     /// Reserved: a signature over the receipt.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
     pub signature: Option<ReceiptSignature>,
 }
 
@@ -398,6 +342,147 @@ mod valid_time {
         Ok(Some(v))
     }
 }
+
+// The mirrors that carry the JSON names and rules of the public types.
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "EvidenceSource", rename_all = "camelCase")]
+enum EvidenceSourceWire {
+    Asserted,
+    Materialized,
+    Derived,
+    Mixed,
+    Classification,
+    External,
+    #[serde(untagged)]
+    Other(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReasoningFreshness", rename_all = "camelCase")]
+enum ReasoningFreshnessWire {
+    Fresh,
+    Stale,
+    Unknown,
+    NotApplicable,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "EffectiveReasoning", rename_all = "camelCase")]
+struct EffectiveReasoningWire {
+    profile: String,
+    freshness: ReasoningFreshness,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
+    commits_since: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CompletionStatus", rename_all = "camelCase")]
+enum CompletionStatusWire {
+    Complete,
+    Truncated,
+    Partial,
+    TimedOut,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReadCaps", rename_all = "camelCase")]
+struct ReadCapsWire {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
+    rows: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
+    bytes: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_count"
+    )]
+    time_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReceiptSignature", rename_all = "camelCase")]
+struct ReceiptSignatureWire {
+    algorithm: String,
+    key_id: String,
+    value: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReadReceiptV1", rename_all = "camelCase")]
+struct ReadReceiptV1Wire {
+    version: ReadReceiptVersion,
+    dataset: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "canonical_uuid"
+    )]
+    dataset_id: Option<DatasetId>,
+    branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "canonical_uuid"
+    )]
+    branch_id: Option<DatasetId>,
+    #[serde(with = "count")]
+    commit: u64,
+    evidence_source: EvidenceSource,
+    effective_reasoning: EffectiveReasoning,
+    completion_status: CompletionStatus,
+    caps: ReadCaps,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    meaning_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "no_valid_time", with = "valid_time")]
+    valid_time: Option<ValidTimeSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    invalidation_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    signature: Option<ReceiptSignature>,
+}
+
+wire_form!(
+    "an object",
+    deserialize_map,
+    from_object,
+    EffectiveReasoning: EffectiveReasoningWire,
+    ReadCaps: ReadCapsWire,
+    ReceiptSignature: ReceiptSignatureWire,
+    ReadReceiptV1: ReadReceiptV1Wire
+);
+wire_form!(
+    "a string",
+    deserialize_str,
+    from_string,
+    EvidenceSource: EvidenceSourceWire,
+    ReasoningFreshness: ReasoningFreshnessWire,
+    CompletionStatus: CompletionStatusWire
+);
 
 impl ReadReceiptV1 {
     /// A receipt without ids, caps or reserved members, which the caller sets.
@@ -538,6 +623,29 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// `Type::deserialize` is what a caller writes, and an inherent function of that name
+    /// would shadow the trait's.
+    #[test]
+    fn a_direct_call_refuses_the_other_forms() {
+        assert!(ReadCaps::deserialize(json!({})).is_ok());
+        assert!(ReadCaps::deserialize(json!([])).is_err());
+        assert!(ReadCaps::deserialize(json!([1, 2, 3])).is_err());
+        assert!(EffectiveReasoning::deserialize(json!(["none", "notApplicable"])).is_err());
+        assert!(ReceiptSignature::deserialize(json!(["example", "k1", "c2ln"])).is_err());
+        assert!(ReadReceiptV1::deserialize(minimal()).is_ok());
+        assert!(CompletionStatus::deserialize(json!("complete")).is_ok());
+        assert!(CompletionStatus::deserialize(json!({ "complete": null })).is_err());
+        assert!(ReasoningFreshness::deserialize(json!({ "fresh": null })).is_err());
+        assert!(EvidenceSource::deserialize(json!({ "asserted": null })).is_err());
+        // an array in the order of the members, which derived code would take
+        let ordered = json!([
+            1, "uni", null, "main", null, 42, "asserted",
+            { "profile": "none", "freshness": "notApplicable" }, "complete", {},
+            null, null, null, null
+        ]);
+        assert!(ReadReceiptV1::deserialize(ordered).is_err());
     }
 
     #[test]

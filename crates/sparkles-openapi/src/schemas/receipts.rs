@@ -15,7 +15,7 @@ fn time_ms() -> J {
 
 /// A UUID in its canonical form.
 fn id() -> J {
-    uuid().pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    uuid().pattern(crate::CANONICAL_UUID)
 }
 
 /// The selection that temporal select returns, open to members of a later release.

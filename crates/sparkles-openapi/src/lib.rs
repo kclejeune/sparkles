@@ -1260,6 +1260,10 @@ pub fn to_yaml(doc: &J) -> String {
     yaml::to_string(&sorted(doc))
 }
 
+/// The pattern of a UUID in its canonical form, lowercase with hyphens.
+pub(crate) const CANONICAL_UUID: &str =
+    "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
 fn canonical_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
@@ -1317,7 +1321,8 @@ pub fn mismatch(doc: &J, schema: &J, v: &J, at: &str) -> Option<String> {
     {
         return fail(format!("{v} is above {max}"));
     }
-    if schema.get("format").and_then(J::as_str) == Some("uuid")
+    // `format: uuid` alone takes any case. A schema asks for the lowercase form by its pattern.
+    if schema.get("pattern").and_then(J::as_str) == Some(CANONICAL_UUID)
         && v.as_str().is_some_and(|s| !canonical_uuid(s))
     {
         return fail(format!("{v} is not a lowercase hyphenated UUID"));
