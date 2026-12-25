@@ -487,7 +487,8 @@ impl GraphCursor {
             let held = ctx.charge(0)?;
             let mut triples = Vec::new();
             let mut quads = Vec::new();
-            while let Some(mut batch) = self.next_batch()? {
+            // Nothing is handed out before the whole result is, so no batch is reported.
+            while let Some(mut batch) = self.advance(self.where_cursor.options.batch_rows)? {
                 held.adopt_batch_payload(&mut batch._charge, batch.payload_bytes)?;
                 for (index, quad) in batch.quads.drain(..).enumerate() {
                     if index.is_multiple_of(1024) {
@@ -527,6 +528,7 @@ impl GraphCursor {
                 _graph_credit: Some(held.into_output(&ctx)),
             }
             .freeze()
+            .map(crate::sparql::QueryResult::published)
         })
     }
 
@@ -534,6 +536,14 @@ impl GraphCursor {
         self.next_at_most(self.where_cursor.options.batch_rows)
     }
     pub(crate) fn next_at_most(&mut self, rows: usize) -> Result<Option<GraphBatch>> {
+        let batch = self.advance(rows)?;
+        if batch.is_some() {
+            self.where_cursor.ctx.report_rows(self.emitted);
+        }
+        Ok(batch)
+    }
+
+    fn advance(&mut self, rows: usize) -> Result<Option<GraphBatch>> {
         if self.status != CursorStatus::Open {
             return Ok(None);
         }
@@ -550,7 +560,6 @@ impl GraphCursor {
             Ok(batch) => {
                 if let Some(batch) = &batch {
                     self.emitted = self.emitted.saturating_add(batch.len() as u64);
-                    self.where_cursor.ctx.report_rows(self.emitted);
                 }
                 self.plan.operator.actual_rows = self.emitted.min(i64::MAX as u64) as i64;
                 self.plan.operator.time_ms = self.stats().timing.exec_ms;

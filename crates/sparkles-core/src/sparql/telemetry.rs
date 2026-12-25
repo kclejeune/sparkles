@@ -7,7 +7,8 @@
 //! row, and a query without telemetry tests one `Option` at each boundary. A resource
 //! check stores the memory only when it moved by [`MEMORY_STEP`] or more since the last
 //! store, while the start of execution and the end of a batch store it exactly. An eager
-//! execution has one batch, its whole result. Every value is an independent relaxed
+//! execution or a collected cursor has one batch, its whole result, and reports it once
+//! nothing can fail any more. Every value is an independent relaxed
 //! atomic, so a reader may see a count from one boundary beside a phase from the next.
 //! No value refers to the query's text or its bindings.
 

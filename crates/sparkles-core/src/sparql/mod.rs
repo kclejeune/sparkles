@@ -740,6 +740,17 @@ impl QueryResult {
             .row_handle(0)
     }
 
+    /// Report the whole result in the query's live progress. Its maker calls this once
+    /// nothing can fail any more, so that a query that fails has emitted no rows. An ASK
+    /// counts the solution that makes it true.
+    fn published(self) -> Self {
+        self.inner.ctx.report_rows(match self.kind {
+            QueryKind::Ask => u64::from(self.boolean),
+            _ => self.len() as u64,
+        });
+        self
+    }
+
     pub fn len(&self) -> usize {
         match self.kind {
             QueryKind::Select => self.inner.table.len(),
@@ -2010,7 +2021,7 @@ pub fn query_source(
     if result.kind == QueryKind::Select {
         select_star_order(q, &mut result)?;
     }
-    Ok(result)
+    Ok(result.published())
 }
 
 /// Query a trusted application's physical snapshot under one preparation and its
@@ -2042,7 +2053,7 @@ pub fn query_snapshot_prepared(
         select_star_order(q, &mut result)?;
     }
     preparation.check()?;
-    Ok(result)
+    Ok(result.published())
 }
 
 /// Run query text over a source that this crate has just prepared, without the store
@@ -2206,7 +2217,7 @@ pub fn execute_source(
 ) -> Result<QueryResult> {
     source.validate_query_instance(store)?;
     source.query_input().2.check()?;
-    execute_retained_source(source, parsed, opts, parse_ms, None)
+    execute_retained_source(source, parsed, opts, parse_ms, None).map(QueryResult::published)
 }
 
 fn execute_retained_source(
@@ -2449,6 +2460,7 @@ pub fn execute_query_with_parent(
         depth::with_stack(prepared.plan_depth, || {
             prepared.collect(parsed, opts, parse_ms, plan_ms)
         })
+        .map(QueryResult::published)
         .map_err(|f| f.error)
     })
 }
@@ -2820,7 +2832,6 @@ fn execute_prepared_parts(
         _table_credit: None,
         _graph_credit: None,
     };
-    let mut emitted = 0;
     match parsed {
         Query::Select { .. } => {
             let variables = variables.expect("SELECT result variables");
@@ -2829,8 +2840,6 @@ fn execute_prepared_parts(
         }
         Query::Ask { .. } => {
             result.boolean = !materialized.table.is_empty();
-            // A cursor hands out one empty solution for a true ASK.
-            emitted = u64::from(result.boolean);
             drop(materialized);
         }
         Query::Construct {
@@ -2901,11 +2910,6 @@ fn execute_prepared_parts(
     };
     result.mem_peak_bytes = ctx.mem_peak();
     result.rows_produced = ctx.rows_produced();
-    ctx.report_rows(match kind {
-        QueryKind::Select => result.table.len() as u64,
-        QueryKind::Ask => emitted,
-        _ => (result.triples.len() + result.quads.len()) as u64,
-    });
     if let Err(error) = ctx.check() {
         let plan = Some(std::mem::take(&mut result.plan));
         return Err(Box::new(Failed { error, plan }));
@@ -6266,6 +6270,63 @@ mod result_backing_tests {
             }
             assert_eq!(ctx.live_bytes(), 0);
         }
+
+        // A whole query that fails here has emitted no rows, in either mode.
+        let store = crate::store::Store::in_memory(Default::default());
+        for text in [
+            "SELECT * WHERE { VALUES ?x { 1 2 } }",
+            "ASK { VALUES ?x { 1 2 } }",
+            "CONSTRUCT { <urn:s> <urn:p> ?x } WHERE { VALUES ?x { 1 2 } }",
+        ] {
+            for mode in [ExecutionMode::Eager, ExecutionMode::Streaming] {
+                for cancelled in [false, true] {
+                    let telemetry = Arc::new(QueryTelemetry::new());
+                    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let opts = QueryOptions {
+                        cancel: Some(flag.clone()),
+                        telemetry: Some(telemetry.clone()),
+                        no_cache: true,
+                        ..Default::default()
+                    };
+                    let run = || {
+                        query_execution(
+                            store.snapshot(),
+                            text,
+                            &opts,
+                            &CursorOptions::default(),
+                            mode,
+                        )
+                        .and_then(QueryExecution::collect)
+                    };
+                    let observed = flag.clone();
+                    let hook = probe::install(
+                        move |point| {
+                            if cancelled
+                                && let probe::Point::Allocation("query-result-backing", 1) = point
+                            {
+                                observed.store(true, Ordering::Relaxed);
+                            }
+                        },
+                        (!cancelled).then_some("query-result-backing"),
+                    );
+                    let result = run();
+                    drop(hook);
+                    if cancelled {
+                        assert!(matches!(result, Err(Error::Cancelled)), "{text} {mode:?}");
+                    } else {
+                        assert!(matches!(result, Err(Error::Invalid(_))), "{text} {mode:?}");
+                    }
+                    assert_eq!(telemetry.rows_emitted(), 0, "{text} {mode:?}");
+                    assert_ne!(telemetry.phase(), QueryPhase::Streaming, "{text} {mode:?}");
+
+                    flag.store(false, Ordering::Relaxed);
+                    let rows = if text.starts_with("ASK") { 1 } else { 2 };
+                    assert!(run().is_ok(), "{text} {mode:?}");
+                    assert_eq!(telemetry.rows_emitted(), rows, "{text} {mode:?}");
+                    assert_eq!(telemetry.phase(), QueryPhase::Streaming, "{text} {mode:?}");
+                }
+            }
+        }
     }
 
     const SMALL_SELECT: &str = "SELECT ?x WHERE { VALUES ?x { 1 } }";
@@ -6312,9 +6373,11 @@ mod result_backing_tests {
             let pool = pool::QueryPool::new(64 << 10);
             let grant = Arc::new(pool.empty_grant());
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let telemetry = Arc::new(QueryTelemetry::new());
             let opts = QueryOptions {
                 grant: Some(grant.clone()),
                 cancel: Some(cancel.clone()),
+                telemetry: Some(telemetry.clone()),
                 ..Default::default()
             };
             let observed_grant = grant.clone();
@@ -6339,6 +6402,7 @@ mod result_backing_tests {
             } else {
                 assert!(matches!(outcome.unwrap(), Err(Error::Cancelled)));
             }
+            assert_eq!(telemetry.rows_emitted(), 0);
             assert_eq!(grant.used(), 0);
             drop((opts, grant));
             assert_eq!(pool.granted(), 0);

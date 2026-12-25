@@ -91,12 +91,25 @@ describe('followQuery', () => {
     listed = [other];
     await expect(follow()).resolves.toBeUndefined();
   });
-  it('shows none of several queries that share the id', async () => {
+  it.each([
+    ['the other query', query],
+    ["the caller's query", alice],
+  ])('shows none of several queries that share the id once %s ends first', async (_, left) => {
     listed = [alice, query];
     const follow = followQuery('wiki', 'q-1');
     await expect(follow()).resolves.toBeUndefined();
-    listed = [query];
-    await expect(follow()).resolves.toEqual(query);
+    listed = [left];
+    await expect(follow()).resolves.toBeUndefined();
+    listed = [];
+    await expect(follow()).resolves.toBeUndefined();
+    listed = [left];
+    await expect(follow()).resolves.toBeUndefined();
+  });
+  it('resolves an ambiguous id with the one that the server assigned', async () => {
+    const assigned = { ...query, id: 'assigned' };
+    listed = [alice, { ...alice, principal: 'user:carol', registration: 't' }, assigned];
+    await expect(followQuery('wiki', followedId(undefined, 'q-1')!)()).resolves.toBeUndefined();
+    await expect(followQuery('wiki', followedId('assigned', 'q-1')!)()).resolves.toEqual(assigned);
   });
   it('keeps to the execution it identified', async () => {
     listed = [query];

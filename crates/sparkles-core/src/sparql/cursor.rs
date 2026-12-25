@@ -2059,7 +2059,7 @@ fn from_prepared(
             status: CursorStatus::Open,
             failure: None,
             emitted: 0,
-            reports_rows: matches!(kind, QueryKind::Select | QueryKind::Ask),
+            reports_rows: kind == QueryKind::Select,
             started,
             ended: None,
             timing: Timing {
@@ -2173,6 +2173,7 @@ fn finish_ask_result(mut cursor: QueryCursor, boolean: bool) -> Result<QueryResu
         _graph_credit: None,
     }
     .freeze()
+    .map(QueryResult::published)
 }
 
 /// A collected result with depth-protected metadata and destruction.
@@ -2382,6 +2383,7 @@ pub(super) fn deliver(
             if result.kind == QueryKind::Select && !query.is_empty() {
                 super::select_star_order(query, &mut result)?;
             }
+            let result = result.published();
             let depth = levels.max(result.plan().depth());
             let answer = Box::new(MaterializedResult {
                 result: Some(result),
@@ -3094,13 +3096,7 @@ impl QueryCursor {
         // buffer and its admission, including for a single-batch result.
         let ctx = self.ctx.clone();
         let vars = self.variables.clone();
-        let output = collect::drain(&ctx, &vars.ids, usize::MAX, |_| {
-            let batch = self.pull_demand(None)?;
-            if self.reports_rows && batch.is_some() {
-                self.ctx.report_rows(self.emitted);
-            }
-            Ok(batch)
-        })?;
+        let output = collect::drain(&ctx, &vars.ids, usize::MAX, |_| self.pull_demand(None))?;
         let stats = self.stats();
         let plan = self.take_plan_info()?;
         let output = super::table::Materialized::with_owned(output.table, output.charge)?
@@ -3123,6 +3119,7 @@ impl QueryCursor {
             _graph_credit: None,
         }
         .freeze()
+        .map(QueryResult::published)
     }
 
     fn take_plan_info(&mut self) -> Result<PlanInfo> {

@@ -44,20 +44,24 @@ export const followedId = (queryId: string | undefined, requestId: string | unde
  * ended. It reads the list, since asking for one query that has just ended is a 404.
  *
  * An id is unique only within one access scope, and an administrator sees the queries of
- * every scope. The reader therefore answers undefined while several listed queries share
- * the id on the branch. Once one query has matched alone, the reader keeps to that
- * execution's registration, whatever other queries take the id later.
+ * every scope. Once one query has matched alone, the reader keeps to that execution's
+ * registration, whatever other queries take the id later. If several match before that,
+ * nothing tells which one is the caller's, and the last one left may be another's. The
+ * reader then answers undefined for good, and only a reader of another id can resolve it.
  */
 export function followQuery(target: string, id: string) {
   const { name, branch } = splitTarget(target);
   let registration: string | undefined;
+  let ambiguous = false;
   return async (signal?: AbortSignal): Promise<RunningQuery | undefined> => {
+    if (ambiguous) return undefined;
     const matches = (await listRunning(name, signal)).filter(
       (q) =>
         q.id === id &&
         (q.branch || MAIN) === branch &&
         (registration === undefined || q.registration === registration),
     );
+    ambiguous = matches.length > 1;
     if (matches.length !== 1) return undefined;
     registration = matches[0].registration;
     return matches[0];

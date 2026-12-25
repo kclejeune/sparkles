@@ -5,16 +5,41 @@ use crate::common;
 
 use serde_json::{Value as J, json};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// A server that answers each request with `answer(method, path, n)`, where `n` counts
-/// the requests before it, and keeps their request lines and tokens.
+/// the requests before it, and keeps their request lines and tokens. Its thread ends with
+/// it.
 struct Scripted {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // The connection wakes the thread out of `accept`. Without one it could wait
+        // for ever, so the join depends on it.
+        let woken = TcpStream::connect(("127.0.0.1", self.port));
+        let listener = self.listener.take().expect("joined once");
+        if woken.is_err() && !listener.is_finished() {
+            return;
+        }
+        // A failed assertion in `answer` fails the test, unless it is failing already.
+        if let Err(panic) = listener.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 impl Scripted {
@@ -30,8 +55,17 @@ impl Scripted {
         let port = listener.local_addr().unwrap().port();
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let log = seen.clone();
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let listener = std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                // A client that connects and sends nothing must not hold up the drop.
+                let limit = Some(Duration::from_secs(5));
+                let _ = stream.set_read_timeout(limit);
+                let _ = stream.set_write_timeout(limit);
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 let Some(Ok(request)) = lines.next() else {
                     continue;
@@ -63,7 +97,12 @@ impl Scripted {
                 );
             }
         });
-        Self { port, seen }
+        Self {
+            port,
+            seen,
+            stop,
+            listener: Some(listener),
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -382,7 +421,7 @@ mod terminal {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::process::{Child, Stdio};
     use std::sync::PoisonError;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Erases the progress line.
     const ERASE: &str = "\r\x1b[2K";
