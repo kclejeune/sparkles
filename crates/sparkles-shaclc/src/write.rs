@@ -255,17 +255,12 @@ impl<'g> Writer<'g> {
             return Some(s);
         }
         let cells = self.list(t)?;
-        if cells
+        // a member that cannot be written leaves the whole list unclaimed
+        let items = cells
             .iter()
-            .any(|(_, f, _)| !matches!(f, Term::NamedNode(_) | Term::Literal(_)))
-        {
-            return None;
-        }
+            .map(|(_, f, _)| self.simple(f))
+            .collect::<Option<Vec<String>>>()?;
         self.claim_list(&cells);
-        let items: Vec<String> = cells
-            .iter()
-            .map(|(_, f, _)| self.simple(f).expect("checked"))
-            .collect();
         Some(format!("[{}]", items.join(" ")))
     }
 

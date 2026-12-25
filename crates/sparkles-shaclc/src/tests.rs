@@ -346,3 +346,29 @@ fn a_literal_with_a_direction_is_not_compact() {
         assert!(r.is_err(), "{}", r.unwrap());
     }
 }
+
+/// A member of a list that the compact syntax cannot write makes the document not
+/// compact, for a node shape and for a property shape.
+#[test]
+fn a_list_with_a_direction_is_not_compact() {
+    for body in [
+        "sh:in ( LIST )",
+        "sh:property [ sh:path ex:p ; sh:in ( LIST ) ]",
+    ] {
+        let shape = |list: &str| {
+            let body = body.replace("LIST", list);
+            turtle(
+                &format!("{TTL_PREFIXES}ex:S a sh:NodeShape ; {body} ."),
+                None,
+            )
+        };
+        assert!(write(&shape("ex:a \"x\"@en"), &[]).is_ok());
+        for list in ["\"x\"@en--ltr", "ex:a \"x\"@ar--rtl \"y\""] {
+            let e = write(&shape(list), &[]).unwrap_err();
+            assert!(
+                e.triples.iter().any(|t| t.to_string().contains("--")),
+                "{e}"
+            );
+        }
+    }
+}
