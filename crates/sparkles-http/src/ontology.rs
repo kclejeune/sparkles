@@ -6,7 +6,8 @@
 //! the axioms of two commits `GET /$/ontology/{ds}/diff`, the OWL 2 EL
 //! classification `POST /$/ontology/{ds}/classify` (spec F24), the entity search
 //! `GET /$/ontology/{ds}/search` (item 616), the locality modules
-//! `POST /$/ontology/{ds}/module` (item 1731), and the Manchester reader
+//! `POST /$/ontology/{ds}/module` (item 1731), the closed-world SHACL shapes of the axioms
+//! `POST /$/ontology/{ds}/guards` (item 1330), and the Manchester reader
 //! `POST /$/ontology/{ds}/parse` and DL queries `POST /$/ontology/{ds}/dl-query`
 //! (spec U12). The library
 //! reads, checks and edits (`sparkles::handles::ontology`); these handlers parse the
@@ -1144,6 +1145,41 @@ pub(super) async fn module(
         let out = handle.module(&req, &m, &opts).map_err(ontology_error)?;
         let seq = out.opened.snapshot.commit;
         let body = onto::wire::module_body(&ds.name, &out, &req, &renderer(&ds));
+        Ok(with_commit(Json(body).into_response(), &ds, seq))
+    })
+    .await
+}
+
+/// `POST /$/ontology/{ds}/guards`: the terminology as closed-world SHACL shapes in Turtle
+/// (spec F21). `severity` is `violation` (the default), `warning` or `info`, and an
+/// ontology that compiles to more than `maxShapes` shapes is refused. Nothing is
+/// installed. `PUT /$/validation/{ds}` takes the shapes as a write guard.
+pub(super) async fn guards(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    bytes: Bytes,
+) -> ApiResult {
+    let ds = dataset(&st, &name)?;
+    let params = Params::from_query(&uri);
+    let o = body_object(
+        &bytes,
+        &["graph", "imports", "mode", "severity", "maxShapes"],
+    )?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
+    let g = onto::wire::guard_request_of(&o).map_err(ontology_error)?;
+    let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    // a client that goes away stops the compilation
+    let (cancel, _cancel_on_drop) = cancel_on_drop();
+    opts.cancel = Some(cancel);
+    blocking(move || {
+        let handle = ds.dataset.ontology();
+        let out = handle
+            .shacl_guards(&req, &g, &opts)
+            .map_err(ontology_error)?;
+        let seq = out.opened.snapshot.commit;
+        let body = onto::wire::guards_body(&ds.name, &out, &req);
         Ok(with_commit(Json(body).into_response(), &ds, seq))
     })
     .await

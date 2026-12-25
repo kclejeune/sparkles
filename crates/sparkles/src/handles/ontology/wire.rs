@@ -13,6 +13,7 @@
 use super::browse;
 use super::classify::{Classified, ClassifyRequest};
 use super::dl_query::{DlAnswers, DlQueryAnswer, DlQueryRequest, DlReasoning};
+use super::guards::{GuardAnswer, GuardRequest};
 use super::locality::{ModuleAnswer, ModuleRequest, SliceEvaluation};
 use super::search;
 use super::{
@@ -24,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::history::At;
 use crate::sparql::QueryOptions;
 use serde_json::{Map, Value as J, json};
+use sparkles_owl::guards::GuardSeverity;
 use sparkles_owl::ofn::Renderer;
 use sparkles_owl::profiles::{Profile, Report};
 use sparkles_owl::transform::locality::ModuleKind;
@@ -2789,6 +2791,40 @@ pub fn module_body(name: &str, m: &ModuleAnswer, req: &OntologyRequest, r: &Rend
     j["signature"] = json!(m.signature);
     j["unknown"] = json!(m.unknown);
     j["unmapped"] = json!(m.unmapped);
+    j
+}
+
+/// The most shapes a `guards` request takes.
+pub const MAX_GUARD_SHAPES: usize = 100_000;
+
+/// The compilation a `guards` request asks for: `severity` (`violation`, the default,
+/// `warning` or `info`) and `maxShapes`.
+pub fn guard_request_of(a: &Map<String, J>) -> Result<GuardRequest> {
+    let mut g = GuardRequest::default();
+    if let Some(s) = string(a, "severity")? {
+        g.severity = GuardSeverity::parse(s).ok_or_else(|| {
+            bad(format!(
+                "severity must be violation, warning or info, not '{s}'"
+            ))
+        })?;
+    }
+    g.max_shapes = number(a, "maxShapes", 1, MAX_GUARD_SHAPES)?.unwrap_or(g.max_shapes);
+    Ok(g)
+}
+
+/// The JSON of compiled guards, as `POST /$/ontology/{ds}/guards` answers it.
+pub fn guards_body(name: &str, g: &GuardAnswer, req: &OntologyRequest) -> J {
+    let mut j = opened_json(name, &g.opened, req);
+    j["shapes"] = json!(g.turtle);
+    j["shapeCount"] = json!(g.shapes);
+    j["enforcedAxioms"] = json!(g.enforced);
+    j["unenforcedAxioms"] = json!(g.unenforced);
+    j["unenforced"] = g
+        .listed
+        .iter()
+        .map(|u| json!({"axiom": u.axiom, "reason": u.reason, "partial": u.partial}))
+        .collect();
+    j["unmapped"] = json!(g.unmapped);
     j
 }
 

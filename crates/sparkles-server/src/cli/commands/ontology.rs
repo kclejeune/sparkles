@@ -169,6 +169,9 @@ pub enum OntologyCmd {
     /// Evaluate a DL query class expression (Manchester syntax by default, functional-style
     /// or JSON) for equivalent classes, superclasses, subclasses and instances
     DlQuery(DlQueryArgs),
+    /// Compile the axioms that data can break, such as domains, cardinalities and
+    /// disjointness, into closed-world SHACL shapes for a write guard
+    Guards(GuardsArgs),
     /// Extract the axioms that preserve every OWL 2 DL entailment over a set of entities,
     /// or measure how many entailments slices of the ontology keep (--evaluate)
     Module(ModuleArgs),
@@ -320,6 +323,29 @@ pub struct DlQueryArgs {
     pub timeout: Option<f64>,
     /// text or json
     #[arg(long, default_value = "text")]
+    pub format: String,
+}
+
+#[derive(Args)]
+pub struct GuardsArgs {
+    /// An ontology file to read without a database
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub at: Target,
+    #[command(flatten)]
+    pub read: Read,
+    /// The severity of the shapes: violation, warning or info
+    #[arg(long, default_value = "violation")]
+    pub severity: String,
+    /// Refuse an ontology that compiles to more shapes
+    #[arg(long, default_value_t = onto::guards::DEFAULT_MAX_SHAPES)]
+    pub max_shapes: usize,
+    /// Stop after this many seconds (fractions allowed)
+    #[arg(long)]
+    pub timeout: Option<f64>,
+    /// turtle for the shapes, with a summary on standard error, or json
+    #[arg(long, default_value = "turtle")]
     pub format: String,
 }
 
@@ -1089,6 +1115,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             };
             print_dl_query(&j, &format)
         }
+        OntologyCmd::Guards(g) => guards(g, opts),
         OntologyCmd::Module(m) => module(m, opts),
         OntologyCmd::Parse {
             text,
@@ -1411,6 +1438,74 @@ pub(crate) fn finish_classify(
 pub(crate) fn finish_check(j: &J, format: &str) -> Result<bool> {
     print_check(j, format)?;
     Ok(j["conforms"].as_bool().unwrap_or(false))
+}
+
+/// `sparkles ontology guards`: print the shapes, and what they leave unenforced.
+fn guards(g: GuardsArgs, opts: StoreOptions) -> Result<()> {
+    if !["turtle", "json"].contains(&g.format.as_str()) {
+        bail!("unknown --format {}: turtle or json", g.format);
+    }
+    if g.file.is_some() && (g.at.loc.is_some() || g.at.dataset.is_some()) {
+        bail!("read a --file or a dataset, not both");
+    }
+    let mut wire = serde_json::Map::new();
+    wire.insert("severity".into(), json!(g.severity));
+    wire.insert("maxShapes".into(), json!(g.max_shapes));
+    let request = onto::wire::guard_request_of(&wire)?;
+    let qopts = sparkles::sparql::QueryOptions {
+        timeout: checked_timeout(g.timeout)?,
+        ..Default::default()
+    };
+    let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
+        let req = g.read.request()?;
+        let out = ds.ontology().shacl_guards(&req, &request, &qopts)?;
+        Ok(onto::wire::guards_body(name, &out, &req))
+    };
+    let j = if let Some(f) = &g.file {
+        let ds = load_file_dataset(f, g.read.iri_mode)?;
+        run_local(&ds, &f.display().to_string())?
+    } else if let Some(loc) = local(&g.at)? {
+        let ds = crate::cli::common::open_dataset(loc, opts)?;
+        run_local(&ds, &name_of(loc))?
+    } else {
+        let mut body = g.read.body();
+        for (k, v) in wire {
+            body[k.as_str()] = v;
+        }
+        let mut path = "/guards".to_string();
+        if let Some(t) = g.timeout {
+            path.push_str(&format!("?timeout={t}"));
+        }
+        remote_post(&g.at, &path, &body)?
+    };
+    if g.format == "json" {
+        println!("{}", serde_json::to_string_pretty(&j)?);
+        return Ok(());
+    }
+    print!("{}", j["shapes"].as_str().unwrap_or(""));
+    eprintln!(
+        "{} shapes enforce {} axioms, and {} axioms are not enforced as a whole",
+        j["shapeCount"], j["enforcedAxioms"], j["unenforcedAxioms"]
+    );
+    for u in j["unenforced"].as_array().into_iter().flatten() {
+        let part = if u["partial"] == J::Bool(true) {
+            " in part"
+        } else {
+            ""
+        };
+        eprintln!(
+            "not enforced{part}: {}: {}",
+            u["axiom"].as_str().unwrap_or(""),
+            u["reason"].as_str().unwrap_or("")
+        );
+    }
+    if j["unmapped"].as_u64().unwrap_or(0) > 0 {
+        eprintln!(
+            "{} triples map to no axiom, and no shape enforces them",
+            j["unmapped"]
+        );
+    }
+    Ok(())
 }
 
 /// `sparkles ontology module`: print a module, or the evaluation of the slices of a seed.

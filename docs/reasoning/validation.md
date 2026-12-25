@@ -127,6 +127,17 @@ it. Setting `record` to `false` in the configuration removes the history and kee
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
+### Guards from OWL axioms
+
+An ontology can supply the shapes of a write guard. `sparkles ontology guards` and the [guards route](../API.md#ontology) compile domains, ranges, restrictions, cardinalities, functional properties and disjointness into closed-world SHACL shapes, and list the axioms that no shape enforces.
+
+```sh
+sparkles ontology guards --loc db > guards.ttl
+sparkles settings validation set --loc db --mode reject --shapes guards.ttl
+```
+
+The shapes treat different IRIs as different individuals and a missing value as a violation. They follow the class hierarchy only through `rdfs:subClassOf` triples in the validated graphs, and they do not follow subproperties. The guard keeps the compiled shapes when the ontology changes, so they are compiled again after an edit.
+
 ## Gate suite validation
 
 Gate suites validate candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, and the OWL checks `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` ([gate suites API](../API.md#required-gate-suites)).
@@ -157,6 +168,7 @@ sparkles schema --loc db --draft-shapes --support 0.95 --closed > shapes.ttl
 |---|---|---|
 | SHACL and ShEx validation | Core complete | Write guards, SHACLC, and gates; endpoints refuse restricted callers. |
 | SHACL-AF and SPIN rules | Core complete | Maintained order groups; lacks query-time reasoning, explanations, and witnesses. |
+| Guards from OWL axioms | Core complete | HTTP, CLI and Rust only. Keys, irreflexive properties, `owl:hasSelf` and defined datatypes compile to no shape. |
 | Schema discovery | Complete | Reports, diffs, and drafted shapes; check drafting limits before enforcing. |
 
 - **SHACL 1.2 exclusions:** omits reifier constraints, custom functions, and property keywords `sh:uniqueValuesFor`, `sh:subsetOf`, and `sh:someValue`.

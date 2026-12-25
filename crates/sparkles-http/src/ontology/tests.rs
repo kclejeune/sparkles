@@ -2341,6 +2341,44 @@ async fn a_locality_module_is_extracted_or_refused_whole() {
 }
 
 #[tokio::test]
+async fn guards_answer_shapes_and_what_they_leave() {
+    let s = server();
+    let uri = "/$/ontology/t/guards";
+    let r = post(&s.app, uri, json!({"severity": "warning"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.headers.contains_key("sparkles-commit"), "{:?}", r.headers);
+    let j = r.json();
+    let shapes = j["shapes"].as_str().unwrap();
+    assert!(
+        shapes.contains("sh:targetClass <http://ex.org/Professor>")
+            && shapes.contains("sh:qualifiedValueShape [ sh:class <http://ex.org/Course> ; ]")
+            && shapes.contains("sh:severity sh:Warning"),
+        "{j}"
+    );
+    assert_eq!(
+        (&j["shapeCount"], &j["enforcedAxioms"]),
+        (&json!(1), &json!(1))
+    );
+    // the named superclass is left to inference, and the answer says so
+    assert_eq!(j["unenforcedAxioms"], 1, "{j}");
+    let left = &j["unenforced"][0];
+    assert!(left["axiom"].as_str().unwrap().contains("Person"), "{j}");
+    assert!(
+        left["reason"].is_string() && left["partial"] == false,
+        "{j}"
+    );
+    for (body, says) in [
+        (json!({"severity": "fatal"}), "severity"),
+        (json!({"maxShapes": 0}), "maxShapes"),
+        (json!({"seed": "http://ex.org/A"}), "seed"),
+    ] {
+        let r = post(&s.app, uri, body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text());
+        assert!(r.text().contains(says), "{body}: {}", r.text());
+    }
+}
+
+#[tokio::test]
 async fn the_entity_search_ranks_typeahead_hits() {
     let s = server();
     let r = get(&s.app, "/$/ontology/t/search?q=prof").await;

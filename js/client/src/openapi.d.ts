@@ -2448,6 +2448,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/guards": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Compile an ontology into SHACL write guards
+         * @description Compiles the asserted terminology into closed-world SHACL Core shapes in Turtle. Domains, ranges, quantified restrictions, cardinalities, functional and inverse functional properties, disjoint classes and unions, and disjoint and asymmetric properties become constraints that data can break. The reading names individuals uniquely, so two IRIs count as two values of a functional property. Nothing is installed: the shapes go to `PUT /$/validation/{ds}` as inline shapes, or to any SHACL processor. `sh:class` and `sh:targetClass` follow `rdfs:subClassOf` in the validated graphs, so those graphs have to hold the class hierarchy. `unenforced` lists axioms that no shape enforces as a whole, each with a reason, and `partial` tells whether a shape enforces another part. An ontology that compiles to more than `maxShapes` shapes is `400`, and a compilation that passes the memory budget is `507`. A caller whose grants limit endpoints needs the `query` endpoint.
+         */
+        post: operations["compileOntologyGuards"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/hierarchy": {
         parameters: EmptyParameters;
         /**
@@ -25576,6 +25591,73 @@ export interface operations {
             408: components["responses"]["Timeout"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    compileOntologyGuards: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The ontology and the severity of the shapes. */
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description A graph IRI or `default`, or a list of them. */
+                    graph?: unknown;
+                    imports?: boolean;
+                    /** @description The most shapes to compile (10,000 by default). */
+                    maxShapes?: number;
+                    /** @enum {string} */
+                    mode?: "lenient" | "strict";
+                    /**
+                     * @description The `sh:severity` of the shapes (`violation` by default).
+                     * @enum {string}
+                     */
+                    severity?: "violation" | "warning" | "info";
+                };
+            };
+        };
+        responses: {
+            /** @description The shapes and the axioms that they leave unenforced. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The axioms that at least one shape enforces. */
+                        enforcedAxioms?: number;
+                        shapeCount?: number;
+                        /** @description The shapes graph in Turtle. The IRI of a shape is derived from its axiom and stays the same when other axioms change. */
+                        shapes?: string;
+                        /** @description The first 1,000 of them as `{axiom, reason, partial}`. */
+                        unenforced?: Record<string, never>[];
+                        /** @description The axioms that no shape enforces as a whole. */
+                        unenforcedAxioms?: number;
+                        /** @description The triples that map to no axiom. */
+                        unmapped?: number;
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };

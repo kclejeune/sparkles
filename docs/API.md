@@ -3091,6 +3091,46 @@ caller whose grants limit endpoints needs the `query` endpoint.
   "counts": { "equivalents": 1, "directSuperclasses": 1, "subclasses": 1, "instances": 1 } }
 ```
 
+`POST /$/ontology/{ds}/guards` compiles the asserted terminology into SHACL Core shapes in
+Turtle. A reasoner reads an axiom such as a domain as a reason to infer a type, and never
+rejects data for it. The compiled shape reads the same axiom as a constraint on the data
+at hand, so a missing type or value is a violation. Two IRIs count as two values, even
+when `owl:sameAs` could equate them.
+
+| Axiom | Shape |
+|---|---|
+| Domain or range | The subjects or values of the property have the class or datatype. A range over `xsd:integer` or `xsd:decimal` admits the datatypes derived from it. |
+| Superclass expression of a class | Instances meet the quantified restrictions, value restrictions, cardinalities, unions and complements of the expression. |
+| Class definition | Instances meet the conditions of the definition. Nodes that meet them are not required to have the class. |
+| Functional or inverse functional property | At most one value, or at most one subject for a value. |
+| Disjoint classes or a disjoint union | An instance has one of the classes, and an instance of a union's class has a member of it. |
+| Disjoint or asymmetric properties | No node has one value under both. |
+
+An axiom that only adds information, such as a named superclass, a subproperty or a
+transitive property, compiles to no shape. Neither does one that SHACL Core cannot
+express, such as a key or an irreflexive property. `unenforced` lists these axioms with
+the reason, up to 1,000 of them, and `partial` marks an axiom of which the shapes enforce
+another part. `severity` is `violation` by default, or `warning` or `info`. An ontology
+that compiles to more than `maxShapes` shapes, 10,000 by default and at most 100,000, is
+refused with `400`, and one that passes the memory budget with `507`.
+
+```json
+{ "dataset": "uni", "commit": 4, "graphs": ["default"], "mode": "lenient",
+  "shapes": "@prefix sh: <http://www.w3.org/ns/shacl#> .\n…",
+  "shapeCount": 6, "enforcedAxioms": 6, "unenforcedAxioms": 1,
+  "unenforced": [{ "axiom": "SubClassOf(…)", "reason": "a named superclass is inferred, …", "partial": false }],
+  "unmapped": 0 }
+```
+
+The route installs nothing. The text of `shapes` goes to `PUT /$/validation/{ds}` as
+`{"mode": "reject", "shapes": {"inline": "…"}}`. An installed guard does not follow later
+edits of the ontology, so the shapes are compiled again after one. The IRI of a shape is
+derived from its axiom and stays the same when other axioms change. `sh:class` and
+`sh:targetClass` follow `rdfs:subClassOf` in the validated graphs, so a guard over a data
+graph that lacks the class hierarchy rejects an instance of a subclass where the
+superclass is required. The library answers the shapes with `Ontologies::shacl_guards`.
+The bindings and MCP have no operation for them.
+
 `POST /$/ontology/{ds}/module` extracts the syntactic locality module of a set of
 entities. `seed` names classes, properties, individuals and datatypes by IRI, at most
 10,000 of them. For any axiom whose entities all lie in the answer's `signature`, the

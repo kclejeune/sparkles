@@ -522,6 +522,22 @@ async fn a_module_is_cut_from_the_callers_view() {
 }
 
 #[tokio::test]
+async fn guards_are_compiled_from_the_callers_view() {
+    let (_dir, app) = server();
+    let q = json!({"graph": "http://ex/open"});
+    let uri = "/$/ontology/ont/guards";
+    let r = as_user(&app, "ofull", "POST", uri, &q).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("http://ex/Hidden"), "{}", r.text());
+    // a reader limited to one graph is told of no axiom of the import it cannot read
+    let r = as_user(&app, "oopen", "POST", uri, &q).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(!r.text().contains("http://ex/Hidden"), "{}", r.text());
+    let r = call(&app, "POST", uri, &[], &q.to_string()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn the_entity_search_holds_only_what_the_caller_reads() {
     let (_dir, app) = server();
     let uri = format!("/$/ontology/ont/search?{OPEN}&q=hidd");

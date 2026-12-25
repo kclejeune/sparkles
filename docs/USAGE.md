@@ -1523,8 +1523,17 @@ sparkles ontology classify --loc db --target http://ex.org/taxonomy   # write th
 sparkles ontology classify dl.ofn --timeout 10 --partial --format json   # what 10 s proved (exit 2 when partial)
 sparkles ontology dl-query "partOf some Cell" --loc db                   # DL query in Manchester syntax (--syntax functional|json, --file, --server)
 sparkles ontology parse "partOf some Cell" --loc db --format ofn         # parse Manchester syntax (--as axiom|dataRange|individual|literal)
+sparkles ontology guards --loc db > guards.ttl                           # axioms that data can break as closed-world SHACL shapes (--file, --server)
 sparkles ontology module --seed http://ex.org/Nucleus --kind bot --loc db   # the axioms that preserve every entailment over the seed (--file, --server)
 sparkles ontology module --seed http://ex.org/Nucleus --seed http://ex.org/Cell --file go.ofn --evaluate --slice retrieved.ttl   # entailments each slice keeps
+```
+
+`sparkles ontology guards` prints the [shapes](API.md#ontology) and lists on standard error
+the axioms they do not enforce, with the reasons. `--severity warning` or `info` lowers
+their severity. The file is an ordinary shapes graph that a write guard takes:
+
+```sh
+sparkles settings validation set --loc db --mode reject --shapes guards.ttl
 ```
 
 `sparkles ontology module` prints a locality module as a functional-style document, and

@@ -114,5 +114,5 @@ Sparkles loads openCAESAR OWL 2 exports with `owl:imports` and serves `.fuseki.t
 | Kept reads and durable jobs | Core complete | `SPKCLSF` v2 reload and durable jobs; verify result commit after new edits. |
 
 - **Rebuilds:** rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges trigger full reclassification. Non-EL DL Queries copy the ontology in memory.
-- **Syntax and parsing:** omits textual OML syntax and closed-world cardinality checks. Large RDF lists can exceed read row limits, and Jena `@prefix` IRIs require angle brackets.
+- **Syntax and parsing:** omits textual OML syntax. Classification reads cardinalities under the open world, and [guards from OWL axioms](validation.md#guards-from-owl-axioms) check them against the data. Large RDF lists can exceed read row limits, and Jena `@prefix` IRIs require angle brackets.
 - **ROBOT and datatypes:** ROBOT omits `--prevent-invalid-references true`, and ill-typed literal support is incomplete. Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns while still charging budget.

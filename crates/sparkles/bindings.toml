@@ -941,6 +941,11 @@ python = "Dataset.ontology.edit"
 jvm = "SparklesOnt.edit"
 node = "Dataset.ontology.edit"
 
+["ontology.shacl_guards"]
+python = "planned: SHACL guard binding over ontology.shacl_guards"
+jvm = "planned: SHACL guard binding over ontology.shacl_guards"
+node = "planned: SHACL guard binding over ontology.shacl_guards"
+
 ["ontology.module"]
 python = "planned: locality module binding over ontology.module"
 jvm = "planned: locality module binding over ontology.module"

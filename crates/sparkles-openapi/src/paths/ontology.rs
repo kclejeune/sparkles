@@ -388,6 +388,25 @@ pub(super) fn ontology(p: &mut Paths) {
             .ok_obj("The answers, each a list of IRIs with its count, and the reasoning that found them.")
             .errors(&[400, 404, 408, 507]);
 
+        POST "/$/ontology/{ds}/guards" => "compileOntologyGuards", "Compile an ontology into SHACL write guards"
+            .param("branch")
+            .doc("Compiles the asserted terminology into closed-world SHACL Core shapes in Turtle. Domains, ranges, quantified restrictions, cardinalities, functional and inverse functional properties, disjoint classes and unions, and disjoint and asymmetric properties become constraints that data can break. The reading names individuals uniquely, so two IRIs count as two values of a functional property. Nothing is installed: the shapes go to `PUT /$/validation/{ds}` as inline shapes, or to any SHACL processor. `sh:class` and `sh:targetClass` follow `rdfs:subClassOf` in the validated graphs, so those graphs have to hold the class hierarchy. `unenforced` lists axioms that no shape enforces as a whole, each with a reason, and `partial` tells whether a shape enforces another part. An ontology that compiles to more than `maxShapes` shapes is `400`, and a compilation that passes the memory budget is `507`. A caller whose grants limit endpoints needs the `query` endpoint.")
+            .param("timeout")
+            .json_inline_body(false, "The ontology and the severity of the shapes.", closed_schema! {
+                ..sel_props.clone(),
+                "severity": string_enum(&["violation", "warning", "info"]) => "The `sh:severity` of the shapes (`violation` by default).",
+                "maxShapes": int_range(1, 100000) => "The most shapes to compile (10,000 by default).",
+            })
+            .ok_inline("The shapes and the axioms that they leave unenforced.", open_schema! {
+                "shapes": string() => "The shapes graph in Turtle. The IRI of a shape is derived from its axiom and stays the same when other axioms change.",
+                "shapeCount": int(),
+                "enforcedAxioms": int() => "The axioms that at least one shape enforces.",
+                "unenforcedAxioms": int() => "The axioms that no shape enforces as a whole.",
+                "unenforced": array(any_obj()) => "The first 1,000 of them as `{axiom, reason, partial}`.",
+                "unmapped": int() => "The triples that map to no axiom.",
+            })
+            .errors(&[400, 404, 408, 507]);
+
         POST "/$/ontology/{ds}/module" => "extractOntologyModule", "Extract a locality module"
             .param("branch")
             .doc("Extracts the syntactic locality module of the entities that `seed` names. For any axiom whose entities all lie in the answer's `signature`, the module entails it exactly when the ontology's axioms do, under the OWL 2 direct semantics. A `bot` module keeps what the seed's entities are subsumed by, a `top` module keeps what they subsume, and a `star` module, the default, repeats both until neither removes an axiom and is contained in each. The module holds logical axioms and the declarations of its entities, and `annotations` adds the annotation assertions about them. It is cut from the asserted axioms, so a request for `inferences` is refused. A module of more than `maxAxioms` axioms is `400` rather than cut, and one that passes the memory budget is `507`. `unknown` lists the seed's entities that the ontology does not mention, and `unmapped` counts the triples that map to no axiom, whose meaning no module holds. A caller whose grants limit endpoints needs the `query` endpoint.")

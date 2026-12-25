@@ -2127,6 +2127,46 @@ fn ontology_writers_remote_server_stdout_formats() {
 }
 
 #[test]
+fn guards_print_shapes_that_validate_data() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(
+        dir.join("o.ttl"),
+        r#"@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:head a owl:ObjectProperty, owl:FunctionalProperty .
+:Dean a owl:Class ; rdfs:subClassOf :Person .
+:Person a owl:Class .
+"#,
+    )
+    .unwrap();
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "o.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let mut printed = Vec::new();
+    for source in [["--loc", "db"], ["--file", "o.ttl"]] {
+        let o = sparkles(dir, &[&["ontology", "guards"][..], &source[..]].concat());
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(out(&o).contains("sh:maxCount 1"), "{}", out(&o));
+        assert!(
+            err(&o).contains("1 shapes enforce 1 axioms") && err(&o).contains("Dean"),
+            "{}",
+            err(&o)
+        );
+        printed.push(out(&o));
+    }
+    // a shape is named after its axiom, wherever the axiom is read
+    assert_eq!(printed[0], printed[1]);
+    let args = ["ontology", "guards", "--loc", "db", "--format", "json"];
+    let o = sparkles(dir, &args);
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["shapeCount"], 1, "{j}");
+    let o = sparkles(dir, &[&args[..4], &["--severity", "fatal"][..]].concat());
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("severity"), "{}", err(&o));
+}
+
+#[test]
 fn a_module_is_extracted_and_slices_are_evaluated() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();

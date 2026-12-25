@@ -173,6 +173,13 @@
 - The page shows the last run with its warnings and the earlier runs that the branch's commits
   record.
 
+### SHACL guards from OWL axioms
+
+- Added `sparkles ontology guards` and `POST /$/ontology/{ds}/guards`. They compile domains,
+  ranges, restrictions, cardinalities, functional properties and disjointness into
+  closed-world SHACL shapes that a write guard takes, and list the axioms that no shape
+  enforces with the reason.
+
 ### Locality modules
 
 - Added `sparkles ontology module` and `POST /$/ontology/{ds}/module`. They extract the

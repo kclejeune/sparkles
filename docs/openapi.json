@@ -59105,6 +59105,153 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/ontology/{ds}/guards": {
+      "post": {
+        "description": "Compiles the asserted terminology into closed-world SHACL Core shapes in Turtle. Domains, ranges, quantified restrictions, cardinalities, functional and inverse functional properties, disjoint classes and unions, and disjoint and asymmetric properties become constraints that data can break. The reading names individuals uniquely, so two IRIs count as two values of a functional property. Nothing is installed: the shapes go to `PUT /$/validation/{ds}` as inline shapes, or to any SHACL processor. `sh:class` and `sh:targetClass` follow `rdfs:subClassOf` in the validated graphs, so those graphs have to hold the class hierarchy. `unenforced` lists axioms that no shape enforces as a whole, each with a reason, and `partial` tells whether a shape enforces another part. An ontology that compiles to more than `maxShapes` shapes is `400`, and a compilation that passes the memory budget is `507`. A caller whose grants limit endpoints needs the `query` endpoint.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "compileOntologyGuards",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "graph": {
+                    "description": "A graph IRI or `default`, or a list of them."
+                  },
+                  "imports": {
+                    "type": "boolean"
+                  },
+                  "maxShapes": {
+                    "description": "The most shapes to compile (10,000 by default).",
+                    "maximum": 100000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "mode": {
+                    "enum": [
+                      "lenient",
+                      "strict"
+                    ],
+                    "type": "string"
+                  },
+                  "severity": {
+                    "description": "The `sh:severity` of the shapes (`violation` by default).",
+                    "enum": [
+                      "violation",
+                      "warning",
+                      "info"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "The ontology and the severity of the shapes.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "enforcedAxioms": {
+                      "description": "The axioms that at least one shape enforces.",
+                      "type": "integer"
+                    },
+                    "shapeCount": {
+                      "type": "integer"
+                    },
+                    "shapes": {
+                      "description": "The shapes graph in Turtle. The IRI of a shape is derived from its axiom and stays the same when other axioms change.",
+                      "type": "string"
+                    },
+                    "unenforced": {
+                      "description": "The first 1,000 of them as `{axiom, reason, partial}`.",
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "unenforcedAxioms": {
+                      "description": "The axioms that no shape enforces as a whole.",
+                      "type": "integer"
+                    },
+                    "unmapped": {
+                      "description": "The triples that map to no axiom.",
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The shapes and the axioms that they leave unenforced."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Compile an ontology into SHACL write guards",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/ontology/{ds}/hierarchy": {
       "get": {
         "description": "One level of the class, object property, data property, annotation property or SKOS concept hierarchy, read from the store's indexes without reading the whole ontology: the direct children of `iri`, or the roots, a page at a time in label order with deprecated entities last, each with the numbers of its own children and parents. Classes follow `rdfs:subClassOf` between named classes, properties `rdfs:subPropertyOf`, and concepts `skos:broader` and `skos:narrower` in either direction. The roots of the class hierarchy are the ontology header's `IAO_0000700` root terms when it names some, and otherwise the classes without a parent; the roots of a scheme are its top concepts with its concepts that have no broader one. `ancestors=true` adds the ancestors of `iri` up to the roots, with the edges between them, at most 2,000. The caller sees only the graphs and triples their grants allow. Materialized reads collapse equivalence groups and reduce transitive edges, use lexical after pages and never classify or materialize.",

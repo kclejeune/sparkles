@@ -45,6 +45,7 @@
 pub mod classify;
 pub mod datatypes;
 pub mod entities;
+pub mod guards;
 pub mod json;
 pub mod manchester;
 pub mod obo;

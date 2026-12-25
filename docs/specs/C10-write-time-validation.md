@@ -1508,3 +1508,11 @@ cycle, remove and restore the connecting path, and mix local edits with a change
 to a global limit. A guard regression compares a mixed write to the default graph
 and an external named graph with a fresh validation, then removes the external
 triple alone.
+
+#### Shapes compiled from OWL axioms
+
+Item 1330 compiles the constraints an ontology implies into
+[SHACL shapes](F21-ontology-api.md#closed-world-shacl-guards). They are installed as inline
+or file shapes like any other, so the localizer, the modes and the baselines apply to them
+without a new kind of guard. The guard holds the shapes compiled when it was set and does
+not follow later edits of the ontology.

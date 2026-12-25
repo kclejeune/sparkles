@@ -66,6 +66,7 @@ DEFERRED = {
     "ontology.module",
     "ontology.patterns.apply",
     "ontology.patterns.preview",
+    "ontology.shacl_guards",
     "snapshots.drop_text",
     "snapshots.rebase",
     "snapshots.rebuild_text",

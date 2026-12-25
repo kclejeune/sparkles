@@ -607,6 +607,9 @@ capabilities and remaining work are described by the spec status and Outcome.
   `sparkles-jena`. The jar does not bundle it, and a program that calls
   `SparklesOnt.model` adds it. It is recorded in `jvm/gradle/libs.versions.toml`, the
   Gradle lock and verification files and `nix/jvm-deps.json`.
+- **Closed-world guards (item 1330):** written from the W3C SHACL recommendation (2017), the
+  OWL 2 Structural Specification and XML Schema Part 2, cited from working knowledge, and
+  the Sparkles code. No OWL-to-SHACL converter was read or copied.
 - **Rejected** (spec §13):
   - a native implementation of `jena-ontapi`'s interfaces in the JVM binding;
   - an ontology store separate from the triples;
@@ -664,6 +667,28 @@ first-order or SMT export to items 1731, 1733 and 1734.
 
 Phase 1 is delivered as roadmap item 71, Phase 2 as roadmap item 537 and Phase 3 as
 roadmap item 538.
+
+### Closed-world SHACL guards
+
+Item 1330 adds `sparkles_owl::guards`, which compiles the terminology into SHACL Core
+shapes. `Ontologies::shacl_guards`, `POST /$/ontology/{ds}/guards` and
+`sparkles ontology guards` answer the shapes as Turtle, and the
+[write guard](C10-write-time-validation.md#outcome) takes them unchanged. Domains, ranges,
+restrictions, cardinalities, functional and inverse functional properties, class
+disjointness and unions, and disjoint and asymmetric properties become constraints. The
+reading is closed-world and gives each IRI its own individual.
+
+Each axiom without a complete closed-world reading is reported with a reason, so the
+answer accounts for every logical axiom of the terminology. A conjunct that SHACL Core
+cannot express is left out of a superclass expression and marks the axiom partial. A
+disjunct or a negated part cannot be left out, because the shape would then reject data
+the axiom allows, so such an axiom compiles to nothing. A named superclass stays an
+inference, and the converse of a definition is not enforced. Disjoint classes share one
+shape with `sh:xone`, whose size is linear in their number.
+
+The compiler polls its caller, admits each growth of its state before it allocates, and
+answers an error when a bound ends it. The shapes read `rdfs:subClassOf` from the
+validated graphs, as SHACL defines `sh:class`, and property hierarchies are not expanded.
 
 ### DL-safe SWRL rule axioms
 

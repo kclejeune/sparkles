@@ -699,6 +699,14 @@ fn entries() -> Vec<(&'static str, Entry)> {
         }),
         op_if!(
             "ontology",
+            "compileOntologyGuards",
+            "ontology.shacl_guards",
+            |ds| {
+                let _ = ds.ontology().shacl_guards(&any(), &any(), &any());
+            }
+        ),
+        op_if!(
+            "ontology",
             "extractOntologyModule",
             "ontology.module",
             |ds| {

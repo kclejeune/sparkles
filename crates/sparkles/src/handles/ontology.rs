@@ -4099,6 +4099,7 @@ pub mod browse;
 pub mod classify;
 pub mod dl_query;
 pub mod file;
+pub mod guards;
 pub mod head;
 pub mod kept;
 pub mod locality;

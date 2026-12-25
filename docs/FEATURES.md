@@ -125,6 +125,7 @@ the derived facts, or run while a query is answered.
 | Classify an ontology | [OWL 2 classification](reasoning/owl-classification.md#owl-2-ontologies) finds class, property and individual relationships within configurable size and memory limits. |
 | Resolve imports | [Import policies](API.md#input-graphs-and-imports) map ontology locations, skip imports and limit traversal. The ontology reader also accepts [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models). |
 | Enforce constraints | [SHACL](reasoning/validation.md#shacl) and [ShEx](reasoning/validation.md#shex) guards check a write before it commits. |
+| Turn axioms into constraints | [Guards from OWL axioms](reasoning/validation.md#guards-from-owl-axioms) compile domains, cardinalities, functional properties and disjointness into closed-world SHACL shapes for a write guard. |
 | Start from existing data | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) drafts shapes from observed data. Review the [limits](reasoning/validation.md#status-and-limits) before enforcing them. |
 | Maintain rules | [SHACL rules](reasoning/validation.md#shacl-rules) and SPIN rules derive triples and update them as data changes. |
 

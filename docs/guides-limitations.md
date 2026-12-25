@@ -44,7 +44,8 @@ This page consolidates the current technical and operational boundaries across a
 - Inferred frames can explain named clauses on a pinned classification within the [justification limits](API.md#reading-a-kept-classification). General OWL expressions remain outside this view.
 - DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML and JSON. The [OWL RL forward program](reasoning/README.md#dl-safe-swrl-rules) reads RDF rules and requires concrete data bindings and assertion heads.
 - Large RDF lists can exceed ontology read row limits.
-- Sparkles lacks textual OML syntax and closed-world cardinality checks, and Jena `@prefix` IRIs must be enclosed in angle brackets.
+- [Guards compiled from OWL axioms](reasoning/validation.md#guards-from-owl-axioms) do not cover keys, irreflexive properties, `owl:hasSelf` or defined datatypes, do not follow subproperties, and do not update when the ontology changes. The bindings and MCP cannot compile them.
+- Sparkles lacks textual OML syntax, and Jena `@prefix` IRIs must be enclosed in angle brackets.
 - Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns; failed checks still charge budget, patterns lack automata, and datatype edits force full reclassification.
 - `shacl-af` replays whole orders for nonlocal rules and lacks query-time reasoning, explanations, and witnesses.
 - A matching disconnected SHACL-SPARQL read can require a full shape check. Only standalone ShEx guards with copied schemas restore cached typing after clean shutdown.

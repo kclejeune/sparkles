@@ -92,6 +92,7 @@ mod ontology {
     pub(super) use self::summary as entities;
     pub(super) use self::summary as entity;
     pub(super) use self::summary as hierarchy;
+    pub(super) use self::summary as guards;
     pub(super) use self::summary as individuals;
     pub(super) use self::summary as iri_policy;
     pub(super) use self::summary as kept_classification;
@@ -367,6 +368,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
         )
         .route("/$/ontology/{ds}/check", post(ontology::check))
         .route("/$/ontology/{ds}/classify", post(ontology::classify))
+        .route("/$/ontology/{ds}/guards", post(ontology::guards))
         .route("/$/ontology/{ds}/module", post(ontology::module))
         .route("/$/ontology/{ds}/parse", post(ontology::parse))
         .route("/$/ontology/{ds}/dl-query", post(ontology::dl_query))

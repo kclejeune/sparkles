@@ -1555,6 +1555,7 @@ async fn ontology_routes_report_the_disabled_feature() {
         ("POST", "/classify"),
         ("POST", "/parse"),
         ("POST", "/dl-query"),
+        ("POST", "/guards"),
         ("POST", "/module"),
         ("GET", "/diff"),
         ("GET", "/search"),
