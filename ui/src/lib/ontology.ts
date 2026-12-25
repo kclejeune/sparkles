@@ -490,6 +490,26 @@ export async function entityCommitDiff(
   return readJson<EntityDiff>(res);
 }
 
+/** `GET /$/ontology/{ds}/diff`: the terminology axioms that differ between two commits. */
+export type OntologyDiff = Omit<EntityDiff, 'entity'>;
+
+/** What two commits changed in the terminology of the selected graph and its imports. */
+export async function ontologyDiff(
+  target: string,
+  sel: Selection,
+  from: number,
+  to: number,
+  signal?: AbortSignal,
+): Promise<OntologyDiff> {
+  const p = selParams(sel, { from, to });
+  const res = await request(`/$/ontology/${enc(target)}/diff?${p}`, {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+    signal,
+  });
+  return readJson<OntologyDiff>(res);
+}
+
 /** Every axiom of `types` (or about `about`), read in pages. */
 export async function ontologyAxioms(
   target: string,

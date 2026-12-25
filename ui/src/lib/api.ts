@@ -1820,6 +1820,38 @@ export async function shacl(
   ) as ShaclReport;
 }
 
+/** The largest report of a past state the client reads. */
+const GUARD_REPORT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * `POST /{ds}/shacl?shapes=guard&at=commit:N`: the state after commit `seq` against the
+ * shapes of the write-time guard as they are now. The answer must name that commit, so a
+ * server or proxy that ignores `at` cannot pass the head off as a past state.
+ */
+export async function guardReportAt(
+  ds: string,
+  seq: number,
+  signal?: AbortSignal,
+): Promise<ShaclReport> {
+  const p = new URLSearchParams({ shapes: 'guard', at: `commit:${seq}` });
+  const res = await request(
+    `/${enc(ds)}/shacl?${p}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: '',
+      signal,
+      cache: 'no-store',
+    },
+    GUARD_REPORT_BYTES,
+  );
+  if (res.headers.get('Sparkles-Commit') !== String(seq)) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`The server did not confirm that it validated commit ${seq}.`);
+  }
+  return JSON.parse(await boundedText(res, GUARD_REPORT_BYTES)) as ShaclReport;
+}
+
 /** Same validation, report in an RDF syntax (e.g. `text/turtle`) for download. */
 export async function shaclRaw(
   ds: string,
@@ -2515,6 +2547,13 @@ export function commits(
     cache: 'no-store',
   });
 }
+
+/** `GET /$/commits/{ds}/{ref}`: one commit, by `42`, `commit:42` or `head`. */
+export const commit = (ds: string, ref: string, signal?: AbortSignal) =>
+  json<{ dataset: string; datasetId: string; commit: Commit }>(
+    `/$/commits/${enc(ds)}/${encodeURIComponent(ref)}`,
+    { signal, cache: 'no-store' },
+  ).then((r) => r.commit);
 
 /** One run of consecutive commits of `GET /$/commits/{ds}/timeline`. */
 export type TimelineBucket = {
@@ -3527,10 +3566,10 @@ export type HistoryChanges = {
 };
 
 export type HistoryOptions = {
-  /** N-Triples terms or bare IRIs */
-  subject?: string;
-  predicate?: string;
-  object?: string;
+  /** N-Triples terms or bare IRIs. A list matches any of its terms. */
+  subject?: string | readonly string[];
+  predicate?: string | readonly string[];
+  object?: string | readonly string[];
   /** an IRI, or `default` */
   graph?: string;
   from?: string;
@@ -3554,7 +3593,9 @@ export function historyChanges(ds: string, opts: HistoryOptions = {}): Promise<H
     'order',
   ] as const) {
     const v = opts[k];
-    if (v) p.set(k, v);
+    if (typeof v === 'string') {
+      if (v) p.set(k, v);
+    } else for (const term of v ?? []) p.append(k, term);
   }
   if (opts.limit != null) p.set('limit', String(opts.limit));
   const qs = p.toString();
