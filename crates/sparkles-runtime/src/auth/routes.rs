@@ -1098,7 +1098,6 @@ pub fn whole_dataset(route: &str, method: &Method) -> bool {
         | "/$/reason/{ds}/diagnostics"
         | "/$/vector/{ds}"
         | "/$/vector/{ds}/{name}/recall"
-        | "/$/vector/{ds}/{name}/projection"
         | "/{ds}/shacl"
         | "/{ds}/shex"
         // result keys and counts would reveal triples of hidden graphs

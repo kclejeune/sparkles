@@ -102,6 +102,9 @@ great-circle arcs ([map arcs](../USAGE.md#arcs-on-the-map)).
 The **embedding map** at `/ui/similar/map` projects vector indexes to 2D via PCA or force
 layout (sampling past 50,000 entities; 4 cached projections under 1 GiB) with lasso
 selection into **Use in query** or **Open as graph** ([usage](../USAGE.md#the-embedding-map)).
+Points take the colour of their class, of a predicate's value or of their Leiden community,
+which `Shift+M` toggles. A caller limited to some graphs or triples sees a map computed from
+the vectors it can read.
 
 ## History and time travel
 

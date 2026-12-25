@@ -222,20 +222,37 @@ test('A dataset without a vector index links to the dataset page', async ({ page
   ).toHaveAttribute('href', /\/ui\/datasets\/scratch/);
 });
 
-test('A caller limited to some graphs is told the map needs the whole dataset', async ({
+test('A caller limited to some graphs names the index and gets a map of what it reads', async ({
   page,
 }) => {
-  await page.route('**/$/vector/foaf/embedding/projection*', (r) =>
+  await page.route('**/$/vector/foaf', (r) =>
     r.fulfill({
       status: 403,
       contentType: 'application/json',
-      body: JSON.stringify({ error: 'requires access to the whole dataset foaf' }),
+      body: JSON.stringify({ error: '/$/vector/foaf covers every graph of /foaf' }),
     }),
   );
-  await page.goto('/ui/similar/map?ds=foaf&index=embedding');
-  await expect(page.locator('[data-state="forbidden"]')).toContainText(
-    'Embedding maps need access to every graph',
-  );
+  await page.goto('/ui/similar/map?ds=foaf');
+  await expect(page.getByTestId('partial')).toContainText('only the vectors you can read');
+  await expect(page.getByLabel('Layout').locator('option')).toHaveText(['PCA']);
+  await page.getByLabel('Index name').fill('embedding');
+  await page.getByLabel('Index name').press('Enter');
+  await expect(page.getByTestId('facts')).toContainText('57 entities');
+});
+
+test('Shift+M colours the points by Leiden communities, and the address keeps it', async ({
+  page,
+}) => {
+  await openMap(page, 'foaf', 'embedding');
+  await expect(page.getByTestId('facts')).toContainText('57 entities');
+  await page.keyboard.press('Shift+M');
+  await expect(page.getByLabel('Colour by', { exact: true })).toHaveValue('leiden');
+  await expect(page.getByLabel('Legend')).toContainText('community');
+  await expect(page).toHaveURL(/by=leiden/);
+  await page.reload();
+  await expect(page.getByLabel('Legend')).toContainText('community');
+  await page.keyboard.press('Shift+M');
+  await expect(page.getByLabel('Colour by', { exact: true })).toHaveValue('class');
 });
 
 test('Explore, the Similar page and the dataset page link to the map', async ({ page }) => {

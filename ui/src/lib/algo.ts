@@ -287,8 +287,11 @@ export async function runDrawn(
   }
 }
 
-/** A projection a run names: a stored one by name, or the predicates of an inline one. */
-export type ProjectionRef = { name: string } | { predicates: string[] };
+/**
+ * A projection a run names: a stored one by name, the predicates of an inline one, or every
+ * predicate between resources, which the server reads as an inline one without predicates.
+ */
+export type ProjectionRef = { name: string } | { predicates: string[] } | { all: true };
 
 /** The projection scope is not on this server: it predates view-only runs. */
 export class NoViewRuns extends Error {}
@@ -385,7 +388,12 @@ export async function runProjection(
   };
   const base = {
     algorithm: spec.id,
-    projection: 'name' in projection ? projection.name : { predicates: projection.predicates },
+    projection:
+      'name' in projection
+        ? projection.name
+        : 'all' in projection
+          ? {}
+          : { predicates: projection.predicates },
     params,
     keep: true,
   };

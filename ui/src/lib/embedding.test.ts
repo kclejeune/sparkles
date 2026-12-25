@@ -3,6 +3,7 @@ import {
   boxed,
   byDistance,
   categories,
+  communityColours,
   densityCounts,
   inPolygon,
   keepSelected,
@@ -224,5 +225,46 @@ describe('valuesQuery', () => {
     const q = valuesQuery(['<http://ex/a>', '<http://ex/b>']);
     expect(q).toContain('VALUES ?entity {\n    <http://ex/a> <http://ex/b>\n  }');
     expect(q).toContain('OPTIONAL { ?entity rdfs:label ?label }');
+  });
+});
+
+describe('the colours of a community run', () => {
+  const points = pointsOf(
+    ['a', 'b', 'c', 'd', 'e'].map((entity) => ({ entity, x: 0, y: 0 })),
+    false,
+  );
+
+  it('count the drawn points, largest community first, and set the rest apart', () => {
+    const { list, colourIndex, outside } = communityColours(
+      points,
+      {
+        of: new Map<string, string | number>([
+          ['a', '7'],
+          ['b', 3],
+          ['c', '3'],
+          ['e', '3'],
+          ['z', '9'],
+        ]),
+        sizes: new Map([['3', 1200]]),
+      },
+      12,
+    );
+    expect(list).toEqual([
+      { key: '3', label: 'community 3 of 1,200 nodes', count: 3, colour: 0 },
+      { key: '7', label: 'community 7', count: 1, colour: 1 },
+    ]);
+    expect([...colourIndex]).toEqual([1, 0, 0, 12, 0]);
+    expect(outside).toBe(1);
+  });
+
+  it('put the communities past the legend under other', () => {
+    const many = pointsOf(
+      Array.from({ length: 10 }, (_, i) => ({ entity: `n${i}`, x: 0, y: 0 })),
+      false,
+    );
+    const of = new Map(many.entities.map((e, i) => [e, String(i)]));
+    const { list, colourIndex } = communityColours(many, { of, sizes: new Map() }, 12);
+    expect(list.at(-1)).toMatchObject({ label: 'other', count: 2, colour: 12 });
+    expect([...colourIndex].filter((c) => c === 12)).toHaveLength(2);
   });
 });

@@ -8,7 +8,9 @@
   // every entity, coloured by class or by a predicate. A lasso or a box selects points into
   // the shared selection, which Use in query writes as a VALUES block and Open as graph
   // draws in Explore. The URL keeps the dataset, the index, the method and the colouring
-  // (`?ds=&index=&method=&colour=`).
+  // (`?ds=&index=&method=&colour=`, or `by=leiden` with the run's settings). A caller whose
+  // access covers part of the dataset cannot list its indexes, so it names one, and the
+  // server maps the vectors that caller reads.
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
@@ -19,6 +21,7 @@
   import {
     byDistance,
     categories,
+    communityColours,
     densityCounts,
     keepSelected,
     keyOf,
@@ -34,13 +37,16 @@
     type Projection,
     type Pt,
   } from '$lib/embedding';
+  import { CommunityState } from '$lib/embedding-communities.svelte';
   import * as ex from '$lib/explore';
   import { fmtInt, fmtMs } from '$lib/format';
+  import { keymap } from '$lib/keymap';
   import { lensSwatch, OTHER } from '$lib/lens';
   import { displayIri } from '$lib/rdf';
   import { selection, SELECTION_CAP } from '$lib/selection.svelte';
   import { LatestRun } from '$lib/supersede';
   import { fmtScore, resolvePredicate, vectorSearch } from '$lib/vectors';
+  import CommunityControls from '$components/CommunityControls.svelte';
   import EmbeddingMap from '$components/EmbeddingMap.svelte';
   import SelectionBar from '$components/SelectionBar.svelte';
 
@@ -69,8 +75,16 @@
   let indexName = $state(params.get('index') ?? '');
   let method = $state<Method>(params.get('method') === 'neighbours' ? 'neighbours' : 'pca');
   let colourText = $state(params.get('colour') ?? '');
-  /** `class`, or the predicate typed in. */
-  let colourBy = $state<'class' | 'predicate'>(params.get('colour') ? 'predicate' : 'class');
+  /** `class`, the predicate typed in, or the communities of a Leiden run. */
+  type ColourBy = 'class' | 'predicate' | 'leiden';
+  let colourBy = $state<ColourBy>(
+    params.get('by') === 'leiden' ? 'leiden' : params.get('colour') ? 'predicate' : 'class',
+  );
+  const leiden = new CommunityState();
+  leiden.restore(params);
+  /** The caller reads part of the dataset: it names the index, and only the PCA is offered. */
+  let byName = $state(false);
+  let typedIndex = $state(params.get('index') ?? '');
 
   async function loadStatus(name: string) {
     const owns = statusRuns.claim('status');
@@ -79,6 +93,7 @@
       if (!owns()) return;
       vstatus = s;
       statusError = null;
+      byName = false;
       if (!s.indexes.some((i) => i.name === indexName)) indexName = s.indexes[0]?.name ?? '';
     } catch (e) {
       if (!owns()) return;
@@ -86,7 +101,11 @@
       vstatus = none
         ? { budgetBytes: 0, usedBytes: 0, generation: '', indexes: [], predicates: [] }
         : null;
-      statusError = none ? null : failure(e);
+      // the status counts every vector, so a caller limited to some graphs or triples is
+      // refused it, while its map holds only what it reads
+      byName = e instanceof api.ApiError && e.status === 403;
+      if (byName) method = 'pca';
+      statusError = none || byName ? null : failure(e);
     }
   }
 
@@ -106,8 +125,11 @@
         error = null;
         bounds = null;
         indexName = '';
+        typedIndex = '';
         proj = null;
       }
+      byName = false;
+      void leiden.open(name);
       lastDs = name;
       vstatus = null;
       void loadStatus(name);
@@ -143,6 +165,10 @@
     if (indexName) p.set('index', indexName);
     if (method !== 'pca') p.set('method', method);
     if (colourIri) p.set('colour', colourIri);
+    if (colourBy === 'leiden') {
+      p.set('by', 'leiden');
+      leiden.save(p);
+    }
     goto(`${resolve('/similar/map')}?${p}`, {
       replaceState: true,
       keepFocus: true,
@@ -153,8 +179,8 @@
   function failure(e: unknown) {
     if (e instanceof api.ApiError && e.status === 403)
       return {
-        title: 'Embedding maps need access to every graph',
-        hint: 'The map places every entity in the index, so it needs read access to the whole dataset.',
+        title: 'Your access does not cover this map',
+        hint: e.message,
         forbidden: true,
       };
     return { title: api.errorMessage(e) };
@@ -295,6 +321,30 @@
     });
   });
 
+  /** Colour the drawn points by the communities of a Leiden run. */
+  function findCommunities() {
+    if (!ds || !proj) return;
+    syncUrl();
+    void leiden.run({
+      ds,
+      commit: proj.head.commit,
+      entities: proj.points.entities,
+      prefixes,
+    });
+  }
+
+  // a new answer, such as a region's points, reads the kept run again
+  $effect(() => {
+    if (colourBy !== 'leiden' || !proj || !ds) return;
+    untrack(findCommunities);
+  });
+
+  function setColourBy(by: ColourBy) {
+    colourBy = by;
+    if (by !== 'leiden') leiden.reset();
+    syncUrl();
+  }
+
   /** Aborted when the page goes. */
   const pageAbort = new AbortController();
 
@@ -302,6 +352,7 @@
     runs.abortAll();
     statusRuns.abortAll();
     hoverRuns.abortAll();
+    leiden.reset();
     selectRun++;
     pageAbort.abort();
     ctl?.abort();
@@ -316,6 +367,14 @@
     const { head, points } = proj;
     const n = points.x.length;
     const out = new Uint32Array(n).fill(OTHER);
+    if (colourBy === 'leiden') {
+      if (!leiden.communities) return { list: [], colourIndex: out, title: 'Leiden community' };
+      const { list, colourIndex, outside } = communityColours(points, leiden.communities, OTHER);
+      // the points of a new region have no community until the run is read again
+      if (outside && !leiden.running)
+        list.push({ key: '', label: 'in no community', count: outside, colour: OTHER });
+      return { list, colourIndex, title: 'Leiden community' };
+    }
     if (head.colour && points.colours) {
       const values = head.colour.values;
       const buckets = numericBuckets(values);
@@ -553,7 +612,7 @@
     const entity = proj.points.entities[i];
     const name = ds;
     const ix = chosen;
-    if (!name || !ix || entity.startsWith('_:')) return;
+    if (!name || entity.startsWith('_:')) return;
     const shown = proj;
     const revision = 'commit:' + shown.head.commit;
     const owns = hoverRuns.claim('hover');
@@ -561,13 +620,22 @@
       try {
         const [l, r] = await Promise.all([
           ex.labels(name, [entity], { at: revision }),
-          vectorSearch(
-            name,
-            { predicate: ix.predicate, query: { entity }, k: 5, metric: ix.metric, skipSelf: true },
-            entity,
-            hoverRuns.signal('hover'),
-            { at: revision },
-          ).catch(() => null),
+          // the index's predicate is unknown to a caller that named the index
+          ix
+            ? vectorSearch(
+                name,
+                {
+                  predicate: ix.predicate,
+                  query: { entity },
+                  k: 5,
+                  metric: ix.metric,
+                  skipSelf: true,
+                },
+                entity,
+                hoverRuns.signal('hover'),
+                { at: revision },
+              ).catch(() => null)
+            : null,
         ]);
         const iris = r?.hits.flatMap((h) => (h.term.type === 'uri' ? [h.term.value] : [])) ?? [];
         if (!owns() || shown !== proj) return;
@@ -697,6 +765,12 @@
         mode = mode === 'box' ? 'pan' : 'box';
       },
     },
+    {
+      id: 'embedding.leiden',
+      label: 'Toggle Leiden community colours',
+      active: () => !!proj,
+      run: () => setColourBy(colourBy === 'leiden' ? 'class' : 'leiden'),
+    },
   ]);
 </script>
 
@@ -736,24 +810,40 @@
     <div class="toolbar" role="toolbar" aria-label="Embedding map">
       <label class="field">
         Index
-        <select class="select" bind:value={indexName} aria-label="Index">
-          {#each indexes as i (i.name)}
-            <option value={i.name}>{i.name} ({i.dimension} dims)</option>
-          {/each}
-        </select>
+        {#if byName}
+          <input
+            class="input"
+            aria-label="Index name"
+            placeholder="The name of a vector index"
+            bind:value={typedIndex}
+            onchange={() => (indexName = typedIndex.trim())}
+          />
+        {:else}
+          <select class="select" bind:value={indexName} aria-label="Index">
+            {#each indexes as i (i.name)}
+              <option value={i.name}>{i.name} ({i.dimension} dims)</option>
+            {/each}
+          </select>
+        {/if}
       </label>
       <label class="field">
         Layout
         <select class="select" bind:value={method} aria-label="Layout">
           <option value="pca">PCA</option>
-          <option value="neighbours">Neighbours</option>
+          {#if !byName}<option value="neighbours">Neighbours</option>{/if}
         </select>
       </label>
       <label class="field">
         Colour by
-        <select class="select" bind:value={colourBy} aria-label="Colour by">
+        <select
+          class="select"
+          bind:value={() => colourBy, setColourBy}
+          aria-label="Colour by"
+          title="{keymap['embedding.leiden']} toggles Leiden communities"
+        >
           <option value="class">Class</option>
           <option value="predicate">Predicate</option>
+          <option value="leiden">Leiden communities</option>
         </select>
       </label>
       {#if colourBy === 'predicate'}
@@ -787,6 +877,15 @@
         >List</button
       >
     </div>
+    {#if byName}
+      <p class="note faint" data-testid="partial">
+        Your access covers part of this dataset, so the map holds only the vectors you can read and
+        is computed from those alone.
+      </p>
+    {/if}
+    {#if colourBy === 'leiden'}
+      <CommunityControls state={leiden} onrun={findCommunities} />
+    {/if}
 
     {#if head}
       <p class="facts faint" data-testid="facts">
@@ -852,7 +951,7 @@
             {bounds}
             selected={selectedPoints}
             {mode}
-            label="Embedding map of {chosen?.name ?? 'the index'}"
+            label="Embedding map of {chosen?.name ?? (indexName || 'the index')}"
             {onselect}
             {onhover}
             {onopen}

@@ -9362,7 +9362,7 @@ indexes, and with `colour=` `count` `Uint32` colour indexes. `0xFFFFFFFF` means 
 no value.
 
 The server keeps four projections, 1 GiB in all, keyed by dataset, branch, index and
-method, and drops the least recently used first. A projection takes 24 bytes per entity,
+method, and for a restricted caller by its view, and drops the least recently used first. A projection takes 24 bytes per entity,
 so ten million entities take 240 MB. The query memory pool pays for the computation before
 it allocates, from a bound of its working memory taken from the snapshot it reads. In the
 request the request's own grant is charged, and a task waits in the pool's queue for a
@@ -9378,10 +9378,24 @@ disk, and a restart forgets them. A projection read at an older commit than the 
 `stale: true` until a new one is computed. `GET` answers `404` until a `POST` computed one.
 `/metrics` reports `sparkles_vector_projections` and `sparkles_vector_projection_bytes`.
 
-Both routes need `read`, and they answer `403` to a caller whose grants or protections
-cover part of the dataset, as the vector status routes do, because a point reveals that an
-entity exists and what it is like. The library computes a projection with
-`ds.indexes().vector().projection(name, &ProjectionConfig, &Control)`, and Python with
+Both routes need `read`. A point reveals that an entity exists and what it is like, so a
+caller whose grants or protections cover part of the dataset gets a projection of its own.
+It is computed from the vectors the caller may read through the `query` endpoint, and its
+positions, counts, classes and colours depend on nothing else. Such a caller also differs
+from an unrestricted one in these points.
+
+* Only `method=pca` is available, and it runs in the request whatever the size of the index.
+  `method=neighbours` answers `403`, because the links of the neighbour graph were chosen
+  among all vectors.
+* A `GET` after a commit answers `404` until the next `POST`, instead of `stale: true`,
+  because a commit may have put an entity under a protection.
+* An index without a vector the caller reads answers the same `404` as a missing index. The
+  status route `/$/vector/{ds}` still answers `403`, so the caller has to know the index's
+  name.
+
+The library computes a projection with
+`ds.indexes().vector().projection(name, &ProjectionConfig, &Control)`, or with
+`projection_admitted_for` for the view of a `GraphAccess`, and Python with
 `ds.indexes.vector.projection(name, method="pca", sample=…, seed=…)`, which returns every
 point.
 
@@ -13927,7 +13941,7 @@ because those come from statistics of every graph.
 Routes that report on the whole dataset answer `403` with
 `"… covers every graph of /wiki, and your access is limited to some graphs or triples"`. These are
 `/$/stats/{ds}`, `/$/reason/{ds}` (GET) and its diagnostics, `/$/text/{ds}`,
-`/$/geo/{ds}` and `/$/vector/{ds}…` status, recall and projections, `/$/backups/{ds}…` (GET),
+`/$/geo/{ds}` and `/$/vector/{ds}…` status and recall, `/$/backups/{ds}…` (GET),
 `/$/history/{ds}` (GET), `/$/rdfs/{ds}` (GET), `/$/quota/{ds}` (GET),
 `/$/compaction/{ds}` (GET), `/{ds}/shacl`, `/{ds}/shex` and changes to `/{ds}/prefixes`.
 Other

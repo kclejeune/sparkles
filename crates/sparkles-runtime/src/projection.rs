@@ -13,20 +13,27 @@
 //!   generation stays readable until the projection is replaced or dropped.
 //! * **Staleness.** A projection read at an older commit than the head is answered with
 //!   `stale: true` until a new one is computed.
-//! * **Access.** The routes need `read`, and they are in the `whole_dataset` list of
-//!   `auth/routes.rs`, so a caller whose access covers part of the dataset gets `403`: a
-//!   point reveals that an entity exists and what it is like.
+//! * **Access.** The routes need `read`. A caller whose access covers part of the dataset
+//!   gets a projection computed from the vectors it may query and nothing else, since a
+//!   point reveals that an entity exists and what it is like, and since the axes of a full
+//!   projection depend on every vector. The projection is kept under a key of the caller's
+//!   view, is always a PCA and always runs in the request, because a task is listed to
+//!   other callers. It is answered only while the head is the commit it read, as a
+//!   protection may hide from today's reader what it did not hide then. An index the
+//!   caller reads no vector of is refused as a missing one is.
 
+use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiResult, blocking, dataset, err};
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::{Value as J, json};
+use sparkles::access::GraphAccess;
 use sparkles::id::Id;
-use sparkles::vector::projection::{GRID, MAX_POINTS, NO_CLASS};
+use sparkles::vector::projection::{GRID, MAX_POINTS, NO_CLASS, view_key};
 use sparkles::vector::{Projection, ProjectionConfig, ProjectionMethod};
 use std::sync::Arc;
 use std::time::Instant;
@@ -58,6 +65,9 @@ struct Key {
     name: String,
     index: String,
     method: ProjectionMethod,
+    /// the key of the view the projection was computed for, or `None` when it covers the
+    /// whole dataset
+    view: Option<String>,
 }
 
 /// A kept projection with the pool grant that pays for it. Readers hold the `Arc`, so the
@@ -90,7 +100,7 @@ pub struct Projections(Mutex<Vec<Kept>>);
 /// The kept projections and their bytes, for `/metrics`.
 pub fn kept(st: &crate::state::AppState) -> (usize, u64) {
     let k = st.projections.0.lock();
-    (k.len(), k.iter().map(|e| e.projection.bytes()).sum())
+    (k.len(), k.iter().map(|e| e.projection.held_bytes()).sum())
 }
 
 /// `sparkles_vector_projections` and `sparkles_vector_projection_bytes`.
@@ -107,7 +117,31 @@ pub fn metrics(st: &crate::state::AppState, out: &mut String) {
     );
 }
 
-fn key_of(ds: &crate::state::Dataset, index: &str, method: ProjectionMethod) -> Key {
+/// The view a caller's projections are computed from, or `None` for the whole dataset.
+/// A caller limited to some graphs or triples needs `read` through the query endpoint,
+/// whose view decides what it gets.
+fn view_of(ds: &crate::state::Dataset, p: &Principal) -> ApiResult<Option<Arc<GraphAccess>>> {
+    if p.view(&ds.name, Endpoint::Info).is_none() {
+        return Ok(None);
+    }
+    if !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "a projection of part of /{} needs read access to its query endpoint",
+                ds.name
+            ),
+        ));
+    }
+    Ok(p.view(&ds.name, Endpoint::Query))
+}
+
+fn key_of(
+    ds: &crate::state::Dataset,
+    index: &str,
+    method: ProjectionMethod,
+    view: Option<&str>,
+) -> Key {
     Key {
         // a branch store's own id is its branch's
         dataset: ds.store.owner_dataset_id(),
@@ -115,6 +149,7 @@ fn key_of(ds: &crate::state::Dataset, index: &str, method: ProjectionMethod) -> 
         name: ds.name.clone(),
         index: index.to_string(),
         method,
+        view: view.map(str::to_string),
     }
 }
 
@@ -172,12 +207,21 @@ fn keep(
     p: Projection,
     grant: Option<sparkles::sparql::pool::PoolGrant>,
 ) -> ApiResult<Arc<Held>> {
-    let bytes = p.bytes();
+    let bytes = p.held_bytes();
+    // a refusal names no size to a restricted caller, whose view's hidden quads count
+    // among the bytes
+    let hide = |e: crate::http::ApiError| match &key.view {
+        None => e,
+        Some(_) => err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "the server has no room to keep this projection now",
+        ),
+    };
     // the configuration of the build the projection read, not the status before it
     let fingerprint = print_of(&p.predicate, p.dimension, p.metric);
     let limit = keep_bytes();
     if bytes > limit {
-        return Err(too_big(bytes, limit));
+        return Err(hide(too_big(bytes, limit)));
     }
     let grant = match grant {
         Some(g) if g.used() >= bytes => {
@@ -187,14 +231,14 @@ fn keep(
         // the estimate fell short: charge the rest, or refuse
         Some(g) => {
             g.charge(bytes - g.used()).map_err(|_| {
-                err(
+                hide(err(
                     StatusCode::INSUFFICIENT_STORAGE,
                     format!("the query memory pool cannot hold the projection's {bytes} bytes now"),
-                )
+                ))
             })?;
             Some(g)
         }
-        None => reserve(st, bytes, "the projection")?,
+        None => reserve(st, bytes, "the projection").map_err(hide)?,
     };
     let held = Arc::new(Held {
         projection: p,
@@ -205,7 +249,7 @@ fn keep(
     sweep(st, &mut kept);
     kept.retain(|e| e.key != key);
     while kept.len() >= KEEP
-        || kept.iter().map(|e| e.projection.bytes()).sum::<u64>() + bytes > limit
+        || kept.iter().map(|e| e.projection.held_bytes()).sum::<u64>() + bytes > limit
     {
         let Some(oldest) = kept
             .iter()
@@ -235,12 +279,15 @@ fn too_big(bytes: u64, limit: u64) -> crate::http::ApiError {
 }
 
 /// The kept projection of `key`'s index: of `method`, or the most recent of any method.
-/// A projection of an index since replaced or dropped is forgotten.
+/// A projection of an index since replaced or dropped is forgotten. `view` is the key of
+/// a restricted caller's view at the head and the head's commit: only a projection of
+/// that view at that commit answers it, and older ones of the view are forgotten.
 fn find(
     st: &crate::state::AppState,
     ds: &crate::state::Dataset,
     index: &str,
     method: Option<ProjectionMethod>,
+    view: Option<(&str, u64)>,
 ) -> Option<Arc<Held>> {
     let current = fingerprint(ds, index);
     let mut kept = st.projections.0.lock();
@@ -251,9 +298,13 @@ fn find(
             && k.index == index
     };
     kept.retain(|e| !mine(&e.key) || current.as_deref() == Some(&e.projection.fingerprint));
+    let viewed = |k: &Key| k.view.as_deref() == view.map(|(key, _)| key);
+    if let Some((_, commit)) = view {
+        kept.retain(|e| !mine(&e.key) || !viewed(&e.key) || e.projection.commit() == commit);
+    }
     let e = kept
         .iter_mut()
-        .filter(|e| mine(&e.key) && method.is_none_or(|m| e.key.method == m))
+        .filter(|e| mine(&e.key) && viewed(&e.key) && method.is_none_or(|m| e.key.method == m))
         .max_by_key(|e| e.used)?;
     e.used = Instant::now();
     Some(e.projection.clone())
@@ -300,10 +351,12 @@ fn index_status(
 pub async fn compute(
     State(st): St,
     Path((ds_name, name)): Path<(String, String)>,
+    Extension(caller): Extension<Principal>,
     uri: Uri,
     body: axum::body::Bytes,
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
+    let view = view_of(&ds, &caller)?;
     let p = params(&uri);
     let method = method_param(&p)?.unwrap_or(ProjectionMethod::Pca);
     let mut cfg = ProjectionConfig {
@@ -347,6 +400,16 @@ pub async fn compute(
             }
         }
     }
+    if let Some(view) = view {
+        if method == ProjectionMethod::Neighbours {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "the neighbour layout reads links between all vectors of the index, and your access is limited to some graphs or triples: use method=pca",
+            ));
+        }
+        // the index's status counts vectors the view hides, so it decides nothing here
+        return in_request(st, ds, name, cfg, Some(view), &uri).await;
+    }
     // the request or task choice and the size check read the index's status; the memory
     // the computation holds is admitted inside it, from the snapshot it reads
     let status = index_status(&ds, &name)?;
@@ -356,37 +419,10 @@ pub async fn compute(
     if estimate > limit {
         return Err(too_big(estimate, limit));
     }
-    let key = key_of(&ds, &name, method);
     if method == ProjectionMethod::Pca && rows <= IN_REQUEST {
-        let params = crate::http::Params::from_query(&uri);
-        let timeout = crate::http::timeout_param(&st, &params);
-        let (cancel, _guard) = crate::http::cancel_on_drop();
-        let st2 = st.clone();
-        let ds2 = ds.clone();
-        // in the request, its admission grant pays for the computation, and the charge
-        // lives in the worker, which may outlast a client that went away
-        let request = crate::server_memory::current_grant();
-        let (p, grant) = blocking(move || {
-            let ctl = sparkles::task::Control {
-                cancel: sparkles::task::Cancel::from_flag(cancel),
-                deadline: Some(Instant::now() + timeout),
-                ..Default::default()
-            };
-            let flag = ctl.cancel.clone();
-            let paid = Paid::new(&st2, request, move || flag.is_cancelled());
-            let p = ds2.dataset.indexes().vector().projection_admitted(
-                &name,
-                &cfg,
-                &|b| paid.admit(b),
-                &ctl,
-            )?;
-            Ok((p, paid.into_grant()))
-        })
-        .await
-        .map_err(|e| crate::http::with_timeout(e, Some(timeout)))?;
-        let held = keep(&st, key, p, grant)?;
-        return Ok(Json(summary(&held, &ds)).into_response());
+        return in_request(st, ds, name, cfg, None, &uri).await;
     }
+    let key = key_of(&ds, &name, method, None);
     crate::http::task_start_check(&st, Some(TASK), &ds_name)?;
     let st2 = st.clone();
     let ds2 = ds.clone();
@@ -424,6 +460,51 @@ pub async fn compute(
         Json(task),
     )
         .into_response())
+}
+
+/// Compute a projection within the request, of what `view` reads or of the whole dataset,
+/// and keep it.
+async fn in_request(
+    st: Arc<crate::state::AppState>,
+    ds: Arc<crate::state::Dataset>,
+    name: String,
+    cfg: ProjectionConfig,
+    view: Option<Arc<GraphAccess>>,
+    uri: &Uri,
+) -> ApiResult {
+    let params = crate::http::Params::from_query(uri);
+    let timeout = crate::http::timeout_param(&st, &params);
+    let (cancel, _guard) = crate::http::cancel_on_drop();
+    let st2 = st.clone();
+    let ds2 = ds.clone();
+    let index = name.clone();
+    // in the request, its admission grant pays for the computation, and the charge
+    // lives in the worker, which may outlast a client that went away
+    let request = crate::server_memory::current_grant();
+    let method = cfg.method;
+    let (p, grant) = blocking(move || {
+        let ctl = sparkles::task::Control {
+            cancel: sparkles::task::Cancel::from_flag(cancel),
+            deadline: Some(Instant::now() + timeout),
+            ..Default::default()
+        };
+        let flag = ctl.cancel.clone();
+        let paid = Paid::new(&st2, request, move || flag.is_cancelled());
+        let p = ds2.dataset.indexes().vector().projection_admitted_for(
+            &name,
+            &cfg,
+            view.as_ref(),
+            &|b| paid.admit(b),
+            &ctl,
+        )?;
+        Ok((p, paid.into_grant()))
+    })
+    .await
+    .map_err(|e| crate::http::with_timeout(e, Some(timeout)))?;
+    // the view's key comes from the snapshot the projection read, not from one before it
+    let key = key_of(&ds, &index, method, p.view());
+    let held = keep(&st, key, p, grant)?;
+    Ok(Json(summary(&held, &ds)).into_response())
 }
 
 /// How a computation pays for its working memory: a charge on the request's admission
@@ -570,7 +651,7 @@ fn parse_bbox(s: &str) -> ApiResult<[f32; 4]> {
 }
 
 /// The colour value of each point in `points`: the first object of `colour` for its
-/// subject, as an index into the returned dictionary.
+/// subject in a graph the projection reads, as an index into the returned dictionary.
 fn colours(p: &Projection, points: &[usize], colour: u64) -> (Vec<u32>, Vec<(oxrdf::Term, u64)>) {
     use sparkles::store::Chunk;
     let mut dict: Vec<(oxrdf::Term, u64)> = Vec::new();
@@ -583,9 +664,11 @@ fn colours(p: &Projection, points: &[usize], colour: u64) -> (Vec<u32>, Vec<(oxr
             .snapshot
             .scan(sparkles::index::Perm::Spo, &[s, colour], |c| {
                 first = match c {
-                    Chunk::Block(b, lo, hi) if lo < hi => Some(b.key(lo)[2]),
-                    Chunk::Row(key) => Some(key[2]),
-                    _ => None,
+                    Chunk::Block(b, lo, hi) => (lo..hi)
+                        .map(|i| b.key(i))
+                        .find(|key| p.readable.reads(key[3]))
+                        .map(|key| key[2]),
+                    Chunk::Row(key) => p.readable.reads(key[3]).then_some(key[2]),
                 };
                 Ok(first.is_none())
             });
@@ -613,13 +696,18 @@ fn colours(p: &Projection, points: &[usize], colour: u64) -> (Vec<u32>, Vec<(oxr
 pub async fn answer(
     State(st): St,
     Path((ds_name, name)): Path<(String, String)>,
+    Extension(caller): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &ds_name)?;
     let p = params(&uri);
     let method = method_param(&p)?;
-    index_status(&ds, &name)?;
+    let view = view_of(&ds, &caller)?;
+    // a restricted caller hears the same whether the index is missing or unprojected
+    if view.is_none() {
+        index_status(&ds, &name)?;
+    }
     let bbox = param(&p, "bbox").map(parse_bbox).transpose()?;
     let limit = match param(&p, "limit") {
         None => MAX_POINTS,
@@ -634,17 +722,23 @@ pub async fn answer(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains(POINTS_TYPE));
-    let Some(proj) = find(&st, &ds, &name, method) else {
-        return Err(err(
-            StatusCode::NOT_FOUND,
-            format!(
-                "vector index {name} has no {}projection yet: POST to /$/vector/{ds_name}/{name}/projection computes one",
-                method.map(|m| format!("{} ", m.name())).unwrap_or_default()
-            ),
-        ));
-    };
     let ds2 = ds.clone();
     blocking(move || {
+        // deciding a view's guards reads the store, so it belongs to the worker
+        let viewed = view.map(|v| {
+            let head = ds2.store.snapshot();
+            (view_key(&v, &head), head.commit)
+        });
+        let wanted = viewed.as_ref().map(|(key, commit)| (key.as_str(), *commit));
+        let Some(proj) = find(&st, &ds2, &name, method, wanted) else {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "vector index {name} has no {}projection yet: POST to /$/vector/{ds_name}/{name}/projection computes one",
+                    method.map(|m| format!("{} ", m.name())).unwrap_or_default()
+                ),
+            ));
+        };
         let colour_id = match &colour {
             None => None,
             Some(c) => {

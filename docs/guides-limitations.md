@@ -99,9 +99,11 @@ This page consolidates the current technical and operational boundaries across a
 - The Pattern pane keeps subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, unions inside unions and multi-variable `VALUES` as locked text without server formatting fallback, and **Plan on pattern** shows completed or explained plans only.
 - Graph layout runs client-side without server caching or binary transfer, the overview does not group by named graph, and WebGL omits interactive badges, parallel predicates, and self-loops.
 - Explore maps and facets apply the selected branch and bucket short date ranges by month.
-- The embedding map lacks saved Leiden colouring, `Shift+M`, and restricted-caller support.
+- The embedding map gives a caller limited to some graphs or triples the PCA layout only, for an index it names itself, and the server keeps projections in memory and not on disk.
 - The validation overlay covers up to 1,500 drawn nodes and requires unrestricted access.
 - The [data quality history](API.md#data-quality-history) requires unrestricted access, starts anew in clones, is not recorded on replication followers, and follows up to 50,000 results one by one.
+- The schema diagram compares counts and datatypes with the direct instances of a class, and leaves other constraints uncompared. Its validation results need a SHACL guard, and results on blank nodes are counted without a class. The ShEx schema diagram reads ShExC and not ShExJ.
+- Queries, Ask and Explore's facets share one reasoning mode and profile, while tracing a citation's sources follows materialized inferences only.
 - The validation overlay revalidates up to 1,500 drawn nodes, requires unrestricted access, and omits quality timelines.
 - The schema diagram compares counts and datatypes with the direct instances of a class, and leaves other constraints uncompared. Its validation results need a SHACL guard, and results on blank nodes are counted without a class. The ShEx schema diagram reads ShExC and not ShExJ.
 - Query helpers honor the selected reasoning mode and profile, while Ask checks and facets continue to read materialized inferences.

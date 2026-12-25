@@ -3,7 +3,7 @@
 //! point, regions and limits sample by priority, the binary format matches the JSON,
 //! `colour=` names values, a commit makes a projection stale, the neighbour layout runs
 //! as a task and repeats with its seed, the server keeps at most four projections, and
-//! the request checks. The `403` of a restricted caller is tested in
+//! the request checks. The projections of a restricted caller are tested in
 //! `router_tests::auth::overview`.
 
 use crate::router;

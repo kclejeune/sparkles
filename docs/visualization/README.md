@@ -51,7 +51,7 @@ IRI.
 | Query and Pattern pane | Partial | Subqueries, `BIND`, `SERVICE`, `FILTER EXISTS`, nested unions and multi-variable `VALUES` stay locked text. |
 | Explore and WebGL | Partial | No server layout cache; WebGL omits clickable badges, parallel predicates and self-loops; overlays stop at 1,500 nodes. |
 | Ontology, SKOS and SHACL | Core complete | Schema diagrams stay read-only; `skosxl:labelRelation` and multi-graph notes stay read-only; no co-edit broadcast. |
-| Embedding map | Partial | No saved Leiden colouring, `Shift+M` or restricted-caller support. |
+| Embedding map | Partial | Restricted callers name the index and get the PCA layout only. Projections are not written to disk. |
 | History scrub and Ask | Partial | Scrub reads under current rules only; stored Ask threads drop rows. |
 
 The dataset page includes the [Quality card](../USAGE.md#the-quality-card) of validation results over commits. Actions depend on branch permissions and grants. See

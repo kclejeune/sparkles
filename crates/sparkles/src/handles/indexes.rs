@@ -414,11 +414,25 @@ impl VectorIndexes {
         admit: crate::vector::projection::Admit<'_>,
         ctl: &crate::task::Control,
     ) -> Result<crate::vector::Projection> {
+        self.projection_admitted_for(name, cfg, None, admit, ctl)
+    }
+
+    /// [`projection_admitted`](Self::projection_admitted) of the vectors that `access`
+    /// reads. The projection depends on nothing the view hides. A view gets the PCA only,
+    /// and an index without a vector it reads is refused as a missing one is.
+    pub fn projection_admitted_for(
+        &self,
+        name: &str,
+        cfg: &crate::vector::ProjectionConfig,
+        access: Option<&Arc<crate::access::GraphAccess>>,
+        admit: crate::vector::projection::Admit<'_>,
+        ctl: &crate::task::Control,
+    ) -> Result<crate::vector::Projection> {
         let check = || ctl.check();
         let progress = |p: f64| ctl.progress.report(p as f32, "projecting the vectors");
         self.ds
             .store()
-            .vector_projection(name, cfg, admit, &check, &progress)
+            .vector_projection_for(name, cfg, access, admit, &check, &progress)
     }
 
     /// Compute index `name`'s embeddings again with its embedding service.

@@ -147,6 +147,12 @@ describe('projection runs (§3.2)', () => {
     expect(r.summary).toEqual({ iterations: 3, converged: true });
   });
 
+  it('sends an empty definition for every relation', async () => {
+    const post = vi.fn(async (_path: string, _body: unknown) => answer([], true));
+    await runProjection({ ds: 'ds', post }, ALGOS.leiden, { all: true }, [`${EX}a`], {});
+    expect(post.mock.calls[0][1]).toMatchObject({ algorithm: 'leiden', projection: {} });
+  });
+
   it('reads above 20,000 nodes in chunks and keeps the top of all of them', async () => {
     const iris = Array.from({ length: 45_000 }, (_, i) => `${EX}n${i}`);
     const sizes: number[] = [];

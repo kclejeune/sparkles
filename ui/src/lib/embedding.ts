@@ -252,6 +252,53 @@ export function categories(
   return { list, index };
 }
 
+/** The community of each entity of a run, and each community's size in its projection. */
+export type CommunityRows = {
+  of: ReadonlyMap<string, number | string>;
+  sizes: ReadonlyMap<string, number>;
+};
+
+/**
+ * The colours of a community run: a palette index per point, and the legend of the
+ * communities with the most drawn points. An entity that the run's projection does not hold
+ * takes the colour of "other" and is counted apart.
+ */
+export function communityColours(
+  points: Points,
+  rows: CommunityRows,
+  other: number,
+): { list: Category[]; colourIndex: Uint32Array; outside: number } {
+  const at = new Map<string, number>();
+  const counts: { key: string; label: string; count: number }[] = [];
+  const member = new Int32Array(points.entities.length).fill(-1);
+  let outside = 0;
+  points.entities.forEach((e, i) => {
+    const c = rows.of.get(e);
+    if (c == null) {
+      outside++;
+      return;
+    }
+    const key = String(c);
+    let k = at.get(key);
+    if (k == null) {
+      k = counts.length;
+      at.set(key, k);
+      const size = rows.sizes.get(key);
+      counts.push({
+        key,
+        label: `community ${key}${size == null ? '' : ` of ${size.toLocaleString('en-US')} nodes`}`,
+        count: 0,
+      });
+    }
+    counts[k].count++;
+    member[i] = k;
+  });
+  const cat = categories(counts, other);
+  const colourIndex = new Uint32Array(member.length);
+  member.forEach((k, i) => (colourIndex[i] = k < 0 ? other : cat.index[k]));
+  return { list: cat.list, colourIndex, outside };
+}
+
 /** Numeric colour values in up to five ranges of equal count, or null if any is not a number. */
 export function numericBuckets(values: readonly { value: Term; count: number }[]): {
   breaks: number[];

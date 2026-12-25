@@ -386,7 +386,9 @@ it says "The embedding map shows the head".
 
 1. Whether a projection should be served to callers with partial access, filtered to the
    entities they can read. The filtering is cheap, but the positions of visible points were
-   computed with hidden vectors, which reveals a little about them.
+   computed with hidden vectors, which reveals a little about them. *Resolved.* Such a caller
+   gets a projection computed from the vectors it reads and no others, as the
+   [Outcome](#outcome) describes.
 2. Whether projections should be written to disk beside the index, which would need a
    versioned file and a refusal of unknown versions, so a restart does not recompute them.
 3. Whether facets should also offer counts of IRI-valued properties by the class of the value,
@@ -725,8 +727,26 @@ one older generation alive until the projection is replaced or dropped. `stale` 
 the dataset has any commit after the projection's, which is more cautious than the index's
 own commit and costs a recompute after writes that leave the vectors alone. `/metrics`
 reports `sparkles_vector_projections` and `sparkles_vector_projection_bytes`. Both routes
-need `read` and are on the `whole_dataset` list, so a caller whose access covers part of the
-dataset gets `403`. The rate limiter counts them as queries.
+need `read`. The rate limiter counts them as queries.
+
+**Restricted callers.** This replaces the `403` of §3.3, §5 and A8. A caller whose grants or
+protections cover part of the dataset gets a projection computed from the vectors its view
+through the query endpoint reads, which answers open question 1 without its leak. The store
+binds the view to the head, takes the snapshot without the triples the view hides and skips
+the rows of graphs it does not read, before the PCA's sample is drawn, so the axes, the
+positions, the counts, the classes and the `colour=` values depend on nothing hidden.
+Filtering the points of a full projection was rejected, because their positions depend on
+every vector. The neighbour layout answers `403`, since the HNSW links were chosen among all
+vectors. The computation always runs in the request, because a task is listed to other
+callers of the dataset. A kept projection is keyed by the view's graphs, its protections and
+the exemptions of its guards at the snapshot it read, so two callers share one only when they
+read the same quads. It is answered only while the head is at its commit, and a later `GET`
+gives `404` instead of `stale: true`, because a commit may put an entity under a protection.
+An index that is missing, still being built or without a readable vector gives one and the
+same `404`, and refusals for lack of memory name no size that counts hidden quads. The cost is
+one computation per distinct view instead of one per index, and the views share the four kept
+projections with everyone else. `GET /$/vector/{ds}` still answers `403`, because its counts
+cover every vector, so the caller has to know the index's name.
 
 **The map.** `/ui/similar/map?ds=…&index=…&method=…&colour=…` is
 `ui/src/routes/similar/map/+page.svelte`, and `ui/src/lib/components/EmbeddingMap.svelte`
@@ -757,10 +777,19 @@ When the query page reads a past state, the map says that it shows the head.
 
 **Decisions where the spec left room.** The spec's `{entity, x, y, class?}` points carry a
 `colour?` index as well, and the class list rides in the header rather than per point.
-Colouring by a written-back community predicate works through `colour=`, but a kept Leiden
-run of the lens menu is not a predicate and is not offered, item 140. **Use in query** opens a
+Colouring by a written-back community predicate works through `colour=`. **Leiden
+communities** under **Colour by** starts a view-only Leiden run of U10 at the projection's
+commit, over every relation, typed predicates or a stored projection, and reads the
+communities of the drawn entities from the kept result, again for each region. The run is the
+map's own rather than one chosen in Explore's lens menu, and since the server keys a kept run
+by its request, equal settings share one. The address keeps the settings.
+`ui/src/lib/embedding-communities.svelte.ts` holds the state and
+`ui/src/lib/components/CommunityControls.svelte` the controls. On the embedding map `Shift+M`
+toggles this colouring, and in Explore it keeps toggling the geographic map. §2.5 asked for it
+to open the embedding map when the canvas shows one, which no canvas does. When the vector
+status answers `403`, the page asks for the index's name, offers the PCA alone and says that
+the map holds only what the caller reads. **Use in query** opens a
 new query with `?entity` rather than editing a query, because the map has no query of its own.
-`Shift+M` does not open the embedding map, item 140.
 
 **Tests.** `crates/sparkles-core/src/vector/projection.rs` checks the PCA axes against the
 exact eigenvectors of a fixed sample and the Jacobi step. The router tests in
@@ -774,10 +803,14 @@ refusals and grants, including the PCA workspace of one vector of 16,384 dimensi
 counting allocator on 16 threads against the bound it is admitted with, and a unit test
 checks that the layout's edges include the live nodes the snapshot holds.
 `router_tests::auth::tasks` checks that a reader may cancel a projection task.
-`router_tests::auth::overview` checks the `403` of the `whole_dataset` rule. The Python
+`router_tests::auth::overview` compares a restricted caller's projection with that of a
+dataset that holds only what the caller reads, with the hidden vectors in the index file and in
+the delta, and checks the refusals and that a commit drops the projection. The Python
 binding is checked in `test_admin.py`. The Vitest suite `embedding.test.ts` covers the binary
 format and its version refusal, the lasso and the box, the order by distance, the legend, the
-numeric ranges, the density grid and the `VALUES` text. The Playwright suite
+numeric ranges, the density grid, the community colours and the `VALUES` text, and
+`embedding-communities.svelte.test.ts` the Leiden run's settings, its address, superseded,
+cancelled and failed runs, and the controls. The Playwright suite
 `ui/tests/mock/embedding.spec.ts` runs A7 with `Shift` and `Alt`, **Open as graph**, a task
 with progress and **Cancel**, the legend and the list, staleness and **Recompute**, the states
 without an index and without access, the entry links, and the page at 390 px, against
@@ -800,8 +833,8 @@ of one pixel per cell and scaled onto the map in one call per frame, and the fad
 each point is computed when the point is added rather than in every redraw.
 
 **Limits.** A9's frame rate was measured only in software rendering, and its GPU run is item
-141. Projections are not written to disk and are not
-served to callers with partial access, which are open questions 1 and 2 and item 142. The
+141. Projections are not written to disk, which is open question 2, and a restricted caller
+has to know an index's name, both item 142. The
 library call is bound in Python as `Dataset.indexes.vector.projection`, and `bindings.toml`
 marks the Node.js and JVM bindings as planned.
 

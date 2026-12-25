@@ -21,6 +21,7 @@ export const keymap = {
   'validation.open': 'V',
   'embedding.lasso': 'L',
   'embedding.box': 'B',
+  'embedding.leiden': 'Shift+M',
   'lens.menu': 'Shift+L',
   'lens.size': 'Shift+1',
   'lens.colour': 'Shift+2',

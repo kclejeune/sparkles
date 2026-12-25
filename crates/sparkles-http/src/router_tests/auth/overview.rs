@@ -358,16 +358,160 @@ async fn facets_count_only_what_the_caller_reads() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
-/// The projection routes (U11 A8) answer `403` to a caller whose access covers part of
-/// the dataset, before they look for the index, as the vector status route does, since a
-/// point reveals that an entity exists. Every user of this fixture reads through a view,
-/// because the dataset has protections. Without authentication the routes reach the
-/// index lookup (`projection_tests`).
-#[tokio::test]
-async fn projections_need_access_to_the_whole_dataset() {
-    let (_dir, app) = server();
+/// People with vectors in both graphs, a protected entity beside them and a second city
+/// for p1 in the graph that `oga` does not read.
+const HIDDEN: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/gb> {
+  ex:p1 ex:city "Kyoto" .
+  ex:p4 a ex:Person ; ex:city "Kyoto" ; ex:emb "[90, -70, 40]"^^<urn:x-sparkles:vector> .
+  ex:p5 a ex:Robot ; ex:city "Kyoto" ; ex:emb "[-60, 80, 10]"^^<urn:x-sparkles:vector> .
+}
+"#;
+const SECRET: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/ga> { ex:s1 a ex:Secret ; ex:emb "[5, 50, -90]"^^<urn:x-sparkles:vector> . }
+"#;
+const READABLE: &str = r#"@prefix ex: <http://ex/> .
+<http://ex/ga> {
+  ex:p1 a ex:Person ; ex:city "Oslo" ; ex:emb "[1, 0, 0]"^^<urn:x-sparkles:vector> .
+  ex:p2 a ex:Person ; ex:city "Oslo" ; ex:emb "[0, 2, 0]"^^<urn:x-sparkles:vector> .
+  ex:p3 a ex:Person ; ex:city "Oslo" ; ex:emb "[0, 1, 4]"^^<urn:x-sparkles:vector> .
+}
+"#;
+
+/// A server whose dataset `ov` holds `parts`, with the vector index `v` over them. The
+/// parts after `packed` are loaded once the index is built, so their vectors are in the
+/// delta.
+fn vectors(parts: &[&str], packed: usize) -> (tempfile::TempDir, Arc<AppState>, Router) {
+    let opts = StoreOptions {
+        union_default_graph: true,
+        ..Default::default()
+    };
+    let trig = oxrdfio::RdfFormat::TriG;
+    let (dir, st, app) = build_custom_auth(users(), opts, "ov", parts[0], trig);
+    let ds = st.get("ov").unwrap();
+    let store = &ds.store;
+    for part in &parts[1..packed] {
+        auth_test_support::load_rdf(store, part, trig);
+    }
+    store.compact().unwrap();
+    let mut cfg = sparkles::vector::VectorIndexConfig::new("http://ex/emb", 3);
+    cfg.metric = sparkles::vector::Metric::Euclidean;
+    store.create_vector_index("v", cfg).unwrap();
+    assert_eq!(store.wait_vector_index("v").unwrap().state, "ready");
+    for part in &parts[packed..] {
+        auth_test_support::load_rdf(store, part, trig);
+    }
+    (dir, st, app)
+}
+
+async fn projection(app: &Router, user: &str, method: &str, query: &str) -> R {
+    let uri = format!("/$/vector/ov/v/projection{query}");
+    call(app, method, &uri, &[("authorization", &b(user))], "").await
+}
+
+/// The entities of an answer with their positions, by name.
+fn placed(a: &J) -> Vec<(String, f64, f64)> {
+    let mut v: Vec<_> = a["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["entity"].as_str().unwrap().to_string(),
+                p["x"].as_f64().unwrap(),
+                p["y"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// A restricted caller's projection (U11 A8) equals the one of a dataset that holds only
+/// what the caller reads: the same entities, positions, counts, classes and colours,
+/// whether the hidden vectors are in the index file or in the delta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projection_depends_only_on_what_the_caller_reads() {
+    let (_only_dir, _only_st, only) = vectors(&[READABLE], 1);
+    let sum = projection(&only, "oga", "POST", "").await;
+    assert_eq!(sum.status, StatusCode::OK, "{}", sum.text());
+    let colour = "?colour=http://ex/city";
+    let want = projection(&only, "oga", "GET", colour).await.json();
+    assert_eq!(placed(&want).len(), 3, "{want}");
+
+    // the readable quads first, so that the hidden ones are either packed or inserted
+    for packed in [3, 1] {
+        let (_dir, _st, app) = vectors(&[READABLE, HIDDEN, SECRET], packed);
+        let r = projection(&app, "oga", "POST", "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["vectors"], 4, "oga lifts the protection of s1");
+
+        // oprot reads both graphs and not the protected entity
+        let r = projection(&app, "oprot", "POST", "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["vectors"], 5, "{}", r.text());
+        let got = projection(&app, "oprot", "GET", "").await;
+        assert!(!got.text().contains("s1"), "{}", got.text());
+        assert!(!got.text().contains("Secret"), "{}", got.text());
+
+        // each caller reads its own projection
+        let got = projection(&app, "oga", "GET", colour).await.json();
+        assert_eq!(placed(&got).len(), 4, "{got}");
+    }
+
+    for packed in [2, 1] {
+        let (_dir, _st, app) = vectors(&[READABLE, HIDDEN], packed);
+        let r = projection(&app, "oga", "POST", "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["bytes"], sum.json()["bytes"]);
+        let r = projection(&app, "oga", "GET", colour).await;
+        assert!(
+            !r.text().contains("Kyoto") && !r.text().contains("Robot"),
+            "{}",
+            r.text()
+        );
+        let got = r.json();
+        for key in ["vectors", "entities", "dimension", "classes", "colour"] {
+            assert_eq!(got[key], want[key], "{key}: {got}");
+        }
+        for (g, w) in placed(&got).iter().zip(placed(&want).iter()) {
+            assert_eq!(g.0, w.0);
+            assert!(
+                (g.1 - w.1).abs() < 1e-4 && (g.2 - w.2).abs() < 1e-4,
+                "{g:?} is not at {w:?}"
+            );
+        }
+    }
+}
+
+/// What a restricted caller is refused: the neighbour layout, whose links span hidden
+/// vectors, the status route, and an index it reads no vector of, which is refused as a
+/// missing one is. A grant without the query endpoint gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restricted_projections_refuse_without_telling_what_is_hidden() {
+    let (_dir, _st, app) = vectors(&[HIDDEN], 1);
+    let hidden = projection(&app, "oga", "POST", "").await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.text());
+    let missing = call(
+        &app,
+        "POST",
+        "/$/vector/ov/nope/projection",
+        &[("authorization", &b("oga"))],
+        "",
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        hidden.err()["error"].as_str().unwrap(),
+        missing.err()["error"]
+            .as_str()
+            .unwrap()
+            .replace("nope", "v")
+    );
     for user in ["oga", "olift", "ofull"] {
-        let status = call(
+        let r = projection(&app, user, "POST", "?method=neighbours").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{user}: {}", r.text());
+        let r = call(
             &app,
             "GET",
             "/$/vector/ov",
@@ -375,23 +519,32 @@ async fn projections_need_access_to_the_whole_dataset() {
             "",
         )
         .await;
-        assert_eq!(status.status, StatusCode::FORBIDDEN, "{}", status.text());
-        for method in ["POST", "GET"] {
-            let r = call(
-                &app,
-                method,
-                "/$/vector/ov/v/projection",
-                &[("authorization", &b(user))],
-                "",
-            )
-            .await;
-            assert_eq!(
-                r.status,
-                StatusCode::FORBIDDEN,
-                "{method} as {user}: {}",
-                r.text()
-            );
-            assert!(r.text().contains("covers every graph"), "{}", r.text());
-        }
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{user}: {}", r.text());
     }
+    for method in ["POST", "GET"] {
+        let r = projection(&app, "oinfo", method, "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+}
+
+/// A restricted caller's projection is answered only at the commit it read, since a later
+/// commit may put an entity under a protection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_drops_a_restricted_projection() {
+    let (_dir, st, app) = vectors(&[READABLE], 1);
+    let r = projection(&app, "oprot", "POST", "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = projection(&app, "oprot", "GET", "").await;
+    assert!(r.text().contains("http://ex/p3"), "{}", r.text());
+    auth_test_support::load_rdf(
+        &st.get("ov").unwrap().store,
+        "<http://ex/ga> { <http://ex/p3> a <http://ex/Secret> . }",
+        oxrdfio::RdfFormat::TriG,
+    );
+    let r = projection(&app, "oprot", "GET", "").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    let r = projection(&app, "oprot", "POST", "").await;
+    assert_eq!(r.json()["entities"], 2, "{}", r.text());
+    let r = projection(&app, "oprot", "GET", "").await;
+    assert!(!r.text().contains("http://ex/p3"), "{}", r.text());
 }

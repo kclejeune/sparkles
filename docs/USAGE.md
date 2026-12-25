@@ -4539,6 +4539,17 @@ graph algorithm wrote back. Numbers with more than eight distinct values are col
 to five ranges of equal count. The legend names the eight largest categories with their
 counts and puts the rest under "other".
 
+**Leiden communities** under **Colour by**, or `Shift+M`, runs the
+[Leiden algorithm](API.md#graph-algorithms) over the dataset and colours each point by its
+community. **Relations** chooses what joins the entities, which is every relation between
+resources, a list of predicates or a stored projection. **Resolution** gives more and
+smaller communities as it grows, **Seed** repeats a run, and **Run** applies both. The run
+reads the commit whose vectors the map draws and writes nothing. The server keeps its
+result, so zooming into a region reads it again without another run. The legend counts the
+drawn points of each community beside the community's size in the whole graph, and entities
+that the relations do not reach are listed as "in no community". The address keeps these
+settings, so a link opens the map with the same colours.
+
 A plain drag pans and the wheel zooms, and **Fit**, **+** and **−** do the same from
 buttons. **Lasso** (`L`) and **Box** (`B`) make a drag draw a shape instead, and the points
 inside it become the shared selection. `Shift` adds to the selection and `Alt` takes the
@@ -4554,9 +4565,15 @@ sample of 50,000 on top. Zooming into a region fetches that region's entities, a
 50,000, and a lasso in a sampled view selects every entity inside it, not only the drawn
 ones. When the data changes after the projection was built, the line above the map shows
 **Stale** and **Recompute** builds a new one. The map always shows the head of the dataset,
-because vector indexes answer only at the head. A caller whose access covers only part of
-the dataset gets no map, since the projection places entities whose triples that caller
-cannot read. At a phone's width the pointer modes give way to a **Lasso** toggle, so that a
+because vector indexes answer only at the head.
+
+A caller whose access covers only part of the dataset gets a map of the vectors that it can
+read, computed from those alone, so the map tells nothing about the others. The list of
+indexes counts every vector and stays closed to such a caller, who types the index's name
+in **Index** instead. **Neighbours** is not offered, because the neighbour graph links
+readable vectors through hidden ones, and the tooltips leave out the nearest neighbours.
+
+At a phone's width the pointer modes give way to a **Lasso** toggle, so that a
 plain drag still pans.
 
 ## The Pattern pane

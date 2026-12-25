@@ -2,8 +2,8 @@
 // examples A6 and A8). A6 builds an index of 10,000 vectors in three separated clusters,
 // one class each, and checks that the PCA projection keeps each class in its own region and
 // that the map colours them by class. A8 gives a caller a grant on one graph of a dataset
-// with an index, and checks that the projection routes answer 403 and that the UI offers no
-// map while the facets still work.
+// with an index, and checks that the projection routes and the map answer it with what it
+// reads, that the neighbour layout is refused and that the facets work.
 
 import type { APIRequestContext } from '@playwright/test';
 import { anonymous, expect, open, server } from './fixtures';
@@ -115,7 +115,7 @@ open(
 );
 
 anonymous(
-  'A8. a caller limited to one graph gets 403 from the projection routes and no map, while the facets work',
+  'A8. a caller limited to one graph gets a map of what it reads, and the facets work',
   async ({ browser, request }) => {
     anonymous.setTimeout(120_000);
     const NAME = 'embedding-limited';
@@ -127,24 +127,26 @@ anonymous(
     });
     try {
       const page = await ctx.newPage();
-      expect((await page.request.get(`/$/vector/${NAME}/vec/projection`)).status()).toBe(403);
-      expect(
-        (await page.request.post(`/$/vector/${NAME}/vec/projection`, { data: {} })).status(),
-      ).toBe(403);
+      const route = `/$/vector/${NAME}/vec/projection`;
+      expect((await page.request.get(`/$/vector/${NAME}`)).status()).toBe(403);
+      const refused = await page.request.post(`${route}?method=neighbours`, { data: {} });
+      expect(refused.status()).toBe(403);
+      const made = await page.request.post(route, { data: {} });
+      expect(made.ok(), await made.text()).toBe(true);
+      expect((await made.json()).entities).toBe(300);
       // the facets read under the caller's view and still answer
       const f = await page.request.post(`/$/graph/${NAME}/facets`, {
         data: { within: { class: `${EX}Alpha` }, facets: [{ property: `${EX}rank` }] },
       });
       expect(f.ok(), await f.text()).toBe(true);
       expect((await f.json()).size).toBe(100);
-      // Explore offers no map, and the page says why
+      // Explore cannot name the index, and the page maps the one the address names
       await page.goto(exploreUrl(NAME, `${EX}e0`));
       await expect(page.getByText(/\d+ nodes, \d+ edges/)).toBeVisible({ timeout: 20_000 });
       await expect(page.getByRole('link', { name: 'Embedding map' })).toHaveCount(0);
       await page.goto(`/ui/similar/map?ds=${NAME}&index=vec`);
-      await expect(page.locator('[data-state="forbidden"]')).toContainText(
-        'Embedding maps need access to every graph',
-      );
+      await expect(page.getByTestId('partial')).toBeVisible();
+      await expect(page.getByTestId('facts')).toContainText('300 entities');
     } finally {
       await ctx.close();
     }

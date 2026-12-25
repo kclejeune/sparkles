@@ -113,6 +113,16 @@
   as in a request to a `SERVICE` endpoint. The text let the filter read variables that
   the later elements bind.
 
+### Embedding map
+
+- The embedding map can colour its points by Leiden communities, with a choice of relations,
+  resolution and seed that the address keeps. `Shift+M` toggles the colouring.
+- Callers limited to some graphs or triples now get an embedding map. The projection routes
+  compute a PCA from the vectors such a caller may read and no others, where they used to
+  answer `403`. The neighbour layout still answers `403` to them.
+- Added `projection_admitted_for` to the Rust library, which projects the vectors that a
+  `GraphAccess` reads.
+
 ### Shape and schema diagrams
 
 - The Workbench's schema diagram has a validation overlay. It compares the constraints of the

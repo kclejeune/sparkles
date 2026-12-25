@@ -336,10 +336,36 @@ impl Store {
         check: &(dyn Fn() -> Result<()> + Sync),
         progress: &(dyn Fn(f64) + Sync),
     ) -> Result<crate::vector::Projection> {
-        self.check_vector_index(name)?;
-        let snap = self.snapshot();
+        self.vector_projection_for(name, cfg, None, admit, check, progress)
+    }
+
+    /// [`vector_projection`](Self::vector_projection) of the vectors that `access` reads,
+    /// or of all of them when it is `None`. Nothing in the projection or its refusals
+    /// depends on a vector, a class or a graph that `access` hides, and an index without a
+    /// vector it reads is refused as a missing one is. A view gets the PCA only.
+    pub fn vector_projection_for(
+        &self,
+        name: &str,
+        cfg: &crate::vector::ProjectionConfig,
+        access: Option<&Arc<crate::access::GraphAccess>>,
+        admit: crate::vector::projection::Admit<'_>,
+        check: &(dyn Fn() -> Result<()> + Sync),
+        progress: &(dyn Fn(f64) + Sync),
+    ) -> Result<crate::vector::Projection> {
+        use crate::vector::projection::{Readable, unreadable};
+        let neighbours_wanted = cfg.method == crate::vector::ProjectionMethod::Neighbours;
+        if access.is_some() && neighbours_wanted {
+            return Err(Error::NotPermitted(
+                "the neighbour layout reads links between all vectors of the index, and your access is limited to some graphs or triples".into(),
+            ));
+        }
+        self.check_vector_index(name)
+            .map_err(|e| access.map_or(e, |_| unreadable(name)))?;
+        let (snap, readable) = Readable::of(access, self.snapshot())?;
         let b = snap.generation.vectors.built(name).ok_or_else(|| {
-            if self.vector.indexes.read().contains_key(name) {
+            if readable.restricted() {
+                unreadable(name)
+            } else if self.vector.indexes.read().contains_key(name) {
                 Error::invalid(format!("vector index {name} is still being built"))
             } else {
                 Error::NotFound(format!("no vector index {name}"))
@@ -347,20 +373,44 @@ impl Store {
         })?;
         // an index built before its predicate had a vector names it from the snapshot
         let Some(pred) = crate::vector::live::pred_in(&b, &snap) else {
+            if readable.restricted() {
+                return Err(unreadable(name));
+            }
             return Err(Error::invalid(format!(
                 "vector index {name} has no vectors to project"
             )));
         };
         let graph = b.graph.clone();
-        let neighbours_wanted = cfg.method == crate::vector::ProjectionMethod::Neighbours;
         // the memory the computation holds, admitted before it is allocated, from the
         // same snapshot and build the computation reads
         let pi = crate::index::Perm::Pso.index();
         let range = [pred, 0, 0, 0]..=[pred, u64::MAX, u64::MAX, u64::MAX];
-        let inserted = snap.delta.ins[pi].range(range.clone()).count();
+        let inserted = snap.delta.ins[pi]
+            .range(range.clone())
+            .filter(|k| readable.reads(k[3]))
+            .count();
+        // a view's charge counts the base rows it reads, so that a refusal that names the
+        // bytes tells nothing about the others
+        let base = if readable.restricted() {
+            let mut n = 0;
+            for (i, [s, o, g]) in b.segment.ids.iter().enumerate() {
+                if i.is_multiple_of(1 << 16) {
+                    check()?;
+                }
+                if readable.reads(*g) && !snap.delta.del[pi].contains(&[pred, *s, *o, *g]) {
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            b.segment.rows()
+        };
+        if readable.restricted() && base + inserted == 0 {
+            return Err(unreadable(name));
+        }
         admit(crate::vector::projection::working_bytes(
             crate::vector::projection::Work {
-                rows: b.segment.rows() + inserted,
+                rows: base + inserted,
                 inserted,
                 dim: b.segment.dim,
                 sample: cfg.sample,
@@ -394,6 +444,7 @@ impl Store {
         };
         crate::vector::projection::project(
             &snap,
+            &readable,
             name,
             pred,
             &b.segment,

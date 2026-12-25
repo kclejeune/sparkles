@@ -17,16 +17,23 @@
 //! * **Answers.** A projection keeps, per entity, its subject id, its position, its class
 //!   and a sampling priority, 24 bytes in all. A region's points are those of lowest
 //!   priority inside it, so zooming in keeps the points already shown and adds others.
+//! * **Views.** A caller that reads part of the dataset gets a projection of its own,
+//!   computed from the vectors its view reads and no others. The PCA, the positions, the
+//!   counts and the classes then depend on nothing the view hides, which filtering the
+//!   points of a full projection would not give. The neighbour layout is not offered to
+//!   such a caller, because the links of the HNSW graph were chosen among all vectors.
 
 use super::index::Segment;
 use super::{Metric, from_key};
+use crate::access::GraphAccess;
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::Perm;
 use crate::store::Chunk;
 use crate::store::Snapshot;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 
 /// The most vectors the PCA learns its components from.
 pub const MAX_SAMPLE: usize = 100_000;
@@ -94,6 +101,83 @@ pub fn working_bytes(w: Work) -> u64 {
             + 512 * 512 * 12;
     }
     bytes
+}
+
+/// The graphs a projection reads, and the key of the view that chose them. The triples a
+/// view hides are out of the snapshot it reads, so only the graphs are left to check.
+#[derive(Clone, Debug, Default)]
+pub struct Readable {
+    /// the readable graph ids, the default graph's among them, or `None` for every graph
+    graphs: Option<Arc<FxHashSet<u64>>>,
+    /// the key of the view, or `None` for a projection of the whole dataset
+    view: Option<Arc<str>>,
+}
+
+impl Readable {
+    /// What `access` reads of `head`: the snapshot without the triples it hides, and its
+    /// graphs. `None` reads everything.
+    pub(crate) fn of(
+        access: Option<&Arc<GraphAccess>>,
+        head: Arc<Snapshot>,
+    ) -> Result<(Arc<Snapshot>, Readable)> {
+        let Some(access) = access else {
+            return Ok((head, Readable::default()));
+        };
+        let access = access.bound(&head);
+        let snap = access.masked(&head)?;
+        let graphs = if access.reads_all() {
+            None
+        } else {
+            let mut ids: FxHashSet<u64> =
+                access.visible_named(&snap)?.iter().map(|g| g.0).collect();
+            if access.read.default_graph() {
+                ids.insert(Id::DEFAULT_GRAPH.0);
+            }
+            Some(Arc::new(ids))
+        };
+        let view = Some(bound_key(&access, &head).into());
+        Ok((snap, Readable { graphs, view }))
+    }
+
+    /// Whether quads of graph `g` count.
+    pub fn reads(&self, g: u64) -> bool {
+        self.graphs.as_ref().is_none_or(|ids| ids.contains(&g))
+    }
+
+    /// Whether a view chose what is read.
+    pub fn restricted(&self) -> bool {
+        self.view.is_some()
+    }
+}
+
+/// The key of what `access` reads at `head`. Two callers share a projection of a commit
+/// only when their keys are equal.
+pub fn view_key(access: &Arc<GraphAccess>, head: &Arc<Snapshot>) -> String {
+    bound_key(&access.bound(head), head)
+}
+
+/// [`view_key`] of a view whose guards are decided at `head`. A decided guard shows its
+/// exemptions in the key, where an undecided one would not tell two callers apart.
+fn bound_key(access: &GraphAccess, head: &Snapshot) -> String {
+    let triples = access
+        .triples
+        .as_ref()
+        .filter(|t| t.hides())
+        .map(|t| t.read_key());
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        access.read_key(),
+        triples.unwrap_or_default(),
+        head.evidence_visibility_key().unwrap_or_default()
+    )
+}
+
+/// The refusal of a view that reads no vector of index `name`. It is the same whether the
+/// index is missing, is being built or holds only vectors the view hides.
+pub(crate) fn unreadable(name: &str) -> Error {
+    Error::NotFound(format!(
+        "no vector index {name} with vectors that your access reads"
+    ))
 }
 
 /// Called with the bytes a computation will hold before it allocates them: an error
@@ -178,6 +262,8 @@ pub struct Projection {
     pub metric: Metric,
     /// the snapshot the projection read, whose dictionary names its subjects
     pub snapshot: Snapshot,
+    /// the graphs the projection read, which later reads of `snapshot` keep to as well
+    pub readable: Readable,
     /// vectors (rows) projected
     pub vectors: u64,
     /// the dimension of the vectors
@@ -220,6 +306,22 @@ impl Projection {
     /// The bytes it keeps, besides the snapshot it shares with the store.
     pub fn bytes(&self) -> u64 {
         self.len() as u64 * BYTES_PER_POINT + self.class_ids.len() as u64 * 16
+    }
+
+    /// The bytes keeping it holds: its own, and those of the view's hidden quads in the
+    /// snapshot. A server accounts for these and shows a caller [`bytes`](Self::bytes),
+    /// since the difference tells how much the view hides.
+    pub fn held_bytes(&self) -> u64 {
+        // a hidden quad is a key of 32 bytes in every permutation, in tree nodes that may
+        // be half full
+        let hidden = self.snapshot.hidden_quad_count() as u64;
+        self.bytes() + hidden * Perm::ALL.len() as u64 * 32 * 2
+    }
+
+    /// The key of the view it was computed for (see [`view_key`]), or `None` when it
+    /// covers the whole dataset.
+    pub fn view(&self) -> Option<&str> {
+        self.readable.view.as_deref()
     }
 
     /// The point of `subject`, if it has one.
@@ -277,11 +379,13 @@ struct Row<'a> {
 /// Compute the projection of `seg` (the base rows of index `name` over predicate `pred`)
 /// and the vectors that `snap` inserted, minus those it deleted. `neighbours` is the
 /// index's graph, for the neighbour layout. A live node counts only when `snap`'s delta
-/// holds its pair, as a search would see it. `check` is called now and then, and its error stops the work;
+/// holds its pair, as a search would see it. Rows outside `readable`'s graphs count
+/// nowhere. `check` is called now and then, and its error stops the work;
 /// `progress` hears the share done.
 #[allow(clippy::too_many_arguments)]
 pub fn project(
     snap: &Snapshot,
+    readable: &Readable,
     name: &str,
     pred: u64,
     seg: &Segment,
@@ -306,9 +410,15 @@ pub fn project(
         .map(|k| [k[1], k[2], k[3]])
         .collect();
     // the base rows that are still there, and the inserted ones of the index's dimension
-    let mut rows: Vec<Row<'_>> = Vec::with_capacity(seg.rows());
+    let kept = |i: usize| readable.reads(seg.ids[i][2]) && !deleted.contains(&seg.ids[i]);
+    let room = if readable.restricted() {
+        (0..seg.rows()).filter(|&i| kept(i)).count()
+    } else {
+        seg.rows()
+    };
+    let mut rows: Vec<Row<'_>> = Vec::with_capacity(room);
     for i in 0..seg.rows() {
-        if !deleted.contains(&seg.ids[i]) {
+        if kept(i) {
             rows.push(Row {
                 s: seg.ids[i][0],
                 v: std::borrow::Cow::Borrowed(seg.row(i)),
@@ -321,7 +431,7 @@ pub fn project(
         based = vec![usize::MAX; seg.rows()];
         let mut k = 0;
         for (i, b) in based.iter_mut().enumerate() {
-            if !deleted.contains(&seg.ids[i]) {
+            if kept(i) {
                 *b = k;
                 k += 1;
             }
@@ -330,6 +440,9 @@ pub fn project(
     // the row of each inserted pair, for the graph's live nodes
     let mut inserted: rustc_hash::FxHashMap<(u64, u64), usize> = Default::default();
     for k in snap.delta.ins[pi].range(lo..=hi) {
+        if !readable.reads(k[3]) {
+            continue;
+        }
         if let Some(v) = snap.key(Id(k[2])).and_then(|key| from_key(&key))
             && v.len() == dim
         {
@@ -341,6 +454,9 @@ pub fn project(
                 v: std::borrow::Cow::Owned(v),
             });
         }
+    }
+    if readable.restricted() && (dim == 0 || rows.is_empty()) {
+        return Err(unreadable(name));
     }
     if dim == 0 || rows.is_empty() {
         return Err(Error::invalid(format!(
@@ -439,7 +555,7 @@ pub fn project(
         layout(&mut xy, &edges, cfg, check, progress)?;
     }
     progress(0.9);
-    let classes_of = classes(snap, &subjects, check)?;
+    let classes_of = classes(snap, readable, &subjects, check)?;
     let (classes, class_ids, class_counts) = classes_of;
     let priority: Vec<u32> = subjects
         .iter()
@@ -458,6 +574,7 @@ pub fn project(
             .unwrap_or_default(),
         metric,
         snapshot: snap.clone(),
+        readable: readable.clone(),
         vectors: n as u64,
         dimension: dim,
         subjects,
@@ -824,6 +941,7 @@ fn layout(
 /// and their counts.
 fn classes(
     snap: &Snapshot,
+    readable: &Readable,
     subjects: &[u64],
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<u32>, Vec<u64>, Vec<u64>)> {
@@ -837,7 +955,8 @@ fn classes(
     let mut seen = 0u64;
     let mut visit = |k: &[u64; 4]| {
         let (s, o) = (k[1], k[2]);
-        if let Ok(i) = subjects.binary_search(&s)
+        if readable.reads(k[3])
+            && let Ok(i) = subjects.binary_search(&s)
             && of[i] == NO_CLASS
         {
             let c = *index.entry(o).or_insert_with(|| {
