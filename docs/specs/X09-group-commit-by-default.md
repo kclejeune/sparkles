@@ -1204,6 +1204,12 @@ back with `text-recovering` while a full-text recovery job is pending, with
 `geo-unavailable` while the spatial view builds or after its build failed. The reasons
 `text`, `geo` and `embed` are gone from `sparkles_group_commit_fallbacks_total`.
 
+**Views at commit.** A commit of a dataset with a view maintained at commit falls back
+with the reason `view`. The view's pass needs the net changes of one transaction and its
+result belongs to that commit, as
+[F13](F13-incremental-views-and-provenance.md#commit-time-table-views) records. Item 1802
+covers grouping such commits.
+
 **Spatial views.** `maintain_geo` takes the transaction's base as the state before the
 commit, and `publish_grouped` puts the resulting view in the speculative snapshot, as
 section 17.2 recommends. The build thread of `spawn_geo_build` does not call

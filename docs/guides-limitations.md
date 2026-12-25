@@ -16,12 +16,13 @@ This page consolidates the current technical and operational boundaries across a
 - Unprofiled joins use distinct-value estimates.
 - [Read receipts](API.md#read-receipts) cover SPARQL queries, stored-query runs and Graph Store reads. A streamed answer with a row limit or a `SERVICE SILENT` call has a receipt only in Sparkles JSON, and the meaning digest, valid time, invalidation token and signature have no values.
 - Adaptive replanning and general factorized results remain unavailable.
-- Sparkles maintains asynchronous `table` and `graph` views across branches and inferred data with `view:witness` and `view:why` provenance, while `maintenance: commit` and `onFailure: reject` return `unsupported-option`.
+- Sparkles maintains `table` and `graph` views across branches and inferred data with `view:witness` and `view:why` provenance, while `maintenance: commit` on a graph view returns `unsupported-option`.
+- Views maintained at commit need a fully incremental plan and stored data, disable group commit for their dataset, and run their passes one after another.
 - A graph view needs `mode: graph`, since a CONSTRUCT view without a mode stays a table view. Graph views that read each other's output can keep writing commits, because Sparkles does not detect such cycles ([1785](ROADMAP-DETAILS.md)).
 - Replicas do not receive the marks of undeclassified view graphs, so a primary refuses to replicate a dataset that has one until an administrator declassifies it.
 - Live queries support SSE and WebSocket (`/{ds}/live/ws`), with view and live-query controls across MCP, Python, Node.js, JVM, and the web UI.
-- Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
-- Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
+- Ordered windows under `GRAPH ?g` or with `EXISTS` in an order key recompute, and unordered `LIMIT` omits `position`.
+- Ordered live queries resume with positions over SSE, WebSocket and Rust, while the Python, Node.js, JVM and MCP surfaces resume them with a `reset`.
 - Property paths return one witness, and unbound endpoints scan all step subjects.
 - View maintenance gives the shared worker pool to one dataset's round at a time. Other datasets run their passes one after another on their own threads meanwhile, as many datasets at once as the pool has threads.
 - Backups and persistent or in-memory clones restore views suspended.

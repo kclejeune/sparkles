@@ -472,15 +472,31 @@ Each reachable pair keeps a ~40-byte record so edge deletions check only affecte
 
 ### Ordered windows in views
 
-`window_against_recompute` measures [ordered windows](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) across 400 commits on 200k people (half deleting the oldest age to exhaust the 100-row reserve, verified against recompute). This is a development-host design check on `wally`, not a published benchmark.
+`window_against_recompute` measures [ordered windows](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) across 400 commits on 200k people, half of which delete the oldest age and so exhaust the 100-row reserve. It ran alone on `forge` (12 Rayon threads, medians of four processes, all views matching recompute).
 
 | View | Build ms | Query ms | Pass median ms | Pass p95 ms | Pass max ms | Query / pass | State MiB |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| `oldest` | 68.7 | 2.0 | 0.015 | 0.038 | 54.980 | 132 | 0.0 |
-| `oldest-page-5` | 53.3 | 2.1 | 0.017 | 0.022 | 55.073 | 121 | 0.0 |
-| `largest-teams` | 31.4 | 0.8 | 0.013 | 0.034 | 0.075 | 64 | 0.2 |
+| `oldest` (`LIMIT 10`) | 79.8 | 1.3 | 0.024 | 0.028 | 1.515 | 53 | 0.0 |
+| `oldest-page-5` (`OFFSET 40`) | 79.4 | 1.3 | 0.026 | 0.029 | 1.581 | 51 | 0.0 |
+| `oldest-page-10001` (`OFFSET 100000`) | 254.6 | 178.0 | 0.035 | 0.053 | 335.723 | 5,137 | 34.5 |
+| `every-age` (no `LIMIT`) | 206.5 | 15.7 | 0.054 | 0.130 | 0.151 | 293 | 84.2 |
+| `largest-teams` | 39.1 | 0.7 | 0.009 | 0.054 | 0.079 | 80 | 0.2 |
 
-The 55 ms max pass on `oldest` and `oldest-page-5` occurs when depleting the 100-row reserve triggers a full 200k-age refill scan (vs ~2 ms for a bounded top-k query).
+The longest pass of the first three views is a refill of the reserve by the engine's bounded top-k. The refill at offset 100,000 orders 100,110 rows.
+
+A sorted vector in place of the counted blocks costs 13.8 ms for each pass of `oldest-page-10001`. Keeping `every-age` without its order costs 0.039 ms per pass, 34.9 ms to build and 16.5 MiB.
+
+### Views maintained at commit
+
+`commit_latency_with_a_commit_view` compares durable two-quad commits of one writer on 50k people with no view, with an asynchronous grouped `COUNT` view and with the same view maintained at commit (`forge`, medians of five processes).
+
+| View | Median ms | p99 ms |
+|---|--:|--:|
+| None | 1.618 | 1.891 |
+| Asynchronous | 1.687 | 1.982 |
+| At commit | 1.732 | 2.052 |
+
+The view maintained at commit adds 6.3% to 7.4% to the median of each process. When the drive answers a synchronization in about 0.25 ms, the same pass of about 0.06 ms is 20% of a commit of 0.31 ms.
 
 ### Incremental view gate baseline
 
@@ -513,6 +529,7 @@ Inferred-view rounds matched one-off queries (17.5 ms RDFS team sizes, 6.3 ms RD
 | Property path views (200k people) | Namespace instance (8 vCPU, 6 CPUs pinned) | Fixed-point operator, 2026-11-01 | [2026-11-01-property-paths-nsc](runs/2026-11-01-property-paths-nsc/README.md) |
 | Aggregates and correlated `EXISTS` in views | `stanley` (Intel Core Ultra X7 358H, 16 threads, `RAYON_NUM_THREADS=12`) | Sparkles `1f051759` | `aggregate_pass_against_recompute-stanley-1f051759.log` |
 | Ordered windows in views (200k people) | `wally` (Intel Core i7-12800H, 20 threads) | Sparkles `1396fa6c`, 2026-11-21 | [2026-11-21-ordered-windows-wally](runs/2026-11-21-ordered-windows-wally/README.md) |
+| Counted windows and views maintained at commit | `forge` (Intel Core i5-13500, CPUs 0–11, 12 Rayon threads) | Sparkles `77f79b095` against `8aa3e48d3`, 2026-12-25 | [2026-12-25-ordered-windows-commit-views-forge](runs/2026-12-25-ordered-windows-commit-views-forge/README.md) |
 | Incremental view gate baseline | `forge` (12 Rayon threads) | Sparkles `64391e7f` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-incr-gate-forge-64391e7f/record.json), [run.sh.txt](runs/2026-11-01-incr-gate-forge-64391e7f/run.sh.txt) |
 | Pre-Wave D write churn screen and cold reopen parity | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision | [README.md](../synthetic/records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](../synthetic/records/step4-baseline-b6365e2e8/atlas-writes-results.txt), [summary](../synthetic/RESULTS.md#quiet-atlas-write-screen-and-reopen-durability) |
 

@@ -363,7 +363,7 @@ validators (`sparkles_shacl`, `sparkles_shex`).
 | `sparkles_commit_sync_seconds` | histogram (0.1 ms … 5 s). The time of each commit synchronization. `direct` is a write-through write of the WAL records, `buffered` an `fdatasync` for one commit, and `group` the one `fdatasync` for the commits of a group commit fence. A path has series once it has a commit. | `dataset`, `path` = `direct` \| `buffered` \| `group` |
 | `sparkles_group_commit_size` | histogram (1 … 64 commits, ×2). The commits in each group commit fence that synchronized successfully. | `dataset` |
 | `sparkles_group_commit_wait_seconds` | histogram (0.1 ms … 5 s). The time from a grouped commit joining the queue to its acknowledgement. | `dataset` |
-| `sparkles_group_commit_fallbacks_total` | counter. Commits of a dataset with group commit on that took the ordinary path, by the first condition that kept them out of a group. A reason has series once it has a commit. `text-recovering` and `text-rebuilding` mean the full-text index is recovering or rebuilding, and `geo-unavailable` that the spatial view is building or failed. | `dataset`, `reason` = `poisoned` \| `kind` \| `text-recovering` \| `text-rebuilding` \| `geo-unavailable` \| `bulk` \| `size` \| `noop` |
+| `sparkles_group_commit_fallbacks_total` | counter. Commits of a dataset with group commit on that took the ordinary path, by the first condition that kept them out of a group. A reason has series once it has a commit. `text-recovering` and `text-rebuilding` mean the full-text index is recovering or rebuilding, and `geo-unavailable` that the spatial view is building or failed. `view` means a view is maintained at commit. | `dataset`, `reason` = `poisoned` \| `kind` \| `text-recovering` \| `text-rebuilding` \| `geo-unavailable` \| `bulk` \| `size` \| `view` \| `noop` |
 | `sparkles_group_commit_failures_total` | counter. Group commit fences whose synchronization failed. Each one poisons the dataset's writer. | `dataset` |
 | `sparkles_compactions_total` | counter. Compactions since the server started. | `dataset`, `mode` = `auto` \| `manual`, `outcome` = `done` \| `abandoned` \| `cancelled` \| `failed` |
 | `sparkles_compaction_seconds`, `sparkles_compaction_lock_seconds` | summary (`_sum`, `_count`). The duration of the compactions that published a generation, and how long their switch held the writer lock. | `dataset` |
@@ -5776,7 +5776,8 @@ directory as `views/{name}/view.json`, and the state is checkpointed beside them
 | `mode` | `table` (the default) keeps the rows in the view. `graph` writes the triples of a CONSTRUCT query to a named graph, as [Graph views](#graph-views) describes. |
 | `graph` | The IRI of a graph view's named graph, `urn:x-sparkles:view:{name}` by default. |
 | `declassify` | `true` releases a graph view's triples to whoever may read its graph. A dataset whose policy restricts reads requires it. |
-| `maintenance`, `onFailure` | Sparkles accepts asynchronous maintenance and suspension on failure, which are the defaults. |
+| `maintenance` | `async`, the default, maintains the view after each commit is published. `commit` maintains a table view [inside the commit](#views-maintained-at-commit). |
+| `onFailure` | What a failed pass at commit does. `suspend`, the default, publishes the write and suspends the view. `reject` refuses the write and needs `"maintenance": "commit"`. |
 | `branches`, `keepCommits` | Branch names and globs select separate results. The defaults are `["main"]` and zero additional commits of in-memory history. |
 | `provenance` | The default is `none`. The other modes are `count`, `lineage` and `why`. See [reading witnesses](querying/incremental-views.md#reading-witnesses). |
 
@@ -5790,13 +5791,15 @@ CONSTRUCT template. Eligible views and live queries compile the RDFS rewrite and
 read materialized inferences through the merged default graph. Schema changes
 rebuild the circuit. Other queries retain whole-query evaluation with the
 dataset's inference settings. Views and live queries never read the graphs that a disclosure guard
-protects. `ORDER BY` without `LIMIT` does not change a view's rows and is
-ignored. Operators that the circuit cannot maintain run as
+protects. `ORDER BY`, `LIMIT` and `OFFSET` are maintained as
+[ordered windows](querying/incremental-views.md#maintained-property-paths-and-ordered-windows).
+Operators that the circuit cannot maintain run as
 `recompute` nodes, which evaluate their subtree again at each commit that touches it and
 subtract the previous output. A property path with `+` or `*` over a step of IRIs,
 inverses, sequences and alternatives is maintained by a fixed-point operator, which the
-plan names `FixedPoint`. Other property paths with `*`, `+` or `?`, `LIMIT` and
-`OFFSET`, a dataset clause, a `GRAPH` inside another `GRAPH`, custom aggregates, an
+plan names `FixedPoint`. Other property paths with `*`, `+` or `?`, a window under
+`GRAPH ?g`, an `EXISTS` in an `ORDER BY` key of a window, `LIMIT` without `ORDER BY` over a
+pattern that is itself a recompute node, a dataset clause, a `GRAPH` inside another `GRAPH`, custom aggregates, an
 `EXISTS` in a `BIND`, in an `OPTIONAL` filter or in an aggregate's argument, a
 correlated `EXISTS` under `GRAPH`, and `MINUS`, aggregates, `DISTINCT`, `VALUES` and
 subqueries under `GRAPH ?g` are recompute nodes. A `FILTER` with a correlated `EXISTS`,
@@ -5819,11 +5822,49 @@ A view's `state` is `building` while it is evaluated, `current` at the head comm
 such as `over-budget` or `pass-timeout`, or `failed` with the `code` `view-failed` and an
 `error`. The `error` of an unexpected failure is a fixed message, and the server's log
 holds the cause (see [Internal errors](#internal-errors)). A pass that runs
-longer than `--view-pass-timeout`, 30 seconds by default, suspends its view. The views of
+longer than `--view-pass-timeout`, 30 seconds by default, suspends its view. A view
+maintained at commit is suspended with the reason `pass-failed` when its pass fails, and
+with `commit-maintenance` when a change of the dataset's inference ends its incremental
+evaluation. The views of
 a dataset share `--views-memory-mb` (defaulting to a quarter of available memory). `evaluation` is `recompute` when every
 relevant commit evaluates the whole query again, with the reason in `evaluationReason`,
 such as `RDFS on read`, `materialized inferences` or `protections that depend on the
 data`. It is `incremental` otherwise.
+
+### Views maintained at commit
+
+A table view defined with `"maintenance": "commit"` is part of the commit that changes
+it. The store runs the view's pass after write-time validation has accepted the commit
+and before it writes the commit to the log. It publishes the view together with the
+commit, so a query that reads the new commit finds the view at that commit. A
+query of the new commit waits when its view is not yet published, which lasts at most as
+long as the commit's synchronization.
+
+The pass adds its time to the commit's latency, and the views of a dataset run one after
+another. While a dataset has such a view, each commit is made durable by itself and does
+not join a group commit, which `sparkles_group_commit_fallbacks_total` counts under the
+reason `view`. Dropping the last such view restores group commit.
+
+The definition is refused with `400 commit-maintenance` when the view evaluates its whole
+query again or has a `recompute` operator. That covers datasets with RDFS on read or
+materialized inferences and principals whose protections depend on the data.
+
+By default a failed pass, such as one over the view's `memoryBytes`, does not stop the
+write. The view is suspended with the reason `pass-failed` until it is rebuilt. With
+`"onFailure": "reject"` the write is refused with `409 view-maintenance`, nothing is
+written, and the view is evaluated again at the state that stayed. A view that is
+building, suspended or failed runs no pass and refuses no write. The same holds after a
+restart for a view whose checkpoint is older than the head, until the worker has applied
+the commits it missed.
+
+Bulk loads that write a new generation evaluate the view at the new generation before it
+is published. Commits that a replica applies and derived facts that a reasoner
+installs reach the view through the worker, as they do for an asynchronous view.
+
+A graph view is maintained after the commit, and its definition with `"maintenance":
+"commit"` is refused with `400 unsupported-option`. A commit that writes the graphs of
+graph views is maintained like any other, so a view at commit that reads such a graph
+follows it.
 
 ### Graph views
 
@@ -5994,16 +6035,29 @@ id, which takes precedence over the original `after` on reconnect. Before the fi
 complete event, a reconnect uses the original `after` if supplied, or starts a new
 snapshot. Supply `after` only for a result the client already holds in full.
 
-A SELECT with `ORDER BY` and `LIMIT` streams its window. Each row then has a `position`,
-0 for the first row of the result, and a row with a `count` above 1 stands at that many
+A SELECT with `ORDER BY` streams its rows in order, with or without a `LIMIT`. Each row
+then has a `position`, 0 for the first row of the result, and a row with a `count` above 1 stands at that many
 consecutive positions from it. A snapshot lists the rows in order. A diff lists the rows
 that left the window with their positions before the commit and the rows that entered it
 with their positions after it. The rows that stay keep their order, so a client removes
 the removed rows and then inserts the added rows in ascending position. A row that moves
 inside the window, because its sort key changed while its projected values did not,
-appears in both lists. The positions add to the format of the other queries, which a
-client that ignores them reads as before. An ordered stream does not merge diffs under
-`coalesceMs`, and a resume with `Last-Event-ID` starts with a `reset`.
+appears in both lists. An order key that contains an `EXISTS` needs a `LIMIT` for
+positions, and without one the rows are streamed unordered. The positions add to the format of the other queries, which a
+client that ignores them reads as before. A diff that `coalesceMs` merges, and the diff
+that answers a resume, carry positions of the same kind.
+
+Rows that `ORDER BY` does not tell apart can stand in another order after the server
+evaluates the query again. The event ids of an ordered stream therefore name the order
+beside the commit, as in `42.00f3a9c1d2e4b567`, and a WebSocket message that completes
+an answer carries `"resume": "commit:42.00f3a9c1d2e4b567"`. A resume in the same order
+starts with a positioned diff. A resume in another order, or with the commit alone,
+starts with a `reset`.
+
+`LIMIT` without `ORDER BY` streams the rows that come first in the order of their
+N-Triples forms, compared column by column, and gives them no positions. The rows are
+then the same for the same data, whatever commits led to it. Where the whole query is
+evaluated again, the rows are the query engine's choice.
 
 `Last-Event-ID: N` or `after=commit:N` resumes after commit N. The first event is then
 the change from N, taken from the diffs the query's circuit keeps or by evaluating the

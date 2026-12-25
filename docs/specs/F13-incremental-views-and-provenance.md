@@ -1,12 +1,12 @@
 # F13: Incremental views, live queries and fact provenance
 
-> **Status:** implemented in part (asynchronous table, graph, branch and inferred views, SSE and WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance).
+> **Status:** implemented in part (table views maintained after or inside the commit, asynchronous graph views, branch and inferred views, SSE and WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance).
 >
-> **Phases:** Asynchronous table and graph views, branch views with `keepCommits`, inferred views,
+> **Phases:** Asynchronous table and graph views, commit-time table views, branch views with `keepCommits`, inferred views,
 > SSE and WebSocket live queries, parallel passes, checkpoints, `view:witness`/`view:why`
 > provenance, the library API, the CLI and recomputation fallbacks are available.
 > MCP, Python, Node.js, the JVM and the web UI expose views and live queries.
-> Commit-time maintenance (`421`, `422`), the graph-view follow-ups (`1785`)
+> Commit-time graph views (`422`), the graph-view follow-ups (`1785`)
 > and compiled C12b protections (`428`) remain open, and GraphQL
 > subscriptions are deferred until a workload asks for them. The remaining work is tracked
 > under roadmap item 17.
@@ -426,8 +426,11 @@ A SELECT with `ORDER BY` and `LIMIT k OFFSET m` keeps the `k + m + r` best rows,
 `r` is a reserve of `max(k, 100)` rows. A change that removes a row from the window
 promotes the best reserve row. When the reserve is empty and the window has fewer than
 `k + m` rows, the ordered subtree is evaluated again to refill it. A live query's `diff`
-event lists each row that enters or leaves the window with its new position. A view
-without `ORDER BY` has no order, and its rows are read in the order of its state.
+event lists each row that enters or leaves the window with its new position. `ORDER BY`
+without `LIMIT` keeps every row. A view without `ORDER BY` has no order, and its rows are
+read in the order of its state. With `LIMIT` and without `ORDER BY`, the view reports the
+rows that come first by the N-Triples forms of their terms, column by column, so that its
+rows depend on the data and not on a plan or a history.
 
 ### 4.5 Refused
 
@@ -935,7 +938,7 @@ Wave E (`E7`) delivered WebSocket live queries (`423`), multi-threaded maintenan
 passes (`223`), branch views with `keepCommits` (`427`), inferred views (`221`),
 `view.json` format 3 and `view:witness`/`view:why` provenance (`429`). Remaining
 open work under [ROADMAP](../ROADMAP.md) item 17 covers write-screen
-verification (`226`), commit-time maintenance (`421`, `422`), compiled C12b
+verification (`226`), commit-time graph views (`422`), compiled C12b
 protections (`428`) and the follow-ups of
 [asynchronous graph views](#asynchronous-graph-views) (`1785`).
 
@@ -1103,10 +1106,11 @@ protections (`428`) and the follow-ups of
 does. Every definition enters the runtime through `ViewEntry::new`, which applies
 `ViewDef::check`, whether it comes from disk or from `PUT`. A `view.json` of format 1
 that holds an option of format 3, such as `mode: graph`, a `graph` name, `declassify:
-true`, other branches, `keepCommits` or provenance, is listed as failed because it needs
-that format. An option that no release runs yet, such as `maintenance: commit` or
-`onFailure: reject`, is listed as failed with `unsupported-option`. Neither view runs. Such a file can come from a hand edit or from a release that supports the option
-at the same format. `onFailure` and `declassify` are part of the definition schema, so a
+true`, `maintenance: commit`, `onFailure: reject`, other branches, `keepCommits` or
+provenance, is listed as failed because it needs that format. An option that no release
+runs yet, such as `maintenance: commit` on a graph view, is listed as failed with
+`unsupported-option`. Neither view runs. Such a file can come from a hand edit or from a
+release that supports the option at the same format. `onFailure` and `declassify` are part of the definition schema, so a
 file that names them fails only its own view and does not make the whole set
 unreadable. Their defaults, `suspend` and `false`, mean what Phase 1 does and run, and they are
 not written to `view.json`, so a release that reads only the Phase 1 members still
@@ -1294,10 +1298,10 @@ accumulator against the counter that C22's refresh reads today for every communi
 and `router_tests/views.rs` checks the routes, `SERVICE view:read` and the metrics, and
 that no module under `http`, `mcp` or `auth` names `InternalAccess`.
 
-**Write benchmarks.** `scripts/nsc-writes.sh --views none|async:N|commit:Q|graph:N`
+**Write benchmarks.** `scripts/nsc-writes.sh --views none|async:N|commit:count|graph:N`
 defines views on every store before the writes. `async:N` defines N table views over the
 writers' literal predicate, each its own circuit, and `graph:N` defines N graph views over
-it. `commit:Q` is refused until item 421 adds commit-time maintenance.
+it. `commit:count` defines one grouped `COUNT` view over it that is maintained at commit.
 
 **Measurements.** Namespace screens compared release builds of 04d49b57 and of the
 item's code, both built on atlas, on 8-vCPU instances with 1.05M triples. The commit path
@@ -1647,18 +1651,19 @@ overlapping, which item 907 pins on the batch screen and forge.
 
 ### Ordered windows
 
-Item 419 delivered the ordered windows of §4.4 on 2026-11-21. A SELECT with `ORDER BY`
+Item 419 delivered the ordered windows of §4.4 on 2026-11-21, and items 1294 to 1296
+extended them on 2026-12-25, as [Counted blocks and engine refills](#counted-blocks-and-engine-refills),
+[The remaining ordered queries](#the-remaining-ordered-queries) and
+[Positions in every live stream](#positions-in-every-live-stream) record. A SELECT with `ORDER BY`
 and `LIMIT k OFFSET m` compiles to the window operator of `incr/ops/window.rs` in place
 of the `recompute` node it was before.
 
 - The compiler peels the algebra's `Slice`, `Distinct`, `Project` and `OrderBy`. Each
   order expression that is not a variable becomes a hidden variable bound by an `Extend`
   below the projection, the projection keeps the key variables, and a projection above
-  the window drops them again. A `DISTINCT` ordered by a variable it does not project
-  stays a `recompute` node, since its rows are not the distinct projected rows. So do
-  `LIMIT` without `ORDER BY`, which §4.4 leaves out, `OFFSET` without `LIMIT`, an
-  `EXISTS` in an order key and a window under `GRAPH ?g`.
-- The operator keeps the best `k + m + max(k, 100)` copies of its input in a vector
+  the window drops them again. An `EXISTS` in an order key and a window under
+  `GRAPH ?g` stay `recompute` nodes.
+- The operator keeps the best `k + m + max(k, 100)` copies of its input in a list
   sorted by the engine's sort keys (`sparql::sortkey`), which reproduce `order_cmp`. Every
   row it does not keep orders at or after every row it keeps, and it may keep only some
   copies of a row, which is what lets a trim and a refill cut through ties and
@@ -1670,11 +1675,8 @@ of the `recompute` node it was before.
   input still holds stay in their order, with no more copies than the input has, and the
   input's other best rows join them at their places. An operator evaluated again can give
   other rows than its maintained state, since a maintained `SAMPLE` keeps its value while
-  the group holds it, so a kept row the input no longer gives is dropped. The spec's refill by the query engine was not used, because the
-  circuit's floating-point sums and its `GROUP_CONCAT` and `SAMPLE` can differ from a
-  one-off evaluation, so the engine's rows would not match the input's rows by id. The
-  cost is one evaluation of the input per refill, which a run of deletions at the front
-  pays once per `max(k, 100)` of them.
+  the group holds it, so a kept row the input no longer gives is dropped. A run of
+  deletions at the front pays for one refill per `max(k, 100)` of them.
 - A refill reconciles only the rows the window kept. It counts each kept row's copies in
   the input as the input streams past, so its bookkeeping is bounded by the window and
   not by the input. The heap that collects the best rows, its sort keys' strings, the
@@ -1693,30 +1695,24 @@ of the `recompute` node it was before.
   A shared circuit uses the largest active consumer budget during a pass and
   checks the retained state against each consumer's own budget.
 - Rows that the order does not tell apart keep the order in which they entered the kept
-  rows. The vector is saved in order and the keys depend on the terms, so a checkpoint
+  rows. The list is saved in order and the keys depend on the terms, so a checkpoint
   and a generation switch keep it. Keys whose order is not total, such as dates with and
-  without a timezone or NaN, make a sorted vector unsound, so a window that holds or
+  without a timezone or NaN, make a sorted list unsound, so a window that holds or
   receives one rebuilds its rows from its input at each pass that changes it.
 - Each kept row has a serial that lives in memory, and its copies are numbered. The
   window before and after a pass is a list of copies, and the copies in one list and not
   the other are the moves. The window at a SELECT's root reports them, with positions
   counted from the first row the query returns, as `LiveRow::position`. A row that moves
   with the same projected values appears in both lists, which is why a positioned diff
-  comes from the operator and not from the result's consolidated change. The result and
-  its history stay a Z-set, so views read at past commits as before, without the order.
-  A live query's snapshot lists the window in order, `view:read` returns it in order, a
-  positioned diff does not merge under `coalesceMs`, and a resume or a re-evaluation of
-  an ordered query sends a `reset`. The live-query wire format gains an optional
-  `position` and no version, since a client that ignores it reads a correct multiset
-  change, as the format's other optional fields do. Python's events add `positions`,
-  `removed_positions` and `added_positions`.
+  comes from the operator and not from the result's consolidated change. A live query's
+  snapshot lists the window in order and `view:read` returns it in order. The live-query
+  wire format gains an optional `position` and no version, since a client that ignores it
+  reads a correct multiset change, as the format's other optional fields do. Python's
+  events add `positions`, `removed_positions` and `added_positions`.
 - `ops::Op` gained a variant, so `COMPILER` is `f13-phase2-3` and every view
   checkpointed by an earlier compiler is refused by its fingerprint and built again
   once. The window's state is its input's total weight and its rows with their copies,
   in order.
-- Under a provenance setting a window's rows carry unknown witnesses, as the `recompute`
-  node did, while its input keeps its annotations current. A refill under one carries
-  them through, which a test checks.
 - The inner nodes of a property path that the compiler expands into triple patterns had
   names starting with `__incr`, which a query variable can also take, so such a variable
   joined with the path's inner node. They now start with `#`, which no SPARQL variable
@@ -1738,8 +1734,159 @@ the query evaluated again, which is what each commit cost before. A refill evalu
 window's input again and costs about 55 ms on the ages. A full reserve takes 100
 deletions at the front, so of the 400 commits with 200 such deletions only the one with
 the 101st deletion should refill. The
-[writes benchmark](../benchmarks/writes/RESULTS.md#ordered-windows-in-views) gives the
+[run record](../benchmarks/writes/runs/2026-11-21-ordered-windows-wally/README.md) has the
+table.
+
+#### Counted blocks and engine refills
+
+Item 1294 replaced the sorted vector of kept rows with the blocks of `ops/blocks.rs`.
+
+- The kept rows stand in blocks of at most 256 entries, and each block keeps its number
+  of copies. An insertion or a removal shifts one block, and a position is found by
+  passing over whole blocks. The blocks need no rebalancing beyond splitting a full one
+  and joining a small one to a neighbour.
+- A pass reads the rows it changes and the two edges of the window. It compares the
+  window's edges before and after the change in place of the two whole windows, so its
+  work does not depend on `k` or `m` beyond the walk over the block counts.
+- A published version shares the pages that a pass left alone. The positions at which
+  rows left and entered the window tell which pages these are, so publishing a small
+  change reads and copies the pages around it, however long the window is. An ordered
+  result that is evaluated again as a whole still compares every row with the current
+  pages.
+- A refill takes its rows from the first of three sources that applies. An input whose
+  operator holds all its rows gives them from its state. Otherwise the query engine runs
+  its bounded top-k over the input when its evaluation gives the circuit's ids, which
+  excludes `SAMPLE`, `GROUP_CONCAT`, floating-point sums, provenance, inference and the
+  union default graph. In the remaining cases the input's operators evaluate again. The
+  engine's evaluation uses the scratch grant of the pass.
+
+On forge with 200,000 people, a pass of the window at offset 100,000 costs 0.035 ms at the
+median, against 0.024 ms at offset 0 and 13.8 ms with the sorted vector. A refill there
+takes 0.34 s, since it orders 100,110 rows, and one refill serves 100 deletions at the
+front. Every age in order, without a `LIMIT`, costs 0.054 ms per pass. The same rows kept
+without their order cost 0.039 ms per pass, and their state is 16.5 MiB in place of
+84.2 MiB, which item 1804 covers. The one-off query at offset 100,000 takes 156 ms in both
+builds before a view exists. It takes 178 ms beside the counted window and 162 ms beside
+the sorted vector, and the cause of that difference is not known. Item 1804 covers it too.
+The [writes benchmark](../benchmarks/writes/RESULTS.md#ordered-windows-in-views) gives the
 table and its run record.
+
+#### The remaining ordered queries
+
+Item 1295 maintains the queries that item 419 left to `recompute` nodes.
+
+- `ORDER BY` without `LIMIT` is a window without an end. It keeps every row, so its state
+  grows with the result and counts against the view's `memoryBytes`. Item 1804 covers its
+  size and the time of its first evaluation. An order key that contains an `EXISTS` is the
+  exception. No window maintains it, so without a `LIMIT` the rows are maintained
+  incrementally and have no order, and with one the query is a `recompute` node.
+- A `DISTINCT` ordered by a variable it does not project uses the operator of
+  `ops/first.rs`. The query sorts its solutions and keeps the first of each projected
+  row, so the operator keeps the dropped order columns of each projected row with their
+  counts and gives the row the place of its first solution.
+- `LIMIT` without `ORDER BY` reports the rows that come first by the N-Triples forms of
+  their terms, compared column by column. The engine's own choice depends on its plan and
+  would change between two evaluations of the same data. The choice made here depends on
+  the data alone, so a view, its rebuild and its restart agree, and a one-off query may
+  still return other rows, as SPARQL allows. A read that evaluates the view's query with
+  the engine, for a commit that the history no longer holds or under another reading of
+  aggregate errors, sorts the input of such a `LIMIT` in the same way and reports the same
+  rows. The rows carry no positions, because the order is not part of the result. Over an input that is itself a `recompute` node, and
+  under a whole-query evaluation, the engine's choice stays.
+- A window's rows carry the annotations of their input rows, so `view:witness` and
+  `view:why` work on ordered views. The annotation of a row covers all its copies, also
+  when the window cuts some of them off.
+- The replay history of an ordered view keeps the positioned diff of each commit. A read
+  at a kept commit folds the diffs since then into one and walks the current version with
+  it, so the rows come back in the order they had.
+
+`ops::Op` gained the `First` operator and the window's state gained a version and the
+annotations of its rows, so `COMPILER` is `f13-phase2-9`. A checkpoint of an earlier
+compiler is refused by its fingerprint and the view is built again once. `view.json` did
+not change for these items.
+
+#### Positions in every live stream
+
+Item 1296 gives positions to every stream of an ordered SELECT.
+
+- A `recompute` node at the root of an ordered SELECT keeps its rows in the order the
+  engine returned them and reports the difference between two evaluations as moves, so
+  ordered queries under inference, a dataset clause or protections that depend on the
+  data stream positions too. A circuit that is evaluated again from scratch compares its
+  old window with its new one in the same way and sends a `diff` where it sent a `reset`.
+- `ops/moves.rs` composes two consecutive positioned diffs into one by position
+  arithmetic. `coalesceMs`, a resume and a read at a past commit use it. Property tests
+  compare the composed diff with a client that applies the diffs in turn.
+- Rows that `ORDER BY` does not tell apart keep the order in which they arrived, which a
+  new evaluation does not reproduce. A circuit therefore names its order with a random
+  64-bit token that it renews when it is built again. The event id of an ordered stream
+  is `N.ORDER`, and a WebSocket message that completes an answer carries the same value
+  as `resume`. A resume whose commit and token match gets one positioned diff. A resume
+  with another token, or with the commit alone, gets a `reset`, since the client's ties
+  may stand in another order.
+- A rebuild after a failed pass compares its rows with the last published version and
+  sends a positioned diff too. The runtime still sends a `reset` when the budget does not
+  hold the old rows beside the new ones, when the dataset's inference changes and above
+  `resetRows`. Python, Node.js, the JVM and MCP do
+  not pass the token on, which item 1803 tracks.
+
+### Commit-time table views
+
+Item 421 delivered table views with `maintenance: "commit"` on 2026-12-25.
+
+- **Position in the commit.** `store/commit_views.rs` defines the hook. A commit runs the
+  write guard, then the views' passes over the candidate snapshot, then writes and
+  synchronizes its log records, publishes its snapshot and publishes the views. A
+  refusal therefore happens before anything is written. The log holds no view state. A
+  crash after the synchronization loses neither the commit nor the view, which recovers
+  from its checkpoint and the commits after it as an asynchronous view does.
+- **Readers.** The passes keep their circuits locked until the commit is published. A
+  query at the new commit waits for the lock and then reads the view of that commit. The
+  views' versions, replay history and live events are produced after the publication, so
+  a commit that fails between its passes and its publication leaves no trace in them.
+  Its circuits drop their state and are evaluated again at the commit that stayed.
+- **Group commit.** A dataset with such a view takes the ordinary commit path, which the
+  fallback reason `view` counts ([X09](X09-group-commit-by-default.md)). Item 1802 covers
+  grouping.
+- **Failure.** A failed pass suspends the view with the reason `pass-failed`, and the
+  write is published. With `onFailure: "reject"` the write fails with
+  `409 view-maintenance`, whose message names the view and the failure's code and leaves
+  the detail to the log. A view that is building, suspended or failed is skipped, so
+  neither its first evaluation nor its repair stops writes. A circuit that stays busy for
+  the pass timeout, such as one a checkpoint is reading, is skipped or refuses the write
+  by the same setting.
+- **Catching up.** A commit first brings a view that is behind to the commit before it,
+  from the changes that memory holds. The change feed waits for the writer lock, which the
+  commit holds, so a view that needs older changes, as after a restart, is left to the
+  worker, and commits maintain it again once the worker has brought it to the head.
+- **Refusal at definition.** The compiler's plan is checked for `recompute` operators and
+  the access for inference and data-dependent protections, and the definition fails with
+  `400 commit-maintenance`. A later change of the dataset's inference suspends the view
+  with the same code. `onFailure: "reject"` without commit maintenance is
+  `400 invalid-view`.
+- **Circuits.** A view maintained at commit has a circuit of its own, apart from live
+  queries and asynchronous views of the same question, since their budgets and failures
+  would otherwise decide about writes. Two such views with the same `onFailure` share one.
+- **Bulk commits.** A load that writes a new generation evaluates the views at the built
+  generation before it is published and removes the generation when a view refuses it.
+- **Other sources of commits.** Commits that a replica applies and derived layers that a
+  reasoner installs do not run the hook, and the worker brings the views to them. The
+  `view` commit that writes the graphs of [graph views](#asynchronous-graph-views) runs it
+  like any other commit.
+- **Graph views.** `maintenance: "commit"` with `mode: "graph"` is `400
+  unsupported-option` until item 422 writes a graph view's triples in the commit that
+  caused them.
+- **Latency.** On forge, a grouped `COUNT` view maintained at commit adds 6.3% to 7.4% to
+  the median latency of a durable commit of 1.6 ms, in five processes, and between -17%
+  and 13% to its p99, which meets the bounds of [§11](#11-testing-and-measurement). The
+  addition is about 0.06 ms with a cold cache. In the periods in which the drive answers a
+  synchronization in 0.25 ms, that is 20% of the commit and misses the bound. Item 1802
+  covers this case. The first version asked the operating system for its CPU count for
+  each candidate snapshot, which alone cost 0.08 to 0.11 ms, and the caches of a
+  transaction's view no longer do so.
+- **Format.** Definitions with `maintenance` or `onFailure` are written as `view.json`
+  format 3. A file of format 1 or 2 that carries them is refused, and a release that does
+  not know commit maintenance lists the view as failed with `unsupported-option`.
 
 ### Maintained assessments and conservative dependencies
 

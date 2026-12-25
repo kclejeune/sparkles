@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Runs alone under ~/lanes/.heavy.lock on forge, CPUs 0-11, 12 Rayon threads.
+L=$HOME/lanes/f13-windows; cd $L || exit 1; mkdir -p run2
+export TMPDIR=$L/tmp RAYON_NUM_THREADS=12
+run(){ local o=run2/$2.$3.$1.txt
+  { date -Is; cat /proc/loadavg; timeout 1800 systemd-run --user --scope -q -p MemoryMax=16G taskset -c 0-11 bin/incr_bench.$1 --ignored --exact --nocapture --test-threads=1 $2; echo "exit $?"; } >$o 2>&1; }
+for b in window_against_recompute commit_path_without_views; do
+  i=0; for a in base src2 src2 base base src2 src2 base; do i=$((i+1)); run $a $b $i; done
+done
+for i in 1 2 3 4 5; do run src2 commit_latency_with_a_commit_view $i; done
+for i in 1 2; do run xbase window_against_recompute x$i; run xsrc window_against_recompute x$i; run xsrc commit_latency_with_a_commit_view x$i; done
+sha256sum bin/* >run2/sha256.txt; echo done >run2/done

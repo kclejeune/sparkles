@@ -1,0 +1,15 @@
+2026-12-25T14:04:41-05:00
+1.57 0.92 1.09 1/671 1522748
+
+running 1 test
+test commit_path_without_views ... no views, round 0: median 0.283 ms, p99 0.406 ms, 3474 commits/s
+no views, round 1: median 0.289 ms, p99 0.388 ms, 3401 commits/s
+no views, round 2: median 0.291 ms, p99 0.402 ms, 3328 commits/s
+ring filled, round 0: median 0.295 ms, p99 0.407 ms, 3303 commits/s
+ring filled, round 1: median 0.300 ms, p99 0.378 ms, 3258 commits/s
+ring filled, round 2: median 0.306 ms, p99 1.636 ms, 2943 commits/s
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 6.04s
+
+exit 0

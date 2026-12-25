@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Ordered views and maintenance at commit
+
+- **Table views maintained at commit.** A view with `"maintenance": "commit"` is maintained
+  inside each commit, after write-time validation and before the log is written, and is
+  published with the commit. A failed pass suspends the view, or refuses the write with
+  `409 view-maintenance` under `"onFailure": "reject"`. A dataset with such a view does not
+  use group commit, which the fallback reason `view` counts. These definitions are written
+  as `view.json` format 3.
+- **Ordered windows at any offset.** Windows keep their rows in counted blocks, so the cost
+  of a pass no longer grows with `LIMIT` and `OFFSET`, and a refill uses the query engine's
+  bounded top-k where its rows match the circuit's. A new version of a long ordered view
+  copies only the pages around a change.
+- **More ordered queries are maintained.** Views and live queries maintain `ORDER BY`
+  without `LIMIT`, `LIMIT` without `ORDER BY` and `DISTINCT` ordered by an unprojected
+  variable. `LIMIT` without `ORDER BY` reports the first rows by their N-Triples forms.
+  Window rows carry witnesses, and reads at kept commits return rows in order.
+- **Positions in every ordered live stream.** Queries evaluated again as a whole, diffs
+  merged by `coalesceMs` and resumed streams carry positions. The event ids of an ordered
+  stream are now `N.ORDER`, and WebSocket messages carry the same value as `resume`. A
+  resume of an ordered stream with a bare commit number starts with a `reset`.
+- Views are evaluated again once after the upgrade, because the circuits' checkpoints
+  changed.
+
 ### Resident memory of the server
 
 - `sparkles serve` reads its machine code into the page cache at start and no longer maps

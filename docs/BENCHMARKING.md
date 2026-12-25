@@ -1461,8 +1461,8 @@ predicate with its own filter, so each has a circuit of its own and every commit
 writes a literal touches all of them. Write-path items of
 F13 compare `--views none` with `async:N` to measure what views add to a commit.
 `--views graph:N` defines N graph views over the same predicate, whose rows the server
-writes to their graphs in one further commit per maintenance round. `commit:Q` is reserved
-for commit-time views and is refused until the server has them.
+writes to their graphs in one further commit per maintenance round. `commit:count` defines
+one grouped `COUNT` view over the same predicate that is maintained inside each commit.
 
 `delay-us=4000` adds 4 ms to every synchronization and write-through write, so that a
 machine whose synchronization takes a fraction of a millisecond shows the cost of a slow

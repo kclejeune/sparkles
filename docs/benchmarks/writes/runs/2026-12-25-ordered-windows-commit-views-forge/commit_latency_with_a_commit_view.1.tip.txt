@@ -1,0 +1,29 @@
+2026-12-25T14:05:16-05:00
+1.77 1.04 1.12 1/675 1522944
+
+running 1 test
+test commit_latency_with_a_commit_view ... | round | view | commit median ms | commit p99 ms | commits/s |
+|---|---|---|---|---|
+| 0 | no-view | 1.6179 | 1.8909 | 599 |
+| 0 | async | 1.7227 | 1.9989 | 570 |
+| 0 | commit | 1.7195 | 2.0131 | 610 |
+| 1 | async | 1.6496 | 1.8044 | 733 |
+| 1 | commit | 1.7332 | 2.0224 | 686 |
+| 1 | no-view | 1.6181 | 1.8052 | 755 |
+| 2 | commit | 1.7033 | 1.9249 | 705 |
+| 2 | no-view | 1.6389 | 1.9153 | 732 |
+| 2 | async | 1.6689 | 1.8816 | 724 |
+| 3 | no-view | 1.6226 | 3.0937 | 746 |
+| 3 | async | 1.7113 | 2.5360 | 699 |
+| 3 | commit | 1.7193 | 1.9314 | 697 |
+| 4 | async | 1.6697 | 1.8539 | 726 |
+| 4 | commit | 0.3847 | 1.9387 | 2000 |
+| 4 | no-view | 0.3264 | 1.8836 | 1321 |
+| median | no-view | 1.6181 | 1.8909 | 746 |
+| median | async | 1.6697 | 1.8816 | 724 |
+| median | commit | 1.7193 | 1.9387 | 697 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 41.22s
+
+exit 0

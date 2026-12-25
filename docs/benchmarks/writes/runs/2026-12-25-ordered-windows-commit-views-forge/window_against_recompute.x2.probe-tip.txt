@@ -1,0 +1,26 @@
+2026-12-25T14:09:54-05:00
+2.43 1.75 1.39 1/674 1523823
+
+running 1 test
+test window_against_recompute ... | view | build ms | query ms | pass median ms | pass p95 ms | pass max ms | query / pass | state MiB |
+|---|---|---|---|---|---|---|---|
+alone oldest 1.24 min 1.21
+after oldest 1.26 min 1.25
+| oldest | 77.4 | 1.3 | 0.024 | 0.028 | 1.529 | 54 | 0.0 |
+alone oldest-page-5 1.28 min 1.27
+after oldest-page-5 1.31 min 1.30
+| oldest-page-5 | 78.4 | 1.4 | 0.026 | 0.029 | 1.609 | 53 | 0.0 |
+alone oldest-page-10001 156.45 min 156.09
+after oldest-page-10001 178.82 min 178.19
+| oldest-page-10001 | 257.6 | 178.4 | 0.034 | 0.051 | 332.688 | 5199 | 34.5 |
+alone every-age 15.35 min 14.16
+after every-age 15.24 min 14.17
+| every-age | 203.0 | 15.6 | 0.054 | 0.131 | 0.151 | 290 | 84.2 |
+alone largest-teams 0.53 min 0.46
+after largest-teams 0.57 min 0.46
+| largest-teams | 38.9 | 0.6 | 0.008 | 0.054 | 0.079 | 77 | 0.2 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 10.47s
+
+exit 0

@@ -1,0 +1,44 @@
+2026-12-25T14:10:04-05:00
+2.21 1.72 1.39 1/675 1523881
+
+running 1 test
+test commit_latency_with_a_commit_view ... | round | view | commit median ms | commit p99 ms | commits/s |
+|---|---|---|---|---|
+| 0 | no-view | 1.6186 | 1.8631 | 602 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1618.7 published 0.0
+| 0 | async | 1.6656 | 1.8702 | 593 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1614.8 published 0.0
+| 0 | commit | 1.8138 | 2.0859 | 547 |
+us per commit (2000): candidate 1.4 maintain 43.7 publish_checked 1701.2 published 8.9
+| 1 | async | 1.6777 | 1.9032 | 588 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1624.9 published 0.0
+| 1 | commit | 1.7306 | 1.9578 | 570 |
+us per commit (2000): candidate 1.4 maintain 43.8 publish_checked 1621.1 published 9.2
+| 1 | no-view | 1.7046 | 1.9216 | 585 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1652.6 published 0.0
+| 2 | commit | 1.7474 | 1.9988 | 567 |
+us per commit (2000): candidate 1.5 maintain 46.0 publish_checked 1624.2 published 8.5
+| 2 | no-view | 1.6381 | 1.8279 | 601 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1602.4 published 0.0
+| 2 | async | 1.7810 | 2.0906 | 555 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1709.3 published 0.0
+| 3 | no-view | 1.6271 | 1.8631 | 609 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1577.8 published 0.0
+| 3 | async | 1.6966 | 2.0319 | 679 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1383.3 published 0.0
+| 3 | commit | 0.3828 | 0.5283 | 2549 |
+us per commit (2000): candidate 1.3 maintain 37.0 publish_checked 265.4 published 5.1
+| 4 | async | 0.3453 | 0.4597 | 2872 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 271.9 published 0.0
+| 4 | commit | 0.3912 | 1.9762 | 1356 |
+us per commit (2000): candidate 1.3 maintain 38.1 publish_checked 607.3 published 6.2
+| 4 | no-view | 1.6728 | 1.8714 | 590 |
+us per commit (2000): candidate 0.0 maintain 0.0 publish_checked 1629.7 published 0.0
+| median | no-view | 1.6381 | 1.8631 | 601 |
+| median | async | 1.6777 | 1.9032 | 593 |
+| median | commit | 1.7306 | 1.9762 | 570 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 44.53s
+
+exit 0

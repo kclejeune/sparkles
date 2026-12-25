@@ -10,9 +10,9 @@ pushes live diffs over SSE and WebSocket
 ([design](../specs/F13-incremental-views-and-provenance.md), [Querying](README.md)).
 
 Asynchronous table and [graph views](#graph-views) are core complete across branches,
-inferred data, provenance, MCP, language bindings, and the web UI. `maintenance: commit`
-and `onFailure: reject` return `unsupported-option`. Commit-time triggers and window
-witnesses remain open. Backups or clones restore views suspended
+inferred data, provenance, MCP, language bindings, and the web UI. Table views can also be
+[maintained at commit](#maintenance-at-commit). Commit-time graph views remain open.
+Backups or clones restore views suspended
 ([feature index](../FEATURES.md#querying),
 [limits](../guides-limitations.md#querying)).
 
@@ -76,6 +76,18 @@ sequenceDiagram
 
 Pages for different IDs may interleave. Unsubscribe with
 `{"id":"teams","unsubscribe":true}`, or close the socket to release all subscriptions.
+
+For a query with `ORDER BY`, each message that completes an answer carries a `resume` value
+to send as `after`, which names the order as well as the commit.
+
+### Maintenance at commit
+
+A table view defined with `"maintenance": "commit"` is maintained [inside each commit](../API.md#views-maintained-at-commit).
+No reader sees a commit without the view, and the pass adds its time to the write. The
+view's plan must be incremental throughout, and its dataset leaves group commit while
+the view exists. `"onFailure": "reject"` refuses a write that the view cannot follow with
+`409 view-maintenance`, where the default publishes the write and suspends the view.
+Such a view does not share its circuit with live queries.
 
 ### Graph views
 
@@ -141,7 +153,11 @@ access on every selected branch (or all branches for wildcards).
 ## Maintained property paths and ordered windows
 
 - **Property paths:** `+` and `*` over IRIs, inverses, sequences, and alternatives (~40 bytes per reachable pair, `VIEW_STATE` v2) revisit changed edges and handle deletion cycles. Zero-length closures track active nodes without extra state; `?`, negated sets, nested closures, and closures in sequences fall back to recomputation ([benchmarks](../benchmarks/writes/RESULTS.md#property-path-views)).
-- **Ordered windows:** top `k + m + max(k, 100)` rows are maintained for `ORDER BY` with `LIMIT k OFFSET m`, refilling on front deletions and hiding unprojected order keys. Live streams emit `position` ([benchmarks](../benchmarks/writes/RESULTS.md#ordered-windows-in-views)).
+- **Ordered windows:** the top `k + m + max(k, 100)` rows for `ORDER BY` with `LIMIT k OFFSET m` are kept in counted blocks, so a pass costs about the same at any offset. An exhausted reserve is refilled from maintained state or from the query engine's bounded top-k ([benchmarks](../benchmarks/writes/RESULTS.md#ordered-windows-in-views)).
+- **Other ordered queries:** `ORDER BY` without `LIMIT` keeps every row in order within the view's budget, and `DISTINCT` may be ordered by a variable it does not project. Each row of a window carries the witnesses of its input row.
+- **Unordered limits:** `LIMIT` without `ORDER BY` reports the first rows in the order of their N-Triples forms, compared column by column. The choice depends only on the data, and these rows have no positions.
+- **Reads in order:** `SERVICE view:read` returns an ordered view's rows in order, also for commits kept by `keepCommits`, and ties keep their order across checkpoints.
+- **Positions:** live streams emit `position`, including for queries evaluated again as a whole. Diffs merged by `coalesceMs` and the diff of a [resume](../API.md#live-queries) carry positions too.
 
 ## Access control, budgets, and mode changes
 
