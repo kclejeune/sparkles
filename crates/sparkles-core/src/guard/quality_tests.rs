@@ -1319,3 +1319,57 @@ fn equal_results_take_the_room_of_the_largest_in_any_order() {
         assert_eq!(bytes(&q), want);
     }
 }
+
+#[test]
+fn a_larger_equal_result_of_a_partial_write_becomes_the_one_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = open(dir.path(), 1);
+    let bytes = |q: &QualityLog| q.inner.lock().state.result_bytes;
+    let of = |n: usize| message("a", &"x".repeat(n));
+    establish(&q, 1, "cfg", vec![of(1)], totals(1));
+    // the write validates only the result it adds
+    q.committed(2, diff(vec![], vec![of(50)], 2));
+    assert_eq!(head(&q, 2), (2, false, of(50).json));
+    assert_eq!(bytes(&q), 2 * of(50).size());
+    let e = &timeline(&q).entries[1];
+    assert_eq!((e.introduced_count, e.resolved_count), (Some(1), Some(0)));
+    drop(q);
+    let q = open(dir.path(), 2);
+    assert_eq!(head(&q, 2), (2, false, of(50).json));
+    assert_eq!(bytes(&q), 2 * of(50).size());
+    // a smaller one leaves the details
+    q.committed(3, diff(vec![], vec![of(10)], 3));
+    assert_eq!(head(&q, 3), (3, false, of(50).json));
+    assert_eq!(bytes(&q), 3 * of(50).size());
+    // a larger one in place of one of the three, with a longer shape name
+    let mut long = of(80);
+    Arc::make_mut(&mut long.group).shape = "Longer".into();
+    q.committed(4, diff(vec![r("a", "S")], vec![long.clone()], 3));
+    assert_eq!(head(&q, 4), (3, false, long.json.clone()));
+    assert_eq!(bytes(&q), 3 * long.size());
+    let groups = q.head(4, |_| true).unwrap().unwrap().groups;
+    assert_eq!(groups, [(long.group.clone(), 3)]);
+    // a larger one that is left of two of them
+    let two = vec![r("a", "S"), r("a", "S")];
+    q.committed(5, diff(two, vec![of(200)], 2));
+    assert_eq!(head(&q, 5), (2, false, of(200).json));
+    assert_eq!(bytes(&q), 2 * of(200).size());
+    drop(q);
+    let q = open(dir.path(), 5);
+    assert_eq!(head(&q, 5), (2, false, of(200).json));
+    assert_eq!(bytes(&q), 2 * of(200).size());
+    // the commit that introduced the first of them stays
+    assert_eq!(at(&q, 5), Some(vec![f("a", None)]));
+}
+
+#[test]
+fn a_larger_equal_result_of_a_partial_write_counts_for_all_of_them() {
+    let half = MAX_RESULT_BYTES / 2 + 10;
+    let q = QualityLog::open(GuardLanguage::Shacl, None, 0, "cfg");
+    establish(&q, 1, "cfg", vec![message("a", "x")], totals(1));
+    // the two together would fit, and twice the larger one does not
+    q.committed(2, diff(vec![], vec![sized("a", half)], 2));
+    let head = q.head(2, |_| true).unwrap().unwrap();
+    assert!(head.results.is_none());
+    assert_eq!(head.groups[0].1, 2);
+}

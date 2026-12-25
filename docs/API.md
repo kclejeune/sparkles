@@ -11948,10 +11948,22 @@ file before it publishes the dataset.
 A configuration with `"record": false` takes effect even when the files of the old record
 cannot be removed. The server logs the failure and tries again when the dataset opens. When
 the new configuration is written but its directory cannot be synced, the request fails with
-an error that says so. The new guard is in force then, the files of the previous
-configuration stay in case a crash brings it back, and sending the request again cleans up.
-Until the files are gone, a configuration that turns the record on again is refused and
-the installed one stays in force.
+an error that says so. The new guard is in force then, no file of the previous
+configuration is removed, and sending the request again cleans up. Until the files are
+gone, a configuration that turns the record on again is refused and the installed one stays
+in force.
+
+The files that stay do not always bring the previous guard back after a crash. A
+standalone guard stores inline shapes in `validation-shapes.ttl` and a copied schema in
+`validation-schema.shex` or `validation-schema.json`. New shapes, or a new schema stored
+under the same name, replace that file before the new configuration is written. A crash or
+an error in between, or a crash after a failed sync, can therefore leave the previous
+configuration beside the new shapes or schema. The `copySha256` of a ShEx configuration
+does not match then, and writes are refused until the schema is set again. The `sha256` of
+SHACL shapes is not checked, so the next start validates with the new shapes under the
+previous settings until the configuration is set again. Shapes and schemas in named graphs
+and the format 4 list of guards, which holds its sources in `validation.json`, are not
+affected.
 
 The guard holds the results of the head in memory, for up to 50,000 results or 32 MiB,
 which counts equal results, each with the size of the largest of them. The size of a

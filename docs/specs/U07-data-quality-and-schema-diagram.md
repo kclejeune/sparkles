@@ -7,7 +7,7 @@
 > are searched for (Phase 2). The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
 > combines declared relationships with observed counts (Phase 3). The validation overlay
 > badges results on graph nodes and reads them from the record at the head (Phase 4).
-> Item 1767 holds the follow-ups.
+> Items 1767 and 1772 hold the follow-ups.
 >
 > **User docs:** [Data quality history](../API.md#data-quality-history),
 > [Quality card](../USAGE.md#the-quality-card),
@@ -554,7 +554,8 @@ names of its shapes, component and path. Results share those names in memory, so
 bound is conservative, and a state with long names is recorded as counts sooner than its
 memory requires. Equal results each count with the size of the largest of them, whose
 details the record keeps, so the first state, a later write and a replay agree on the
-size. Incremental writes add the grouping and hashing of the results they already have
+size. A write that validated only some of them replaces the details when it adds a larger
+one. Incremental writes add the grouping and hashing of the results they already have
 and one appended line. In strict mode a full validation adds a comparison with the state
 in memory. The write-path cost has not been measured, and item 1767 holds the
 measurement. `record: false` avoids the cost.
@@ -620,9 +621,11 @@ measurement. `record: false` avoids the cost.
 16. **Turning the record off.** The new guard is published together with its configuration
     file, and the old record's files are removed on a best-effort basis once the directory of
     that file is synced. A failed sync is an error for the caller, with the new guard in
-    force and every file of the previous configuration still there. Leftover files are
-    removed when the store opens. A configuration that turns the record on again is refused
-    while they exist, so a new record never continues an old one.
+    force and no file of the previous configuration removed. A shapes or schema file of the
+    same name has been replaced by then, as it was before this work, and item 1772 holds
+    that gap. Leftover files are removed when the store opens. A configuration that turns
+    the record on again is refused while they exist, so a new record never continues an old
+    one.
 17. **`revision`.** The timeline carries a text that differs after every change of the
     record. The card polls it, because two configurations at one commit can have equal
     counts.
@@ -638,6 +641,17 @@ Record on replication followers, carry the record into clones with their renumbe
 commits, refuse or mark a backfill whose shapes differ from those the record began with,
 and read the history through the Python, Node.js and JVM bindings, which now reach
 it through the HTTP routes only.
+
+**Crash-safe replacement of shapes and schema files (item 1772).** A standalone guard
+replaces `validation-shapes.ttl`, `validation-schema.shex` or `validation-schema.json` in
+place before it writes `validation.json`. A crash or an error between the two, or a crash
+after a failed directory sync, can leave the previous configuration beside the new source.
+ShEx then refuses writes because `copySha256` does not match. SHACL does not check
+`sha256`, so it validates with the new shapes under the previous settings, and the quality
+record takes them for the previous ones. Store each source under a name of its own that
+the configuration refers to, remove the old one after the configuration is durable, and
+check the digest of SHACL shapes when they are loaded. The name of the file is part of the
+on-disk format, so the change needs a new `validation.json` version.
 
 ### Phase 4 (2026-10-23)
 

@@ -294,10 +294,18 @@ pub struct QualityResult {
     pub json: String,
 }
 
+/// The order of equal results. The record keeps the details of the last one.
+type Rank<'a> = (usize, &'a str, &'a str, &'a Group);
+
 impl QualityResult {
     /// The bytes it counts with against [`MAX_RESULT_BYTES`].
     fn size(&self) -> usize {
         self.json.len() + self.focus.len() + self.group.size() + self.root.len()
+    }
+
+    /// Larger results come later, and the other fields make the order total.
+    fn rank(&self) -> Rank<'_> {
+        (self.size(), &*self.json, &*self.root, &*self.group)
     }
 }
 
@@ -622,7 +630,8 @@ enum Line {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resolved: Vec<(String, u32)>,
         /// results of the state before that stay with other details, such as another
-        /// failure of the same node and shape, or what is left of equal results
+        /// failure of the same node and shape, what is left of equal results, or a larger
+        /// result that is equal to them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         updated: Vec<Stored>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -682,6 +691,11 @@ impl Tracked {
     /// [`QualityResult::size`]
     fn size(&self) -> usize {
         self.json.len() + self.focus.len() + self.group.size() + self.root.len()
+    }
+
+    /// [`QualityResult::rank`]
+    fn rank(&self) -> Rank<'_> {
+        (self.size(), &*self.json, &*self.root, &*self.group)
     }
 
     /// The bytes a copy takes.
@@ -2280,16 +2294,22 @@ impl Inner {
             let had = left.remove(&k).unwrap_or(0);
             // When every result with the key was validated, the record keeps the details of
             // `r`, as it would for a state it starts with. Otherwise its details stay, and
-            // are marked when a result goes.
-            if let Some(t) = results.get(&k)
-                && t.count == had
-                && (had > n
-                    || t.stale
-                    || *t.json != *r.json
-                    || t.group != r.group
-                    || t.root != r.root)
-            {
-                updated.push((k, r.clone(), had.min(n)));
+            // are marked when a result goes, unless `r` is larger: equal results all count
+            // with the size of the largest.
+            if let Some(t) = results.get(&k) {
+                let stay = t.count.saturating_sub(had.saturating_sub(n));
+                let replaced = if t.count == had {
+                    had > n
+                        || t.stale
+                        || *t.json != *r.json
+                        || t.group != r.group
+                        || t.root != r.root
+                } else {
+                    r.rank() > t.rank()
+                };
+                if replaced && stay > 0 {
+                    updated.push((k, r.clone(), stay));
+                }
             }
             if n > had {
                 introduced.push((k, r, n - had));
@@ -2538,9 +2558,6 @@ fn stored(r: QualityResult, count: u32, since: Option<u64>, after: Option<u64>) 
 /// Equal results together, with how many there are. The one kept is the largest, whatever
 /// their order, so that the size of a state does not depend on how the record got there.
 fn merge(results: Vec<QualityResult>) -> FxHashMap<u128, (QualityResult, u32)> {
-    fn rank(r: &QualityResult) -> (usize, &str, &str, &Group) {
-        (r.size(), r.json.as_str(), &*r.root, &*r.group)
-    }
     let mut out: FxHashMap<u128, (QualityResult, u32)> = FxHashMap::default();
     for r in results {
         match out.entry(r.key) {
@@ -2550,7 +2567,7 @@ fn merge(results: Vec<QualityResult>) -> FxHashMap<u128, (QualityResult, u32)> {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 let (kept, n) = e.get_mut();
                 *n += 1;
-                if rank(&r) > rank(kept) {
+                if r.rank() > kept.rank() {
                     *kept = r;
                 }
             }
