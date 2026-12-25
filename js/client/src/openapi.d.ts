@@ -17916,11 +17916,11 @@ export interface operations {
     };
     oidcFrontchannelLogout: {
         parameters: {
-            query?: {
+            query: {
                 /** @description The provider's issuer. */
-                iss?: string;
+                iss: string;
                 /** @description The provider's session id. */
-                sid?: string;
+                sid: string;
             };
             header?: never;
             path?: never;

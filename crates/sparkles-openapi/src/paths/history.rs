@@ -959,8 +959,8 @@ pub(super) fn auth(p: &mut Paths) {
 
         GET "/$/auth/oidc/frontchannel-logout" => "oidcFrontchannelLogout", "OIDC front-channel logout"
             .doc("OpenID Connect Front-Channel Logout 1.0: a page of the provider embeds this address in a frame, which ends the session with that `sid`. An unknown `sid` gets the same answer.")
-            .q_str("iss", "The provider's issuer.")
-            .q_str("sid", "The provider's session id.")
+            .q_req_str("iss", "The provider's issuer.")
+            .q_req_str("sid", "The provider's session id.")
             .resp("200", "An empty page.", None)
             .json("400", "A missing parameter.", "OAuthError");
     }}
