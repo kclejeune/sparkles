@@ -2375,6 +2375,11 @@ enum ReadChange {
     Promote,
     Follow(uuid::Uuid),
     Reload,
+    /// Replace the materialization with one of an empty dataset.
+    RunEmpty,
+    /// Keep a publisher of the record waiting until the test sends to the channel. The
+    /// second channel says whether it did so in time.
+    Publish(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<bool>),
 }
 
 static READ_CHANGES: parking_lot::Mutex<std::collections::BTreeMap<(u64, bool), ReadChange>> =
@@ -2398,6 +2403,37 @@ pub(crate) fn change_on_read(ds: &sparkles_runtime::state::Dataset, decided: boo
             ds.store.adopt_lineage(id, &[fork]).unwrap();
         }
         Some(ReadChange::Reload) => ds.dataset.reload_followed_settings().unwrap(),
+        Some(ReadChange::RunEmpty) => {
+            ds.dataset.update("CLEAR ALL").unwrap();
+            // full RDFS infers its axioms even from no data
+            let request = sparkles::reasoning::ReasonRequest {
+                profile: sparkles_reasoner::Profile::RdfsSimple,
+                ..Default::default()
+            };
+            let record = ds.dataset.reasoning().run(&request).unwrap().record;
+            assert_eq!(record.inferred, 0);
+        }
+        Some(ReadChange::Publish(release, released)) => {
+            let record = ds.dataset.reasoning_record();
+            let (held, holds) = std::sync::mpsc::channel();
+            let dataset = ds.dataset.clone();
+            std::thread::spawn(move || {
+                let guard = dataset.state().read_reasoning();
+                held.send(()).unwrap();
+                // the limit ends a read that waits for the publisher
+                let in_time = release.recv_timeout(Duration::from_secs(10)).is_ok();
+                drop(guard);
+                let _ = released.send(in_time);
+            });
+            holds.recv().unwrap();
+            let dataset = ds.dataset.clone();
+            std::thread::spawn(move || dataset.state().set_reasoning(record).unwrap());
+            let began = Instant::now();
+            while ds.try_with_reasoning(|_| ()).is_some() {
+                assert!(began.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        }
         None => {}
     }
 }
@@ -2674,6 +2710,71 @@ async fn auto_omits_the_followed_replacements_count() {
 #[tokio::test]
 async fn streaming_auto_omits_the_followed_replacements_count() {
     check_live_reload("streaming").await;
+}
+
+/// An `auto` read states what its executor decided. It looks nothing up that a publisher
+/// of the record could hold.
+#[tokio::test]
+async fn auto_headers_do_not_wait_for_a_publisher() {
+    for execution in ["auto", "streaming"] {
+        for fresh in [true, false] {
+            let (_dir, ds, app) = warning_fixture();
+            if fresh {
+                ds.dataset
+                    .update("DELETE DATA { <http://ex.org/y> a <http://ex.org/C> }")
+                    .unwrap();
+                let request = sparkles::reasoning::ReasonRequest::default();
+                ds.dataset.reasoning().run(&request).unwrap();
+            }
+            let before = (!fresh).then_some("stale; commits-since=1");
+            assert_eq!(auto_warning(&app, execution).await.as_deref(), before);
+            let (release, wait) = std::sync::mpsc::channel();
+            let (done, released) = std::sync::mpsc::channel();
+            READ_CHANGES
+                .lock()
+                .insert((ds.open_id, true), ReadChange::Publish(wait, done));
+            let retained = auto_warning(&app, execution).await;
+            let _ = release.send(());
+            assert!(released.recv().unwrap(), "the {execution} read waited");
+            assert_eq!(retained.as_deref(), (!fresh).then_some("stale"));
+        }
+    }
+}
+
+/// A run that infers nothing and ends after the read's snapshot was pinned is not the run
+/// whose inferences were cleared before it.
+#[tokio::test]
+async fn a_later_empty_run_is_no_evidence_for_an_earlier_live_read() {
+    for execution in ["auto", "streaming"] {
+        for reasoning in ["materialized", "auto"] {
+            let (_dir, ds, app) = warning_fixture();
+            ds.dataset
+                .update("CLEAR GRAPH <urn:x-sparkles:inferred>")
+                .unwrap();
+            let pinned = ds.store.snapshot().commit;
+            READ_CHANGES
+                .lock()
+                .insert((ds.open_id, true), ReadChange::RunEmpty);
+            let uri = format!(
+                "/t/sparql?receipt=true&nocache=true&execution={execution}&reasoning={reasoning}"
+            );
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/sparql-query")
+                .header(header::ACCEPT, "application/sparql-results+json")
+                .body(Body::from("ASK { ?s a <http://ex.org/C> }"))
+                .unwrap();
+            let (response, headers) = send_h(&app, request).await;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+            let record = ds.dataset.reasoning_record().unwrap();
+            assert_eq!(record.inferred, 0);
+            assert!(record.commit.unwrap() > pinned);
+            let receipt = headers["sparkles-read-receipt"].to_str().unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(receipt).unwrap();
+            assert_eq!(receipt["commit"], pinned);
+            assert_eq!(receipt["evidenceSource"], "asserted", "{receipt}");
+            assert!(!headers.contains_key("sparkles-inferences"));
+        }
+    }
 }
 
 fn make_replica(ds: &sparkles_runtime::state::Dataset) {

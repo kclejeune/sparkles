@@ -466,6 +466,18 @@ impl DatasetState {
         Some(InferenceWarning::Stale(at.checked_sub(commit)))
     }
 
+    /// What `f` finds in the current reasoning record, or `None` while a publisher holds
+    /// or waits for it.
+    #[doc(hidden)]
+    pub fn try_with_reasoning<T>(
+        &self,
+        f: impl FnOnce(Option<&ReasoningRecord>) -> T,
+    ) -> Option<T> {
+        self.reasoning
+            .try_read()
+            .map(|record| f(record.value.as_ref()))
+    }
+
     /// Count commits for an already established stale read.
     #[doc(hidden)]
     pub fn try_reasoning_commits_since(&self, revision: u64, at: u64) -> Option<u64> {
@@ -3550,11 +3562,15 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let writer = ds.inner.reasoning.write();
-            scope.spawn(|| tx.send(warning(9)).unwrap());
+            scope.spawn(|| {
+                let recorded = ds.state().try_with_reasoning(|r| r.is_some());
+                tx.send((warning(9), recorded)).unwrap()
+            });
             let result = rx.recv_timeout(std::time::Duration::from_secs(3));
             drop(writer);
-            assert_eq!(result, Ok(None));
+            assert_eq!(result, Ok((None, None)));
         });
+        assert_eq!(ds.state().try_with_reasoning(|r| r.is_some()), Some(true));
         ds.state().set_reasoning(Some(record.clone())).unwrap();
         assert_eq!(count(9), None);
         assert_eq!(warning(9), None);

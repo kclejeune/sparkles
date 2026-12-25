@@ -112,30 +112,37 @@ impl Read<'_> {
                 !self.opts.default_graph_extra.is_empty(),
                 Applied::reads_inferred,
             );
-        if !may_read_inferences(access) || !(overlay || sources.inferred_graph) {
+        if !(overlay || sources.inferred_graph) || !self.execution.may_read_inferences() {
             return Inferences(None);
         }
-        let record = self.ds.dataset.reasoning().record();
+        // The executor's decision needs no lookup of the record, which could wait for a
+        // publisher.
+        let executed = self.applied.filter(|a| a.reads_inferred());
+        if !wanted && (executed.is_some() || self.historical) && self.stale_read().is_none() {
+            return Inferences(None);
+        }
         let mut stored = if self.historical {
-            self.past(record.as_ref())
+            self.past()
+        } else if let Some(applied) = executed {
+            self.executed(applied)
         } else {
-            self.live(record.as_ref())
+            let record = self.ds.dataset.reasoning().record();
+            Stored::recorded(self.ds, record.as_ref(), self.commit)
         };
-        if !wanted && (!stored.reported || stored.freshness == ReasoningFreshness::Fresh) {
+        if !wanted && stored.freshness == ReasoningFreshness::Fresh {
             return Inferences(None);
         }
-        // An overlay of a run that inferred nothing still counts, since a later run could
-        // infer more. A caller whose protections hide triples is not told of such a run,
-        // which would set it apart from a run whose inferences are all hidden.
-        let empty_run = overlay
-            && access.is_none_or(|a| !a.hides_triples())
-            && record
-                .as_ref()
-                .is_some_and(|r| r.inferred == 0 && (!self.historical || self.wrote(r)));
         // An index that cannot be read counts as having inferences, since the receipt then
         // claims less.
-        if !empty_run && !self.execution.holds_inferences().unwrap_or(true) {
-            return Inferences(None);
+        if !self.execution.holds_inferences().unwrap_or(true) {
+            // An overlay of a run that inferred nothing still counts, since a later run
+            // could infer more. A caller whose protections hide triples is not told of such
+            // a run, which would set it apart from a run whose inferences are all hidden.
+            let empty_run =
+                overlay && access.is_none_or(|a| !a.hides_triples()) && self.empty_run();
+            if !empty_run {
+                return Inferences(None);
+            }
         }
         // the count would tell a restricted caller of commits that its grants hide
         if restricted(access) {
@@ -144,10 +151,19 @@ impl Read<'_> {
         Inferences(Some(stored))
     }
 
-    /// Whether the run of `record`, the dataset's last, wrote the inferences of the read's
-    /// commit.
+    /// Whether the run of `record`, the dataset's last, can have written the inferences of
+    /// the read's commit. A record without a commit is older than the live state, and its
+    /// place among past states is unknown.
     fn wrote(&self, record: &ReasoningRecord) -> bool {
-        record.commit.is_some_and(|c| c <= self.commit)
+        record.commit.map_or(!self.historical, |c| c <= self.commit)
+    }
+
+    /// Whether the run that wrote the inferences of the read's commit inferred nothing. A
+    /// record that is being replaced tells nothing of that run.
+    fn empty_run(&self) -> bool {
+        self.ds
+            .try_with_reasoning(|r| r.is_some_and(|r| r.inferred == 0 && self.wrote(r)))
+            .unwrap_or(false)
     }
 
     /// The executor's finding when it read a materialization that is not known to be fresh.
@@ -160,9 +176,13 @@ impl Read<'_> {
     /// The inferences of a past state. The record describes the head's, and the executor
     /// decides by that record, so neither tells which run wrote the inferences of a past
     /// state. A stale read is known to be one only when no later run replaced them.
-    fn past(&self, record: Option<&ReasoningRecord>) -> Stored {
+    fn past(&self) -> Stored {
         let warning = self.stale_read();
-        let stale = warning == Some(ReadWarning::Stale) && record.is_some_and(|r| self.wrote(r));
+        let stale = warning == Some(ReadWarning::Stale)
+            && self
+                .ds
+                .try_with_reasoning(|r| r.is_some_and(|r| self.wrote(r)))
+                .unwrap_or(false);
         Stored {
             freshness: if stale {
                 ReasoningFreshness::Stale
@@ -174,15 +194,10 @@ impl Read<'_> {
         }
     }
 
-    /// The inferences of the live state. Only the executor saw the pinned generation, so
-    /// its decision comes before a lookup by commit, which can describe a replacement at
-    /// the same position.
-    fn live(&self, record: Option<&ReasoningRecord>) -> Stored {
-        let mut stored = Stored::recorded(self.ds, record, self.commit);
-        let Some(applied) = self.applied.filter(|a| a.reads_inferred()) else {
-            return stored;
-        };
-        (stored.freshness, stored.commits_since) = match self.stale_read() {
+    /// The live inferences that the executor read. Only it saw the pinned generation, and
+    /// a lookup by commit can describe a replacement at the same position.
+    fn executed(&self, applied: &Applied) -> Stored {
+        let (freshness, commits_since) = match self.stale_read() {
             Some(ReadWarning::Unknown) => (ReasoningFreshness::Unknown, None),
             // the unchanged record adds the count if its UUID still matches in one guarded
             // read
@@ -193,11 +208,20 @@ impl Read<'_> {
             ),
             None => (ReasoningFreshness::Fresh, None),
         };
-        let replaced = record.is_some_and(|r| r.commit.is_some_and(|c| c > self.commit));
-        if let Some(profile) = applied.profile.as_ref().filter(|_| !replaced) {
-            stored.profile.clone_from(profile);
+        // The executor's profile is that of the record it found. A run that replaced the
+        // record after the snapshot was pinned did not write what the read saw.
+        let unchanged = self.revision == Some(self.ds.dataset.query_config_revision())
+            || self
+                .ds
+                .try_with_reasoning(|r| r.is_none_or(|r| self.wrote(r)))
+                .unwrap_or(false);
+        let profile = applied.profile.clone().filter(|_| unchanged);
+        Stored {
+            profile: profile.unwrap_or_else(|| UNRECORDED.to_string()),
+            freshness,
+            commits_since,
+            reported: true,
         }
-        stored
     }
 
     /// The receipt of the answer in the Sparkles JSON format when it is `native`, of at

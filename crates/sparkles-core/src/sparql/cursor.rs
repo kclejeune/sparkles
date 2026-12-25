@@ -2471,15 +2471,29 @@ impl QueryExecution {
             Self::Eager(r) | Self::Ask(r) => r.result().read_warning(),
         }
     }
+    fn ctx(&self) -> &super::ctx::Ctx {
+        match self {
+            Self::Select(c) => &c.ctx,
+            Self::Graph(c) => c.ctx(),
+            Self::Eager(r) | Self::Ask(r) => &r.result().inner.ctx,
+        }
+    }
+    /// Whether this execution's caller may read the graph of materialized inferences. The
+    /// execution's policy decides, whose guards are bound to the snapshot it reads.
+    #[doc(hidden)]
+    pub fn may_read_inferences(&self) -> bool {
+        let policy = self.ctx().graphs.as_ref();
+        policy.is_none_or(|a| a.read.allows_named_iri(crate::INFERRED_GRAPH))
+    }
     /// Whether the materialized inferences that this execution's caller sees have a quad.
-    /// The execution reads a snapshot without the quads that the caller's grants hide.
+    /// The policy decides on the graph, and the snapshot lacks the quads that the caller's
+    /// protections hide.
     #[doc(hidden)]
     pub fn holds_inferences(&self) -> Result<bool> {
-        super::evidence::holds_inferences(match self {
-            Self::Select(c) => &c.ctx.snap,
-            Self::Graph(c) => c.snapshot(),
-            Self::Eager(r) | Self::Ask(r) => &r.result().inner.ctx.snap,
-        })
+        if !self.may_read_inferences() {
+            return Ok(false);
+        }
+        super::evidence::holds_inferences(&self.ctx().snap)
     }
     /// Whether this execution's query calls a graph algorithm.
     pub fn uses_algorithms(&self) -> bool {

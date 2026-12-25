@@ -263,6 +263,43 @@ mod tests {
     }
 
     #[test]
+    fn an_execution_applies_its_graph_policy() {
+        use crate::access::{GraphAccess, Graphs};
+        use crate::sparql::cursor::query_execution;
+        use crate::store::{Store, StoreOptions};
+        let store = Store::in_memory(StoreOptions::default());
+        let data = "INSERT DATA { GRAPH <urn:x-sparkles:inferred> { <urn:s> <urn:p> <urn:o> } }";
+        crate::sparql::update::update(&store, data, &QueryOptions::default()).unwrap();
+        let hidden = Graphs::All.without_iri(INFERRED_GRAPH);
+        for (read, seen) in [
+            (None, true),
+            (Some(Graphs::All), true),
+            (Some(hidden), false),
+        ] {
+            let opts = QueryOptions {
+                graphs: read.map(|g| std::sync::Arc::new(GraphAccess::graphs(g, Graphs::none()))),
+                ..Default::default()
+            };
+            for query in [
+                "SELECT * { ?s ?p ?o }",
+                "ASK { ?s ?p ?o }",
+                "CONSTRUCT WHERE { ?s ?p ?o }",
+            ] {
+                let execution = query_execution(
+                    store.snapshot(),
+                    query,
+                    &opts,
+                    &Default::default(),
+                    super::super::ExecutionMode::Auto,
+                )
+                .unwrap();
+                assert_eq!(execution.may_read_inferences(), seen, "{query}");
+                assert_eq!(execution.holds_inferences().unwrap(), seen, "{query}");
+            }
+        }
+    }
+
+    #[test]
     fn inferences_are_quads_and_not_a_mention() {
         use crate::store::{Store, StoreOptions};
         let store = Store::in_memory(StoreOptions::default());
