@@ -5,8 +5,8 @@
 
 pub use sparkles_core::{
     access, algo, annotations, branch, commit, error, explain, geo, guard, history, holds, managed,
-    outbound, patch, patterns, preview, rank, replication, sparql, store, stored, syntaxes, task,
-    text, trix, validation, vector, vocab, xsd,
+    outbound, patch, patterns, preview, rank, read_receipt, replication, sparql, store, stored,
+    syntaxes, task, text, trix, validation, vector, vocab, xsd,
 };
 #[doc(hidden)]
 pub use sparkles_core::{

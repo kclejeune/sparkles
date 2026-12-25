@@ -37,6 +37,7 @@ pub mod patch;
 pub mod patterns;
 pub mod preview;
 pub mod rank;
+pub mod read_receipt;
 pub mod reifiers;
 pub mod replication;
 pub mod sparql;
