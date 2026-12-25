@@ -9,7 +9,7 @@ restart loops. Pair health probes with Prometheus metrics, OpenTelemetry exports
 logs and notification channels.
 
 ```mermaid
-flowchart TD
+flowchart LR
     srv["Sparkles server"] --> probes["Liveness and readiness probes"]
     srv --> metrics["Prometheus (/$/metrics) + OTel"]
     srv --> logs["Access (X-Request-Id) + audit logs"]

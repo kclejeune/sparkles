@@ -61,7 +61,6 @@ const summaries = new Map([
   ["Named graph: ops:telemetry-feed", "The default graph stores the platform catalog while the named graph ops:telemetry-feed isolates the alias link and active incident from live telemetry."],
   ["SPARQL pattern", "Evaluating a triple pattern matches its fixed subject and predicate against stored edges and binds the variable ?dep to each matching target node."],
   ["Asserted facts across graphs", "OWL 2 RL combines the default catalog with the telemetry alias via transitivity to infer ops:RequiresHumanApproval, which then conflicts with an asserted ops:AutoDeployEligible claim."],
-  ["ops:ledger-db", "Checkout depends on billing-api, which depends on ledger-db, a PII store. Shared IRIs join the triples into one graph."],
   ["Rule closure refresh", "Materialized reasoning writes derived triples ahead of queries, while RDFS on read, demand derivation, and OWL 2 QL rewriting run at query time."],
   ["Reciprocal rank fusion", "Hybrid search merges ranked BM25 full-text hits and HNSW vector hits with reciprocal rank fusion before joining with SPARQL patterns."],
   ["Source store or tables", "A migration exports RDF or tables, bulk loads a fresh Sparkles store, configures rules and grants, verifies counts and answers, then cuts over while keeping the source for rollback."],

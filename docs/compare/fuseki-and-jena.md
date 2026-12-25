@@ -17,7 +17,7 @@ How do Fuseki configuration files, TDB2 storage and Jena clients map onto a Spar
 deployment?
 
 ```mermaid
-flowchart TD
+flowchart LR
   F["Fuseki config.ttl + shiro.ini"] --> I["sparkles config import fuseki"]
   T["TDB2 directory"] --> D["tdb2.tdbdump to N-Quads"]
   I --> S["sparkles serve + auth.toml"]

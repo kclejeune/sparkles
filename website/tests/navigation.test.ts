@@ -52,7 +52,7 @@ test("each docs section opens with a landing page that links to its focused page
   }
 });
 
-test("the quick start links to learn and use cases, museum is removed, and the workbench sits in the docs", () => {
+test("the quick start links to learn and use cases and the workbench sits in the docs", () => {
   assert.equal(DOC_PAGES.find(({ id }) => id === "learn"), undefined);
   assert.equal(DOC_PAGES.find(({ id }) => id.startsWith("examples/museum")), undefined);
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);

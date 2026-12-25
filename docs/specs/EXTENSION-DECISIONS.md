@@ -58,7 +58,7 @@ Reopen this proposal only when all three conditions hold:
 
 ### Real task
 
-Before merging a branch that edits ontology axioms, identity links, or cited claims, a team needs role-scoped assertions verifying that critical application queries preserve expected row multiplicities, unbound values, citations, freshness, and explicitly allowed diffs. Structural SHACL or ShEx validation alone cannot catch a shape-valid edit—such as an `owl:sameAs` link in the [museum collection](../examples/museum/README.md)—that silently pulls an erroneous record into a downstream catalog query.
+Before merging a branch that edits ontology axioms, identity links, or cited claims, a team needs role-scoped assertions verifying that critical application queries preserve expected row multiplicities, unbound values, citations, freshness, and explicitly allowed diffs. Structural SHACL or ShEx validation alone cannot catch a shape-valid edit—such as an `owl:sameAs` alias linking two services—that silently pulls an unexpected dependency into a downstream policy query.
 
 ### Simplest existing way today
 

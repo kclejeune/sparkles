@@ -4,7 +4,7 @@ description: Turn domain policy into OWL axioms, derive facts with formal proofs
 
 # Ontologies and reasoning
 
-The cross-graph query on the [previous page](sparql.md#querying-across-named-graphs-and-annotations)
+The cross-graph query on the [previous page](sparql.md#named-graphs-and-annotations)
 hard-coded two domain rules inside one path expression: dependencies are transitive (`+`),
 and `owl:sameAs` links work in both directions. Repeating those rules in every query breaks
 as soon as another tool omits a branch or security policy adds a new store class.
@@ -25,7 +25,7 @@ acts on conflicting beliefs.
   axioms and data for its supported profile. Every derived triple carries a verifiable proof
   to explicit inputs, and OWL classifiers report whether coverage is complete or partial.
 
-## Turning deployment policy into derived facts and proofs
+## Derived facts and proofs
 
 Facts split across the default catalog and live telemetry combine under OWL 2 RL rules to
 derive a deployment approval requirement and catch a conflicting agent write.
@@ -68,7 +68,7 @@ ordinary Turtle triples:
   resource creates a logical contradiction.
 
 Write `ops-policy.ttl`, load it alongside `ops-memory.trig` from
-[RDF graphs](rdf-graphs.md#named-graphs-and-loading-the-operations-memory) into `./ops-rules`,
+[RDF graphs](rdf-graphs.md#named-graphs-and-the-operations-dataset) into `./ops-rules`,
 and materialize inferences across both the default graph and `ops:telemetry-feed`:
 
 ```sh
@@ -140,7 +140,7 @@ Reading bottom to top, each rule points back to its source graph:
 
 The proof identifies the source triple or axiom to edit if the conclusion is disputed.
 
-## Catching a contradiction before an agent acts
+## Contradiction checks
 
 Suppose an agent reads an outdated ticket and marks `ops:refund-worker` as eligible for
 automatic deployment:

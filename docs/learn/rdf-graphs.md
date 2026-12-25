@@ -179,7 +179,7 @@ model as RDF-star):
 - **Reification does not assert truth:** writing only the `rdf:reifies` triples records
   metadata about a disputed or retired claim without asserting the claim itself.
 
-## Named graphs and loading the operations memory
+## Named graphs and the operations dataset
 
 Reifiers annotate individual edges. When an entire feed or review pipeline arrives as one
 batch, RDF isolates it in a **named graph**, turning each triple into a four-tuple
@@ -190,7 +190,7 @@ Keeping the curated catalog separate from live telemetry splits the alias link a
 graph boundary:
 
 ```mermaid
-flowchart TD
+flowchart LR
     subgraph defaultGraph["Default graph (platform catalog)"]
         rw["ops:refund-worker"] -->|"ops:dependsOn"| pg["ops:payments-gateway"]
         co["ops:checkout"] -->|"ops:dependsOn"| ba["ops:billing-api"]

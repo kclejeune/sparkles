@@ -11,7 +11,7 @@ Queries combine pattern matching with relational operators such as projection, f
 optional joins, union, and aggregation.
 
 Every command on this page runs against the `./ops-memory` store created in
-[Named graphs and loading the operations memory](rdf-graphs.md#named-graphs-and-loading-the-operations-memory).
+[Named graphs and the operations dataset](rdf-graphs.md#named-graphs-and-the-operations-dataset).
 
 ## Basic triple patterns and implicit joins
 
@@ -51,7 +51,7 @@ while portable query files declare every `PREFIX` explicitly at the top.
 When two triple patterns inside `WHERE` share a variable name, SPARQL joins them on that
 variable automatically without a `JOIN` keyword or foreign-key column.
 
-## Filtering, optional edges, and alternatives
+## Filters, optional edges, and alternatives
 
 Real operational graphs mix languages and omit attributes on incomplete records.
 
@@ -178,7 +178,7 @@ In default CBD mode, Sparkles returns all outgoing triples for both services, th
 for the maintenance window on `ops:checkout`, and the RDF 1.2 reifier annotating the
 database dependency on `ops:billing-api`.
 
-## Querying across named graphs and annotations
+## Named graphs and annotations
 
 A plain `WHERE` block reads only the default graph, which hides facts isolated in external
 feeds.

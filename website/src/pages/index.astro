@@ -560,11 +560,11 @@ const conformance = [
               A knowledge graph links facts across sources with shared global identifiers.
               Deterministic OWL reasoning derives implied facts with inspectable proofs and
               catches contradictions, while versioned branches isolate changes and preserve
-              the commit history behind every answer.
+              the commit history behind an answer.
             </p>
             <p class="mt-3 text-[0.875rem] leading-relaxed text-muted-foreground">
               In this software operations and agent-memory example, an assistant checks
-              whether <code>refund-worker</code> is safe to auto-deploy across a service
+              whether <code>refund-worker</code> is safe to auto-deploy, using a service
               catalog, a live telemetry alias mapping <code>payments-gateway</code> to{" "}
               <code>billing-api</code>, and OWL policy rules for PII databases.
             </p>
@@ -595,8 +595,8 @@ const conformance = [
             <div class="sp-snippets p-3 sm:p-4">
               <Tabs syncKey="sparkles-flagship">
                 <TabItem label="Graph & policy"><a class="sp-link text-xs" href={href("/getting-started/#local-quick-start")}>Run this example locally →</a><Code code={flagshipSnippets.policy} lang="turtle" /></TabItem>
-                <TabItem label="Proof trace"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#turning-deployment-policy-into-derived-facts-and-proofs")}>Full derivation walkthrough →</a><Code code={flagshipSnippets.proof} lang="text" /></TabItem>
-                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#catching-a-contradiction-before-an-agent-acts")}>Catching a contradiction before an agent acts →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
+                <TabItem label="Proof trace"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#derived-facts-and-proofs")}>Full derivation walkthrough →</a><Code code={flagshipSnippets.proof} lang="text" /></TabItem>
+                <TabItem label="Contradiction"><a class="sp-link text-xs" href={href("/learn/ontologies-and-reasoning/#contradiction-checks")}>Contradiction checks walkthrough →</a><Code code={flagshipSnippets.conflict} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>

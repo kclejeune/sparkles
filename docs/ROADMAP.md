@@ -1,9 +1,9 @@
 # Roadmap
 
-A museum has two records for an artist. If a curator links them, which works
-will gain a new attribution? What will change in the public catalog? If the
-curator later discovers a mistake, can someone still explain why yesterday’s
-catalog gave a different answer?
+A platform catalog and a live telemetry feed record two names for the same
+service. If an operator links them, which downstream services inherit a policy
+requirement? What changes in deployment checks? If a team later reverts an
+alias, can someone still explain why yesterday's check gave a different answer?
 
 Graphs and ontologies make those questions expressible, yet answering them
 often means copying data between an ontology editor, a database and application
@@ -11,8 +11,8 @@ code, then reconstructing which version each tool saw. Sparkles brings modeling,
 reasoning and querying onto one versioned graph.
 
 Fast reasoning and query execution keep consequence checks inside the editing
-loop. A curator can see what an edit implies before accepting it, even as a
-collection grows.
+loop. A team can see what an edit implies before accepting it, even as a graph
+grows.
 
 The [feature guide](FEATURES.md) explains what works today. Looking for a
 numbered item or an older bookmark? The [engineering index](ROADMAP-DETAILS.md#contents)

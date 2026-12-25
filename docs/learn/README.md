@@ -30,18 +30,19 @@ flowchart TD
   RDF 1.2 statement annotations for provenance.
 - **SPARQL:** matches graph patterns, follows variable-depth property paths, updates
   atomically, and reads historical commits in Sparkles.
-- **RDFS and OWL:** derive implied facts deterministically, print step-by-step proofs, and
-  flag contradictions with a non-zero `--check` exit status.
+- **RDFS and OWL:** store domain rules as triples beside the data so Sparkles derives
+  implied facts deterministically, prints step-by-step proofs, and exits non-zero when
+  `--check` finds a contradiction.
 - **SHACL and ShEx:** check closed-world structural contracts, report failing nodes and
   paths, and block invalid writes when configured as a write guard.
 
 ## Lessons
 
 All three lessons run locally against the `sparkles` binary with no server or language
-model, building one operations graph (`ops-memory`) where a service catalog, a telemetry
-alias, and OWL policy rules reveal a hidden PII dependency and block an unsafe
-auto-deployment. See [source build](../get-started/install.md#source-build) to install the
-CLI.
+model. Together they build one operations graph (`ops-memory`) where a service catalog, a
+telemetry alias, and OWL policy rules reveal a hidden personally identifiable information
+(PII) dependency and flag a conflicting auto-deploy claim. See
+[source build](../get-started/install.md#source-build) to install the CLI.
 
 1. **[RDF graphs](rdf-graphs.md):** triples, global IRIs, Turtle prefixes, RDF 1.2 term
    kinds, statement annotations, named graphs, common predicates, and the vocabulary stack.

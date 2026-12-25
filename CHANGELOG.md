@@ -544,7 +544,7 @@ tracked in `docs/ROADMAP-DETAILS.md`.
 
 #### Complete the workflows
 
-Step 3 covers the [museum workflows](docs/examples/museum/README.md) for
+Step 3 covers the museum workflows for
 curating an identity change, tracking query results, replaying a corrected
 claim and restoring a collection. Item 971 completed the reasoning checks
 in `16f7dee53` through `55cfccef0`. OWL RL materialization and query sessions
