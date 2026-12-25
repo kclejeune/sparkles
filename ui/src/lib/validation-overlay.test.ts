@@ -341,7 +341,8 @@ describe('requests', () => {
       severity: uri(`http://www.w3.org/ns/shacl#${severity}`),
       messages: [severity],
     });
-    const calls: string[] = [];
+    let calls: string[] = [];
+    let kept: object = { count: 2 };
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
@@ -350,7 +351,7 @@ describe('requests', () => {
           url.includes('/results')
             ? {
                 total: 1,
-                results: [{ key: 'k', count: 2, introducedIn: 4, result: result('Warning') }],
+                results: [{ key: 'k', introducedIn: 4, result: result('Warning'), ...kept }],
               }
             : { conforms: false, results: [result('Warning'), result('Violation')] },
           { headers: mainHeaders },
@@ -360,6 +361,15 @@ describe('requests', () => {
     const { results } = await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
     expect(calls).toEqual(['/$/validation/ds/results', '/ds/shacl']);
     expect(results.map((r) => r.severity)).toEqual(['warning', 'violation']);
+    // one is left, and the record does not know which
+    calls = [];
+    kept = { count: 1, stale: true };
+    await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
+    expect(calls).toEqual(['/$/validation/ds/results', '/ds/shacl']);
+    calls = [];
+    kept = { count: 1 };
+    await validateNodes('ds', { kind: 'guard' }, 'shacl', [uri(EX + 'n')]);
+    expect(calls).toEqual(['/$/validation/ds/results']);
   });
 
   it('validates when the record lacks the head, has more results, or is not the guard', async () => {

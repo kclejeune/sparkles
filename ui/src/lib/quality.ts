@@ -68,6 +68,13 @@ export function drawnSeverities(ps: QualityPoint[], language: 'shacl' | 'shex'):
   return SEVERITIES.filter((s) => s === 'violation' || ps.some((p) => p.counts && p.counts[s] > 0));
 }
 
+/**
+ * What a poll compares to find that the record or the head moved. The counts do not tell:
+ * two configurations of one commit can find as many results.
+ */
+export const timelineStamp = (t: Pick<ValidationTimeline, 'head' | 'current' | 'revision'>) =>
+  JSON.stringify([t.head, t.current, t.revision]);
+
 /** A time axis needs the time of every commit. */
 export const hasTimes = (ps: QualityPoint[]) => ps.every((p) => p.time !== null);
 

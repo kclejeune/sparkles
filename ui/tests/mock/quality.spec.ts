@@ -27,6 +27,7 @@ const TIMELINE = {
   language: 'shacl',
   head: 7,
   current: true,
+  revision: '1-1',
   firstCommit: 3,
   recordedFrom: 3,
   more: false,

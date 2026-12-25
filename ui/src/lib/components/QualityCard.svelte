@@ -32,6 +32,7 @@
     severityName,
     stepPath,
     summary,
+    timelineStamp,
     xScale,
     type Axis,
     type Found,
@@ -161,14 +162,8 @@
   });
 
   let panel = $state<HTMLElement>();
-  const stamp = (t: api.ValidationTimeline) => {
-    // a new configuration can add an entry for the same commit
-    const e = t.entries.at(-1);
-    const last = [e?.commit, e?.reconfigured, e?.bySeverity];
-    return JSON.stringify([t.head, t.current, t.firstCommit, t.recordedFrom, last]);
-  };
   onMount(() => {
-    // other clients write too: ask for the last entry, and reload once it moved
+    // other clients write and configure too: reload once the head or the record moved
     const p = poll(
       async (retry) => {
         const now = view;
@@ -178,7 +173,7 @@
           language: now.timeline.language,
           retry,
         });
-        if (view !== now || stamp(t) === stamp(now.timeline)) return false;
+        if (view !== now || timelineStamp(t) === timelineStamp(now.timeline)) return false;
         await load();
         return true;
       },
@@ -272,7 +267,7 @@
   /** A group's introducing commits shown before "and N more". */
   const COMMITS = 3;
 
-  type Row = { r: VResult; since: number | null; after?: number; alike: number };
+  type Row = { r: VResult; since: number | null; after?: number; alike: number; stale: boolean };
   type Open = { key: string; rows: Row[]; total: number };
   let opened = $state<{ key: string; open: Open | null; error?: string } | null>(null);
 
@@ -310,6 +305,7 @@
           since: x.introducedIn,
           after: x.introducedAfter,
           alike: x.count - 1,
+          stale: !!x.stale,
         })),
       );
       opened = { key: k, open: { key: k, rows, total: r.total ?? rows.length } };
@@ -750,7 +746,7 @@
     <p class="faint"><span class="spinner"></span> Loading…</p>
   {:else}
     <ul class="results" aria-label="Results">
-      {#each opened.open.rows as { r, since, after, alike }, i (i)}
+      {#each opened.open.rows as { r, since, after, alike, stale }, i (i)}
         <li>
           {#if r.focus.type === 'uri'}
             <a
@@ -763,6 +759,7 @@
           {#if r.value}<TermView term={r.value} {prefixes} />{/if}
           {#if r.messages[0]}<span>{r.messages[0]}</span>{/if}
           {#if alike}<span class="faint">and {fmtInt(alike)} alike</span>{/if}
+          {#if stale}<span class="faint">(details may be of a resolved result)</span>{/if}
           <span class="faint"
             >{since == null ? 'older than the record' : introducedText(since, after)}</span
           >

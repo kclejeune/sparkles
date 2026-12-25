@@ -364,8 +364,9 @@ async function recorded(
   const revision = servingRevision(ds, res.headers);
   const page = (await res.json()) as ValidationResults;
   if (!page.results || page.results.length !== page.total) return null;
-  // the record keeps one of the results that share a key, and the others can differ
-  if (page.results.some((r) => r.count > 1)) return null;
+  // the record keeps one of the results that share a key: the others can differ, and it can
+  // be one that is resolved
+  if (page.results.some((r) => r.count > 1 || r.stale)) return null;
   return {
     results: page.results.flatMap((r) =>
       lang === 'shex' ? fromShex(r.result as ShexResult) : [fromShacl(r.result as ShaclResult)],

@@ -16,6 +16,7 @@ import {
   qualityPoints,
   stepPath,
   summary,
+  timelineStamp,
   xScale,
 } from './quality';
 
@@ -212,5 +213,16 @@ describe('words', () => {
       { text: 'in commit 1 or before', commit: null, count: 1 },
       { text: 'not found in the readable commits', commit: null, count: 1 },
     ]);
+  });
+});
+
+describe('polling', () => {
+  it('sees every change of the record, also at one commit with equal counts', () => {
+    const at = (revision: string, more = {}) => ({ head: 7, current: true, revision, ...more });
+    const seen = [at('a-1'), at('a-2'), at('a-3')].map(timelineStamp);
+    expect(new Set(seen).size).toBe(3);
+    expect(timelineStamp(at('a-1'))).toBe(seen[0]);
+    // a commit the record has no line for
+    expect(timelineStamp(at('a-1', { head: 8, current: false }))).not.toBe(seen[0]);
   });
 });

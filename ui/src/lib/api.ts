@@ -3827,6 +3827,8 @@ export type ValidationTimeline = {
   head: number;
   /** The record has the results of the head. */
   current: boolean;
+  /** Differs after every change of the record. */
+  revision: string;
   /** The first recorded or backfilled commit, whatever the range. */
   firstCommit: number | null;
   /** Where the record of the validated writes begins. */
@@ -3854,6 +3856,8 @@ export type RecordedResult = {
   introducedIn: number | null;
   /** The last commit observed without the result, when it is not the one before `introducedIn`. */
   introducedAfter?: number;
+  /** Some of the equal results were resolved, and `result` can be one of those. */
+  stale?: boolean;
   /** A SHACL result or a ShEx result-map entry, by the record's language. */
   result: ShaclResult | ShexResult;
 };
