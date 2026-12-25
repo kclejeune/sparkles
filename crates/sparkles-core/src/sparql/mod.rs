@@ -21,6 +21,7 @@ mod colfilter;
 mod constkeys;
 pub mod ctx;
 pub mod cursor;
+pub mod cypher;
 mod demand;
 pub mod depth;
 pub mod describe;
@@ -2981,28 +2982,36 @@ fn graph_root(kind: QueryKind, mut where_plan: PlanInfo, stage: Instant) -> Plan
 /// EXPLAIN: source algebra (SSE) and the plan with the request's bindings applied,
 /// without executing it.
 pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(String, PlanInfo)> {
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    explain_query(snap, &parsed, &unlisted)
+}
+
+/// [`explain`] for a query that is already algebra, as the Cypher compiler builds it.
+pub fn explain_query(
+    snap: Arc<Snapshot>,
+    parsed: &Query,
+    opts: &QueryOptions,
+) -> Result<(String, PlanInfo)> {
     let _local = snap
         .generation
         .meta
         .directory
         .as_ref()
         .map(|_| crate::store::tier::LocalOnly::enter());
-    let (parsed, unlisted) = parse_query_for(q, opts)?;
-    let opts: &QueryOptions = &unlisted;
-    let depth = depth::check_query(&parsed)?;
+    let depth = depth::check_query(parsed)?;
     depth::with_stack(depth, || {
-        let (_, dataset, base) = split(&parsed);
+        let (_, dataset, base) = split(parsed);
         extensions::check_family(snap.dataset_id)?;
         let (demand_opts, rdfs_skipped) = demand_options(opts);
         let mut ctx = make_ctx(snap, demand_opts.as_ref().unwrap_or(opts), dataset, base)?;
         let rewritten = match &opts.reasoning {
-            Some(provider) => reasoning::rewrite(&ctx, provider, &parsed, opts)?,
+            Some(provider) => reasoning::rewrite(&ctx, provider, parsed, opts)?,
             None => None,
         };
         if let Some(r) = &rewritten {
             ctx.set_reasoning_inputs(&r.rewritten.inputs);
         }
-        let parsed = rewritten.as_ref().map_or(&parsed, |r| &r.rewritten.query);
+        let parsed = rewritten.as_ref().map_or(parsed, |r| &r.rewritten.query);
         let (pattern, _, _) = split(parsed);
         ctx.configure_extensions(pattern);
         if matches!(parsed, Query::Describe { .. }) {

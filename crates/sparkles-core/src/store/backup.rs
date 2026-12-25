@@ -1795,7 +1795,7 @@ const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
 /// backup holds when present.
-const OPTIONAL_META: [&str; 22] = [
+const OPTIONAL_META: [&str; 23] = [
     // Reverse publication order so a concurrent prune cannot hide both bindings.
     crate::annotations::FILE,
     super::source_manifests::CURRENT,
@@ -1819,6 +1819,8 @@ const OPTIONAL_META: [&str; 22] = [
     crate::algo::catalog::FILE,
     // the GraphQL configuration (crate sparkles-graphql)
     "graphql.json",
+    // the Cypher settings (crate sparkles-cypher)
+    "cypher.json",
     "gate.json",
 ];
 

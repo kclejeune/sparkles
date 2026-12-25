@@ -37,7 +37,7 @@ pub const BRANCH_FILE: &str = "branch.json";
 pub const MERGES_FILE: &str = "merges.bin";
 
 /// Configuration files a new branch copies from its upstream.
-const COPIED_FILES: [&str; 21] = [
+const COPIED_FILES: [&str; 22] = [
     "reasoning.json",
     "reasoning-imports.json",
     "rdfs.json",
@@ -59,6 +59,7 @@ const COPIED_FILES: [&str; 21] = [
     super::aggregates::AGGREGATE_ERRORS_FILE,
     changelog::CHANGE_LOG_FILE,
     "origin.json",
+    "cypher.json",
 ];
 
 // ------------------------------------------------------------------ files ------

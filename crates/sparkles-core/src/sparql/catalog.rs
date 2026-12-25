@@ -132,6 +132,7 @@ pub fn extension_functions() -> Vec<String> {
     add(MATH, MATH_FUNCTIONS);
     add(AFN, AFN_FUNCTIONS);
     add(crate::vector::NS, SPK_FUNCTIONS);
+    add(crate::vector::NS, super::cypher::FUNCTIONS);
     add(super::cdt::NS, &super::cdt::FUNCTIONS);
     #[cfg(feature = "geo")]
     {
@@ -263,6 +264,15 @@ mod tests {
                 src,
                 "iri.strip_prefix(crate::vector::NS) {",
                 "_ => Err(TypeError),\n        };",
+            ),
+            "spk:",
+        );
+        listed(
+            super::super::cypher::FUNCTIONS,
+            arms(
+                include_str!("cypher.rs"),
+                "match local {",
+                "_ => Err(TypeError),\n    }",
             ),
             "spk:",
         );

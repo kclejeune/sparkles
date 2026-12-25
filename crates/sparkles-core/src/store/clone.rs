@@ -418,6 +418,7 @@ impl Store {
                 crate::stored_mappings::FILE,
                 crate::algo::catalog::FILE,
                 "graphql.json",
+                "cypher.json",
                 "gate.json",
             ] {
                 match std::fs::read(root.join(f)) {

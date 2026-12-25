@@ -147,6 +147,7 @@ pub const ROOT_FILES: [&str; 34] = [
     "mappings.json",
     "algo.json",
     "graphql.json",
+    "cypher.json",
     "gate.json",
     "managed.json",
     "evidence.json",

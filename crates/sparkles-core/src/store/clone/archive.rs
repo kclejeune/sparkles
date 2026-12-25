@@ -34,6 +34,7 @@ pub(super) fn settings() -> impl Iterator<Item = &'static str> {
         crate::stored_mappings::FILE,
         crate::algo::catalog::FILE,
         "graphql.json",
+        "cypher.json",
         "gate.json",
         "text.json",
         crate::geo::CONFIG_FILE,

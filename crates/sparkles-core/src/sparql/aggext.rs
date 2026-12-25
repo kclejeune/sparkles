@@ -133,6 +133,9 @@ pub(crate) fn aggregate(
     if let Some(arq) = Arq::of(iri) {
         return arq_aggregate(ctx, arq, vals);
     }
+    if let Some(id) = super::cypher::aggregate(ctx, iri, vals) {
+        return id;
+    }
     #[cfg(feature = "geo")]
     if let Some(id) = iri
         .strip_prefix(crate::geo::vocab::GEOF)

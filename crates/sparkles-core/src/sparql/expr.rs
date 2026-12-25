@@ -1472,7 +1472,7 @@ pub(super) struct ChargedVal<'c> {
 
 impl<'c> ChargedVal<'c> {
     #[inline]
-    fn uncharged(val: Val) -> Self {
+    pub(super) fn uncharged(val: Val) -> Self {
         Self { val, charge: None }
     }
 }
@@ -2150,6 +2150,11 @@ pub(super) fn lang_matches_bytes(t: &[u8], r: &[u8]) -> bool {
 
 fn round_half_up_double(d: f64) -> f64 {
     (d + 0.5).floor()
+}
+
+/// `x + y` as the SPARQL operator evaluates it, for `spk:cypherAdd`.
+pub(super) fn add_values(x: &Value, y: &Value) -> EvalResult<Val> {
+    arith_values(&ArithOp::Add, x, y)
 }
 
 fn arith_values(op: &ArithOp, x: &Value, y: &Value) -> EvalResult<Val> {
@@ -3619,7 +3624,7 @@ pub fn is_extension(iri: &str) -> bool {
 /// Admit and retain a freshly allocated string's `Arc<str>` payload after converting
 /// from an owned `String` (covering both `out.capacity()` and the `Arc<str>` copy
 /// while live).
-fn finish_charged_string<'c>(
+pub(super) fn finish_charged_string<'c>(
     ctx: &'c Ctx,
     l: OwnedStringLang,
     out: String,
@@ -3969,6 +3974,13 @@ fn extension_charged<'c>(
             "apply" => dynamic_call_charged(args, row, ctx),
             _ => Err(TypeError),
         };
+    }
+    if let Some(l) = iri
+        .strip_prefix(crate::vector::NS)
+        .filter(|l| l.starts_with("cypher"))
+    {
+        let arg = |i| arg_charged(args, i, row, ctx).map(ChargedArg::into_parts);
+        return super::cypher::call(l, args.len(), arg, ctx);
     }
     if let Some(l) = iri.strip_prefix(crate::vector::NS) {
         use crate::vector::{self, Metric};

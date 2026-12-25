@@ -1,0 +1,917 @@
+//! The engine half of the Cypher view (spec F01 §4): the operators whose meaning differs
+//! from SPARQL's (`spk:cypher…`), the aggregates that skip null (`spk:collect` and
+//! `spk:cypher…`), and the private list literal `spk:list`.
+//!
+//! The compiler in `sparkles-cypher` emits these only where it cannot prove that the plain
+//! SPARQL operator has the same answer. Every function propagates null, which is an
+//! expression error here, unless its comment says otherwise.
+
+use super::aggext::{Arq, StatAcc};
+use super::ctx::{Charge, Ctx};
+use super::expr::{ChargedVal, Val, finish_charged_string};
+use super::value::{EvalResult, Num, NumOp, TypeError, Value, arith, equals, order_cmp};
+use crate::error::Result;
+use crate::id::Id;
+use oxrdf::Term;
+use oxsdatatypes::Double;
+use std::cmp::Ordering;
+use std::fmt::Write;
+use std::sync::Arc;
+
+/// The IRI of the aggregate that `collect()` compiles to.
+pub const COLLECT: &str = "urn:x-sparkles:collect";
+/// `stDev()`: the sample standard deviation, null skipped and `0.0` below two values.
+pub const STDEV: &str = "urn:x-sparkles:cypherStDev";
+/// `stDevP()`: the population standard deviation, null skipped and `0.0` over no rows.
+pub const STDEVP: &str = "urn:x-sparkles:cypherStDevP";
+/// `min()` by Cypher's order of types, null skipped.
+pub const MIN: &str = "urn:x-sparkles:cypherMin";
+/// `max()` by Cypher's order of types, null skipped.
+pub const MAX: &str = "urn:x-sparkles:cypherMax";
+
+/// The Cypher aggregates.
+pub const AGGREGATES: &[&str] = &[COLLECT, STDEV, STDEVP, MIN, MAX];
+
+/// The datatype of a list value. Its lexical form is the list's terms in N-Triples
+/// syntax, separated by one space and enclosed in square brackets. The element `null`
+/// stands for null.
+pub const LIST: &str = "urn:x-sparkles:list";
+
+/// The local names of the Cypher functions in the `spk:` namespace.
+pub const FUNCTIONS: &[&str] = &[
+    "cypherAdd",
+    "cypherDiv",
+    "cypherEq",
+    "cypherIn",
+    "cypherBound",
+    "cypherBool",
+    "cypherRank",
+    "cypherKey",
+    "cypherSize",
+    "cypherStr",
+    "cypherToString",
+    "cypherToInteger",
+    "cypherToFloat",
+    "cypherToBoolean",
+    "cypherSubstring",
+    "cypherRight",
+    "cypherReplace",
+    "cypherReverse",
+    "cypherSign",
+    "cypherElementId",
+    "cypherList",
+    "cypherPath",
+    "cypherNodes",
+    "cypherRels",
+    "cypherLength",
+];
+
+/// An evaluated argument with the live charge of its payload.
+type Arg<'c> = (Value, Option<Charge<'c>>);
+
+// --------------------------------------------------------------------- lists ------
+
+/// The elements of a list's lexical form, each as the text of one term or `null`, or
+/// `None` when the text is no list.
+pub fn list_items(lex: &str) -> Option<Vec<&str>> {
+    let body = lex.strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i, mut depth) = (0, 0, 0u32);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'<' if bytes[i..].starts_with(b"<<(") => {
+                depth += 1;
+                i += 2;
+            }
+            b'<' => {
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+            b')' if bytes[i..].starts_with(b")>>") => {
+                depth = depth.checked_sub(1)?;
+                i += 2;
+            }
+            b' ' if depth == 0 => {
+                if i > start {
+                    out.push(body.get(start..i)?);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || i > bytes.len() {
+        return None;
+    }
+    if start < bytes.len() {
+        out.push(body.get(start..)?);
+    }
+    Some(out)
+}
+
+/// The list literal of `items` (`None` for null).
+pub fn list_literal<'a>(items: impl IntoIterator<Item = Option<&'a Term>>) -> oxrdf::Literal {
+    let mut lex = String::from("[");
+    for (i, t) in items.into_iter().enumerate() {
+        if i > 0 {
+            lex.push(' ');
+        }
+        match t {
+            Some(t) => {
+                let _ = write!(lex, "{t}");
+            }
+            None => lex.push_str("null"),
+        }
+    }
+    lex.push(']');
+    oxrdf::Literal::new_typed_literal(lex, oxrdf::NamedNode::new_unchecked(LIST))
+}
+
+/// The text of a string, with or without a language tag.
+fn text_of(v: &Value) -> Option<&str> {
+    v.string_arg().ok().map(|(s, _)| s)
+}
+
+fn list_lex(v: &Value) -> Option<&Arc<str>> {
+    match v {
+        Value::Other { lex, dt } if &**dt == LIST => Some(lex),
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------- functions ------
+
+fn charged<'c>(ctx: &'c Ctx, bytes: usize) -> EvalResult<Charge<'c>> {
+    ctx.charge(bytes as u64).map_err(|e| {
+        ctx.fail_memory(&e);
+        TypeError
+    })
+}
+
+fn value<'c>(v: Value) -> EvalResult<ChargedVal<'c>> {
+    Ok(ChargedVal::uncharged(Val::V(v)))
+}
+
+fn boolean<'c>(b: bool) -> EvalResult<ChargedVal<'c>> {
+    value(Value::Bool(b))
+}
+
+fn integer<'c>(n: i64) -> EvalResult<ChargedVal<'c>> {
+    value(Value::Integer(n.into()))
+}
+
+fn double<'c>(x: f64) -> EvalResult<ChargedVal<'c>> {
+    value(Value::Double(x.into()))
+}
+
+/// A string of at most `bound` bytes that `build` writes, admitted before it grows.
+fn string<'c>(
+    ctx: &'c Ctx,
+    bound: usize,
+    build: impl FnOnce(&mut String),
+) -> EvalResult<ChargedVal<'c>> {
+    let scratch = charged(ctx, bound.saturating_add(16))?;
+    let mut out = String::with_capacity(bound);
+    build(&mut out);
+    finish_charged_string(ctx, None, out, scratch)
+}
+
+fn is_integer(v: &Value) -> bool {
+    matches!(v, Value::Integer(_) | Value::BigInteger(_))
+}
+
+fn small_integer(v: &Value) -> EvalResult<i64> {
+    match v {
+        Value::Integer(n) => Ok(i64::from(*n)),
+        _ => Err(TypeError),
+    }
+}
+
+/// Cypher equality of two values that are not null: SPARQL's `=`, and false where the
+/// types cannot be compared.
+pub(super) fn cypher_equals(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Other { lex: x, dt: d }, Value::Other { lex: y, dt: e }) => d == e && x == y,
+        _ => equals(a, b).unwrap_or(false),
+    }
+}
+
+/// The position of a value's type in Cypher's `ORDER BY`. Null has no rank here.
+fn rank(v: &Value) -> i64 {
+    match v {
+        Value::Iri(_) | Value::BNode(_) => 1,
+        Value::Triple(_) => 2,
+        v if list_lex(v).is_some() => 3,
+        Value::DateTime(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::Duration(_)
+        | Value::YearMonth(_)
+        | Value::DayTime(_) => 5,
+        Value::Bool(_) => 7,
+        v if v.is_numeric() => 8,
+        _ => 6,
+    }
+}
+
+/// A float as Cypher writes it: `1.0`, `0.001`, `1.0E21`.
+fn write_float(out: &mut String, x: f64) {
+    let _ = if x.is_nan() {
+        write!(out, "NaN")
+    } else if x.is_infinite() {
+        write!(out, "{}", if x > 0.0 { "Infinity" } else { "-Infinity" })
+    } else if x != 0.0 && !(1e-3..1e7).contains(&x.abs()) {
+        let text = format!("{x:e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let point = if mantissa.contains('.') { "" } else { ".0" };
+        write!(out, "{mantissa}{point}E{exponent}")
+    } else {
+        write!(out, "{x:?}")
+    };
+}
+
+/// The text of a value under `toString()`; an error for nodes, relationships and lists.
+fn write_text(out: &mut String, v: &Value) -> EvalResult<()> {
+    if list_lex(v).is_some() || !v.is_literal() {
+        return Err(TypeError);
+    }
+    match v {
+        Value::Double(d) => write_float(out, f64::from(*d)),
+        Value::Float(f) => write_float(out, f64::from(f32::from(*f))),
+        _ => match text_of(v) {
+            Some(s) => out.push_str(s),
+            None => out.push_str(&v.lexical()?),
+        },
+    }
+    Ok(())
+}
+
+/// An upper bound of the bytes [`write_text`] writes, without decoding a big number.
+fn text_bound(v: &Value) -> usize {
+    text_of(v).map_or_else(
+        || match v {
+            Value::Other { lex, .. } => lex.len(),
+            Value::BigInteger(_) | Value::BigDecimal(_) => {
+                v.lexical().map_or(64, |l| l.len().max(64))
+            }
+            _ => 64,
+        },
+        |s| s.len().max(64),
+    )
+}
+
+/// Call the Cypher function `local` with `n` arguments.
+pub(super) fn call<'c>(
+    local: &str,
+    n: usize,
+    arg: impl Fn(usize) -> EvalResult<Arg<'c>>,
+    ctx: &'c Ctx,
+) -> EvalResult<ChargedVal<'c>> {
+    match local {
+        "cypherAdd" => {
+            let (a, _a) = arg(0)?;
+            let (b, _b) = arg(1)?;
+            if list_lex(&a).is_some() || list_lex(&b).is_some() {
+                return append(ctx, &a, &b);
+            }
+            if a.is_string() || b.is_string() {
+                let mut failed = false;
+                let out = string(ctx, text_bound(&a) + text_bound(&b), |out| {
+                    failed = write_text(out, &a).is_err() || write_text(out, &b).is_err();
+                })?;
+                return if failed { Err(TypeError) } else { Ok(out) };
+            }
+            Ok(ChargedVal::uncharged(super::expr::add_values(&a, &b)?))
+        }
+        "cypherDiv" => {
+            let (a, _a) = arg(0)?;
+            let (b, _b) = arg(1)?;
+            if is_integer(&a) && is_integer(&b) {
+                return value(super::fnlib::numeric_integer_divide(
+                    Num::of(&a)?,
+                    Num::of(&b)?,
+                )?);
+            }
+            value(arith(NumOp::Div, &a, &b)?)
+        }
+        "cypherEq" => {
+            let (a, _a) = arg(0)?;
+            let (b, _b) = arg(1)?;
+            boolean(cypher_equals(&a, &b))
+        }
+        // `x IN [a, b, …]`: true when one is equal, null when none is and one is null
+        "cypherIn" => {
+            let (x, _x) = arg(0)?;
+            let mut null = false;
+            for i in 1..n {
+                match arg(i) {
+                    Ok((v, _v)) if cypher_equals(&x, &v) => return boolean(true),
+                    Ok(_) => {}
+                    Err(_) => null = true,
+                }
+            }
+            if null { Err(TypeError) } else { boolean(false) }
+        }
+        // true for every value; an error for null, which the caller turns into false
+        "cypherBound" => {
+            arg(0)?;
+            boolean(true)
+        }
+        // a boolean operand: another type is a type error in Cypher, and null here
+        "cypherBool" => match arg(0)?.0 {
+            Value::Bool(b) => boolean(b),
+            _ => Err(TypeError),
+        },
+        "cypherRank" => integer(rank(&arg(0)?.0)),
+        // a key that values equal under `=` share, for joins on equality
+        "cypherKey" => {
+            let (v, c) = arg(0)?;
+            match rank(&v) {
+                8 => double(f64::from(Num::of(&v)?.to_double())),
+                5 => integer(5),
+                _ => Ok(ChargedVal {
+                    val: Val::V(v),
+                    charge: c,
+                }),
+            }
+        }
+        "cypherSize" => {
+            let (v, _v) = arg(0)?;
+            match list_lex(&v) {
+                Some(lex) => {
+                    let _items = charged(ctx, lex.len().saturating_mul(4))?;
+                    integer(list_items(lex).ok_or(TypeError)?.len() as i64)
+                }
+                None => integer(text_of(&v).ok_or(TypeError)?.chars().count() as i64),
+            }
+        }
+        // the text of a string without its language tag
+        "cypherStr" => {
+            let (v, _v) = arg(0)?;
+            if let Value::Str(_) = v {
+                return Ok(ChargedVal {
+                    val: Val::V(v),
+                    charge: _v,
+                });
+            }
+            let s = text_of(&v).ok_or(TypeError)?;
+            string(ctx, s.len(), |out| out.push_str(s))
+        }
+        "cypherToString" => {
+            let (v, _v) = arg(0)?;
+            let mut failed = false;
+            let out = string(ctx, text_bound(&v), |out| {
+                failed = write_text(out, &v).is_err()
+            })?;
+            if failed { Err(TypeError) } else { Ok(out) }
+        }
+        "cypherToInteger" => {
+            let (v, _v) = arg(0)?;
+            if is_integer(&v) {
+                return value(v);
+            }
+            let x = match text_of(&v) {
+                Some(s) => {
+                    let s = s.trim();
+                    if let Ok(n) = s.parse::<i64>() {
+                        return integer(n);
+                    }
+                    parse_float(s)?
+                }
+                None => f64::from(Num::of(&v)?.to_double()),
+            };
+            // the range in which every truncated double is an `i64`
+            if x.is_finite() && x.abs() < 9.2e18 {
+                integer(x.trunc() as i64)
+            } else {
+                Err(TypeError)
+            }
+        }
+        "cypherToFloat" => {
+            let (v, _v) = arg(0)?;
+            double(match text_of(&v) {
+                Some(s) => parse_float(s.trim())?,
+                None => f64::from(Num::of(&v)?.to_double()),
+            })
+        }
+        "cypherToBoolean" => {
+            let (v, _v) = arg(0)?;
+            match &v {
+                Value::Bool(b) => boolean(*b),
+                v => {
+                    let s = text_of(v).ok_or(TypeError)?.trim();
+                    if s.eq_ignore_ascii_case("true") {
+                        boolean(true)
+                    } else if s.eq_ignore_ascii_case("false") {
+                        boolean(false)
+                    } else {
+                        Err(TypeError)
+                    }
+                }
+            }
+        }
+        // `substring(s, start[, length])`, zero-based
+        "cypherSubstring" => {
+            let (v, _v) = arg(0)?;
+            let s = text_of(&v).ok_or(TypeError)?;
+            let start = usize::try_from(small_integer(&arg(1)?.0)?).map_err(|_| TypeError)?;
+            let len = if n > 2 {
+                usize::try_from(small_integer(&arg(2)?.0)?).map_err(|_| TypeError)?
+            } else {
+                usize::MAX
+            };
+            string(ctx, s.len(), |out| {
+                out.extend(s.chars().skip(start).take(len))
+            })
+        }
+        "cypherRight" => {
+            let (v, _v) = arg(0)?;
+            let s = text_of(&v).ok_or(TypeError)?;
+            let len = usize::try_from(small_integer(&arg(1)?.0)?).map_err(|_| TypeError)?;
+            let skip = s.chars().count().saturating_sub(len);
+            string(ctx, s.len(), |out| out.extend(s.chars().skip(skip)))
+        }
+        // `replace(s, search, replacement)` of plain text, not of a regular expression
+        "cypherReplace" => {
+            let (v, _v) = arg(0)?;
+            let (f, _f) = arg(1)?;
+            let (t, _t) = arg(2)?;
+            let s = text_of(&v).ok_or(TypeError)?;
+            let from = text_of(&f).ok_or(TypeError)?;
+            let to = text_of(&t).ok_or(TypeError)?;
+            if from.is_empty() {
+                return string(ctx, s.len(), |out| out.push_str(s));
+            }
+            let bound = s
+                .len()
+                .saturating_add(s.matches(from).count().saturating_mul(to.len()));
+            string(ctx, bound, |out| {
+                for (i, part) in s.split(from).enumerate() {
+                    if i > 0 {
+                        out.push_str(to);
+                    }
+                    out.push_str(part);
+                }
+            })
+        }
+        "cypherReverse" => {
+            let (v, _v) = arg(0)?;
+            let s = text_of(&v).ok_or(TypeError)?;
+            string(ctx, s.len(), |out| out.extend(s.chars().rev()))
+        }
+        "cypherSign" => {
+            let (v, _v) = arg(0)?;
+            let x = f64::from(Num::of(&v)?.to_double());
+            if x.is_nan() {
+                return Err(TypeError);
+            }
+            integer(i64::from(x > 0.0) - i64::from(x < 0.0))
+        }
+        "cypherElementId" => {
+            let (v, _v) = arg(0)?;
+            match &v {
+                Value::Iri(i) => string(ctx, i.len(), |out| out.push_str(i)),
+                Value::BNode(b) => string(ctx, b.len() + 2, |out| {
+                    let _ = write!(out, "_:{b}");
+                }),
+                Value::Triple(_) => {
+                    // the identity nests at most two triple terms of the view
+                    let _decode = charged(ctx, 256)?;
+                    let text = v.to_term().to_string();
+                    let scratch = charged(ctx, text.capacity())?;
+                    finish_charged_string(ctx, None, text, scratch)
+                }
+                _ => Err(TypeError),
+            }
+        }
+        // the list of the arguments, null included
+        "cypherList" => sequence(ctx, n, arg, false),
+        // the alternating nodes and relationships of a path, whose list arguments are
+        // parts of it; null when a part is null
+        "cypherPath" => sequence(ctx, n, arg, true),
+        "cypherNodes" => every_other(ctx, &arg(0)?.0, 0),
+        "cypherRels" => every_other(ctx, &arg(0)?.0, 1),
+        "cypherLength" => {
+            let (v, _v) = arg(0)?;
+            let lex = list_lex(&v).ok_or(TypeError)?;
+            let _items = charged(ctx, lex.len().saturating_mul(4))?;
+            integer((list_items(lex).ok_or(TypeError)?.len() / 2) as i64)
+        }
+        _ => Err(TypeError),
+    }
+}
+
+/// A list value of text whose bytes `charge` already holds.
+fn list_value<'c>(lex: String, charge: Charge<'c>) -> ChargedVal<'c> {
+    let lex: Arc<str> = lex.into();
+    // the buffer is gone, so this only gives bytes back
+    let _ = charge.resize(lex.len() as u64 + 32);
+    ChargedVal {
+        val: Val::V(Value::Other {
+            lex,
+            dt: LIST.into(),
+        }),
+        charge: Some(charge),
+    }
+}
+
+fn sequence<'c>(
+    ctx: &'c Ctx,
+    n: usize,
+    arg: impl Fn(usize) -> EvalResult<Arg<'c>>,
+    path: bool,
+) -> EvalResult<ChargedVal<'c>> {
+    let held = charged(ctx, 64)?;
+    let grow = |bytes: usize| {
+        held.add(bytes as u64).map_err(|e| {
+            ctx.fail_memory(&e);
+            TypeError
+        })
+    };
+    let mut lex = String::from("[");
+    for i in 0..n {
+        let (v, _v) = match arg(i) {
+            Ok(v) => v,
+            Err(e) if path => return Err(e),
+            Err(_) => {
+                grow(16)?;
+                if lex.len() > 1 {
+                    lex.push(' ');
+                }
+                lex.push_str("null");
+                continue;
+            }
+        };
+        let decoded;
+        let piece: &str = match list_lex(&v) {
+            Some(l) if path => l
+                .strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+                .ok_or(TypeError)?,
+            _ => {
+                // escapes at most double the text, and the term and the text both live
+                let bytes = match &v {
+                    Value::Iri(i) => i.len(),
+                    Value::Triple(_) => 512,
+                    v => text_bound(v),
+                };
+                grow(bytes.saturating_mul(4).saturating_add(64))?;
+                decoded = v.to_term().to_string();
+                &decoded
+            }
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        // the text doubles as it grows, and the last copy moves it into its value
+        grow(piece.len().saturating_mul(3).saturating_add(3))?;
+        if lex.len() > 1 {
+            lex.push(' ');
+        }
+        lex.push_str(piece);
+    }
+    lex.push(']');
+    Ok(list_value(lex, held))
+}
+
+/// The elements of a path at the even places (its nodes) or the odd ones.
+fn every_other<'c>(ctx: &'c Ctx, v: &Value, first: usize) -> EvalResult<ChargedVal<'c>> {
+    let lex = list_lex(v).ok_or(TypeError)?;
+    let held = charged(ctx, lex.len().saturating_mul(6).saturating_add(64))?;
+    let items = list_items(lex).ok_or(TypeError)?;
+    let mut out = String::from("[");
+    for item in items.into_iter().skip(first).step_by(2) {
+        if out.len() > 1 {
+            out.push(' ');
+        }
+        out.push_str(item);
+    }
+    out.push(']');
+    Ok(list_value(out, held))
+}
+
+fn parse_float(s: &str) -> EvalResult<f64> {
+    // Rust also reads `inf` and `nan`, which Cypher does not
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        return Err(TypeError);
+    }
+    s.parse().map_err(|_| TypeError)
+}
+
+/// `list + list`, `list + element` and `element + list`.
+fn append<'c>(ctx: &'c Ctx, a: &Value, b: &Value) -> EvalResult<ChargedVal<'c>> {
+    let part = |v: &Value| -> EvalResult<String> {
+        Ok(match list_lex(v) {
+            Some(lex) => lex
+                .strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+                .ok_or(TypeError)?
+                .to_string(),
+            None => v.to_term().to_string(),
+        })
+    };
+    let bound = |v: &Value| match list_lex(v) {
+        Some(lex) => lex.len(),
+        None => text_bound(v).saturating_mul(2).saturating_add(64),
+    };
+    let size = bound(a).saturating_add(bound(b)).saturating_add(3);
+    let scratch = charged(ctx, size.saturating_mul(3))?;
+    let (x, y) = (part(a)?, part(b)?);
+    let gap = if x.is_empty() || y.is_empty() {
+        ""
+    } else {
+        " "
+    };
+    let lex: Arc<str> = format!("[{x}{gap}{y}]").into();
+    drop((x, y));
+    let _ = scratch.resize(lex.len() as u64 + 32);
+    Ok(ChargedVal {
+        val: Val::V(Value::Other {
+            lex,
+            dt: LIST.into(),
+        }),
+        charge: Some(scratch),
+    })
+}
+
+// ---------------------------------------------------------------- aggregates ------
+
+/// The value of a Cypher aggregate over one group's values in input order, after
+/// DISTINCT, or `None` when `iri` names another aggregate. An unbound value and an
+/// expression error are both null, which every Cypher aggregate skips.
+pub(super) fn aggregate(
+    ctx: &Ctx,
+    iri: &str,
+    vals: &[std::result::Result<Id, ()>],
+) -> Option<Result<Id>> {
+    let present = || {
+        vals.iter()
+            .filter_map(|v| v.ok())
+            .filter(|id| *id != Id::UNDEF)
+    };
+    Some(match iri {
+        COLLECT => collect(ctx, present()),
+        STDEV => deviation(ctx, present(), false),
+        STDEVP => deviation(ctx, present(), true),
+        MIN => extreme(ctx, present(), Ordering::Less),
+        MAX => extreme(ctx, present(), Ordering::Greater),
+        _ => return None,
+    })
+}
+
+/// A list of the values. The text is admitted before each growth, and each decoded term
+/// is charged until it is written.
+fn collect(ctx: &Ctx, ids: impl Iterator<Item = Id>) -> Result<Id> {
+    let text = ctx.charge(64)?;
+    let mut lex = String::from("[");
+    for (i, id) in ids.enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        let decode = ctx.charge(0)?;
+        let Some(term) = ctx.term_checked_into(id, &decode)? else {
+            continue;
+        };
+        // escapes at most double the text, and a triple term adds its delimiters
+        let need = decode.bytes().saturating_mul(2).saturating_add(64);
+        let item = ctx.charge(need)?;
+        let piece = term.to_string();
+        let end = lex.len() + piece.len() + 2;
+        if end > lex.capacity() {
+            let target = end.max(lex.capacity().saturating_mul(2));
+            // both buffers live while the text moves
+            text.add(target as u64)?;
+            let old = lex.capacity() as u64;
+            lex.reserve_exact(target - lex.len());
+            text.resize(64 + lex.capacity() as u64)?;
+            debug_assert!(lex.capacity() as u64 >= old);
+        }
+        if lex.len() > 1 {
+            lex.push(' ');
+        }
+        lex.push_str(&piece);
+        drop(item);
+    }
+    lex.push(']');
+    let _copy = ctx.charge(lex.len() as u64 + 32)?;
+    ctx.try_intern_value(&Value::Other {
+        lex: lex.into(),
+        dt: LIST.into(),
+    })
+}
+
+fn deviation(ctx: &Ctx, ids: impl Iterator<Item = Id>, population: bool) -> Result<Id> {
+    let mut acc = StatAcc::default();
+    let mut rows = 0u64;
+    for id in ids {
+        if rows.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        rows += 1;
+        acc.add(ctx, Some(id))?;
+    }
+    // Cypher gives 0.0 where the deviation is undefined
+    if rows == 0 || !population && rows == 1 {
+        return ctx.try_intern_value(&Value::Double(Double::from(0.0)));
+    }
+    acc.try_finish(
+        ctx,
+        Arq::Stat {
+            population,
+            root: true,
+        },
+    )
+}
+
+/// The first value that is `want` every other one, by the rank of its type and then by
+/// SPARQL's order.
+fn extreme(ctx: &Ctx, ids: impl Iterator<Item = Id>, want: Ordering) -> Result<Id> {
+    let mut best: Option<(Id, i64, Value, Charge<'_>)> = None;
+    for (i, id) in ids.enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        let credit = ctx.charge(0)?;
+        let Some(v) = ctx.value_checked_into(id, &credit)? else {
+            continue;
+        };
+        let r = rank(&v);
+        let better = best.as_ref().is_none_or(|(_, br, bv, _)| {
+            r.cmp(br).then_with(|| order_cmp(Some(&v), Some(bv))) == want
+        });
+        if better {
+            best = Some((id, r, v, credit));
+        }
+    }
+    Ok(best.map_or(Id::UNDEF, |(id, ..)| id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sparql::{QueryOptions, query};
+    use crate::store::Store;
+
+    fn cell(expr: &str) -> Option<String> {
+        let store = Store::in_memory(Default::default());
+        let q = format!(
+            "PREFIX spk: <urn:x-sparkles:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ({expr} AS ?x) {{}}"
+        );
+        let r = query(store.snapshot(), &q, &QueryOptions::default()).unwrap();
+        let rows = r.rows().unwrap();
+        rows.iter()
+            .next()
+            .and_then(|r| r.values().first().cloned().flatten())
+            .map(|t| t.to_string())
+    }
+
+    const INT: &str = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    const BOOL: &str = "^^<http://www.w3.org/2001/XMLSchema#boolean>";
+
+    #[test]
+    fn addition_and_division_follow_the_operand_types() {
+        assert_eq!(cell("spk:cypherAdd(1, 2)"), Some(format!("\"3\"{INT}")));
+        assert_eq!(cell("spk:cypherAdd('a', 1)"), Some("\"a1\"".into()));
+        assert_eq!(
+            cell("spk:cypherAdd('a'@en, 1.5e0)"),
+            Some("\"a1.5\"".into())
+        );
+        assert_eq!(cell("spk:cypherAdd('a', <urn:x>)"), None);
+        assert_eq!(cell("spk:cypherDiv(7, 2)"), Some(format!("\"3\"{INT}")));
+        assert_eq!(cell("spk:cypherDiv(-7, 2)"), Some(format!("\"-3\"{INT}")));
+        assert_eq!(cell("spk:cypherDiv(7, 0)"), None);
+        assert!(cell("spk:cypherDiv(7, 2.0e0)").unwrap().contains("3.5"));
+    }
+
+    #[test]
+    fn equality_is_false_across_types_and_null_with_null() {
+        let t = |b: bool| Some(format!("\"{b}\"{BOOL}"));
+        assert_eq!(cell("spk:cypherEq(1, 'a')"), t(false));
+        assert_eq!(cell("spk:cypherEq(1, 1.0)"), t(true));
+        assert_eq!(cell("spk:cypherEq('a', 'a'@en)"), t(false));
+        assert_eq!(cell("spk:cypherEq(1, ?unbound)"), None);
+        assert_eq!(cell("spk:cypherIn(1, 'a', 1.0)"), t(true));
+        assert_eq!(cell("spk:cypherIn(1, 'a', ?unbound)"), None);
+        assert_eq!(cell("spk:cypherIn(1, 'a')"), t(false));
+    }
+
+    #[test]
+    fn conversions_return_null_for_what_they_cannot_convert() {
+        assert_eq!(cell("spk:cypherToString(1.0e0)"), Some("\"1.0\"".into()));
+        assert_eq!(
+            cell("spk:cypherToString(1.0e21)"),
+            Some("\"1.0E21\"".into())
+        );
+        assert_eq!(
+            cell("spk:cypherToInteger('42.9')"),
+            Some(format!("\"42\"{INT}"))
+        );
+        assert_eq!(cell("spk:cypherToInteger('nan')"), None);
+        assert_eq!(cell("spk:cypherToInteger(true)"), None);
+        assert_eq!(
+            cell("spk:cypherToBoolean('TRUE')"),
+            Some(format!("\"true\"{BOOL}"))
+        );
+        assert_eq!(cell("spk:cypherToBoolean(1)"), None);
+        assert_eq!(
+            cell("spk:cypherSubstring('hello', 1, 3)"),
+            Some("\"ell\"".into())
+        );
+        assert_eq!(cell("spk:cypherRight('hello', 3)"), Some("\"llo\"".into()));
+        assert_eq!(
+            cell("spk:cypherReplace('a.b.c', '.', '')"),
+            Some("\"abc\"".into())
+        );
+    }
+
+    #[test]
+    fn a_path_is_flat_and_splits_into_nodes_and_relationships() {
+        let path = "spk:cypherPath(<urn:a>, spk:cypherList(1, <urn:b>, 2), <urn:c>)";
+        let list = |l: &str| Some(format!("\"{l}\"^^<{LIST}>"));
+        assert_eq!(
+            cell(&format!("spk:cypherNodes({path})")),
+            list("[<urn:a> <urn:b> <urn:c>]")
+        );
+        assert_eq!(
+            cell(&format!("spk:cypherLength({path})")),
+            Some(format!("\"2\"{INT}"))
+        );
+        assert_eq!(cell("spk:cypherList(<urn:a>, 1/0)"), list("[<urn:a> null]"));
+        assert_eq!(cell("spk:cypherPath(<urn:a>, 1/0)"), None);
+    }
+
+    #[test]
+    fn a_collected_list_keeps_order_and_skips_null() {
+        let store = Store::in_memory(Default::default());
+        let pattern = spargebra::SparqlParser::new()
+            .parse_query(
+                "SELECT ?v { { SELECT ?v { VALUES ?v { 3 \"b c\\\"\" UNDEF 1 <urn:x> } } ORDER BY DESC(?v) } }",
+            )
+            .unwrap();
+        let spargebra::Query::Select { pattern, .. } = pattern else {
+            unreachable!()
+        };
+        let v = spargebra::term::Variable::new_unchecked("v");
+        let out = spargebra::term::Variable::new_unchecked("out");
+        let q = spargebra::Query::Select {
+            dataset: None,
+            base_iri: None,
+            pattern: spargebra::algebra::GraphPattern::Group {
+                inner: Box::new(pattern),
+                variables: vec![],
+                aggregates: vec![(
+                    out,
+                    spargebra::algebra::AggregateExpression::FunctionCall {
+                        name: spargebra::algebra::AggregateFunction::Custom(
+                            oxrdf::NamedNode::new_unchecked(COLLECT),
+                        ),
+                        expr: spargebra::algebra::Expression::Variable(v),
+                        distinct: false,
+                    },
+                )],
+            },
+        };
+        let r = crate::sparql::execute_query(store.snapshot(), &q, &QueryOptions::default(), 0.0)
+            .unwrap();
+        let rows = r.rows().unwrap();
+        let row = rows.iter().next().unwrap();
+        let Some(Some(Term::Literal(l))) = row.values().first().cloned() else {
+            panic!("no list");
+        };
+        assert_eq!(l.datatype().as_str(), LIST);
+        let items = list_items(l.value()).unwrap();
+        assert_eq!(items.len(), 4);
+        let at = |s: &str| items.iter().position(|i| i.contains(s)).unwrap();
+        assert!(at("\"3\"") < at("\"1\""));
+        assert_eq!(items[at("b c")], "\"b c\\\"\"");
+    }
+
+    #[test]
+    fn list_items_split_outside_quotes_iris_and_triple_terms() {
+        assert_eq!(list_items("[]").unwrap(), Vec::<&str>::new());
+        let l = "[\"a b\"@en <<( <urn:s> <urn:p> \"x )>> y\" )>> null _:b1]";
+        assert_eq!(
+            list_items(l).unwrap(),
+            [
+                "\"a b\"@en",
+                "<<( <urn:s> <urn:p> \"x )>> y\" )>>",
+                "null",
+                "_:b1"
+            ]
+        );
+        assert!(list_items("nope").is_none());
+        assert!(list_items("[\"open]").is_none());
+    }
+}
