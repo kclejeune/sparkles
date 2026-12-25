@@ -787,6 +787,8 @@ pub struct TableArgs {
     pub mapping: Option<PathBuf>,
     /// a SPARQL CONSTRUCT template run for each row
     pub template: Option<PathBuf>,
+    /// the dataset the template's `WHERE` clause reads
+    pub lookup: Option<sparkles::Dataset>,
     /// the column that names each row's subject in the default mapping
     pub key: Option<String>,
     /// the default mapping's namespace
@@ -846,6 +848,9 @@ pub fn load_table(
     use sparkles::tabular::{self, Mapping, Options};
     use std::sync::Arc;
     let input = input.filter(|i| !i.is_none());
+    if args.lookup.is_some() && args.template.is_none() {
+        return Err(PyValueError::new_err("lookup needs a template"));
+    }
     let flag = crate::interrupt::flag(cancel)?;
     let extra = crate::interrupt::additional(cancel)?;
     let deadline = crate::interrupt::parse_deadline(timeout)?;
@@ -930,6 +935,7 @@ pub fn load_table(
     };
     opts.tsv = args.kind == tabular::TabularKind::Tsv;
     opts.base = args.base.clone();
+    let lookup = args.lookup.clone();
     let name = opts.name.clone();
     let warn_name = name.clone();
     let hook = signals
@@ -985,13 +991,27 @@ pub fn load_table(
                     codec.reader_send(std::io::Cursor::new(head).chain(r), None)?
                 }
             };
+            let linked = lookup.is_some();
+            opts.lookup = lookup.map(|ds| {
+                let snapshot = ds.snapshot();
+                tabular::template::Lookup {
+                    prefixes: ds.prefixes().into_iter().collect(),
+                    commit: snapshot.commit,
+                    snapshot,
+                    graphs: None,
+                }
+            });
             let (tmp, stats) = tabular::to_ntriples_file(reader, &opts, None)?;
             ctl.check()?;
             if let Some(extra) = &read_extra {
                 extra.check()?;
             }
             ctl.progress.report(0.5, "loading converted table");
-            let n = load(tabular::source(&tmp, graph, &name), &ctl, write_extra, hook)?;
+            let mut src = tabular::source(&tmp, graph, &name);
+            if linked {
+                src.stored_nodes = Some(tabular::template::lookup_id);
+            }
+            let n = load(src, &ctl, write_extra, hook)?;
             ctl.progress.report(1.0, "loaded table");
             Ok((n, stats.warnings))
         },

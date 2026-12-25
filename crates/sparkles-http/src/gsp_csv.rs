@@ -22,6 +22,7 @@ use sparkles::access::GraphAccess;
 use sparkles::mapping::MappingKind;
 use sparkles::store::ReplaceTarget;
 use sparkles::tabular::TabularKind;
+use sparkles::tabular::template::lookup_id;
 use sparkles_runtime::obs::Op;
 use sparkles_runtime::state::{AppState, Dataset};
 use std::sync::Arc;
@@ -224,6 +225,7 @@ pub(super) async fn write(
             only_graph: graph.clone(),
             dir: tmp.path(),
         };
+        let linked = cx.lookup.is_some();
         let mut files = vec![path];
         let reports = tabular::convert(&mut files, &mappings, &params, &cx)?;
         let out = files.pop().expect("one output");
@@ -246,6 +248,10 @@ pub(super) async fn write(
             };
             let mut s = sparkles::io::Source::from_path(&out, g)?;
             s.max_decompressed = st.limits.max_decompressed_bytes;
+            if linked {
+                // the file is the conversion's own, never the request's body
+                s.stored_nodes = Some(lookup_id);
+            }
             Ok(s)
         };
         let (status, count, result) = match method {
@@ -271,7 +277,7 @@ pub(super) async fn write(
                 (StatusCode::CREATED, n, r)
             }
             _ => {
-                let r = remove(&ds, &out, graph.as_ref(), wopts.clone());
+                let r = remove(&ds, &out, graph.as_ref(), linked, wopts.clone());
                 let n = r.as_ref().map(|(n, _)| *n).unwrap_or(0);
                 (StatusCode::OK, n, r.map(|(_, r)| r))
             }
@@ -305,15 +311,25 @@ pub(super) async fn write(
 }
 
 /// `DELETE` with a table body: remove the mapped triples from the graph, read from the
-/// conversion's file as a stream, in one commit. Triples with blank nodes match nothing,
-/// since a mapping's blank nodes are new ones.
+/// conversion's file as a stream, in one commit. A triple with a blank node of the mapping
+/// matches nothing, since that node is a new one. With `linked`, the nodes that a template's
+/// lookup read are the stored ones.
 fn remove(
     ds: &Dataset,
     file: &std::path::Path,
     graph: Option<&oxrdf::NamedNode>,
+    linked: bool,
     wopts: sparkles::guard::WriteOptions,
 ) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
-    use oxrdf::{GraphNameRef, QuadRef};
+    use oxrdf::{BlankNode, GraphNameRef, NamedOrBlankNode, QuadRef, Term};
+    // give a stored node the label the transaction finds it by, or report a new node
+    let link = |b: &mut BlankNode| match lookup_id(b).filter(|_| linked) {
+        Some(id) => {
+            *b = sparkles::store::bnode_for(id);
+            true
+        }
+        None => false,
+    };
     let quads = file.extension().is_some_and(|e| e == "nq");
     let input = std::io::BufReader::new(std::fs::File::open(file)?);
     let format = if quads {
@@ -325,8 +341,15 @@ fn remove(
     let (n, receipt) = ds.dataset.transaction_receipt_with(wopts, |tx| {
         let mut n = 0u64;
         for q in parser {
-            let q = q.map_err(|e| Error::invalid(e.to_string()))?;
-            if q.subject.is_blank_node() || q.object.is_blank_node() {
+            let mut q = q.map_err(|e| Error::invalid(e.to_string()))?;
+            if let NamedOrBlankNode::BlankNode(b) = &mut q.subject
+                && !link(b)
+            {
+                continue;
+            }
+            if let Term::BlankNode(b) = &mut q.object
+                && !link(b)
+            {
                 continue;
             }
             let g = match graph {

@@ -619,7 +619,7 @@ impl PyDataset {
 
     /// Load RDF from `input` (str, bytes or a binary file object) or the file at
     /// `path`; returns the number of new quads.
-    #[pyo3(signature = (input = None, format = None, *, path = None, base_iri = None, to_graph = None, compression = None, lenient = false, mapping = None, template = None, key = None, parse_mode = "auto", auto_buffer_bytes = None, cancel = None, progress = None, timeout = None))]
+    #[pyo3(signature = (input = None, format = None, *, path = None, base_iri = None, to_graph = None, compression = None, lenient = false, mapping = None, template = None, key = None, lookup = false, parse_mode = "auto", auto_buffer_bytes = None, cancel = None, progress = None, timeout = None))]
     #[allow(clippy::too_many_arguments)]
     fn load(
         &self,
@@ -634,6 +634,7 @@ impl PyDataset {
         mapping: Option<PathBuf>,
         template: Option<PathBuf>,
         key: Option<String>,
+        lookup: bool,
         parse_mode: &str,
         auto_buffer_bytes: Option<usize>,
         cancel: Option<&Bound<'_, PyAny>>,
@@ -647,10 +648,12 @@ impl PyDataset {
         let graph = opt(to_graph, iri_from_py)?;
         let table = crate::io::table_kind(format, path.as_deref())?;
         if let Some(kind) = table {
+            let ds = self.ds_for_write(py)?;
             let args = crate::io::TableArgs {
                 kind,
                 mapping,
                 template,
+                lookup: lookup.then(|| ds.clone()),
                 key,
                 base: base_iri,
                 compression: codec_from_py(py, compression)?,
@@ -659,7 +662,6 @@ impl PyDataset {
                 Some(i) if path.is_none() => crate::io::is_file_object(i)?,
                 _ => false,
             };
-            let ds = self.ds_for_write(py)?;
             let _writing = is_stream.then(|| StreamWrite::begin(&ds));
             return crate::io::load_table(
                 py,
@@ -688,9 +690,9 @@ impl PyDataset {
                 },
             );
         }
-        if mapping.is_some() || template.is_some() || key.is_some() {
+        if mapping.is_some() || template.is_some() || key.is_some() || lookup {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "mapping, template and key apply to CSV and TSV input",
+                "mapping, template, key and lookup apply to CSV and TSV input",
             ));
         }
         let file_object = match input.filter(|i| !i.is_none()) {

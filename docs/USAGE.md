@@ -2170,9 +2170,11 @@ sparkles load --loc db people.csv --template link.rq --lookup
 # people.csv: the template read commit 12
 ```
 
-A local load or upload gives a blank node bound by the WHERE clause a new identity.
-A [stored mapping run](API.md#stored-mappings) keeps the original identity for lookup
-results. A server lookup reads only graphs the caller may read.
+A blank node that the lookup reads stays the same node in the loaded triples. This holds
+for `sparkles load`, uploads, Graph Store table bodies, Python and
+[stored mapping runs](API.md#stored-mappings). Blank nodes that the template makes are new
+for each input file, and the labels of an RDF file loaded beside the tables never name a
+stored node. A server lookup reads only graphs the caller may read.
 
 CSVW processing is strict by default. With `--csvw-errors warn`, `sparkles csv`
 and `sparkles load` report recoverable metadata and cell errors as warnings
@@ -7807,6 +7809,7 @@ ds.load(text, "turtle", to_graph="http://ex.org/g")
 ds.load(open("data.nq.zst", "rb"), "nq")           # read as it is parsed, in one commit
 ds.load(path="data.trix")                          # Jena's TriX, RDF Thrift, RDF Protobuf, RDF/JSON
 ds.load(path="people.csv", base_iri="http://ex.org/p/", key="id")   # a CSV or TSV table
+ds.load(path="people.csv", template="link.rq", lookup=True)   # the template reads the dataset
 ds.dump("dump.rt.gz")                              # RDF Thrift, gzipped
 
 rows = ds.query("""

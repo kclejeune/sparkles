@@ -1133,11 +1133,17 @@ pub(super) async fn upload(
             only_graph: g.clone(),
             dir: tmp.path(),
         };
+        // Only the files a template wrote after a lookup may name stored blank nodes.
+        // The labels of a file from the client stay scoped to that file.
+        let given = cx.lookup.is_some().then(|| files.clone());
         let tables = tabular::convert(&mut files, &mappings, &params, &cx)?;
         let sources = files
             .iter()
             .map(|p| {
                 Source::from_path(p, g.clone()).map(|mut s| {
+                    if given.as_ref().is_some_and(|given| !given.contains(p)) {
+                        s.stored_nodes = Some(sparkles::tabular::template::lookup_id);
+                    }
                     if let Some((name, base)) = bases.remove(p) {
                         s.name = name;
                         s.base = Some(base);

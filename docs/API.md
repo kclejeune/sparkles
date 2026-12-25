@@ -3533,7 +3533,9 @@ of the same request, in one commit ([tabular imports](specs/C05-tabular-imports.
 * `lookup=true` lets a template's WHERE clause read the dataset's head as the
   conversion starts, under the caller's view. The table's report gives `lookupCommit`,
   the commit read, and `If-Match` with that commit's entity tag makes the upload fail
-  with `412` when the head has moved by the time it commits.
+  with `412` when the head has moved by the time it commits. A blank node that the
+  lookup reads stays the stored node. New blank nodes, and the labels of RDF parts in the
+  same upload, are scoped to their own file.
 
 ```sh
 curl -X POST 'localhost:3030/ds/upload?base=http://ex.org/p/&key=id' \
@@ -3565,8 +3567,9 @@ declares. A mapping whose graph maps name another graph answers `400` with code
 `mapping-graph-conflict`, because a Graph Store request addresses one graph. The body is
 the file the mapping reads. Its name is `source=NAME`, or else the mapping's only file
 source, or the CSVW metadata's only table. `csvwMode`, `csvwCheck` and `lookup` work as
-on an upload. A `DELETE` cannot remove triples with blank nodes, since the mapping makes
-new ones.
+on an upload. A `DELETE` cannot remove triples with blank nodes that the mapping makes,
+since those are new ones. With `lookup=true` it removes triples whose blank nodes the
+template read from the dataset.
 
 ```sh
 curl -X PUT 'localhost:3030/ds/data?graph=http://ex.org/people&mapping=people' \

@@ -699,3 +699,84 @@ async fn stored_template_keeps_lookup_nodes_and_scopes_fresh_nodes() {
         assert_eq!(select_rows(&s.app, q).await, expected);
     }
 }
+
+/// Templates that link a table to the stored node with a code.
+const LINK_COUNTRY: &str =
+    "CONSTRUCT { ?c <urn:related> [ <urn:value> ?id ] } WHERE { ?c <urn:code> ?code }";
+
+#[tokio::test]
+async fn uploads_with_lookup_keep_stored_nodes_and_scope_each_file() {
+    let s = server();
+    let seed = "[] <urn:code> \"A\" .";
+    let r = send(&s.app, req("POST", "/ds/data", Some("text/turtle"), seed)).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let (_, label) = blank_with_code(&s.app).await;
+    // an RDF file beside the tables uses the engine's own label for the stored node
+    let forged =
+        format!("_:t0b0q0x{label} <urn:forged> <urn:x> .\n_:{label} <urn:forged> <urn:y> .\n");
+    let parts = [
+        ("template", None, LINK_COUNTRY),
+        ("file", Some("a.csv"), "id,code\n1,A\n"),
+        ("file", Some("b.csv"), "id,code\n2,A\n"),
+        ("file", Some("client.nt"), forged.as_str()),
+    ];
+    for expected in [2, 4] {
+        let r = send(&s.app, multipart("/ds/upload?lookup=true", &parts)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let q = r#"SELECT DISTINCT ?fresh { ?c <urn:code> "A" ; <urn:related> ?fresh . ?fresh <urn:value> ?id }"#;
+        assert_eq!(select_rows(&s.app, q).await, expected);
+        let forged = r#"SELECT * { ?c <urn:code> "A" ; <urn:forged> ?o }"#;
+        assert_eq!(select_rows(&s.app, forged).await, 0);
+    }
+}
+
+/// The number of nodes with the code `A`, and the label of one of them.
+async fn blank_with_code(app: &axum::Router) -> (usize, String) {
+    let q = "/ds/query?query=SELECT%20%3Fc%20%7B%20%3Fc%20%3Curn%3Acode%3E%20%22A%22%20%7D";
+    let r = send(app, req("GET", q, None, "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let body = r.json();
+    let rows = body["results"]["bindings"].as_array().unwrap();
+    let label = rows[0]["c"]["value"].as_str().unwrap();
+    (rows.len(), label.trim_start_matches("_:").to_owned())
+}
+
+#[tokio::test]
+async fn graph_store_tables_with_lookup_keep_stored_nodes() {
+    let s = server();
+    let seed = "[] <urn:code> \"A\" .";
+    let r = send(&s.app, req("POST", "/ds/data", Some("text/turtle"), seed)).await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let template = "CONSTRUCT { ?c <urn:id> ?id ; <urn:related> [ <urn:value> ?id ] } WHERE { ?c <urn:code> ?code }";
+    let r = send(
+        &s.app,
+        req(
+            "PUT",
+            "/$/mappings/ds/link",
+            Some("application/sparql-query"),
+            template,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let url = "/ds/data?graph=urn:links&mapping=link&lookup=true";
+    let linked = r#"SELECT * { ?c <urn:code> "A" . GRAPH <urn:links> { ?c <urn:id> ?id } }"#;
+    let fresh = "SELECT DISTINCT ?n { GRAPH <urn:links> { ?n <urn:value> ?id } }";
+    for (method, body, rows) in [
+        ("POST", "id,code\n1,A\n", 1),
+        ("POST", "id,code\n2,A\n", 2),
+        ("PUT", "id,code\n3,A\n", 1),
+    ] {
+        let r = send(&s.app, req(method, url, Some("text/csv"), body)).await;
+        assert!(r.status.is_success(), "{method}: {}", r.text());
+        assert_eq!(select_rows(&s.app, linked).await, rows, "{method}");
+        assert_eq!(select_rows(&s.app, fresh).await, rows, "{method}");
+    }
+    // DELETE finds the triple of the stored node, and a new node matches nothing
+    let body = "id,code\n3,A\n";
+    let r = send(&s.app, req("DELETE", url, Some("text/csv"), body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["count"], 1, "{}", r.text());
+    assert_eq!(select_rows(&s.app, linked).await, 0);
+    assert_eq!(select_rows(&s.app, fresh).await, 1);
+}

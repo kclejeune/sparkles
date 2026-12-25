@@ -122,6 +122,14 @@
   replacing the data of an existing dataset asks for confirmation first, and is refused if
   that dataset changed after it was shown.
 
+### Stored mappings and templates
+
+- **Template lookups keep blank nodes.** A blank node that a CONSTRUCT template reads with
+  a lookup stays the stored node in uploads, Graph Store table bodies and `sparkles load
+  --lookup`, as in stored mapping runs. Each input file still has its own blank nodes, and
+  Python's `Dataset.load` takes `lookup=True`. A Graph Store `DELETE` with `lookup=true`
+  removes triples that name stored blank nodes.
+
 ### Release board
 
 - Added a **Release board** to the web console, opened from the merge page. It shows which

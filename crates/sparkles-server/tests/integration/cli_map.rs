@@ -206,6 +206,56 @@ fn loads_through_a_mapping() {
 }
 
 #[test]
+fn load_with_lookup_keeps_stored_blank_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("seed.ttl"), "[] <urn:code> \"A\" .\n").unwrap();
+    std::fs::write(d.join("a.csv"), "id,code\n1,A\n").unwrap();
+    std::fs::write(d.join("b.csv"), "id,code\n2,A\n").unwrap();
+    // the engine writes a stored node of the first table as t0b0q0x and its label
+    std::fs::write(
+        d.join("client.nt"),
+        "_:t0b0q0xb0 <urn:forged> <urn:x> .\n_:t0b0q0xb1 <urn:forged> <urn:x> .\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("link.rq"),
+        "CONSTRUCT { ?c <urn:related> [ <urn:value> ?id ] } WHERE { ?c <urn:code> ?code }",
+    )
+    .unwrap();
+    expect(d, &["load", "--create", "--loc", "db", "seed.ttl"], 0);
+    let load = [
+        "load",
+        "--loc",
+        "db",
+        "--lookup",
+        "--template",
+        "link.rq",
+        "a.csv",
+        "b.csv",
+        "client.nt",
+    ];
+    expect(d, &load, 0);
+    let ask = |q: &str| {
+        let o = expect(d, &["query", "--loc", "db", q], 0);
+        out(&o).trim().to_owned()
+    };
+    // both tables link to the stored node, each with a fresh node of its own
+    assert_eq!(
+        ask(
+            "ASK { ?c <urn:code> \"A\" ; <urn:related> ?x , ?y . ?x <urn:value> \"1\" . ?y <urn:value> \"2\" FILTER(?x != ?y) }"
+        ),
+        "yes"
+    );
+    assert_eq!(
+        ask("ASK { ?c <urn:code> \"A\" ; <urn:forged> ?x }"),
+        "no",
+        "an RDF file cannot name a stored node"
+    );
+    assert_eq!(ask("ASK { ?c <urn:forged> ?x }"), "yes");
+}
+
+#[test]
 fn stored_mappings_run_into_a_database() {
     let dir = setup();
     let d = dir.path();

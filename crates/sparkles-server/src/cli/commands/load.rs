@@ -221,6 +221,11 @@ pub fn run(
             } else {
                 explicit
             };
+            // Only a template's own output names the nodes its lookup read. The labels
+            // of an RDF file given beside the tables stay scoped to that file.
+            if converted && csv.lookup {
+                s.stored_nodes = Some(sparkles::tabular::template::lookup_id);
+            }
             s.lenient = lenient;
             s.parse_mode = parse_mode;
             s.auto_buffer_bytes = auto_buffer_bytes;

@@ -696,6 +696,7 @@ class Dataset:
         mapping: _Path | None = None,
         template: _Path | None = None,
         key: str | None = None,
+        lookup: bool = False,
         parse_mode: str = "auto",
         auto_buffer_bytes: int | None = None,
         cancel: CancelToken | None = None,

@@ -3,6 +3,7 @@ the DESCRIBE options of queries and transactions."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gzip
 import io
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 
 import sparkles
-from sparkles import Dataset, RdfFormat
+from sparkles import Dataset, RdfFormat, aio
 
 TRIG = """@prefix ex: <http://example.org/> .
 ex:a ex:p 1 ; ex:q "x"@en .
@@ -211,6 +212,42 @@ def test_csv_and_tsv_tables(tmp_path: Path) -> None:
     assert ds.ask('ASK { <http://e/x/7> <http://e/label> "Ann" }')
     with pytest.raises(ValueError, match="CSV and TSV"):
         ds.load(TRIG, "trig", key="id")
+    with pytest.raises(ValueError, match="CSV and TSV"):
+        ds.load(TRIG, "trig", lookup=True)
+    with pytest.raises(ValueError, match="lookup needs a template"):
+        ds.load(path=csv, base_iri="http://e/", lookup=True)
+
+
+def lookup_template(tmp_path: Path) -> Path:
+    rq = tmp_path / "link.rq"
+    rq.write_text("CONSTRUCT { ?c <http://e/related> [ <http://e/value> ?id ] } WHERE { ?c <http://e/code> ?code }")
+    return rq
+
+
+LINKED = 'SELECT DISTINCT ?n { ?c <http://e/code> "A" ; <http://e/related> ?n . ?n <http://e/value> ?id }'
+
+
+def test_template_lookup_keeps_stored_blank_nodes(tmp_path: Path) -> None:
+    ds = Dataset()
+    ds.load('_:a <http://e/code> "A" .', "nt")
+    rq = lookup_template(tmp_path)
+    for n, row in enumerate(["1,A", "2,A"], start=1):
+        # each load has fresh nodes of its own, and both link to the stored node
+        assert ds.load(f"id,code\n{row}\n", "csv", template=rq, lookup=True) == 2
+        assert len(list(ds.query(LINKED))) == n
+    # without the lookup the template reads the row alone
+    assert ds.load("id,code\n3,A\n", "csv", template=rq) == 0
+
+
+def test_aio_template_lookup_keeps_stored_blank_nodes(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            await ds.load('_:a <http://e/code> "A" .', "nt")
+            rq = lookup_template(tmp_path)
+            assert await ds.load("id,code\n1,A\n", "csv", template=rq, lookup=True) == 2
+            assert await ds.ask(LINKED.replace("SELECT DISTINCT ?n", "ASK"))
+
+    asyncio.run(run())
 
 
 def describe_data() -> Dataset:

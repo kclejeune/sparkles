@@ -175,10 +175,21 @@ Decisions this spec left open, made during implementation:
   Replacement sorts quads in bounded runs that can spill to disk. The store
   applies small differences through its write-ahead log and rebuilds the
   generation for eligible large changes. Each input file needs a label map
-  proportional to its distinct blank nodes. Item 238 covers the remaining loaders.
+  proportional to its distinct blank nodes.
+* Uploads, Graph Store table bodies, `sparkles load --lookup` and Python's
+  `Dataset.load(..., lookup=True)` keep the same identities through the ordinary load
+  and replace paths. A `Source` carries an optional resolver, `stored_nodes`, which the
+  callers set only for files their own template conversion wrote. The loader replaces
+  each resolved label with one that no RDF syntax can write, so a client's file or a
+  label inside a composite literal never reaches a stored node. The transactional path,
+  the replace path and the bulk builder all refuse a node the store has not handed out.
+  A source with a resolver is not staged before the writer lock, because the check needs
+  the writer's allocation state. A Graph Store `DELETE` with a lookup removes triples
+  whose blank nodes are all stored ones. The Node.js and JVM bindings have no table
+  loader, so they have no lookup to extend.
 * A Graph Store request's body is the file its mapping reads, named by `source=NAME` or
   the mapping's only file source. A `DELETE` with a body removes the mapped triples and
-  cannot remove triples with blank nodes. A request on the default graph refuses a
+  cannot remove triples with new blank nodes. A request on the default graph refuses a
   mapping whose graph maps name a named graph.
 * `POST /{ds}/upload` now honours `If-Match` for every upload, as §7.2 assumed it did.
 * A run of a stored CSVW or template mapping on the server takes the tables as file
