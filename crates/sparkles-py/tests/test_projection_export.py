@@ -7,6 +7,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -84,6 +87,8 @@ def test_directions_and_metadata(graph: Dataset) -> None:
         assert metadata["sparkles.table"] == "edges"
         assert metadata["sparkles.direction"] == direction
         assert int(metadata["sparkles.commit"]) == export.info["commit"]
+        ids = {t.schema.metadata[b"sparkles.export"].decode() for t in (nodes, edges)}
+        assert ids == {export.info["export"]}
         assert json.loads(metadata["sparkles.definition"]) == export.info["definition"]
     # without a definition every predicate but rdf:type is an edge
     assert graph.algorithms.export_projection().info["edges"] == 5
@@ -102,6 +107,10 @@ def test_counts_become_weights() -> None:
     _, edges = tables(ds.algorithms.export_projection({**both, "aggregate": "count"}))
     assert edges.schema.field("weight").type == pa.float32()
     assert sorted(edges["weight"].to_pylist()) == [1.0, 2.0]
+    # the maximum of edges without weights is no weight
+    largest = ds.algorithms.export_projection({**both, "aggregate": "max"})
+    assert (largest.info["edges"], largest.info["weighted"]) == (2, False)
+    assert tables(largest)[1].column_names == ["src", "dst"]
 
 
 def test_named_projection_at_a_past_commit(graph: Dataset) -> None:
@@ -117,6 +126,23 @@ def test_named_projection_at_a_past_commit(graph: Dataset) -> None:
     with graph.transaction():
         with pytest.raises(ConflictError):
             graph.algorithms.export_projection("links", at=at)
+
+
+def test_a_past_commit_counts_against_the_memory(tmp_path: Any) -> None:
+    ds = Dataset(tmp_path / "db")
+    ds.update("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+    noise = " . ".join(f'<urn:s{i}> <urn:noise> "{i:0100}"' for i in range(40_000))
+    ds.update(f"INSERT DATA {{ {noise} }}")
+    past = ds.head_commit.seq
+    ds.update("INSERT DATA { <urn:b> <urn:p> <urn:c> }")
+    limit = 2 << 20
+    with pytest.raises(BudgetExceededError):
+        ds.algorithms.export_projection(LINKS, at=past, max_memory_bytes=limit)
+    assert ds.algorithms.export_projection(LINKS, max_memory_bytes=limit).info["edges"] == 2
+    export = ds.algorithms.export_projection(LINKS, at=past, max_memory_bytes=256 << 20, timeout=60)
+    assert export.info["edges"] == 1
+    export.close()
+    ds.close()
 
 
 def test_refusals(graph: Dataset) -> None:
@@ -179,8 +205,12 @@ def test_duckdb_joins_the_tables(graph: Dataset) -> None:
     duckdb = pytest.importorskip("duckdb")
     con = duckdb.connect()
     with graph.algorithms.export_projection(LINKS) as export:
-        with pytest.raises(ValueError, match="different names"):
-            register_duckdb(con, export, nodes="t", edges="t")
+        for nodes, edges in [("t", "t"), ("People", "people"), ("nodes", "NODES")]:
+            with pytest.raises(ValueError, match="different names"):
+                register_duckdb(con, export, nodes=nodes, edges=edges)
+        # neither view of a refused call is registered
+        views = "SELECT count(*) FROM duckdb_views() WHERE NOT internal"
+        assert con.execute(views).fetchall() == [(0,)]
         register_duckdb(con, export, nodes="people", edges="knows")
         query = """SELECT s.node, d.node FROM knows
             JOIN people s ON s.index = src JOIN people d ON d.index = dst
@@ -212,6 +242,64 @@ def test_parquet_files(graph: Dataset, tmp_path: Any) -> None:
         write_parquet(export, target)
     assert [p.read_bytes() for p in paths] == before
     assert len(list(target.iterdir())) == 2
+
+
+def test_parquet_files_are_replaced_together(
+    graph: Dataset, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    names = ["edges.parquet", "nodes.parquet"]
+    # names that a fixed temporary file would take
+    for name in names:
+        (tmp_path / f"{name}.tmp").write_text("mine")
+        (tmp_path / f".{name}.{os.getpid()}.tmp").write_text("mine")
+
+    def contents() -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+
+    others = contents()
+    replace = Path.replace
+
+    def failing(self: Path, target: Any) -> Path:
+        if self.suffix == ".tmp" and Path(target).name == "edges.parquet":
+            raise OSError("no edges")
+        return replace(self, target)
+
+    export = graph.algorithms.export_projection(LINKS)
+    larger = graph.algorithms.export_projection()
+    with monkeypatch.context() as patch:
+        # the nodes are in place when the edges fail
+        patch.setattr(Path, "replace", failing)
+        with pytest.raises(OSError, match="no edges"):
+            write_parquet(export, tmp_path)
+    assert contents() == others
+    write_parquet(export, tmp_path)
+    before = contents()
+    assert set(before) == {*others, *names}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", failing)
+        with pytest.raises(OSError, match="no edges"):
+            write_parquet(larger, tmp_path)
+    assert contents() == before
+
+    # calls at the same time do not mix their files
+    exports = [graph.algorithms.export_projection(LINKS) for _ in range(4)]
+    with ThreadPoolExecutor(len(exports)) as pool:
+        for _ in range(5):
+            list(pool.map(lambda e: write_parquet(e, tmp_path), exports))
+            ids = {
+                parquet.read_schema(tmp_path / name).metadata[b"sparkles.export"] for name in names
+            }
+            assert len(ids) == 1
+    after = contents()
+    assert set(after) == {*others, *names}
+    assert {name: after[name] for name in others} == others
+
+    (tmp_path / "edges.parquet").unlink()
+    (tmp_path / "edges.parquet").mkdir()
+    with pytest.raises(FileExistsError, match="not a regular file"):
+        write_parquet(export, tmp_path)
 
 
 def test_async_export() -> None:

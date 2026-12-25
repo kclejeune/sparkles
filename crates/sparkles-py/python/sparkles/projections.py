@@ -9,9 +9,14 @@ DuckDB is the caller's own connection, and pyarrow is imported when a table is r
 from __future__ import annotations
 
 import os
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
+from threading import Lock
 from typing import Any
+from uuid import uuid4
 
 from ._sparkles import ProjectionExport
 
@@ -24,8 +29,10 @@ def register_duckdb(
     """Register the two tables of `export` as the views `nodes` and `edges` of a DuckDB
     connection. Each query that names a view reads it from the export again, so the export
     stays open for as long as the views are used."""
-    if nodes == edges:
-        raise ValueError("the nodes and the edges need different names")
+    # DuckDB ignores the case of ASCII letters in a name, so the second view would replace
+    # the first one. `bytes.lower` changes only these letters.
+    if nodes.encode().lower() == edges.encode().lower():
+        raise ValueError("the nodes and the edges need different names, apart from their case")
     connection.register(nodes, export.nodes)
     connection.register(edges, export.edges)
 
@@ -36,24 +43,103 @@ def write_parquet(
     """Write `nodes.parquet` and `edges.parquet` to `directory`, one record batch at a
     time, and return their paths. `options` are those of `pyarrow.parquet.ParquetWriter`.
     The metadata of each schema, with the commit and the definition, is kept in its file.
-    Files of the same names are replaced only after both tables have been written."""
+
+    Both tables are written and synced under names of their own before a file of an earlier
+    export is replaced. A failure keeps the earlier files and leaves no others. The
+    `sparkles.export` metadata of the two files is the same when they belong together."""
     pa = import_module("pyarrow")
     parquet = import_module("pyarrow.parquet")
     target = Path(directory)
     target.mkdir(parents=True, exist_ok=True)
-    written: list[tuple[Path, Path]] = []
+    paths = target / "nodes.parquet", target / "edges.parquet"
+    for path in paths:
+        _replaceable(path)
+    unique = uuid4().hex
+    partial = [target / f".{path.name}.{unique}.tmp" for path in paths]
+    created: list[Path] = []
     try:
-        for name, table in (("nodes", export.nodes), ("edges", export.edges)):
-            path = target / f"{name}.parquet"
-            partial = target / f".{name}.parquet.{os.getpid()}.tmp"
-            written.append((partial, path))
-            reader = pa.RecordBatchReader.from_stream(table)
-            with parquet.ParquetWriter(partial, reader.schema, **options) as writer:
-                for batch in reader:
-                    writer.write_batch(batch)
-        for partial, path in written:
-            partial.replace(path)
+        for new, table in zip(partial, (export.nodes, export.edges)):
+            with open(new, "xb") as file:
+                created.append(new)
+                reader = pa.RecordBatchReader.from_stream(table)
+                with parquet.ParquetWriter(file, reader.schema, **options) as writer:
+                    for batch in reader:
+                        writer.write_batch(batch)
+                file.flush()
+                os.fsync(file.fileno())
+        _publish(target, list(zip(partial, paths)), unique)
     finally:
-        for partial, _ in written:
-            partial.unlink(missing_ok=True)
-    return target / "nodes.parquet", target / "edges.parquet"
+        for new in created:
+            new.unlink(missing_ok=True)
+    return paths
+
+
+def _replaceable(path: Path) -> bool:
+    """Whether there is a file at `path` to replace. Anything but a regular file is
+    refused."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise FileExistsError(f"{path} is not a regular file")
+    return True
+
+
+def _publish(target: Path, files: list[tuple[Path, Path]], unique: str) -> None:
+    """Rename each new file over its path, or put back every earlier file."""
+    # each path that has to be put back, with the name its earlier file is kept under
+    done: list[tuple[Path, Path | None]] = []
+    with _publishing, _locked(target) as sync:
+        try:
+            for new, path in files:
+                old = None
+                if _replaceable(path):
+                    old = target / f".{path.name}.{unique}.old"
+                    try:
+                        os.link(path, old)
+                    except OSError:
+                        # a file system without hard links leaves the name free for a moment
+                        path.rename(old)
+                done.append((path, old))
+                new.replace(path)
+        except BaseException as error:
+            for path, old in reversed(done):
+                try:
+                    if old is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        old.replace(path)
+                        # a link to the file that never left its place is still there
+                        old.unlink(missing_ok=True)
+                except OSError as failed:
+                    raise OSError(f"{path} could not be put back from {old}: {failed}") from error
+            raise
+        try:
+            sync()
+        finally:
+            for _, old in done:
+                if old is not None:
+                    old.unlink(missing_ok=True)
+
+
+# The files of one call are renamed without those of another between them.
+_publishing = Lock()
+
+
+@contextmanager
+def _locked(directory: Path) -> Iterator[Callable[[], None]]:
+    """Hold the lock of `directory` against other processes, where the system has one, and
+    give a function that makes its renames durable."""
+    if os.name == "nt":
+        # A directory cannot be opened there.
+        yield lambda: None
+        return
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        with suppress(ImportError, OSError):
+            fcntl = import_module("fcntl")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield lambda: os.fsync(handle)
+    finally:
+        os.close(handle)
