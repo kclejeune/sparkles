@@ -42,44 +42,15 @@ fn volume(_path: &Path) -> Result<Volume> {
 // Use the volume serial of the directory that will receive the writes.
 #[cfg(windows)]
 fn windows_volume(path: &Path) -> Result<Volume> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileIdInfo {
-        volume: u64,
-        file_id: [u8; 16],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandleEx(
-            handle: *mut std::ffi::c_void,
-            class: i32,
-            info: *mut FileIdInfo,
-            size: u32,
-        ) -> i32;
-    }
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_ID_INFO: i32 = 18;
     let dir = std::fs::File::options()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(super::existing_directory(path)?)?;
-    let mut info = FileIdInfo::default();
-    // SAFETY: the directory handle stays open and class FileIdInfo requests
-    // exactly the writable FILE_ID_INFO structure passed here.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            dir.as_raw_handle(),
-            FILE_ID_INFO,
-            &mut info,
-            size_of::<FileIdInfo>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(Volume::Device(info.volume))
+    let (serial, _) = crate::fsutil::windows::file_id(&dir)?;
+    Ok(Volume::Device(serial))
 }
 
 #[derive(Debug, Default)]

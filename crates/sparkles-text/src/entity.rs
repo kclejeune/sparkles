@@ -1729,15 +1729,7 @@ mod index_impl {
     #[cfg(windows)]
     pub(super) fn move_file_no_clobber_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileExW(
-                existing_file_name: *const u16,
-                new_file_name: *const u16,
-                flags: u32,
-            ) -> i32;
-        }
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
         let to_wide = |p: &Path| -> std::io::Result<Vec<u16>> {
             let mut w = Vec::new();
