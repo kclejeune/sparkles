@@ -6070,6 +6070,7 @@ dependencies = [
  "sparkles-core",
  "sparkles-schema",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

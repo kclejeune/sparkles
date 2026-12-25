@@ -9614,7 +9614,8 @@ impl Store {
     /// client is never told that a graph exists, or that its patch does not apply, because
     /// of state that a failed sync took back. Errors that say nothing about the data pass
     /// through at once.
-    pub(crate) fn after_refusal(&self, e: Error, o: Option<&crate::guard::WriteOptions>) -> Error {
+    #[doc(hidden)]
+    pub fn after_refusal(&self, e: Error, o: Option<&crate::guard::WriteOptions>) -> Error {
         let Some(group) = &self.group else {
             return e;
         };

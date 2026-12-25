@@ -195,10 +195,21 @@ impl Group {
 /// A root field of the operation.
 #[derive(Clone, Debug)]
 pub enum RootPlan {
-    Lookup { group: usize },
-    Node { group: usize },
-    List { group: usize },
-    Connection { group: usize, count: Option<usize> },
+    /// a deleted node's id
+    Deleted(String),
+    Lookup {
+        group: usize,
+    },
+    Node {
+        group: usize,
+    },
+    List {
+        group: usize,
+    },
+    Connection {
+        group: usize,
+        count: Option<usize>,
+    },
 }
 
 pub struct Plan {
@@ -785,11 +796,56 @@ impl<'a> Planner<'a> {
         Ok(w)
     }
 
-    /// Plan an operation's root fields.
-    pub fn plan(mut self, op: &'a Operation) -> Result<Plan, GqlError> {
-        let sels: Vec<&Selection> = op.selection_set.selections.iter().collect();
+    /// The root fields of an operation on the root type `ty`, by response key.
+    pub(crate) fn root_fields(
+        &self,
+        ty: &str,
+        op: &'a Operation,
+    ) -> IndexMap<&'a Name, Vec<&'a Field>> {
+        let sels: Vec<&'a Selection> = op.selection_set.selections.iter().collect();
         let mut grouped = IndexMap::default();
-        self.collect("Query", &sels, &mut AHashSet::default(), &mut grouped);
+        self.collect(ty, &sels, &mut AHashSet::default(), &mut grouped);
+        grouped
+    }
+
+    /// Plan a root field that answers with the node `id` when it is a member of `ty`.
+    pub(crate) fn lookup(
+        &mut self,
+        path: &str,
+        fields: &[&'a Field],
+        ty: &str,
+        id: Term,
+    ) -> Result<(), GqlError> {
+        self.depth(1, path)?;
+        let g = self.add_group(Group::new(
+            path.to_string(),
+            None,
+            GroupKind::Lookup {
+                ty: ty.to_string(),
+                id,
+            },
+            ty,
+        ))?;
+        self.count_nodes(1, path)?;
+        self.plan_nodes(g, fields, 1, 1, path)?;
+        self.plan
+            .roots
+            .insert(key(fields[0]), RootPlan::Lookup { group: g });
+        Ok(())
+    }
+
+    /// Plan a root field that answers with the id of a deleted node.
+    pub(crate) fn deleted(&mut self, field: &Field, id: String) {
+        self.plan.roots.insert(key(field), RootPlan::Deleted(id));
+    }
+
+    pub(crate) fn finish(self) -> Plan {
+        self.plan
+    }
+
+    /// Plan a query's root fields.
+    pub fn plan(mut self, op: &'a Operation) -> Result<Plan, GqlError> {
+        let grouped = self.root_fields("Query", op);
         for (rkey, fs) in grouped {
             let f0 = fs[0];
             let name = f0.name.as_str();
@@ -816,18 +872,8 @@ impl<'a> Planner<'a> {
             };
             match &root.kind {
                 RootKind::Lookup(ty) => {
-                    let g = self.add_group(Group::new(
-                        path.clone(),
-                        None,
-                        GroupKind::Lookup {
-                            ty: ty.clone(),
-                            id: id(&self)?,
-                        },
-                        ty,
-                    ))?;
-                    self.count_nodes(1, &path)?;
-                    self.plan_nodes(g, &fs, 1, 1, &path)?;
-                    self.plan.roots.insert(k, RootPlan::Lookup { group: g });
+                    let id = id(&self)?;
+                    self.lookup(&path, &fs, ty, id)?;
                 }
                 RootKind::Node => {
                     let g = self.add_group(Group::new(

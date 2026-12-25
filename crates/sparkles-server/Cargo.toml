@@ -172,7 +172,7 @@ fmt = [
     "sparkles-mcp?/fmt",
     "sparkles-assist?/fmt",
 ]
-# the read-only GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
+# the GraphQL adapter: `/{ds}/graphql`, `/$/graphql/{ds}`, `sparkles graphql`
 graphql = ["sparkles/graphql", "sparkles-runtime/graphql", "sparkles-http/graphql", "sparkles-mcp?/graphql", "sparkles-assist?/graphql"]
 # mimalloc as the global allocator (faster joins than glibc malloc under concurrency);
 # without it, glibc's malloc_trim releases idle heap memory instead

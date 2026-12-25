@@ -1055,7 +1055,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     named(ds("query-reasoning.json", 2), "queryReasoningFormat"),
     named(ds("rdfs.json", 1), "rdfsFormat"),
     named(ds("origin.json", 1), "originFormat"),
-    ds("graphql.json", 1),
+    ds("graphql.json", 2),
     named(ds("restore.json", 1), "restoreFormat"),
     ds("assistant.json", 1),
     ds("memory.json", 5),

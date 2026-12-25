@@ -20,6 +20,19 @@ pub enum Code {
     MissingValue,
     InvalidValue,
     UnresolvedType,
+    /// A mutation creates a node that has triples already.
+    AlreadyExists,
+    /// A mutation names a node that is not a member of the type it needs.
+    NotFound,
+    /// The write-time guard rejected a mutation.
+    ValidationRejected,
+    /// The `If-Match` of a mutation does not name the head.
+    PreconditionFailed,
+    /// A mutation would leave data in a graph it does not change, or conflicts with the
+    /// state of the store.
+    Conflict,
+    /// The store cannot take a write now.
+    Unavailable,
     /// A malformed HTTP request (no document, a body that is not JSON).
     BadRequest,
     /// A mutation sent with `GET`.
@@ -44,6 +57,12 @@ impl Code {
             Code::MissingValue => "MISSING_VALUE",
             Code::InvalidValue => "INVALID_VALUE",
             Code::UnresolvedType => "UNRESOLVED_TYPE",
+            Code::AlreadyExists => "ALREADY_EXISTS",
+            Code::NotFound => "NOT_FOUND",
+            Code::ValidationRejected => "VALIDATION_REJECTED",
+            Code::PreconditionFailed => "PRECONDITION_FAILED",
+            Code::Conflict => "CONFLICT",
+            Code::Unavailable => "UNAVAILABLE",
             Code::BadRequest => "BAD_REQUEST",
             Code::MethodNotAllowed => "METHOD_NOT_ALLOWED",
             Code::Internal => "INTERNAL_SERVER_ERROR",

@@ -1,4 +1,4 @@
-//! A read-only GraphQL adapter for Sparkles datasets (spec C03).
+//! A GraphQL adapter for Sparkles datasets (spec C03).
 //!
 //! An administrator installs a mapping schema: GraphQL SDL whose types and fields name
 //! RDF classes and predicates with `@rdf` directives ([`mapping`]). The server derives
@@ -8,6 +8,10 @@
 //! one snapshot with the caller's query options, and assembled into the response
 //! ([`exec`]). The number of queries depends on the document only, never on the number
 //! of nodes in the answer.
+//!
+//! A schema whose configuration enables mutations also has `createT`, `updateT` and
+//! `deleteT` for each object type. A request's mutations run in one write transaction
+//! ([`mutate()`]).
 
 #![forbid(unsafe_code)]
 
@@ -19,17 +23,22 @@ pub mod draft;
 pub mod error;
 pub mod exec;
 pub mod mapping;
+pub mod mutate;
 pub mod names;
 pub mod plan;
 pub mod scalars;
 
 use apollo_compiler::collections::HashMap as AHashMap;
-use apollo_compiler::executable::OperationType;
+use apollo_compiler::executable::{Operation, OperationType};
+use apollo_compiler::response::JsonMap;
 use apollo_compiler::schema::Implementers;
 use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Name, Schema, ast};
-pub use config::{Catalog, Change, Config, Limits as SchemaLimits, Stored, Version};
+pub use config::{
+    Catalog, Change, Config, Limits as SchemaLimits, Mutations, Stored, Version, WriteGraph,
+};
 pub use error::{Code, GqlError, Outcome};
+pub use mutate::mutate;
 use serde_json::{Map, Value as J, json};
 use sha2::{Digest, Sha256};
 use sparkles_core::guard::config::DataGraphSel;
@@ -37,7 +46,7 @@ use sparkles_core::history::At;
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::store::Snapshot;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Largest document, in bytes (§7.1).
 pub const MAX_DOCUMENT_BYTES: usize = 64 << 10;
@@ -94,7 +103,7 @@ impl Compiled {
         backing: mapping::Backing,
     ) -> Result<(Compiled, Vec<String>), PutError> {
         let (m, _) = mapping::parse(&config.sdl, backing).map_err(PutError::Sdl)?;
-        let text = api::sdl(&m);
+        let text = api::sdl(&m, config.mutations.is_some());
         let api = Schema::parse_and_validate(&text, "api.graphql").map_err(|e| {
             PutError::Sdl(
                 e.errors
@@ -225,6 +234,16 @@ impl Compiled {
         Ok(doc)
     }
 
+    /// Whether a request runs a mutation. A request that does not parse or validate runs
+    /// none. Without mutations in the schema, the document is not looked at.
+    pub fn is_mutation(&self, req: &Request) -> bool {
+        self.config.mutations.is_some()
+            && req.query.contains("mutation")
+            && self
+                .parse_document(&req.query, req.operation_name.as_deref(), false)
+                .is_ok_and(|doc| operation(&doc, req).is_ok_and(Operation::is_mutation))
+    }
+
     /// The query options of the adapter's data graph (§3.1), from the caller's options.
     pub fn data_options(&self, base: &QueryOptions) -> QueryOptions {
         let mut o = base.clone();
@@ -330,6 +349,25 @@ pub struct Response {
     /// SHA-256 of the document
     pub doc_hash: String,
     pub operation_name: Option<String>,
+    /// what a mutation committed
+    pub receipt: Option<sparkles_core::commit::Receipt>,
+}
+
+impl Response {
+    fn new(req: &Request) -> Response {
+        Response {
+            body: J::Null,
+            outcome: Outcome::Executed,
+            commit: None,
+            groups: 0,
+            doc_hash: Sha256::digest(req.query.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            operation_name: req.operation_name.clone(),
+            receipt: None,
+        }
+    }
 }
 
 /// The snapshot of an `at` selector (`None`: the head).
@@ -338,18 +376,7 @@ pub type Resolve<'a> = &'a dyn Fn(Option<&At>) -> sparkles_core::Result<Arc<Snap
 /// Run a request against the snapshots `resolve` gives (§6.1): the head, the request's
 /// `at`, or the commit its cursors name.
 pub fn execute(c: &Compiled, req: &Request, opts: &Options, resolve: Resolve) -> Response {
-    let doc_hash: String = Sha256::digest(req.query.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let mut resp = Response {
-        body: J::Null,
-        outcome: Outcome::Executed,
-        commit: None,
-        groups: 0,
-        doc_hash,
-        operation_name: req.operation_name.clone(),
-    };
+    let mut resp = Response::new(req);
     match run(c, req, opts, resolve, &mut resp) {
         Ok(()) => {}
         Err(e) => {
@@ -397,6 +424,45 @@ fn cursor_error(e: sparkles_core::Error, commit: u64) -> GqlError {
     }
 }
 
+/// The operation a request names.
+fn operation<'d>(
+    doc: &'d Valid<ExecutableDocument>,
+    req: &Request,
+) -> Result<&'d Operation, GqlError> {
+    doc.operations
+        .get(req.operation_name.as_deref())
+        .map(|op| op.as_ref())
+        .map_err(|e| GqlError::new(Code::ValidationFailed, e.message().to_string()))
+}
+
+/// The coerced variables of an operation the caller may run.
+fn variables(
+    c: &Compiled,
+    doc: &Valid<ExecutableDocument>,
+    op: &Operation,
+    req: &Request,
+    opts: &Options,
+) -> Result<Valid<JsonMap>, GqlError> {
+    if !c.config.introspection && !opts.admin {
+        for f in op.root_fields(doc) {
+            if matches!(f.name.as_str(), "__schema" | "__type") {
+                return Err(GqlError::new(
+                    Code::ValidationFailed,
+                    "introspection is disabled for this schema",
+                )
+                .at(plan::location(f, doc)));
+            }
+        }
+    }
+    let raw: JsonMap = serde_json::from_value(J::Object(req.variables.clone()))
+        .map_err(|e| GqlError::new(Code::BadUserInput, format!("variables: {e}")))?;
+    let vars = apollo_compiler::request::coerce_variable_values(&c.api, op, &raw)
+        .map_err(|e| GqlError::new(Code::BadUserInput, e.message().to_string()))?;
+    apollo_compiler::introspection::check_max_depth(doc, op)
+        .map_err(|e| GqlError::new(Code::TooComplex, e.message().to_string()))?;
+    Ok(vars)
+}
+
 fn run(
     c: &Compiled,
     req: &Request,
@@ -406,32 +472,22 @@ fn run(
 ) -> Result<(), GqlError> {
     let started = Instant::now();
     let doc = c.parse_document(&req.query, req.operation_name.as_deref(), opts.get)?;
-    let op = doc
-        .operations
-        .get(req.operation_name.as_deref())
-        .map_err(|e| GqlError::new(Code::ValidationFailed, e.message().to_string()))?;
-    if !c.config.introspection && !opts.admin {
-        for f in op.root_fields(&doc) {
-            if matches!(f.name.as_str(), "__schema" | "__type") {
-                return Err(GqlError::new(
-                    Code::ValidationFailed,
-                    "introspection is disabled for this schema",
-                )
-                .at(plan::location(f, &doc)));
-            }
-        }
+    let op = operation(&doc, req)?;
+    if op.is_mutation() {
+        return Err(GqlError::new(
+            Code::ValidationFailed,
+            "only queries run here; send mutations to a server's /{ds}/graphql with POST",
+        ));
     }
-    let raw: apollo_compiler::response::JsonMap =
-        serde_json::from_value(J::Object(req.variables.clone()))
-            .map_err(|e| GqlError::new(Code::BadUserInput, format!("variables: {e}")))?;
-    let vars = apollo_compiler::request::coerce_variable_values(&c.api, op, &raw)
-        .map_err(|e| GqlError::new(Code::BadUserInput, e.message().to_string()))?;
-    apollo_compiler::introspection::check_max_depth(&doc, op)
-        .map_err(|e| GqlError::new(Code::TooComplex, e.message().to_string()))?;
+    let vars = variables(c, &doc, op, req, opts)?;
     let limits = opts.limits.with(&c.config.limits);
-    let parsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let parsed = started.elapsed();
     let plan = plan::Planner::new(c, &doc, &vars, limits).plan(op)?;
-    let planned_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let times = Times {
+        started,
+        parsed,
+        planned: started.elapsed(),
+    };
     // the snapshot: the cursors' commit, which `at` must agree with, or `at`, or the head
     let snap = match plan.commit {
         Some(commit) => match &opts.at {
@@ -460,23 +516,44 @@ fn run(
         None => resolve(opts.at.as_ref()).map_err(GqlError::from_engine)?,
     };
     resp.commit = Some(snap.commit);
+    answer(c, &doc, op, &vars, &plan, snap, opts, times, &J::Null, resp)
+}
+
+/// When a request started to read, and how long its parsing, and that with its planning,
+/// took.
+#[derive(Clone, Copy)]
+struct Times {
+    started: Instant,
+    parsed: Duration,
+    planned: Duration,
+}
+
+/// Run a plan's groups on a snapshot and assemble the response, with the members of
+/// `extra` in `extensions.sparkles`.
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    c: &Compiled,
+    doc: &Valid<ExecutableDocument>,
+    op: &Operation,
+    vars: &Valid<JsonMap>,
+    plan: &plan::Plan,
+    snap: Arc<Snapshot>,
+    opts: &Options,
+    times: Times,
+    extra: &J,
+    resp: &mut Response,
+) -> Result<(), GqlError> {
+    let reading = Instant::now();
+    let max_nodes = opts.limits.with(&c.config.limits).max_nodes;
     let mut qopts = c.data_options(&opts.query);
     // one row count for every group of the request
     qopts.work = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
-    let deadline = qopts.timeout.map(|t| started + t);
-    let data = exec::run_groups(c, &plan, snap.clone(), &qopts, deadline, opts.explain)?;
-    let ran_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let deadline = qopts.timeout.map(|t| times.started + t);
+    let data = exec::run_groups(c, plan, snap.clone(), &qopts, deadline, opts.explain)?;
+    let ran = reading.elapsed();
     resp.groups = data.iter().filter(|d| !d.skipped).count();
-    let (out, errors, _nodes) = exec::assemble(
-        c,
-        &plan,
-        &data,
-        &doc,
-        op,
-        &vars,
-        limits.max_nodes,
-        snap.commit,
-    )?;
+    let (out, errors, _nodes) =
+        exec::assemble(c, plan, &data, doc, op, vars, max_nodes, snap.commit)?;
     let mut body = Map::new();
     if !errors.is_empty() {
         body.insert(
@@ -486,16 +563,18 @@ fn run(
     }
     body.insert("data".into(), out.unwrap_or(J::Null));
     let mut ext = json!({ "commit": snap.commit });
+    if let (Some(ext), Some(extra)) = (ext.as_object_mut(), extra.as_object()) {
+        ext.extend(extra.clone());
+    }
     if opts.explain {
-        ext["plan"] = exec::explain(&plan, &data);
+        ext["plan"] = exec::explain(plan, &data);
         ext["groups"] = resp.groups.into();
-        let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
-        let done = started.elapsed().as_secs_f64() * 1000.0;
+        let ms = |d: Duration| (d.as_secs_f64() * 1e6).round() / 1000.0;
         ext["timing"] = json!({
-            "parseMs": r3(parsed_ms),
-            "planMs": r3(planned_ms - parsed_ms),
-            "groupsMs": r3(ran_ms - planned_ms),
-            "assembleMs": r3(done - ran_ms),
+            "parseMs": ms(times.parsed),
+            "planMs": ms(times.planned.saturating_sub(times.parsed)),
+            "groupsMs": ms(ran),
+            "assembleMs": ms(reading.elapsed().saturating_sub(ran)),
         });
     }
     body.insert("extensions".into(), json!({ "sparkles": ext }));

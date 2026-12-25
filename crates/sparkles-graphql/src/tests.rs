@@ -508,3 +508,428 @@ fn mapping_errors_name_their_lines() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].starts_with("Person.age"), "{warnings:?}");
 }
+
+// ------------------------------------------------------------------- mutations ------
+
+fn writable(sdl: &str) -> Compiled {
+    writable_in(sdl, None, None)
+}
+
+fn writable_in(sdl: &str, data_graph: Option<&str>, graph: Option<&str>) -> Compiled {
+    let mut cfg = Config::new(sdl.replace(" { query: Query }", "").replacen(
+        "schema @rdf",
+        "extend schema @rdf",
+        1,
+    ));
+    if let Some(d) = data_graph {
+        cfg.data_graph = sparkles_core::guard::config::DataGraphSel::Named(d.into());
+    }
+    cfg.mutations = Some(Mutations {
+        graph: graph.map(str::to_string),
+    });
+    match Compiled::new(cfg, 1, &|_, _, _| false) {
+        Ok((c, _)) => c,
+        Err(e) => panic!("{}", e.message()),
+    }
+}
+
+fn change_as(
+    c: &Compiled,
+    s: &Store,
+    q: &str,
+    w: sparkles_core::guard::WriteOptions,
+) -> sparkles_core::Result<Response> {
+    let req = Request {
+        query: q.into(),
+        ..Default::default()
+    };
+    mutate(c, s, &req, &Options::default(), w)
+}
+
+fn change(c: &Compiled, s: &Store, q: &str) -> J {
+    change_as(c, s, q, Default::default()).unwrap().body
+}
+
+/// A refused mutation: its codes, and nothing committed.
+fn refused(c: &Compiled, s: &Store, q: &str) -> Vec<String> {
+    let (head, quads) = (s.snapshot().commit, s.snapshot().len());
+    let r = change_as(c, s, q, Default::default()).unwrap();
+    assert!(r.receipt.is_none(), "{:#}", r.body);
+    assert!(r.body.get("data").is_none(), "{:#}", r.body);
+    assert_eq!((s.snapshot().commit, s.snapshot().len()), (head, quads));
+    codes(&r.body)
+}
+
+fn ask(s: &Store, q: &str) -> bool {
+    let q = format!(
+        "PREFIX ex: <http://example.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ASK {{ {q} }}"
+    );
+    let r = sparkles_core::sparql::query(s.snapshot(), &q, &Default::default()).unwrap();
+    r.boolean
+}
+
+#[test]
+fn mutations_are_off_by_default() {
+    let c = compiled(SDL);
+    assert!(!c.api_sdl.contains("type Mutation"));
+    let s = store();
+    let q = r#"mutation { deletePerson(id: "ex:p1") }"#;
+    assert_eq!(refused(&c, &s, q), ["GRAPHQL_VALIDATION_FAILED"]);
+    // and a schema that has them does not run them as queries
+    let c = writable(SDL);
+    assert!(
+        c.api_sdl
+            .contains("createPerson(input: PersonCreateInput!)")
+    );
+    let b = run(&c, &s, q);
+    assert_eq!(codes(&b), ["GRAPHQL_VALIDATION_FAILED"], "{b:#}");
+    assert!(ask(&s, "ex:p1 a ex:Person"));
+}
+
+#[test]
+fn create_update_delete() {
+    let (c, s) = (writable(SDL), store());
+    let head = s.snapshot().commit;
+    let r = change_as(
+        &c,
+        &s,
+        r#"mutation {
+          createPerson(input: { id: "ex:p9", name: "Dee", age: 50, email: ["d@x.org", "d@x.org"],
+                                knows: ["ex:p1", "ex:p9"], knownBy: ["ex:p2"], worksFor: "ex:o1" }) {
+            id name age email knows { name } knownBy { name } worksFor { name }
+          }
+        }"#,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        data(&r.body)["createPerson"],
+        json!({
+            "id": "http://example.org/p9", "name": "Dee", "age": 50, "email": ["d@x.org"],
+            "knows": [{ "name": "Ann" }, { "name": "Dee" }],
+            "knownBy": [{ "name": "Bob" }, { "name": "Dee" }],
+            "worksFor": { "name": "Acme" }
+        })
+    );
+    let receipt = r.receipt.unwrap();
+    assert!(receipt.committed);
+    assert_eq!(receipt.commit.seq, head + 1);
+    assert_eq!(r.body["extensions"]["sparkles"]["commit"], head + 1);
+    assert_eq!(
+        r.body["extensions"]["sparkles"]["receipt"]["commit"]["seq"],
+        head + 1
+    );
+    assert!(ask(
+        &s,
+        "ex:p9 a ex:Person ; ex:age 50 . ex:p2 ex:knows ex:p9"
+    ));
+
+    // omitted fields stay, null clears, and a list is replaced or edited
+    let b = change(
+        &c,
+        &s,
+        r#"mutation {
+          updatePerson(id: "ex:p1", input: { age: 32, worksFor: null,
+              email: { add: ["new@a.org"], remove: ["ann@b.org", "nobody@x.org"] },
+              knows: { set: ["ex:p3"] } }) {
+            name age email knows { name } worksFor { name }
+          }
+        }"#,
+    );
+    assert_eq!(
+        data(&b)["updatePerson"],
+        json!({ "name": "Ann", "age": 32, "email": ["ann@a.org", "new@a.org"],
+                "knows": [{ "name": "Cy" }], "worksFor": null })
+    );
+    assert!(!ask(&s, "ex:p1 ex:age 31"));
+
+    // a deleted node leaves no triple, incoming links included
+    let b = change(&c, &s, r#"mutation { deletePerson(id: "ex:p1") }"#);
+    assert_eq!(data(&b)["deletePerson"], "http://example.org/p1");
+    assert!(!ask(&s, "{ ex:p1 ?p ?o } UNION { ?s ?p ex:p1 }"));
+
+    // without an id the server mints one
+    let b = change(
+        &c,
+        &s,
+        r#"mutation { createOrg(input: { name: "New", population: "3000000000" }) { id population } }"#,
+    );
+    let o = &data(&b)["createOrg"];
+    assert!(o["id"].as_str().unwrap().starts_with("urn:uuid:"), "{b:#}");
+    assert_eq!(o["population"], "3000000000");
+}
+
+#[test]
+fn mutations_of_a_request_are_one_write() {
+    let (c, s) = (writable(SDL), store());
+    // a later field sees the ones before it, and one commit has them all
+    let head = s.snapshot().commit;
+    let b = change(
+        &c,
+        &s,
+        r#"mutation {
+          o: createOrg(input: { id: "ex:o9", name: "Nine" }) { name }
+          p: updatePerson(id: "ex:p2", input: { worksFor: "ex:o9" }) { worksFor { name } }
+          x: updateOrg(id: "ex:o9", input: { name: "Ten" }) { name }
+        }"#,
+    );
+    // every selection is answered from the commit
+    assert_eq!(
+        data(&b),
+        &json!({ "o": { "name": "Ten" }, "p": { "worksFor": { "name": "Ten" } }, "x": { "name": "Ten" } })
+    );
+    assert_eq!(s.snapshot().commit, head + 1);
+    // a failure undoes the fields before it
+    let b = change_as(
+        &c,
+        &s,
+        r#"mutation { a: createOrg(input: { id: "ex:oa" }) { id }
+                      b: deleteOrg(id: "ex:nobody") }"#,
+        Default::default(),
+    )
+    .unwrap()
+    .body;
+    assert_eq!(codes(&b), ["NOT_FOUND"], "{b:#}");
+    assert_eq!(b["errors"][0]["path"], json!(["b"]));
+    assert!(!ask(&s, "ex:oa ?p ?o"));
+}
+
+#[test]
+fn mutations_check_nodes_links_and_values() {
+    let (c, s) = (writable(SDL), store());
+    for (q, code) in [
+        (
+            r#"createPerson(input: { id: "ex:p1" }) { id }"#,
+            "ALREADY_EXISTS",
+        ),
+        (
+            r#"createPerson(input: { id: "_:b0" }) { id }"#,
+            "BAD_USER_INPUT",
+        ),
+        (
+            r#"updatePerson(id: "ex:o1", input: { name: "x" }) { id }"#,
+            "NOT_FOUND",
+        ),
+        (r#"deletePerson(id: "ex:o1")"#, "NOT_FOUND"),
+        // a link to a missing node, and to one of another type
+        (
+            r#"createPerson(input: { worksFor: "ex:none" }) { id }"#,
+            "NOT_FOUND",
+        ),
+        (
+            r#"updatePerson(id: "ex:p1", input: { worksFor: "ex:p2" }) { id }"#,
+            "NOT_FOUND",
+        ),
+        (
+            r#"updatePerson(id: "ex:p1", input: { email: { set: [], add: ["x"] } }) { id }"#,
+            "BAD_USER_INPUT",
+        ),
+        (
+            r#"updatePerson(id: "ex:p1", input: { email: { add: ["x"], remove: ["x"] } }) { id }"#,
+            "BAD_USER_INPUT",
+        ),
+        // a String would drop the languages of the labels
+        (
+            r#"updatePerson(id: "ex:p1", input: { label: "x" }) { id }"#,
+            "BAD_USER_INPUT",
+        ),
+        (
+            r#"createPerson(input: { nope: 1 }) { id }"#,
+            "GRAPHQL_VALIDATION_FAILED",
+        ),
+    ] {
+        assert_eq!(
+            refused(&c, &s, &format!("mutation {{ {q} }}")),
+            [code],
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn language_values() {
+    let sdl = r#"schema @rdf(vocab: "http://example.org/")
+  @prefix(name: "ex", iri: "http://example.org/")
+  @prefix(name: "rdfs", iri: "http://www.w3.org/2000/01/rdf-schema#")
+type Person { label: LangString @rdf(iri: "rdfs:label") }
+"#;
+    let (c, s) = (writable(sdl), store());
+    let set = |v: &str| {
+        let q = format!(
+            r#"mutation {{ updatePerson(id: "ex:p1", input: {{ label: {v} }}) {{ id }} }}"#
+        );
+        data(&change(&c, &s, &q));
+    };
+    // one value per language
+    set(r#"{ value: "Annie", language: "en" }"#);
+    assert!(ask(&s, r#"ex:p1 rdfs:label "Annie"@en, "Anne"@fr"#));
+    assert!(!ask(&s, r#"ex:p1 rdfs:label "Ann"@en"#));
+    set("null");
+    assert!(!ask(&s, "ex:p1 rdfs:label ?l"));
+}
+
+#[test]
+fn a_mutation_that_changes_nothing_does_not_commit() {
+    let (c, s) = (writable(SDL), store());
+    let head = s.snapshot().commit;
+    let r = change_as(
+        &c,
+        &s,
+        r#"mutation { updatePerson(id: "ex:p1", input: { name: "Ann", email: { set: ["ann@b.org", "ann@a.org"] } }) { name } }"#,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(data(&r.body)["updatePerson"]["name"], "Ann");
+    assert!(!r.receipt.unwrap().committed);
+    assert_eq!(s.snapshot().commit, head);
+}
+
+#[test]
+fn blank_nodes_are_changed_in_place() {
+    let (c, s) = (writable(SDL), store());
+    sparkles_core::sparql::update::update(
+        &s,
+        "PREFIX ex: <http://example.org/> INSERT DATA { [] a ex:Org ; ex:name \"Blank\" }",
+        &Default::default(),
+    )
+    .unwrap();
+    let b = run(
+        &c,
+        &s,
+        r#"{ allOrg(filter: { name: { eq: "Blank" } }) { nodes { id } } }"#,
+    );
+    let id = data(&b)["allOrg"]["nodes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(id.starts_with("_:"), "{id}");
+    let b = change(
+        &c,
+        &s,
+        &format!(
+            r#"mutation {{ updateOrg(id: "{id}", input: {{ name: "Named" }}) {{ id name }}
+                           updatePerson(id: "ex:p2", input: {{ worksFor: "{id}" }}) {{ worksFor {{ id }} }} }}"#
+        ),
+    );
+    assert_eq!(
+        data(&b),
+        &json!({ "updateOrg": { "id": id, "name": "Named" }, "updatePerson": { "worksFor": { "id": id } } })
+    );
+    assert!(ask(
+        &s,
+        r#"ex:p2 ex:worksFor ?o . ?o ex:name "Named" . FILTER(isBlank(?o))"#
+    ));
+    assert!(!ask(&s, r#"?o ex:name "Blank""#));
+}
+
+#[test]
+fn a_named_write_graph() {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        br#"@prefix ex: <http://example.org/> .
+ex:g { ex:p1 a ex:Person ; ex:name "Ann" }
+ex:h { ex:p1 ex:age 31 . ex:p2 a ex:Person ; ex:name "Bob" }"#
+            .to_vec(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    let c = writable_in(SDL, Some("union"), Some("http://example.org/g"));
+    let b = change(
+        &c,
+        &s,
+        r#"mutation { updatePerson(id: "ex:p1", input: { name: "Anna" }) { name age } }"#,
+    );
+    assert_eq!(
+        data(&b)["updatePerson"],
+        json!({ "name": "Anna", "age": 31 })
+    );
+    assert!(ask(&s, r#"GRAPH ex:g { ex:p1 ex:name "Anna" }"#));
+    // a value or a member of another graph cannot be replaced or removed
+    for q in [
+        r#"mutation { updatePerson(id: "ex:p1", input: { age: 40 }) { age } }"#,
+        r#"mutation { deletePerson(id: "ex:p2") }"#,
+    ] {
+        assert_eq!(refused(&c, &s, q), ["CONFLICT"], "{q}");
+    }
+    let b = change(
+        &c,
+        &s,
+        r#"mutation { createOrg(input: { id: "ex:o1", name: "O" }) { name } }"#,
+    );
+    assert_eq!(data(&b)["createOrg"]["name"], "O");
+    assert!(ask(&s, "GRAPH ex:g { ex:o1 a ex:Org }"));
+}
+
+#[test]
+fn write_options_apply_to_mutations() {
+    use sparkles_core::Error;
+    use sparkles_core::guard::WriteOptions;
+    let (c, s) = (writable(SDL), store());
+    let head = s.snapshot().commit;
+    let q = r#"mutation { deletePerson(id: "ex:p1") }"#;
+    let past = WriteOptions {
+        deadline: Some(Instant::now()),
+        ..Default::default()
+    };
+    assert!(matches!(change_as(&c, &s, q, past), Err(Error::Timeout)));
+    let cancelled = WriteOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        change_as(&c, &s, q, cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(s.snapshot().commit, head);
+    assert!(ask(&s, "ex:p1 a ex:Person"));
+}
+
+#[test]
+fn concurrent_creates_of_one_node() {
+    let (c, s) = (writable(SDL), store());
+    let n = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..8)
+            .map(|i| {
+                let (c, s) = (&c, &s);
+                scope.spawn(move || {
+                    let q = format!(
+                        r#"mutation {{ createOrg(input: {{ id: "ex:race", name: "n{i}" }}) {{ id }} }}"#
+                    );
+                    change_as(c, s, &q, Default::default())
+                        .unwrap()
+                        .receipt
+                        .is_some()
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().unwrap().then_some(()))
+            .count()
+    });
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn a_config_without_mutations_keeps_format_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graphql.json");
+    let cat = Catalog::open(Some(dir.path())).unwrap();
+    let format = || -> J {
+        serde_json::from_slice::<J>(&std::fs::read(&path).unwrap()).unwrap()["format"].clone()
+    };
+    let cfg =
+        Config::new("extend schema @rdf(vocab: \"http://example.org/\") type Org { name: String }");
+    cat.put(cfg.clone(), Default::default(), &|_, _, _| true)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(format(), 1);
+    let cfg = Config {
+        mutations: Some(Default::default()),
+        ..cfg
+    };
+    cat.put(cfg, Default::default(), &|_, _, _| true)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(format(), 2);
+    let again = Catalog::open(Some(dir.path())).unwrap();
+    assert!(again.get(None).unwrap().config.mutations.is_some());
+}

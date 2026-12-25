@@ -559,6 +559,114 @@ pub fn select(pattern: P) -> Query {
     }
 }
 
+/// A read of a mutation: a query with the bindings of its blank nodes, or of its node
+/// `n`, so that the planner sees a constant.
+pub struct NodeRead {
+    pub query: Query,
+    pub bindings: Vec<(String, Term)>,
+}
+
+fn any_triple(s: &Variable, p: &Variable, o: &Variable) -> P {
+    bgp(vec![TriplePattern {
+        subject: s.clone().into(),
+        predicate: NamedNodePattern::Variable(p.clone()),
+        object: o.clone().into(),
+    }])
+}
+
+/// `n` as the subject or object of some triple.
+fn mentioned(n: &Variable, fresh: &mut Fresh) -> P {
+    let (a, b) = (fresh.next("_a"), fresh.next("_b"));
+    P::Union {
+        left: Box::new(any_triple(n, &a, &b)),
+        right: Box::new(any_triple(&b, &a, n)),
+    }
+}
+
+fn project(p: P, variables: &[&Variable]) -> Query {
+    select(P::Project {
+        inner: Box::new(p),
+        variables: variables.iter().map(|v| (*v).clone()).collect(),
+    })
+}
+
+fn in_graph(graph: Option<&NamedNode>, p: P) -> P {
+    match graph {
+        Some(g) => P::Graph {
+            name: NamedNodePattern::NamedNode(g.clone()),
+            inner: Box::new(p),
+        },
+        None => p,
+    }
+}
+
+/// The nodes of `ids` that belong to one of `types`, or with `any` that some triple names.
+pub fn nodes_of(m: &Mapping, types: &[String], any: bool, ids: &[Term]) -> NodeRead {
+    let n = var("n");
+    let mut fresh = Fresh::default();
+    let mut bindings = Vec::new();
+    let base = seed(&n, ids, &mut bindings);
+    let test = if any {
+        exists(mentioned(&n, &mut fresh))
+    } else {
+        or_all(
+            types
+                .iter()
+                .map(|t| exists(members(m, t, &n, &mut fresh)))
+                .collect(),
+        )
+    };
+    NodeRead {
+        query: project(filter(base, test), &[&n]),
+        bindings,
+    }
+}
+
+/// One triple with the subject `id`, if there is one.
+pub fn has_triples(id: &Term) -> NodeRead {
+    let (n, p, v) = (var("n"), var("p"), var("v"));
+    NodeRead {
+        query: select(P::Slice {
+            inner: Box::new(P::Project {
+                inner: Box::new(any_triple(&n, &p, &v)),
+                variables: vec![v],
+            }),
+            start: 0,
+            length: Some(1),
+        }),
+        bindings: vec![("n".into(), id.clone())],
+    }
+}
+
+/// The distinct values of a field of `id`, in one graph or in the query's default graph.
+pub fn field_of(graph: Option<&NamedNode>, id: &Term, f: &FieldMap) -> NodeRead {
+    let (n, v) = (var("n"), var("v"));
+    NodeRead {
+        query: select(P::Distinct {
+            inner: Box::new(P::Project {
+                inner: Box::new(in_graph(graph, field_values(f, &n, &v))),
+                variables: vec![v],
+            }),
+        }),
+        bindings: vec![("n".into(), id.clone())],
+    }
+}
+
+/// The predicate and the other end of each triple of a graph with `id` as its subject, or
+/// with `incoming` as its object.
+pub fn triples_of(graph: &NamedNode, id: &Term, incoming: bool) -> NodeRead {
+    let (n, p, v) = (var("n"), var("p"), var("v"));
+    let t = if incoming {
+        any_triple(&v, &p, &n)
+    } else {
+        any_triple(&n, &p, &v)
+    };
+    NodeRead {
+        query: project(in_graph(Some(graph), t), &[&p, &v]),
+        bindings: vec![("n".into(), id.clone())],
+    }
+}
+
 /// The query of a group that yields nodes (lookup, node, collection, child). `ids` are
 /// the parent nodes of a child group; `slice` the page of a collection.
 pub fn node_query(
@@ -583,19 +691,7 @@ pub fn node_query(
             }
             GroupKind::Node { id } => {
                 let base = seed(&n, std::slice::from_ref(id), &mut bindings);
-                let (a, b) = (fresh.next("_a"), fresh.next("_b"));
-                let any = P::Union {
-                    left: Box::new(bgp(vec![TriplePattern {
-                        subject: n.clone().into(),
-                        predicate: NamedNodePattern::Variable(a.clone()),
-                        object: b.clone().into(),
-                    }])),
-                    right: Box::new(bgp(vec![TriplePattern {
-                        subject: b.into(),
-                        predicate: NamedNodePattern::Variable(a),
-                        object: n.clone().into(),
-                    }])),
-                };
+                let any = mentioned(&n, &mut fresh);
                 (filter(base, exists(any)), Vec::new(), Vec::new(), false)
             }
             GroupKind::Collection {

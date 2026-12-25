@@ -323,6 +323,8 @@ pub struct Cx<'a> {
     pub max_nodes: u64,
     pub over: Cell<bool>,
     pub commit: u64,
+    /// the root type of the operation
+    root: &'static str,
 }
 
 impl<'a> Cx<'a> {
@@ -421,7 +423,7 @@ struct RootObj<'a> {
 
 impl ObjectValue for RootObj<'_> {
     fn type_name(&self) -> &str {
-        "Query"
+        self.cx.root
     }
     fn resolve_field<'a>(
         &'a self,
@@ -433,6 +435,7 @@ impl ObjectValue for RootObj<'_> {
             return Ok(ResolvedValue::null());
         };
         match *rp {
+            RootPlan::Deleted(ref id) => Ok(leaf(id.as_str().into())),
             RootPlan::Lookup { group } | RootPlan::Node { group } => {
                 if cx.data[group].recs.is_empty() {
                     Ok(ResolvedValue::null())
@@ -823,6 +826,11 @@ pub fn assemble(
         max_nodes,
         over: Cell::new(false),
         commit,
+        root: if op.is_mutation() {
+            "Mutation"
+        } else {
+            "Query"
+        },
     };
     let root = RootObj { cx: &cx };
     let resp = Execution::new(&c.api, doc)

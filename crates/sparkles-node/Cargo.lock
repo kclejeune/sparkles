@@ -3313,6 +3313,7 @@ dependencies = [
  "spargebra",
  "sparkles-core",
  "sparkles-schema",
+ "uuid",
 ]
 
 [[package]]

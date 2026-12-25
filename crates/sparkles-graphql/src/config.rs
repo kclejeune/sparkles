@@ -16,8 +16,9 @@ use std::sync::Arc;
 /// The file of a database directory that holds the GraphQL configuration.
 pub const FILE: &str = "graphql.json";
 
-/// Version of the file's JSON shape.
-pub const FORMAT: u32 = 1;
+/// Newest version of the file's JSON shape. Format 2 adds `mutations`. A file none of
+/// whose versions enables them is still written as format 1, which older releases read.
+pub const FORMAT: u32 = 2;
 
 /// Versions kept.
 pub const MAX_VERSIONS: usize = 20;
@@ -55,6 +56,23 @@ impl Limits {
     }
 }
 
+/// The generated mutations of a schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mutations {
+    /// The graph mutations change: `"default"` or a graph IRI. Without it, the only graph
+    /// of `dataGraph`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+}
+
+/// The graph that mutations change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteGraph {
+    Default,
+    Named(oxrdf::NamedNode),
+}
+
 /// The configuration an administrator installs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -71,6 +89,10 @@ pub struct Config {
     pub introspection: bool,
     #[serde(default, skip_serializing_if = "Limits::is_empty")]
     pub limits: Limits,
+    /// generate `createT`, `updateT` and `deleteT` for each object type (`None`: the
+    /// schema is read-only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutations: Option<Mutations>,
 }
 
 impl Config {
@@ -81,6 +103,55 @@ impl Config {
             reasoning: None,
             introspection: true,
             limits: Limits::default(),
+            mutations: None,
+        }
+    }
+
+    /// The graph that mutations change, or `None` when the schema has none. The graph is
+    /// one that `dataGraph` reads, so that a change shows in the answers.
+    pub fn write_graph(&self) -> Result<Option<WriteGraph>> {
+        use sparkles_core::guard::config::INFERRED_GRAPH;
+        use sparkles_core::sparql::ctx::{DEFAULT_GRAPH_IRI, UNION_GRAPH_IRI};
+        let Some(m) = &self.mutations else {
+            return Ok(None);
+        };
+        let invalid = |m: String| Err(Error::Invalid(format!("mutations.graph: {m}")));
+        let is_default = |g: &str| g == "default" || g == DEFAULT_GRAPH_IRI;
+        let graph = match (&m.graph, &self.data_graph) {
+            (Some(g), _) => g.as_str(),
+            (None, DataGraphSel::Named(n)) if n != "union" => "default",
+            (None, DataGraphSel::Graphs(gs)) if gs.len() == 1 => &gs[0],
+            (None, _) => {
+                return invalid("name the graph to change, since dataGraph reads several".into());
+            }
+        };
+        if graph == "union" || graph == UNION_GRAPH_IRI || graph == INFERRED_GRAPH {
+            return invalid(format!("{graph} cannot be written"));
+        }
+        let read = match &self.data_graph {
+            DataGraphSel::Named(n) if n == "union" => !is_default(graph),
+            DataGraphSel::Named(_) => is_default(graph),
+            DataGraphSel::Graphs(gs) => gs
+                .iter()
+                .any(|g| g == graph || is_default(g) && is_default(graph)),
+        };
+        if !read {
+            return invalid(format!("dataGraph does not read {graph}"));
+        }
+        if is_default(graph) {
+            return Ok(Some(WriteGraph::Default));
+        }
+        match oxrdf::NamedNode::new(graph) {
+            Ok(n) => Ok(Some(WriteGraph::Named(n))),
+            Err(e) => invalid(format!("<{graph}>: {e}")),
+        }
+    }
+
+    /// Whether `dataGraph` reads asserted graphs besides the one mutations change.
+    pub(crate) fn reads_other_graphs(&self) -> bool {
+        match &self.data_graph {
+            DataGraphSel::Named(n) => n == "union",
+            DataGraphSel::Graphs(gs) => gs.len() > 1,
         }
     }
 
@@ -92,6 +163,7 @@ impl Config {
             )));
         }
         self.data_graph.check()?;
+        self.write_graph()?;
         let l = &self.limits;
         if l.max_depth == Some(0) || l.max_first == Some(0) || l.max_nodes == Some(0) {
             return Err(Error::Invalid("limits must be positive".into()));
@@ -281,7 +353,12 @@ impl Catalog {
                 _ => Ok(()),
             };
         }
-        let bytes = serde_json::to_vec_pretty(doc).map_err(|e| Error::Io(e.into()))?;
+        let format = if doc.versions.iter().any(|v| v.config.mutations.is_some()) {
+            FORMAT
+        } else {
+            1
+        };
+        let bytes = sparkles_core::formats::settings_to_vec_at(FILE, doc, format)?;
         sparkles_core::guard::config::write_atomic(&path, &bytes)
     }
 

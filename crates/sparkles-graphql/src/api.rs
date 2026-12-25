@@ -47,8 +47,8 @@ fn filter_type(m: &Mapping, f: &FieldMap) -> Option<String> {
 
 const ORDER_OPS: &str = "eq ne in notIn lt lte gt gte";
 
-/// Write the API schema as SDL.
-pub fn sdl(m: &Mapping) -> String {
+/// Write the API schema as SDL, with the generated mutations when `mutations` is set.
+pub fn sdl(m: &Mapping, mutations: bool) -> String {
     let mut out = String::new();
     let mut used: BTreeSet<Scalar> = BTreeSet::new();
     used.insert(Scalar::Id);
@@ -233,7 +233,102 @@ pub fn sdl(m: &Mapping) -> String {
         let _ = writeln!(out, "  {line}");
     }
     out.push_str("}\n");
+    if mutations {
+        mutation_sdl(m, &used, &mut out);
+    }
     out
+}
+
+/// The input type of a field's values in a mutation.
+fn write_type(f: &FieldMap) -> &str {
+    match &f.target {
+        Target::Scalar(Scalar::LangString) => "LangStringInput",
+        Target::Scalar(Scalar::RdfTerm) => "RDFTermInput",
+        Target::Scalar(s) => s.name(),
+        Target::Enum(e) => e,
+        Target::Object(_) => "ID",
+    }
+}
+
+/// `Mutation` and its inputs: `createT`, `updateT` and `deleteT` of each object type.
+fn mutation_sdl(m: &Mapping, used: &BTreeSet<Scalar>, out: &mut String) {
+    if m.object_types().next().is_none() {
+        return;
+    }
+    if used.contains(&Scalar::LangString) {
+        out.push_str("\ninput LangStringInput {\n  value: String!\n  language: String\n  \"ltr or rtl, with a language\"\n  direction: String\n}\n");
+    }
+    if used.contains(&Scalar::RdfTerm) {
+        out.push_str("\ninput RDFTermInput {\n  \"IRI, BLANK_NODE or LITERAL\"\n  kind: String!\n  value: String!\n  datatype: String\n  language: String\n  \"ltr or rtl, with a language\"\n  direction: String\n}\n");
+    }
+    let lists: BTreeSet<&str> = m
+        .object_types()
+        .flat_map(|t| &t.fields)
+        .filter(|f| f.list)
+        .map(write_type)
+        .collect();
+    for t in &lists {
+        let _ = writeln!(
+            out,
+            "\n\"A change to the values of a list field: set replaces them all, and add and remove change some.\"\ninput {}ListInput {{\n  set: [{t}!]\n  add: [{t}!]\n  remove: [{t}!]\n}}",
+            t.strip_suffix("Input").unwrap_or(t)
+        );
+    }
+    let mut roots = String::new();
+    for t in m.object_types() {
+        let n = &t.name;
+        let _ = writeln!(
+            out,
+            "\ninput {n}CreateInput {{\n  \"The new node's IRI. Without it, the server mints a urn:uuid IRI.\"\n  id: ID"
+        );
+        for f in &t.fields {
+            let v = write_type(f);
+            let _ = match (f.list, f.non_null) {
+                (true, _) => writeln!(out, "  {}: [{v}!]", f.name),
+                (false, true) => writeln!(out, "  {}: {v}!", f.name),
+                (false, false) => writeln!(out, "  {}: {v}", f.name),
+            };
+        }
+        out.push_str("}\n");
+        if !t.fields.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n\"The fields to change. A field left out stays as it is, and null removes its values.\"\ninput {n}UpdateInput {{"
+            );
+            for f in &t.fields {
+                let v = write_type(f);
+                let _ = if f.list {
+                    writeln!(
+                        out,
+                        "  {}: {}ListInput",
+                        f.name,
+                        v.strip_suffix("Input").unwrap_or(v)
+                    )
+                } else {
+                    writeln!(out, "  {}: {v}", f.name)
+                };
+            }
+            out.push_str("}\n");
+        }
+        let _ = writeln!(
+            roots,
+            "  \"Create a member of {n}.\"\n  create{n}(input: {n}CreateInput!): {n}"
+        );
+        if !t.fields.is_empty() {
+            let _ = writeln!(
+                roots,
+                "  \"Change the fields of a member of {n}.\"\n  update{n}(id: ID!, input: {n}UpdateInput!): {n}"
+            );
+        }
+        let _ = writeln!(
+            roots,
+            "  \"Remove a member of {n} with every triple that names it, and return its id.\"\n  delete{n}(id: ID!): ID"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n\"The changes of one request run in order and are committed together, or not at all.\"\ntype Mutation {{\n{roots}}}"
+    );
 }
 
 fn field_args(m: &Mapping, f: &FieldMap) -> String {
