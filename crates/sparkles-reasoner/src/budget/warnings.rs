@@ -45,10 +45,6 @@ impl WorkingWarnings {
     pub fn as_slice(&self) -> &[String] {
         &self.values
     }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
 
     pub fn push_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), BudgetFailure> {
         let bytes = format_len(args)?;

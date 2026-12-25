@@ -3078,7 +3078,6 @@ pub(crate) fn run(
 /// arrive, unless the program is [`ordered`](crate::ir::Program::ordered), as the OWL 2 RL
 /// rules are, and keeps Jena's list order, in which the caller restarts the run when a
 /// derived list fact appears.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_program(
     g: &mut Graph,
     program: &crate::ir::Program,

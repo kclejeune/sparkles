@@ -1062,8 +1062,6 @@ fn set(ts: &[&str]) -> BTreeSet<String> {
     ts.iter().map(|t| ex(t)).collect()
 }
 
-/// Run `steps` of (deletions, insertions, the facts expected after) over `rules` in the
-/// exact mode with both saturations and in the one-step mode.
 /// Run `steps` with both saturations and the first frontier in either order, against the
 /// one-step program and the expected closures, comparing the consolidated changes with
 /// the difference of the closures.

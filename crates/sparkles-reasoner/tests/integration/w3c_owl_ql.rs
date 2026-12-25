@@ -6,7 +6,7 @@
 //! and property assertions, with its blank nodes as variables, which a rewritten query
 //! answers. A conclusion that states axioms, such as a subclass axiom, is a question for a
 //! classifier, and its case is counted as skipped. A positive case must answer true and a
-//! negative case false, except the cases `KNOWN` lists with the reason.
+//! negative case false.
 
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::{QueryOptions, query};
@@ -16,11 +16,6 @@ use sparkles_reasoner::{Extras, Inputs, Profile};
 
 const TEST: &str = "http://www.w3.org/2007/OWL/testOntology#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-
-/// Cases whose answer differs, with the reason. Roadmap item 985 removed the last one,
-/// `New-Feature-ReflexiveProperty-001`, which the rewriting answers with the individual
-/// atoms of reflexive properties.
-const KNOWN: &[(&str, &str)] = &[];
 
 /// The RDF/XML parser reads entity declarations with double quotes only, and the suite
 /// writes some with single quotes.
@@ -149,7 +144,7 @@ fn owl2_ql_entailment_cases() {
         reasoning: Some(reasoner.provider()),
         ..Default::default()
     };
-    let (mut passed, mut skipped, mut known) = (0, 0, 0);
+    let (mut passed, mut skipped) = (0, 0);
     let mut failed = Vec::new();
     for row in cases.rows().unwrap().iter() {
         let v = row.values();
@@ -191,15 +186,12 @@ fn owl2_ql_entailment_cases() {
         if ok {
             passed += 1;
             eprintln!("ok {id} ({kind})");
-        } else if KNOWN.iter().any(|(k, _)| *k == id) {
-            known += 1;
-            eprintln!("known {id} ({kind}): {got:?}");
         } else {
             eprintln!("FAILED {id} ({kind}): {got:?}\n{ask}");
             failed.push(id);
         }
     }
-    eprintln!("{passed} passed, {known} known differences, {skipped} skipped");
+    eprintln!("{passed} passed, {skipped} skipped");
     assert!(passed > 0, "no OWL 2 QL entailment case ran");
     assert!(failed.is_empty(), "failed: {failed:?}");
 }

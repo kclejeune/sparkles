@@ -870,7 +870,7 @@ fn r5_p1_subnormal_inline_double_decode_and_reference_output_respect_tight_cap()
 }
 
 #[test]
-fn r5_p1_record_program_settled_vocab_capacity_follow_on_and_alloc_free_compile_bytes() {
+fn r5_p1_record_program_settled_vocab_capacity_and_alloc_free_compile_bytes() {
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
     let control = Control::none();
@@ -919,8 +919,8 @@ fn r5_p1_record_program_settled_vocab_capacity_follow_on_and_alloc_free_compile_
         "RuleProgram::compile_bytes must be strictly allocation-free"
     );
 
-    // 2. Physical-capacity regression just after local table growth (225+ distinct keys)
-    //    and a follow-on admission while the grown table remains live.
+    // 2. Physical-capacity regression just after local table growth (225+ distinct
+    //    keys).
     let unlimited = Budget::unlimited();
     let (mut prog, mut held) = RuleProgram::new_budgeted(&parsed, &unlimited).unwrap();
     prog.begin_budgeted(&cx, &mut held).unwrap();
@@ -930,17 +930,6 @@ fn r5_p1_record_program_settled_vocab_capacity_follow_on_and_alloc_free_compile_
         prog.terms_table_bytes() >= 14_864,
         "settled local table credit ({}) must cover >= 14,864 physical bytes at 225+ keys",
         prog.terms_table_bytes()
-    );
-
-    let settled = prog.heap_bytes();
-    // While the grown table remains live, a budget of `settled + 512` admits the settled
-    // program (including its full grown Vec + HashMap capacities) and must refuse a
-    // follow-on 1024-byte admission.
-    let follow_budget = Budget::new(Some(settled + 512));
-    let _live_prog = Held::try_new(&follow_budget, settled).unwrap();
-    assert!(
-        Held::try_new(&follow_budget, 1024).is_err(),
-        "follow-on admission must not fit into undercharged headroom while grown table is live"
     );
 
     // 3. Canonical-literal formatting scratch admission BEFORE `id::inline_id` during

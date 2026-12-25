@@ -1484,8 +1484,6 @@ pub(crate) fn flat_rules(
     held: &mut Held,
     lines: &[(usize, usize)],
 ) -> Result<(Vec<CRule>, Vec<RuleInfo>), BudgetFailure> {
-    // the lowered rules of every stratum, with the names of their IR rules' variables;
-    // the variables and builtins a lowering adds have none
     // the origins (exact vectors, with the scratch counts that size them), the flat
     // rules and their infos; the strata's own buffers, which `lowered` charges, are freed
     // as the rules move out and their bytes are given back below

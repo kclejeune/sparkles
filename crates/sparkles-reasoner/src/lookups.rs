@@ -388,19 +388,6 @@ impl Lookups {
         self.release(freed);
     }
 
-    /// Charge the answers to `budget` from now on, or fail when they do not fit.
-    #[cfg(test)]
-    pub fn set_budget(&mut self, budget: &Arc<Budget>) -> Result<(), crate::budget::BudgetFailure> {
-        if Arc::ptr_eq(&self.budget, budget) {
-            return Ok(());
-        }
-        let n = self.bytes.load(Ordering::Relaxed);
-        budget.try_charge(n)?;
-        self.budget.release(n);
-        self.budget = budget.clone();
-        Ok(())
-    }
-
     pub(crate) fn budget(&self) -> &Arc<Budget> {
         &self.budget
     }
@@ -692,20 +679,5 @@ mod tests {
         // a whole answer of an earlier run is read without the lock
         l.freeze();
         assert_eq!(answer(&l, &k), Some((vec![a, b], true)));
-    }
-
-    #[test]
-    fn the_charge_moves_to_a_new_budget() {
-        let first = Budget::unlimited();
-        let mut l = Lookups::new(&first, DEFAULT_MAX_BYTES);
-        l.put([v(1), 0, 0], &[[v(1), v(2), v(3)]], true);
-        let small = Budget::new(Some(8));
-        assert!(l.set_budget(&small).is_err());
-        assert_eq!(first.used(), l.bytes());
-        let second = Budget::unlimited();
-        l.set_budget(&second).unwrap();
-        assert_eq!((first.used(), second.used()), (0, l.bytes()));
-        drop(l);
-        assert_eq!(second.used(), 0);
     }
 }

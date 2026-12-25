@@ -489,7 +489,6 @@ impl PredicateComponent {
                 " (compact predicate component node index overflow)".into(),
             )
         })?;
-        // Pre-charge all growths before mutating any array so BudgetFailure leaves state consistent.
         push_charged(&mut self.nodes, term, &mut self.held)?;
         push_charged(&mut self.parent, idx, &mut self.held)?;
         push_charged(&mut self.size, 1, &mut self.held)?;
@@ -2246,8 +2245,6 @@ impl PredicateComponents {
         let scan_schema = self.schema_dirty;
         let v = self.vocab;
 
-        // Collect newly derived `rdf:type` facts in `[type_lo, now)` once if any predicate
-        // has `cls-svf1` or `cls-avf` restrictions (or if schema is about to discover some).
         let mut out: Vec<Triple> = Vec::new();
         let mut out_held = Held::new(budget);
         let mut memo = Memo::default();

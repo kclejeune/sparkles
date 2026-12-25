@@ -18,8 +18,8 @@ use sparkles_reasoner::contract::{
     BudgetReport, DerivationEpoch, DerivationFreshness, DerivationKind, DerivationLimits,
     DerivationStateId, FallbackReason, FallbackRefused, MaintainedDerivation, MaintenanceMode,
     MaintenanceReport, MaintenanceRequest, ParityConfig, ParityLimits, ParityMode, ParityReport,
-    ParityViolation, ProgramIdentity, ProvenanceMode, ReasonerMaintainer, RuleProgramMaintainer,
-    TermTripleDelta, read_inferred_triples, read_inferred_triples_typed, verify_rdf_graph_parity,
+    ParityViolation, ProvenanceMode, ReasonerMaintainer, RuleProgramMaintainer, TermTripleDelta,
+    read_inferred_triples, read_inferred_triples_typed, verify_rdf_graph_parity,
     verify_staged_txn_parity, verify_store_parity, verify_zset_transition,
 };
 use sparkles_reasoner::{
@@ -1167,14 +1167,6 @@ fn rule_program_maintainer_record_mode_satisfies_contract_and_parity() {
     let state: &DerivationStateId = m.state().unwrap();
     assert_eq!(state.epoch, DerivationEpoch::from_store(&store, &snap));
     assert_eq!(state.program.kind, DerivationKind::ViewCircuit);
-    let _ = ProgramIdentity {
-        kind: state.program.kind,
-        profile: state.program.profile.clone(),
-        program_digest: state.program.program_digest,
-        provenance: state.program.provenance,
-        inputs: state.program.inputs.clone(),
-        also_read: state.program.also_read.clone(),
-    };
 }
 
 // =========================================================================
@@ -1869,7 +1861,6 @@ fn p2_4_term_triple_delta_deletes_and_replaces_existing_blank_node_triple() {
             Term::NamedNode(iri(&format!("{EX}new"))),
         )
     );
-    let _ = read_inferred_triples_typed(&snap2).unwrap();
 }
 
 #[test]

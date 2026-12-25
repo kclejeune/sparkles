@@ -2150,7 +2150,7 @@ pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
             .saturating_mul(eq.class_size(t[2]));
         total = total.saturating_add(n);
     }
-    for (&r, members) in &eq.classes {
+    for members in eq.classes.values() {
         let k = members.len();
         let pairs = if eq.irreflexive() {
             k.saturating_mul(k.saturating_sub(1))
@@ -2158,7 +2158,6 @@ pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
             k.saturating_mul(k)
         };
         total = total.saturating_add(pairs);
-        let _ = r;
     }
     total = total.saturating_add(eq.derived_self_exact.len());
     for &r in &eq.derived_self_classes {

@@ -258,7 +258,6 @@ fn irreflexive(body: &CRule, i: usize, heads: &[CHead]) -> bool {
         _ if x == y => return false,
         (_, Slot::Var(v)) if x != Slot::Any => (v, x),
         (Slot::Var(v), _) if y != Slot::Any => (v, y),
-        (Slot::Const(_), Slot::Const(_)) => return false,
         _ => return false,
     };
     let pair = [x, y];
@@ -2011,78 +2010,6 @@ pub(crate) fn complete_schema(
         closed,
         _held: held,
     }))
-}
-
-/// The abstract facts of [`refine_schema`] by predicate, and its types by class. A fact
-/// with a wildcard predicate is a candidate of every atom, and a type with a wildcard
-/// class of every type atom. Those facts are listed once, beside the buckets, so that the
-/// index stays linear in the facts, within the workspace the refinement admits.
-#[cfg(test)]
-struct AbstractIndex {
-    by_pred: FxHashMap<u64, Vec<usize>>,
-    by_class: FxHashMap<u64, Vec<usize>>,
-    any_pred: Vec<usize>,
-    any_class: Vec<usize>,
-    all: Vec<usize>,
-    rdf_type: u64,
-}
-
-#[cfg(test)]
-impl AbstractIndex {
-    fn new(facts: &[[Option<u64>; 3]], rdf_type: u64) -> Self {
-        let mut ix = AbstractIndex {
-            by_pred: FxHashMap::default(),
-            by_class: FxHashMap::default(),
-            any_pred: Vec::new(),
-            any_class: Vec::new(),
-            all: (0..facts.len()).collect(),
-            rdf_type,
-        };
-        for (i, f) in facts.iter().enumerate() {
-            match f[1] {
-                None => ix.any_pred.push(i),
-                Some(p) => {
-                    ix.by_pred.entry(p).or_default().push(i);
-                    if p == rdf_type {
-                        match f[2] {
-                            Some(c) => ix.by_class.entry(c).or_default().push(i),
-                            None => ix.any_class.push(i),
-                        }
-                    }
-                }
-            }
-        }
-        // a wildcard predicate can be rdf:type with any class
-        ix.any_class.extend_from_slice(&ix.any_pred);
-        ix
-    }
-
-    /// The facts an atom of known predicate `p` and object `o` can match: those of its
-    /// bucket and those with a wildcard in its place.
-    fn candidates(&self, p: Option<u64>, o: Option<u64>) -> impl Iterator<Item = usize> + '_ {
-        let (bucket, wild): (&[usize], &[usize]) = match (p, o) {
-            (Some(p), Some(c)) if p == self.rdf_type => (
-                self.by_class.get(&c).map_or(&[], |v| v.as_slice()),
-                &self.any_class,
-            ),
-            (Some(p), _) => (
-                self.by_pred.get(&p).map_or(&[], |v| v.as_slice()),
-                &self.any_pred,
-            ),
-            (None, _) => (&self.all, &[]),
-        };
-        bucket.iter().chain(wild).copied()
-    }
-
-    /// The entries the index holds, which stay within a small multiple of the facts.
-    #[cfg(test)]
-    fn entries(&self) -> usize {
-        self.by_pred.values().map(Vec::len).sum::<usize>()
-            + self.by_class.values().map(Vec::len).sum::<usize>()
-            + self.any_pred.len()
-            + self.any_class.len()
-            + self.all.len()
-    }
 }
 
 /// Abstract term value used in [`refine_schema`]'s bounded fixpoint.

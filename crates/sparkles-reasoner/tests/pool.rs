@@ -281,7 +281,6 @@ fn f16_admission_cancel_panic_and_sizes() {
             assert_eq!(pool.admitted_workers(), 0, "{threads:?}");
         }
         // sizes
-        let seen = Arc::new(Mutex::new(Vec::new()));
         for (threads, want) in [(Some(0), 4), (Some(4), 4), (Some(9), 4), (Some(1), 1)] {
             let opts = ReasonOptions {
                 pool: Some(pool.clone()),
@@ -290,7 +289,6 @@ fn f16_admission_cancel_panic_and_sizes() {
             };
             let r = materialize_with(&s, &Profile::RdfsSimple, &Extras::default(), &opts).unwrap();
             assert_eq!(r.threads, want, "{threads:?}");
-            seen.lock().unwrap().push(r.threads);
         }
         assert_eq!(pool.admitted_workers(), 0);
         let r = materialize_with(

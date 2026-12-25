@@ -543,7 +543,6 @@ fn mid_scan_cancellation_stops_spanning_equality_promptly() {
 
 #[test]
 fn incremental_dred_explanation_and_witness_parity_including_3_key_warm_cache() {
-    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
 
     // 1. Warm-cache incremental 3-property key lifecycle starting with `EquivTable::is_empty()`:
@@ -739,7 +738,6 @@ fn incremental_dred_explanation_and_witness_parity_including_3_key_warm_cache() 
         },
     )
     .unwrap();
-    let _ = rdf_type;
     for target in [
         Triple::new(ex_iri("v1"), same_as.clone(), ex_term("v3")),
         Triple::new(ex_iri("a"), same_as, ex_term("b")),

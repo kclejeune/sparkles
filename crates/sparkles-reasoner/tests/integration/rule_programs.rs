@@ -1251,7 +1251,6 @@ fn restricted_vs_semi_oblivious_differing_fact_counts() {
     // Restricted fires only for bob (2 triples); Semi-Oblivious fires for both alice & bob (4 triples).
     assert_eq!(r_rest.inferred, 2);
     assert_eq!(r_so.inferred, 4);
-    assert!(r_so.inferred > r_rest.inferred);
 }
 
 /// Multi-thread determinism across 1, 4, and 16 threads in both Restricted and

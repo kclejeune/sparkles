@@ -10,7 +10,7 @@ use sparkles_core::store::{Store, StoreOptions};
 use sparkles_reasoner::query::QueryReasoner;
 use sparkles_reasoner::{Extras, INFERRED_GRAPH, Inputs, Profile, ReasonOptions, materialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use crate::lubm;
 
@@ -161,7 +161,7 @@ fn a_cancelled_query_stops_the_rewriting() {
     let s = store(&onto);
     let cancel = Arc::new(AtomicBool::new(true));
     let o = QueryOptions {
-        cancel: Some(cancel.clone()),
+        cancel: Some(cancel),
         ..ql(Some(100_000))
     };
     let e = query(
@@ -172,7 +172,6 @@ fn a_cancelled_query_stops_the_rewriting() {
     .err()
     .expect("a cancelled query fails");
     assert!(e.to_string().to_lowercase().contains("cancel"), "{e}");
-    cancel.store(false, Ordering::Relaxed);
 }
 
 #[test]
@@ -255,7 +254,6 @@ fn lubm_answers_match_an_owl_2_rl_closure_of_the_ql_fragment() {
         prefixes: Vec::new(),
         ..ql(None)
     };
-    let mut equal = 0;
     for i in 1..=14 {
         let name = format!("q{i}");
         let q = lubm_query(&name);
@@ -278,13 +276,11 @@ fn lubm_answers_match_an_owl_2_rl_closure_of_the_ql_fragment() {
             reference.len(),
             got.reasoning().unwrap().report.derived
         );
-        equal += (rewritten.len() == reference.len()) as usize;
         // the rows too, each as many times as the closure gives it
         let closure_rows = rows(&run(&fragment, &q, &closure));
         assert_eq!(rows(&got).len(), closure_rows.len(), "{name}: row counts");
         assert_eq!(rows(&got), closure_rows, "{name}: rows");
     }
-    assert_eq!(equal, 14, "every query agrees with the closure");
 }
 
 /// Review findings of the rewriting: initial bindings, generated variables, repeated

@@ -7,7 +7,7 @@ use sparkles_core::sparql::{QueryOptions, QueryResult, explain, query};
 use sparkles_core::store::{Store, StoreOptions};
 use sparkles_reasoner::query::QueryReasoner;
 use sparkles_reasoner::{
-    Extras, INFERRED_GRAPH, Inputs, Profile, ReasonOptions, infer, materialize, tables,
+    Extras, INFERRED_GRAPH, Inputs, Profile, ReasonOptions, infer, materialize,
 };
 use std::collections::BTreeSet;
 
@@ -437,7 +437,6 @@ fn tables_are_cached_per_snapshot() {
     let c = third.reasoning().cloned().unwrap();
     assert_eq!(c.report.cached, 0);
     assert_eq!(rows(&third).len(), 3);
-    let _ = tables::stats();
 }
 
 /// A10: with RDFS on read set, demand reasoning applies instead and says so; it gives

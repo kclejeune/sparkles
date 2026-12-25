@@ -1,5 +1,3 @@
-//! Behavioral preimages for item 675. Initially these exercise the independent
-//! numeric budgets; the implementation attaches their actual owning parents.
 use crate::budget::{Budget, BudgetFailure};
 use crate::graph::Graph;
 use crate::incremental::Closure;

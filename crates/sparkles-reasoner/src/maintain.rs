@@ -1052,8 +1052,6 @@ pub(crate) struct Previous {
     pub prior_receipt: Option<PriorCacheReceipt>,
 }
 
-/// Find the closure of the materialization at commit `since`, and the changes from
-/// there to `snap`.
 /// The changes from commit `since` to `snap`, read before the writer lock is taken (the
 /// commit diff takes it): from the commit diff, or from the deltas of the closure kept
 /// for `since` when the diff cannot reach it (in-memory datasets keep no log). `Err`

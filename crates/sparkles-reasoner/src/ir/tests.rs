@@ -1062,8 +1062,6 @@ fn declarations_are_checked() {
     let mut rels = Relations::default();
     assert!(rels.is_empty());
     let a = rels.declare("a", 2, false).unwrap();
-    assert_eq!(rels.find("a"), Some(a));
-    assert_eq!(rels.find("b"), None);
     assert_eq!(rels.declare("a", 2, false).unwrap(), a);
     assert_eq!(
         rels.declare("a", 3, false).unwrap_err(),

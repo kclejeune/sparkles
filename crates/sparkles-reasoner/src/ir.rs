@@ -10,8 +10,7 @@
 //!
 //! The evaluation form stays [`CRule`], which every consumer of rules reads, and
 //! [`lower`] gives a program's rules in that form, by stratum, which
-//! [`engine::run_program`](crate::engine::run_program) evaluates. No frontend produces a
-//! program with relations yet, so only tests reach it.
+//! [`engine::run_program`](crate::engine::run_program) evaluates.
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod acyclic;
@@ -84,10 +83,6 @@ impl Relations {
 
     pub fn get(&self, id: RelId) -> Option<&Relation> {
         self.list.get(id.0 as usize)
-    }
-
-    pub fn find(&self, name: &str) -> Option<RelId> {
-        self.by_name.get(name).copied()
     }
 
     pub fn len(&self) -> usize {

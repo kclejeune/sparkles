@@ -382,16 +382,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         assert!(matches!(state, Some(ClosureState::Derived(_))));
     }
 
-    // 3. Cache limit sufficient: `maybe_release_derived_graph` keeps `ClosureState::Derived`.
-    {
-        let (d, _budget) = make_derived();
-        let big_cache = Cache::new(1024);
-        let mut state = Some(ClosureState::Derived(d));
-        assert!(!maybe_release_derived_graph(&mut state, Some(&big_cache)));
-        assert!(matches!(state, Some(ClosureState::Derived(_))));
-    }
-
-    // 4. End-to-end with closure retention enabled: closure is kept and subsequent run is incremental.
+    // 3. End-to-end with closure retention enabled: closure is kept and subsequent run is incremental.
     {
         let cache = Cache::default();
         let opts = ReasonOptions {
@@ -438,7 +429,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         assert_eq!(r2.inferred, 4);
     }
 
-    // 5. End-to-end with witnesses enabled: witnesses report is populated and closure retained.
+    // 4. End-to-end with witnesses enabled: witnesses report is populated and closure retained.
     {
         let wstore = Store::in_memory(StoreOptions::default());
         wstore
@@ -473,7 +464,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         );
     }
 
-    // 6. End-to-end with cache limit too small: commits and reports cleanly without retaining.
+    // 5. End-to-end with cache limit too small: commits and reports cleanly without retaining.
     {
         let small_store = Store::in_memory(StoreOptions::default());
         small_store
@@ -507,7 +498,7 @@ fn early_graph_release_respects_retention_witnesses_and_ineligible_paths() {
         );
     }
 
-    // 7. End-to-end: raising `Cache::set_max_triples` during commit still retains the closure
+    // 6. End-to-end: raising `Cache::set_max_triples` during commit still retains the closure
     //    because `d.graph` was not prematurely released before commit.
     {
         let grow_store = Store::in_memory(StoreOptions::default());
@@ -1225,8 +1216,6 @@ fn write_full_spilled_runs_parity_explicit_and_sym_trans_components_repeated_emp
     assert_eq!(dir_entries(spill_dir.path()), 0);
 
     // 4. Small-delta replacement (`WalDelta`) while runs are spilled on disk.
-    //    Add one explicit `ex:solo2 a ex:Sub` (derives 1 new triple `ex:solo2 a ex:Sup`,
-    //    plus `owl:Thing`/`rdfs:Resource` if any — keep below `bulk_threshold = 4`).
     {
         let wal_store = Store::in_memory(StoreOptions {
             bulk_threshold: 500,

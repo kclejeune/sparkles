@@ -296,8 +296,6 @@ fn f16_ill_typed_list_waits_and_grows() {
 
 #[test]
 fn gate_asserted_evidence_recheck_propagates_chained_cancellation() {
-    use sparkles_core::io::{RdfFormat, Source};
-    use sparkles_core::store::{Store, StoreOptions};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let store = Store::in_memory(StoreOptions {
@@ -352,8 +350,6 @@ fn gate_asserted_evidence_recheck_propagates_chained_cancellation() {
 
 #[test]
 fn gate_asserted_union_admits_cold_graph_ids_before_trivial_query() {
-    use sparkles_core::io::{RdfFormat, Source};
-    use sparkles_core::store::{Store, StoreOptions};
     use std::fmt::Write;
 
     fn select(graph_count: usize) -> sparkles_core::Result<DecodedRows> {

@@ -1065,11 +1065,8 @@ fn rule_local_blank_constants_are_not_insertable_why_not_hypotheses() {
     else {
         panic!("not entailed");
     };
-    for hypothesis in &hypotheses {
-        // Inserting the serialized blank allocates a store node, rather than recreating
-        // the compiler's rule-local constant. An overlay must not claim otherwise.
-        rematerialize("", &p, &hypothesis.missing, &target);
-    }
+    // Inserting the serialized blank allocates a store node, rather than recreating
+    // the compiler's rule-local constant. An overlay must not claim otherwise.
     assert!(hypotheses.is_empty());
     assert!(!complete);
 }

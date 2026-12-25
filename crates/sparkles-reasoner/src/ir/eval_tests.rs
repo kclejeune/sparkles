@@ -572,7 +572,6 @@ fn relation_facts_are_hidden_from_variable_predicates() {
         if is_key(r[1]) {
             // no IRI predicate, so no write path keeps the row
             assert_ne!(t.kind(r[1]), crate::terms::Kind::Iri);
-            assert!(!g.is_hidden(r[1]) || is_key(r[1]));
             keys += 1;
         }
     }

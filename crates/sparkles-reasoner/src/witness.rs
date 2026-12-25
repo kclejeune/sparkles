@@ -400,8 +400,6 @@ pub(crate) struct Prepared {
     region: Vec<u32>,
     /// base facts whose quad changed
     rekeyed: Vec<u32>,
-    /// whether the update has to build the witnesses again
-    rebuild: bool,
     /// the charge of the retained state after the search workspace drops
     held: Option<Held>,
 }
@@ -2008,9 +2006,6 @@ impl Witnesses {
         touched: &[Triple],
     ) -> anyhow::Result<bool> {
         let t0 = Instant::now();
-        if prep.rebuild {
-            return Ok(false);
-        }
         // the supports that name a quad that is gone
         // the seeds are charged as they are collected, until the pass charges its queue
         let mut sh = Held::new(&limits.budget);

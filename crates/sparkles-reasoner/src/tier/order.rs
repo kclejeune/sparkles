@@ -187,29 +187,6 @@ impl Order {
             + self.ghosts.capacity() * size_of::<u64>()
     }
 
-    /// Whether a fact with an id of `lo` or more is in the order.
-    #[cfg(test)]
-    pub fn since(&self, lo: u32) -> bool {
-        self.runs.iter().any(|r| r.hi() > lo)
-    }
-
-    /// Entries whose id is in `[lo, hi)`.
-    #[cfg(test)]
-    pub fn count_in(&self, lo: u32, hi: u32) -> usize {
-        self.runs
-            .iter()
-            .map(|r| {
-                if !r.overlaps(lo, hi) {
-                    0
-                } else if r.within(lo, hi) {
-                    r.len()
-                } else {
-                    r.ids().iter().filter(|&&id| id >= lo && id < hi).count()
-                }
-            })
-            .sum()
-    }
-
     /// Add to `out` the entries with first key `k` and an id in `[lo, hi)`, run by run.
     #[inline]
     pub fn probe<'a>(
@@ -334,9 +311,6 @@ mod tests {
         // the tail of equal runs merges, the run of 100 is within twice the tail and the
         // run of 1000 is not
         assert_eq!(o.compaction(u32::MAX, false), Some(2..10));
-        assert_eq!(o.count_in(0, at), at as usize);
-        assert_eq!(o.count_in(10_500, 11_050), 550);
-        assert!(o.since(at - 1) && !o.since(at));
         // the cap leaves room for the appended run
         let mut o = Order::default();
         let mut at = 0;

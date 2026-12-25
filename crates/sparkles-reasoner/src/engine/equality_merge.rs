@@ -23,7 +23,7 @@ use crate::graph::{Graph, Triple};
 use crate::terms::{Kind, Terms};
 use crate::tier::CandsCursor;
 use oxrdf::Term;
-use oxrdf::vocab::{rdf, rdfs};
+use oxrdf::vocab::rdf;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sparkles_core::sparql::value::Value;
@@ -59,8 +59,6 @@ struct Vocab {
     owl_on_class: u64,
     owl_thing: u64,
     owl_has_key: u64,
-    /// Unused except to keep imports clean if needed later.
-    _rdfs_sub_class_of: u64,
 }
 
 impl Vocab {
@@ -80,7 +78,6 @@ impl Vocab {
             owl_on_class: iri(OWL_ON_CLASS)?,
             owl_thing: iri(OWL_THING)?,
             owl_has_key: iri(OWL_HAS_KEY)?,
-            _rdfs_sub_class_of: terms.id_for(&Term::NamedNode(rdfs::SUB_CLASS_OF.into_owned()))?,
         })
     }
 }

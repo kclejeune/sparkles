@@ -886,7 +886,6 @@ pub(crate) type BeforeDelete<'a> = &'a mut dyn FnMut(&mut Closure, &Bound) -> an
 /// `before_delete` is called once the closure holds every fact of the previous closure
 /// and the removed explicit facts as candidates, before anything is deleted: the
 /// witnesses of [`crate::witness`] read there which facts the removed ones reach.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update<'a>(
     c: &mut Closure,
     rules: &'a [CRule],
@@ -909,7 +908,6 @@ pub(crate) fn update<'a>(
 /// rule instance with a relation premise is evaluated and the triples that relation facts
 /// support through inserted facts are derived. A part whose rules make terms falls back,
 /// since a rebuild would make other blank nodes than the stored ones.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_with<'a>(
     c: &mut Closure,
     rules: &'a [CRule],
@@ -948,7 +946,6 @@ pub(crate) struct AttemptedWork {
 /// [`update_with`], also carrying `moved` (triples whose graph membership changed across
 /// multiple input graphs without changing the triple union) and `multi_graph` (whether
 /// the run reads more than one configured input graph, even if some are now empty).
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_with_moved<'a>(
     c: &mut Closure,

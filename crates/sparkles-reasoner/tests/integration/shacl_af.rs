@@ -1380,9 +1380,6 @@ fn inferred_graph(s: &Store) -> Graph {
 /// disables rule batching) used as a differential oracle modulo blank-node isomorphism.
 fn run_per_focus_reference(ttl: &str, cfg: ShaclAf) -> Graph {
     let s = store_of(ttl);
-    // Setting max_memory = 48 KiB isn't needed on the reasoner's overlay; instead run
-    // `sparkles_shacl::rules::RuleData` directly with `query_memory: Some(32 * 1024)`
-    // (which disables SPARQL rule batching) in the exact SHACL-AF order-group loop.
     let snap = {
         let mut s_snap = (*s.snapshot()).clone();
         s_snap.dvocab_len = u64::MAX;

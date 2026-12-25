@@ -1,44 +1,5 @@
 use super::*;
 
-/// The abstraction's index lists the facts with a wildcard predicate or class once,
-/// not in every bucket, so that many buckets beside many wildcard facts stay linear
-/// (spec F17, item 911), and an atom still meets every fact it can match.
-#[test]
-fn abstract_index_stays_linear_and_keeps_wildcard_candidates() {
-    let rdf_type = 7;
-    let n = 3000u64;
-    let mut facts: Vec<[Option<u64>; 3]> = Vec::new();
-    for i in 0..n {
-        facts.push([Some(10_000 + i), Some(20_000 + i), None]);
-        facts.push([Some(10_000 + i), None, Some(30_000)]);
-        facts.push([None, Some(rdf_type), Some(40_000 + i)]);
-    }
-    facts.push([None, Some(rdf_type), None]);
-    let ix = AbstractIndex::new(&facts, rdf_type);
-    assert!(
-        ix.entries() <= 4 * facts.len(),
-        "{} entries for {} facts",
-        ix.entries(),
-        facts.len()
-    );
-    let wild = facts.len() - 1;
-    let of = |p: Option<u64>, o: Option<u64>| ix.candidates(p, o).collect::<Vec<usize>>();
-    // a predicate's own fact and every wildcard predicate
-    let got = of(Some(20_005), None);
-    assert_eq!(got.len(), 1 + n as usize);
-    assert!(got.contains(&15) && got.contains(&16));
-    // a class's own type, the type of a wildcard class and every wildcard predicate
-    let got = of(Some(rdf_type), Some(40_005));
-    assert_eq!(got.len(), 2 + n as usize);
-    assert!(got.contains(&17) && got.contains(&wild) && got.contains(&1));
-    // an unknown class reads every type and every wildcard predicate
-    assert_eq!(of(Some(rdf_type), None).len(), 2 * n as usize + 1);
-    // an unknown predicate reads every fact
-    assert_eq!(of(None, None).len(), facts.len());
-    // a predicate without facts reads the wildcard predicates
-    assert_eq!(of(Some(99), None).len(), n as usize);
-}
-
 fn rule(predicate: Slot, object: Slot, body: Vec<(u64, Slot)>) -> CRule {
     CRule {
         name: "schema dependency fixture".into(),

@@ -1374,7 +1374,6 @@ fn demand_vocab_classification_avoids_delta_literal_copies() {
     // Cap fits the single 64 KiB encoded compilation probe plus session overhead,
     // while excluding two simultaneous 64 KiB owned copies (delta key + lexical String).
     let cap = base_used + 80 * 1024;
-    assert!(cap < base_used + 2 * 65_536);
 
     let target_reasoner =
         QueryReasoner::new(target_rules, &extras, crate::Inputs::default()).unwrap();
@@ -1516,7 +1515,6 @@ fn explanation_owl_imports_retains_decode_credit_across_long_delta_iris() {
 
     // Headroom fits one 64 KiB decoded import name, strictly below two simultaneous 64 KiB names.
     let cap = base_used + 96 * 1024;
-    assert!(cap < base_used + 2 * 65_536);
     let opts = ExplainOptions {
         max_memory: Some(cap),
         ..Default::default()

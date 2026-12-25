@@ -1111,9 +1111,6 @@ fn route_auto(
                 } else if is_full_rdfs_schema_operand(sn.as_str()) {
                     has_full_rdfs_schema_operand = true;
                 }
-            } else if matches!(subj, NamedOrBlankNode::BlankNode(_)) {
-                // Blank node in subClassOf/domain/range often anchors an anonymous OWL expression;
-                // leave OWL detection to its OWL predicates/types unless it is unmapped.
             }
             if let Term::NamedNode(on) = &o {
                 if is_owl_builtin_logical_term(on.as_str()) {

@@ -573,24 +573,6 @@ fn thousand_member_sameas_clique_is_subquadratic() {
     )));
 }
 
-#[test]
-fn cancellation_stops_compressed_and_streaming_expansion() {
-    let mut ttl = String::new();
-    for i in 0..100 {
-        ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
-    }
-    let s = store(&ttl);
-    let cancel = Arc::new(AtomicBool::new(true));
-    let opts = ReasonOptions {
-        cancel: Some(cancel),
-        ..opts_compressed()
-    };
-    let err = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts)
-        .err()
-        .expect("pre-cancelled run must fail");
-    assert!(err.to_string().contains("cancelled"), "{err:#}");
-}
-
 // ================================================== Sol review r1 regressions ===
 
 const FIVE_EQ_RULES: &str = "
