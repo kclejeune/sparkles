@@ -1086,6 +1086,105 @@ fn a_whole_result_leaves_its_download_on_a_cancellation_and_a_deadline() {
 }
 
 #[test]
+fn a_description_leaves_its_download_on_a_cancellation_and_a_deadline() {
+    use sparkles_core::sparql::{
+        ExecutionMode, QueryOptions,
+        describe::{DescribeMode, DescribeOptions},
+        progress::Progress,
+        query_execution,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, tier, backend) = local(tmp.path(), 1 << 20);
+    assert_eq!(store.tier_current().unwrap(), 6);
+    drop(store);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    // A watched query runs from its cursor also when its whole result is collected. The query
+    // has no pattern, so only the description reads a cold range, for the incoming triples.
+    for (mode, watched, pooled) in [
+        (ExecutionMode::Eager, true, false),
+        (ExecutionMode::Eager, true, true),
+        (ExecutionMode::Streaming, false, false),
+    ] {
+        let case = format!("{mode:?}, watched {watched}, pooled {pooled}");
+        let store = Store::open(&tmp.path().join("db"), opts(&tier)).unwrap();
+        let options = |cancel: Option<Arc<AtomicBool>>, timeout| QueryOptions {
+            cancel,
+            timeout,
+            describe: DescribeOptions {
+                mode: DescribeMode::Scbd,
+                ..Default::default()
+            },
+            progress: watched.then(Progress::new),
+            ..Default::default()
+        };
+        let run = |options: &QueryOptions| {
+            let read = || {
+                query_execution(
+                    store.snapshot(),
+                    "DESCRIBE <urn:o>",
+                    options,
+                    &Default::default(),
+                    mode,
+                )?
+                .collect()
+                .map(|result| result.len())
+            };
+            let result = if pooled { pool.install(read) } else { read() };
+            if let Some(progress) = &options.progress {
+                assert!(progress.is_planned(), "{case}");
+            }
+            result
+        };
+        // The result of a query that ends while its download is held.
+        let ended = |options: QueryOptions, stop: &dyn Fn()| {
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| run(&options));
+                stop();
+                let end = Instant::now() + Duration::from_secs(30);
+                while !running.is_finished() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let left = running.is_finished();
+                if !left {
+                    // let the thread end, so that the test fails instead of hanging
+                    backend.hold("");
+                }
+                let result = running.join().unwrap();
+                assert!(left, "the query waited for its download: {case}");
+                result
+            })
+        };
+        backend.hold("get v1/objects/");
+        tier.evict().unwrap();
+        let before = backend.waiting.load(SeqCst);
+        let flag = Arc::new(AtomicBool::new(false));
+        let result = ended(options(Some(flag.clone()), None), &|| {
+            // a query that never asks for the range fails below
+            let end = Instant::now() + Duration::from_secs(30);
+            while backend.waiting.load(SeqCst) == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            flag.store(true, SeqCst);
+        });
+        assert!(backend.waiting.load(SeqCst) > before, "{case}");
+        assert!(matches!(result, Err(Error::Cancelled)), "{case}");
+        let before = backend.waiting.load(SeqCst);
+        let timeout = Some(Duration::from_millis(200));
+        let result = ended(options(None, timeout), &|| ());
+        assert!(backend.waiting.load(SeqCst) > before, "{case}");
+        assert!(matches!(result, Err(Error::Timeout)), "{case}");
+        until("the downloads", || {
+            tier.status().unwrap().reserved_bytes == 0
+        });
+        backend.hold("");
+        assert_eq!(run(&options(None, None)).unwrap(), 1, "{case}");
+    }
+}
+
+#[test]
 fn a_deep_whole_result_on_a_rayon_worker_has_the_stack_it_needs() {
     use sparkles_core::sparql::{ExecutionMode, query_execution};
     let tmp = tempfile::tempdir().unwrap();

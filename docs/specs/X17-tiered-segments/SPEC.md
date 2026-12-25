@@ -134,7 +134,8 @@ A download into the cache runs on a thread of its own, and every reader of the r
 waits for it with its own cancellation and deadline. The last reader to leave cancels the
 download, which removes its staging file and returns its reserved space. A reader that
 arrives after that starts a new download. A query passes its cancellation to the leaves
-that Rayon runs, to the preparation of its plan and to a result that is collected at once.
+that Rayon runs, to the preparation of its plan, to a result that is collected at once and
+to each batch of a cursor, including the descriptions that a DESCRIBE forms.
 A wait inside a library call without a `Control` ends only with the download. At most 16
 downloads run at the same time, each on one thread. Further readers wait for a turn on
 their own threads and can leave that wait too. A read that the backend makes from inside a

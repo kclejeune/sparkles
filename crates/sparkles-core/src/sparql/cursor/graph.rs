@@ -604,6 +604,8 @@ impl GraphCursor {
     fn pull(&mut self, rows: usize) -> Result<Option<GraphBatch>> {
         let ctx = self.where_cursor.ctx.clone();
         ctx.check()?;
+        // A description reads the index after the WHERE cursor's pull has ended its own wait.
+        let _waiting = ctx.tier_wait();
         let mut quads = Vec::new();
         let mut bytes = 128;
         let mut payload_bytes = 0u64;
