@@ -987,9 +987,11 @@ impl Store {
     }
 
     /// Set the dataset's replication role durably in `replication.json`, optionally recording
-    /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
+    /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`). Fails with
+    /// [`Error::WriterBusy`] while the write transaction waits for application code.
     pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
-        let _w = self.lock_writer_mutex();
+        crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+        let _w = self.wait_writer_mutex()?;
         let _fence = self.lock_branch_publish_fence()?;
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
@@ -1421,10 +1423,13 @@ impl Store {
             if let Some(&nb) = self.replication.lock().mem_commit_bnodes.get(&seq) {
                 return Ok(nb);
             }
-            let w = self.lock_writer_mutex();
+            crate::sparql::extensions::check_family(self.owner_dataset_id())?;
+            let w = self.wait_writer_mutex()?;
             if w.head.seq == seq {
                 return Ok(w.next_bnode);
             }
+            // the error reads the head under the same lock
+            drop(w);
             return Err(self.history_gone_err(seq));
         }
 
@@ -1675,13 +1680,8 @@ impl Store {
             ));
         }
 
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut w = self.lock_writer_mutex();
+        let family = Arc::new(self.shared_family(&Default::default())?);
+        let mut w = self.wait_writer_mutex()?;
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -2407,13 +2407,8 @@ impl Store {
         let staged_sources = super::source_manifests::Current::open(staged, staged_head.seq)?;
 
         // Take writer lock for the atomic install and CURRENT switch.
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut w = self.lock_writer_mutex();
+        let family = Arc::new(self.shared_family(&Default::default())?);
+        let mut w = self.wait_writer_mutex()?;
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -3074,13 +3069,8 @@ impl Store {
     /// `promoting` and persisting `role = primary`) BEFORE exposing `Role::Primary` in
     /// memory, and poisons the writer on any post-mutation I/O error.
     pub fn promote(&self) -> Result<(uuid::Uuid, LineageEntry)> {
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut w = self.lock_writer_mutex();
+        let family = Arc::new(self.shared_family(&Default::default())?);
+        let mut w = self.wait_writer_mutex()?;
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);
@@ -3224,13 +3214,8 @@ impl Store {
     /// changing any identity file, completes it idempotently on reopen after a crash, and
     /// poisons the writer on any post-mutation I/O error (P1-4).
     pub fn adopt_lineage(&self, new_id: uuid::Uuid, new_lineage: &[LineageEntry]) -> Result<()> {
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut w = self.lock_writer_mutex();
+        let family = Arc::new(self.shared_family(&Default::default())?);
+        let mut w = self.wait_writer_mutex()?;
         self.check_branch_writable()?;
         if w.poisoned {
             return Err(Error::Poisoned);

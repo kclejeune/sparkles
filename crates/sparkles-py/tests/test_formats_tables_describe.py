@@ -468,6 +468,30 @@ def test_a_describe_callable_cannot_wait_for_another_writer() -> None:
     assert other in ds
 
 
+def test_a_describe_callable_can_wait_for_a_historical_read() -> None:
+    ds = describe_data()
+    commit = ds.head_commit.seq
+    ds.snapshots.create("before")
+    ds.add(
+        sparkles.Quad(
+            sparkles.NamedNode("urn:s"), sparkles.NamedNode("urn:p"), sparkles.NamedNode("urn:o")
+        )
+    )
+
+    def size_at(at: int | str) -> int:
+        return count(ds.query("SELECT * { ?s ?p ?o }", at=at))
+
+    size = size_at(commit)
+    with ThreadPoolExecutor(1) as pool, ds.transaction() as tx:
+
+        def reads(_: object) -> str:
+            for at in (commit, "snapshot:before"):
+                assert pool.submit(size_at, at).result(timeout=30) == size
+            return COPY
+
+        assert count(tx.query(Q, describe=reads)) == 1
+
+
 def test_a_refused_describe_answer_aborts_its_transaction() -> None:
     ds = describe_data()
     size = len(ds)

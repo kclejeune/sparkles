@@ -2553,7 +2553,11 @@ impl Store {
         // Acquire the writer lock in the standard writer -> mem_history -> catalog order
         // so settlement never races with in-flight commit publication or reads a stale
         // head or fence floor.
-        let w = self.guarded_writer();
+        // While the transaction waits for application code, which may be waiting for this
+        // thread, settlement is left to the next commit.
+        let Ok(w) = self.admitted_writer() else {
+            return;
+        };
         let head = w.head.seq;
         let now = self.now_ms();
         let mut m = mem.lock();

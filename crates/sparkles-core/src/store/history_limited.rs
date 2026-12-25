@@ -85,7 +85,10 @@ impl Store {
         let head = if committed_only {
             self.snapshot().commit
         } else {
-            self.wrap_writer_guard(limit.lock(&self.writer)?).head.seq
+            match self.read_writer(limit)? {
+                Some(w) => w.head.seq,
+                None => self.snapshot().commit,
+            }
         };
         let current = commit::generation_number(&self.snapshot().generation.name);
         let reconstructable = if let Some(history) = &self.history {
@@ -177,12 +180,45 @@ impl Store {
         Err(Error::invalid("fork clock has no acyclic retained origin"))
     }
 
+    /// The writer lock for a read of the head, waited for under `limit`. `None` when its
+    /// holder waits for application code, which may be waiting for this read.
+    fn read_writer<C: crate::budgeted::Control>(
+        &self,
+        limit: &C,
+    ) -> Result<Option<WriterLockGuard<'_>>> {
+        if limit.no_wait() {
+            return Ok(Some(self.wrap_writer_guard(limit.lock(&self.writer)?)));
+        }
+        if C::ACCOUNTS {
+            limit.check(0)?;
+        }
+        if let Some(w) = self.try_lock_writer_mutex() {
+            if C::ACCOUNTS {
+                limit.check(0)?;
+            }
+            return Ok(Some(w));
+        }
+        loop {
+            limit.check(0)?;
+            if let Some(w) = self.try_lock_writer_mutex_for(std::time::Duration::from_millis(10)) {
+                limit.check(0)?;
+                return Ok(Some(w));
+            }
+            if self.check_writer_callbacks().is_err() {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Read the settled head commit under `limit`, waiting for any pending group-commit
     /// fence under `limit`'s cancellation, deadline, and `no_wait` controls so historical
-    /// reads never resolve against an unfenced pending head.
+    /// reads never resolve against an unfenced pending head. While the write transaction
+    /// waits for application code, the head is the latest published commit.
     fn head_under<C: crate::budgeted::Control>(&self, limit: &C) -> Result<CommitInfo> {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let mut w = self.wrap_writer_guard(limit.lock(&self.writer)?);
+        let Some(mut w) = self.read_writer(limit)? else {
+            return self.published_head().ok_or(Error::WriterBusy);
+        };
         if let Err(e) = self.finish_group(&mut w, |group| group.await_led_under(self, limit)) {
             limit.check(0)?;
             if limit.no_wait() && matches!(e, Error::WriterBusy) {
@@ -933,6 +969,30 @@ mod tests {
         drop(held);
         task.join().unwrap();
         assert!(matches!(result, Ok(Err(Error::Cancelled))));
+    }
+
+    /// A capped read takes the published head while the transaction waits for
+    /// application code, and still reports its own cancellation first.
+    #[test]
+    fn selector_does_not_wait_for_a_transaction_that_waits_for_a_callback() {
+        let store = Store::in_memory(StoreOptions::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let options = HistoryOptions {
+            cancel: Some(cancel.clone()),
+            deadline: None,
+        };
+        let held = store.writer.lock();
+        store.writer_callbacks.fetch_add(1, Ordering::SeqCst);
+        for at in [At::Head, At::Commit(0)] {
+            store.snapshot_at_limited(&at, &options, 1 << 20).unwrap();
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            store.snapshot_at_limited(&At::Head, &options, 1 << 20),
+            Err(Error::Cancelled)
+        ));
+        store.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
+        drop(held);
     }
 
     #[test]

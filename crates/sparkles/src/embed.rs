@@ -1619,7 +1619,7 @@ mod tests {
         let ds = data();
         let worker = TxnWorker::begin(&ds, None).unwrap().unwrap();
         let refusals = Arc::new(AtomicUsize::new(0));
-        let writers: [fn(&Dataset) -> crate::Result<()>; 5] = [
+        let writers: [fn(&Dataset) -> crate::Result<()>; 7] = [
             |ds| TxnWorker::begin(ds, None).map(|w| w.unwrap().abort()),
             |ds| {
                 ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
@@ -1635,6 +1635,8 @@ mod tests {
                     .write_admitted(crate::commit::CommitKind::Reason, Default::default())
                     .map(drop)
             },
+            |ds| ds.store().set_role(Default::default()),
+            |ds| ds.store().promote().map(drop),
         ];
         for write in writers {
             for before in [false, true] {
@@ -1668,9 +1670,8 @@ mod tests {
                 assert_eq!(described, 2);
             }
         }
-        assert_eq!(refusals.load(Ordering::Relaxed), 10);
-        // the latest commit is still told, and a writer waits again for the transaction
-        assert_eq!(ds.head_commit().seq, worker.base_commit());
+        assert_eq!(refusals.load(Ordering::Relaxed), 14);
+        // a writer waits again for the transaction
         let next = {
             let ds = ds.clone();
             std::thread::spawn(move || writers[1](&ds))
@@ -1680,6 +1681,80 @@ mod tests {
         worker.abort();
         next.join().unwrap().unwrap();
         assert_eq!(ds.len(), 6);
+    }
+
+    /// A read of the head or of an earlier commit on another thread goes on while the
+    /// transaction waits for the callback that waits for the read.
+    #[test]
+    fn a_historical_read_does_not_wait_for_a_transaction_that_waits_for_a_callback() {
+        use crate::history::{At, HistoryOptions};
+        use crate::sparql::extensions::ScalarContext;
+
+        let ds = data();
+        let old = ds.head_commit().seq;
+        ds.store()
+            .create_snapshot("before", &At::Head, None)
+            .unwrap();
+        ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+            .unwrap();
+        let worker = TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let head = worker.base_commit();
+        let reader = ds.clone();
+        let opts = described_by(move |_: &ScalarContext<'_>, _: &oxrdf::Term| {
+            let ds = reader.clone();
+            let read = std::thread::spawn(move || {
+                assert_eq!(ds.head_commit().seq, head);
+                for deadline in [None, Some(Instant::now() + Duration::from_secs(60))] {
+                    let controls = HistoryOptions {
+                        deadline,
+                        ..Default::default()
+                    };
+                    for (at, commit) in [
+                        (At::Head, head),
+                        (At::Commit(head), head),
+                        (At::Commit(old), old),
+                        (At::Snapshot("before".into()), old),
+                    ] {
+                        let (snap, _) = ds.store().snapshot_at(&at, &controls).unwrap();
+                        assert_eq!(snap.commit, commit);
+                    }
+                }
+            });
+            read.join().unwrap();
+            Ok("CONSTRUCT WHERE { ?resource ?p ?o }".to_owned())
+        });
+        let described = worker
+            .run(move |tx| {
+                let r = tx.query_with("DESCRIBE <http://ex.org/a>", &opts)?;
+                Ok(r.triples().len())
+            })
+            .unwrap();
+        assert_eq!(described, 2);
+        worker.abort();
+    }
+
+    /// A callback that changes the replication role of its own dataset is refused.
+    #[test]
+    fn a_callback_cannot_change_the_role_of_its_dataset() {
+        use crate::sparql::extensions::ScalarContext;
+
+        let ds = data();
+        let worker = TxnWorker::begin(&ds, None).unwrap().unwrap();
+        let own = ds.clone();
+        let opts = described_by(move |_: &ScalarContext<'_>, _: &oxrdf::Term| {
+            assert!(own.store().set_role(Default::default()).is_err());
+            Ok("CONSTRUCT {} WHERE {}".to_owned())
+        });
+        assert!(
+            worker
+                .run(move |tx| {
+                    tx.query_with("DESCRIBE <http://ex.org/a>", &opts)
+                        .map(|r| r.triples().len())
+                })
+                .is_err()
+        );
+        worker.abort();
+        assert_eq!(ds.len(), 5);
     }
 
     #[test]
