@@ -124,7 +124,6 @@ mod tiered_segments;
 mod triple_access;
 mod union_planning;
 mod update_where_limit;
-mod vector_budget;
 mod vector_index;
 mod vectors;
 mod vocab_neighbour_memory;

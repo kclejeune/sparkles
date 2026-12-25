@@ -1,5 +1,8 @@
 //! The live layer of a vector index counts against the process-wide vector memory budget.
-//! Run these cases in isolation or serially because the budget is a static.
+//!
+//! The budget is a static, so these cases are a test binary of their own. In the
+//! `integration` harness, a run of the whole binary in one process (`cargo test`) would
+//! refuse the index builds of the other tests while a case here holds the budget down.
 
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
