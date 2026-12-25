@@ -2876,14 +2876,21 @@ impl BlockCache {
     pub(crate) fn held_parts(&self, perms: &[&PermIndex]) -> Vec<Vec<(u32, u32, ColMask)>> {
         let mut held: Vec<std::collections::BTreeMap<(u32, u32), ColMask>> =
             vec![Default::default(); perms.len()];
+        // The keys name a block of a partitioned index by its range and its ordinal there.
+        let mut owners = rustc_hash::FxHashMap::default();
+        for (i, p) in perms.iter().enumerate() {
+            for (uid, start) in p.cache_uids() {
+                owners.entry(uid).or_insert((i, start));
+            }
+        }
         for ((uid, b, part, c), _) in self.cache.iter() {
             if c >> 8 != self.ns || part == CONSTANT {
                 continue;
             }
-            if let Some(i) = perms.iter().position(|p| p.uid == uid) {
+            if let Some(&(i, start)) = owners.get(&uid) {
                 // Prewarm files use u32 block ordinals. Skip an unrepresentable
                 // hint instead of wrapping it onto a different block.
-                if let Ok(block) = u32::try_from(b) {
+                if let Ok(block) = u32::try_from(start + b) {
                     *held[i].entry((block, part)).or_default() |= 1 << (c & 3);
                 }
             }

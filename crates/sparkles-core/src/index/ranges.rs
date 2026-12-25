@@ -581,6 +581,18 @@ impl PermIndex {
         }
         (self.uid, b)
     }
+    /// The inverse of [`Self::identity`]: every uid under which the block cache keeps this
+    /// index's blocks, with the ordinal in this index of the uid's block 0.
+    pub(super) fn cache_uids(&self) -> Vec<(u64, usize)> {
+        match &self.ranges {
+            Some(r) if self.layer.is_none() && !self.segs.default_gspo => r
+                .members
+                .iter()
+                .map(|m| (m.physical.uid, m.start))
+                .collect(),
+            _ => vec![(self.uid, 0)],
+        }
+    }
     pub(super) fn range_bytes(&self) -> u64 {
         self.ranges.as_ref().map_or(0, |r| {
             r.members
@@ -675,6 +687,14 @@ mod tests {
                     );
                 }
             }
+            // The cache keys a block by its physical range, and a prewarm list names it
+            // by its ordinal in the whole permutation, in any reader of the range.
+            let cache = BlockCache::new(64 << 20);
+            cache.get_cols(&idx, 1, 0b1).unwrap();
+            cache.get_segment(&idx, 0, 1, 0b1, true).unwrap();
+            let held = vec![(0, 2, 0b1), (1, WHOLE, 0b1)];
+            assert_eq!(cache.held_parts(&[&idx]), [held.clone()]);
+            assert_eq!(cache.held_parts(&[&again]), [held]);
             // The last cloned reader must still own the process reservation.
             let directory = Arc::downgrade(&idx.ranges.as_ref().unwrap().directory);
             let retained = again.clone();

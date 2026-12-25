@@ -473,7 +473,7 @@ mod tests {
     use crate::io::RdfFormat;
     use crate::io::Source;
     use crate::sparql::QueryOptions;
-    use crate::store::StoreOptions;
+    use crate::store::{StoreOptions, for_each_layout};
 
     fn load(store: &Store, nt: String) {
         store
@@ -481,8 +481,8 @@ mod tests {
             .unwrap();
     }
 
-    fn store_with_data(dir: &Path) -> Store {
-        let store = Store::open(dir, StoreOptions::default()).unwrap();
+    fn store_with_data(dir: &Path, options: StoreOptions) -> Store {
+        let store = Store::open(dir, options).unwrap();
         let mut nt = String::new();
         for i in 0..5000 {
             nt.push_str(&format!(
@@ -501,15 +501,15 @@ mod tests {
         assert_eq!(r.test_application_rows().len(), 1);
     }
 
-    #[test]
-    fn a_recorded_list_restores_the_cached_parts_on_the_next_open() {
+    for_each_layout!(a_recorded_list_restores_the_cached_parts_on_the_next_open);
+    fn a_recorded_list_restores_the_cached_parts_on_the_next_open(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         lookup(&store);
         let rec = store.record_prewarm().unwrap().unwrap();
         assert!(rec.parts > 0, "{rec:?}");
         drop(store);
-        let store = Store::open(tmp.path(), StoreOptions::default()).unwrap();
+        let store = Store::open(tmp.path(), options()).unwrap();
         assert_eq!(store.snapshot().cache.entries(), 0);
         let done = store.prewarm(&|| false).unwrap();
         assert_eq!(done.skipped, None);
@@ -521,10 +521,10 @@ mod tests {
         assert_eq!(store.snapshot().cache.misses(), misses);
     }
 
-    #[test]
-    fn a_missing_or_stale_list_reads_nothing() {
+    for_each_layout!(a_missing_or_stale_list_reads_nothing);
+    fn a_missing_or_stale_list_reads_nothing(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         let done = store.prewarm(&|| false).unwrap();
         assert_eq!(done.parts, 0);
         assert!(done.skipped.unwrap().contains("no prewarm list"));
@@ -538,10 +538,10 @@ mod tests {
         assert!(done.skipped.unwrap().contains("describes generation"));
     }
 
-    #[test]
-    fn an_unknown_version_is_refused() {
+    for_each_layout!(an_unknown_version_is_refused);
+    fn an_unknown_version_is_refused(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         lookup(&store);
         store.record_prewarm().unwrap().unwrap();
         let path = store.prewarm_path().unwrap();
@@ -556,10 +556,10 @@ mod tests {
         assert!(e.contains("not a Sparkles prewarm list"), "{e}");
     }
 
-    #[test]
-    fn a_list_cannot_name_files_outside_the_generation() {
+    for_each_layout!(a_list_cannot_name_files_outside_the_generation);
+    fn a_list_cannot_name_files_outside_the_generation(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         lookup(&store);
         store.record_prewarm().unwrap().unwrap();
         let path = store.prewarm_path().unwrap();
@@ -576,10 +576,10 @@ mod tests {
         assert!(e.contains("is not in the index"), "{e}");
     }
 
-    #[test]
-    fn prewarm_charges_only_missing_segment_columns() {
+    for_each_layout!(prewarm_charges_only_missing_segment_columns);
+    fn prewarm_charges_only_missing_segment_columns(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         store.record_prewarm().unwrap().unwrap();
         let path = store.prewarm_path().unwrap();
         let mut list = parse(&path, &std::fs::read(&path).unwrap()).unwrap();
@@ -589,7 +589,7 @@ mod tests {
         drop(store);
         let opts = StoreOptions {
             cache_bytes: 6 * crate::index::SEG_ROWS as u64 * 8,
-            ..StoreOptions::default()
+            ..options()
         };
         let store = Store::open(tmp.path(), opts).unwrap();
         let done = store.prewarm(&|| false).unwrap();
@@ -600,16 +600,16 @@ mod tests {
         assert!(snap.cache.has_segment(snap.perm(Perm::Spo), 0, 0, 3));
     }
 
-    #[test]
-    fn a_prewarm_stops_at_a_full_block_cache() {
+    for_each_layout!(a_prewarm_stops_at_a_full_block_cache);
+    fn a_prewarm_stops_at_a_full_block_cache(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         lookup(&store);
         store.record_prewarm().unwrap().unwrap();
         drop(store);
         let opts = StoreOptions {
             cache_bytes: 8 << 10,
-            ..StoreOptions::default()
+            ..options()
         };
         let store = Store::open(tmp.path(), opts).unwrap();
         let done = store.prewarm(&|| false).unwrap();
@@ -617,10 +617,10 @@ mod tests {
         assert_eq!(done.skipped.as_deref(), Some("the block cache is full"));
     }
 
-    #[test]
-    fn a_stop_ends_the_prewarm() {
+    for_each_layout!(a_stop_ends_the_prewarm);
+    fn a_stop_ends_the_prewarm(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         lookup(&store);
         store.record_prewarm().unwrap().unwrap();
         let done = store.prewarm(&|| true).unwrap();
@@ -679,10 +679,10 @@ mod tests {
         assert!(calls > 2, "the window refills as the reads go");
     }
 
-    #[test]
-    fn record_prewarm_excludes_mutable_wal_and_delta_vocab() {
+    for_each_layout!(record_prewarm_excludes_mutable_wal_and_delta_vocab);
+    fn record_prewarm_excludes_mutable_wal_and_delta_vocab(options: fn() -> StoreOptions) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = store_with_data(tmp.path());
+        let store = store_with_data(tmp.path(), options());
         // Write uncompacted data so both wal.log and delta.vocab are populated.
         load(
             &store,

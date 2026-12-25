@@ -405,6 +405,8 @@
   wrote `flat` unless the caller asked for the conversion again.
 - Partial compaction of `partitioned` datasets now runs within a server's memory pool. It
   falls back to a full build when its working set exceeds the build-memory limit.
+- `serve --prewarm` records and restores the decoded blocks of `partitioned` datasets. Their
+  lists previously named only file pages.
 - Bulk loads into a populated `partitioned` dataset block other writers until they finish.
   [Storage guide](docs/storage/README.md#storage-and-indexes)
 
