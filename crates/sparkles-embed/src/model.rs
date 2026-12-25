@@ -1,11 +1,17 @@
 //! A loaded model: tokenizer, encoder weights and the settings that turn token states into
 //! vectors.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
 use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::{bert, xlm_roberta};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 
 use crate::nomic::{self, NomicEncoder};
@@ -49,6 +55,37 @@ fn cerr(e: candle_core::Error) -> Error {
     Error::Model(e.to_string())
 }
 
+/// The header of a safetensors file: a little-endian `u64` length, then this JSON object.
+#[derive(Deserialize)]
+struct Header {
+    /// free-form strings, kept apart from the tensors
+    #[serde(rename = "__metadata__")]
+    _metadata: Option<IgnoredAny>,
+    #[serde(flatten)]
+    tensors: HashMap<String, Stored>,
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    shape: Vec<u64>,
+}
+
+/// The number of elements in the tensors of the safetensors file `path`, read from its
+/// header. Candle has checked the header when it mapped the file.
+fn stored_elements(path: &Path) -> Result<u64> {
+    let bad = |e: &dyn std::fmt::Display| Error::Model(format!("{}: {e}", path.display()));
+    let mut file = BufReader::new(File::open(path).map_err(|e| bad(&e))?);
+    let mut len = [0; 8];
+    file.read_exact(&mut len).map_err(|e| bad(&e))?;
+    let header: Header =
+        serde_json::from_reader(file.take(u64::from_le_bytes(len))).map_err(|e| bad(&e))?;
+    Ok(header
+        .tensors
+        .values()
+        .map(|t| t.shape.iter().product::<u64>())
+        .sum())
+}
+
 impl Loaded {
     pub fn load(cfg: &SnapshotConfig, settings: Settings, dtype: Dtype) -> Result<Loaded> {
         let start = Instant::now();
@@ -78,20 +115,10 @@ impl Loaded {
         // them once without in-place mutation.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&cfg.weights, dtype, &device) }
             .map_err(cerr)?;
-        let weight_bytes = {
-            // SAFETY: read-only mapping of safetensors weight files; assumes the backing files
-            // remain unchanged and untruncated while mapped (including for caller-supplied
-            // `ModelSpec::dir` paths and any writer in this process or externally). Sparkles-managed
-            // snapshots satisfy its side by staging files once without in-place mutation.
-            let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&cfg.weights) }
-                .map_err(cerr)?;
-            st.tensors()
-                .iter()
-                .map(|(_, v)| {
-                    v.shape().iter().product::<usize>() as u64 * dtype.size_in_bytes() as u64
-                })
-                .sum()
-        };
+        let mut weight_bytes = 0;
+        for file in &cfg.weights {
+            weight_bytes += stored_elements(file)? * dtype.size_in_bytes() as u64;
+        }
         let parse = |what: &str, e: serde_json::Error| {
             Error::Snapshot(format!("config.json for {what}: {e}"))
         };
@@ -215,5 +242,28 @@ impl Loaded {
             truncate(v, s.dimension, s.normalize);
         }
         Ok(vs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_elements_come_from_the_header_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        // the metadata has a key named as a tensor's field, and `s` is a scalar
+        let header = br#"{"__metadata__":{"format":"pt","shape":"x"},
+            "a":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},
+            "e":{"dtype":"F32","shape":[0,7],"data_offsets":[24,24]},
+            "s":{"dtype":"F32","shape":[],"data_offsets":[24,28]}}   "#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header);
+        file.extend_from_slice(&[0xff; 28]);
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(stored_elements(&path).unwrap(), 7);
+        std::fs::write(&path, &file[..40]).unwrap();
+        assert!(matches!(stored_elements(&path), Err(Error::Model(_))));
     }
 }
