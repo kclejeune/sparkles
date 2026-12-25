@@ -466,11 +466,8 @@ const conformance = [
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Semantic web standards give teams and AI agents global identifiers,
-              machine-checkable logic, and provable answers across evolving sources. Sparkles
-              unifies a billion-triple RDF database, an OWL 2 reasoner, SHACL and ShEx
-              validators, hybrid search, versioned branches, and a browser workbench in one
-              Rust binary.
+              Sparkles is a Rust RDF database, OWL 2 reasoner, and ontology workbench in one
+              binary, pairing W3C semantic web standards with versioned graph storage.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
@@ -558,12 +555,18 @@ const conformance = [
       <section aria-labelledby="scenario-heading" class="border-b border-border">
         <div class="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:grid-cols-[0.95fr_1.15fr] lg:items-center">
           <div>
-            <h2 id="scenario-heading" class="sp-h2">Software operations and agent memory</h2>
+            <h2 id="scenario-heading" class="sp-h2">Provable reasoning over versioned graphs</h2>
             <p class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              An operations assistant checks whether <code>refund-worker</code> is safe to
-              auto-deploy. One catalog lists service dependencies, a telemetry feed maps{" "}
-              <code>payments-gateway</code> to <code>billing-api</code>, and OWL policy rules
-              mark every transitive dependent of a PII database as requiring human approval.
+              A knowledge graph links facts across sources with shared global identifiers.
+              Deterministic OWL reasoning derives implied facts with inspectable proofs and
+              catches contradictions, while versioned branches isolate changes and preserve
+              the commit history behind every answer.
+            </p>
+            <p class="mt-3 text-[0.875rem] leading-relaxed text-muted-foreground">
+              In this software operations and agent-memory example, an assistant checks
+              whether <code>refund-worker</code> is safe to auto-deploy across a service
+              catalog, a live telemetry alias mapping <code>payments-gateway</code> to{" "}
+              <code>billing-api</code>, and OWL policy rules for PII databases.
             </p>
             <ol class="mt-6 grid gap-4">
               {flagshipSteps.map((step, idx) => (
