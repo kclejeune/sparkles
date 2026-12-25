@@ -21,9 +21,9 @@
 //! The canonicalizer was written from the recommendations, and no canonicalization
 //! library source was read or copied.
 
+use crate::entities::Entities;
 use oxiri::Iri;
 use quick_xml::NsReader;
-use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::BytesStart;
 use quick_xml::name::{QName, ResolveResult};
 use std::collections::HashMap;
@@ -117,7 +117,7 @@ impl CanonicalLiteral {
         &mut self,
         reader: &NsReader<R>,
         event: &BytesStart<'_>,
-        entities: &HashMap<String, String>,
+        entities: &Entities,
         cap: usize,
     ) -> Result<(), Failed> {
         let decoder = reader.decoder();
@@ -247,7 +247,7 @@ impl CanonicalLiteral {
         reader: &NsReader<R>,
         raw: &[u8],
         cdata: bool,
-        entities: &HashMap<String, String>,
+        entities: &Entities,
         cap: usize,
     ) -> Result<(), Failed> {
         let raw = reader.decoder().decode(raw).map_err(|_| Failed)?;
@@ -320,7 +320,7 @@ impl CanonicalLiteral {
 fn namespace<R>(
     reader: &NsReader<R>,
     resolved: ResolveResult<'_>,
-    entities: &HashMap<String, String>,
+    entities: &Entities,
 ) -> Result<String, Failed> {
     match resolved {
         ResolveResult::Bound(ns) => {
@@ -339,10 +339,7 @@ enum Reference<'a> {
 
 /// The body of a reference `&…;`: a character reference, a predefined entity or one
 /// the document type declares.
-fn reference<'a>(
-    body: &'a str,
-    entities: &'a HashMap<String, String>,
-) -> Result<Reference<'a>, Failed> {
+fn reference<'a>(body: &'a str, entities: &'a Entities) -> Result<Reference<'a>, Failed> {
     let code = if let Some(h) = body.strip_prefix("#x") {
         if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Failed);
@@ -362,10 +359,7 @@ fn reference<'a>(
             .map(Reference::Char)
             .ok_or(Failed);
     }
-    resolve_xml_entity(body)
-        .or_else(|| entities.get(body).map(String::as_str))
-        .map(Reference::Text)
-        .ok_or(Failed)
+    entities.resolve(body).map(Reference::Text).ok_or(Failed)
 }
 
 fn is_xml_char(c: char) -> bool {
@@ -375,7 +369,7 @@ fn is_xml_char(c: char) -> bool {
 /// An attribute value after XML 1.0 line-end and attribute-value normalization: each
 /// literal whitespace character becomes a space, and a character reference keeps the
 /// character it names.
-fn attribute_value(raw: &str, entities: &HashMap<String, String>) -> Result<String, Failed> {
+fn attribute_value(raw: &str, entities: &Entities) -> Result<String, Failed> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {

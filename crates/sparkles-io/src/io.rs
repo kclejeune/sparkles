@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+mod rdfxml_entity_tests;
 mod rdfxml_split;
 
 /// Minimum bytes per chunk before splitting a document for parallel parsing.

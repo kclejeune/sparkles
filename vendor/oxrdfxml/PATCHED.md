@@ -8,7 +8,7 @@ the Python, JVM and Node bindings, so every RDF/XML reader in Sparkles, includin
 that `oxrdfio` builds, is this copy.
 
 The changes are Sparkles patches in `src/parser.rs`, marked `Sparkles patch`, and the new
-module `src/canonical.rs`.
+modules `src/canonical.rs` and `src/entities.rs`.
 
 - **Exclusive canonical `rdf:parseType="Literal"` content.** RDF/XML Syntax 2004 §7.2.17
   makes the literal of `parseTypeLiteralPropertyElt` the exclusive canonicalization,
@@ -40,10 +40,20 @@ module `src/canonical.rs`.
   itself, which it had already copied from its attributes, so `<p:a xmlns:p="urn:p"/>`
   carried `xmlns:p` twice. The prefixes the element declares are written once.
 
+- **A budget for entity expansion.** 0.2.5 expands the entities that a document type
+  declares without a limit, so a document of a few hundred bytes could ask for gigabytes.
+  A document may now declare 1,024 entities, each of which expands to at most 16 KiB and
+  refers to others at most 8 levels deep. The declared values and the expansions in the
+  document take at most 1 MiB together, where the expansion of an attribute value, a text
+  or a name counts only past 256 bytes and four times its written length. Entities that
+  stand for namespaces are therefore not limited in how often they are used. Each
+  expansion is measured before it is made (`entities.rs`), and a document past a limit is
+  a syntax error. The limits are public constants of the crate.
+
 An `rdf:datatype` literal keeps the lexical form of its text, as §7.2.16 says, whatever
 its datatype, so `rdf:datatype="&rdf;XMLLiteral"` content is the same term as the same
 spelling in Turtle or N-Triples.
 
 Like the published crate, the copy has no `LICENSE` files. The license is the
 `Cargo.toml` field. The copy will be dropped once an oxrdfxml release canonicalizes
-`rdf:parseType="Literal"` content.
+`rdf:parseType="Literal"` content and bounds entity expansion.

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import sparkles
-from sparkles import Dataset, RdfFormat
+from sparkles import Dataset, RdfFormat, RdfSyntaxError
 
 TRIG = b"""
 @prefix ex: <http://example.org/> .
@@ -119,6 +119,31 @@ def test_compression_is_sniffed_from_the_stream(fmt, allowance) -> None:
     # an explicit codec is checked against the data
     with pytest.raises(sparkles.InvalidInputError):
         Dataset().load(Pieces(data), fmt, compression="zstd")
+
+
+def test_rdf_xml_entities_expand_within_a_budget() -> None:
+    """A small document whose entities stand for a very large one is refused, and
+    namespace entities are not limited."""
+
+    def document(entities: str, value: str) -> bytes:
+        return f"""<!DOCTYPE rdf:RDF [<!ENTITY ex "http://example.org/">{entities}]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="&ex;">
+<rdf:Description rdf:about="&ex;a"><ex:p>{value}</ex:p></rdf:Description>
+</rdf:RDF>""".encode()
+
+    good = document("", "v")
+    laughs = "".join(
+        f'<!ENTITY l{i} "{"lol" if i == 0 else f"&l{i - 1};" * 10}">' for i in range(10)
+    )
+    bad = document(laughs, "&l9;")
+    ds = Dataset()
+    ds.load(io.BytesIO(good), "rdfxml")
+    assert [str(q.subject) for q in sparkles.parse(good, "rdfxml")] == ["<http://example.org/a>"]
+    with pytest.raises(RdfSyntaxError, match="expand"):
+        ds.load(io.BytesIO(bad), "rdfxml")
+    with pytest.raises(RdfSyntaxError, match="expand"):
+        list(sparkles.parse(bad, "rdfxml"))
+    assert len(ds) == 1
 
 
 def test_a_large_line_based_stream_is_parsed_in_parallel_blocks() -> None:

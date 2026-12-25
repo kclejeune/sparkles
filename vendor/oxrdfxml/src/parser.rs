@@ -1,4 +1,5 @@
 use crate::canonical::CanonicalLiteral;
+use crate::entities::Entities;
 use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
 use crate::utils::*;
 use oxilangtag::LanguageTag;
@@ -7,15 +8,16 @@ use oxiri::{Iri, IriParseError};
 use oxrdf::BaseDirection;
 use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use quick_xml::escape::{resolve_xml_entity, unescape_with};
+use quick_xml::escape::unescape_with;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::*;
 use quick_xml::name::{LocalName, Namespace, PrefixDeclaration, PrefixIter, ResolveResult};
 use quick_xml::{Decoder, Error, NsReader, Writer};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufReader, Read};
 use std::str;
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, BufReader as AsyncBufReader};
 
@@ -214,7 +216,8 @@ impl RdfXmlParser {
             state: vec![RdfXmlState::Doc {
                 base_iri: self.base.clone(),
             }],
-            custom_entities: HashMap::new(),
+            entities: Entities::default(),
+            expanded: AtomicUsize::new(0),
             in_literal_depth: 0,
             known_rdf_id: HashSet::default(),
             is_end: false,
@@ -819,7 +822,9 @@ enum RdfXmlState {
 struct InternalRdfXmlParser<R> {
     reader: NsReader<R>,
     state: Vec<RdfXmlState>,
-    custom_entities: HashMap<String, String>,
+    entities: Entities,
+    /// Sparkles patch: the bytes counted against the entity expansion budget
+    expanded: AtomicUsize,
     in_literal_depth: usize,
     known_rdf_id: HashSet<String>,
     is_end: bool,
@@ -840,6 +845,7 @@ impl<R> InternalRdfXmlParser<R> {
             )
             .into()),
             Event::Text(event) => {
+                self.charge_expansion(&event)?;
                 self.canonical_event(&Event::Text(event.borrow()));
                 self.parse_text_event(&event)
             }
@@ -898,11 +904,9 @@ impl<R> InternalRdfXmlParser<R> {
                     RdfXmlSyntaxError::msg("<!ENTITY declarations values should end with >")
                 })?;
 
-                // Resolves custom entities within the current entity definition.
-                let entity_value =
-                    unescape_with(entity_value, |e| self.resolve_entity(e)).map_err(Error::from)?;
-                self.custom_entities
-                    .insert(entity_name.to_owned(), entity_value.to_string());
+                // Sparkles patch: resolves custom entities within the current entity
+                // definition, within the limits of the expansion.
+                self.entities.declare(entity_name, entity_value)?;
             }
         }
         Ok(())
@@ -929,6 +933,14 @@ impl<R> InternalRdfXmlParser<R> {
             Rdf,
             NodeElt,
             PropertyElt { subject: NamedOrBlankNode },
+        }
+
+        // Sparkles patch: the canonical form expands the attributes and namespaces
+        if let Some(RdfXmlState::ParseTypeLiteralPropertyElt {
+            canonical: Some(_), ..
+        }) = self.state.last()
+        {
+            self.charge_literal_start(event)?;
         }
 
         // Literal case
@@ -973,9 +985,7 @@ impl<R> InternalRdfXmlParser<R> {
             writer.write_event(Event::Start(clean_event))?;
             if let Some(c) = canonical {
                 let cap = c.cap(self.reader.buffer_position(), writer.get_ref().len());
-                if c.start(&self.reader, event, &self.custom_entities, cap)
-                    .is_err()
-                {
+                if c.start(&self.reader, event, &self.entities, cap).is_err() {
                     *canonical = None;
                 }
             }
@@ -1516,7 +1526,7 @@ impl<R> InternalRdfXmlParser<R> {
             return;
         };
         let cap = c.cap(self.reader.buffer_position(), writer.get_ref().len());
-        let entities = &self.custom_entities;
+        let entities = &self.entities;
         let done = match event {
             Event::Text(e) => c.text(&self.reader, e, false, entities, cap),
             Event::CData(e) => c.text(&self.reader, e, true, entities, cap),
@@ -1571,6 +1581,7 @@ impl<R> InternalRdfXmlParser<R> {
                 let mut value = Vec::with_capacity(ns.as_ref().len() + local_name.as_ref().len());
                 value.extend_from_slice(ns.as_ref());
                 value.extend_from_slice(local_name.as_ref());
+                self.charge_expansion(&value)?;
                 Ok(unescape_with(&self.reader.decoder().decode(&value)?, |e| {
                     self.resolve_entity(e)
                 })
@@ -2004,6 +2015,7 @@ impl<R> InternalRdfXmlParser<R> {
         &self,
         attribute: &Attribute<'a>,
     ) -> Result<Cow<'a, str>, RdfXmlParseError> {
+        self.charge_expansion(&attribute.value)?;
         Ok(attribute
             .decode_and_unescape_value_with(self.reader.decoder(), |e| self.resolve_entity(e))?)
     }
@@ -2146,7 +2158,33 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     fn resolve_entity(&self, e: &str) -> Option<&str> {
-        resolve_xml_entity(e).or_else(|| self.custom_entities.get(e).map(String::as_str))
+        self.entities.resolve(e)
+    }
+
+    /// Sparkles patch: counts the entity references of `raw`, which is about to be
+    /// expanded, against the budget of the document.
+    fn charge_expansion(&self, raw: &[u8]) -> Result<(), RdfXmlSyntaxError> {
+        self.entities.charge(raw, &self.expanded)
+    }
+
+    /// Sparkles patch: counts what the canonical form of a start tag expands, which is
+    /// the namespaces of its names and the values of its attributes.
+    fn charge_literal_start(&self, event: &BytesStart<'_>) -> Result<(), RdfXmlSyntaxError> {
+        if let (ResolveResult::Bound(namespace), _) = self.reader.resolve_element(event.name()) {
+            self.charge_expansion(namespace.as_ref())?;
+        }
+        for attribute in event.attributes().with_checks(false) {
+            let Ok(attribute) = attribute else {
+                return Ok(()); // the parser reports it
+            };
+            self.charge_expansion(&attribute.value)?;
+            if let (ResolveResult::Bound(namespace), _) =
+                self.reader.resolve_attribute(attribute.key)
+            {
+                self.charge_expansion(namespace.as_ref())?;
+            }
+        }
+        Ok(())
     }
 }
 

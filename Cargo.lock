@@ -6170,6 +6170,7 @@ dependencies = [
  "oxiri",
  "oxrdf",
  "oxrdfio",
+ "oxrdfxml",
  "parking_lot",
  "proptest",
  "quick-xml 0.37.5",

@@ -13170,6 +13170,14 @@ planner builds. The limits are fixed:
   and N3. A JSON-LD document nests at most 256 arrays and objects, and an RDF/XML
   document at most 1024 elements. Blank nodes (`[ … ]`) and collections (`( … )`) have no
   limit. The error names the limit that was passed.
+* The entities that the document type of an RDF/XML document declares expand within a
+  budget, wherever the document is read. A document declares at most 1024 entities, each
+  of which expands to at most 16 KiB and refers to others at most 8 levels deep. The
+  declared values and the expansions in the document take at most 1 MiB together. The
+  expansion of an attribute value, a text or a name counts only past 256 bytes and four
+  times its written length, so an entity that stands for a namespace can be used any
+  number of times. A document past a limit is refused as a syntax error before the
+  expansion is made. External entities are never fetched.
 * A ShExC schema nests at most 128 levels, where each shape expression and each
   parenthesized triple expression is a level. The error reads `schema expressions nested
   deeper than 128 levels`, with the line and column.

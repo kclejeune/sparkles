@@ -162,6 +162,42 @@ async fn nested_uploads_get_a_400() {
     }
 }
 
+/// The entities of an RDF/XML document expand within a budget, on every path that takes
+/// RDF from a request.
+#[tokio::test(flavor = "multi_thread")]
+async fn expanding_rdf_xml_uploads_get_a_400() {
+    let (_dir, app) = server();
+    let document = |declarations: &str, value: &str| {
+        format!(
+            "<!DOCTYPE rdf:RDF [<!ENTITY ex \"http://ex.org/\">{declarations}]>\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"&ex;\">\
+             <rdf:Description rdf:about=\"&ex;a\"><ex:p>{value}</ex:p></rdf:Description></rdf:RDF>"
+        )
+    };
+    let mut laughs = String::from("<!ENTITY l0 \"lol\">");
+    for i in 1..10 {
+        let value = format!("&l{};", i - 1).repeat(10);
+        laughs.push_str(&format!("<!ENTITY l{i} \"{value}\">"));
+    }
+    let long = format!("<!ENTITY long \"{}\">", "x".repeat(10_000));
+    let ct = "application/rdf+xml";
+    for method in ["POST", "PUT"] {
+        for uri in ["/c/data?default", "/c/data?graph=http://ex.org/g"] {
+            let send_doc = |body: String| send(&app, req(method, uri, Some(ct), body));
+            let r = send_doc(document("", "v")).await;
+            assert!(r.status.is_success(), "{method} {uri}: {}", r.text());
+            for doc in [
+                document(&laughs, "&l9;"),
+                document(&long, &"&long;".repeat(100_000)),
+            ] {
+                let r = send_doc(doc).await;
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+                assert!(r.text().contains("expand"), "{}", r.text());
+            }
+        }
+    }
+}
+
 #[cfg(feature = "shacl")]
 #[tokio::test(flavor = "multi_thread")]
 async fn nested_shacl_sparql_constraints_get_a_400() {

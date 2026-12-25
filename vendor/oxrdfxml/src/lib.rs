@@ -5,11 +5,13 @@
 #![doc(html_logo_url = "https://raw.githubusercontent.com/oxigraph/oxigraph/main/logo.svg")]
 
 mod canonical;
+mod entities;
 mod error;
 mod parser;
 mod serializer;
 mod utils;
 
+pub use entities::{MAX_ENTITIES, MAX_ENTITY_BYTES, MAX_ENTITY_DEPTH, MAX_ENTITY_EXPANSION};
 pub use error::{RdfXmlParseError, RdfXmlSyntaxError};
 #[cfg(feature = "async-tokio")]
 pub use parser::TokioAsyncReaderRdfXmlParser;

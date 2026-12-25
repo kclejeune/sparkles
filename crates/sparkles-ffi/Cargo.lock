@@ -3481,6 +3481,7 @@ dependencies = [
  "oxiri",
  "oxrdf",
  "oxrdfio",
+ "oxrdfxml",
  "parking_lot",
  "quick-xml 0.37.5",
  "rayon",

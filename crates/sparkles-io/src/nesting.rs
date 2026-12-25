@@ -15,9 +15,17 @@
 //!   objects (a triple term takes two).
 //!
 //! The scanners skip strings, IRIs and comments, as the parsers would.
+//!
+//! The entities that the document type of an RDF/XML document declares do not nest
+//! elements, but they can describe far more text than the document holds. The RDF/XML
+//! parser measures each expansion before it makes it and refuses a document past
+//! [`MAX_ENTITIES`], [`MAX_ENTITY_BYTES`], [`MAX_ENTITY_DEPTH`] or
+//! [`MAX_ENTITY_EXPANSION`]. The limits hold in every reader of RDF/XML, since all of them
+//! use the parser in `vendor/oxrdfxml`.
 
 use crate::Error;
 use oxrdfio::RdfFormat;
+pub use oxrdfxml::{MAX_ENTITIES, MAX_ENTITY_BYTES, MAX_ENTITY_DEPTH, MAX_ENTITY_EXPANSION};
 use std::io::{self, Read};
 
 /// The deepest triple terms an RDF document may nest, as many as a SPARQL query may.

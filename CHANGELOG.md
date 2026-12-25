@@ -370,6 +370,11 @@
   `useServerModel: true` of the MCP tool `explain_query`.
 - **Input limits.** JSONPath filters in mappings nest at most 64 levels, and long `||` and
   `&&` chains no longer use stack in proportion to their length.
+- **RDF/XML entities.** The entities that an RDF/XML document declares expand within a
+  budget in the server, the CLI and every binding. A document may declare 1,024 entities
+  of at most 16 KiB each, nested at most 8 levels, and expansions beyond short values may
+  add at most 1 MiB. A small document could ask for gigabytes of memory before. Entities
+  that stand for namespaces can be used any number of times.
 - **Stored data.** Retention deletes a session graph only while it is as it was judged,
   on `main` or on the review branch that holds the caller's updates,
   `GraphView::clear` refuses the union graph, and turning RDFS on read off flushes the
