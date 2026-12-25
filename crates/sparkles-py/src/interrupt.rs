@@ -226,8 +226,46 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Whether this is Python's main thread, the only one that runs signal handlers.
+/// Keep the `KeyboardInterrupt` of Ctrl-C that a query's callback raised. The engine ends
+/// the query with an error of its own, so the interrupt is made pending again, and the
+/// request raises it from its next signal check.
+pub fn keep_interrupt(py: Python<'_>, e: &PyErr) {
+    if e.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
+        && ON_MAIN.get() == Some(true)
+        && let Ok(thread) = py.import("_thread")
+    {
+        let _ = thread.call_method0("interrupt_main");
+    }
+}
+
+/// Run `f` in place without the GIL. In a callback of a query, a request on the dataset
+/// that the query reads may only be able to unwind, which becomes an error here.
+fn run_here<T: Send>(
+    py: Python<'_>,
+    f: impl FnOnce() -> sparkles::Result<T> + Send,
+) -> PyResult<T> {
+    if !crate::describe::in_callback() {
+        return py.detach(f).py(py);
+    }
+    match std::panic::catch_unwind(AssertUnwindSafe(|| py.detach(f))) {
+        Ok(r) => r.py(py),
+        Err(payload) => {
+            std::mem::forget(payload);
+            Err(crate::errors::invalid(
+                py,
+                "a DESCRIBE callback cannot use the dataset its query reads",
+            ))
+        }
+    }
+}
+
+/// Whether this is Python's main thread, the only one that runs signal handlers. A
+/// callback of a query counts as another thread, so that the requests it makes run in
+/// place and the engine sees that they come from inside a query.
 fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
+    if crate::describe::in_callback() {
+        return Ok(false);
+    }
     if let Some(main) = ON_MAIN.get() {
         return Ok(main);
     }
@@ -276,7 +314,7 @@ pub fn run<T: Send + 'static>(
     f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
 ) -> PyResult<T> {
     if !on_main_thread(py)? {
-        return py.detach(f).py(py);
+        return run_here(py, f);
     }
     let (tx, rx) = REPLIES
         .with_borrow_mut(Option::take)
@@ -531,7 +569,7 @@ pub fn run_again<T: Send + 'static>(
         return run(py, &cancel, move || f(flag));
     }
     if !on_main_thread(py)? {
-        return py.detach(|| f(Arc::new(AtomicBool::new(false)))).py(py);
+        return run_here(py, || f(Arc::new(AtomicBool::new(false))));
     }
     #[cfg(unix)]
     if let Some(r) = wakeup::run_in_place(py, &f) {

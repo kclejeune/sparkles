@@ -16,9 +16,17 @@ INFERRED_GRAPH: Final[str]
 
 _Path = Union[str, os.PathLike[str]]
 _Format = Union[RdfFormat, str]
-# a DESCRIBE mode ("cbd", "scbd", "outgoing"), or options: mode, labels, reifiers,
-# max_triples and max_depth (None or 0: no limit)
-_Describe = Union[str, Mapping[str, Union[str, bool, int, None]]]
+# the persistent setting: a DESCRIBE mode ("cbd", "scbd", "outgoing" or "query:NAME" for a
+# stored handler), or options: mode, labels, reifiers, max_triples and max_depth (None or
+# 0: no limit)
+_DescribeConfig = Union[str, Mapping[str, Union[str, bool, int, None]]]
+# takes a described resource and returns the text of a CONSTRUCT over ?resource
+_DescribeHandler = Callable[[Union[NamedNode, BlankNode]], str]
+# one query's DESCRIBE: the setting's forms, a handler, or options with a "handler" in the
+# place of a mode
+_Describe = Union[
+    str, _DescribeHandler, Mapping[str, Union[str, bool, int, None, _DescribeHandler]]
+]
 # how aggregates treat errors: "jena" (the default), "sparkles" or "spec"
 _AggregateErrors = str
 _Subject = Union[NamedNode, BlankNode]
@@ -1391,7 +1399,7 @@ class CompactionSetting:
 class DescribeSetting:
     def get(self, /) -> _admin.DescribeStatus: ...
     def reset(self, /) -> None: ...
-    def set(self, /, config: _Describe) -> None: ...
+    def set(self, /, config: _DescribeConfig) -> None: ...
 
 @final
 class AggregateErrorsSetting:

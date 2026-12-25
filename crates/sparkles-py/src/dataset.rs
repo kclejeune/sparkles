@@ -69,7 +69,7 @@ pub struct QueryArgs<'py> {
 }
 
 /// The DESCRIBE options of a query: `base` (the dataset's setting) with the `describe`
-/// argument over it, which is a mode (`"cbd"`, `"scbd"` or `"outgoing"`) or a dict of
+/// argument over it, which is a mode (`"cbd"`, `"scbd"`, `"outgoing"` or `"query:NAME"`) or a dict of
 /// `mode`, `labels`, `reifiers`, `max_triples` and `max_depth` (`None` or `0`: no limit).
 pub fn describe_options(
     base: DescribeOptions,
@@ -225,10 +225,49 @@ pub fn apply_defaults(
 ) -> PyResult<crate::inference::Effective> {
     let defaults = ds.query_options();
     apply_base(opts, &defaults, args)?;
+    ds.select_describe_handler(opts);
     opts.views = defaults.views;
     args.overrides()?
         .apply(ds, args.include_inferred, opts)
         .py(py)
+}
+
+/// The options of the `describe` argument of one query, and its callable when it has one:
+/// a callable alone, or the `handler` of a dict of options. A handler takes the place of
+/// a mode, so a dict may not name both.
+fn describe_request<'py>(
+    base: DescribeOptions,
+    ob: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(DescribeOptions, Option<Bound<'py, PyAny>>)> {
+    let Some(ob) = ob.filter(|o| !o.is_none()) else {
+        return Ok((base, None));
+    };
+    if let Ok(d) = ob.cast::<PyDict>() {
+        let Some(handler) = d.get_item("handler")? else {
+            return Ok((describe_options(base, Some(ob))?, None));
+        };
+        if !handler.is_callable() {
+            return Err(PyTypeError::new_err(
+                "DESCRIBE option handler: expected a callable",
+            ));
+        }
+        if d.contains("mode")? {
+            return Err(invalid(
+                ob.py(),
+                "DESCRIBE options take a mode or a handler, not both",
+            ));
+        }
+        let rest = d.copy()?;
+        rest.del_item("handler")?;
+        return Ok((
+            describe_options(base, Some(rest.as_any()))?,
+            Some(handler),
+        ));
+    }
+    if ob.is_callable() {
+        return Ok((base, Some(ob.clone())));
+    }
+    Ok((describe_options(base, Some(ob))?, None))
 }
 
 /// A transaction inherits the sampled defaults but has no committed view source.
@@ -244,7 +283,16 @@ pub fn apply_base(
         opts.pool = defaults.pool.clone();
     }
     opts.algo_projections = defaults.algo_projections.clone();
-    opts.describe = describe_options(defaults.describe.clone(), args.describe.as_ref())?;
+    let (describe, callable) =
+        describe_request(defaults.describe.clone(), args.describe.as_ref())?;
+    opts.describe = describe;
+    opts.describe_handler = None;
+    if let Some(callable) = callable {
+        let handler = crate::describe::handler(&callable, opts.prefixes.clone())
+            .py(callable.py())?;
+        opts.describe.mode = handler.mode();
+        opts.describe_handler = Some(Arc::new(handler));
+    }
     if opts.aggregate_errors.is_none() {
         opts.aggregate_errors = defaults.aggregate_errors;
     }

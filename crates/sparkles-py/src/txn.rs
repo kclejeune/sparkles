@@ -49,6 +49,18 @@ pub struct PyTransaction {
     defaults: sparkles::sparql::QueryOptions,
 }
 
+/// Refuse a transaction inside a callback of a query. The callback's own transaction
+/// waits for the callback, so a request on it would never be answered.
+fn refuse_in_callback(py: Python<'_>) -> PyResult<()> {
+    if crate::describe::in_callback() {
+        return Err(crate::errors::invalid(
+            py,
+            "a DESCRIBE callback cannot use a transaction",
+        ));
+    }
+    Ok(())
+}
+
 impl PyTransaction {
     /// Begin a transaction on `ds`: waits for the writer lock without the GIL.
     pub fn begin(py: Python<'_>, ds: sparkles::Dataset, writer: WriterSlot) -> PyResult<Self> {
@@ -62,6 +74,7 @@ impl PyTransaction {
         writer: WriterSlot,
         options: sparkles::guard::WriteOptions,
     ) -> PyResult<Self> {
+        refuse_in_callback(py)?;
         let defaults = ds.query_options();
         let owner = std::thread::current().id();
         let worker = py
@@ -81,6 +94,7 @@ impl PyTransaction {
     /// Take the worker for one request, waiting without the GIL while another thread
     /// uses it.
     fn take(&self, py: Python<'_>) -> PyResult<(TxnWorker, sparkles::Dataset)> {
+        refuse_in_callback(py)?;
         // the usual case: the worker is free, so there is nothing to wait for
         {
             let mut slot = self.slot.lock().unwrap();
@@ -273,6 +287,7 @@ impl PyTransaction {
         let result = self.call_interruptible(py, &flag, move |ds| {
             Box::new(move |tx| {
                 inference.apply_write(&ds, include, &mut opts)?;
+                ds.select_describe_handler(&mut opts);
                 tx.query_with(&q, &opts)
             })
         })?;

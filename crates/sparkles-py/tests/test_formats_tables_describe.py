@@ -3,13 +3,18 @@ the DESCRIBE options of queries and transactions."""
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -246,6 +251,135 @@ def test_describe_options_on_queries() -> None:
         ds.construct(Q, describe={"colour": "blue"})
     with pytest.raises(TypeError):
         ds.construct(Q, describe=3)  # type: ignore[arg-type]
+
+
+COPY = "CONSTRUCT { ?resource <urn:copy> ?o } WHERE { ?resource <http://example.org/knows> ?o }"
+
+
+def test_a_callable_describes_each_resource() -> None:
+    ds = describe_data()
+    seen: list[object] = []
+
+    def handler(resource: object) -> str:
+        seen.append(resource)
+        return COPY
+
+    both = "DESCRIBE <http://example.org/a> <http://example.org/z>"
+    assert count(ds.construct(both, describe=handler)) == 2
+    assert sorted(str(r) for r in seen) == sorted(
+        str(sparkles.NamedNode(f"http://example.org/{n}")) for n in "az"
+    )
+    assert count(ds.query(both, describe={"handler": handler, "max_triples": 1})) == 1
+    # the text uses the query's own prefixes
+    short = "CONSTRUCT { ?resource ex:copy ?o } WHERE { ?resource ex:knows ?o }"
+    prefixes = {"ex": "http://example.org/"}
+    assert count(ds.construct(both, prefixes=prefixes, describe=lambda _: short)) == 2
+    assert count(ds.graph_cursor(both, describe=handler)) == 2
+    with ds.transaction() as tx:
+        assert count(tx.query(both, describe=handler)) == 2
+    # a thread other than the main one
+    with ThreadPoolExecutor(1) as pool:
+        assert count(pool.submit(ds.construct, both, describe=handler).result()) == 2
+
+
+def test_a_describe_callable_that_fails_fails_the_query() -> None:
+    ds = describe_data()
+
+    def secret(_: object) -> str:
+        raise ValueError("a secret")
+
+    with pytest.raises(sparkles.SparklesError, match="raised ValueError") as raised:
+        ds.construct(Q, describe=secret)
+    assert "a secret" not in str(raised.value)
+
+    def number(_: object) -> Any:
+        return 1
+
+    with pytest.raises(sparkles.SparklesError, match="must return the text"):
+        ds.construct(Q, describe=number)
+    with pytest.raises(sparkles.SparklesError, match="deterministic CONSTRUCT"):
+        ds.construct(Q, describe=lambda _: "SELECT * { ?s ?p ?o }")
+    with pytest.raises(sparkles.SparklesError):
+        ds.construct(Q, describe={"handler": lambda _: COPY, "mode": "cbd"})
+    with pytest.raises(TypeError):
+        ds.construct(Q, describe={"handler": 3})
+    # a setting is stored with the dataset, which a callable cannot be
+    with pytest.raises(TypeError):
+        ds.settings.describe.set(lambda _: COPY)  # type: ignore[arg-type]
+    # the dataset still answers
+    assert count(ds.construct(Q)) == 3
+
+
+def test_a_describe_callable_cannot_use_its_own_dataset() -> None:
+    ds = describe_data()
+    other = describe_data()
+
+    def nested(_: object) -> str:
+        # the refusal is final although the callable ignores it
+        with contextlib.suppress(BaseException):
+            ds.query("ASK {}")
+        return COPY
+
+    with pytest.raises(sparkles.SparklesError, match="nested operation"):
+        ds.construct(Q, describe=nested)
+    refused = pytest.raises(sparkles.SparklesError, match="nested operation")
+    with ThreadPoolExecutor(1) as pool, refused:
+        pool.submit(ds.construct, Q, describe=nested).result()
+
+    def elsewhere(_: object) -> str:
+        return COPY if other.query("ASK { ?s ?p ?o }") else "ASK {}"
+
+    assert count(ds.construct(Q, describe=elsewhere)) == 1
+    # refused at once, where waiting for the transaction would never end
+    refused = pytest.raises(sparkles.SparklesError, match="raised InvalidInputError")
+    with refused, ds.transaction() as tx:
+
+        def own(_: object) -> str:
+            tx.query("ASK {}")
+            return COPY
+
+        tx.query(Q, describe=own)
+    assert count(ds.construct(Q)) == 3
+
+
+def test_cancellation_and_ctrl_c_reach_a_describe_callable() -> None:
+    ds = describe_data()
+    token = sparkles.CancelToken()
+
+    def cancels(_: object) -> str:
+        token.cancel()
+        return COPY
+
+    with pytest.raises(sparkles.CancelledError):
+        ds.construct(Q, describe=cancels, cancel=token)
+
+    def slow(_: object) -> str:
+        time.sleep(0.3)
+        return COPY
+
+    with pytest.raises(sparkles.QueryTimeoutError):
+        ds.construct(Q, describe=slow, timeout=0.1)
+
+    def interrupts(_: object) -> str:
+        signal.raise_signal(signal.SIGINT)
+        return COPY
+
+    with pytest.raises(KeyboardInterrupt):
+        ds.construct(Q, describe=interrupts)
+    assert count(ds.construct(Q)) == 3
+
+
+def test_stored_describe_handlers(tmp_path: Path) -> None:
+    ds = Dataset(tmp_path / "db")
+    ds.load("<http://example.org/a> <http://example.org/knows> 1 .", "ttl")
+    ds.queries.put("copy", COPY, parameters={"resource": {"type": "term"}})
+    # one query asks for the handler, and then the dataset does
+    asked: list[dict[str, Any]] = [{"describe": "query:copy"}, {}]
+    for options in asked:
+        assert "urn:copy" in str(list(ds.construct(Q, **options)))
+        with ds.transaction() as tx:
+            assert "urn:copy" in str(list(tx.query(Q, **options)))
+        ds.settings.describe.set("query:copy")
 
 
 def test_describe_options_in_transactions(tmp_path: Path) -> None:

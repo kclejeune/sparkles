@@ -32,6 +32,7 @@ from ._sparkles import (
     Variable,
     _AggregateErrors,
     _Describe,
+    _DescribeConfig,
     _Format,
     _GraphName,
     _Input,
@@ -79,7 +80,7 @@ __all__ = [
 
 class _DescribeSetting(Protocol):
     async def get(self, *, cancel: CancelToken | None = None, timeout: float | None = None) -> _admin.DescribeStatus: ...
-    async def set(self, config: _Describe, *, cancel: CancelToken | None = None, timeout: float | None = None) -> None: ...
+    async def set(self, config: _DescribeConfig, *, cancel: CancelToken | None = None, timeout: float | None = None) -> None: ...
     async def reset(self, *, cancel: CancelToken | None = None, timeout: float | None = None) -> None: ...
 
 class _CompactionSetting(Protocol):

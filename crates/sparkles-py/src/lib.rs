@@ -15,6 +15,7 @@ mod batches;
 mod branches;
 mod catalog;
 mod dataset;
+mod describe;
 mod errors;
 mod evidence;
 mod forms;
