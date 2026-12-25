@@ -189,37 +189,23 @@ fn add_assign_f32_scalar(dst: &mut [f32], src: &[f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use bytemuck::must_cast;
     use std::arch::x86_64::*;
     let len = a.len().min(b.len());
-    let pa = a.as_ptr();
-    let pb = b.as_ptr();
+    let (ca, ra) = a[..len].as_chunks::<8>();
+    let (cb, rb) = b[..len].as_chunks::<8>();
+    let (pa, ca) = ca.as_chunks::<2>();
+    let (pb, cb) = cb.as_chunks::<2>();
     let mut acc0 = _mm256_setzero_ps();
     let mut acc1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len <= a.len().min(b.len())`, so both 8-float unaligned loads
-        // at offsets `i` and `i + 8` stay within `a` and `b`.
-        unsafe {
-            let va0 = _mm256_loadu_ps(pa.add(i));
-            let vb0 = _mm256_loadu_ps(pb.add(i));
-            let va1 = _mm256_loadu_ps(pa.add(i + 8));
-            let vb1 = _mm256_loadu_ps(pb.add(i + 8));
-            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
-            acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
-        }
-        i += 16;
+    for (x, y) in pa.iter().zip(pb) {
+        acc0 = _mm256_fmadd_ps(must_cast(x[0]), must_cast(y[0]), acc0);
+        acc1 = _mm256_fmadd_ps(must_cast(x[1]), must_cast(y[1]), acc1);
     }
     acc0 = _mm256_add_ps(acc0, acc1);
-    while i + 8 <= len {
-        // SAFETY: `i + 8 <= len <= a.len().min(b.len())`, so both 8-float unaligned loads
-        // at offset `i` stay within `a` and `b`.
-        unsafe {
-            let va = _mm256_loadu_ps(pa.add(i));
-            let vb = _mm256_loadu_ps(pb.add(i));
-            acc0 = _mm256_fmadd_ps(va, vb, acc0);
-        }
-        i += 8;
+    for (x, y) in ca.iter().zip(cb) {
+        acc0 = _mm256_fmadd_ps(must_cast(*x), must_cast(*y), acc0);
     }
     let hi = _mm256_extractf128_ps(acc0, 1);
     let lo = _mm256_castps256_ps128(acc0);
@@ -228,108 +214,68 @@ unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let sums = _mm_add_ps(s128, shuf);
     let shuf2 = _mm_movehl_ps(sums, sums);
     let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
-    while i < len {
-        sum += a[i] * b[i];
-        i += 1;
+    for (&x, &y) in ra.iter().zip(rb) {
+        sum += x * y;
     }
     sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn axpy_pair_f32_avx2(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32) {
+fn axpy_pair_f32_avx2(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32) {
+    use bytemuck::must_cast;
     use std::arch::x86_64::*;
     let len = neu1e.len().min(output.len()).min(input.len());
-    let pe = neu1e.as_mut_ptr();
-    let po = output.as_mut_ptr();
-    let pi = input.as_ptr();
+    let (ce, re) = neu1e[..len].as_chunks_mut::<8>();
+    let (co, ro) = output[..len].as_chunks_mut::<8>();
+    let (ci, ri) = input[..len].as_chunks::<8>();
+    let (pe, ce) = ce.as_chunks_mut::<2>();
+    let (po, co) = co.as_chunks_mut::<2>();
+    let (pi, ci) = ci.as_chunks::<2>();
     let vgr = _mm256_set1_ps(gr);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len`, so unaligned 8-float loads and stores at offsets `i` and
-        // `i + 8` stay within `neu1e`, `output`, and `input`, which are disjoint borrows.
-        unsafe {
-            let ve0 = _mm256_loadu_ps(pe.add(i));
-            let vo0 = _mm256_loadu_ps(po.add(i));
-            let vi0 = _mm256_loadu_ps(pi.add(i));
-            let ve1 = _mm256_loadu_ps(pe.add(i + 8));
-            let vo1 = _mm256_loadu_ps(po.add(i + 8));
-            let vi1 = _mm256_loadu_ps(pi.add(i + 8));
-            let ne0 = _mm256_fmadd_ps(vgr, vo0, ve0);
-            let no0 = _mm256_fmadd_ps(vgr, vi0, vo0);
-            let ne1 = _mm256_fmadd_ps(vgr, vo1, ve1);
-            let no1 = _mm256_fmadd_ps(vgr, vi1, vo1);
-            _mm256_storeu_ps(pe.add(i), ne0);
-            _mm256_storeu_ps(po.add(i), no0);
-            _mm256_storeu_ps(pe.add(i + 8), ne1);
-            _mm256_storeu_ps(po.add(i + 8), no1);
-        }
-        i += 16;
+    let step = |e: &mut [f32; 8], o: &mut [f32; 8], i: &[f32; 8]| {
+        let vo: __m256 = must_cast(*o);
+        *e = must_cast(_mm256_fmadd_ps(vgr, vo, must_cast(*e)));
+        *o = must_cast(_mm256_fmadd_ps(vgr, must_cast(*i), vo));
+    };
+    for ((e, o), i) in pe.iter_mut().zip(po).zip(pi) {
+        step(&mut e[0], &mut o[0], &i[0]);
+        step(&mut e[1], &mut o[1], &i[1]);
     }
-    while i + 8 <= len {
-        // SAFETY: `i + 8 <= len`, so unaligned 8-float loads and stores at offset `i` stay
-        // within `neu1e`, `output`, and `input`, which are disjoint borrows.
-        unsafe {
-            let ve = _mm256_loadu_ps(pe.add(i));
-            let vo = _mm256_loadu_ps(po.add(i));
-            let vi = _mm256_loadu_ps(pi.add(i));
-            let ne = _mm256_fmadd_ps(vgr, vo, ve);
-            let no = _mm256_fmadd_ps(vgr, vi, vo);
-            _mm256_storeu_ps(pe.add(i), ne);
-            _mm256_storeu_ps(po.add(i), no);
-        }
-        i += 8;
+    for ((e, o), i) in ce.iter_mut().zip(co).zip(ci) {
+        step(e, o, i);
     }
-    while i < len {
-        let o = output[i];
-        neu1e[i] += gr * o;
-        output[i] = o + gr * input[i];
-        i += 1;
-    }
+    axpy_pair_f32_scalar(re, ro, ri, gr);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
+fn add_assign_f32_avx2(dst: &mut [f32], src: &[f32]) {
+    use bytemuck::must_cast;
     use std::arch::x86_64::*;
     let len = dst.len().min(src.len());
-    let pd = dst.as_mut_ptr();
-    let ps = src.as_ptr();
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len <= dst.len().min(src.len())`, so unaligned 8-float loads and
-        // stores at offsets `i` and `i + 8` stay within `dst` and `src`.
-        unsafe {
-            let vd0 = _mm256_loadu_ps(pd.add(i));
-            let vs0 = _mm256_loadu_ps(ps.add(i));
-            let vd1 = _mm256_loadu_ps(pd.add(i + 8));
-            let vs1 = _mm256_loadu_ps(ps.add(i + 8));
-            _mm256_storeu_ps(pd.add(i), _mm256_add_ps(vd0, vs0));
-            _mm256_storeu_ps(pd.add(i + 8), _mm256_add_ps(vd1, vs1));
-        }
-        i += 16;
+    let (cd, rd) = dst[..len].as_chunks_mut::<8>();
+    let (cs, rs) = src[..len].as_chunks::<8>();
+    let (pd, cd) = cd.as_chunks_mut::<2>();
+    let (ps, cs) = cs.as_chunks::<2>();
+    let step = |x: &mut [f32; 8], e: &[f32; 8]| {
+        *x = must_cast(_mm256_add_ps(must_cast(*x), must_cast(*e)));
+    };
+    for (x, e) in pd.iter_mut().zip(ps) {
+        step(&mut x[0], &e[0]);
+        step(&mut x[1], &e[1]);
     }
-    while i + 8 <= len {
-        // SAFETY: `i + 8 <= len <= dst.len().min(src.len())`, so unaligned 8-float loads and
-        // stores at offset `i` stay within `dst` and `src`.
-        unsafe {
-            let vd = _mm256_loadu_ps(pd.add(i));
-            let vs = _mm256_loadu_ps(ps.add(i));
-            _mm256_storeu_ps(pd.add(i), _mm256_add_ps(vd, vs));
-        }
-        i += 8;
+    for (x, e) in cd.iter_mut().zip(cs) {
+        step(x, e);
     }
-    while i < len {
-        dst[i] += src[i];
-        i += 1;
-    }
+    add_assign_f32_scalar(rd, rs);
 }
 
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32], avx2: bool) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if avx2 && a.len() >= 8 {
-        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        // SAFETY: `avx2` comes from `has_avx2_fma()`, which detected `avx2` and `fma`.
         return unsafe { dot_f32_avx2(a, b) };
     }
     let _ = avx2;
@@ -340,7 +286,7 @@ fn dot_f32(a: &[f32], b: &[f32], avx2: bool) -> f32 {
 fn axpy_pair_f32(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32, avx2: bool) {
     #[cfg(target_arch = "x86_64")]
     if avx2 && neu1e.len() >= 8 {
-        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        // SAFETY: `avx2` comes from `has_avx2_fma()`, which detected `avx2` and `fma`.
         unsafe { axpy_pair_f32_avx2(neu1e, output, input, gr) };
         return;
     }
@@ -352,7 +298,7 @@ fn axpy_pair_f32(neu1e: &mut [f32], output: &mut [f32], input: &[f32], gr: f32, 
 fn add_assign_f32(dst: &mut [f32], src: &[f32], avx2: bool) {
     #[cfg(target_arch = "x86_64")]
     if avx2 && dst.len() >= 8 {
-        // SAFETY: `avx2` is set only when `is_x86_feature_detected!("avx2")` and `"fma"` hold.
+        // SAFETY: `avx2` comes from `has_avx2_fma()`, which detected `avx2` and `fma`.
         unsafe { add_assign_f32_avx2(dst, src) };
         return;
     }
