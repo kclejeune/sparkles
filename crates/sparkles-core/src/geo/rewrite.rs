@@ -784,8 +784,6 @@ impl<'a> Relate<'a> {
                 });
             }
         }
-        // a sweep over the envelopes, in parallel; the spatial join kernel
-        // (`super::join::pairs`) can take its place for the geometries with an envelope
         let pairs = literal_pairs(self.ctx, self.rel(), &items, self.op_vertices, &mut self.st)?;
         self.pairs += pairs.len() as u64;
         let graph_var = self.spec.graph_var.is_some();

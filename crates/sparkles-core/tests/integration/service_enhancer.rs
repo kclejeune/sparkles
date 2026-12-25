@@ -1850,14 +1850,10 @@ fn bulk_missing_marker_and_marker_only_response() {
     let data = store(&departments(4));
     let ep = Endpoint::start(data.clone(), Duration::ZERO);
     let url = ep.url();
-    // cut the endpoint after enough rows that the per-input retries succeed
-    // but the bulk response loses its end marker
-    ep.limit.store(usize::MAX, Ordering::SeqCst);
     let q = format!(
         "SELECT ?d ?p {{ VALUES ?d {{ <urn:dept1> <urn:dept2> }} \
          SERVICE <loop:bulk+5:{url}> {{ ?d <urn:hasEmployee> ?p }} }}"
     );
-    // first run warms the individual responses to know the counts
     let r = rows(&data, &q);
     assert_eq!(r.len(), 4 + 3);
     let warmup = ep.take();

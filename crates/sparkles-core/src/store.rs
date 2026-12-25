@@ -10969,7 +10969,6 @@ impl Store {
         Ok((n, r))
     }
 
-    /// The [`LoadPlan`] of a load or a replace of `sources` under `o`.
     /// The plan for loading `sources`. With `held` and an empty head, an uncompressed
     /// bytes source counts as a stream whose decoded length is its length (see
     /// [`load_rebuilds_held`](Self::load_rebuilds_held)).

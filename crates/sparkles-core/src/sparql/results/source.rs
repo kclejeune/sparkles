@@ -1040,7 +1040,6 @@ impl SolutionSource for CursorSolutions<'_, '_> {
         } else {
             self.cursor
                 .for_each_decoded(send, |cursor, batch, decoded| {
-                    // the slots of one row's bound cells, held for the batch
                     let len = batch.len().min(left);
                     let mut rows = CursorRows::new(cursor, batch, decoded, &mut row_charge, len)?;
                     visitor.batch(&mut rows)?;

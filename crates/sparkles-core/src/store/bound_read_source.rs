@@ -305,9 +305,7 @@ impl PreparedRead {
 impl super::Store {
     /// Prepare the current physical RDF state with this invocation's actual
     /// current policy and original admission. This creates no semantic evidence.
-    /// Use `sparql::select_source_cursor` for strict invocation checks. Existing
-    /// raw view getters and shared-header ownership remain separate migration
-    /// obligations; this factory alone does not certify every public owner.
+    /// Use `sparql::select_source_cursor` for strict invocation checks.
     pub fn prepare_read(
         &self,
         policy: Arc<GraphAccess>,

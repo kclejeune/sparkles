@@ -2318,8 +2318,6 @@ mod construct_id_dedup_tests {
         let store = Store::in_memory(StoreOptions::default());
         let big = "k".repeat(64 << 10);
         // Template has a 64 KiB constant; WHERE synthesizes a matching 64 KiB Tag::Local literal.
-        // The first chunk checkpoint during compilation finishes (we arm cancellation only during
-        // row normalization by triggering after compilation or cancelling on chunk #20).
         let q = format!(
             "CONSTRUCT {{ <urn:s> <urn:p> \"{big}\" . <urn:s> <urn:p> ?o }}
              WHERE {{ BIND(CONCAT(\"{}\", \"{}\") AS ?o) }}",

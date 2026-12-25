@@ -334,7 +334,6 @@ impl Goldens {
 }
 
 fn eager_thrift(r: &sparkles_core::sparql::QueryResult, send: Option<usize>) -> Vec<u8> {
-    // the server's `write_thrift_results`, which phase 4 moves into the library
     body(|w| {
         let mut out = ThriftResults::new(w, r.variables())?;
         let n = send.map_or(r.len(), |s| s.min(r.len()));

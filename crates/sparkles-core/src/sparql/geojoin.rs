@@ -164,7 +164,6 @@ pub struct SpatialKnnJoinSpec {
     pub key: u64,
 }
 
-// Both execution modes consume the same SpatialJoinSpec.
 #[cfg(feature = "geo")]
 pub(super) use on::{joined_filter, spatial_joins};
 

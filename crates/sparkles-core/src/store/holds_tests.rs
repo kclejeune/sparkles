@@ -867,7 +867,6 @@ fn concurrent_holds_and_collections_never_lose_a_held_commit() {
     assert!(s.source_holds().unwrap().is_empty());
 }
 
-/// Review findings of the first round, each with its regression.
 #[test]
 fn a_collection_waiting_for_the_branch_table_does_not_deadlock_acquisitions() {
     let (_dir, _root, s) = setup();

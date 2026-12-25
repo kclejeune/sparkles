@@ -6960,10 +6960,6 @@ mod tests {
             ?a <urn:l> ?x . ?b <urn:r> ?y . \
             FILTER(<http://www.opengis.net/def/function/geosparql/sfIntersects>(?x, ?y)) \
         }";
-        // Ratio 80:2 = 40 > 32, so `open_no_children` directly enters `IndexIndexProbe`,
-        // hitting `POS_INLINE_ROWS` overflow when `outer_ix` is the 80-row side or inline
-        // when `outer_ix` is the 2-row side; also test `open_no_children` with forced
-        // fallback when both sides have 80 rows (ratio 1:1).
         for j in 2..80usize {
             let extra = format!(
                 "<urn:ov:b:{j}> <urn:r> \"{pb}\"^^<{}> .\n",

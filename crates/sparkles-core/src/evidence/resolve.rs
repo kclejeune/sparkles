@@ -4577,8 +4577,6 @@ impl Resolver {
         }
     }
 
-    /// Prepare, or reuse, the controlled view of `key` under `access`, and return the
-    /// serving branch and the view's index among the views of `key`.
     /// Prepare or reuse the controlled view of `logical` (at the pinned commit when set,
     /// or the live snapshot otherwise) under `access`.
     fn logical_view(
@@ -5475,7 +5473,6 @@ impl<'a> Lookups<'a> {
         Ok(false)
     }
 
-    /// Up to two objects of `s p ?o` in `graph`, decoded.
     /// Up to two object ids of `s p ?o` in graph `g`.
     fn object_ids(&self, s: Id, p: Id, g: Id) -> Result<Vec<Id>> {
         let mut ids = Vec::new();

@@ -208,8 +208,6 @@ pub struct Parameter {
 }
 
 impl Parameter {
-    // Reserve lexical conversion, prefix expansion and parser copies before
-    // converting each value. Only the resulting RDF term outlives this scratch.
     fn conversion_bytes(
         &self,
         value: &Value,

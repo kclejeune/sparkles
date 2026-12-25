@@ -1,4 +1,3 @@
-//! Foundation adapters only. Subsystem-local and payload integration comes later.
 use sparkles_budget::{LiveCredit, ParentRefused, Scope};
 use sparkles_core::sparql::pool::QueryPool;
 use std::sync::Arc;

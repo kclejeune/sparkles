@@ -580,7 +580,6 @@ fn automatic(s: &Store, q: &str, opts: &QueryOptions) -> Result<(Rows, Option<St
             r.into_result()
                 .rows()?
                 .iter()
-                // Independent assertion rows, matching the cursor fixture branch.
                 .map(|row| row.values().to_vec())
                 .collect(),
             None,

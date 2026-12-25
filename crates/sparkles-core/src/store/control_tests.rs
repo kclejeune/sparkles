@@ -63,8 +63,6 @@ fn seq(s: &Store) -> u64 {
     s.control_state().unwrap().seq
 }
 
-/// Copy the dataset at `root` to `to` as it is on disk now, which is what a process that
-/// stopped at this moment leaves (the page cache survives a process crash).
 use crate::store::compaction_tests::copy_dir as copy_tree;
 
 /// Run `op` with a hook at `at` that copies the dataset as a crash there would leave it,

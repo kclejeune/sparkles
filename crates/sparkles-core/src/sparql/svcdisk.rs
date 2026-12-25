@@ -831,7 +831,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode a file. With `key`, the file must be that key's, and the entry is built.
 /// What a decoded file must match: the key of a lookup, which its key digest and scope
 /// digest must be those of, or the digests a listing expects.
 #[derive(Clone, Copy)]

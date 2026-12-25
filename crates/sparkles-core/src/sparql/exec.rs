@@ -16287,7 +16287,6 @@ fn distinct_from(
 
 // ----------------------------------------------------------------- vectors ------
 
-/// Exact top-k vector search (`spk:vectorSearch`).
 #[cfg(feature = "geo")]
 use crate::geo::exec::{spatial_pf, spatial_scan};
 #[cfg(feature = "geo")]

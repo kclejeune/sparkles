@@ -1280,8 +1280,6 @@ fn numeric_filter(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Option<Vec<boo
     Ok(Some(keep))
 }
 
-/// The caller holds the cursor reservation through expansion. Keep this batch
-/// algorithm separate from eager distinct admission and its reuse estimator.
 /// The widest range of integers that [`cursor_integer_distinct`] maps directly.
 const DENSE_SPAN: usize = 1 << 16;
 

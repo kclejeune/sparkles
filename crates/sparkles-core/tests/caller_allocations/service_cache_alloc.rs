@@ -62,8 +62,7 @@ fn a_disk_entry_is_admitted_before_it_is_decoded() {
 
 /// Nested RDF 1.2 triple terms allocate a boxed `Triple` and owned names per nesting
 /// level. The admission counts them from `<<` markers in the raw text before parsing,
-/// so the query budget stops the decoding before the parser reaches its peak (Sol
-/// round-2 P1-2, Sol round-3 P3-1, Sol round-4 P3-1).
+/// so the query budget stops the decoding before the parser reaches its peak.
 #[test]
 fn a_nested_triple_term_is_admitted_before_it_is_decoded() {
     let dir = tempfile::tempdir().unwrap();

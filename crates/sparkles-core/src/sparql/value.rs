@@ -1052,8 +1052,7 @@ pub fn compare(a: &Value, b: &Value) -> EvalResult<Option<Ordering>> {
     })
 }
 
-/// `=` (RDFterm-equal extended with value equality). `a`/`b` also carry whether they
-/// are identical terms (checked by the caller via ids).
+/// `=` (RDFterm-equal extended with value equality).
 pub fn equals(a: &Value, b: &Value) -> EvalResult<bool> {
     use Value::*;
     Ok(match (a, b) {

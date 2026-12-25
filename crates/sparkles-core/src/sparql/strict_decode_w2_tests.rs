@@ -1894,8 +1894,7 @@ fn describe_cursor_handoff_reifiers_cursor_service_and_cdt_strict_decode() {
         "DESCRIBE reifiers_of refuses oversized reified literal",
     );
 
-    // 2. Cursor-mode SERVICE endpoint and cache-key refusal (exercises cursor fallback on
-    //    this branch before origin/main's ServiceReader integration).
+    // 2. Cursor-mode SERVICE endpoint and cache-key refusal.
     let long_url = format!("http://example.org/endpoint/{}", "e".repeat(16 * 1024));
     let store_svc = store_with_turtle(
         &format!("<{long_url}> <http://example.org/p> \"v\" .\n"),

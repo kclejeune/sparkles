@@ -3866,14 +3866,12 @@ impl Store {
     }
 
     /// Stream retained WAL-embedded control frames (`WAL_CONTROL` records) whose sequence
-    /// lies in `min_seq..=max_seq` across retained generations up to `head_commit`,
-    /// polling `check` before each generation and on every WAL transaction and stopping
+    /// lies in `min_seq..=max_seq` across retained generations up to `head_commit`
+    /// in ascending sequence order, polling `check` before each generation and on every WAL transaction and stopping
     /// as soon as `frame_seq > max_seq` or `visit` returns `Ok(false)`.
     ///
     /// When `need_payload` is `false`, inspects only the 33-byte frame header `(seq, follows)`
     /// without decoding or allocating frame operations.
-    /// Stream control frames embedded in retained generation WALs whose `frame.seq` lies
-    /// in `min_seq..=max_seq` in ascending sequence order.
     ///
     /// Caps eligible generations by `head_follows` (skipping newer business-only WALs with
     /// zero I/O), narrows the candidate list using trusted cached generation bounds, probes

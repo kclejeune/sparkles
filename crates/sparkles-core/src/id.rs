@@ -902,8 +902,6 @@ fn utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// Canonicalize a numeric/boolean literal term: used when *computing* values so that
-/// results produced by expressions get the canonical (inline-able) form.
 pub fn is_key_triple(key: &[u8]) -> bool {
     key.first() == Some(&b'(')
 }

@@ -1262,7 +1262,6 @@ mod tests {
     /// The streamed answer to a request with a LIMIT is cached only once the response
     /// is known to end at the limit: a response that fails after the rows it was asked
     /// for, or sends more of them, leaves the cache as it was, with SILENT or without.
-    /// A read-ahead error (such as a timeout) also leaves the cache as it was.
     #[test]
     fn a_limited_answer_is_cached_only_when_it_ends_at_the_limit() {
         use crate::sparql::svccache::{Parts, Slice};
@@ -1411,9 +1410,6 @@ mod tests {
         }
     }
 
-    /// Eager `exec::service` decodes the endpoint with `term_checked_into` and keeps its
-    /// `endpoint_credit` alive across `resolve`/execution, while cursor `Service::open`
-    /// keeps the existing `Ctx::term` decode envelope without retaining endpoint credit.
     #[test]
     fn service_endpoint_decode_budget_and_ownership_parity() {
         use crate::sparql::{LocalEndpoints, LocalTarget};

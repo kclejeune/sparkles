@@ -2140,7 +2140,6 @@ impl Ctx {
 
     /// The query's `NOW()`: the clock at its first call, the same value at every later
     /// call of this context.
-    /// The query's clock: `NOW()` at its first call, then the same for the query.
     pub fn now(&self) -> oxsdatatypes::DateTime {
         *self.now.get_or_init(oxsdatatypes::DateTime::now)
     }

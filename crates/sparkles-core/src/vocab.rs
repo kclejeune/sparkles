@@ -2457,8 +2457,6 @@ impl Vocab {
         settled: impl FnMut(usize) -> Result<(), E>,
         read: impl FnMut(&[u8]) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        // Both paths must route a global rank to its Format 6 partition
-        // before consulting block offsets.
         self.get_with_controlled_capacity_checked(rank, grow, settled, |_| Ok(()), read)
     }
 

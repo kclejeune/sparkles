@@ -76,8 +76,7 @@ pub struct GraphRule {
     pub patterns: Vec<String>,
     /// IRIs that patterns never match (the graph of materialized inferences)
     pub protected: Vec<String>,
-    /// blank-node graph names are in the set (only in a rule made by
-    /// [`Graphs::without_iri`] from every graph)
+    /// blank-node graph names are in the set
     pub blank_nodes: bool,
     /// IRI patterns with `*` that are never in the set, whatever else names them
     /// (made by [`Graphs::without_pattern`])

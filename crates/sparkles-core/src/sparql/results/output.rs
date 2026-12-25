@@ -1,5 +1,4 @@
-//! Call-owned scratch for the checked eager SELECT writers. Public result/cell
-//! ownership and large parallel chunks are separate, still-gated migrations.
+//! Call-owned scratch for the checked eager SELECT writers.
 use super::QueryResult;
 use super::cache::FormatCache;
 use super::encode::is_inline_direct_id;

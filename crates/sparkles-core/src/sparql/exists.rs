@@ -166,18 +166,14 @@ pub(super) fn per_row<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Cached unsubstituted plan and streaming eligibility verdicts for one [`ExistsSpec`].
-///
-/// Kept strictly separate from [`Decor`] so automatic admission never mutates `EXPLAIN`
-/// notes or runtime decorrelation state.
 #[derive(Default)]
 pub(super) struct PlanCache {
     /// Cached unsubstituted plan of `(spec.pattern(), spec.graph)`.
     /// Populated at most once per `ExistsSpec`; dropped once `Decor` reaches
-    /// `State::Built` or `State::Rejected`, or when automatic admission keeps the query eager.
+    /// `State::Built` or `State::Rejected`.
     plan: Mutex<Option<CachedPlan>>,
     /// Cached structural admission (keys and risky variables) or rejection reason, with
-    /// its retained memory charge. Cleared once `Decor` consumes or rejects it, or when
-    /// automatic admission keeps the query eager.
+    /// its retained memory charge. Cleared once `Decor` consumes or rejects it.
     admit: Mutex<Option<CachedAdmit>>,
     /// Cached result of `cursor::exists_streams` (strict `Operator::build`) on this spec:
     /// 0 = unknown, 1 = false, 2 = true.
@@ -563,9 +559,7 @@ pub(super) fn unsubstituted_plan(ctx: &Ctx, spec: &ExistsSpec) -> Result<Arc<Nod
 /// Before invoking the planner, a conservative reservation covers immediate plan nodes
 /// while ordinary `VALUES` tables and unattached nested `EXISTS` specs reserve their
 /// backing before allocating. Once `ctx.attach_owner()` has run, the live planning charge
-/// is resized and converted directly into a [`RetainedCharge`] with no release gap;
-/// before attachment (during automatic admission), it is adopted into `admission` and
-/// carried across `enable_cursor_accounting` via a [`super::query_memory::QueryMemoryLease`].
+/// is resized and converted directly into a [`RetainedCharge`] with no release gap.
 fn cache_unsubstituted_plan(
     ctx: &Ctx,
     spec: &ExistsSpec,

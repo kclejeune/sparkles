@@ -541,7 +541,6 @@ pub trait Accumulator: Send {
     ) -> Result<()>;
 
     /// Whether [`Accumulator::merge`] gives what one accumulator over all the rows gives.
-    #[allow(dead_code, reason = "merge serves item 1066's parallel grouping")]
     fn mergeable(&self) -> bool {
         false
     }

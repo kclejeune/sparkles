@@ -19,7 +19,6 @@ ex:g1 { ex:b4 rdfs:label "Fox in Socks" }
 const P: &str = "PREFIX ex: <http://example.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX text: <http://jena.apache.org/text#> ";
 
 /// These ready-index behavior fixtures wait only for the new startup recovery path.
-/// Dedicated native recovery tests retain/unavailable snapshots before this fence.
 fn ready_open(root: &std::path::Path, options: StoreOptions) -> sparkles_core::Result<Store> {
     let store = Store::open(root, options)?;
     if store

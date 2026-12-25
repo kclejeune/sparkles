@@ -740,8 +740,6 @@ mod tests {
         );
         assert!(run(END - 1024, END, 9, 513).is_none());
         for g in 0..60 {
-            // Operands are at most 2^60. Products are bounded by the gap and
-            // even the sentinel plus a step is representable in u64.
             let step = 1u64 << g;
             let last = END - step;
             assert_eq!(run(last - step, END, g, 1).unwrap(), [last]);
