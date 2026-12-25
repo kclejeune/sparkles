@@ -145,10 +145,15 @@
     <div class="error-box">{error}</div>
   {:else if data}
     {@const rag = data.communities}
-    {#if data.sessions.length === 0 && data.branches.length === 0 && !rag?.unreviewed && !rag?.anomalies?.length}
+    {#if data.sessions.length === 0 && data.branches.length === 0 && !rag?.unreviewed && !rag?.anomalies?.length && !rag?.errors?.length}
       <p class="faint">Nothing to review.</p>
     {/if}
 
+    {#if rag?.errors?.length}
+      <div class="error-box" role="alert">
+        The community reports are incomplete: {rag.errors.join(', ')}.
+      </div>
+    {/if}
     {#if rag?.anomalies?.length}
       <div class="error-box" role="alert">
         <strong>Community build stopped.</strong>

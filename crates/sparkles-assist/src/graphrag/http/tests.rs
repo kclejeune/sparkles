@@ -1,7 +1,8 @@
 //! The GraphRAG routes against a stub model provider (C22 §2.2, §2.3, §4).
 
-use super::super::build::tests::{ORG, fixture, patch};
+use super::super::build::tests::{Fixture, ORG, fixture, patch};
 use super::super::guard::gr;
+use crate::state::DbType;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
@@ -511,4 +512,107 @@ async fn memberships_on_a_branch_say_they_are_not_available() {
     .await;
     assert_eq!(s, StatusCode::OK, "{m}");
     assert_eq!(m["available"], false, "{m}");
+}
+
+/// A dataset on disk with GraphRAG on.
+async fn on_disk(f: &Fixture, db: &std::path::Path) -> std::sync::Arc<crate::state::Dataset> {
+    let ds = f.st.attach("disk", DbType::Persistent, Some(db)).unwrap();
+    let s = json!({ "enabled": true, "projection": { "graphs": [ORG] } });
+    assert_eq!(
+        patch(&f.app, "/$/settings/disk/graphrag", s).await,
+        StatusCode::OK
+    );
+    ds
+}
+
+/// A ledger or a build record that cannot be read is named in `errors`. It is not shown
+/// as a day without use, a ledger without anomalies or a dataset never built.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_records_are_reported_and_not_shown_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let f = fixture(3);
+    on_disk(&f, &db).await;
+    let status = || call(&f.app, "GET", "/$/graphrag/disk", None);
+    let inbox = || call(&f.app, "GET", "/$/memory/disk/inbox", None);
+    let (_, st) = status().await;
+    assert_eq!(st["budget"]["usedToday"], 0, "{st}");
+    assert_eq!(st["anomalies"], json!([]), "{st}");
+    assert!(st.get("errors").is_none(), "{st}");
+    let (_, i) = inbox().await;
+    assert!(i["communities"].get("errors").is_none(), "{i}");
+    // a directory in place of each file makes its read fail
+    for file in ["ledger.json", "state.json"] {
+        std::fs::create_dir_all(db.join("graphrag").join(file)).unwrap();
+    }
+    let (s, st) = status().await;
+    assert_eq!(s, StatusCode::OK, "{st}");
+    assert_eq!(
+        st["errors"],
+        json!([super::STATE_UNREADABLE, super::LEDGER_UNREADABLE]),
+        "{st}"
+    );
+    assert_eq!(st["budget"]["usedToday"], Value::Null, "{st}");
+    assert!(st["budget"]["tokensPerDay"].is_number(), "{st}");
+    assert!(st.get("anomalies").is_none(), "{st}");
+    let (s, i) = inbox().await;
+    assert_eq!(s, StatusCode::OK, "{i}");
+    let c = &i["communities"];
+    assert_eq!(c["errors"], json!([super::LEDGER_UNREADABLE]), "{i}");
+    assert!(c.get("anomalies").is_none(), "{i}");
+    assert_eq!(c["unreviewed"], 0, "{i}");
+}
+
+/// When the reports cannot be read, the inbox member stays, without the lists and with
+/// the reason, rather than disappearing as if GraphRAG were off.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inbox_reports_community_reports_it_cannot_read() {
+    use sparkles::io::{RdfFormat, Source};
+    use sparkles::store::{Store, StoreOptions};
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let bulk = StoreOptions {
+        bulk_threshold: 1,
+        ..StoreOptions::default()
+    };
+    let store = Store::open(&db, bulk).unwrap();
+    let graph = super::GraphragSettings::default().reports_graph;
+    store
+        .load(&[Source::from_bytes(
+            format!(
+                "<{graph}> {{ <urn:c> <{}> <urn:r> ; <{}> 0 . <urn:r> <{}> \"unreviewed\" }}",
+                gr("report"),
+                gr("level"),
+                gr("status"),
+            )
+            .into_bytes(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    drop(store);
+    let current = std::fs::read_to_string(db.join("CURRENT")).unwrap();
+    for index in ["spo", "sop", "pso", "pos", "osp", "ops", "gspo"] {
+        let path = db.join(current.trim()).join(format!("{index}.dat"));
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(&[255; 4], 0).unwrap();
+    }
+    let f = fixture(3);
+    let ds = on_disk(&f, &db).await;
+    let member = tokio::task::spawn_blocking(move || {
+        super::inbox_member(&f.st, &ds, &crate::auth::Principal::local())
+    })
+    .await
+    .unwrap()
+    .expect("GraphRAG is on");
+    assert_eq!(member["reportsGraph"], graph.as_str(), "{member}");
+    assert_eq!(member["anomalies"], json!([]), "{member}");
+    assert_eq!(
+        member["errors"],
+        json!([super::REPORTS_UNREADABLE]),
+        "{member}"
+    );
+    assert!(member.get("unreviewed").is_none(), "{member}");
 }

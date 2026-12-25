@@ -61,23 +61,37 @@ fn settings_of(st: &AppState, ds: &Dataset) -> GraphragSettings {
     crate::settings::effective(st, ds, &crate::settings::GRAPHRAG)
 }
 
+/// Log why a part of an answer is missing and name it in the answer's `errors`.
+fn report_error(out: &mut Value, ds: &Dataset, message: &str, cause: &str) {
+    tracing::warn!(target: "sparkles::graphrag", dataset = %ds.name, "{message}: {cause}");
+    match out["errors"].as_array_mut() {
+        Some(errors) => errors.push(message.into()),
+        None => out["errors"] = json!([message]),
+    }
+}
+
+const LEDGER_UNREADABLE: &str = "the token ledger cannot be read";
+const STATE_UNREADABLE: &str = "the record of the last build cannot be read";
+const REPORTS_UNREADABLE: &str = "the community reports cannot be read";
+
 /// The daily ledger and the anomalies of a dataset, which its branches share.
 fn ledger_of(
     st: &AppState,
     ds: &Dataset,
-) -> (super::budget::DayLedger, Vec<super::budget::Anomaly>) {
+) -> Result<(super::budget::DayLedger, Vec<super::budget::Anomaly>), String> {
     let main = ds.main();
     let owner: &Dataset = main.as_deref().unwrap_or(ds);
-    match owner.store.root() {
-        Some(db) => match super::ledger::DatasetLedger::open(db) {
-            Ok(l) => (*l.day.lock(), l.anomalies()),
-            Err(_) => (Default::default(), Vec::new()),
-        },
+    Ok(match owner.store.root() {
+        Some(db) => {
+            let l = super::ledger::DatasetLedger::open(db)?;
+            let day = *l.day.lock();
+            (day, l.anomalies())
+        }
         None => (
             crate::graphrag::runtime(st).day_snapshot(owner.store.dataset_id()),
             crate::graphrag::runtime(st).anomalies(owner.store.dataset_id()),
         ),
-    }
+    })
 }
 
 /// Whether footprint `fp` covers `graph` in the head snapshot.
@@ -289,7 +303,13 @@ async fn get_status(
         }
         out["levels"] = levels.into();
         let state = match ds.store.root() {
-            Some(db) => super::state::BuildState::load(db).ok(),
+            Some(db) => match super::state::BuildState::load(db) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    report_error(&mut out, &ds, STATE_UNREADABLE, &e.to_string());
+                    None
+                }
+            },
             None => Some(crate::graphrag::runtime(&st2).state(super::runtime::owner_id(&ds))),
         };
         // the record of the last run says what that run read: it shows only for the
@@ -309,14 +329,21 @@ async fn get_status(
             });
         }
         if p.can(&ds.name, Level::Admin) {
-            let (day, anomalies) = ledger_of(&st2, &ds);
-            let used = if day.day == build::today() { day.used } else { 0 };
+            let used = match ledger_of(&st2, &ds) {
+                Ok((day, anomalies)) => {
+                    out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
+                    Some(if day.day == build::today() { day.used } else { 0 })
+                }
+                Err(e) => {
+                    report_error(&mut out, &ds, LEDGER_UNREADABLE, &e);
+                    None
+                }
+            };
             out["budget"] = json!({
                 "tokensPerBuild": s.budget.tokens_per_build,
                 "tokensPerDay": s.budget.tokens_per_day,
                 "usedToday": used,
             });
-            out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
         }
         Ok(out)
     })
@@ -947,7 +974,8 @@ const MAX_INBOX_REPORTS: usize = 50;
 
 /// The `communities` member of the review inbox (§2.3): the current unreviewed reports,
 /// for a caller for whom the reports graph is proven, and for a dataset admin the
-/// accounting anomalies (§3.5). `None` when GraphRAG is off for the dataset.
+/// accounting anomalies (§3.5). A part that cannot be read is left out and named in
+/// `errors`. `None` when GraphRAG is off for the dataset.
 pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value> {
     let s = settings_of(st, ds);
     if !s.enabled {
@@ -955,8 +983,12 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
     }
     let mut out = json!({ "reportsGraph": s.reports_graph });
     if p.can(&ds.name, Level::Admin) {
-        let (_, anomalies) = ledger_of(st, ds);
-        out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
+        match ledger_of(st, ds) {
+            Ok((_, anomalies)) => {
+                out["anomalies"] = serde_json::to_value(anomalies).unwrap_or_default();
+            }
+            Err(e) => report_error(&mut out, ds, LEDGER_UNREADABLE, &e),
+        }
     }
     if !proven(ds, p, &s.reports_graph) {
         out["available"] = false.into();
@@ -974,8 +1006,15 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
         label = store::RDFS_LABEL,
         rating = gr("rating"),
     );
-    let mut list: Vec<Value> = rows(ds, &opts, &q)
-        .ok()?
+    let read = rows(ds, &opts, &q).and_then(|r| Ok((r, statuses(ds, &opts, graph)?)));
+    let (found, counts) = match read {
+        Ok(r) => r,
+        Err(e) => {
+            report_error(&mut out, ds, REPORTS_UNREADABLE, &e.1.to_string());
+            return Some(out);
+        }
+    };
+    let mut list: Vec<Value> = found
         .into_iter()
         .map(|r| {
             json!({
@@ -989,7 +1028,6 @@ pub fn inbox_member(st: &AppState, ds: &Dataset, p: &Principal) -> Option<Value>
         .collect();
     let truncated = list.len() > MAX_INBOX_REPORTS;
     list.truncate(MAX_INBOX_REPORTS);
-    let counts = statuses(ds, &opts, graph).ok()?;
     out["unreviewed"] = counts.get("unreviewed").copied().unwrap_or(0).into();
     out["reports"] = list.into();
     out["truncated"] = truncated.into();

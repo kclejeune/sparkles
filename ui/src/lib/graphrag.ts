@@ -34,8 +34,10 @@ export type GraphragStatus = {
     pending: number;
   };
   /** For a dataset admin only. */
-  budget?: { tokensPerBuild: number; tokensPerDay: number; usedToday: number };
+  budget?: { tokensPerBuild: number; tokensPerDay: number; usedToday: number | null };
   anomalies?: { provider?: string; reported?: number; reserved?: number }[];
+  /** The parts of the status that could not be read, which it leaves out. */
+  errors?: string[];
 };
 
 export type ReportRef = {

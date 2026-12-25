@@ -426,10 +426,16 @@
       {#if st.budget}
         <span
           ><span class="faint">Today</span>
-          {fmtInt(st.budget.usedToday)} of {fmtInt(st.budget.tokensPerDay)} tokens</span
+          {st.budget.usedToday == null ? 'unknown' : fmtInt(st.budget.usedToday)} of
+          {fmtInt(st.budget.tokensPerDay)} tokens</span
         >
       {/if}
     </div>
+    {#if st.errors?.length}
+      <div class="pad">
+        <div class="error-box" role="alert">This status is incomplete: {st.errors.join(', ')}.</div>
+      </div>
+    {/if}
     {#if st.anomalies?.length}
       <div class="pad">
         <div class="error-box" role="alert">

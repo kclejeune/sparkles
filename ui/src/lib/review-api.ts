@@ -101,6 +101,8 @@ export type InboxCommunities = {
   truncated?: boolean;
   /** For a dataset admin only. */
   anomalies?: unknown[];
+  /** The parts of the member that could not be read, which it leaves out. */
+  errors?: string[];
 };
 
 export const inbox = (ds: string, signal?: AbortSignal) =>

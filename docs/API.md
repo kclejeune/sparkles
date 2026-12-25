@@ -17083,7 +17083,10 @@ new one, and a build too large for the budget is indexed again at each due check
 reports by status, the communities per level and the last build. The last build shows
 only when it wrote the configured reports graph, and to a restricted caller only while
 that build's footprint is in the graph. A dataset admin also
-gets the budget used today and the accounting anomalies. A caller for whom the reports
+gets the budget used today and the accounting anomalies. When the record of the last
+build or the token ledger cannot be read, the answer leaves that part out, reports
+`usedToday` as `null` for an unreadable ledger, and names each failure in `errors`. The
+server log holds the cause. A caller for whom the reports
 graph is not proven, because its access does not cover everything the build read, gets
 `"available": false` and nothing derived from the reports.
 
@@ -17138,7 +17141,8 @@ report text.
 
 When GraphRAG is enabled for a dataset, the [review inbox](#review-inbox) gains a
 `communities` member. It lists up to 50 unreviewed reports for a caller who may read the
-reports graph, and the accounting anomalies for a dataset admin. The metrics
+reports graph, and the accounting anomalies for a dataset admin. A list that cannot be
+read is left out and named in the member's `errors`. The metrics
 `sparkles_graphrag_reports`, `sparkles_graphrag_tokens_total`,
 `sparkles_graphrag_stale_communities` and `sparkles_graphrag_accounting_anomalies_total`
 count reports, tokens, pending communities and anomalies per dataset. They hold the
