@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
-  DOC_PAGES, DOC_SECTIONS, MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf, sidebarItems, sidebarLabels,
+  DOC_PAGES, DOC_SECTIONS, MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf, sidebarItems,
 } from "../src/lib/docs-manifest.ts";
 import { docsSite, DOCS_DIR, GITHUB_REPO, GITHUB_BRANCH } from "../src/lib/docs-source.ts";
 import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/lib/benchmark-charts.ts";
@@ -29,13 +29,13 @@ test("primary destinations match the sidebar and identify nested pages without p
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
-test("the sidebar shows all top-level sections including Benchmarks and Compare", () => {
+test("the sidebar includes all seven top-level sections including Benchmarks and Compare", () => {
   const allSections = ["Get started", "Learn", "Guides", "Deploy", "Reference", "Benchmarks", "Compare"];
   assert.deepEqual(DOC_SECTIONS.map(({ label }) => label), allSections);
-  assert.deepEqual([...sidebarLabels("/reference/cli")], allSections);
-  assert.deepEqual([...sidebarLabels("/benchmarks/watdiv/")], allSections);
-  assert.deepEqual([...sidebarLabels("/compare/migration/")], allSections);
-  assert.deepEqual([...sidebarLabels("/unknown/")], allSections);
+  assert.deepEqual(
+    sidebarItems().map((item) => (typeof item === "string" ? item : item.label)),
+    allSections,
+  );
 });
 
 test("each docs section opens with a landing page that links to its focused pages", () => {

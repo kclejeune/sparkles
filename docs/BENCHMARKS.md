@@ -5,14 +5,16 @@ description: Compare Sparkles query latency, loading speed, OWL 2 reasoning, sea
 # Benchmarks
 
 Fast queries, loads and classification keep graph editing interactive on a single workstation.
-Classifying the Gene Ontology's 51,986 classes in 77 ms lets editors preview inferred hierarchy
-changes before committing, and single-digit millisecond SPARQL queries keep exploration,
-typeahead and grounded Ask responsive over tens of millions of triples.
+Classifying the Gene Ontology's 51,986 classes in 77 ms (post-parse, 8 threads on Forge) lets
+editors preview inferred hierarchy changes before committing, and a 4.63 ms WatDiv geometric
+mean across 20 templates on 10.97M triples keeps exploration, typeahead and grounded Ask
+responsive.
 
 Reference suites run each engine alone on Forge (Intel Core i5-13500, 16 GiB RAM, NVMe SSD,
 12 GiB cap unless noted) with result caches off and verified answers
-([reference setup](benchmarks/reference/README.md)). Atlas and laptop runs are labeled by host.
-Benchmark numbers reflect fixed workloads and hardware and do not predict production latency.
+([reference setup](benchmarks/reference/README.md)). Atlas runs, laptop runs and exceptions
+without full host isolation or archived commit records are labeled below. Benchmark numbers
+reflect fixed workloads and hardware and do not predict production latency.
 
 ## Visual overview
 
@@ -21,28 +23,36 @@ Benchmark numbers reflect fixed workloads and hardware and do not predict produc
 How do five RDF engines compare across 28 SPARQL query shapes on Forge at 10.5M triples when
 every plotted point passes answer verification?
 
-![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest median on 27 of 28 queries and ties Fluree within 10% on count-all and distinct-obj.](benchmarks/synthetic/figures/10.5m-warm.svg)
+![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest plotted median on all 28 plotted queries.](benchmarks/synthetic/figures/10.5m-warm.svg)
 
-- **Head-to-head medians (Forge, 12 GiB cap, warm HTTP including ~3.5 ms client startup):**
-  Sparkles beats QLever on all 28 queries (median 3.8×), Fuseki on all 28 completed queries and
-  Oxigraph on all 28 queries (median 100×).
-- **Ties and omissions:** Sparkles ties Fluree within 10% on `count-all` and `distinct-obj` and
-  ties Oxigraph on `path-plus` and `values-star`. Fluree OOM-killed on optional-chain under the
-  12 GiB cap during answer checks, leaving its 14 later queries unplotted.
+- **Head-to-head results (Forge, 12 GiB cap, warm HTTP including ~3.5 ms client startup):**
+  Sparkles holds the lowest plotted median on all 28 queries in the chart (27 of 28 warm means
+  in the recovered table), beating QLever on all 28 queries (median 3.8×), Fuseki on all 28
+  completed queries and Oxigraph with 26 wins and 2 ties (median 100×).
+- **Ties:** Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and
+  ties Oxigraph on `path-plus` and `values-star`.
+- **Omitted points:** the chart omits Fluree's `count-all` (recovered separately), Fluree's
+  `optional-chain` (OOM-killed at 12 GiB) plus its 14 later unchecked queries, and Fuseki's
+  `knows-reach` (stack overflow under the default JVM stack).
 - **Full tables:** see the [synthetic methodology](benchmarks/synthetic/README.md),
   [synthetic results](benchmarks/synthetic/RESULTS.md) and
   [1.05M warm chart](benchmarks/synthetic/figures/1.05m-warm.svg).
 
 ### Reasoning speedups on OWL workloads
 
-How much wall time do Sparkles' native OWL optimizations save on identical hardware?
+How much wall time do Sparkles' native OWL optimizations save across EL, Horn and RL stages on
+identical hardware?
 
-![Percentage of earlier Sparkles wall time saved on five OWL reasoning workloads on Forge and Atlas, from 46.4% on batched Horn links for ORE 8737 at 4 threads to 92.9% on RL closure operators for OWL2Bench U1 query 7.](images/owl-reasoning-impact.svg)
+![Percentage of earlier Sparkles wall time saved on five OWL reasoning workloads on Forge and Atlas, from 46.4% on batched Horn links for ORE 8737 saturation at 4 threads to 92.9% on RL closure operators for OWL2Bench U1 query 7.](images/owl-reasoning-impact.svg)
 
-- **Measured reductions (same-host before/after):** OWL2Bench U1 query 7 on Forge drops from
-  117.4 s to 8.39 s; ORE 1559 at 8 threads on Atlas drops from 8,099 ms to 781 ms; ORE 9654 at
-  1 thread on Forge drops from 3,088 ms to 762 ms; ChEBI lite at 8 threads on Forge drops from
-  912 ms to 393 ms; ORE 8737 at 4 threads on Atlas drops from 25.2 s to 13.5 s.
+- **Same-host before and after pairs:** each bar compares two Sparkles builds on a different
+  reasoning stage, so percentages are not additive and linked reports include workloads that
+  slowed down ([reasoning optimizations](reasoning/optimizations.md#execution-time-reductions)).
+  Tracked pairs cover [OWL2Bench Q7](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench)
+  on Forge (117.4 s to 8.39 s), ORE 1559 (8,099 to 781 ms, 8 threads, Atlas) and ChEBI lite
+  (912 to 393 ms, 8 threads, Forge), [ORE 9654](benchmarks/el-classification/RESULTS.md#reduced-automata-of-the-horn-rules)
+  (3,088 to 762 ms, 1 thread, Forge) and [ORE 8737](benchmarks/el-classification/RESULTS.md#link-products-in-runs)
+  saturation (25.2 to 13.5 s; 14.0 s full classification, 4 threads, Atlas).
 - **Peer comparisons:** head-to-head runs against ELK 0.6.0, Konclude 0.7.0-1138, HermiT
   1.4.5.519, Nemo 0.10.1 and Ontop 5.5.0 appear in the reasoning summaries below.
 
@@ -50,67 +60,68 @@ How much wall time do Sparkles' native OWL optimizations save on identical hardw
 
 ### SPARQL queries
 
-- **Synthetic (Forge, 1.05M and 10.5M):** lowest warm mean on 27 of 28 queries at both sizes;
-  16-client throughput reaches 1,205 and 239 q/s versus 475 and 90 q/s for QLever
+- **Synthetic (Forge, 1.05M and 10.5M):** 16-client `star-join` throughput reaches 1,205 and
+  239 q/s versus 475 and 90 q/s for QLever; 13 of 28 warm means at 10.5M exceed 10 ms
   ([methodology](benchmarks/synthetic/README.md), [results](benchmarks/synthetic/RESULTS.md)).
-- **WatDiv (Forge, 10.97M, 20 templates):** 4.63 ms geometric mean versus 6.97 ms for Fluree,
-  13.6 ms for Fuseki, 16.2 ms for Oxigraph and 17.9 ms for QLever; leads 19 templates, ties
-  Fluree on `S7` ([methodology](benchmarks/watdiv/README.md),
-  [results](benchmarks/watdiv/RESULTS.md#watdiv)).
-- **SP²Bench (Forge, 10M, 12 GiB cap):** finishes all 17 queries within 600 s (4 GiB response
-  cap for `q4`'s 1.82 GiB TSV), completes `q5a` in 3.95 s where all four peers time out and ties
-  Oxigraph on `q12b` ([methodology](benchmarks/sp2bench/README.md),
+- **WatDiv (Forge, 10.97M, 20 templates):** 4.63 ms geometric mean versus 6.97 ms for Fluree
+  and 13.6 ms for Fuseki, leading 19 templates and tying Fluree on `S7`
+  ([methodology](benchmarks/watdiv/README.md), [results](benchmarks/watdiv/RESULTS.md#watdiv)).
+- **SP²Bench (Forge, 10M, 12 GiB cap):** completes all 17 queries within 600 s (including `q5a`
+  in 3.95 s where all peers time out), using a 4 GiB response cap for `q4` and tying Oxigraph
+  on `q12b` ([methodology](benchmarks/sp2bench/README.md),
   [results](benchmarks/sp2bench/RESULTS.md)).
 - **DBpedia (Forge, 50M and 1.24B lines):** 1.01B distinct triples run under a 14 GiB cap at
-  1,517 q/s on `entity-facts-1` (16 clients) versus 1,064 q/s for QLever; QLever leads two cold
-  1.24B queries ([methodology](benchmarks/dbpedia/README.md),
-  [results](benchmarks/dbpedia/RESULTS.md)).
-- **BSBM (Forge, 10M):** lowest median across every ranked Explore and BI template; BI `q4`
-  ties Fluree within 10% (152.80 vs 162.22 ms), and no engine completed a qualified BI driver
-  run ([methodology](benchmarks/bsbm/README.md), [results](benchmarks/bsbm/RESULTS.md)).
+  1,517 q/s on `entity-facts-1` versus 1,064 q/s for QLever; QLever leads cold
+  `outlink-classes-2` (34.9 vs 43.8 ms) and ties `people-no-birthdate`
+  ([methodology](benchmarks/dbpedia/README.md), [results](benchmarks/dbpedia/RESULTS.md)).
+- **BSBM (Forge, 10M):** lowest median on every ranked Explore and BI template; BI `q4` ties
+  Fluree within 10%, and no engine completed a qualified BI driver run
+  ([methodology](benchmarks/bsbm/README.md), [results](benchmarks/bsbm/RESULTS.md)).
 
 ### Loading, memory and durable writes
 
-- **Bulk loading (Forge):** 10.5M triples load in 3.67 s (QLever 9.35 s, Fluree 10.20 s,
-  Oxigraph stdin 18.22 s, TDB2 45.70 s); 1.24B-line DBpedia loads in 480 s at 6,059 MiB peak
-  RSS versus 1,674 s at 11,401 MiB for QLever ([methodology](benchmarks/loading/README.md),
+- **Bulk loading (Forge):** 10.5M triples load in 3.67 s versus 9.35 s for QLever, and 1.24B
+  DBpedia loads in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever; Oxigraph ran over
+  standard input to preserve blank nodes ([methodology](benchmarks/loading/README.md),
   [results](benchmarks/loading/RESULTS.md#bulk-loading)).
-- **Memory and disk (Forge):** 10.5M index is 287 MiB on disk (QLever 276 MiB, TDB2 1.3 GiB)
-  with 780 MiB post-run RSS including 379 MiB of block cache; a 256 MiB cache matches 1 GiB
-  within 1% ([methodology](benchmarks/memory/README.md),
+- **Memory and disk (Forge):** the 10.5M index takes 287 MiB on disk (QLever 276 MiB) with
+  780 MiB post-run RSS; a 256 MiB block cache matches the 1 GiB default within 1%
+  ([methodology](benchmarks/memory/README.md),
   [results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
-- **Durable writes (Forge and Atlas):** synced churn reaches 684 commits/s at 10.5M (unsynced
-  Oxigraph 715, synced Fuseki 26); 16-writer group commit reaches 18,304 tx/s, and 16 readers
-  hold 2,198 reads/s at 1.05M beside a writer versus 15.7 for Oxigraph
-  ([methodology](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
+- **Durable writes (Forge and Atlas):** synced 10.5M churn reaches 684 commits/s (unsynced
+  Oxigraph 715, synced Fuseki 26), and 16-writer group commit reaches 18,304 tx/s while keeping
+  16 snapshot readers unblocked ([methodology](benchmarks/writes/README.md),
+  [results](benchmarks/writes/RESULTS.md)).
 
 ### Reasoning and ontology classification
 
-- **OWL 2 EL (Forge):** 8-thread classification takes 77 ms on GO (ELK 579 ms, Konclude
-  1.32 s), 393 ms on ChEBI lite (ELK 2,591 ms) and 599 ms on 981k-class `ore_ont_868` (ELK
-  5,532 ms); all 298 ORE 2015 EL ontologies finish in 73.84 s at 4 threads
+- **OWL 2 EL (Forge):** 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and
+  393 ms on ChEBI lite (ELK 2,591 ms), with all 298 ORE 2015 EL ontologies finishing in 73.84 s
+  at 4 threads; ELK remains faster on large structural removals
   ([methodology](benchmarks/el-classification/README.md), [EL report](benchmarks/owl-el.md)).
-- **OWL 2 DL (Forge, 4 threads, 120 s cap, 10 GiB cap):** all 591 ORE 2015 DL ontologies
-  (588 strict, 3 lenient IRI) finish in 292.37 s with zero timeouts or OOMs; across 580 common
-  strict ontologies, 184.26 s versus 904.27 s for Konclude 0.7.0-1138 (4.91× total, 552/580
-  wins) ([methodology](benchmarks/el-classification/README.md), [DL report](benchmarks/owl-dl.md)).
-- **OWL 2 RL and QL (Forge):** LUBM(100) RL closure (10.9M derived triples) runs in 21.08 s at
-  20 threads (33.13 s at 1 thread) versus 305.34 s total for Nemo 0.10.1; QL rewriting beats
-  Ontop 5.5.0 on LUBM (14/14, 25.58× geomean) and NPD (26/31 exact bags, 71.35× geomean)
-  ([methodology](benchmarks/reasoning/README.md), [RL and QL report](benchmarks/owl-rl-ql.md)).
+- **OWL 2 DL (Forge, 4 threads, 120 s and 10 GiB caps):** all 591 ORE 2015 DL ontologies finish
+  in 292.37 s (zero timeouts or OOMs), beating Konclude 0.7.0-1138 across 580 common strict
+  files at 184.26 versus 904.27 s (552/580 wins); 1 of 580 lacks a carried-over oracle entry
+  ([methodology](benchmarks/el-classification/README.md), [DL report](benchmarks/owl-dl.md)).
+- **OWL 2 RL and QL (Forge):** LUBM(100) RL closure finishes in 21.08 s at 20 threads versus
+  305.34 s total for single-threaded Nemo 0.10.1, and QL rewriting beats Ontop 5.5.0 on
+  verified LUBM (14/14, 25.58× geomean) and NPD (26/31 exact bags, 71.35× geomean); OWL2Bench
+  `q20` is excluded for extra reflexive rows ([methodology](benchmarks/reasoning/README.md),
+  [RL and QL report](benchmarks/owl-rl-ql.md)).
 
 ### Search, spatial and graph traversal
 
 - **Full-text (Forge):** BM25 `text:query` beats Fuseki across all seven queries at 1.05M and
-  10.5M and ties QLever on 10.5M `common-count` at 14.8 versus 13.5 ms
+  10.5M and ties QLever on 10.5M `common-count` (14.8 vs 13.5 ms); the 10.5M run had no
+  CPU/cgroup isolation and `common-top10` and `highlight` check counts only
   ([methodology](benchmarks/full-text/README.md), [results](benchmarks/full-text/RESULTS.md)).
 - **Typeahead and vectors (Atlas and Forge):** ontology typeahead runs at 0.99 ms median on GO
   and 1.07 ms on ChEBI lite on quiet Atlas; HNSW cosine search over 100k 384-d vectors hits
-  0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact on Forge
+  0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact on Forge, with no peer rankings
   ([entity search](benchmarks/entity-search/RESULTS.md),
   [vector search](benchmarks/vector/RESULTS.md)).
 - **GeoSPARQL and graph algorithms:** spatial indexing cuts `geo-q1-within` from 793.7 to
-  21.9 ms and `geo-q7-knn` from 492.5 to 7.2 ms (historical Sparkles-only run); on Forge,
+  21.9 ms in a historical Sparkles-only run with no archived host or commit record; on Forge,
   bidirectional pair search finds 17-edge paths at 10.5M in 3.24 ms and 4-thread PageRank over
   1M nodes runs in 161.6 ms ([spatial](benchmarks/spatial/RESULTS.md),
   [graph](benchmarks/graph/RESULTS.md)).
@@ -123,7 +134,8 @@ How much wall time do Sparkles' native OWL optimizations save on identical hardw
   [results](benchmarks/bindings/RESULTS.md)).
 - **Ask (local DBpedia 2022.12.01, development laptop):** on 150 unseen QALD-9-plus questions,
   strict accuracy spans 63% for Haiku 5.5 ($0.0032/correct), 71% for GPT-6 Luna ($0.0029) and
-  75% for GPT-6.1 Sol ($0.0437) ([methodology](benchmarks/natural-language/README.md),
+  75% for GPT-6.1 Sol ($0.0437); timings reflect a shared laptop
+  ([methodology](benchmarks/natural-language/README.md),
   [results](benchmarks/natural-language/RESULTS.md#ask-across-providers)).
 
 ## Known tradeoffs
@@ -144,7 +156,8 @@ How much wall time do Sparkles' native OWL optimizations save on identical hardw
   1.075–1.284 ms) and during unpaced mixed writes, while its read rate falls to 12–16 reads/s
   at 1.05M and zero at 10.5M ([writes results](benchmarks/writes/RESULTS.md)).
 - **Cold reads after pauses:** after a 1 s pause on Forge at 1.05M, NVMe wake latency puts
-  Fluree ahead on `count-all` (2.8 vs 10.1 ms), and QLever leads two cold 1.24B DBpedia queries
+  Fluree ahead on `count-all` (2.8 vs 10.1 ms), and QLever leads cold 1.24B DBpedia
+  `outlink-classes-2` (34.9 vs 43.8 ms)
   ([cold study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m),
   [DBpedia](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)).
 

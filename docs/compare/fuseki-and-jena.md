@@ -23,8 +23,9 @@ flowchart LR
   I --> S["sparkles serve + auth.toml"]
   D --> S
   H["HTTP and RDFConnectionFuseki clients"] --> S
+  D --> E["Embedded Sparkles store"]
   J["Java DatasetGraph callers"] --> B["JVM binding (sparkles-jena)"]
-  B --> S
+  B --> E
 ```
 
 - **HTTP protocols and clients:** `RDFConnectionFuseki`, `RDFConnectionRemote`, `QueryExecHTTP`
@@ -76,12 +77,13 @@ stops if the conversion report contains any unsupported item.
 - **Direct Graph Store naming:** opt in with `--gsp-direct-naming` when clients write directly
   to graph URLs. The union graph stays read-only and each HTTP request runs its own transaction.
 - **Embedded Java datasets:** open `DatasetGraphSparkles` via the
-  [JVM binding](../reference/bindings.md#jvm-sparkles-jena) and inspect `dsg.stats()` to track
-  native execution versus ARQ fallback. Default `AUTO` routes `java:` functions and tiny
-  lookups to ARQ; the strict never policy rejects unsupported queries immediately
-  ([Jena queries and updates](../USAGE.md#jena-queries-and-updates)).
-- **Small single-JVM lookups:** Jena TIM leads microsecond single-call lookups over JNI, while
-  Sparkles leads joins, aggregations and bulk loads
+  [JVM binding](../reference/bindings.md#jvm-sparkles-jena) against its own store directory;
+  opening a directory held by an active server throws `SparklesDatasetLockedException`.
+- **ARQ fallback policy:** inspect `dsg.stats()` to track native execution versus ARQ
+  fallback. Default `AUTO` routes `java:` functions and tiny lookups to ARQ, while `NEVER`
+  fails unsupported queries immediately ([Jena queries and updates](../USAGE.md#jena-queries-and-updates)).
+- **Small single-JVM lookups:** Jena TIM leads microsecond single-call lookups because
+  Sparkles crosses JNI on each call, while Sparkles leads joins, aggregations and bulk loads
   ([known tradeoffs](../BENCHMARKS.md#known-tradeoffs)).
 
 ## Feature mapping

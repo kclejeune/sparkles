@@ -8,8 +8,7 @@ This transitional status index is being retired as capability ratings and limits
 each feature's guide. Start with the [feature index](FEATURES.md) to locate the guide for a
 workflow, the [engine comparison](COMPARISON.md) for peer tradeoffs and the
 [feature](guides-limitations.md) and [storage](architecture-limitations.md) limitation pages
-for operational bounds. Existing routes and headings remain here while that transition
-completes.
+for operational bounds.
 
 ## Capability status
 

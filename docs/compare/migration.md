@@ -46,8 +46,9 @@ control and vendor extensions stay outside the dump, so configure
   ([Blazegraph and GraphDB guide](blazegraph-and-graphdb.md)).
 - **Stardog:** replace live virtual SQL graphs with mapped loads, translate ICV constraints to
   SHACL and port stored queries ([Stardog guide](stardog.md)).
-- **Property graphs and Neo4j:** map nodes, labels and edge properties to RDF 1.2 triple terms
-  and translate Cypher to SPARQL ([property graphs and Neo4j guide](property-graphs.md)).
+- **Property graphs and Neo4j:** map nodes, labels and edge properties to RDF classes,
+  predicates and claim nodes or RDF 1.2 triple terms and translate Cypher to SPARQL
+  ([property graphs and Neo4j guide](property-graphs.md)).
 - **Fluree:** export RDF data, review unsigned commits and single-writer boundaries in
   [Sparkles versus Fluree](../COMPARISON.md#vs-fluree) and rewrite JSON-LD queries in SPARQL.
 

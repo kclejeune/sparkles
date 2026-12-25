@@ -101,8 +101,8 @@ spelling alongside counts ([Benchmarks](BENCHMARKS.md#workload-summaries),
 
 - **Memory and cold reads:** QLever 0.5.48 used less peak RSS under 16 concurrent readers at
   1.05M and 10.5M triples ([known tradeoffs](BENCHMARKS.md#known-tradeoffs)).
-- **Persistent updates:** reference QLever kept updates in memory and exceeded 27 GiB under
-  sustained writes; Sparkles syncs WAL writes and compacts deltas online
+- **Persistent updates:** reference QLever kept updates in memory and reached 27 GiB RSS in a
+  one-minute write smoke run; Sparkles syncs WAL writes and compacts deltas online
   ([compaction](storage/README.md#compaction-clones-and-integrity)).
 - **Streaming joins:** [automatic execution](querying/README.md#planning-and-execution) streams
   eligible reads; write transactions refuse explicit streaming requests.
@@ -160,10 +160,10 @@ for full migration guides.
   `bds:search` and GAS programs with [full-text](search/README.md#full-text-search) and
   [graph algorithms](search/README.md#graph-algorithms). High-availability write quorums have
   no equivalent.
-- **Ontotext GraphDB:** SPARQL, RDFS/RL rules and SHACL move cleanly; clusters, Elasticsearch
-  or Solr connectors, Ontop virtual SQL graphs and Kafka connectors have no drop-in match,
-  while Sparkles removes GraphDB Free's two-query cap and embeds OWL 2 EL/DL, branches and
-  Tantivy/HNSW/GeoSPARQL indexes.
+- **Ontotext GraphDB:** SPARQL, RDFS/RL rules and SHACL move cleanly; multi-node clusters,
+  Elasticsearch or Solr connectors, Ontop virtual SQL graphs and Kafka connectors have no
+  drop-in match, while Sparkles embeds OWL 2 EL/DL classification, branches and
+  Tantivy/HNSW/GeoSPARQL indexes in one Apache-2.0 binary.
 - **Stardog:** SPARQL, OWL 2 profiles and SHACL/ICV constraints map directly; live virtual
   SQL graphs, the BI/SQL endpoint and clusters have no direct match, so relational data loads
   through [R2RML, RML or YARRRML mappings](USAGE.md#mappings-r2rml-rml-and-yarrrml).
@@ -241,8 +241,9 @@ No published benchmarks compare Sparkles against Neo4j. See
 ### GeoSPARQL
 
 - **Geodesics and CRS:** WGS 84 geodesics are default (set `"distance": "haversine"` in
-  `geo.json` for Jena spherical distance). Axis order follows the CRS; unknown CRS values stay
-  planar outside the index.
+  `geo.json` for Jena spherical distance). Coordinate order follows the CRS (EPSG:4326 uses
+  latitude then longitude, while the legacy EPSG:4326 URI maps to CRS84), and unknown CRS
+  values stay planar outside the index.
 - **Topology and rewrites:** empty geometries satisfy `sfDisjoint`, equal points satisfy
   `sfEquals` and curve crossing uses `0********`. Spatial indexing preserves asserted-triple
   semantics until `"queryRewrite": true` is set.

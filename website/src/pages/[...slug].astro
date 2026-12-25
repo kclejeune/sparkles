@@ -1,5 +1,5 @@
 ---
-import { DOC_PAGES, sidebarLabels } from "../lib/docs-manifest";
+import { DOC_PAGES } from "../lib/docs-manifest";
 import { workloadLinks } from "../lib/docs-source";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
@@ -31,13 +31,7 @@ const currentSlug = stripBase(Astro.url.pathname, import.meta.env.BASE_URL).repl
 const { sidebar: sidebarOn, tableOfContents: tocOn } = await getRouteFlags(entry);
 
 // Keep all top-level sections navigable in the sidebar while header links highlight the active area.
-const shownSections = sidebarLabels(currentSlug);
-const sidebar = sidebarOn
-  ? await getSidebar(currentSlug, {
-      collection: entry.collection,
-      transform: ({ tree }) => tree.filter((item) => item.type !== "group" || shownSections.has(item.label)),
-    })
-  : false;
+const sidebar = sidebarOn ? await getSidebar(currentSlug, { collection: entry.collection }) : false;
 const prevNext = await getPrevNext(currentSlug, {
   sidebarTree: sidebar === false ? [] : sidebar,
   overrides: { prev: entry.data.prev, next: entry.data.next },

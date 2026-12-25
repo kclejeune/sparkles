@@ -14,18 +14,17 @@ your own queries before cutting over.
 ## Positioning and tradeoffs
 
 - **Blazegraph:** an open-source Java triplestore widely deployed in legacy Wikidata Query
-  Service instances, offering custom query hints, Gather-Apply-Scatter (GAS) graph programs
-  and a high-availability quorum mode. Upstream maintenance has stalled, leaving newer
-  SPARQL 1.2, SHACL and OWL 2 features unavailable.
+  Service instances, built on RDF 1.1 and SPARQL 1.1 with custom query hints,
+  Gather-Apply-Scatter (GAS) graph programs and a quorum-replicated high-availability mode,
+  without newer RDF 1.2 or SHACL features.
 - **Ontotext GraphDB:** a commercial Java RDF store providing multi-node clusters,
   Elasticsearch and Solr connectors, Ontop-based virtual SQL graphs, Kafka integration and an
-  enterprise workbench with federation support. GraphDB Free caps concurrent query execution
-  at two queries.
-- **Sparkles:** an Apache-2.0 Rust binary with unrestricted query concurrency, native OWL 2
-  EL, RL, QL and DL reasoning, SHACL and ShEx write guards, commit-level branches and
-  embedded Tantivy, HNSW vector and GeoSPARQL indexes. Sparkles uses a single writer per
-  dataset with optional asynchronous read replicas and does not provide multi-node consensus
-  clustering, live virtual SQL graphs or external Elasticsearch connectors.
+  enterprise workbench with federation support.
+- **Sparkles:** an Apache-2.0 Rust binary with native OWL 2 EL, RL, QL and DL reasoning, SHACL
+  and ShEx write guards, commit-level branches and embedded Tantivy, HNSW vector and GeoSPARQL
+  indexes. Sparkles uses a single writer per dataset with optional asynchronous read replicas
+  and does not provide multi-node consensus clustering, live virtual SQL graphs or external
+  Elasticsearch connectors.
 
 ## Moving from Blazegraph
 
@@ -44,13 +43,15 @@ your own queries before cutting over.
    - **GAS graph traversals:** translate breadth-first, shortest-path and PageRank workloads
      to [path search](../search/README.md#path-search) and
      [graph algorithms](../guides/analyze.md).
-   - **Reification and statement metadata:** Blazegraph RDR (`<< s p o >>`) maps directly to
-     RDF 1.2 triple terms; check syntax differences in
+   - **Reification and statement metadata:** Blazegraph RDR places statements directly in
+     subject position, whereas RDF 1.2 places triple terms in object position linked via
+     `rdf:reifies`; verify that your export format preserves statement annotations (plain
+     N-Quads exports drop RDR annotations unless converted) and rewrite RDR queries for
      [RDF 1.2 formats](../querying/formats-and-tooling.md#rdf-12-and-result-formats).
 4. Replace high-availability write quorums with a single primary writer backed by
    [asynchronous read replicas](../operations/README.md#replication) and
-   [incremental backups](../operations/README.md#backups), or keep Blazegraph where
-   multi-master failover is mandatory.
+   [incremental backups](../operations/README.md#backups), or keep Blazegraph where quorum
+   leader failover is mandatory.
 
 ## Moving from Ontotext GraphDB
 

@@ -13,12 +13,11 @@ own queries on target hardware before committing to a migration.
 
 ## Positioning and tradeoffs
 
-- **Where Stardog differs:** Stardog provides live virtual graphs over relational databases
-  and cloud warehouses, a BI/SQL endpoint for reporting tools, integrated clustering with
-  automatic failover and commercial enterprise support.
-- **Where Sparkles fits:** Sparkles ships in one Apache-2.0 binary with native OWL 2 EL, RL,
-  QL and DL classification, incremental views, Git-like dataset branches with dry-run write
-  previews, embedded full-text, vector and GeoSPARQL indexes and scoped MCP and Ask workflows.
+- **Stardog strengths:** live virtual graphs over relational databases and cloud warehouses, a
+  BI/SQL endpoint for reporting tools, clustered high availability and commercial support.
+- **Sparkles scope:** one Apache-2.0 binary with native OWL 2 EL, RL, QL and DL
+  classification, incremental views, Git-like dataset branches with dry-run write previews,
+  embedded full-text, vector and GeoSPARQL indexes and scoped MCP and Ask workflows.
 - **Architectural boundaries:** Sparkles runs one writer per dataset with optional
   asynchronous read replicas and manual promotion, does not serve live virtual SQL graphs and
   does not expose a SQL/BI wire protocol.

@@ -35,7 +35,9 @@ flowchart LR
 1. Export nodes and relationships from Neo4j as CSV or Parquet files with stable node IDs.
 2. Convert tables directly with CSV loading for prototypes, or write a
    [YARRRML or RML mapping](../USAGE.md#mappings-r2rml-rml-and-yarrrml) to assign stable IRIs,
-   `rdf:type` classes and RDF 1.2 edge annotations.
+   `rdf:type` classes and explicit relationship or claim nodes for edge properties (RML-star is
+   unimplemented; load RDF 1.2 triple terms directly from RDF 1.2 Turtle or N-Quads or write
+   them via SPARQL Update).
 3. Load the mapped data into a fresh store.
 
    ```sh
@@ -70,9 +72,11 @@ SELECT ?personName ?orgName WHERE {
 LIMIT 20
 ```
 
-- **Variable-length paths:** rewrite `-[:KNOWS*1..4]->` to SPARQL property paths (`ex:knows+`)
-  or [path search](../search/README.md#path-search) when the query needs the edge sequence or
-  shortest weighted walk.
+- **Variable-length paths:** rewrite bounded `-[:KNOWS*1..4]->` to
+  `ex:knows/ex:knows?/ex:knows?/ex:knows?` or use [path search](../search/README.md#path-search)
+  with `path:maxLength 4` when the query needs the edge sequence or shortest weighted walk.
+  Cypher returns one row per matching path, whereas SPARQL property paths deduplicate endpoints
+  unless rewritten as explicit path-search or fixed-hop joins.
 - **Graph algorithms:** map PageRank, connected components, BFS, label propagation, triangle
   count, k-core and FastRP to [Sparkles graph algorithms](../guides/analyze.md).
 - **Hybrid search:** combine graph patterns with embedded

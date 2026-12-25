@@ -109,8 +109,9 @@ The section compares engines fairly and plans a move from one of them. It links 
 Benchmarks for numbers.
 
 - Owns `docs/COMPARISON.md` and `docs/compare/`.
-- Needs a page per source system where the steps outgrow `migration.md`, starting with
-  Fuseki and Jena, whose steps are in `docs/USAGE.md`.
+- Ships `migration.md` alongside source-system guides (`fuseki-and-jena.md`,
+  `qlever-and-oxigraph.md`, `blazegraph-and-graphdb.md`, `stardog.md` and
+  `property-graphs.md`).
 
 ## Page moves
 

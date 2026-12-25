@@ -395,11 +395,6 @@ export function primaryNavigation(pathname: string) {
   });
 }
 
-/** The labels of every top-level sidebar section, keeping Benchmarks and Compare navigable alongside Docs. */
-export function sidebarLabels(_pathname: string): ReadonlySet<string> {
-  return new Set(DOC_SECTIONS.map(({ label }) => label));
-}
-
 type SidebarConfigItem = string | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean };
 
 function sidebarGroup(section: DocSection): SidebarConfigItem {
