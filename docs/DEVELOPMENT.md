@@ -886,9 +886,11 @@ The library also exports hand-written JNI entry points for the reads that small 
 make most often (`crates/sparkles-ffi/src/jni_calls.rs`). The Kotlin side of them is
 `SparklesJni` in `jvm/sparkles-jena/src/ffi/kotlin`. They are in the same library file,
 which `SparklesJni` loads a second time with `System.load` so that the JVM binds them, and
-they work on the objects UniFFI made. The `ffiBindings` Gradle task adds a helper that
-borrows an object's handle to every generated class, and it sends the frees of read
-transactions, queries and cursors through JNI. The task fails the build when the
+they work on the objects UniFFI made. Their signatures name the transparent wrappers of
+`crates/sparkles-ffi/src/jni_calls/typed.rs`, which hold every JNI call and refuse a zero
+handle and one with UniFFI's mark of a foreign handle. The `ffiBindings` Gradle task adds
+a helper that borrows an object's handle to every generated class, and it sends the frees
+of read transactions, queries and cursors through JNI. The task fails the build when the
 generated code does not have the shape it expects, as after a UniFFI upgrade. The system
 property `sparkles.jni=false` keeps every call on UniFFI, and a list of `read`,
 `contains`, `count`, `find`, `query` and `write` turns on only those groups. A pattern
