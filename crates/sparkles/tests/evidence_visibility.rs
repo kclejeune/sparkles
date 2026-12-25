@@ -876,6 +876,49 @@ fn diff_changes_history_and_incremental_views_enforce_support_visibility() {
         "expected NotPermitted for history_changes(), got {hq_err:?}"
     );
 
+    // The feed of one graph and the periods read the same records, and refuse them too.
+    let output = GraphName::NamedNode(iri(OUTPUT));
+    let feed = |graphs: Option<Arc<GraphAccess>>| {
+        ds.store().graph_changes(
+            c0,
+            &output,
+            &sparkles::store::ChangesOptions {
+                graphs,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(
+        feed(Some(reader_a.clone())),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(!feed(None).unwrap().commits.is_empty());
+    let periods = |access: Option<Arc<GraphAccess>>| {
+        ds.store().history_periods(&sparkles::store::HistoryQuery {
+            graphs: vec![output.clone()],
+            access,
+            ..Default::default()
+        })
+    };
+    assert!(matches!(
+        periods(Some(reader_a.clone())),
+        Err(Error::NotPermitted(_))
+    ));
+    assert_eq!(periods(None).unwrap().periods.len(), 2);
+    let call = "SELECT ?o { SERVICE <urn:x-sparkles:history#periods> { << ?s ?p ?o >> \
+                <urn:x-sparkles:history#from> ?f } }";
+    let e = sparkles::sparql::query(
+        ds.store().snapshot(),
+        call,
+        &QueryOptions {
+            graphs: Some(reader_a.clone()),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("expected NotPermitted for hist:periods");
+    assert!(matches!(e, Error::NotPermitted(_)), "{e:?}");
+
     // 4. Incremental Circuit build and advance enforce support-aware visibility even when
     //    compiled without whole-query mode.
     let query_str =

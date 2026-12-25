@@ -1,7 +1,6 @@
 # F06: Named snapshots and point-in-time queries
 
-> **Status:** implemented in part (Phases 1–3, with full-text search at pins and pin
-> rebasing deferred)
+> **Status:** implemented (Phases 1–3 and the history extensions of item 52)
 >
 > **Phases:** Phase 1 shipped. It covers point-in-time reads with `?at=`, named
 > snapshots, the `keepCommits`/`keepAge` retention window, `/$/snapshots`, `/$/history`,
@@ -10,7 +9,9 @@
 > in-memory datasets, `at` on more endpoints, history metrics, and the UI's snapshot
 > panel and `at` selector. Its replay speedups and warm pins came after the rest,
 > together with RDF Patch output for diffs and a change feed. Phase 3 shipped the change
-> log and history queries (§11). Full-text search at pins and pin rebasing are deferred.
+> log and history queries (§11). Later work added full-text search at pins, pin
+> rebasing, periods per quad, states rebuilt from the change log, change feeds per graph
+> and settings history.
 >
 > **User docs:** [API: Point-in-time reads and snapshots](../API.md#point-in-time-reads-and-snapshots) ·
 > [API: History queries](../API.md#history-queries) ·
@@ -1213,7 +1214,8 @@ as a gap. An in-memory dataset keeps the same records in memory, at most 64 MiB.
 materialize states from the retained generations, and a state the generations no longer
 hold cannot be read even when the log has its changes. Rebuilding a state from the log
 would need a checkpoint to start from, which is alternative B of §5.2 in full, and it
-stays out of scope.
+stays out of scope. The [history extensions](#history-extensions-item-52) later lifted
+this limit where the log is complete, with the next retained state as the checkpoint.
 
 ### 11.4 History queries
 
@@ -1322,7 +1324,8 @@ past commit keeps answering `501`.
 * **Valid-time periods per quad** (one row per version with a start and an end) as the
   primary output. Periods follow from the change rows by pairing each addition with the
   next removal of the same quad, and their open ends need the state at the range's
-  edges. They are left to queries over the change rows.
+  edges. They are left to queries over the change rows. `hist:periods` later added them
+  beside the change rows ([Outcome](#history-extensions-item-52)).
 
 ### 11.8 Acceptance tests
 
@@ -1699,7 +1702,8 @@ gaps and the commit watch. `http/diff_tests.rs` covers the patch formats, the fe
 JSON and patches, long polling, server-sent events with `Last-Event-ID`, the budget,
 `410` and warm pins over HTTP. Unit tests cover the index and the Thrift encoding.
 
-**Still not built.** The feed is per dataset, not per graph. Phase 3 was later work at
+**Not built then.** The feed was per dataset, not per graph, until the
+[history extensions](#history-extensions-item-52). Phase 3 was later work at
 the time and has since landed, as the Phase 3 section describes. Applying RDF Patch came later with [F10](F10-replication.md) Phase 1, at
 `/{ds}/patch`. Clones into an in-memory dataset came with
 [C06](C06-clone-to-sandbox.md).
@@ -1822,9 +1826,8 @@ per lookup, unbound values and the errors.
 snapshot text-index restore from history-enabled backups, and concurrent indexed snapshot
 builds have landed (`commands/snapshot.rs`, `history.rs`, `text_pins.rs`).
 
-**Not built (Wave G).** Per-quad periods (`hist:periods`), point-in-time reads rebuilt
-from the change log (`reconstructableFromLog`), per-graph change feeds, and settings
-history (`settings-log.jsonl`) remain deferred to Wave G under item 52.
+Per-quad periods, point-in-time reads rebuilt from the change log, per-graph change feeds
+and settings history landed with the [history extensions](#history-extensions-item-52).
 
 **Later additions (2026-10-03).** The MCP read tools take `at` and read past states as
 `?at=` does, and the MCP tool `list_changes` runs the history query of
@@ -1945,6 +1948,63 @@ pins (§11.6) is listed with F03's follow-ups.
   dataset with its time, author, layer, the changed keys and their old and new values
   (secrets redacted), retained by count or age, and `GET /$/settings/{ds}/history`
   lists it.
+
+### History extensions (item 52)
+
+The four extensions of item 52 that the roadmap follow-ups above describe have landed.
+
+**Periods.** `Store::history_periods` (`store::history_periods`) folds the change log's
+records of each matching quad, in commit order, and reads the state at the head of the
+query to decide which quads still hold. `SERVICE hist:periods`, `GET /{ds}/history` with
+`periods=true` and `sparkles history --periods` return them. An unrecorded commit inside a
+period splits it into one with an unknown end and one with an unknown start, since the
+quad can have been removed and added again. A quad that no record mentions is listed from
+the state with an unknown start when the log does not reach back to the first commit. The
+fold holds the matching changes of the whole log in memory and is refused with a budget
+error past the history cache's capacity. A streaming fold would need the log sorted by
+quad, which it is not. `hist:from` and `hist:to` are outputs in `hist:periods`, so a
+range of commits is a `FILTER`, or `from` and `to` over HTTP.
+
+**Expired states.** `Store::snapshot_at` falls back to `store::reconstruct` when no
+retained generation holds the commit. It takes the next retained state and undoes the
+recorded commits in between as a delta over that state's files, charges the delta to the
+history cache's budget and keeps the result in the cache. The error for a commit out of
+reach names the unrecorded commits. `Store::reconstructable_from_log` lists the ranges,
+and `/$/history/{ds}`, `sparkles snapshot history` and the Python binding report them as
+`reconstructableFromLog`. `reconstructable` and `oldestReconstructable` keep their meaning,
+the states that are kept. `Accept-Datetime` and clones use the rebuilt states too. The
+change log is on by default, so many commits that answered `410` after a compaction can
+now be read. Two concurrent reads of one expired commit can both rebuild it. A follower
+that adopts another copy of the commit it is at drops its change log first, because the
+records may not fit the adopted state.
+
+**One graph's feed.** `Store::graph_changes` and `/{ds}/changes?graph=` list the commits
+that touch one graph. The index of a sealed segment already held the graph of every
+change, so the file format did not change. The feed reads the posting list of the graph
+and visits only the records it names, instead of filtering every page. A page passes over
+at most 65,536 commits. `next` and an id-only server-sent event move the cursor over
+commits that the feed does not list. Shared pages are keyed by the graph as well. A graph
+the caller may not read has the feed of a graph that does not exist.
+
+**Settings history.** `settings/log.rs` appends each change of a runtime layer to
+`settings-log.jsonl` after the change is stored, and `GET /$/settings/{ds}/history` lists
+the newest first. It needs `admin` on the whole dataset. The first line is a header with
+the format version, 1. A file of a later version is refused, both for the listing and for
+a settings change that would have to be recorded in it, before the change is applied. The
+log keeps 1,000 changes and at most 16 MiB. Retention by age was not built. Members named
+as secrets and the user information of URLs are redacted, although dataset settings refuse
+to hold secrets in the first place. Changes of the declared settings file, the bindings'
+own setters, restores and the prefixes of loaded data are not recorded (item 1805).
+
+**Tests.** `history_log.rs` compares periods with every state they cover, checks the
+unknown bounds around unrecorded commits, access views and the budget, and compares the
+feed of each graph with the filtered feed of the dataset, in pages of several sizes, with
+the log on and off. It also checks that a hidden graph and an absent one have the same
+feed. Rebuilt states are compared with the states that were live, over random histories.
+The HTTP tests cover the parameters, long polls and event streams of one graph, a caller
+limited to some graphs on all three reads, and the settings history with its redaction,
+retention and versions. No measurements were made. The feed of one graph and the rebuilt
+states carry no performance claim.
 
 ### Bounded read-view preparation
 

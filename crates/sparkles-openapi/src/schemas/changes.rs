@@ -55,10 +55,11 @@ fn changes(put: &mut dyn FnMut(&str, J)) {
         *"datasetId": string(),
         *"after": int() => "The commit the page starts after.",
         *"next": int() => "The commit to ask after next.",
+        "graph": nullable("string") => "In the feed of one graph, the graph in N-Triples syntax, `null` for the default graph.",
         *"head": sref("Commit"),
         *"commits": array(obj_schema! {
             *"commit": sref("Commit"),
-            "added": int() => "Left out of an incomplete commit for a caller limited to some graphs.",
+            "added": int() => "Left out of an incomplete commit when only the counts of the whole commit are known and the caller or the feed is limited to some graphs.",
             "removed": int(),
             *"complete": boolean() => "False for a commit whose changes are not listed: over the rows budget, or a bulk commit the change log holds only the counts of.",
             "changes": sref_array("ChangedQuad"),

@@ -462,16 +462,7 @@ impl Store {
         let head = self.head_commit();
         #[cfg(test)]
         history_admission_tests::observe(history_admission_tests::Phase::BeforeAdmission);
-        if q.access
-            .as_ref()
-            .is_some_and(|a| self.has_evidence_visibility_for_access(a))
-        {
-            return Err(Error::NotPermitted(
-                "history queries are not available to a caller whose view is subject to \
-                 support-aware projection visibility"
-                    .into(),
-            ));
-        }
+        self.admit_history(q.access.as_deref())?;
         #[cfg(test)]
         history_admission_tests::observe(history_admission_tests::Phase::AfterAdmission);
         let Some(log) = &self.changelog else {
@@ -479,6 +470,28 @@ impl Store {
                 "this store has no change log".into(),
             ));
         };
+        log.query(&self.resolve_bounds(q, head)?, head.seq)
+    }
+
+    /// Refuse a caller whose view evidence settings decide: what it could see of a past
+    /// state would need the evidence of that state.
+    pub(super) fn admit_history(&self, access: Option<&crate::access::GraphAccess>) -> Result<()> {
+        if access.is_some_and(|a| self.has_evidence_visibility_for_access(a)) {
+            return Err(Error::NotPermitted(
+                "history queries are not available to a caller whose view is subject to \
+                 support-aware projection visibility"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The query with the selectors of its bounds resolved.
+    pub(super) fn resolve_bounds(
+        &self,
+        q: &HistoryQuery,
+        head: CommitInfo,
+    ) -> Result<HistoryQuery> {
         let resolve = |b: &Option<HistoryBound>| -> Result<Option<HistoryBound>> {
             Ok(match b {
                 Some(HistoryBound::At(a)) => Some(match a {
@@ -488,12 +501,11 @@ impl Store {
                 b => b.clone(),
             })
         };
-        let q = HistoryQuery {
+        Ok(HistoryQuery {
             from: resolve(&q.from)?,
             to: resolve(&q.to)?,
             ..q.clone()
-        };
-        log.query(&q, head.seq)
+        })
     }
 
     /// Read commit or time bounds through the published head without taking the

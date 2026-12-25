@@ -77,7 +77,8 @@ sorts and other eligible operators [spill to disk](querying/README.md#disk-spill
 ## Storage and history
 
 Each commit has a number, and an earlier commit stays readable while its data is
-retained. Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots) when an
+retained or the [change log](storage/versioning.md#time-travel-and-snapshots) records
+every commit after it. Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots) when an
 earlier answer must survive compaction. Include the text index in the snapshot if the
 query uses full-text search.
 
@@ -85,7 +86,7 @@ query uses full-text search.
 |---|---|
 | Isolate and review changes | [Branches](storage/versioning.md#branches-and-merges) hold proposed changes to data and schema. Compare the graphs, then merge. |
 | Copy a dataset | A [clone](API.md#clone) is an independent sandbox that keeps the source's write-time validation and stored queries, and its [job records](API.md#job-records-in-a-clone) on request. An [archive transfer](API.md#archive-transfer) copies a branch or commit to another server, and either side can cancel it. |
-| Follow changes | The [change feed and history queries](storage/versioning.md#diffs-change-feeds-and-history-queries) report what each commit added and removed. |
+| Follow changes | The [change feed and history queries](storage/versioning.md#diffs-change-feeds-and-history-queries) report what each commit added and removed, for a dataset or one graph, and the periods that each quad held. |
 | Work with Git | [Git sync](storage/versioning.md#git-serialization-and-export) exports a branch or imports a ref. Each dataset can use its own repository root, and signed webhooks can trigger a sync. |
 | Load and compact | The [storage guide](storage/README.md#storage-and-indexes) covers bulk loading and indexes. Loads, compactions, index builds, clones, dumps and backups report their [phase and, for counted work, the predicted remaining time](API.md#task-progress). [Compaction](USAGE.md#automatic-compaction) runs in the background on a server and is opt-in for embedded stores. |
 | Convert JSON or tables | [Stored mappings](API.md#stored-mappings) convert source records to RDF, keep the spelling of JSON numbers and run as cancellable tasks. Function maps cover the SPARQL 1.1 functions. The [Mappings page](visualization/ontology-workbench.md#stored-mappings) edits, previews and runs them. |

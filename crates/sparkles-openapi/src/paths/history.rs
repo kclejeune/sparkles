@@ -312,11 +312,13 @@ pub(super) fn history(p: &mut Paths) {
             .errors(&[400, 408, 409, 410, 507]);
 
         GET "/{ds}/changes" => "changes", "Change feed"
-            .doc("The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events.")
+            .doc("The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events. With `graph` or `default` the feed has the commits that touch one graph and their changes there, and `next` still counts every commit of the dataset.")
             .see("change-feed")
             .q_str("after", "The commit to start after; the head by default.")
             .query("limit", int_range(1, 1000).default_val(100), "The most commits listed.")
             .query("wait", num().max(60), "Seconds to wait for a commit.")
+            .q_str("graph", "Only the changes in this graph: a graph IRI, or `default`.")
+            .q_bool("default", "Only the changes in the default graph.")
             .param("format")
             .hdr_str("Last-Event-ID", "Resume an event stream after this commit.")
             .resp_h("200", "The commits.", Some(props! {
@@ -331,7 +333,7 @@ pub(super) fn history(p: &mut Paths) {
             .paginated("seq", &["after", "limit"], "next");
 
         GET "/{ds}/history" => "historyChanges", "History query"
-            .doc("The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat.")
+            .doc("The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat. With `periods=true` the answer lists in `periods` the ranges of commits during which each matching quad held, and no changes.")
             .see("history-queries")
             .q_str("subject", "A subject term; repeat for several.")
             .q_str("predicate", "A predicate IRI; repeat for several.")
@@ -341,9 +343,10 @@ pub(super) fn history(p: &mut Paths) {
             .q_str("to", "A selector of the last commit read; the head by default.")
             .q_enum("op", &["add", "remove"], "Only additions or only removals.")
             .query("order", string_enum(&["asc", "desc"]).default_val("asc"), "Oldest or newest commits first.")
-            .query("limit", int1().default_val(1000), "The most changes listed, at most `--max-rows`.")
+            .query("limit", int1().default_val(1000), "The most changes or periods listed, at most `--max-rows`.")
+            .q_bool("periods", "List the periods of the quads. Not with `op` or `order`.")
             .ok("The changes, and the commits whose changes are not recorded.", "HistoryChanges")
-            .errors(&[400, 501]);
+            .errors(&[400, 501, 507]);
     }}
 }
 

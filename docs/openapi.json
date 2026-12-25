@@ -5649,7 +5649,7 @@
             "items": {
               "properties": {
                 "added": {
-                  "description": "Left out of an incomplete commit for a caller limited to some graphs.",
+                  "description": "Left out of an incomplete commit when only the counts of the whole commit are known and the caller or the feed is limited to some graphs.",
                   "type": "integer"
                 },
                 "changes": {
@@ -5682,6 +5682,13 @@
           },
           "datasetId": {
             "type": "string"
+          },
+          "graph": {
+            "description": "In the feed of one graph, the graph in N-Triples syntax, `null` for the default graph.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "head": {
             "$ref": "#/components/schemas/Commit"
@@ -17040,6 +17047,7 @@
         },
         "properties": {
           "changes": {
+            "description": "Empty with `periods=true`.",
             "items": {
               "properties": {
                 "author": {
@@ -17106,6 +17114,63 @@
           },
           "head": {
             "type": "integer"
+          },
+          "periods": {
+            "description": "With `periods=true`: the ranges of commits during which each quad held.",
+            "items": {
+              "properties": {
+                "from": {
+                  "description": "The commit that added the quad, `null` when it is not known.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "fromUnknown": {
+                  "description": "The quad held before the first commit it can be followed from.",
+                  "type": "boolean"
+                },
+                "graph": {
+                  "description": "`null` for the default graph.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "object": {
+                  "type": "string"
+                },
+                "predicate": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "to": {
+                  "description": "The last commit whose state had the quad. `null` while it still holds at `head`, and when the end is not known.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "toUnknown": {
+                  "description": "A commit whose changes are not recorded came while the quad held, so its removal may have been missed.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "subject",
+                "predicate",
+                "object",
+                "graph",
+                "from",
+                "fromUnknown",
+                "to",
+                "toUnknown"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           },
           "to": {
             "type": "integer"
@@ -81855,7 +81920,7 @@
     },
     "/{ds}/changes": {
       "get": {
-        "description": "The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events.",
+        "description": "The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events. With `graph` or `default` the feed has the commits that touch one graph and their changes there, and `next` still counts every commit of the dataset.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-feed"
         },
@@ -81890,6 +81955,22 @@
             "schema": {
               "maximum": 60,
               "type": "number"
+            }
+          },
+          {
+            "description": "Only the changes in this graph: a graph IRI, or `default`.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the changes in the default graph.",
+            "in": "query",
+            "name": "default",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -86075,7 +86156,7 @@
     },
     "/{ds}/history": {
       "get": {
-        "description": "The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat.",
+        "description": "The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat. With `periods=true` the answer lists in `periods` the ranges of commits during which each matching quad held, and no changes.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#history-queries"
         },
@@ -86158,13 +86239,21 @@
             }
           },
           {
-            "description": "The most changes listed, at most `--max-rows`.",
+            "description": "The most changes or periods listed, at most `--max-rows`.",
             "in": "query",
             "name": "limit",
             "schema": {
               "default": 1000,
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "List the periods of the quads. Not with `op` or `order`.",
+            "in": "query",
+            "name": "periods",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -86193,6 +86282,9 @@
           },
           "501": {
             "$ref": "#/components/responses/NotImplemented"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           },
           "default": {
             "$ref": "#/components/responses/Error"

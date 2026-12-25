@@ -655,6 +655,7 @@ fn history_svc_slot_and_bind_propagate_memory_error() {
         to_var: None,
         limit: None,
         descending: false,
+        periods: None,
         inputs: vec![v_s],
     };
 
@@ -1053,6 +1054,7 @@ fn remote_and_history_consumers_retain_decoded_output_credit_until_release() {
             to_var: None,
             limit: None,
             descending: false,
+            periods: None,
             inputs: vec![v_s],
         };
         let baseline = ctx.live_bytes();

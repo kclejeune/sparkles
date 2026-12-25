@@ -637,6 +637,110 @@ async fn schema_explain_text_and_diff_cover_the_view() {
     assert_eq!(f["commits"][0]["changes"], serde_json::json!([]), "{f}");
 }
 
+/// The feed of one graph, periods and states rebuilt from the change log keep to the
+/// graphs that the caller reads, and answer for a hidden graph as for an absent one.
+#[tokio::test]
+async fn history_from_the_change_log_keeps_to_the_view() {
+    let s = server();
+    let ds = s.state.get("graphs").unwrap();
+    for up in [
+        "INSERT DATA { GRAPH <http://ex/b/1> { <http://ex/x> <http://ex/p> 1 } \
+         GRAPH <http://ex/a/2> { <http://ex/x> <http://ex/p> 2 } }",
+        "INSERT DATA { GRAPH <http://ex/b/1> { <http://ex/y> <http://ex/p> 3 } }",
+        "DELETE DATA { GRAPH <http://ex/b/1> { <http://ex/x> <http://ex/p> 1 } \
+         GRAPH <http://ex/a/2> { <http://ex/x> <http://ex/p> 2 } }",
+    ] {
+        assert_eq!(
+            update_as(&s.app, "graphs", &b("gfull"), up).await.status,
+            StatusCode::OK
+        );
+    }
+    let get = |u: String, user: &'static str| {
+        let app = s.app.clone();
+        async move { call(&app, "GET", &u, &[("authorization", &b(user))], "").await }
+    };
+    let (hidden, absent) = ("http://ex/b/1", "http://ex/zzz");
+    for compacted in [false, true] {
+        if compacted {
+            ds.store.compact().unwrap();
+            let kept = ds.store.history().reconstructable;
+            assert!(!kept.iter().any(|&(a, b)| (a..=b).contains(&2)), "{kept:?}");
+        }
+        // one graph's feed
+        let feed = |g: &str| format!("/graphs/changes?after=1&graph={}", enc(g));
+        let f = get(feed("http://ex/a/2"), "gra").await.json();
+        let seqs: Vec<_> = f["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["commit"]["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, [2, 4], "{f}");
+        assert!(f["commits"][0]["commit"].get("quads").is_none(), "{f}");
+        let of = |g: &'static str, user: &'static str| {
+            let r = get(feed(g), user);
+            async move {
+                let r = r.await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+                r.text().replace(g, "G")
+            }
+        };
+        assert_eq!(of(hidden, "gra").await, of(absent, "gra").await);
+        assert_ne!(of(hidden, "gfull").await, of(absent, "gfull").await);
+        // periods
+        let periods = |g: &str| format!("/graphs/history?periods=true&graph={}", enc(g));
+        let j = get(periods("http://ex/a/2"), "gra").await.json();
+        // besides the quad of the graph that commit 1 loaded
+        let bounds: Vec<_> = j["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["from"].as_u64(), p["to"].as_u64()))
+            .collect();
+        assert_eq!(bounds.len(), 2, "{j}");
+        assert!(bounds.contains(&(Some(2), Some(3))), "{j}");
+        let of = |g: &'static str| {
+            let r = get(periods(g), "gra");
+            async move { r.await.text() }
+        };
+        assert_eq!(of(hidden).await, of(absent).await);
+        let all = get("/graphs/history?periods=true".into(), "gra")
+            .await
+            .text();
+        assert!(all.contains("ex/a/2") && !all.contains("ex/b/1"), "{all}");
+        let q = "PREFIX hist: <urn:x-sparkles:history#> SELECT ?g { SERVICE hist:periods { \
+                 << ?s ?p ?o >> hist:graph ?g } FILTER(BOUND(?g)) }";
+        let seen = column(&s.app, "gra", q).await.unwrap();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|g| !g.contains("ex/b")),
+            "{seen:?}"
+        );
+        // the state at commit 2, which only the change log has after the compaction
+        let at = |user: &'static str| {
+            get(
+                format!(
+                    "/graphs/sparql?at=2&query={}",
+                    enc("SELECT ?g ?s { GRAPH ?g { ?s ?p ?o } }")
+                ),
+                user,
+            )
+        };
+        let r = at("gra").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert!(
+            r.text().contains("ex/a/2") && !r.text().contains("ex/b/1"),
+            "{}",
+            r.text()
+        );
+        assert!(at("gfull").await.text().contains("ex/b/1"));
+        let export = get("/graphs/data?at=2".into(), "gra").await.text();
+        assert!(
+            export.contains(r"ex:a\/2") && !export.contains(r"ex:b\/1"),
+            "{export}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn drafted_shapes_cover_the_view() {
     let s = server();

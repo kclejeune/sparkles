@@ -719,7 +719,8 @@ pub enum Kind {
     /// paths as solutions (`SERVICE path:search`); child 0, if any, is the rest of the
     /// group, which binds the source or the target
     PathSearch(Box<super::pathsearch::PathSearchSpec>),
-    /// the recorded changes of the dataset (`SERVICE hist:changes`)
+    /// the recorded changes of the dataset (`SERVICE hist:changes`), or the periods of its
+    /// quads (`SERVICE hist:periods`)
     HistoryChanges(Box<super::history_svc::HistorySpec>),
     /// the rows of a `table` view (`SERVICE view:read`)
     ViewRead(Box<super::viewsvc::ViewSpec>),
@@ -965,6 +966,7 @@ impl Node {
             Kind::SpatialKnn(_) | Kind::SpatialKnnJoin(_) => "SpatialKnn",
             Kind::SpatialRelate(_) => "SpatialRelate",
             Kind::PathSearch(_) => "PathSearch",
+            Kind::HistoryChanges(spec) if spec.periods.is_some() => "HistoryPeriods",
             Kind::HistoryChanges(_) => "HistoryChanges",
             Kind::ViewRead(_) => "ViewRead",
             Kind::AlgoCall(_) => "AlgoCall",
@@ -2798,8 +2800,11 @@ impl<'a> Planner<'a> {
                 let n = super::viewsvc::view_leaf(self, name, inner)?;
                 self.apply_filters(n, filters)
             }
-            GP::Service { inner, name, .. } if super::history_svc::is_changes(name) => {
-                let n = super::history_svc::history_leaf(self, inner)?;
+            GP::Service { inner, name, .. }
+                if super::history_svc::is_changes(name) || super::history_svc::is_periods(name) =>
+            {
+                let periods = super::history_svc::is_periods(name);
+                let n = super::history_svc::history_leaf(self, inner, periods)?;
                 self.apply_filters(n, filters)
             }
             GP::Service { name, inner, .. } if super::algosvc::is_algo(name) => {

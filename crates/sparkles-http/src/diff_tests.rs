@@ -683,6 +683,196 @@ async fn equivalent_event_streams_share_their_pages() {
     assert!((2..2 * N).contains(&live), "{live}");
 }
 
+/// Dataset `h` with two more commits: 5 (+d in g1) and 6 (+e).
+async fn graph_feed_server() -> Server {
+    let s = server(|_| {}).await;
+    update(
+        &s.app,
+        "h",
+        "INSERT DATA { GRAPH <urn:g1> { <urn:d> <urn:p> 5 } }",
+    )
+    .await;
+    update(&s.app, "h", "INSERT DATA { <urn:e> <urn:p> 6 }").await;
+    s
+}
+
+fn seqs(j: &J) -> Vec<u64> {
+    j["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["commit"]["seq"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_change_feed_of_one_graph() {
+    let s = graph_feed_server().await;
+    let g1 = "graph=urn%3Ag1";
+    // from the write-ahead log, and then from the change log
+    for compacted in [false, true] {
+        if compacted {
+            compact_until_gone(&s).await;
+        }
+        let r = get(&s.app, &format!("/h/changes?after=0&{g1}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.header("sparkles-changes-next").as_deref(), Some("6"));
+        let j = r.json();
+        assert_eq!(seqs(&j), [2, 5], "{j}");
+        assert_eq!(j["graph"], "<urn:g1>");
+        assert_eq!((&j["after"], &j["next"]), (&json!(0), &json!(6)));
+        assert_eq!(j["commits"][1]["changes"][0]["graph"], "<urn:g1>");
+        assert_eq!(j["commits"][1]["added"], 1);
+        // a page's cursor counts every commit of the dataset
+        let r = get(&s.app, &format!("/h/changes?after=0&limit=1&{g1}")).await;
+        assert_eq!(seqs(&r.json()), [2]);
+        let next: u64 = r.header("sparkles-changes-next").unwrap().parse().unwrap();
+        assert!((2..5).contains(&next), "{next}");
+        let j = get(&s.app, &format!("/h/changes?after={next}&{g1}"))
+            .await
+            .json();
+        assert_eq!(seqs(&j), [5]);
+        // the default graph, spelled either way
+        for q in ["graph=default", "default"] {
+            let j = get(&s.app, &format!("/h/changes?after=0&{q}")).await.json();
+            assert_eq!(seqs(&j), [1, 3, 4, 6], "{j}");
+            assert_eq!(j["graph"], J::Null);
+        }
+        // a graph with no changes moves the cursor to the head
+        let j = get(&s.app, "/h/changes?after=1&graph=urn%3Anone")
+            .await
+            .json();
+        assert_eq!((seqs(&j), &j["next"]), (vec![], &json!(6)));
+        // patches list the graph's changes only
+        let r = get(&s.app, &format!("/h/changes?after=2&format=patch&{g1}")).await;
+        assert!(
+            r.text().contains("<urn:d>") && !r.text().contains("<urn:e>"),
+            "{}",
+            r.text()
+        );
+        assert_eq!(r.text().matches("TC .").count(), 1);
+    }
+    // the feed of every graph names none
+    let j = get(&s.app, "/h/changes?after=0").await.json();
+    assert_eq!(seqs(&j), [1, 2, 3, 4, 5, 6]);
+    assert!(j.get("graph").is_none());
+    let r = get(&s.app, "/h/changes?after=0&graph=not%20an%20iri").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_long_poll_of_one_graph_waits_for_a_commit_that_touches_it() {
+    let s = graph_feed_server().await;
+    // nothing touches the graph while it waits: an empty page whose cursor moved
+    let r = get(&s.app, "/h/changes?after=5&wait=0.2&graph=urn%3Ag1").await;
+    let j = r.json();
+    assert_eq!(
+        (seqs(&j), &j["after"], &j["next"]),
+        (vec![], &json!(5), &json!(6))
+    );
+    let app = s.app.clone();
+    let wait =
+        tokio::spawn(async move { get(&app, "/h/changes?after=5&wait=30&graph=urn%3Ag1").await });
+    // a commit to another graph does not answer it
+    update(&s.app, "h", "INSERT DATA { <urn:f> <urn:p> 7 }").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!wait.is_finished());
+    update(
+        &s.app,
+        "h",
+        "INSERT DATA { GRAPH <urn:g1> { <urn:g> <urn:p> 8 } }",
+    )
+    .await;
+    let j = wait.await.unwrap().json();
+    assert_eq!(seqs(&j), [8], "{j}");
+    assert_eq!((&j["after"], &j["next"]), (&json!(5), &json!(8)));
+}
+
+#[tokio::test]
+async fn an_event_stream_of_one_graph_moves_its_cursor() {
+    let s = graph_feed_server().await;
+    let mut body = open_feed(&s.app, "/h/changes?after=2&graph=urn%3Ag1").await;
+    let mut buf = Vec::new();
+    let ev = String::from_utf8(raw_events(&mut body, &mut buf, 1).await).unwrap();
+    assert!(ev.starts_with("event: commit\nid: 5\ndata: {"), "{ev}");
+    // commits 6 and 7 are passed with an id and no event, and 8 is listed
+    update(&s.app, "h", "INSERT DATA { <urn:f> <urn:p> 7 }").await;
+    update(
+        &s.app,
+        "h",
+        "INSERT DATA { GRAPH <urn:g1> { <urn:g> <urn:p> 8 } }",
+    )
+    .await;
+    let ev = String::from_utf8(raw_events(&mut body, &mut buf, 1).await).unwrap();
+    assert!(ev.contains("event: commit\nid: 8\ndata: {"), "{ev}");
+    assert!(ev.starts_with("id: 6\n\n"), "{ev}");
+    // equivalent streams of one graph share their pages, and other graphs do not
+    use crate::changes::share_tests::reads;
+    let ds = s.state.get("h").unwrap();
+    let before = reads(&ds, 0);
+    for uri in [
+        "/h/changes?after=0&graph=urn%3Ag1",
+        "/h/changes?after=0&graph=urn%3Ag1",
+        "/h/changes?after=0&default",
+        "/h/changes?after=0",
+    ] {
+        let mut body = open_feed(&s.app, uri).await;
+        raw_events(&mut body, &mut Vec::new(), 1).await;
+    }
+    assert_eq!(reads(&ds, 0) - before, 3);
+}
+
+#[tokio::test]
+async fn history_lists_the_periods_of_quads() {
+    let s = server(|_| {}).await;
+    let r = get(&s.app, "/h/history?periods=true&subject=urn%3Aa").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["periods"].as_array().unwrap().len(), 1, "{j}");
+    let p = &j["periods"][0];
+    assert_eq!(p["subject"], "<urn:a>");
+    assert_eq!((&p["from"], &p["to"]), (&json!(1), &json!(2)), "{j}");
+    assert_eq!(
+        (&p["fromUnknown"], &p["toUnknown"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(p.get("op").is_none());
+    assert_eq!(j["changes"], json!([]));
+    // a quad that still holds has no end
+    let j = get(&s.app, "/h/history?periods&graph=urn%3Ag1")
+        .await
+        .json();
+    let p = &j["periods"][0];
+    assert_eq!((&p["from"], &p["to"]), (&json!(2), &J::Null), "{j}");
+    assert_eq!(p["toUnknown"], false);
+    let j = get(&s.app, "/h/history?periods=true&limit=1").await.json();
+    assert_eq!(j["truncated"], true);
+    // the changes are listed without it
+    let j = get(&s.app, "/h/history?periods=false").await.json();
+    assert_eq!(j["changes"].as_array().unwrap().len(), 4);
+    for q in ["periods&op=add", "periods&order=desc", "periods=maybe"] {
+        let r = get(&s.app, &format!("/h/history?{q}")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn accept_datetime_reaches_commits_rebuilt_from_the_change_log() {
+    let s = server(|_| {}).await;
+    compact_until_gone(&s).await;
+    let date = std::time::UNIX_EPOCH + Duration::from_millis((T0 + 15_000) as u64);
+    let r = get_with(
+        &s.app,
+        "/h/data?default",
+        "accept-datetime",
+        &httpdate::fmt_http_date(date),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.header("sparkles-commit").as_deref(), Some("1"));
+    assert!(r.text().contains("urn:a") && !r.text().contains("urn:c"));
+}
+
 #[tokio::test]
 async fn shared_pages_follow_the_ask() {
     use crate::changes::share_tests::{page, shared};

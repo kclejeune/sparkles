@@ -54,8 +54,12 @@ sparkles snapshot gc --loc ./books-history
 ```
 
 Writable servers run automatic history upkeep every minute; read-only servers skip it.
-States reconstruct from sparse WAL anchors, expired commits return `HistoryGone`, and
-`Dataset::history()` enforces memory, cancellation, and deadline limits. Indexed snapshots
+States reconstruct from sparse WAL anchors, and `Dataset::history()` enforces memory,
+cancellation, and deadline limits. An expired commit is rebuilt from the change log when
+the log records every commit up to the next retained state. Other expired commits return
+`HistoryGone`, with the unrecorded commit in the message. `reconstructableFromLog` in
+`/$/history/{ds}` lists the rebuilt ranges
+([API.md](../API.md#point-in-time-reads-and-snapshots)). Indexed snapshots
 keep their RDF generation readable while text indexing runs, and backups with history
 restore each pin's text configuration.
 
@@ -81,8 +85,9 @@ sparkles serve --data ./ops-demo-data
 
 - **Diffs:** `GET /{ds}/diff`, `sparkles diff`, and `Store::diff` compare readable commits (including cross-branch) as JSON, signed N-Quads, or RDF Patch ([API.md](../API.md#diffs-between-commits)).
 - **Timelines and query diffs:** commit timelines page up to 512 commits per batch with cancellation between pages; `POST /{ds}/sparql/diff` diffs `SELECT` results via 128-bit row hashes ([API.md](../API.md#comparing-a-query-between-two-states)).
-- **Change feed:** `GET /{ds}/changes` and `Store::changes` stream JSON or RDF Patch pages with long-polling and SSE `Last-Event-ID` resume. Oversized commits or memory waits past idle timeout end the stream at the last complete ID.
+- **Change feed:** `GET /{ds}/changes` and `Store::changes` stream JSON or RDF Patch pages with long-polling and SSE `Last-Event-ID` resume. Oversized commits or memory waits past idle timeout end the stream at the last complete ID. `graph=` and `Store::graph_changes` limit the feed to the commits that touch one graph, found through the change log's index.
 - **History queries:** `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad changes and RDF 1.2 reifiers over a compaction-safe log honoring grants ([API.md](../API.md#history-queries)).
+- **Periods:** `SERVICE hist:periods`, `GET /{ds}/history?periods=true`, and `sparkles history --periods` list the range of commits during which each quad held, and mark the bounds that unrecorded commits leave unknown.
 
 ![Entity history view for Professor with diff and revert button](../images/entity-history.png)
 

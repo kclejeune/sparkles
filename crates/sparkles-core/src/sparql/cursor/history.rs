@@ -29,11 +29,11 @@ use std::sync::Arc;
 /// split, so a page holds more when its last commit does.
 const PAGE: usize = 4096;
 
-/// Whether a plan node runs as a history reader: a call without a limit that reads no
-/// input. A call with a limit keeps its bounded leaf, and an attached call expands its
+/// Whether a plan node runs as a history reader: a call of
+/// `hist:changes` without a limit that reads no input. A call with a limit keeps its bounded leaf, and an attached call expands its
 /// input's rows.
 pub(super) fn eligible(node: &Node) -> bool {
-    matches!(&node.kind, Kind::HistoryChanges(spec) if spec.limit.is_none())
+    matches!(&node.kind, Kind::HistoryChanges(spec) if spec.limit.is_none() && spec.periods.is_none())
         && node.children.is_empty()
 }
 

@@ -119,7 +119,7 @@ pub(super) fn selector(params: &Params, key: &str) -> ApiResult<Option<At>> {
 }
 
 /// The graph a diff is limited to: `graph=IRI`, or `default` (also `graph=default`).
-fn graph_param(params: &Params) -> ApiResult<Option<oxrdf::GraphName>> {
+pub(super) fn graph_param(params: &Params) -> ApiResult<Option<oxrdf::GraphName>> {
     if params.has("default") || params.get("graph") == Some("default") {
         return Ok(Some(oxrdf::GraphName::DefaultGraph));
     }
@@ -142,11 +142,16 @@ fn side(r: &sparkles::history::Resolved, restricted: bool) -> J {
     })
 }
 
-pub(super) fn quad_json(op: DiffOp, q: &oxrdf::Quad) -> J {
-    let graph = match &q.graph_name {
+/// A graph's name, null for the default graph.
+pub(super) fn graph_json(g: &oxrdf::GraphName) -> J {
+    match g {
         oxrdf::GraphName::DefaultGraph => J::Null,
         g => json!(g.to_string()),
-    };
+    }
+}
+
+pub(super) fn quad_json(op: DiffOp, q: &oxrdf::Quad) -> J {
+    let graph = graph_json(&q.graph_name);
     json!({
         "op": op.sign().to_string(),
         "subject": q.subject.to_string(),

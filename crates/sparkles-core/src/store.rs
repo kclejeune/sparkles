@@ -74,6 +74,7 @@ mod group_index_tests;
 #[cfg(test)]
 mod group_model;
 mod history_limited;
+mod history_periods;
 mod history_probe;
 #[doc(hidden)]
 pub mod import_journal;
@@ -201,6 +202,7 @@ pub use deltas::{CommitDelta, DeltaPage, DeltaSubscription};
 pub use describe::DESCRIBE_FILE;
 pub use diff::{Diff, DiffMethod, DiffOp, DiffOptions, IdChange, StateMark, key_id};
 pub use diff_groups::{CHANGE_BYTES, ClassGroup, ClassGroups, MAX_GROUPS, ObjectGroup};
+pub use history_periods::{HistoryPeriod, HistoryPeriods};
 #[doc(hidden)]
 pub use history_probe::HistoryPattern;
 pub use history_query::{HistoryBound, HistoryChange, HistoryQuery, HistoryResult};

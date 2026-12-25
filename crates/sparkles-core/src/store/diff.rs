@@ -270,7 +270,7 @@ pub(super) fn key_quad(k: &QuadKey) -> Option<Quad> {
 }
 
 /// The vocabulary key of a graph name (empty for the default graph).
-fn graph_key(g: &GraphName) -> Vec<u8> {
+pub(super) fn graph_key(g: &GraphName) -> Vec<u8> {
     match g {
         GraphName::DefaultGraph => Vec::new(),
         GraphName::NamedNode(n) => crate::id::iri_key(n.as_str()),

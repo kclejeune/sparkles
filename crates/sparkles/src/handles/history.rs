@@ -5,7 +5,9 @@ use crate::annotations::Annotation;
 use crate::commit::{AnnotatedCommit, CommitInfo, CommitPage, CommitRange};
 use crate::error::{Error, Result};
 use crate::history::{At, HistoryStatus, NamedSnapshot, SnapshotOptions, TickReport};
-use crate::store::{ChangePage, ChangesOptions, Diff, DiffOptions, HistoryQuery, HistoryResult};
+use crate::store::{
+    ChangePage, ChangesOptions, Diff, DiffOptions, HistoryPeriods, HistoryQuery, HistoryResult,
+};
 use std::time::{Duration, Instant};
 
 /// The dataset's named snapshots (from [`Dataset::snapshots`]).
@@ -235,6 +237,17 @@ impl History {
         self.ds.store().changes(after, opts)
     }
 
+    /// The change feed of one graph: the commits after `after` that touch `graph`. The
+    /// page's [`next`](ChangePage::next) counts every commit of the dataset.
+    pub fn graph_changes(
+        &self,
+        after: u64,
+        graph: &oxrdf::GraphName,
+        opts: &ChangesOptions,
+    ) -> Result<ChangePage> {
+        self.ds.store().graph_changes(after, graph, opts)
+    }
+
     /// Block until a commit after `after` is published, and return the new head, or
     /// `None` once `timeout` has passed.
     pub fn wait_for_commit(&self, after: u64, timeout: Duration) -> Option<u64> {
@@ -276,6 +289,11 @@ impl History {
     /// The history of matching quads: when each was added and removed.
     pub fn query(&self, q: &HistoryQuery) -> Result<HistoryResult> {
         self.ds.store().history_changes(q)
+    }
+
+    /// The periods of matching quads: the ranges of commits during which each held.
+    pub fn periods(&self, q: &HistoryQuery) -> Result<HistoryPeriods> {
+        self.ds.store().history_periods(q)
     }
 
     /// Drop the commit records that the catalog horizon no longer keeps; how many.

@@ -19,7 +19,7 @@ This page consolidates the current storage, versioning, and execution boundaries
 
 ## Versioning and branches
 
-- Historical reads require retained generations, historical full-text queries require `text: true` snapshots, backups with history restore snapshot text indexes while clones omit them, and snapshot pins do not auto-rebase.
+- Historical reads require a retained generation, or a change log that records every commit up to the next retained state, historical full-text queries require `text: true` snapshots, backups with history restore snapshot text indexes while clones omit them, and snapshot pins do not auto-rebase.
 - Bulk commits above 1,000,000 quads into populated stores log counts only in the change log, and immediate post-load crashes can omit change-log entries.
 - Direct Rust branch mutations detect conflicts on the calling thread only.
 - Multiple `TX … TC` blocks in an RDF Patch commit together, and Sparkles lacks cross-dataset blank-node targeting, rotating patch logs, and two-way remotes. [Replicas](operations/README.md#replication) follow `main` only.

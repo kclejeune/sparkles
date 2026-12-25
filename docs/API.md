@@ -8030,6 +8030,15 @@ longer kept is `410 history-gone`, and the body lists the readable ranges:
   "reconstructable": [ { "from": 40, "to": 57 } ], "metadata": { "seq": 12, … } }
 ```
 
+A commit is readable while a retained generation holds its state. When none does, a read
+rebuilds the state from the [change log](#history-queries). It starts at the next
+retained state and undoes the recorded commits in between, so the log must record each of
+them in full. `reconstructableFromLog` of `GET /$/history/{ds}` lists the commits this
+reaches. A bulk commit recorded with its counts only, a gap, or a log that starts later
+ends the range, and the `410` message then names the commits that are not recorded. The
+fields `reconstructable` and `oldestReconstructable` cover the retained states only, here
+and in every other response.
+
 When a branch's pruned time metadata cannot identify its commit, the response remains
 `410 history-gone`. It includes the original canonical `at=time:…` selector, omits
 `commit`, and sets `metadata` to `null`. A known commit keeps its numeric `commit`.
@@ -8037,7 +8046,8 @@ Time selectors inherit a parent's state only strictly before the branch's fork t
 Equal timestamps and clocks clamped to the fork time do not justify inheritance.
 
 Materializing a past state is bounded by `--history-cache-mb` (default 512 for the whole
-server, `507` beyond it) and by the request timeout. Results are cached, and one materialization runs
+server, `507` beyond it) and by the request timeout. A state rebuilt from the change log
+holds every quad that changed since, and counts against the same limit. Results are cached, and one materialization runs
 at a time. A state starts from the nearest known state of its generation in the
 write-ahead log: the generation's base, a cached past state before or after it, or the
 live state. Later states replay the log forward, and earlier ones undo it backward, so a
@@ -8236,6 +8246,7 @@ write-ahead logs or the [change log](#history-queries) still hold, as for diffs.
 | `limit` | The most commits listed, 1 to 1,000 (default 100). |
 | `wait` | Seconds to wait for a commit when there is none after `after`, at most 60 (default 0). |
 | `format` | `json` (default), `patch` or `patch-binary`, in place of `Accept`. |
+| `graph` | A graph IRI or `default`, for the changes in one graph. `default` alone means the default graph too. |
 
 The JSON body lists the commits with their changes. `next` and the `Sparkles-Changes-Next`
 header name the commit to ask after next, and `Sparkles-Head` carries the head:
@@ -8272,6 +8283,19 @@ A commit past the head is `404`. A commit that neither the write-ahead logs nor 
 change log holds is `410 history-gone`. This happens when the change log is off, or
 retention dropped the commit, or the log has a gap there.
 
+**One graph.** With `graph=IRI` or `default` the feed has only the commits that touch the
+graph, each with its changes there, and the JSON body names the graph in `graph`. The
+cursor still counts every commit of the dataset, so `next` can pass the last commit
+listed, and a page without commits can move it. A client therefore continues from `next`
+and not from the last commit it saw. The change log's index names the commits that touch
+the graph, and the others are not read. A page reads at most 65,536 commits.
+
+A commit whose changes are lost is listed with `"complete": false` and without counts
+for every graph, because nothing tells which graphs it touched. A commit over the budget
+keeps the counts of its changes in the graph. In a patch, `prev` names the commit's parent
+in the dataset, so the patches of one graph do not chain. A graph that the caller may not
+read has the same feed as one that does not exist.
+
 **Long polling.** With `wait=N`, a request that finds no commit after `after` waits up to
 N seconds for one and then answers, with an empty list if none came. The server wakes
 waiting requests as soon as a commit is published, and ends the wait when it begins to
@@ -8283,7 +8307,9 @@ commit's JSON object, or its text patch with `format=patch`. The stream sends th
 after `after`, then new commits as they are made, with a comment every 15 seconds to keep
 the connection open. It ends after five minutes and when the server shuts down. A client
 that reconnects sends `Last-Event-ID`, as browsers' `EventSource` does, and the stream
-resumes after that commit. An error ends the stream with an `error` event that carries
+resumes after that commit. In the feed of one graph, the stream sends an event with an id
+and no data when it has passed commits that do not touch the graph. `EventSource` keeps
+the id for its next connection and dispatches nothing. An error ends the stream with an `error` event that carries
 the error's JSON body.
 
 ```sh
@@ -8360,6 +8386,35 @@ syntax (`[] hist:subject ex:alice ; hist:object ?o ; hist:op ?op`). History quer
 through every query endpoint, the MCP query tool included, and their results are never
 cached. The MCP tool `list_changes` lists changes as `GET /{ds}/history` does.
 
+**Periods.** `SERVICE hist:periods` returns the ranges of commits during which each
+matching quad held, in place of its separate changes:
+
+```sparql
+PREFIX hist: <urn:x-sparkles:history#>
+PREFIX ex:   <http://example.org/>
+# the names alice has had, each with the commits it held in
+SELECT ?name ?from ?to WHERE {
+  SERVICE hist:periods {
+    << ex:alice ex:name ?name >> hist:from ?from ; hist:to ?to .
+  }
+}
+```
+
+| Property | Meaning |
+|---|---|
+| `hist:from`, `hist:to` | The commit that added the quad and the last commit whose state had it, both outputs. `hist:to` is unbound while the quad still holds in the state the query reads. |
+| `hist:fromUnknown` | `true` when the quad held before the first commit it can be followed from. `hist:from` is then unbound. |
+| `hist:toUnknown` | `true` when a commit whose changes are not recorded came while the quad held. `hist:to` is then unbound, since the commit may have removed the quad. |
+| `hist:graph`, `hist:limit` | As for `hist:changes`. `hist:op`, `hist:order` and the properties of a commit do not apply. |
+
+A quad older than the log starts with an unknown bound. An unrecorded commit in the
+middle of a period splits it in two, one with an unknown end and one with an unknown
+start, because the quad could have been removed and added again. The quads that the log
+mentions come first, and then those that it does not, in the order of the index. The
+terms of the triple and `hist:graph` can take their values from the rest of the group.
+A call keeps the matching changes of the whole log in memory until it ends. It is refused
+when they pass the budget of `--history-cache-mb`.
+
 **Over HTTP**, `GET /{ds}/history` returns the changes as JSON. It needs the same grant
 as `/{ds}/diff`.
 
@@ -8370,7 +8425,8 @@ as `/{ds}/diff`.
 | `from`, `to` | Selectors of `at`; the first commit and the head by default. |
 | `op` | `add` or `remove`. |
 | `order` | `asc` (default) or `desc`. |
-| `limit` | The most changes listed, from 1 to `--max-rows` (default 1,000). |
+| `limit` | The most changes or periods listed, from 1 to `--max-rows` (default 1,000). |
+| `periods` | `true` lists periods. `op` and `order` are then refused. |
 
 ```json
 { "dataset": "ds", "datasetId": "3f1c9a2e-…", "head": 57, "from": 1, "to": 57, "truncated": false,
@@ -8388,10 +8444,21 @@ is recorded with its counts only. A `gap` is a stretch the log could not record.
 these commits silently. `sparkles history --loc DB --subject IRI` prints the same changes
 from the command line.
 
+With `periods=true`, `changes` is empty and `periods` lists each quad with `from`, `to`,
+`fromUnknown` and `toUnknown`. The parameters `from` and `to` then select the periods that
+overlap their range, and do not cut them. `sparkles history --periods` prints the same
+list, with `?` for an unknown bound and `now` for an open end.
+
+```json
+{ "subject": "<http://example.org/alice>", "predicate": "<http://example.org/name>",
+  "object": "\"Ann\"", "graph": null, "from": 12, "fromUnknown": false, "to": 40, "toUnknown": false }
+```
+
 **Diffs** and the [change feed](#change-feed) read the change log when the write-ahead
 logs cannot answer, so `/{ds}/diff?from=12` and `/{ds}/changes?after=12` work even after
-the generation that held commit 12 was compacted away. Point-in-time reads still need a
-retained generation.
+the generation that held commit 12 was compacted away.
+[Point-in-time reads](#point-in-time-reads-and-snapshots) rebuild such a commit from the
+log too.
 
 **Access.** A caller sees the changes of the graphs it may read, without the triples its
 protections hide. A caller with a protection that depends on the data (classes or
@@ -8451,6 +8518,7 @@ type Retention = { keepCommits: number | null;      // the last N commits
 type Schedule = { prefix: string; every: string; keepLast: number };
 type HistoryStatus = { dataset: string; datasetId: string; head: number;
   oldestReconstructable: number | null; reconstructable: { from: number; to: number }[];
+  reconstructableFromLog: { from: number; to: number }[] | null;   // null: the log's index is unreadable
   bytes: number;   // disk of kept non-current generations and pinned text indexes
   generations: { name: string; baseSeq: number; endSeq: number; bytes: number;
                  current: boolean; heldBy: string[] }[];   // "head", "snapshot:NAME", "retention", "source-holds"
@@ -16178,11 +16246,11 @@ names its commit. The server holds the last 4 commits read per dataset, and 32 o
 for 10 minutes after their last use, and a call that names a held commit reads it from
 memory. A commit the server does not hold is read from the dataset's
 [history](#point-in-time-reads-and-snapshots) when the dataset still keeps that state, within its named
-snapshots and retention window. `at` selects a state by commit, by time (the last commit
+snapshots and retention window, or when its change log can rebuild it. `at` selects a state by commit, by time (the last commit
 at or before the instant) or by snapshot name, as the HTTP `?at=` parameter does. A state
 read from history is then held like any other. A commit beyond the head, an unknown
 snapshot or a time before history fails with `unknown-commit` (404). A state the dataset
-no longer keeps fails with `unknown-commit` (410), with a message such as
+no longer keeps, and its change log cannot rebuild, fails with `unknown-commit` (410), with a message such as
 "commit 38 is no longer held (head is 42); rerun without atCommit …", and the hint names
 the commits the dataset still keeps. All internal queries of one call read one snapshot,
 and `describe_schema` cursors are bound to their snapshot.
@@ -19185,6 +19253,7 @@ not define or a secret that no provider uses. The other subcommands of `sparkles
 |---|---|---|---|
 | GET | `/$/settings` | `server-admin` | The settings file's `path`, `readAt`, the last reload `error` and `errorAt`, the `declared` dataset names, the `unmatched` names that match no dataset, the dataset-wide `kinds`, the `serverKinds`, and the same report for the model configuration under `models`. |
 | GET | `/$/settings/{ds}` | `read` | `{dataset, kinds}`, with each kind as below. |
+| GET | `/$/settings/{ds}/history` | `admin` on the whole dataset | The recorded changes of the runtime layers, as [below](#settings-history). |
 | GET | `/$/settings/{ds}/{kind}` | `read` or `admin` for `evidence` | The kind, with an `ETag` of its runtime layer. |
 | PATCH | `/$/settings/{ds}/{kind}` | `admin` | Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. |
 | PUT | `/$/settings/{ds}/{kind}` | `admin` | Makes the effective object equal to the body. A member the body leaves out takes its built-in default, and a locked field it leaves out keeps its value. The runtime layer keeps the fields where the body differs from the declared values and the defaults, with `null` for a declared member the body removes. |
@@ -19229,6 +19298,35 @@ would change a locked field is `409` with the code `locked-by-config` and the lo
 effective object is not valid, or a body with an `endpoint` or `apiKey` member anywhere,
 is `400` with the code `bad-settings`. An unknown kind is `404` with `unknown-kind`. A
 read-only server (`serve --read-only`) refuses every settings write with `403`.
+
+#### Settings history
+
+`GET /$/settings/{ds}/history` lists the changes of a dataset's runtime settings, newest
+first. `kind` keeps one settings kind, and `limit` takes 1 to 1,000 (default 100). It
+needs `admin` on the whole dataset, because it names the authors and covers kinds such as
+`evidence` that other callers cannot read. The branches of a dataset share its history.
+
+```json
+{ "dataset": "org", "truncated": false, "damaged": 0,
+  "entries": [
+    { "time": "2026-10-13T09:14:02.118Z", "author": "user:bob", "layer": "runtime", "kind": "assistant",
+      "changes": [ { "key": "historyDays", "old": 30, "new": 7 }, { "key": "send", "new": "rows" } ] } ] }
+```
+
+Each change has the field's path and its old and new value in the runtime layer. A value
+is absent when the layer did not set the field. The value of a member that is named as a
+secret, and the user information of a URL, are replaced by `[redacted]`. A value left out
+for its size sets `omitted`, and `moreChanges` counts the fields past the 256 that one
+entry lists. `truncated` says that `limit` left out older changes, and `damaged` counts
+the lines of the file that could not be read.
+
+The changes are kept in `settings-log.jsonl` in the dataset's directory, or in the process
+for an in-memory dataset. The file keeps the newest 1,000 changes and at most 16 MiB. Its
+first line holds the format version. A server that finds a newer version refuses to read
+the history, and refuses a settings change that it could not record. Only changes made
+through the server are recorded. The settings file of `serve --settings`, the bindings'
+own setters, a restore and the prefixes of loaded data change settings without an entry.
+Backups and clones do not copy the history.
 
 #### Index settings
 

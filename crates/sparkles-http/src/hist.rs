@@ -7,6 +7,9 @@
 //! newest commits first, and `limit` (default 1,000, at most `--max-rows`) caps the
 //! changes listed. The body is JSON, with the commits whose changes are not recorded in
 //! `unrecorded`.
+//!
+//! `periods=true` lists the ranges of commits during which each matching quad held
+//! in `periods`, and no changes. It takes the same parameters except `op` and `order`.
 
 use super::*;
 use sparkles::store::{DiffOp, HistoryBound, HistoryQuery, UnrecordedReason};
@@ -89,6 +92,17 @@ pub(super) async fn history(
         Some("desc") => true,
         Some(o) => return Err(bad(format!("order must be asc or desc, not {o:?}"))),
     };
+    let periods = match params.get("periods") {
+        None => false,
+        Some(v) => sparkles_runtime::http::dry_run_ctx::flag(v, "periods")?,
+    };
+    if periods {
+        for key in ["op", "order"] {
+            if params.has(key) {
+                return Err(bad(format!("periods cannot be combined with {key}")));
+            }
+        }
+    }
     let max = st.limits.max_rows;
     let limit = match params.get("limit") {
         None => DEFAULT_LIMIT.min(max),
@@ -114,6 +128,9 @@ pub(super) async fn history(
         cancellation: opts.cancellation.clone(),
         deadline: opts.timeout.map(|t| std::time::Instant::now() + t),
     };
+    if periods {
+        return periods_json(name, ds, q).await;
+    }
     let r = blocking({
         let ds = ds.clone();
         move || Ok(ds.dataset.history().query(&q)?)
@@ -148,10 +165,53 @@ pub(super) async fn history(
         "to": r.to,
         "truncated": r.truncated,
         "changes": changes,
-        "unrecorded": r.unrecorded.iter().map(|u| json!({
-            "from": u.from,
-            "to": u.to,
-            "reason": reason(u.reason),
-        })).collect::<Vec<_>>(),
+        "unrecorded": unrecorded_json(&r.unrecorded),
     })))
+}
+
+fn unrecorded_json(u: &[sparkles::store::Unrecorded]) -> J {
+    u.iter()
+        .map(|u| {
+            json!({
+                "from": u.from,
+                "to": u.to,
+                "reason": reason(u.reason),
+            })
+        })
+        .collect()
+}
+
+/// The answer to `periods=true`. A bound that is null and not unknown is open: the quad
+/// holds in the state at `head`.
+async fn periods_json(name: String, ds: Arc<Dataset>, q: HistoryQuery) -> ApiResult<Json<J>> {
+    blocking(move || {
+        let r = ds.dataset.history().periods(&q)?;
+        let periods: Vec<J> = r
+            .periods
+            .iter()
+            .map(|p| {
+                let mut j = super::diff::quad_json(DiffOp::Add, &p.quad);
+                if let Some(m) = j.as_object_mut() {
+                    m.remove("op");
+                }
+                j["from"] = json!(p.from);
+                j["fromUnknown"] = json!(p.from_unknown);
+                j["to"] = json!(p.to);
+                j["toUnknown"] = json!(p.to_unknown);
+                j
+            })
+            .collect();
+        Ok(Json(json!({
+            "dataset": name,
+            "datasetId": ds.store.owner_dataset_id(),
+            "head": r.head,
+            "from": r.from,
+            "to": r.to,
+            "truncated": r.truncated,
+            "changes": [],
+            "periods": periods,
+            "unrecorded": unrecorded_json(&r.unrecorded),
+        })))
+    })
+    .await
 }

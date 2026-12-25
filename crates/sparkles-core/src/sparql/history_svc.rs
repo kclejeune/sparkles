@@ -37,15 +37,33 @@
 //! once per distinct binding of those variables, and extends each solution with the
 //! changes of its binding. `hist:limit` applies to each lookup. A variable of `hist:from`
 //! or `hist:to` must be bound by the group.
+//!
+//! `SERVICE hist:periods` answers with the periods during which each matching quad held,
+//! folded from the same records:
+//!
+//! ```sparql
+//! SELECT ?name ?from ?to WHERE {
+//!   SERVICE hist:periods {
+//!     << <urn:alice> <urn:name> ?name >> hist:from ?from ; hist:to ?to .
+//!   }
+//! }
+//! ```
+//!
+//! There `hist:from` is the commit that added the quad and `hist:to` the last commit
+//! whose state had it, unbound while it still holds in the state the query reads.
+//! `hist:fromUnknown` and `hist:toUnknown` (`xsd:boolean`) say that a bound is unbound
+//! because a commit whose changes are not recorded hides it. All four are outputs. The
+//! triple, `hist:graph` and `hist:limit` are as in `hist:changes`, and the properties of
+//! a single commit are not allowed.
 
 use super::ctx::{Charge, Ctx};
 use super::plan::{Kind, Node, PT, Planner};
 use super::table::{Table, VarId};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::store::{DiffOp, HistoryBound, HistoryChange, HistoryQuery};
+use crate::store::{DiffOp, HistoryBound, HistoryChange, HistoryPeriod, HistoryQuery};
 use oxrdf::vocab::xsd;
-use oxrdf::{GraphName, Literal, NamedNode, Term};
+use oxrdf::{GraphName, Literal, NamedNode, Quad, Term};
 use rustc_hash::FxHashMap;
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern};
@@ -54,16 +72,32 @@ use spargebra::term::{NamedNodePattern, TermPattern};
 pub const NS: &str = "urn:x-sparkles:history#";
 /// The SERVICE IRI of a history query.
 pub const CHANGES: &str = "urn:x-sparkles:history#changes";
+/// The SERVICE IRI of a query for periods.
+pub const PERIODS: &str = "urn:x-sparkles:history#periods";
 const DEFAULT_GRAPH: &str = "urn:x-sparkles:history#defaultGraph";
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
-/// Whether a SERVICE name is the history query.
+/// Whether a SERVICE name is the query for recorded changes.
 pub fn is_changes(name: &NamedNodePattern) -> bool {
     matches!(name, NamedNodePattern::NamedNode(n) if n.as_str() == CHANGES)
 }
 
+/// Whether a SERVICE name is the query for periods.
+pub fn is_periods(name: &NamedNodePattern) -> bool {
+    matches!(name, NamedNodePattern::NamedNode(n) if n.as_str() == PERIODS)
+}
+
 fn bad(m: impl std::fmt::Display) -> Error {
     Error::invalid(format!("hist:changes: {m}"))
+}
+
+/// The variables of a call of `hist:periods` that only it has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeriodVars {
+    pub from: Option<VarId>,
+    pub to: Option<VarId>,
+    pub from_unknown: Option<VarId>,
+    pub to_unknown: Option<VarId>,
 }
 
 /// One position of the change's quad, or a filter on the operation.
@@ -95,6 +129,8 @@ pub struct HistorySpec {
     pub to_var: Option<VarId>,
     pub limit: Option<u64>,
     pub descending: bool,
+    /// the call is `hist:periods`, with these outputs
+    pub periods: Option<PeriodVars>,
     /// the variables of the slots and bounds that the rest of the group binds: read from
     /// the input rows (set when the call is attached)
     pub inputs: Vec<VarId>,
@@ -130,6 +166,13 @@ impl HistorySpec {
                 .into_iter()
                 .flatten(),
         );
+        if let Some(p) = &self.periods {
+            vars.extend(
+                [p.from, p.to, p.from_unknown, p.to_unknown]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         vars.sort_unstable();
         vars.dedup();
         vars
@@ -200,8 +243,18 @@ fn bound_term(t: &Term, name: &str) -> Result<HistoryBound> {
         .map_err(|_| bad(format!("hist:{name} takes a non-negative commit number")))
 }
 
-/// Plan `SERVICE hist:changes { … }`.
-pub(super) fn history_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node> {
+/// Plan `SERVICE hist:changes { … }`, or `SERVICE hist:periods { … }` with `periods`.
+pub(super) fn history_leaf(p: &Planner<'_>, inner: &GraphPattern, periods: bool) -> Result<Node> {
+    leaf(p, inner, periods).map_err(|e| match e {
+        Error::Invalid(m) if periods => match m.strip_prefix("hist:changes: ") {
+            Some(m) => Error::invalid(format!("hist:periods: {m}")),
+            None => Error::Invalid(m),
+        },
+        e => e,
+    })
+}
+
+fn leaf(p: &Planner<'_>, inner: &GraphPattern, periods: bool) -> Result<Node> {
     let GraphPattern::Bgp { patterns } = inner else {
         return Err(bad(
             "the block must hold one change pattern: << s p o >> with hist: properties",
@@ -241,6 +294,7 @@ pub(super) fn history_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node
         to_var: None,
         limit: None,
         descending: false,
+        periods: periods.then(PeriodVars::default),
         inputs: Vec::new(),
     };
     if let Some(tp) = reified.first() {
@@ -282,6 +336,25 @@ pub(super) fn history_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node
             return Err(bad(format!("hist:{name} is given twice")));
         }
         let o = &tp.object;
+        if let Some(vars) = &mut spec.periods {
+            let var = match name {
+                "from" => Some(&mut vars.from),
+                "to" => Some(&mut vars.to),
+                "fromUnknown" => Some(&mut vars.from_unknown),
+                "toUnknown" => Some(&mut vars.to_unknown),
+                "subject" | "predicate" | "object" | "graph" | "limit" => None,
+                "op" | "commit" | "time" | "kind" | "author" | "message" | "order" => {
+                    return Err(bad(format!(
+                        "hist:{name} describes one change; use hist:changes for it"
+                    )));
+                }
+                other => return Err(bad(format!("unknown property hist:{other}"))),
+            };
+            if let Some(var) = var {
+                *var = Some(out(o, name)?);
+                continue;
+            }
+        }
         match name {
             "subject" | "predicate" | "object" if !reified.is_empty() => {
                 return Err(bad(format!(
@@ -366,6 +439,9 @@ pub(super) fn history_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node
         },
         spec.author,
         spec.message,
+        // an open or unknown bound
+        spec.periods.and_then(|p| p.from),
+        spec.periods.and_then(|p| p.to),
     ]
     .into_iter()
     .flatten()
@@ -574,6 +650,9 @@ fn lookup(ctx: &Ctx, spec: &HistorySpec, vars: &[VarId]) -> Result<Table> {
     if spec.limit == Some(0) {
         return Ok(Table::empty(vars.to_vec()));
     }
+    if spec.periods.is_some() {
+        return lookup_periods(ctx, spec, log, &q, vars);
+    }
     // Read through the same pinned pager as the cursor. Keep only the output
     // table across pages, and stop before a record beyond the caller's limit.
     let mut remaining = q.limit;
@@ -601,6 +680,43 @@ fn lookup(ctx: &Ctx, spec: &HistorySpec, vars: &[VarId]) -> Result<Table> {
         drop(page);
         pages.page_dropped(&mut |b| page_credit.resize(b))?;
     }
+    Ok(t)
+}
+
+/// One lookup of `hist:periods`. The matching changes stay in memory until the periods
+/// are folded, charged to the query.
+fn lookup_periods(
+    ctx: &Ctx,
+    spec: &HistorySpec,
+    log: &std::sync::Arc<crate::store::ChangeLog>,
+    q: &HistoryQuery,
+    vars: &[VarId],
+) -> Result<Table> {
+    let credit = ctx.charge(0)?;
+    let mut held = 0u64;
+    let found = log.periods(q, &ctx.snap, &mut |bytes| {
+        // the charge grows in steps, since every change adds to it
+        if bytes > held {
+            held = bytes.saturating_add(64 << 10);
+            credit.resize(held)?;
+        }
+        Ok(())
+    })?;
+    ctx.check_rows(found.periods.len())?;
+    let mut t = Table::new(vars.to_vec());
+    let rows = RowMaker::new(spec, vars);
+    let _row = ctx.charge((vars.len() * size_of::<Id>()) as u64)?;
+    let mut row = vec![Id::UNDEF; vars.len()];
+    for (i, p) in found.periods.iter().enumerate() {
+        if i % 1024 == 0 {
+            ctx.check()?;
+            ctx.check_output(t.len(), t.width())?;
+        }
+        if rows.fill_period(ctx, p, &mut row) {
+            t.push_row(&row);
+        }
+    }
+    ctx.check()?;
     Ok(t)
 }
 
@@ -678,6 +794,29 @@ pub(super) struct RowMaker {
     ckind: Option<usize>,
     cauthor: Option<usize>,
     cmessage: Option<usize>,
+    /// `hist:from`, `hist:to`, `hist:fromUnknown` and `hist:toUnknown` of a period
+    period: [Option<usize>; 4],
+}
+
+/// Set the cell of a variable. One used twice must get the same term.
+fn put(row: &mut [Id], c: Option<usize>, id: Id) -> bool {
+    match c {
+        Some(i) if row[i].is_undef() => {
+            row[i] = id;
+            true
+        }
+        Some(i) => row[i] == id,
+        None => true,
+    }
+}
+
+fn commit_id(ctx: &Ctx, commit: u64) -> Id {
+    Id::from_i64(commit as i64).unwrap_or_else(|| {
+        ctx.intern_term(&Term::Literal(Literal::new_typed_literal(
+            commit.to_string(),
+            xsd::INTEGER,
+        )))
+    })
 }
 
 impl RowMaker {
@@ -698,6 +837,52 @@ impl RowMaker {
             ckind: col(spec.kind),
             cauthor: col(spec.author),
             cmessage: col(spec.message),
+            period: spec
+                .periods
+                .map_or([None; 4], |p| [p.from, p.to, p.from_unknown, p.to_unknown])
+                .map(col),
+        }
+    }
+
+    /// As [`RowMaker::fill`], for a period.
+    fn fill_period(&self, ctx: &Ctx, p: &HistoryPeriod, row: &mut [Id]) -> bool {
+        row.fill(Id::UNDEF);
+        if !self.fill_quad(ctx, &p.quad, row) {
+            return false;
+        }
+        let [from, to, from_unknown, to_unknown] = self.period;
+        let mut bound = |c: Option<usize>, n: Option<u64>| match (c, n) {
+            (c, Some(n)) => put(row, c, commit_id(ctx, n)),
+            // no value for a variable that is bound elsewhere in the call
+            (Some(i), None) => row[i].is_undef(),
+            (None, None) => true,
+        };
+        bound(from, p.from)
+            && bound(to, p.to)
+            && put(row, from_unknown, Id::from_bool(p.from_unknown))
+            && put(row, to_unknown, Id::from_bool(p.to_unknown))
+    }
+
+    /// The terms of the quad.
+    fn fill_quad(&self, ctx: &Ctx, q: &Quad, row: &mut [Id]) -> bool {
+        let s: Term = q.subject.clone().into();
+        let g = match &q.graph_name {
+            GraphName::DefaultGraph => None,
+            GraphName::NamedNode(n) => Some(Term::NamedNode(n.clone())),
+            GraphName::BlankNode(b) => Some(Term::BlankNode(b.clone())),
+        };
+        let ok = put(row, self.cs, ctx.intern_term(&s))
+            && put(
+                row,
+                self.cp,
+                ctx.intern_term(&Term::NamedNode(q.predicate.clone())),
+            )
+            && put(row, self.co, ctx.intern_term(&q.object));
+        match (&g, self.cg) {
+            (Some(g), _) => ok && put(row, self.cg, ctx.intern_term(g)),
+            // the variable is bound to a term elsewhere in the call: no match
+            (None, Some(i)) => ok && row[i].is_undef(),
+            (None, None) => ok,
         }
     }
 
@@ -707,58 +892,19 @@ impl RowMaker {
     pub(super) fn fill(&self, ctx: &Ctx, c: &HistoryChange, row: &mut [Id]) -> bool {
         let plain = |s: &str| ctx.intern_term(&Term::Literal(Literal::new_simple_literal(s)));
         row.fill(Id::UNDEF);
-        // a variable used twice must get the same term
-        let put = |row: &mut [Id], c: Option<usize>, id: Id| -> bool {
-            match c {
-                Some(i) if row[i].is_undef() => {
-                    row[i] = id;
-                    true
-                }
-                Some(i) => row[i] == id,
-                None => true,
-            }
-        };
-        let s: Term = c.quad.subject.clone().into();
-        let g = match &c.quad.graph_name {
-            GraphName::DefaultGraph => None,
-            GraphName::NamedNode(n) => Some(Term::NamedNode(n.clone())),
-            GraphName::BlankNode(b) => Some(Term::BlankNode(b.clone())),
-        };
-        let mut ok = put(row, self.cs, ctx.intern_term(&s))
-            && put(
-                row,
-                self.cp,
-                ctx.intern_term(&Term::NamedNode(c.quad.predicate.clone())),
-            )
-            && put(row, self.co, ctx.intern_term(&c.quad.object));
-        if let Some(g) = &g {
-            ok = ok && put(row, self.cg, ctx.intern_term(g));
-        } else if let Some(i) = self.cg
-            && !row[i].is_undef()
-        {
-            // the variable is bound to a term elsewhere in the call: no match
-            ok = false;
-        }
-        if !ok {
+        if !self.fill_quad(ctx, &c.quad, row) {
             return false;
         }
         let op = match c.op {
             DiffOp::Add => "add",
             DiffOp::Remove => "remove",
         };
-        let commit = c.commit.seq as i64;
-        let commit_id = Id::from_i64(commit).unwrap_or_else(|| {
-            ctx.intern_term(&Term::Literal(Literal::new_typed_literal(
-                commit.to_string(),
-                xsd::INTEGER,
-            )))
-        });
         let time = ctx.intern_term(&Term::Literal(Literal::new_typed_literal(
             c.commit.timestamp(),
             xsd::DATE_TIME,
         )));
         put(row, self.cop, plain(op))
-            && put(row, self.ccommit, commit_id)
+            && put(row, self.ccommit, commit_id(ctx, c.commit.seq))
             && put(row, self.ctime, time)
             && put(row, self.ckind, plain(c.commit.kind.name()))
             && match &c.commit.author {

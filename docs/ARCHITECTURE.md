@@ -201,7 +201,7 @@ Compaction translates concurrent commit IDs into the new generation's vocabulary
 
 ### History, diffs and change feeds
 
-Point-in-time reads reconstruct retained commits via a sparse WAL index (replaying forward or undoing backward). Named snapshots and retention windows pin generations; warm snapshots keep states resident. Diffs read logged changes or compare sorted states across rebuilds; large bulk loads into populated stores may log counts only.
+Point-in-time reads reconstruct retained commits via a sparse WAL index (replaying forward or undoing backward). Named snapshots and retention windows pin generations; warm snapshots keep states resident. A commit that no generation holds is rebuilt by undoing the change log's records from the next retained state. Diffs read logged changes or compare sorted states across rebuilds; large bulk loads into populated stores may log counts only.
 
 ### Linked branches and clones
 
@@ -258,7 +258,7 @@ Ask and ingestion layer model orchestration above these primitives: Ask grounds 
 
 ### Layered settings and notifications
 
-Settings merge built-in defaults, operator defaults, dataset declarations, and runtime patches with locks and source attribution. [Declared prefixes](specs/C20-declared-prefixes.md) layer store bindings below declared prefixes so imports never overwrite declarations. Global model settings and write-only secrets use `sparkles settings --global`, `sparkles secrets`, and `/ui/`. [Outbound notifications](specs/C21-outbound-notifications.md) deliver signed webhooks and ntfy alerts from one worker.
+Settings merge built-in defaults, operator defaults, dataset declarations, and runtime patches with locks and source attribution. Each runtime change is appended to the dataset's `settings-log.jsonl` with its author and its old and new values. [Declared prefixes](specs/C20-declared-prefixes.md) layer store bindings below declared prefixes so imports never overwrite declarations. Global model settings and write-only secrets use `sparkles settings --global`, `sparkles secrets`, and `/ui/`. [Outbound notifications](specs/C21-outbound-notifications.md) deliver signed webhooks and ntfy alerts from one worker.
 
 ### Observability and shared tooling
 

@@ -81,7 +81,8 @@ finish. Inspect commit history before retrying interrupted writes. See
 
 `serve --settings FILE` sets defaults for every dataset and can lock them against dataset
 edits. Dataset [settings](../API.md#settings) update at `/$/settings/{ds}/{kind}` with
-`If-Match`. Declared prefixes supply completion across CLI, language server and web UI,
+`If-Match`, and the [settings history](../API.md#settings-history) lists who changed which
+field. Declared prefixes supply completion across CLI, language server and web UI,
 and data loads cannot overwrite them ([declared prefixes](../USAGE.md#declared-prefixes)).
 
 Global model providers and budgets are managed through the CLI or Server Models UI.

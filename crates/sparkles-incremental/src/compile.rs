@@ -255,6 +255,11 @@ fn refused_gp(gp: &GP, found: &mut Option<String>) {
                     "SERVICE hist:changes".to_string()
                 }
                 NamedNodePattern::NamedNode(_)
+                    if sparkles_core::sparql::history_svc::is_periods(name) =>
+                {
+                    "SERVICE hist:periods".to_string()
+                }
+                NamedNodePattern::NamedNode(_)
                     if sparkles_core::sparql::pathsearch::is_search(name) =>
                 {
                     "SERVICE path:search".to_string()

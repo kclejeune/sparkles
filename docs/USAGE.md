@@ -1473,19 +1473,29 @@ sparkles history --loc db --predicate http://example.org/price --from time:2026-
 sparkles history --loc db --subject http://example.org/alice --desc --limit 1   # the last change
 ```
 
-The same queries run in SPARQL through `SERVICE <urn:x-sparkles:history#changes>`, and
-over HTTP as `GET /{ds}/history`.
+With `--periods` the command lists the range of commits during which each quad held, in
+place of its changes. An open end is printed as `now`, and a bound that the log cannot
+tell as `?`.
+
+```sh
+sparkles history --loc db --subject http://example.org/alice --periods
+```
+
+The same queries run in SPARQL through `SERVICE <urn:x-sparkles:history#changes>` and
+`SERVICE <urn:x-sparkles:history#periods>`, and over HTTP as `GET /{ds}/history`.
 
 A server also offers a change feed, `GET /{ds}/changes?after=N`. It lists the commits after
 commit N with their changes, as JSON or as one RDF Patch per commit. With `wait=30` a
 request waits for the next commit, and with `Accept: text/event-stream` the commits arrive
-as server-sent events that resume after the last one a client saw
+as server-sent events that resume after the last one a client saw. `graph=IRI` limits the
+feed to the commits that touch one graph
 ([API: Change feed](API.md#change-feed)).
 
 ```sh
 curl 'http://localhost:3030/ds/changes?after=41&wait=30'
 curl -H 'Accept: application/rdf-patch' 'http://localhost:3030/ds/changes?after=41'
 curl -N -H 'Accept: text/event-stream' 'http://localhost:3030/ds/changes?after=41'
+curl 'http://localhost:3030/ds/changes?after=41&graph=http://example.org/staff'
 ```
 
 The global flag `--commit-digests` makes a command record a change digest with every

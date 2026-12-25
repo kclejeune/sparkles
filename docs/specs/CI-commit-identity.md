@@ -1108,6 +1108,6 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 460, the git sync and remot
 
 **Signed commits and a verify command.** Sign commits with server keys or signed requests, add a verify command that checks the digest chain, and offer Merkle inclusion proofs. An opt-in SHA-256 digest chain exists, and `COMPARISON.md` says nothing is signed. It depends on item 65.
 
-**Per-graph entity tags.** Record the graphs a commit touched and derive Graph Store ETags per graph. Dataset-wide tags defeat conditional requests on busy multi-graph datasets. It depends on item 52.
+**Per-graph entity tags.** Record the graphs a commit touched and derive Graph Store ETags per graph. Dataset-wide tags defeat conditional requests on busy multi-graph datasets. The change log's index already names the graphs of each recorded commit.
 
 **Dataset id copy detection and clock-jump warning.** Detect a copied directory on open and mint or refuse an id, and warn on a backward clock jump. Two copies with one id corrupt watermarks, ETags and future sync. It depends on item 45.

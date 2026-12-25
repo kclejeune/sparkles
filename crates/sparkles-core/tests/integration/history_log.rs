@@ -11,7 +11,8 @@ use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
 use sparkles_core::store::{
-    ChangeLogSettings, DiffOp, HistoryBound, HistoryQuery, Store, StoreOptions, UnrecordedReason,
+    ChangeLogSettings, DiffOp, HistoryBound, HistoryQuery, ReplaceTarget, Store, StoreOptions,
+    UnrecordedReason,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1577,6 +1578,248 @@ fn the_change_feed_reads_the_change_log_where_generations_are_gone() {
     assert!(matches!(e, Error::HistoryGone(_)), "{e}");
 }
 
+/// The commits of a graph's feed read page by page, each as (complete, removed, added),
+/// and the cursor after each page.
+type GraphFeed = BTreeMap<u64, Option<(BTreeSet<String>, BTreeSet<String>)>>;
+
+fn graph_feed(
+    s: &Store,
+    graph: &oxrdf::GraphName,
+    o: &sparkles_core::store::ChangesOptions,
+) -> (GraphFeed, Vec<u64>) {
+    let head = s.head_commit().seq;
+    let (mut out, mut cursors, mut after) = (GraphFeed::new(), Vec::new(), 0);
+    while after < head {
+        let p = s
+            .graph_changes(after, graph, o)
+            .unwrap_or_else(|e| panic!("{graph} after {after}: {e}"));
+        assert!(p.next() > after, "{graph}: the cursor stays at {after}");
+        assert!(p.commits.len() <= o.max_commits);
+        let mut last = after;
+        for c in &p.commits {
+            assert!(c.commit.seq > last && c.commit.seq <= p.next());
+            last = c.commit.seq;
+            if !c.complete() {
+                out.insert(last, None);
+                continue;
+            }
+            let (mut rem, mut add) = (BTreeSet::new(), BTreeSet::new());
+            for (op, q) in c.iter() {
+                assert_eq!(&q.graph_name, graph);
+                match op {
+                    DiffOp::Add => add.insert(nquads_line(&q)),
+                    DiffOp::Remove => rem.insert(nquads_line(&q)),
+                };
+            }
+            assert_eq!(
+                (c.removed, c.added),
+                (rem.len() as u64, add.len() as u64),
+                "commit {last}"
+            );
+            assert!(!c.counts_whole_commit());
+            out.insert(last, Some((rem, add)));
+        }
+        after = p.next();
+        cursors.push(after);
+    }
+    assert!(s.graph_changes(head, graph, o).unwrap().commits.is_empty());
+    (out, cursors)
+}
+
+/// The changes of every commit in one graph, from the full feed.
+fn filtered_feed(s: &Store, graph: &oxrdf::GraphName) -> GraphFeed {
+    let (mut out, mut after) = (GraphFeed::new(), 0);
+    let head = s.head_commit().seq;
+    while after < head {
+        let p = s.changes(after, &Default::default()).unwrap();
+        for c in &p.commits {
+            let (mut rem, mut add) = (BTreeSet::new(), BTreeSet::new());
+            for (op, q) in c.iter().filter(|(_, q)| &q.graph_name == graph) {
+                match op {
+                    DiffOp::Add => add.insert(nquads_line(&q)),
+                    DiffOp::Remove => rem.insert(nquads_line(&q)),
+                };
+            }
+            if !c.complete() {
+                out.insert(c.commit.seq, None);
+            } else if !(rem.is_empty() && add.is_empty()) {
+                out.insert(c.commit.seq, Some((rem, add)));
+            }
+        }
+        after = p.next();
+    }
+    out
+}
+
+#[test]
+fn a_graph_feed_is_the_full_feed_filtered() {
+    use sparkles_core::store::ChangesOptions;
+    let named = |g: &str| oxrdf::GraphName::from(oxrdf::NamedNode::new_unchecked(g));
+    for change_log in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                change_log,
+                // the bulk commit is a summary where there is a log
+                bulk_threshold: 10,
+                history_max_generations: 1000,
+                change_log_bulk_max_quads: 30,
+                ..opts()
+            },
+        )
+        .unwrap();
+        if !change_log {
+            // the generations have to hold every commit
+            s.set_retention(sparkles_core::history::Retention {
+                keep_commits: Some(10_000),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        churn(&s, 21, 90);
+        let body: String = (0..40)
+            .map(|i| format!("<urn:bulk{i}> <urn:p0> {i} .\n"))
+            .collect();
+        s.load(&[Source::from_bytes(
+            body.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        let bulk = s.head_commit().seq;
+        churn(&s, 22, 40);
+        s.compact().unwrap();
+        // the last commits are read from the live generation
+        upd(
+            &s,
+            "INSERT DATA { GRAPH <urn:g1> { <urn:last> <urn:p0> 1 } }",
+        );
+        upd(&s, "INSERT DATA { <urn:last> <urn:p0> 1 }");
+        let mut touched = 0;
+        for graph in [
+            oxrdf::GraphName::DefaultGraph,
+            named("urn:g1"),
+            named("urn:g2"),
+            named("urn:absent"),
+        ] {
+            let want = filtered_feed(&s, &graph);
+            for max_commits in [1, 7, 1000] {
+                let o = ChangesOptions {
+                    max_commits,
+                    ..Default::default()
+                };
+                let (got, _) = graph_feed(&s, &graph, &o);
+                assert_eq!(got, want, "{graph} log {change_log} pages of {max_commits}");
+            }
+            if change_log {
+                // its counts are all the log has, so it is listed for every graph
+                assert_eq!(want.get(&bulk), Some(&None), "{graph}");
+            }
+            touched += want.values().flatten().count();
+        }
+        assert!(touched > 40, "{touched}");
+    }
+}
+
+#[test]
+fn a_graph_feed_counts_its_own_graph_against_the_limits() {
+    use sparkles_core::store::ChangesOptions;
+    let s = Store::in_memory(opts());
+    let g = oxrdf::GraphName::from(oxrdf::NamedNode::new_unchecked("urn:g"));
+    // commit 1 changes one quad of the graph and many of another
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> 1 } GRAPH <urn:h> { \
+         <urn:a> <urn:p> 1, 2, 3, 4, 5, 6 } }",
+    );
+    upd(&s, "INSERT DATA { GRAPH <urn:h> { <urn:b> <urn:p> 1 } }");
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:g> { <urn:c> <urn:p> 1, 2, 3 } }",
+    );
+    let o = ChangesOptions {
+        max_quads: 2,
+        ..Default::default()
+    };
+    let p = s.graph_changes(0, &g, &o).unwrap();
+    let seen: Vec<_> = p
+        .commits
+        .iter()
+        .map(|c| (c.commit.seq, c.complete(), c.added, c.counts_whole_commit()))
+        .collect();
+    // a commit past the limit keeps the counts of the graph
+    assert_eq!(seen, [(1, true, 1, false), (3, false, 3, false)]);
+    assert_eq!(p.next(), 3);
+    // a page cut before a commit goes on with it
+    let mut p = s.graph_changes(0, &g, &Default::default()).unwrap();
+    p.truncate(1);
+    assert_eq!((p.commits.len(), p.next()), (1, 2));
+    assert!(matches!(
+        s.graph_changes(9, &g, &o),
+        Err(sparkles_core::Error::NotFound(_))
+    ));
+}
+
+/// A graph that the caller may not read answers as one that does not exist, also where
+/// the log has only the counts of a commit.
+#[test]
+fn a_graph_feed_hides_that_a_graph_exists() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    use sparkles_core::store::ChangesOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 10,
+            change_log_bulk_max_quads: 30,
+            ..opts()
+        },
+    )
+    .unwrap();
+    churn(&s, 31, 60);
+    let body: String = (0..40)
+        .map(|i| format!("<urn:bulk{i}> <urn:p0> \"{i}\" <urn:g2> .\n"))
+        .collect();
+    s.load(&[Source::from_bytes(
+        body.into_bytes(),
+        RdfFormat::NQuads,
+        None,
+    )])
+    .unwrap();
+    churn(&s, 32, 30);
+    s.compact().unwrap();
+    upd(&s, "INSERT DATA { <urn:last> <urn:p0> 1 }");
+    let named = |g: &str| oxrdf::GraphName::from(oxrdf::NamedNode::new_unchecked(g));
+    let view = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["urn:g1"], &[])),
+        Graphs::none(),
+    ));
+    for max_commits in [1, 5, 1000] {
+        let o = ChangesOptions {
+            max_commits,
+            graphs: Some(view.clone()),
+            ..Default::default()
+        };
+        let hidden = graph_feed(&s, &named("urn:g2"), &o);
+        assert_eq!(hidden, graph_feed(&s, &named("urn:absent"), &o));
+        assert!(hidden.0.values().all(Option::is_none), "{hidden:?}");
+        // the readable graph is whole
+        let all = ChangesOptions {
+            max_commits,
+            ..Default::default()
+        };
+        assert_eq!(
+            graph_feed(&s, &named("urn:g1"), &o),
+            graph_feed(&s, &named("urn:g1"), &all)
+        );
+        assert_ne!(
+            graph_feed(&s, &named("urn:g2"), &all),
+            graph_feed(&s, &named("urn:absent"), &all)
+        );
+    }
+}
+
 #[test]
 fn a_log_ahead_of_the_data_starts_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -1851,6 +2094,354 @@ fn reconstruction_stays_within_its_budget_and_controls() {
     .unwrap();
     let e = state_at(&s, 50).unwrap_err();
     assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+}
+
+type Period = (String, Option<u64>, Option<u64>, bool, bool);
+
+fn periods(s: &Store, q: &HistoryQuery) -> Vec<Period> {
+    let r = s.history_periods(q).unwrap();
+    let mut v: Vec<Period> = r
+        .periods
+        .iter()
+        .map(|p| {
+            (
+                nquads_line(&p.quad),
+                p.from,
+                p.to,
+                p.from_unknown,
+                p.to_unknown,
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The periods of every quad, from the states themselves.
+fn periods_of(states: &BTreeMap<u64, BTreeSet<String>>, head: u64) -> Vec<Period> {
+    let mut open: BTreeMap<&String, u64> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (&seq, state) in states {
+        open.retain(|q, from| {
+            let holds = state.contains(*q);
+            if !holds {
+                out.push(((*q).clone(), Some(*from), Some(seq - 1), false, false));
+            }
+            holds
+        });
+        for q in state {
+            open.entry(q).or_insert(seq);
+        }
+    }
+    assert_eq!(states.last_key_value().unwrap().0, &head);
+    out.extend(
+        open.into_iter()
+            .map(|(q, from)| (q.clone(), Some(from), None, false, false)),
+    );
+    out.sort();
+    out
+}
+
+#[test]
+fn periods_agree_with_the_states_they_cover() {
+    for (persistent, seed) in [(true, 5), (true, 23), (false, 8)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = match persistent {
+            true => Store::open(&dir.path().join("db"), opts()).unwrap(),
+            false => Store::in_memory(opts()),
+        };
+        let states = churn(&s, seed, 200);
+        let head = s.head_commit().seq;
+        let all = periods_of(&states, head);
+        assert!(all.iter().any(|p| p.2.is_some()) && all.iter().any(|p| p.2.is_none()));
+        assert_eq!(periods(&s, &HistoryQuery::default()), all);
+        // a window keeps the periods that overlap it, whole
+        let (from, to) = (head / 3, head / 2);
+        let q = HistoryQuery {
+            from: Some(HistoryBound::Commit(from)),
+            to: Some(HistoryBound::Commit(to)),
+            ..Default::default()
+        };
+        let want: Vec<Period> = all
+            .iter()
+            .filter(|p| p.1.unwrap() <= to && p.2.is_none_or(|e| e >= from))
+            .cloned()
+            .collect();
+        assert_eq!(periods(&s, &q), want);
+        // each constant narrows the answer to its quads
+        let quads = s.history_periods(&HistoryQuery::default()).unwrap().periods;
+        for p in quads.iter().step_by(quads.len() / 12 + 1) {
+            let one = HistoryQuery {
+                subjects: vec![p.quad.subject.clone().into()],
+                predicates: vec![p.quad.predicate.clone()],
+                objects: vec![p.quad.object.clone()],
+                graphs: vec![p.quad.graph_name.clone()],
+                ..Default::default()
+            };
+            let line = nquads_line(&p.quad);
+            let want: Vec<Period> = all.iter().filter(|a| a.0 == line).cloned().collect();
+            assert_eq!(periods(&s, &one), want);
+            for (n, part) in [
+                HistoryQuery {
+                    subjects: one.subjects.clone(),
+                    ..Default::default()
+                },
+                HistoryQuery {
+                    predicates: one.predicates.clone(),
+                    objects: one.objects.clone(),
+                    ..Default::default()
+                },
+                HistoryQuery {
+                    objects: one.objects.clone(),
+                    ..Default::default()
+                },
+                HistoryQuery {
+                    graphs: one.graphs.clone(),
+                    ..Default::default()
+                },
+                HistoryQuery {
+                    subjects: one.subjects.clone(),
+                    objects: one.objects.clone(),
+                    ..Default::default()
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let want = quads
+                    .iter()
+                    .filter(|a| {
+                        let s: Term = a.quad.subject.clone().into();
+                        (part.subjects.is_empty() || part.subjects.contains(&s))
+                            && (part.predicates.is_empty()
+                                || part.predicates.contains(&a.quad.predicate))
+                            && (part.objects.is_empty() || part.objects.contains(&a.quad.object))
+                            && (part.graphs.is_empty() || part.graphs.contains(&a.quad.graph_name))
+                    })
+                    .count();
+                assert_eq!(periods(&s, &part).len(), want, "pattern {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn periods_have_unknown_bounds_at_unrecorded_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 10,
+            change_log_bulk_max_quads: 30,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let set = |on: bool| {
+        s.set_change_log_settings(ChangeLogSettings {
+            enabled: Some(on),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    set(false);
+    upd(&s, "INSERT DATA { <urn:old> <urn:p> 1 }");
+    set(true);
+    upd(
+        &s,
+        "INSERT DATA { <urn:kept> <urn:p> 1 . <urn:cut> <urn:p> 1 }",
+    );
+    // a bulk commit too large to record, which removes `cut` among others
+    let body: String = (0..40)
+        .map(|i| format!("<urn:filler> <urn:p> {i} .\n"))
+        .chain(["old", "kept"].map(|n| format!("<urn:{n}> <urn:p> 1 .\n")))
+        .collect();
+    s.replace(
+        ReplaceTarget::Default,
+        &[Source::from_bytes(
+            body.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )],
+    )
+    .unwrap();
+    upd(&s, "INSERT DATA { <urn:new> <urn:p> 1 }");
+    let line =
+        |n: &str| format!("<urn:{n}> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .");
+    let got: Vec<Period> = periods(&s, &HistoryQuery::default())
+        .into_iter()
+        .filter(|p| !p.0.contains("urn:filler"))
+        .map(|mut p| {
+            p.0 = p.0.trim_end().to_string();
+            p
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (line("cut"), Some(2), None, false, true),
+            (line("kept"), None, None, true, false),
+            (line("kept"), Some(2), None, false, true),
+            (line("new"), Some(4), None, false, false),
+            (line("old"), None, None, true, false),
+        ]
+    );
+    let r = s.history_periods(&HistoryQuery::default()).unwrap();
+    assert_eq!(
+        r.unrecorded
+            .iter()
+            .map(|u| (u.from, u.to))
+            .collect::<Vec<_>>(),
+        [(1, 1), (3, 3)]
+    );
+    // the limit says that it cut the list
+    let r = s
+        .history_periods(&HistoryQuery {
+            limit: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(r.truncated && r.periods.len() == 2);
+    // a change's operation and order have no meaning for a period
+    for q in [
+        HistoryQuery {
+            op: Some(DiffOp::Add),
+            ..Default::default()
+        },
+        HistoryQuery {
+            descending: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(s.history_periods(&q), Err(Error::Invalid(_))));
+    }
+    set(false);
+    assert!(matches!(
+        s.history_periods(&HistoryQuery::default()),
+        Err(Error::HistoryUnsupported(_))
+    ));
+}
+
+#[test]
+fn periods_keep_to_the_callers_view_and_budget() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let s = Store::open(&root, opts()).unwrap();
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:open> { <urn:a> <urn:p> 1 } GRAPH <urn:secret> { <urn:a> <urn:p> 2 } }",
+    );
+    upd(
+        &s,
+        "DELETE DATA { GRAPH <urn:secret> { <urn:a> <urn:p> 2 } }",
+    );
+    upd(
+        &s,
+        "INSERT DATA { GRAPH <urn:secret> { <urn:a> <urn:p> 3 } }",
+    );
+    let q = HistoryQuery {
+        access: Some(Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(["urn:open"], &[])),
+            Graphs::none(),
+        ))),
+        ..Default::default()
+    };
+    let got = periods(&s, &q);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].0.contains("urn:open"));
+    // naming the hidden graph tells nothing apart from an absent one
+    for g in ["urn:secret", "urn:absent"] {
+        let named = HistoryQuery {
+            graphs: vec![NamedNode::new(g).unwrap().into()],
+            ..q.clone()
+        };
+        let r = s.history_periods(&named).unwrap();
+        assert!(r.periods.is_empty() && !r.truncated && r.unrecorded.is_empty());
+    }
+    for i in 0..40 {
+        upd(
+            &s,
+            &format!("INSERT DATA {{ <urn:s{i}> <urn:p> \"a value {i}\" }}"),
+        );
+    }
+    drop(s);
+    let s = Store::open(
+        &root,
+        StoreOptions {
+            history_cache_bytes: 4 << 10,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        s.history_periods(&HistoryQuery::default()),
+        Err(Error::BudgetExceeded(_))
+    ));
+}
+
+#[test]
+fn sparql_reads_periods() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&dir.path().join("db"), opts()).unwrap();
+    for u in [
+        "INSERT DATA { <urn:a> <urn:name> \"Ann\" . <urn:b> <urn:name> \"Bo\" }",
+        "DELETE DATA { <urn:a> <urn:name> \"Ann\" } ; INSERT DATA { <urn:a> <urn:name> \"Anna\" }",
+        "INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:name> \"Ann\" } }",
+    ] {
+        upd(&s, u);
+    }
+    const P: &str = "PREFIX hist: <urn:x-sparkles:history#> ";
+    let run = |snap: Arc<sparkles_core::store::Snapshot>, q: &str| {
+        let mut v = select(snap, &format!("{P}{q}"), &QueryOptions::default());
+        v.sort();
+        v
+    };
+    let live = || s.snapshot();
+    let names = "SELECT ?n ?f ?t ?fu ?tu ?g { SERVICE hist:periods { << <urn:a> <urn:name> ?n >> \
+                 hist:from ?f ; hist:to ?t ; hist:fromUnknown ?fu ; hist:toUnknown ?tu ; hist:graph ?g } }";
+    let got = run(live(), names);
+    assert_eq!(got.len(), 3, "{got:#?}");
+    // read at an earlier commit, the period was still open
+    let (past, _) = s
+        .snapshot_at(&At::Commit(1), &HistoryOptions::default())
+        .unwrap();
+    let then = "SELECT ?n { SERVICE hist:periods { << <urn:a> <urn:name> ?n >> hist:from ?f ; hist:to ?t } \
+                FILTER(!BOUND(?t)) }";
+    let got = run(past, then);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].contains("Ann") && !got[0].contains("Anna"),
+        "{got:?}"
+    );
+    // joined with the group: once per binding, and without a match for a graph of its own
+    let joined = "SELECT ?x ?n ?f { VALUES ?x { <urn:b> <urn:none> } \
+                  SERVICE hist:periods { << ?x <urn:name> ?n >> hist:from ?f } }";
+    assert_eq!(run(live(), joined).len(), 1);
+    let filtered = "SELECT ?s { SERVICE hist:periods { [] hist:subject ?s ; hist:predicate <urn:name> ; \
+                    hist:graph <urn:g> ; hist:from ?f } FILTER(?f = 3) }";
+    assert_eq!(run(live(), filtered).len(), 1);
+    let limited = "SELECT ?s { SERVICE hist:periods { << ?s ?p ?o >> hist:limit 2 } }";
+    assert_eq!(run(live(), limited).len(), 2);
+    let defaults =
+        "SELECT ?s { SERVICE hist:periods { << ?s ?p ?o >> hist:graph hist:defaultGraph } }";
+    assert_eq!(run(live(), defaults).len(), 3);
+    for (block, why) in [
+        ("<< ?s ?p ?o >> hist:op ?x", "hist:op describes one change"),
+        ("<< ?s ?p ?o >> hist:order hist:descending", "hist:order"),
+        ("<< ?s ?p ?o >> hist:from 3", "must be a variable"),
+        ("<< ?s ?p ?o >> hist:nope ?x", "unknown property"),
+    ] {
+        let e = sparkles_core::sparql::query(
+            live(),
+            &format!("{P}SELECT * {{ SERVICE hist:periods {{ {block} }} }}"),
+            &QueryOptions::default(),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("hist:periods: ") && e.contains(why), "{e}");
+    }
 }
 
 /// The directory benchmarks write to: `SPARKLES_BENCH_DIR`, or a temporary directory

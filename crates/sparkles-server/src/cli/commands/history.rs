@@ -39,6 +39,9 @@ pub struct HistoryArgs {
     /// newest commits first
     #[arg(long)]
     pub desc: bool,
+    /// list the ranges of commits during which each quad held, and not its changes
+    #[arg(long, conflicts_with_all = ["op", "desc"])]
+    pub periods: bool,
     /// Output format: `text`, or `jsonl` (one JSON record per line ending with a
     /// coverage summary; exits 4 when the limit or missing records leave the answer partial).
     #[arg(long, default_value = "text", value_parser = ["text", "jsonl"])]
@@ -101,6 +104,9 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
         descending: a.desc,
         ..Default::default()
     };
+    if a.periods {
+        return periods(&store, &q, &a.format);
+    }
     let t = Instant::now();
     let r = store.history_changes(&q)?;
     eprintln!(
@@ -115,14 +121,7 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
         },
         t.elapsed().as_secs_f64() * 1000.0
     );
-    for u in &r.unrecorded {
-        eprintln!(
-            "commits {}..{} are not recorded ({})",
-            u.from,
-            u.to,
-            serde_json::to_value(u.reason)?.as_str().unwrap_or("")
-        );
-    }
+    print_unrecorded(&r.unrecorded)?;
     report::read_stdout(|out| {
         let mut out = std::io::BufWriter::new(out);
         for c in &r.changes {
@@ -157,21 +156,94 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
         }
         if a.format == "jsonl" {
             let partial = r.truncated || !r.unrecorded.is_empty();
-            report::line(
+            summary(
                 &mut out,
-                &serde_json::json!({
+                serde_json::json!({
                     "version":report::VERSION, "type":"summary", "head":r.head,
                     "from":r.from, "to":r.to, "count":r.changes.len(),
                     "truncated":r.truncated, "unrecorded":r.unrecorded,
-                    "outcome": if partial { "partial" } else { "complete" }
                 }),
+                partial,
             )?;
-            if partial {
-                out.flush()?;
-                return Err(
-                    report::Partial("partial history, see the coverage summary".into()).into(),
-                );
+        }
+        out.flush()?;
+        Ok(())
+    })
+}
+
+fn print_unrecorded(unrecorded: &[sparkles::store::Unrecorded]) -> Result<()> {
+    for u in unrecorded {
+        eprintln!(
+            "commits {}..{} are not recorded ({})",
+            u.from,
+            u.to,
+            serde_json::to_value(u.reason)?.as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+/// Write the coverage summary that ends a `jsonl` report. A partial answer is an error,
+/// which exits 4.
+fn summary(out: &mut impl Write, mut j: serde_json::Value, partial: bool) -> Result<()> {
+    j["outcome"] = if partial { "partial" } else { "complete" }.into();
+    report::line(out, &j)?;
+    if partial {
+        out.flush()?;
+        return Err(report::Partial("partial history, see the coverage summary".into()).into());
+    }
+    Ok(())
+}
+
+/// `--periods`: one line per range of commits during which a quad held.
+fn periods(store: &Store, q: &HistoryQuery, format: &str) -> Result<()> {
+    let t = Instant::now();
+    let r = store.history_periods(q)?;
+    eprintln!(
+        "commits {}..{}: {} period(s){} ({:.1} ms)",
+        r.from,
+        r.to,
+        r.periods.len(),
+        if r.truncated {
+            ", more past --limit"
+        } else {
+            ""
+        },
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+    print_unrecorded(&r.unrecorded)?;
+    report::read_stdout(|out| {
+        let mut out = std::io::BufWriter::new(out);
+        for p in &r.periods {
+            let quad = sparkles::annotations::nquads_line(&p.quad);
+            if format != "text" {
+                let j = serde_json::json!({
+                    "version": report::VERSION, "type": "period",
+                    "from": p.from, "fromUnknown": p.from_unknown,
+                    "to": p.to, "toUnknown": p.to_unknown,
+                    "quad": quad,
+                });
+                writeln!(out, "{j}")?;
+            } else {
+                let from = p.from.map_or("?".to_string(), |n| n.to_string());
+                let to = match p.to {
+                    Some(n) => n.to_string(),
+                    None if p.to_unknown => "?".to_string(),
+                    None => "now".to_string(),
+                };
+                writeln!(out, "{from:>8}..{to:<8}  {quad}")?;
             }
+        }
+        if format == "jsonl" {
+            summary(
+                &mut out,
+                serde_json::json!({
+                    "version":report::VERSION, "type":"summary", "head":r.head,
+                    "from":r.from, "to":r.to, "count":r.periods.len(),
+                    "truncated":r.truncated, "unrecorded":r.unrecorded,
+                }),
+                r.truncated || !r.unrecorded.is_empty(),
+            )?;
         }
         out.flush()?;
         Ok(())

@@ -13,6 +13,11 @@
 //! reconnects with `Last-Event-ID` resumes where it stopped. A stream ends after five
 //! minutes, and when the server shuts down.
 //!
+//! `graph=IRI` or `default` limits the feed to one graph. It lists the commits that
+//! touch the graph, each with its changes there, and `Sparkles-Changes-Next` still
+//! counts every commit of the dataset. An event stream sends that number as an event
+//! with an id and no data when it has passed commits that it did not list.
+//!
 //! Subscribers that ask for the same page share it. A page is read and rendered into
 //! its events once for every stream on the same dataset, head, readable history,
 //! cursor, page size, format and graph view, and each of them sends the same bytes.
@@ -22,7 +27,7 @@
 //! not changed, and never when it ends the stream with an error. A view that the
 //! disclosure guard decides for one request is not shared.
 
-use super::diff::{DiffFormat, selector};
+use super::diff::{DiffFormat, graph_param, selector};
 use super::*;
 use sparkles::history::At;
 use sparkles::store::{ChangePage, ChangesOptions, CommitChanges};
@@ -42,16 +47,16 @@ fn bad(msg: impl Into<String>) -> ApiError {
 }
 
 /// The JSON of one commit of a page. For a caller whose grants cover only some graphs
-/// the commit has no quad counts, and a commit too large to list has no change counts,
-/// since both would count every graph.
-fn commit_header(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
+/// the commit has no quad counts, since they count every graph. A commit listed without
+/// its changes has no change counts when they would count graphs that `scope` leaves out.
+fn commit_header(ds: &Dataset, c: &CommitChanges, scope: Scope) -> J {
     let note = ds.dataset.history().annotation(c.commit.seq);
     let commit = sparkles::commit::AnnotatedCommit {
         commit: &c.commit,
         annotation: note.as_ref(),
     };
     let mut commit = json!(commit);
-    if restricted {
+    if scope.restricted {
         super::redact_commit_json(&mut commit);
     }
     let mut j = json!({
@@ -60,8 +65,9 @@ fn commit_header(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
         "removed": c.removed,
         "complete": c.complete(),
     });
-    if restricted
+    if scope.partial()
         && !c.complete()
+        && c.counts_whole_commit()
         && let Some(m) = j.as_object_mut()
     {
         m.remove("added");
@@ -70,8 +76,8 @@ fn commit_header(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
     j
 }
 
-fn commit_json(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
-    let mut j = commit_header(ds, c, restricted);
+fn commit_json(ds: &Dataset, c: &CommitChanges, scope: Scope) -> J {
+    let mut j = commit_header(ds, c, scope);
     if c.complete() {
         j["changes"] = J::Array(
             c.iter()
@@ -99,6 +105,22 @@ fn write_patch<W: Write>(
     w.commit()
 }
 
+/// What a page leaves out of its commits.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// the graphs that the caller may not read
+    restricted: bool,
+    /// every graph but one
+    one_graph: bool,
+}
+
+impl Scope {
+    /// Whether a commit's own quad counts cover more than the page may show.
+    fn partial(self) -> bool {
+        self.restricted || self.one_graph
+    }
+}
+
 /// What a request asks of the feed.
 #[derive(Clone)]
 struct Ask {
@@ -109,20 +131,39 @@ struct Ask {
     max_quads: u64,
     /// the caller's graph view, when it does not cover every graph
     graphs: Option<Arc<sparkles::access::GraphAccess>>,
+    /// the one graph whose changes are listed
+    graph: Option<oxrdf::GraphName>,
+}
+
+impl Ask {
+    fn scope(&self) -> Scope {
+        Scope {
+            restricted: self.graphs.is_some(),
+            one_graph: self.graph.is_some(),
+        }
+    }
+
+    /// Read the page from the store.
+    fn read(&self, ds: &Dataset) -> sparkles::Result<ChangePage> {
+        let o = ChangesOptions {
+            max_commits: self.limit,
+            max_quads: self.max_quads,
+            cancel: None,
+            deadline: None,
+            graphs: self.graphs.clone(),
+        };
+        let history = ds.dataset.history();
+        match &self.graph {
+            None => history.changes(self.after, &o),
+            Some(g) => history.graph_changes(self.after, g, &o),
+        }
+    }
 }
 
 /// Read a page off the request's thread.
 async fn page(ds: &Arc<Dataset>, ask: &Ask) -> ApiResult<ChangePage> {
-    let ds = ds.clone();
-    let o = ChangesOptions {
-        max_commits: ask.limit,
-        max_quads: ask.max_quads,
-        cancel: None,
-        deadline: None,
-        graphs: ask.graphs.clone(),
-    };
-    let after = ask.after;
-    match tokio::task::spawn_blocking(move || ds.dataset.history().changes(after, &o)).await {
+    let (ds, ask) = (ds.clone(), ask.clone());
+    match tokio::task::spawn_blocking(move || ask.read(&ds)).await {
         Ok(r) => r.map_err(ApiError::from),
         Err(e) => Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
@@ -193,6 +234,7 @@ pub(super) async fn changes(
             "the change feed is json, patch or patch-binary, not diff lines",
         ));
     }
+    let graph = graph_param(&params)?;
     let limit = match params.get("limit") {
         None => 100,
         Some(v) => match v.parse::<usize>() {
@@ -222,15 +264,16 @@ pub(super) async fn changes(
             blocking(move || Ok(ds.store.resolve(&at)?.commit.seq)).await?
         }
     };
-    let ask = Ask {
+    let mut ask = Ask {
         meter: st.admission.response_meter(),
         idle: st.stream_idle_timeout,
         after,
         limit,
         max_quads: st.limits.max_rows as u64,
         graphs,
+        graph,
     };
-    let restricted = ask.graphs.is_some();
+    let scope = ask.scope();
     if sse {
         return Ok(event_stream(st, ds, ask, fmt, p).into_response());
     }
@@ -238,13 +281,21 @@ pub(super) async fn changes(
     // subscribe before reading, so a commit made in between wakes the wait
     let mut rx = ds.store.subscribe_commits();
     let mut p = page(&ds, &ask).await?;
-    if p.commits.is_empty() && !wait.is_zero() {
-        // a wait ends when the caller's access does, which answers `access-changed`
-        // below
-        let until = Instant::now() + wait;
-        wait_for_commit(&st, &ds, &mut rx, after, until, &caller).await;
+    // a wait ends when the caller's access does, which answers `access-changed` below
+    let until = Instant::now() + wait;
+    while p.commits.is_empty()
+        && Instant::now() < until
+        && st.phase() != sparkles_runtime::obs::Phase::Draining
+        && st.access_current(&caller)
+    {
+        // the feed of one graph goes on from the commits that did not touch it
+        if p.next() == ask.after {
+            wait_for_commit(&st, &ds, &mut rx, ask.after, until, &caller).await;
+        }
+        ask.after = p.next();
         p = page(&ds, &ask).await?;
     }
+    p.after = after;
     // the view was decided when the caller was authenticated: a page read after the
     // policy or a disclosure registry changed is not answered (spec C22 §6.3)
     if !st.access_current(&caller) {
@@ -262,7 +313,7 @@ pub(super) async fn changes(
         if let Some(i) = p.commits.iter().position(|c| !c.complete()) {
             if i == 0 {
                 let c = &p.commits[0];
-                let n = if restricted {
+                let n = if scope.partial() && c.counts_whole_commit() {
                     "more".to_string()
                 } else {
                     (c.added + c.removed).to_string()
@@ -281,13 +332,14 @@ pub(super) async fn changes(
                     }),
                 ));
             }
-            p.commits.truncate(i);
+            p.truncate(i);
         }
     }
     let next = p.next();
     let head = p.head.seq;
     let p = Arc::new(p);
     let body_ds = ds.clone();
+    let graph_name = ask.graph.clone();
     let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
         if fmt != DiffFormat::Json {
             let mut pw = sparkles::patch::PatchWriter::new(w, fmt == DiffFormat::PatchBinary);
@@ -296,13 +348,16 @@ pub(super) async fn changes(
             }
             return Ok(());
         }
-        let head = json!({
+        let mut head = json!({
             "dataset": body_ds.name,
             "datasetId": id,
             "after": p.after,
             "next": p.next(),
             "head": p.head,
         });
+        if let Some(g) = &graph_name {
+            head["graph"] = super::diff::graph_json(g);
+        }
         let mut b = serde_json::to_vec(&head).map_err(std::io::Error::other)?;
         b.pop();
         w.write_all(&b)?;
@@ -311,7 +366,7 @@ pub(super) async fn changes(
             if i > 0 {
                 w.write_all(b",")?;
             }
-            serde_json::to_writer(&mut *w, &commit_json(&body_ds, c, restricted))
+            serde_json::to_writer(&mut *w, &commit_json(&body_ds, c, scope))
                 .map_err(std::io::Error::other)?;
         }
         w.write_all(b"]}")?;
@@ -416,6 +471,12 @@ fn sse_frame_vec(event: &str, id: Option<u64>, data: &str) -> Vec<u8> {
     b
 }
 
+/// An event with an id and no data. A client takes the id as its `Last-Event-ID` and
+/// dispatches nothing, so it resumes after commits that the stream did not list.
+fn sse_cursor(id: u64) -> Bytes {
+    Bytes::from(format!("id: {id}\n\n"))
+}
+
 /// The `error` event that ends a stream whose caller's access changed.
 fn access_changed_frame() -> Bytes {
     sse_frame(
@@ -448,6 +509,11 @@ const FRAME_OVERHEAD: usize = std::mem::size_of::<Frame>() + 4 * std::mem::size_
 /// and the bytes on the wire.
 pub(super) struct Prepared {
     frames: Vec<Frame>,
+    /// the commit the page starts after
+    after: u64,
+    /// The commit to ask after next once every frame is sent. It passes the last frame's
+    /// in the feed of one graph, over commits that do not touch the graph.
+    next: u64,
     // The frame table belongs to the page. Each payload has a separate
     // reservation that also follows Bytes clones beyond the page lifetime.
     _table: Credit,
@@ -456,19 +522,23 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    fn new(frames: Vec<Frame>, table: Credit) -> Prepared {
+    fn new(frames: Vec<Frame>, after: u64, next: u64, table: Credit) -> Prepared {
         let bytes = table.bytes() + frames.iter().map(|f| f.bytes.len()).sum::<usize>();
         Prepared {
             frames,
+            after,
+            next,
             _table: table,
             bytes,
         }
     }
 
-    /// Whether a later subscriber may be sent the page: it lists commits, and does not
-    /// end the stream with an `error` event.
+    /// Whether a later subscriber may be sent the page: it lists or passes commits, and
+    /// does not end the stream with an `error` event.
     fn reusable(&self) -> bool {
-        self.frames.last().is_some_and(|f| !f.last)
+        self.frames
+            .last()
+            .map_or(self.next > self.after, |f| !f.last)
     }
 
     #[cfg(test)]
@@ -522,12 +592,12 @@ impl EventWriter<'_> {
         &mut self,
         ds: &Dataset,
         c: &CommitChanges,
-        restricted: bool,
+        scope: Scope,
         fmt: DiffFormat,
     ) -> io::Result<()> {
         self.append(format!("event: commit\nid: {}\ndata: ", c.commit.seq).as_bytes())?;
         if fmt == DiffFormat::Json {
-            let mut header = serde_json::to_vec(&commit_header(ds, c, restricted))?;
+            let mut header = serde_json::to_vec(&commit_header(ds, c, scope))?;
             if c.complete() {
                 header.pop();
                 self.append(&header)?;
@@ -573,7 +643,7 @@ const EVENT_SCRATCH: usize = 16 << 10;
 fn prepare(
     ds: &Dataset,
     p: &ChangePage,
-    restricted: bool,
+    scope: Scope,
     fmt: DiffFormat,
     mut credit: Credit,
 ) -> Result<Prepared, usize> {
@@ -610,7 +680,7 @@ fn prepare(
             });
             out.append(&sse_frame("error", None, &data.to_string()))
         } else {
-            out.render(ds, c, restricted, fmt)
+            out.render(ds, c, scope, fmt)
         };
         if result.is_err() {
             if !frames.is_empty() {
@@ -626,7 +696,11 @@ fn prepare(
             break;
         }
     }
-    Ok(Prepared::new(frames, table))
+    let next = match frames.last() {
+        Some(f) if frames.len() < p.commits.len() => f.seq,
+        _ => p.next(),
+    };
+    Ok(Prepared::new(frames, p.after, next, table))
 }
 
 fn expired() -> Bytes {
@@ -662,14 +736,7 @@ async fn read_page(ds: Arc<Dataset>, ask: Ask, fmt: DiffFormat) -> Outcome {
                 None => {
                     #[cfg(test)]
                     share_tests::started(&read_ds, request.after);
-                    let opts = ChangesOptions {
-                        max_commits: request.limit,
-                        max_quads: request.max_quads,
-                        cancel: None,
-                        deadline: None,
-                        graphs: request.graphs.clone(),
-                    };
-                    match read_ds.dataset.history().changes(request.after, &opts) {
+                    match request.read(&read_ds) {
                         Ok(page) => page,
                         Err(e) => {
                             let ApiError(_, body) = ApiError::from(e);
@@ -684,7 +751,7 @@ async fn read_page(ds: Arc<Dataset>, ask: Ask, fmt: DiffFormat) -> Outcome {
                 }
             };
             Ok(
-                match prepare(&read_ds, &page, request.graphs.is_some(), fmt, credit) {
+                match prepare(&read_ds, &page, request.scope(), fmt, credit) {
                     Ok(prepared) => Ok(Arc::new(prepared)),
                     Err(bytes) => Err((bytes, page)),
                 },
@@ -746,6 +813,7 @@ struct Key {
     max_quads: u64,
     patch: bool,
     graphs: Option<Arc<sparkles::access::GraphAccess>>,
+    graph: Option<oxrdf::GraphName>,
 }
 
 impl Key {
@@ -766,6 +834,7 @@ impl Key {
             max_quads: ask.max_quads,
             patch: fmt != DiffFormat::Json,
             graphs: ask.graphs.clone(),
+            graph: ask.graph.clone(),
         })
     }
 }
@@ -1092,7 +1161,12 @@ impl Feed {
                     }
                     return Some((b, self));
                 }
+                let next = p.next;
                 self.page = None;
+                if next > self.ask.after {
+                    self.ask.after = next;
+                    return Some((sse_cursor(next), self));
+                }
             }
             if let Some(e) = self.error.take() {
                 return Some((e, self));
@@ -1104,7 +1178,7 @@ impl Feed {
                 return None;
             }
             match shared_page(&self.ds, &self.ask, self.fmt).await {
-                Ok(p) if p.frames.is_empty() => {
+                Ok(p) if p.frames.is_empty() && p.next <= self.ask.after => {
                     let (after, until) = (self.ask.after, self.until);
                     wait_for_commit(
                         &self.st,
@@ -1331,6 +1405,7 @@ pub(super) mod share_tests {
             limit,
             max_quads,
             graphs,
+            graph: None,
         };
         let fmt = if patch {
             DiffFormat::Patch(sparkles::patch::MEDIA_TYPE)
@@ -1356,6 +1431,7 @@ pub(super) mod share_tests {
             max_quads: 0,
             patch: false,
             graphs: None,
+            graph: None,
         };
         let frame = Frame {
             seq: after + 1,
@@ -1364,6 +1440,8 @@ pub(super) mod share_tests {
         };
         let out: Outcome = Ok(Arc::new(Prepared {
             frames: vec![frame],
+            after,
+            next: after + 1,
             _table: sparkles_runtime::server_memory::Admission::default()
                 .response_meter()
                 .reserve(0)

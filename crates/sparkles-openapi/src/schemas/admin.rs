@@ -135,7 +135,17 @@ fn history(put: &mut dyn FnMut(&str, J)) {
             *"kind": string(),
             "author": string(),
             "message": string(),
-        }),
+        }) => "Empty with `periods=true`.",
+        "periods": array(obj_schema! {
+            *"subject": string(),
+            *"predicate": string(),
+            *"object": string(),
+            *"graph": nullable("string") => "`null` for the default graph.",
+            *"from": nullable("integer") => "The commit that added the quad, `null` when it is not known.",
+            *"fromUnknown": boolean() => "The quad held before the first commit it can be followed from.",
+            *"to": nullable("integer") => "The last commit whose state had the quad. `null` while it still holds at `head`, and when the end is not known.",
+            *"toUnknown": boolean() => "A commit whose changes are not recorded came while the quad held, so its removal may have been missed.",
+        }) => "With `periods=true`: the ranges of commits during which each quad held.",
         *"unrecorded": array(obj_schema! {
             *"from": int(),
             *"to": int(),

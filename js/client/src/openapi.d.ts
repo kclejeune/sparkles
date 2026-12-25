@@ -4819,7 +4819,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Change feed
-         * @description The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events.
+         * @description The commits after `after`, oldest first, with their changes. `wait` long-polls, and `Accept: text/event-stream` streams the commits as server-sent events. With `graph` or `default` the feed has the commits that touch one graph and their changes there, and `next` still counts every commit of the dataset.
          */
         get: operations["changes"];
         put?: never;
@@ -5100,7 +5100,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * History query
-         * @description The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat.
+         * @description The recorded changes of a range of commits, read from the change log, which outlives compactions. Each change is an addition or a removal of a quad with its commit's number, time, kind, author and message. `subject`, `predicate` and `object` take N-Triples terms or bare IRIs and may repeat. With `periods=true` the answer lists in `periods` the ranges of commits during which each matching quad held, and no changes.
          */
         get: operations["historyChanges"];
         put?: never;
@@ -6775,7 +6775,7 @@ export interface components {
             /** @description The commit the page starts after. */
             after: number;
             commits: {
-                /** @description Left out of an incomplete commit for a caller limited to some graphs. */
+                /** @description Left out of an incomplete commit when only the counts of the whole commit are known and the caller or the feed is limited to some graphs. */
                 added?: number;
                 changes?: components["schemas"]["ChangedQuad"][];
                 commit: components["schemas"]["Commit"];
@@ -6785,6 +6785,8 @@ export interface components {
             }[];
             dataset: string;
             datasetId: string;
+            /** @description In the feed of one graph, the graph in N-Triples syntax, `null` for the default graph. */
+            graph?: string | null;
             head: components["schemas"]["Commit"];
             /** @description The commit to ask after next. */
             next: number;
@@ -10110,6 +10112,7 @@ export interface components {
         };
         /** @description The recorded changes that match a history query, in N-Triples syntax. */
         HistoryChanges: {
+            /** @description Empty with `periods=true`. */
             changes: {
                 author?: string;
                 commit: number;
@@ -10128,6 +10131,22 @@ export interface components {
             datasetId: string;
             from: number;
             head: number;
+            /** @description With `periods=true`: the ranges of commits during which each quad held. */
+            periods?: {
+                /** @description The commit that added the quad, `null` when it is not known. */
+                from: number | null;
+                /** @description The quad held before the first commit it can be followed from. */
+                fromUnknown: boolean;
+                /** @description `null` for the default graph. */
+                graph: string | null;
+                object: string;
+                predicate: string;
+                subject: string;
+                /** @description The last commit whose state had the quad. `null` while it still holds at `head`, and when the end is not known. */
+                to: number | null;
+                /** @description A commit whose changes are not recorded came while the quad held, so its removal may have been missed. */
+                toUnknown: boolean;
+            }[];
             to: number;
             truncated: boolean;
             unrecorded: {
@@ -35168,6 +35187,10 @@ export interface operations {
                 limit?: number;
                 /** @description Seconds to wait for a commit. */
                 wait?: number;
+                /** @description Only the changes in this graph: a graph IRI, or `default`. */
+                graph?: string;
+                /** @description Only the changes in the default graph. */
+                default?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
             };
@@ -36916,8 +36939,10 @@ export interface operations {
                 op?: "add" | "remove";
                 /** @description Oldest or newest commits first. */
                 order?: "asc" | "desc";
-                /** @description The most changes listed, at most `--max-rows`. */
+                /** @description The most changes or periods listed, at most `--max-rows`. */
                 limit?: number;
+                /** @description List the periods of the quads. Not with `op` or `order`. */
+                periods?: boolean;
             };
             header?: never;
             path: {
@@ -36942,6 +36967,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             501: components["responses"]["NotImplemented"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };

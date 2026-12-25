@@ -1261,6 +1261,13 @@ layers for the selected branch.
 [X11](X11-index-compression-and-predicate-patterns.md#dataset-local-settings)
 describes how builds and compactions take these settings.
 
+### Settings history
+
+Each change of a runtime layer is appended to the dataset's `settings-log.jsonl` with its
+time, author and old and new values, and `GET /$/settings/{ds}/history` lists it.
+[F06](F06-snapshots-and-point-in-time.md#history-extensions-item-52) describes the file.
+Changes of the declared layers are not recorded there.
+
 ### Pre-v1 removal of duplicate legacy `PUT` settings routes
 
 Pre-v1 simplification S5 removed duplicate pre-C19 `PUT` settings endpoints

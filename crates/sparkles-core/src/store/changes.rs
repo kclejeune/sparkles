@@ -8,14 +8,22 @@
 //! two states. Commits whose generations are gone are read from the change log
 //! ([`ChangeLog`]). A client that saw commit `n` asks for the commits after `n`, so the
 //! feed resumes from any commit either source holds.
+//!
+//! [`Store::graph_changes`] is the feed of one graph. It lists only the commits that
+//! touch the graph, which it finds with the change log's index, and its cursor counts
+//! every commit of the dataset.
 
-use super::changelog::{ChangeCommit, LogCommit};
-use super::diff::{Keys, OpenedStep, QuadKey, key_quad};
+use super::changelog::{ChangeCommit, LogCommit, LogFilter};
+use super::diff::{Keys, OpenedStep, QuadKey, graph_key, key_quad};
 use super::*;
 use crate::history::At;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::time::Instant;
+
+/// The most commits one page of [`Store::graph_changes`] reads. A graph that few commits
+/// touch gets short pages that move the cursor, and not one long read.
+const GRAPH_COMMITS: u64 = 65_536;
 
 /// Options of [`Store::changes`].
 #[derive(Clone)]
@@ -52,6 +60,8 @@ pub struct CommitChanges {
     pub removed: u64,
     /// `None` when the changes alone pass the page's limit
     changes: Option<Vec<(QuadKey, DiffOp)>>,
+    /// `added` and `removed` are the whole commit's, not those of the graphs asked for
+    whole: bool,
 }
 
 impl CommitChanges {
@@ -59,6 +69,12 @@ impl CommitChanges {
     /// with its counts only, and a client reads the state at the commit instead.
     pub fn complete(&self) -> bool {
         self.changes.is_some()
+    }
+
+    /// Whether `added` and `removed` count the changes of the whole commit, in every
+    /// graph. That is all that is known of a commit whose changes were not read.
+    pub fn counts_whole_commit(&self) -> bool {
+        self.whole
     }
 
     /// The changes, removals first, then additions, each ordered by graph, subject,
@@ -98,6 +114,17 @@ impl CommitChanges {
             added,
             removed: changes.len() as u64 - added,
             changes: Some(changes),
+            whole: false,
+        }
+    }
+
+    fn from_diff(d: Diff) -> CommitChanges {
+        CommitChanges {
+            commit: d.to.commit,
+            added: d.added,
+            removed: d.removed,
+            changes: Some(d.changes),
+            whole: false,
         }
     }
 
@@ -108,6 +135,7 @@ impl CommitChanges {
             added: commit.inserted,
             removed: commit.deleted,
             changes: None,
+            whole: true,
         }
     }
 
@@ -123,12 +151,33 @@ pub struct ChangePage {
     /// the head when the page was read
     pub head: CommitInfo,
     pub commits: Vec<CommitChanges>,
+    /// the last commit read, which a feed of one graph may not have listed
+    read: u64,
 }
 
 impl ChangePage {
-    /// The commit the next page starts after: the last one listed.
+    fn new(after: u64, head: CommitInfo, commits: Vec<CommitChanges>) -> ChangePage {
+        ChangePage {
+            after,
+            head,
+            read: commits.last().map_or(after, |c| c.commit.seq),
+            commits,
+        }
+    }
+
+    /// The commit the next page starts after: the last one read. It is the last one
+    /// listed, except in the feed of one graph ([`Store::graph_changes`]), which passes
+    /// over the commits that do not touch the graph.
     pub fn next(&self) -> u64 {
-        self.commits.last().map_or(self.after, |c| c.commit.seq)
+        self.read
+    }
+
+    /// Keep the first `n` commits, so that the next page starts with the one after them.
+    pub fn truncate(&mut self, n: usize) {
+        if let Some(c) = self.commits.get(n) {
+            self.read = c.commit.seq - 1;
+            self.commits.truncate(n);
+        }
     }
 }
 
@@ -149,15 +198,35 @@ struct Page<'o> {
     o: &'o ChangesOptions,
     commits: Vec<CommitChanges>,
     listed: u64,
+    /// The page is of one graph, so a commit past the limit keeps the counts of the
+    /// graph's changes, and not the commit's.
+    graph: bool,
 }
 
-impl Page<'_> {
+impl<'o> Page<'o> {
+    fn new(o: &'o ChangesOptions) -> Self {
+        Self {
+            o,
+            commits: Vec::new(),
+            listed: 0,
+            graph: false,
+        }
+    }
+
+    fn of_graph(o: &'o ChangesOptions) -> Self {
+        Self {
+            graph: true,
+            ..Self::new(o)
+        }
+    }
+
     /// Add a commit; `false` when the page is full (the commit is not added).
     fn push(&mut self, c: CommitChanges) -> bool {
         if self.commits.len() >= self.o.max_commits.max(1) {
             return false;
         }
         let c = match self.o.detail(self.listed, c.len()) {
+            Detail::Summary if self.graph => CommitChanges { changes: None, ..c },
             Detail::Summary => CommitChanges::counts_only(c.commit),
             Detail::NextPage => return false,
             Detail::Full => c,
@@ -226,8 +295,12 @@ impl ChangesOptions {
     }
 
     fn diff_options(&self, max_quads: u64) -> DiffOptions {
+        self.diff_options_in(max_quads, None)
+    }
+
+    fn diff_options_in(&self, max_quads: u64, graph: Option<&GraphName>) -> DiffOptions {
         DiffOptions {
-            graph: None,
+            graph: graph.cloned(),
             max_quads,
             cancel: self.cancel.clone(),
             cancellation: None,
@@ -321,65 +394,281 @@ impl Store {
                 head.seq
             )));
         }
-        let mut page = Page {
-            o,
-            commits: Vec::new(),
-            listed: 0,
+        self.changes_in(after, o, head, &wo, None)
+    }
+
+    /// The changes of the commits after `after` in one graph: a page of at most
+    /// `o.max_commits` commits that touch `graph`, in order. The commits between them
+    /// are left out, and [`ChangePage::next`] counts them, so a page can be empty and
+    /// still move the cursor. A page reads at most 65,536 commits.
+    ///
+    /// The change log's index names the commits that touch the graph, so the records of
+    /// the others are not read. Commits that the log does not record are read as
+    /// [`Store::changes`] reads them, and one whose changes nothing holds any more is
+    /// listed without them, whether or not it touched the graph
+    /// ([`CommitChanges::counts_whole_commit`]).
+    ///
+    /// A graph that the caller may not read has no commits, as one that does not exist.
+    pub fn graph_changes(
+        &self,
+        after: u64,
+        graph: &GraphName,
+        o: &ChangesOptions,
+    ) -> Result<ChangePage> {
+        Self::check_change_feed_triple_admission(o)?;
+        let wo = crate::guard::WriteOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+            ..Default::default()
+        };
+        // bounded before the evidence admission, as in `changes`
+        let head = self.head_commit_until(&wo)?;
+        self.check_change_feed_evidence_admission(o)?;
+        if after > head.seq {
+            return Err(Error::NotFound(format!(
+                "no commit {after} (head is {})",
+                head.seq
+            )));
+        }
+        let last = head.seq.min(after.saturating_add(GRAPH_COMMITS));
+        let log = self.changelog.as_ref().filter(|l| l.is_enabled());
+        if let Some(log) = log {
+            log.flush_until(false, &wo)?;
+        }
+        let mut page = Page::of_graph(o);
+        let mut read = after;
+        while read < last && !page.full() {
+            o.check()?;
+            // the commits up to `recorded` are in the log, and those up to `hole` are not
+            let (recorded, hole) = match log {
+                None => (read, last),
+                Some(log) => {
+                    let holes = log.unrecorded_in_checked(read + 1, last, &mut || o.check())?;
+                    match holes.iter().min_by_key(|h| h.from) {
+                        None => (last, last),
+                        Some(h) => (h.from - 1, h.to),
+                    }
+                }
+            };
+            if let Some(log) = log
+                && read < recorded
+            {
+                match self.graph_page_from_log(log, &mut page, read, recorded, graph, &wo)? {
+                    Some(through) => read = through,
+                    // retention dropped records: look again
+                    None => continue,
+                }
+                if read < recorded {
+                    break;
+                }
+                continue;
+            }
+            let some = ChangesOptions {
+                max_commits: usize::try_from(hole - read)
+                    .unwrap_or(usize::MAX)
+                    .min(1_000),
+                ..o.clone()
+            };
+            let part = match self.changes_in(read, &some, head, &wo, Some(graph)) {
+                Ok(part) => part,
+                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                // what was read is an answer, and the next page reports the error
+                Err(_) if read > after => break,
+                Err(e) => return Err(e),
+            };
+            let end = part.next();
+            if end == read {
+                break;
+            }
+            let mut stopped = false;
+            for c in part.commits {
+                let seq = c.commit.seq;
+                if c.complete() && c.len() == 0 {
+                    continue;
+                }
+                if !page.push(c) {
+                    read = seq - 1;
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            read = end;
+        }
+        let mut page = ChangePage::new(after, head, page.commits);
+        page.read = read;
+        Ok(page)
+    }
+
+    /// Add the commits `after + 1..=through` that touch `graph` to `page`, all of which
+    /// the log records. Returns the last commit read, which is before `through` when the
+    /// page is full, and `None`, with nothing added, when the log no longer records them.
+    fn graph_page_from_log(
+        &self,
+        log: &ChangeLog,
+        page: &mut Page<'_>,
+        after: u64,
+        through: u64,
+        graph: &GraphName,
+        wo: &crate::guard::WriteOptions,
+    ) -> Result<Option<u64>> {
+        /// The changes of one commit in the graph.
+        struct Open {
+            commit: Arc<ChangeCommit>,
+            changes: Vec<(QuadKey, bool)>,
+            added: u64,
+            total: u64,
+        }
+        let o = page.o;
+        let filter = LogFilter {
+            keys: [Some(vec![graph_key(graph)]), None, None, None],
+        };
+        let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
+        let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
+        let before = (page.commits.len(), page.listed);
+        let close = |page: &mut Page<'_>, open: Open| -> Result<bool> {
+            let commit = self
+                .commit_until(open.commit.seq, wo)?
+                .unwrap_or_else(|| open.commit.info());
+            let c = if o.max_quads > 0 && open.total > o.max_quads {
+                CommitChanges {
+                    commit,
+                    added: open.added,
+                    removed: open.total - open.added,
+                    changes: None,
+                    whole: false,
+                }
+            } else {
+                CommitChanges::from_net(commit, open.changes.into_iter().collect())
+            };
+            Ok(page.push(c))
+        };
+        let mut open: Option<Open> = None;
+        let mut stopped: Option<u64> = None;
+        let holes = log.scan_with_control(
+            after + 1,
+            through,
+            &filter,
+            false,
+            true,
+            false,
+            Some(wo),
+            None,
+            &mut || o.check(),
+            None,
+            &mut |c, added, k: &QuadKey| {
+                if view.is_some_and(|a| !super::diff::visible_key(a, &mut readable, k)) {
+                    return Ok(true);
+                }
+                if open.as_ref().is_some_and(|p| p.commit.seq != c.seq)
+                    && let Some(done) = open.take()
+                {
+                    let seq = done.commit.seq;
+                    if !close(page, done)? {
+                        stopped = Some(seq - 1);
+                        return Ok(false);
+                    }
+                    if page.full() {
+                        stopped = Some(c.seq - 1);
+                        return Ok(false);
+                    }
+                }
+                let p = open.get_or_insert_with(|| Open {
+                    commit: c.clone(),
+                    changes: Vec::new(),
+                    added: 0,
+                    total: 0,
+                });
+                p.total += 1;
+                p.added += u64::from(added);
+                if o.max_quads > 0 && p.total > o.max_quads {
+                    p.changes = Vec::new();
+                } else {
+                    p.changes.push((k.clone(), added));
+                }
+                Ok(true)
+            },
+        )?;
+        if !holes.is_empty() {
+            page.commits.truncate(before.0);
+            page.listed = before.1;
+            return Ok(None);
+        }
+        if stopped.is_none()
+            && let Some(done) = open.take()
+        {
+            let seq = done.commit.seq;
+            if !close(page, done)? {
+                stopped = Some(seq - 1);
+            }
+        }
+        Ok(Some(stopped.unwrap_or(through)))
+    }
+
+    /// [`Store::changes`] once its caller is admitted, with the changes of `graph` alone
+    /// when it is given. Every commit is listed, those that do not touch the graph
+    /// without changes.
+    fn changes_in(
+        &self,
+        after: u64,
+        o: &ChangesOptions,
+        head: CommitInfo,
+        wo: &crate::guard::WriteOptions,
+        graph: Option<&GraphName>,
+    ) -> Result<ChangePage> {
+        let scope = graph.map(graph_key);
+        let outside = |k: &QuadKey| scope.as_ref().is_some_and(|g| k[0][..] != g[..]);
+        let mut page = match graph {
+            Some(_) => Page::of_graph(o),
+            None => Page::new(o),
         };
         let last = head
             .seq
             .min(after.saturating_add(o.max_commits.max(1) as u64));
         if after == head.seq {
-            return Ok(ChangePage {
-                after,
-                head,
-                commits: Vec::new(),
-            });
+            return Ok(ChangePage::new(after, head, Vec::new()));
         }
         let meta = |seq: u64| {
-            self.commit_until(seq, &wo)?
+            self.commit_until(seq, wo)?
                 .ok_or_else(|| Error::NotFound(format!("commit {seq} is not in the catalog")))
         };
         let Some(hist) = &self.history else {
             // in-memory: the kept states, commit by commit
             for s in after + 1..=last {
-                let d = match self.diff(&At::Commit(s - 1), &At::Commit(s), &o.diff_options(0)) {
+                let d = match self.diff(
+                    &At::Commit(s - 1),
+                    &At::Commit(s),
+                    &o.diff_options_in(0, graph),
+                ) {
                     Ok(d) => d,
                     Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                     Err(e) if page.commits.is_empty() => {
-                        return match self.changes_from_log(after, last, head, o)? {
+                        return match self.changes_from_log(after, last, head, o, graph)? {
                             Some(p) => Ok(p),
                             None => Err(e),
                         };
                     }
                     Err(_) => break,
                 };
-                let c = CommitChanges {
-                    commit: d.to.commit,
-                    added: d.added,
-                    removed: d.removed,
-                    changes: Some(d.changes),
-                };
+                let c = CommitChanges::from_diff(d);
                 if !page.push(c) {
                     break;
                 }
             }
-            return Ok(ChangePage {
-                after,
-                head,
-                commits: page.commits,
-            });
+            return Ok(ChangePage::new(after, head, page.commits));
         };
         // the page stays within one atomically planned and opened readable range
-        let steps = match self.plan_and_open_changes_until(after, last, &wo)? {
+        let steps = match self.plan_and_open_changes_until(after, last, wo)? {
             Ok((_planned_last, steps)) => steps,
             Err(seq) => {
                 // the write-ahead logs no longer hold the next commit: the change log may
-                if let Some(p) = self.changes_from_log(after, last, head, o)? {
+                if let Some(p) = self.changes_from_log(after, last, head, o, graph)? {
                     return Ok(p);
                 }
-                let info = self.commit_until(seq, &wo)?;
-                let h = crate::budgeted::Control::lock(&wo, hist)?;
+                let info = self.commit_until(seq, wo)?;
+                let h = crate::budgeted::Control::lock(wo, hist)?;
                 return Err(self.history_gone(&h, seq, head.seq, None, info));
             }
         };
@@ -423,19 +712,17 @@ impl Store {
                             for (q, added) in local.drain() {
                                 let k = keys.quad(&q)?;
                                 // a graph view lists the changes of its graphs only
-                                if view.is_some_and(|a| {
-                                    !super::diff::visible_key(a, &mut readable, &k)
-                                }) {
+                                if outside(&k)
+                                    || view.is_some_and(|a| {
+                                        !super::diff::visible_key(a, &mut readable, &k)
+                                    })
+                                {
                                     continue;
                                 }
                                 net.insert(k, added);
                             }
                             if !page.push(CommitChanges::from_net(meta(seq)?, net)) {
-                                return Ok(ChangePage {
-                                    after,
-                                    head,
-                                    commits: page.commits,
-                                });
+                                return Ok(ChangePage::new(after, head, page.commits));
                             }
                         }
                         if seq >= through {
@@ -446,13 +733,12 @@ impl Store {
                 OpenedStep::Compare { a, b } => {
                     // a single bulk commit (b == a + 1): compare its two states
                     let max = o.max_quads;
-                    let c = match self.diff(&At::Commit(a), &At::Commit(b), &o.diff_options(max)) {
-                        Ok(d) => CommitChanges {
-                            commit: d.to.commit,
-                            added: d.added,
-                            removed: d.removed,
-                            changes: Some(d.changes),
-                        },
+                    let c = match self.diff(
+                        &At::Commit(a),
+                        &At::Commit(b),
+                        &o.diff_options_in(max, graph),
+                    ) {
+                        Ok(d) => CommitChanges::from_diff(d),
                         Err(Error::BudgetExceeded(_)) => CommitChanges::counts_only(meta(b)?),
                         Err(e) => return Err(e),
                     };
@@ -465,11 +751,7 @@ impl Store {
                 break;
             }
         }
-        Ok(ChangePage {
-            after,
-            head,
-            commits: page.commits,
-        })
+        Ok(ChangePage::new(after, head, page.commits))
     }
 
     /// Read a replay page strictly from retained generations (or in-memory history),
@@ -489,11 +771,7 @@ impl Store {
             deadline: o.deadline,
             ..Default::default()
         };
-        let mut page = Page {
-            o,
-            commits: Vec::new(),
-            listed: 0,
-        };
+        let mut page = Page::new(o);
         let meta = |seq: u64| {
             self.commit_until(seq, &wo)?
                 .ok_or_else(|| Error::NotFound(format!("commit {seq} is not in the catalog")))
@@ -507,12 +785,7 @@ impl Store {
                     Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                     Err(_) => break,
                 };
-                let c = CommitChanges {
-                    commit: d.to.commit,
-                    added: d.added,
-                    removed: d.removed,
-                    changes: Some(d.changes),
-                };
+                let c = CommitChanges::from_diff(d);
                 if !page.push_replay(c, allow_summary)? {
                     break;
                 }
@@ -589,12 +862,7 @@ impl Store {
                     o.check()?;
                     let max = o.max_quads;
                     let c = match self.diff(&At::Commit(a), &At::Commit(b), &o.diff_options(max)) {
-                        Ok(d) => CommitChanges {
-                            commit: d.to.commit,
-                            added: d.added,
-                            removed: d.removed,
-                            changes: Some(d.changes),
-                        },
+                        Ok(d) => CommitChanges::from_diff(d),
                         Err(Error::BudgetExceeded(budget)) => {
                             if !allow_summary {
                                 if !page.commits.is_empty() {
@@ -638,11 +906,7 @@ impl Store {
             ..Default::default()
         };
         log.flush_until(false, &wo)?;
-        let mut page = Page {
-            o,
-            commits: Vec::new(),
-            listed: 0,
-        };
+        let mut page = Page::new(o);
         let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
         let ddo = o.diff_options(0);
@@ -727,7 +991,10 @@ impl Store {
         last: u64,
         head: CommitInfo,
         o: &ChangesOptions,
+        graph: Option<&GraphName>,
     ) -> Result<Option<ChangePage>> {
+        let scope = graph.map(graph_key);
+        let outside = |k: &QuadKey| scope.as_ref().is_some_and(|g| k[0][..] != g[..]);
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
             return Ok(None);
         };
@@ -737,10 +1004,9 @@ impl Store {
             ..Default::default()
         };
         log.flush_until(false, &wo)?;
-        let mut page = Page {
-            o,
-            commits: Vec::new(),
-            listed: 0,
+        let mut page = match graph {
+            Some(_) => Page::of_graph(o),
+            None => Page::new(o),
         };
         let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
         let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
@@ -757,7 +1023,9 @@ impl Store {
                     let mut net: FxHashMap<QuadKey, bool> = FxHashMap::default();
                     for (add, k) in changes {
                         // a graph view lists the changes of its graphs only
-                        if view.is_some_and(|a| !super::diff::visible_key(a, &mut readable, &k)) {
+                        if outside(&k)
+                            || view.is_some_and(|a| !super::diff::visible_key(a, &mut readable, &k))
+                        {
                             continue;
                         }
                         net.insert(k, add);
@@ -781,15 +1049,10 @@ impl Store {
             let d = self.diff(
                 &At::Commit(c.seq - 1),
                 &At::Commit(c.seq),
-                &o.diff_options(max),
+                &o.diff_options_in(max, graph),
             );
             let cc = match d {
-                Ok(d) => CommitChanges {
-                    commit: d.to.commit,
-                    added: d.added,
-                    removed: d.removed,
-                    changes: Some(d.changes),
-                },
+                Ok(d) => CommitChanges::from_diff(d),
                 Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
                 Err(_) => CommitChanges::counts_only(meta(&c)?),
             };
@@ -801,11 +1064,7 @@ impl Store {
         if page.commits.is_empty() {
             return Ok(None);
         }
-        Ok(Some(ChangePage {
-            after,
-            head,
-            commits: page.commits,
-        }))
+        Ok(Some(ChangePage::new(after, head, page.commits)))
     }
 }
 

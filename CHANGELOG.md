@@ -1098,6 +1098,12 @@
   and reports a `?dryRun=true`. ARQ fallback on the JVM runs basic graph patterns natively
   over named and union graphs and joins them with earlier solutions in chunks. The Jena
   client checks also run against Fuseki over an embedded Sparkles dataset.
+- **History extensions (`52`).** Added `SERVICE hist:periods`, `/{ds}/history?periods=true`
+  and `sparkles history --periods` for the commits during which each quad held, point-in-time
+  reads of expired commits rebuilt from the change log with `reconstructableFromLog`,
+  change feeds of one graph with `/{ds}/changes?graph=`, and a settings history at
+  `/$/settings/{ds}/history`. A commit that answered `410` after a compaction can now be
+  read when the change log records every commit after it.
 - **Release gate replay and UI screenshots (`F8`, `F9` Part 1).** Added functional
   multi-dataset catalog recovery replay (`restore.py`) verifying branches, pinned C25
   evidence, paused C26 jobs, search indexes and changed grants alongside Demo 2.1 and
