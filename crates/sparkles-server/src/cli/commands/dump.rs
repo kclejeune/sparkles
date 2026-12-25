@@ -586,7 +586,7 @@ fn remote(
     // N3 has no media type the server offers
     let media = media.split(';').next().unwrap_or(media).trim();
     if direct && media != "text/plain" {
-        let mut resp = get(&query, media)?;
+        let mut resp = get(&query, media)?.part(0, 1);
         a.license.check(warned(&resp))?;
         let got = resp
             .headers()
@@ -676,8 +676,9 @@ fn remote(
         a.license.check(blocked)?;
         out.inner.start(prefixes);
         let mut logged = blocked;
-        for (target, graph) in graphs {
-            let response = get(&target, "application/n-triples")?;
+        let total = graphs.len();
+        for (i, (target, graph)) in graphs.into_iter().enumerate() {
+            let response = get(&target, "application/n-triples")?.part(i, total);
             if warned(&response) && !logged {
                 a.license.check(true)?;
                 logged = true;
@@ -691,7 +692,7 @@ fn remote(
         }
         return out.inner.finish();
     }
-    let resp = get(&query, "application/n-quads")?;
+    let resp = get(&query, "application/n-quads")?.part(0, 1);
     a.license.check(warned(&resp))?;
     out.inner.start(prefixes);
     let reader = std::io::BufReader::with_capacity(1 << 16, resp);
@@ -783,6 +784,47 @@ mod tests {
         let mut s = Vec::new();
         std::io::Read::read_to_end(&mut r, &mut s).unwrap();
         String::from_utf8_lossy(&s).into_owned()
+    }
+
+    /// The response's own length shrinks with every chunk, so the first one is kept.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn a_download_keeps_the_length_of_its_body() {
+        use std::io::{BufRead, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let remote = crate::remote::Remote::open_base(base).unwrap();
+        let plan = Plan::new(&args(&["--loc", "db"])).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let transfer = download::Transfer::new(&runtime, &plan, &remote).unwrap();
+        let (resume, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
+            conn.write_all(&[b'x'; 50]).unwrap();
+            wait.recv().unwrap();
+            conn.write_all(&[b'x'; 50]).unwrap();
+        });
+        let mut body = transfer
+            .send(transfer.request(reqwest::Method::GET, "/ds/data"))
+            .unwrap()
+            .part(0, 1);
+        body.read_exact(&mut [0; 50]).unwrap();
+        assert_eq!(body.progress(), Some((50, Some(100))));
+        resume.send(()).unwrap();
+        body.read_exact(&mut [0; 50]).unwrap();
+        assert_eq!(body.read(&mut [0]).unwrap(), 0);
+        assert_eq!(body.progress(), Some((100, Some(100))));
+        server.join().unwrap();
     }
 
     #[cfg(feature = "auth")]

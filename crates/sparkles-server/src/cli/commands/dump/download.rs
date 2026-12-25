@@ -59,11 +59,15 @@ impl<'a> Transfer<'a> {
         let response = self
             .wait(async { request.send().await })
             .with_context(|| format!("request to {} failed", self.remote.base))?;
+        // The response gives the length that is left, so it is read before the first chunk.
+        let total = response.content_length().filter(|n| *n > 0);
         Ok(Download {
             transfer: self,
             response,
             chunk: Bytes::new(),
             received: 0,
+            total,
+            part: None,
         })
     }
 }
@@ -73,28 +77,48 @@ pub(super) struct Download<'a> {
     response: reqwest::Response,
     chunk: Bytes,
     received: u64,
+    /// the length of the body, when the server named it
+    total: Option<u64>,
+    /// which of how many transfers of the export this is; other bodies are not drawn
+    part: Option<(usize, usize)>,
+}
+
+/// The progress of transfer `i` of `n` of an export, with `received` bytes of its body.
+fn received(received: u64, total: Option<u64>, (i, n): (usize, usize)) -> (f32, String) {
+    let (done, message) = match total {
+        Some(total) => (
+            (received as f64 / total.max(1) as f64).min(1.0),
+            sparkles::task::counted_bytes("receiving", received, total),
+        ),
+        None => (
+            0.0,
+            format!("receiving · {}", sparkles::error::human_bytes(received)),
+        ),
+    };
+    (((i as f64 + done) / n.max(1) as f64) as f32, message)
 }
 
 impl Download<'_> {
-    /// Show the bytes received, against the length of the body when the server named it.
+    /// Draw this body as transfer `i` of the `n` that make up the export.
+    pub(super) fn part(mut self, i: usize, n: usize) -> Self {
+        self.part = Some((i, n));
+        self
+    }
+
+    /// Show the bytes received, against the length of the body when it is known.
     fn report(&self) {
         let bar = &self.transfer.plan.bar;
-        if !bar.draws() {
+        let Some(part) = self.part.filter(|_| bar.draws()) else {
             return;
-        }
-        match self.response.content_length().filter(|n| *n > 0) {
-            Some(total) => bar.report(
-                self.received as f32 / total as f32,
-                &sparkles::task::counted_bytes("receiving", self.received, total),
-            ),
-            None => bar.report(
-                0.0,
-                &format!(
-                    "receiving · {}",
-                    sparkles::error::human_bytes(self.received)
-                ),
-            ),
-        }
+        };
+        let (fraction, message) = received(self.received, self.total, part);
+        bar.report(fraction, &message);
+    }
+
+    /// The bytes received of a drawn body and its length.
+    #[cfg(test)]
+    pub(super) fn progress(&self) -> Option<(u64, Option<u64>)> {
+        self.part.map(|_| (self.received, self.total))
     }
 
     pub(super) fn status(&self) -> reqwest::StatusCode {
@@ -154,5 +178,34 @@ impl Read for Download<'_> {
         let n = self.chunk.len().min(buf.len());
         buf[..n].copy_from_slice(&self.chunk.split_to(n));
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::received;
+
+    #[test]
+    fn the_transfers_of_an_export_share_one_range() {
+        assert_eq!(
+            received(512, Some(1024), (0, 1)),
+            (0.5, "receiving · 512 B of 1.0 KiB".into())
+        );
+        assert_eq!(received(1024, Some(1024), (0, 1)).0, 1.0);
+        // four graphs, one after the other
+        let mut last = 0.0;
+        for i in 0..4 {
+            for done in [0, 50, 100] {
+                let (fraction, _) = received(done, Some(100), (i, 4));
+                assert!(fraction >= last, "{i} {done}: {fraction} < {last}");
+                last = fraction;
+            }
+        }
+        assert_eq!(last, 1.0);
+        // without a length, only the transfers that are over count as done
+        assert_eq!(
+            received(300, None, (1, 4)),
+            (0.25, "receiving · 300 B".into())
+        );
     }
 }
