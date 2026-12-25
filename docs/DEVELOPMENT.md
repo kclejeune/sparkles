@@ -1543,7 +1543,8 @@ to `ubuntu-24.04` unless the pull request's head repository is this one.
 ### Caches
 
 GitHub Actions installs the pinned `jdx/mr-boxington-action` after the toolchain from
-`rust-toolchain.toml`.
+`rust-toolchain.toml`. The test builds in `ci.yml` and the doctest and feature jobs that restore
+their caches use Boxington 2.5.1. Every other job uses 1.29.1, the version in `mise.toml`.
 
 Every workflow runs Boxington in the action's local mode, with no remote cache and no OIDC
 token. In `ci.yml`, `MBX_TARGET_VIEWS` is 0, so the target is a plain directory in the checkout. Two
@@ -1568,18 +1569,28 @@ of its inputs, so a workspace crate whose sources and dependencies did not chang
 restored instead of compiled. Clippy and Build tests each save their store under the
 commit on `main`, and every run restores the latest store saved for its job kind, its
 platform, the Boxington version and the toolchain. The doctests and the feature jobs
-restore the test build's store. Before a save, `mbx gc` trims the store's compiled
-outputs to the 3 GiB of `MBX_GC_MAX_SIZE`. The link cache is off, since it would add every test binary to the
+restore the test build's store. In the test builds a stored workspace crate also carries
+rustc's incremental state, so a changed crate compiles from the state that the last run on
+`main` saved instead of from nothing. Boxington does not store test harnesses, so a change to a
+crate's unit tests compiles that harness from nothing. Rust 1.99 keeps that state for the crates at `opt-level = 1`
+only when their link-time optimization is off, so these jobs set `CARGO_PROFILE_DEV_LTO` to
+`off`. This turns off the thin LTO between the parts of one crate and makes the stores larger.
+Before a save, `mbx gc` trims the store's compiled
+outputs to `MBX_GC_MAX_SIZE`, which is 6 GiB for `rest`, 1 GiB for `owl` and 3 GiB for `core`
+and Clippy. The outputs and state of `rest` take 5.1 GiB, and with a limit of 3 GiB most of its
+crates lost their state. The link cache is off, since it would add every test binary to the
 store.
 
 Pull requests, fork pull requests and runs on other branches restore both caches from
 `main` and save neither. The test build's three target entries take about
-1.4 GB together and Clippy's about 0.6 GB. Each commit adds about 1.2 GB of test stores and a
-Clippy store of 0.2 to 1.0 GB. Each
+1.2 GB together, including the Cargo registry, and Clippy's about 0.6 GB. Each commit adds about 4 GB of test stores, of which
+`rest` is 2.9 GB, and a Clippy store of 0.2 to 1.0 GB. All the workflows' caches together do
+not fit in GitHub's default limit of 10 GB, so the repository's cache limit must be 20 GB. The extra
+room holds the old and the new stores until the older ones are pruned. Each
 workflow that saves these caches ends with a `prune-caches` job on `main`, which runs
 `scripts/gha-cache-prune.py` after the saving jobs. The script keeps the newest store and
 the newest rust-cache entry of each job kind and platform and deletes the older ones.
-Without it every push would add a full set next to the previous one, and GitHub's 10 GB
+Without it every push would add a full set next to the previous one, and the
 repository cache would evict entries that the next runs restore, including the test
 build's.
 
@@ -1598,9 +1609,10 @@ store. `MBX_GC_MAX_SIZE` is 2 GiB for the bindings. The server candidate build s
 
 Each main push adds a store of about 0.6 GB for the wheel, 0.55 GB for the addon and 0.5 GB
 for the natives, and the addon's and the natives' target entries are about 0.9 and 0.6 GB.
-With `ci.yml`'s entries and the workflows' small tool caches, the newest set takes about
-8.5 GB of the 10 GB limit. A push that saves every store can therefore pass the limit until its
-`prune-caches` jobs run, and GitHub then evicts the entries that were used longest ago.
+With `ci.yml`'s entries and the workflows' small tool caches, the newest set takes 11 to 13 GB.
+A push that saves every store keeps the old and the new stores together until its
+`prune-caches` jobs run. If the total passes the repository's limit, GitHub evicts the entries that
+were used longest ago.
 
 Native build commands and shell build scripts call `mbx` directly. Maturin and napi builds
 use the supported Cargo shim because those tools invoke Cargo themselves. CI keeps its
