@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { EntailmentDiff } from '$lib/api';
+  import type { DiagnosticFinding, EntailmentDiff, Term } from '$lib/api';
   import { fmtInt } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
   import TermView from './TermView.svelte';
@@ -7,7 +7,17 @@
     diff,
     prefixes,
     onopen,
-  }: { diff: EntailmentDiff; prefixes: PrefixMap; onopen?: (iri: string) => void } = $props();
+    onproof,
+    onfinding,
+  }: {
+    diff: EntailmentDiff;
+    prefixes: PrefixMap;
+    onopen?: (iri: string) => void;
+    /** Makes each row a button that asks for its proof, in place of links on its terms. */
+    onproof?: (triple: [Term, Term, Term], change: 'gained' | 'lost', opener: HTMLElement) => void;
+    /** Asks for the supports of a new finding. */
+    onfinding?: (finding: DiagnosticFinding, opener: HTMLElement) => void;
+  } = $props();
 </script>
 
 <div class="entailments">
@@ -21,8 +31,19 @@
       {#if group.rows.length}
         <ul>
           {#each group.rows as triple, i (i)}<li class="mono">
-              <span aria-hidden="true">{group.sign}</span>
-              {#each triple as term, j (j)}<TermView {term} {prefixes} {onopen} />{' '}{/each}
+              {#if onproof}<button
+                  type="button"
+                  class="proof"
+                  onclick={(e) =>
+                    onproof(triple, group.sign === '+' ? 'gained' : 'lost', e.currentTarget)}
+                  ><span aria-hidden="true">{group.sign}</span>
+                  {#each triple as term, j (j)}<TermView {term} {prefixes} />{' '}{/each}<span
+                    class="why">Why?</span
+                  ></button
+                >{:else}
+                <span aria-hidden="true">{group.sign}</span>
+                {#each triple as term, j (j)}<TermView {term} {prefixes} {onopen} />{' '}{/each}
+              {/if}
             </li>{/each}
         </ul>
       {:else}<p class="faint">None in this sample.</p>{/if}
@@ -66,6 +87,11 @@
             <span class="badge danger">{finding.check}</span>
             <TermView term={finding.focus} {prefixes} {onopen} />
             {finding.message}
+            {#if onfinding}<button
+                type="button"
+                class="btn ghost sm"
+                onclick={(e) => onfinding(finding, e.currentTarget)}>Why?</button
+              >{/if}
           </li>{/each}
       </ul>
     </section>{/if}
@@ -89,6 +115,26 @@
   }
   li {
     overflow-wrap: anywhere;
+  }
+  .proof {
+    all: unset;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: var(--target-size);
+    padding: 2px 6px;
+    border-radius: var(--r-sm);
+    cursor: pointer;
+  }
+  .proof:hover {
+    background: var(--surface-2);
+  }
+  .proof:focus-visible {
+    box-shadow: var(--focus);
+  }
+  .why {
+    color: var(--iri);
+    font-family: var(--font-ui);
+    font-size: var(--fs-sm);
   }
   details > summary {
     cursor: pointer;

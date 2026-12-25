@@ -5,6 +5,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import {
+    explainsCommit,
     explainTriple,
     footer,
     deeper,
@@ -34,6 +35,7 @@
     prefixes,
     past = false,
     pinnedMaterialization = null,
+    atCommit,
     onshow,
     onopen,
     onclose,
@@ -54,6 +56,8 @@
      * revision and reject answers if the head or materialization moved.
      */
     pinnedMaterialization?: MaterializationPin | null;
+    /** Refuse a derivation that does not describe the data of this commit. */
+    atCommit?: number;
     /** Draw these triples on the canvas and highlight them. */
     onshow?: (triples: WhyTriple[]) => void;
     /** Open a resource the tree names. */
@@ -89,7 +93,12 @@
     expanding = new Set();
   }
 
-  async function load(t: WhyTriple, pin: MaterializationPin | null, read?: WhyContext) {
+  async function load(
+    t: WhyTriple,
+    pin: MaterializationPin | null,
+    read?: WhyContext,
+    commit?: number,
+  ) {
     stopAll();
     const c = (ctl = new AbortController());
     result = null;
@@ -114,6 +123,12 @@
           return;
         }
       }
+      if (r.ok && commit !== undefined && !explainsCommit(r.explanation, commit)) {
+        const message = `The branch changed after commit ${commit}, so this inference can no longer be explained as the preview read it.`;
+        result = { ok: false, kind: 'unavailable', message };
+        announce = message;
+        return;
+      }
       result = r;
       if (r.ok) {
         trees = r.explanation.trees;
@@ -131,8 +146,9 @@
     const atPast = past;
     const pin = pinnedMaterialization;
     const read = context;
+    const commit = atCommit;
     untrack(() => {
-      if (!atPast) return void load(t, pin, read);
+      if (!atPast) return void load(t, pin, read, commit);
       stopAll();
       trees = [];
       index = 0;

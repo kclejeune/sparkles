@@ -13,7 +13,7 @@
   }: {
     /** The row's accessible name. */
     label: string;
-    items: { id: T; label: string; icon?: string; count?: number | null }[];
+    items: { id: T; label: string; icon?: string; count?: number | null; note?: string | null }[];
     value: T;
     onchange: (id: T) => void;
     end?: Snippet;
@@ -54,6 +54,7 @@
         {#if t.icon}<Icon name={t.icon} size={14} />{/if}
         {t.label}
         {#if t.count != null}<span class="count">{t.count}</span>{/if}
+        {#if t.note}<span class="sr-only">{t.note}</span>{/if}
       </button>
     {/each}
   </div>

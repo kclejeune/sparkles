@@ -3,6 +3,7 @@
   import type { DiagnosticFinding, JustificationInputs } from '$lib/api';
 
   import type { KeptClause } from '$lib/classification-read';
+  import type { Facts } from '$lib/consequences';
   type ProofTarget =
     | { kind: 'ontology'; clause: KeptClause }
     | {
@@ -13,6 +14,17 @@
         badge?: string;
         pinnedMaterialization?: MaterializationPin | null;
         past?: boolean;
+        /** Refuse a derivation that does not describe the data of this commit. */
+        atCommit?: number;
+      }
+    | {
+        /** An inference that only holds once a previewed write commits. */
+        kind: 'candidate';
+        triple: WhyTriple;
+        /** The commit the preview read. */
+        commit: number;
+        facts: Facts;
+        profile?: string;
       }
     | {
         kind: 'class';
@@ -51,6 +63,8 @@
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
   import KeptSupport from './KeptSupport.svelte';
+  import CandidateProof from './CandidateProof.svelte';
+  import TermView from './TermView.svelte';
   import WhyPanel from './WhyPanel.svelte';
 
   let {
@@ -196,6 +210,8 @@
         <h2 id={titleId} tabindex="-1" autofocus>
           {#if target.kind === 'triple'}
             <Icon name="info" size={15} /> Why is this inferred?
+          {:else if target.kind === 'candidate'}
+            <Icon name="info" size={15} /> Why would this be inferred?
           {:else if target.kind === 'class'}
             <Icon name="alert" size={15} /> {target.title ?? 'Class justification'}
           {:else if target.kind === 'ontology'}
@@ -234,28 +250,46 @@
           {prefixes}
           past={target.past}
           pinnedMaterialization={target.pinnedMaterialization ?? null}
+          atCommit={target.atCommit}
           {onshow}
           {onopen}
           embedded
         />
       </div>
+    {:else if target.kind === 'candidate'}
+      <div class="drawer-body">
+        <CandidateProof
+          {ds}
+          triple={target.triple}
+          commit={target.commit}
+          facts={target.facts}
+          profile={target.profile}
+          {prefixes}
+        />
+      </div>
     {:else if target.kind === 'class'}
       <div class="drawer-target">
-        <span class="badge danger">Unsatisfiable</span>
-        {#if onopen}
-          <button
-            type="button"
-            class="iri-btn mono"
-            title={target.classIri}
-            onclick={() => {
-              onopen(target.classIri);
-              onclose();
-            }}
-          >
-            {displayIri(target.classIri, prefixes)}
-          </button>
+        {#if target.finding && target.finding.check !== 'unsatisfiable-class'}
+          <span class="badge danger">{target.finding.check}</span>
+          <TermView term={target.finding.focus} {prefixes} />
         {:else}
-          <code class="mono" title={target.classIri}>{displayIri(target.classIri, prefixes)}</code>
+          <span class="badge danger">Unsatisfiable</span>
+          {#if onopen}
+            <button
+              type="button"
+              class="iri-btn mono"
+              title={target.classIri}
+              onclick={() => {
+                onopen(target.classIri);
+                onclose();
+              }}
+            >
+              {displayIri(target.classIri, prefixes)}
+            </button>
+          {:else}
+            <code class="mono" title={target.classIri}>{displayIri(target.classIri, prefixes)}</code
+            >
+          {/if}
         {/if}
       </div>
       <div class="drawer-body padded">
