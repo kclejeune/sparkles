@@ -1178,6 +1178,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &|| Ok(()),
+            &|_| {},
         )
         .unwrap();
         assert_eq!(terms, 1);
@@ -1246,6 +1247,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &|| Ok(()),
+            &|_| {},
         )
         .unwrap();
         let mut all: Vec<&Vec<u8>> = sets.iter().flatten().collect();
