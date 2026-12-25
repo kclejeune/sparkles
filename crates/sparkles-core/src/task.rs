@@ -13,14 +13,17 @@
 //!
 //! A load reports more than a fraction. Its [`LoadObserver`] receives a [`LoadProgress`]
 //! with the phase, the counts, the predicted time remaining and a [`LoadFile`] for each
-//! source.
+//! source. For every other operation an [`OperationTracker`] derives them from the fraction
+//! and the message.
 
 mod load;
 mod names;
+mod operation;
 
 pub use load::{LoadFile, LoadFileState, LoadObserver, LoadPhase, LoadProgress, human_count};
 pub(crate) use load::{LoadInput, LoadTracker};
 pub use names::{display_name, printable_name};
+pub use operation::{OperationProgress, OperationTracker, counted, counted_bytes};
 
 use crate::error::{Error, Result};
 use std::sync::Arc;

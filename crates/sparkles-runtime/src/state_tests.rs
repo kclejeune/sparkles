@@ -63,6 +63,62 @@ mod unit_tests {
     use std::time::Duration;
 
     #[test]
+    fn a_task_names_its_phase_and_estimates_only_counted_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let listed = |h: &TaskHandle| {
+            let tasks = h.state.tasks.lock();
+            let task = tasks.iter().find(|t| t.id == h.id).unwrap();
+            serde_json::to_value(task).unwrap()
+        };
+        let (done, wait) = mpsc::channel();
+        st.start_task("progress", "", move |h| {
+            let ctl = h.control();
+            ctl.progress.report(0.2, "auto: planning");
+            let planning = listed(h);
+            let counted = |n| sparkles::task::counted("uploading", n, 4, "blobs");
+            ctl.progress.report(0.2, &counted(0));
+            std::thread::sleep(Duration::from_millis(1_100));
+            ctl.progress.report(0.4, &counted(1));
+            let uploading = listed(h);
+            // a step without a count leaves nothing of the estimate
+            h.progress(0.9, "checking");
+            let checking = listed(h);
+            h.measured(0.9, "building");
+            std::thread::sleep(Duration::from_millis(1_100));
+            h.measured(0.95, "building");
+            done.send([planning, uploading, checking, listed(h)])
+                .unwrap();
+            Ok("backed up".into())
+        });
+        let [planning, uploading, checking, building] =
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(planning["phase"], "planning");
+        assert_eq!(planning["message"], "auto: planning");
+        assert!(planning.get("estimatedRemainingMs").is_none());
+        assert_eq!(uploading["phase"], "uploading");
+        assert_eq!(uploading["message"], "uploading · 1 of 4 blobs");
+        // a quarter of the counted work took a little more than a second
+        let left = uploading["estimatedRemainingMs"].as_u64().unwrap();
+        assert!((3_000..60_000).contains(&left), "{left}");
+        assert_eq!(checking["phase"], "checking");
+        assert!(checking.get("estimatedRemainingMs").is_none());
+        assert!(building["estimatedRemainingMs"].as_u64().unwrap() > 0);
+
+        let end = Instant::now() + Duration::from_secs(30);
+        while st.tasks.lock()[0].active() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let json = serde_json::to_value(&st.tasks.lock()[0]).unwrap();
+        assert_eq!(json["state"], "done");
+        for gone in ["phase", "estimatedRemainingMs"] {
+            assert!(json.get(gone).is_none(), "{json}");
+        }
+    }
+
+    #[test]
     fn finished_tasks_release_server_ownership_before_worker_retirement() {
         let dir = tempfile::tempdir().unwrap();
         for (kind, expected) in [

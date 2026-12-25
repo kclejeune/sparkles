@@ -401,14 +401,14 @@ impl FileMeter {
 
 /// The time left, smoothed so that one fast or slow batch does not move it much.
 #[derive(Default)]
-struct Eta {
+pub(super) struct Eta {
     /// when the last estimate was made and what it was, in seconds
     last: Option<(f64, f64)>,
 }
 
 impl Eta {
     /// The estimate at `fraction` done after `elapsed` seconds.
-    fn update(&mut self, elapsed: f64, fraction: f64) -> Option<f64> {
+    pub(super) fn update(&mut self, elapsed: f64, fraction: f64) -> Option<f64> {
         if elapsed < ETA_AFTER || !(ETA_FROM..1.0).contains(&fraction) {
             return None;
         }

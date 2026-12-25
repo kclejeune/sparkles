@@ -4,6 +4,7 @@ use anyhow::Result;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
 use sparkles::store::StoreOptions;
+use sparkles::task::{OperationProgress, OperationTracker};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -238,9 +239,9 @@ pub struct Task {
     pub finished_at: Option<String>,
     pub message: Option<String>,
     pub progress: Option<f32>,
-    /// the phase of a running load, such as `indexing`
+    /// what the running task does now, such as `indexing`
     pub phase: Option<String>,
-    /// the predicted time until a running load ends, once there is an estimate
+    /// the predicted time until the running task ends, once there is an estimate
     pub estimated_remaining_ms: Option<u64>,
     /// `DELETE /$/tasks/{id}` may cancel it (now)
     pub cancellable: bool,
@@ -2804,11 +2805,7 @@ impl AppState {
                     crate::cpus::thread_started();
                     #[cfg(any(test, feature = "failpoints"))]
                     tests::task_start_hook(&kind);
-                    let handle = TaskHandle {
-                        state: state.clone(),
-                        id: id.clone(),
-                        cancel,
-                    };
+                    let handle = TaskHandle::new(state.clone(), id.clone(), cancel);
                     // a task that waited runs unless it was cancelled meanwhile (checked
                     // and switched to running under the list's lock, as cancels are)
                     let mut start = !waited;
@@ -3433,16 +3430,44 @@ pub struct TaskHandle {
     state: Arc<AppState>,
     id: String,
     cancel: Arc<AtomicBool>,
+    /// times the reports of the task, shared by the clones of the handle
+    tracker: Arc<Mutex<OperationTracker>>,
 }
 
 impl TaskHandle {
+    fn new(state: Arc<AppState>, id: String, cancel: Arc<AtomicBool>) -> TaskHandle {
+        TaskHandle {
+            state,
+            id,
+            cancel,
+            tracker: Default::default(),
+        }
+    }
+
+    /// Report the fraction done and a message. The task's phase is read from the message,
+    /// and a message that counts the work, such as one from
+    /// [`counted`](sparkles::task::counted), gives an estimate of the time left.
     pub fn progress(&self, p: f32, msg: &str) {
+        let mut tracker = self.tracker.lock();
+        let p = tracker.report(p, msg);
+        self.publish(p);
+    }
+
+    /// Like [`progress`](Self::progress) for a fraction that follows the work done, so
+    /// that the task gets an estimate without a count in the message.
+    pub fn measured(&self, p: f32, msg: &str) {
+        let mut tracker = self.tracker.lock();
+        let p = tracker.measured(p, msg);
+        self.publish(p);
+    }
+
+    // Called with the tracker locked, which keeps the reports in order.
+    fn publish(&self, p: OperationProgress) {
         self.update(|t| {
-            t.progress = Some(p.clamp(0.0, 1.0));
-            t.message = Some(msg.to_string());
-            // these belong to a load, which reports through `load_progress`
-            t.phase = None;
-            t.estimated_remaining_ms = None;
+            t.progress = Some(p.fraction);
+            t.estimated_remaining_ms = p.estimated_remaining_ms();
+            t.message = Some(p.message);
+            t.phase = p.phase;
         });
     }
 

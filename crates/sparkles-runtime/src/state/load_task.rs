@@ -167,11 +167,7 @@ impl Inner {
             branch_epoch: None,
             starter: None,
         });
-        TaskHandle {
-            state: self.state.clone(),
-            id,
-            cancel,
-        }
+        TaskHandle::new(self.state.clone(), id, cancel)
     }
 
     /// The branch is named here because `dataset` leaves it out.
