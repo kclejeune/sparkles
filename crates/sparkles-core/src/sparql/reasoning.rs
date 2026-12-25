@@ -99,6 +99,17 @@ pub enum ReadWarning {
     Unknown,
 }
 
+/// A materialization whose run inferred nothing, and whether the store knows when the run
+/// ended relative to the snapshot that a query reads.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmptyRun {
+    /// the run ended at or before the snapshot's commit
+    Placed,
+    /// the run has no position among this store's commits
+    Unplaced,
+}
+
 /// A materialized fast-path decision, including the warning from this read.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -106,8 +117,8 @@ pub struct MaterializedRead {
     pub decision: Materialization,
     pub warnings: Vec<String>,
     pub warning: Option<ReadWarning>,
-    /// the run that wrote the materialization inferred nothing
-    pub empty_run: bool,
+    /// set when the run that wrote the materialization inferred nothing
+    pub empty_run: Option<EmptyRun>,
     /// the profile that automatic selection resolved to, when the provider selects one
     pub profile: Option<String>,
 }
@@ -418,7 +429,7 @@ pub trait ReasoningProvider: Send + Sync {
                 decision,
                 warnings,
                 warning: None,
-                empty_run: false,
+                empty_run: None,
                 profile: None,
             })
     }
@@ -532,11 +543,11 @@ pub trait ReasoningSession: Send {
     fn read_warning(&self) -> Option<ReadWarning> {
         None
     }
-    /// Whether the run that wrote the materialization of this session's decision inferred
+    /// Set when the run that wrote the materialization of this session's decision inferred
     /// nothing, so that its graph has no quads.
     #[doc(hidden)]
-    fn read_empty_run(&self) -> bool {
-        false
+    fn read_empty_run(&self) -> Option<EmptyRun> {
+        None
     }
     /// The profile selected for this query, when the provider selects one per query.
     fn profile(&self) -> Option<String> {

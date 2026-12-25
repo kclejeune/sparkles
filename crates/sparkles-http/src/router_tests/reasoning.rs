@@ -239,8 +239,14 @@ async fn legacy_or_foreign_status_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
     {
         let st = open(dir.path(), None, false);
-        st.create("t", DbType::Persistent).unwrap();
+        let ds = st.create("t", DbType::Persistent).unwrap();
         load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+        ds.dataset
+            .update(
+                "INSERT DATA { GRAPH <urn:x-sparkles:inferred> {
+                    <http://ex.org/x> a <http://ex.org/B> } }",
+            )
+            .unwrap();
     }
     let root = dir.path().join("databases/t");
     // written by an older version: no position
@@ -258,7 +264,8 @@ async fn legacy_or_foreign_status_is_unknown() {
         (J::Null, J::Null)
     );
     assert_eq!(s["auto"]["enabled"], true);
-    let (_, hdr) = b_instances(&app, "t").await;
+    let (rows, hdr) = b_instances(&app, "t").await;
+    assert_eq!(rows, ["http://ex.org/x"]);
     assert_eq!(hdr.as_deref(), Some("unknown"));
     // automatic runs never guess
     sparkles_runtime::reasoning::auto_reason_tick(&st, Instant::now());
@@ -2815,6 +2822,61 @@ async fn a_publisher_does_not_hide_a_stale_empty_run() {
             let (evidence, header) = beside_a_publisher(&ds, read).await;
             assert_eq!(evidence, expected);
             assert_eq!(header.as_deref(), Some("stale"));
+        }
+    }
+}
+
+/// The record of a run that inferred nothing is evidence for a past state only when the
+/// record tells that the run ended by then. The live state is later than any run.
+#[tokio::test]
+async fn an_unplaced_empty_run_is_no_evidence_for_a_past_auto_read() {
+    const QUERY: &str = "ASK { ?s a <http://ex.org/C> }";
+    for execution in ["auto", "streaming"] {
+        for receipt in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = open(dir.path(), None, false);
+            let ds = state.create("t", DbType::Persistent).unwrap();
+            load(&state, "t", "ex:x a ex:C .");
+            let request = sparkles::reasoning::ReasonRequest {
+                profile: sparkles_reasoner::Profile::RdfsSimple,
+                ..Default::default()
+            };
+            let placed = ds.dataset.reasoning().run(&request).unwrap().record;
+            assert_eq!(placed.inferred, 0);
+            ds.dataset
+                .set_query_reasoning(Some(sparkles::reasoning::QuerySetting {
+                    stale: Some("allow".into()),
+                    ..Default::default()
+                }))
+                .unwrap();
+            load(&state, "t", "ex:y a ex:C .");
+            let past = ds.store.snapshot().commit;
+            load(&state, "t", "ex:z a ex:C .");
+            let app = router(state);
+            let past = format!("{execution}&at=commit:{past}");
+            let expect = |evidence: &str, freshness: &str| {
+                receipt.then(|| (evidence.to_owned(), freshness.to_owned()))
+            };
+
+            let (evidence, header) = auto_evidence(&app, &past, receipt, QUERY).await;
+            assert_eq!(evidence, expect("materialized", "stale"));
+            assert_eq!(header.as_deref(), Some("stale"));
+
+            let mut legacy = placed.clone();
+            legacy.commit = None;
+            legacy.position_source = None;
+            legacy.dataset_id = None;
+            let mut foreign = placed;
+            foreign.dataset_id = Some("00000000-0000-4000-8000-000000000000".into());
+            for unplaced in [legacy, foreign] {
+                ds.set_reasoning(Some(unplaced)).unwrap();
+                let (evidence, header) = auto_evidence(&app, &past, receipt, QUERY).await;
+                assert_eq!(evidence, expect("asserted", "notApplicable"));
+                assert_eq!(header, None);
+                let (evidence, header) = auto_evidence(&app, execution, receipt, QUERY).await;
+                assert_eq!(evidence, expect("materialized", "unknown"));
+                assert_eq!(header.as_deref(), Some("unknown"));
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ use sparkles::read_receipt::{
 };
 use sparkles::reasoning::ReasoningRecord;
 use sparkles::sparql::evidence::{Sources, holds_inferences, sources};
-use sparkles::sparql::reasoning::{Applied, Materialization, ReadWarning};
+use sparkles::sparql::reasoning::{Applied, EmptyRun, Materialization, ReadWarning};
 use sparkles::sparql::{CursorStats, QueryExecution};
 use sparkles::store::{INFERRED_GRAPH, Snapshot};
 
@@ -142,7 +142,11 @@ impl Read<'_> {
             // could infer more. A caller whose protections hide triples is not told of such
             // a run, which would set it apart from a run whose inferences are all hidden.
             let empty_run = match executed {
-                Some(_) => self.execution.read_empty_run(),
+                Some(_) => match self.execution.read_empty_run() {
+                    Some(EmptyRun::Placed) => true,
+                    Some(EmptyRun::Unplaced) => !self.historical,
+                    None => false,
+                },
                 None => record.is_some_and(|r| r.inferred == 0 && self.wrote(&r)),
             };
             if !overlay || !empty_run || access.is_some_and(GraphAccess::hides_triples) {
@@ -157,10 +161,12 @@ impl Read<'_> {
     }
 
     /// Whether the run of `record`, the dataset's last, can have written the inferences of
-    /// the read's commit. A record without a commit is older than the live state, and its
-    /// place among past states is unknown.
+    /// the read's commit. A record without a position in this dataset is older than the live
+    /// state, and its place among past states is unknown.
     fn wrote(&self, record: &ReasoningRecord) -> bool {
-        record.commit.map_or(!self.historical, |c| c <= self.commit)
+        record
+            .ended_by(&self.ds.store, self.commit)
+            .unwrap_or(!self.historical)
     }
 
     /// The dataset's record, for inferences on which the executor decided nothing. A query

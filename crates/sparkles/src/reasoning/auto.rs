@@ -19,8 +19,8 @@ use crate::reasoning::freshness::checked_snapshot_freshness;
 use parking_lot::Mutex;
 use sparkles_core::error::{ComponentError, Error, Result};
 use sparkles_core::sparql::reasoning::{
-    Demand, DemandInfo, Derived, Materialization, MaterializedRead, ReadWarning, ReasoningProvider,
-    ReasoningSession, Report, SessionPolicy, SessionRead, SessionRequest,
+    Demand, DemandInfo, Derived, EmptyRun, Materialization, MaterializedRead, ReadWarning,
+    ReasoningProvider, ReasoningSession, Report, SessionPolicy, SessionRead, SessionRequest,
 };
 use sparkles_reasoner::query::QueryReasoner;
 use sparkles_reasoner::{Extras, Inputs, Profile, RouteDecision, RouteIntent};
@@ -39,8 +39,8 @@ pub struct AutoReasoner {
 struct Decision {
     materialization: Materialization,
     warning: Option<ReadWarning>,
-    /// the run that wrote the snapshot's inferences inferred nothing
-    empty_run: bool,
+    /// set when the run that wrote the snapshot's inferences inferred nothing
+    empty_run: Option<EmptyRun>,
 }
 
 impl AutoReasoner {
@@ -66,7 +66,7 @@ impl AutoReasoner {
             Ok(Decision {
                 materialization: Materialization::Derive { reason },
                 warning: None,
-                empty_run: false,
+                empty_run: None,
             })
         };
         // The reason reaches the caller in the plan, so these checks come before the
@@ -119,7 +119,15 @@ impl AutoReasoner {
         }
         let f = checked_snapshot_freshness(&record, self.dataset.store(), &req.snap, &*req.stop)?;
         // a run that finished after the snapshot's commit did not write what the read sees
-        let empty_run = record.inferred == 0 && record.commit.is_none_or(|c| c <= req.snap.commit);
+        let empty_run = if record.inferred == 0 {
+            match record.ended_by(self.dataset.store(), req.snap.commit) {
+                Some(true) => Some(EmptyRun::Placed),
+                Some(false) => None,
+                None => Some(EmptyRun::Unplaced),
+            }
+        } else {
+            None
+        };
         let (materialization, warning) = match f.stale {
             Some(false) => (Materialization::Fresh, None),
             Some(true) | None => {
@@ -281,7 +289,7 @@ impl ReasoningSession for AutoSession {
         self.decided.warning
     }
 
-    fn read_empty_run(&self) -> bool {
+    fn read_empty_run(&self) -> Option<EmptyRun> {
         self.decided.empty_run
     }
 
@@ -897,7 +905,7 @@ impl ReasoningSession for RoutedSession {
         self.inner.read_warning()
     }
 
-    fn read_empty_run(&self) -> bool {
+    fn read_empty_run(&self) -> Option<EmptyRun> {
         self.inner.read_empty_run()
     }
 
