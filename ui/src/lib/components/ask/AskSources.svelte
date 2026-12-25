@@ -7,7 +7,14 @@
   import type { Term } from '$lib/api';
   import type { PrefixMap } from '$lib/rdf';
   import * as askApi from '$lib/ask-api';
-  import { turnParams, turnRevision, citedIris, type ThreadTurn } from '$lib/ask-thread';
+  import {
+    citedIris,
+    recallReasoning,
+    turnParams,
+    turnRevision,
+    type ThreadTurn,
+  } from '$lib/ask-thread';
+  import { compactIri, parseCompact } from '$lib/compact';
   import { shortLabel } from '$lib/graph';
   import { confidence } from '$lib/memory';
   import { onBranch } from '$lib/branches';
@@ -27,9 +34,9 @@
   } = $props();
 
   type Fact = {
-    s: string;
-    p: string;
-    o: string;
+    s: Term;
+    p: Term;
+    o: Term;
     sLabel?: string;
     citation?: askApi.RecallCitation;
   };
@@ -59,7 +66,13 @@
   const isLink = (s: string | undefined) => /^https?:\/\//.test(plain(s));
   const agent = (s: string) => plain(s).replace(/^urn:x-sparkles:principal:/, '');
   const termText = (t: Term | null) =>
-    !t ? '' : t.type === 'uri' ? shortLabel(t.value, prefixes) : String(t.value);
+    !t
+      ? ''
+      : t.type === 'uri'
+        ? shortLabel(t.value, prefixes)
+        : t.type === 'triple'
+          ? 'a triple'
+          : t.value;
 
   $effect(() => {
     facts = null;
@@ -77,12 +90,7 @@
           hops: 0,
           maxTriples: 60,
           at: turnRevision(turn),
-          reasoning:
-            typeof turn.reasoning === 'boolean'
-              ? turn.reasoning
-              : turn.reasoning === 'materialized'
-                ? true
-                : undefined,
+          reasoning: recallReasoning(turn),
         },
         ctl.signal,
       )
@@ -94,8 +102,18 @@
           for (const f of e.facts) {
             const c = byId.get(String(f.citation));
             // a fact with provenance came from memory or a document
-            if (c && (c.quote || c.source || c.by))
-              out.push({ s: f.s, p: f.p, o: f.o, sLabel: e.label, citation: c });
+            if (c && (c.quote || c.source || c.by)) {
+              // the names are short by the result's own prefixes, which links do not know
+              const term = (x: string) => parseCompact(x, r.prefixes);
+              const source = c.source && (compactIri(c.source, r.prefixes) ?? c.source);
+              out.push({
+                s: term(f.s),
+                p: term(f.p),
+                o: term(f.o),
+                sLabel: e.label,
+                citation: { ...c, source },
+              });
+            }
           }
         facts = out.slice(0, 20);
       })
@@ -152,11 +170,11 @@
         {#each facts as f, i (i)}
           <li>
             <div>
-              <a class="link" href={explore(f.s, true)}>{f.sLabel ?? shortLabel(f.s, prefixes)}</a>
-              <span class="faint">{shortLabel(f.p, prefixes)}</span>
-              {f.o.startsWith('http')
-                ? shortLabel(f.o, prefixes)
-                : f.o.replace(/^"|"(@.*|\^\^.*)?$/g, '')}
+              {#if f.s.type === 'uri'}<a class="link" href={explore(f.s.value, true)}
+                  >{f.sLabel ?? termText(f.s)}</a
+                >{:else}{f.sLabel ?? termText(f.s)}{/if}
+              <span class="faint">{termText(f.p)}</span>
+              {termText(f.o)}
             </div>
             {#if f.citation?.quote}<blockquote>{f.citation.quote}</blockquote>{/if}
             <div class="prov small faint">

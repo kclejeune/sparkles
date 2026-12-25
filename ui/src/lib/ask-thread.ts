@@ -93,6 +93,11 @@ export function turnRevision(t: ThreadTurn) {
   const commit = t.result?.commit ?? t.commit ?? t.result?.results?.meta?.commit;
   return commit != null ? `commit:${commit}` : t.readAt;
 }
+/** An answer's reasoning as `recall` takes it, which knows only stored inferences. */
+export function recallReasoning(t: Pick<ThreadTurn, 'reasoning'>): boolean | undefined {
+  if (typeof t.reasoning === 'boolean') return t.reasoning;
+  return t.reasoning === 'materialized' ? true : undefined;
+}
 export function turnParams(ds: string, t: ThreadTurn, iri?: string) {
   const params = new URLSearchParams({ ds });
   if (iri) params.set('iri', iri);
