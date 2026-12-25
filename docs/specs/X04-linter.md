@@ -495,7 +495,10 @@ the Format button.
   server, so a document with many findings costs one scan rather than one per finding.
   Each of those passes checks the deadline as it goes, and the lint never returns findings
   once the deadline has passed. The language server gives each diagnostics request one
-  deadline for the lint, the positions and the publication.
+  deadline for the lint, the positions and the publication, and each code action request
+  one for the lint, the quick fixes in the requested range and the fix of the whole
+  document. Fixing checks the deadline while it chooses its edits, between the parses that
+  compare the fixed document with the original, and within that comparison.
 * The isomorphism check behind the JSON-LD fixes, the provenance probes and the SHACLC
   formatter never canonicalizes exactly, which takes factorial time on a few symmetric
   blank nodes and cannot be stopped. Graphs of any size are compared by colour refinement

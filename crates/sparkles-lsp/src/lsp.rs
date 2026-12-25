@@ -373,15 +373,27 @@ impl Server {
     /// The quick fixes of the lint findings in the requested range, and the action that
     /// applies every safe fix.
     fn code_actions(&mut self, id: RequestId, p: &CodeActionParams) -> Response {
+        Response::new_ok(id, self.code_actions_by(p, Instant::now() + DEADLINE))
+    }
+
+    /// [`Server::code_actions`] with one deadline for the request: the lint, the positions
+    /// of the findings, the declarations and the fix of the whole document. What is not
+    /// ready by then is left out.
+    fn code_actions_by(
+        &mut self,
+        p: &CodeActionParams,
+        deadline: Instant,
+    ) -> Vec<CodeActionOrCommand> {
         let encoding = self.encoding;
         let uri = &p.text_document.uri;
+        let mut actions = Vec::new();
         let Some(doc) = self.docs.get_mut(uri) else {
-            return Response::new_ok(id, Vec::<CodeActionOrCommand>::new());
+            return actions;
         };
-        let Some(linted) = doc.lint(uri, Instant::now() + DEADLINE).clone() else {
-            return Response::new_ok(id, Vec::<CodeActionOrCommand>::new());
+        let Some(linted) = doc.lint(uri, deadline).clone() else {
+            return actions;
         };
-        let text = doc.text.clone();
+        let text = &doc.text;
         let wanted = |k: &str| {
             p.context
                 .only
@@ -392,91 +404,115 @@ impl Server {
             changes: Some(std::iter::once((uri.clone(), edits)).collect()),
             ..WorkspaceEdit::default()
         };
-        let mut actions = Vec::new();
+        let safe = |d: &lint::Diagnostic| {
+            d.fix.is_some() && lint::rule(d.rule).is_some_and(|r| r.safe_fix)
+        };
         if wanted("quickfix") {
-            for d in &linted.diagnostics {
-                let Some(fix) = &d.fix else { continue };
-                if !lint::rule(d.rule).is_some_and(|r| r.safe_fix) {
+            // the requested range in bytes, so that a finding outside it costs no scan
+            let at = |p: Position| text::offset(text, p.line, p.character, encoding);
+            let (start, end) = (at(p.range.start), at(p.range.end));
+            let touched: Vec<&lint::Diagnostic> = linted
+                .diagnostics
+                .iter()
+                .filter(|d| start <= d.end && d.start <= end)
+                .collect();
+            // an undefined prefix that a source knows: declare it (C20 §8); the IRI comes
+            // from outside the document, so `source.fixAll` leaves it out
+            let mut declarations = Vec::new();
+            let mut known = None;
+            let mut offered = BTreeSet::new();
+            for d in touched.iter().filter(|d| d.rule == "undefined-prefix") {
+                let span = &text[d.start..d.end];
+                let label = &span[..span.find(':').unwrap_or(span.len())];
+                if !offered.insert(label) {
                     continue;
                 }
-                let r = range(&text, d.start, d.end, encoding);
-                if r.end < p.range.start || p.range.end < r.start {
-                    continue;
+                // each declaration reads the whole text for its place
+                if Instant::now() > deadline {
+                    return actions;
                 }
+                let known = known.get_or_insert_with(|| self.sources.known(&editor(uri)));
+                if let Some(e) = complete::declare(text, linted.language, label, known) {
+                    let title = format!("Declare {label}: as <{}>", known[label]);
+                    declarations.push((*d, title, e));
+                }
+            }
+            let fixes: Vec<(&lint::Diagnostic, &lint::Fix)> = touched
+                .iter()
+                .filter(|d| safe(d))
+                .filter_map(|d| Some((*d, d.fix.as_ref()?)))
+                .collect();
+            // every position in one pass over the text
+            let offsets: Vec<usize> = fixes
+                .iter()
+                .flat_map(|(d, f)| {
+                    let edits = f.edits.iter().flat_map(|e| [e.start, e.end]);
+                    [d.start, d.end].into_iter().chain(edits)
+                })
+                .chain(
+                    declarations
+                        .iter()
+                        .flat_map(|(d, _, e)| [d.start, d.end, e.start, e.end]),
+                )
+                .collect();
+            let Some(found) = text::positions(text, &offsets, encoding, Some(deadline)) else {
+                return actions;
+            };
+            let range = |start: usize, end: usize| {
+                let pos = |b: usize| {
+                    let (line, character) = found[&b];
+                    Position { line, character }
+                };
+                Range {
+                    start: pos(start),
+                    end: pos(end),
+                }
+            };
+            let quick_fix = |d: &lint::Diagnostic, title: String, edits: Vec<TextEdit>| {
+                CodeActionOrCommand::CodeAction(CodeAction {
+                    title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![lint_diagnostic_at(d, range(d.start, d.end))]),
+                    edit: Some(edit(edits)),
+                    is_preferred: Some(true),
+                    ..CodeAction::default()
+                })
+            };
+            for (d, fix) in fixes {
                 let edits = fix
                     .edits
                     .iter()
                     .map(|e| TextEdit {
-                        range: range(&text, e.start, e.end, encoding),
+                        range: range(e.start, e.end),
                         new_text: e.insert.clone(),
                     })
                     .collect();
-                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                    title: fix.title.clone(),
-                    kind: Some(CodeActionKind::QUICKFIX),
-                    diagnostics: Some(vec![lint_diagnostic(&text, d, encoding)]),
-                    edit: Some(edit(edits)),
-                    is_preferred: Some(true),
-                    ..CodeAction::default()
-                }));
+                actions.push(quick_fix(d, fix.title.clone(), edits));
             }
-            // an undefined prefix that a source knows: declare it (C20 §8); the IRI comes
-            // from outside the document, so `source.fixAll` leaves it out
-            let mut known = None;
-            let mut offered = BTreeSet::new();
-            for d in linted
-                .diagnostics
-                .iter()
-                .filter(|d| d.rule == "undefined-prefix")
-            {
-                let r = range(&text, d.start, d.end, encoding);
-                if r.end < p.range.start || p.range.end < r.start {
-                    continue;
-                }
-                let span = &text[d.start..d.end];
-                let label = &span[..span.find(':').unwrap_or(span.len())];
-                if !offered.insert(label.to_string()) {
-                    continue;
-                }
-                let known = known.get_or_insert_with(|| self.sources.known(&editor(uri)));
-                let Some(e) = complete::declare(&text, linted.language, label, known) else {
-                    continue;
-                };
-                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                    title: format!("Declare {label}: as <{}>", known[label]),
-                    kind: Some(CodeActionKind::QUICKFIX),
-                    diagnostics: Some(vec![lint_diagnostic(&text, d, encoding)]),
-                    edit: Some(edit(vec![TextEdit {
-                        range: range(&text, e.start, e.end, encoding),
-                        new_text: e.insert,
-                    }])),
-                    is_preferred: Some(true),
-                    ..CodeAction::default()
-                }));
+            for (d, title, e) in declarations {
+                let edits = vec![TextEdit {
+                    range: range(e.start, e.end),
+                    new_text: e.insert,
+                }];
+                actions.push(quick_fix(d, title, edits));
             }
         }
-        let fixable = linted
-            .diagnostics
-            .iter()
-            .any(|d| d.fix.is_some() && lint::rule(d.rule).is_some_and(|r| r.safe_fix));
-        if fixable && wanted(FIX_ALL) {
-            let opts = doc.lint_options(uri);
-            if let (Ok(opts), Some(lang)) = (opts, Some(linted.language))
-                && let Ok(fixed) = lint::fix(&text, lang, &opts)
-                && let Some(e) = text::minimal_edit(&text, &fixed.text)
-            {
-                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                    title: "Fix all safe lint problems".to_string(),
-                    kind: Some(CodeActionKind::from(FIX_ALL.to_string())),
-                    edit: Some(edit(vec![TextEdit {
-                        range: range(&text, e.start, e.end, encoding),
-                        new_text: e.insert,
-                    }])),
-                    ..CodeAction::default()
-                }));
-            }
+        if wanted(FIX_ALL)
+            && linted.diagnostics.iter().any(safe)
+            && let Some(fixed) = doc.fix(uri, linted.language, deadline)
+            && let Some(e) = text::minimal_edit(text, &fixed)
+        {
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: "Fix all safe lint problems".to_string(),
+                kind: Some(CodeActionKind::from(FIX_ALL.to_string())),
+                edit: Some(edit(vec![TextEdit {
+                    range: range(text, e.start, e.end, encoding),
+                    new_text: e.insert,
+                }])),
+                ..CodeAction::default()
+            }));
         }
-        Response::new_ok(id, actions)
+        actions
     }
 
     /// Publish the diagnostics of every document that changed since they were last sent
@@ -539,6 +575,16 @@ impl Doc {
             self.linted = Some((opts, linted));
         }
         &self.linted.as_ref().expect("just set").1
+    }
+
+    /// The text with every safe lint fix applied, or `None` when that failed or did not
+    /// end within `deadline`.
+    fn fix(&self, uri: &Uri, lang: Language, deadline: Instant) -> Option<String> {
+        let mut opts = self.lint_options(uri).ok()?;
+        opts.deadline = Some(deadline);
+        // a bug in a fix must not take the editor's server down with it
+        let fixed = std::panic::catch_unwind(|| lint::fix(&self.text, lang, &opts));
+        Some(fixed.ok()?.ok()?.text)
     }
 
     /// The formatter's diagnostics, then the lint findings (syntax errors once).
@@ -644,11 +690,6 @@ fn warning_severity(code: &str) -> DiagnosticSeverity {
         "comment-moved" => DiagnosticSeverity::WARNING,
         _ => DiagnosticSeverity::INFORMATION,
     }
-}
-
-/// A lint finding as an LSP diagnostic, over its whole range.
-fn lint_diagnostic(text: &str, d: &lint::Diagnostic, enc: Encoding) -> Diagnostic {
-    lint_diagnostic_at(d, range(text, d.start, d.end, enc))
 }
 
 /// A lint finding as an LSP diagnostic over `range`.
@@ -829,6 +870,82 @@ mod tests {
         cached.lint(&uri, Instant::now() + DEADLINE);
         let d = cached.diagnostics_by(&uri, Encoding::Utf16, past);
         assert_eq!(lint_found(&d), 0, "{d:?}");
+    }
+
+    fn actions(text: &str, range: Range, only: &str, deadline: Instant) -> Vec<CodeAction> {
+        let uri: Uri = "untitled:q.rq".parse().unwrap();
+        let mut doc = Doc {
+            text: text.to_string(),
+            language_id: "sparql".to_string(),
+            version: 1,
+            result: None,
+            linted: None,
+        };
+        // linted in time, as when its diagnostics were published before the request
+        doc.lint(&uri, Instant::now() + DEADLINE);
+        let mut server = Server {
+            encoding: Encoding::Utf16,
+            docs: HashMap::from([(uri.clone(), doc)]),
+            stale: BTreeSet::new(),
+            sources: sources::Sources::new(|| {
+                std::iter::once(("ex".to_string(), "http://ex/".to_string())).collect()
+            }),
+        };
+        let params = serde_json::from_value(json!({
+            "textDocument": {"uri": uri},
+            "range": range,
+            "context": {"diagnostics": [], "only": [only]},
+        }))
+        .unwrap();
+        let actions = server.code_actions_by(&params, deadline);
+        actions
+            .into_iter()
+            .map(|a| match a {
+                CodeActionOrCommand::CodeAction(a) => a,
+                CodeActionOrCommand::Command(c) => panic!("{c:?}"),
+            })
+            .collect()
+    }
+
+    /// The deadline covers what follows a lint that is already there: the quick fixes'
+    /// positions and declarations, and the fix of the whole document.
+    #[test]
+    fn code_actions_share_the_request_deadline() {
+        let text = "PREFIX u: <http://u/>\nASK { ?s ex:p ?o }";
+        let all = range(text, 0, text.len(), Encoding::Utf16);
+        let titles = |only: &str, deadline: Instant| -> Vec<String> {
+            let found = actions(text, all, only, deadline);
+            found.into_iter().map(|a| a.title).collect()
+        };
+        let time = || Instant::now() + DEADLINE;
+        assert_eq!(titles("quickfix", time()).len(), 2);
+        assert_eq!(titles(FIX_ALL, time()), ["Fix all safe lint problems"]);
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(titles("quickfix", past), [""; 0]);
+        assert_eq!(titles(FIX_ALL, past), [""; 0]);
+    }
+
+    /// Only the findings that touch the requested range get a quick fix, at the positions
+    /// of their diagnostics.
+    #[test]
+    fn code_actions_keep_to_the_requested_range() {
+        let text = "PREFIX é: <http://é/>\r\nPREFIX b: <http://b/>\r\nPREFIX c: <http://c/>\r\nASK { ?s ex:p ?o }";
+        let time = Instant::now() + DEADLINE;
+        let at = |line, character| Position { line, character };
+        let lines = |start: Position, end: Position| -> Vec<u32> {
+            actions(text, Range { start, end }, "quickfix", time)
+                .iter()
+                .map(|a| a.diagnostics.as_ref().unwrap()[0].range.start.line)
+                .collect()
+        };
+        assert_eq!(lines(at(0, 0), at(9, 0)), [0, 1, 2, 3]);
+        assert_eq!(lines(at(1, 9), at(1, 9)), [1]);
+        assert_eq!(lines(at(1, 9), at(2, 9)), [1, 2]);
+        // a finding is touched at its end, and not after it
+        let e = text.find("ex:p").unwrap();
+        let r = range(text, e, e + 4, Encoding::Utf16);
+        assert_eq!(lines(r.end, r.end), [3]);
+        assert_eq!(lines(at(3, r.end.character + 1), at(3, 99)), [0; 0]);
     }
 
     #[test]
