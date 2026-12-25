@@ -12,7 +12,7 @@ generated differential suites. See the
 [OWL classification guide](../../reasoning/owl-classification.md#owl-2-classification) for
 supported fragments, and [results](RESULTS.md) plus [run catalog](RUNS.json) for evidence.
 
-## What is measured
+## Measured scope
 
 - In-memory classification (`el_classify`) parses an annotation-free functional-style file (`.ofn`) first, then times indexing, saturation and transitive reduction in place without file I/O. Peak RSS includes the parsed axioms. `--el-only` restricts to EL for ELK comparisons, and `--no-coverage` disables Sparkles' incomplete-class coverage pass when comparing against ELK (which has no coverage pass).
 - End-to-end file classification (`sparkles ontology classify`) times the full process from file read to taxonomy output (`--no-assertions` restricts to TBox).

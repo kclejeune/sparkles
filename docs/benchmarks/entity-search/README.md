@@ -12,7 +12,7 @@ lite 256 and Gene Ontology 2026-07-26 (the same RDF/XML inputs as
 [ontology workbench spec](../../specs/U12-ontology-workbench/SPEC.md#ontology-browser-search)
 for search limits.
 
-## What is measured
+## Measured scope
 
 `crates/sparkles/examples/entity_search_bench.rs` loads an ontology into a persistent
 dataset, triggers the first search to build the per-branch index, and draws seeded

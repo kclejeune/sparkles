@@ -15,7 +15,7 @@ Read the [results](RESULTS.md), a
 [manual report](../README.md#evidence-and-generated-reports) of the retained run record,
 and the [run catalog](RUNS.json).
 
-## What is measured
+## Measured scope
 
 The harness is in `ui/tests/perf` and `ui/scripts/perf-*`. A seed script loads the datasets
 once into a persistent data directory, starts the release server on them and serves the UI

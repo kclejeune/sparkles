@@ -51,10 +51,13 @@ the application replays, embedded and HTTP startup and ontology previews.
 
 ## Evidence and generated reports
 
-| Artifact | Role and verification contract |
-|---|---|
-| Manual `RESULTS.md` reports | Retain original statistics, footnotes, and timing contracts unless marked generated. Claims missing a build revision, host detail, durability class, or answer check require a fresh run. |
-| Immutable `RUNS.json` catalogs | Index raw runs by SHA-256 of the record bytes. Legacy records stay at existing paths; new runs live under `<workload>/runs/<run-id>/record.json` beside their manifest and raw outputs. |
-| Generated tables and charts | [Synthetic record tables](synthetic/RECORDS.md) and charts cite explicit source hashes, eligibility rules, and carried-over numbers in [report.json](synthetic/report.json), supplementing manual reports without replacing their contracts. |
+- Manual `RESULTS.md` reports: retain original statistics, footnotes and timing contracts
+  unless marked generated. Claims lacking revision, host, durability or answer checks need
+  a fresh run.
+- Immutable `RUNS.json` catalogs: index raw runs by SHA-256 of the record bytes. Legacy
+  records remain in place; new runs live under `<workload>/runs/<run-id>/record.json`.
+- Generated tables and charts: [synthetic record tables](synthetic/RECORDS.md) and charts
+  cite explicit hashes and carried-over numbers in [report.json](synthetic/report.json)
+  without replacing manual reports.
 
-Run `python3 scripts/bench-docs.py --check` to verify the catalog hashes and generated synthetic report, or omit `--check` to regenerate its outputs.
+Run `python3 scripts/bench-docs.py --check` to verify catalog hashes and generated output.

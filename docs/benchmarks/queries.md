@@ -8,7 +8,7 @@ description: HTTP SPARQL query latency across WatDiv, synthetic, BSBM, SP²Bench
 cover chains, stars, snowflakes and complex joins. All five engines agreed on the
 answers to all 88 query instances.
 
-## Choose a query shape
+## Query shapes
 
 - [Synthetic queries](synthetic/RESULTS.md) cover 28 operations across warm lookups, cold starts and 16-client throughput at 1.05M and 10.5M triples.
 - [BSBM](bsbm/RESULTS.md) tests e-commerce Explore and Business Intelligence queries and multi-client mixes at 10M triples. Fluree's driver throughput stays unranked because fixed-instance answers disagree.
