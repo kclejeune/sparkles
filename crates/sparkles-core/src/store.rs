@@ -8235,7 +8235,10 @@ impl Store {
         self.check_writer_callbacks()?;
         let job = {
             let _lifecycle = self.text_lifecycle.lock();
-            self.stop_text_recovery();
+            #[cfg(test)]
+            if let Some(root) = &self.root {
+                text_recovery::hook(root, "configure-admission");
+            }
             let w = self.admitted_writer()?;
             if w.poisoned {
                 return Err(Error::Poisoned);
@@ -8243,6 +8246,9 @@ impl Store {
             if w.closed {
                 return Err(Error::Cancelled);
             }
+            // A refused call leaves the recovery running. A job that waits for the writer
+            // lock checks for its cancellation, so stopping it under the lock ends.
+            self.stop_text_recovery();
             if let Some(ti) = self.text.load_full()
                 && ti.config() == &cfg
             {
@@ -8294,10 +8300,19 @@ impl Store {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         self.check_writer_callbacks()?;
         let _lifecycle = self.text_lifecycle.lock();
+        #[cfg(test)]
+        if let Some(root) = &self.root {
+            text_recovery::hook(root, "configure-admission");
+        }
+        // A refused call leaves the recovery running. A job that waits for the writer lock
+        // checks for its cancellation, so stopping it under the lock ends.
+        let _w = self.admitted_writer()?;
         self.stop_text_recovery();
+        // The recovery may have installed this index until it stopped. An online rebuild
+        // waits for the writer lock with its own lock held, but it also holds the
+        // lifecycle lock, so none runs here and this does not wait for one.
         let current = self.text.load_full();
         let _rebuild = current.as_ref().map(|t| t.lock_rebuild());
-        let _w = self.admitted_writer()?;
         if let Some(current) = &current {
             current.retire()?;
         }
@@ -8364,23 +8379,24 @@ impl Store {
             .text
             .load_full()
             .ok_or_else(|| Error::invalid("full-text search is not enabled"))?;
-        if let Some(job) = self.text_recovery.load_full() {
-            if job.failed_configuration() {
-                if let Some(root) = &self.root {
-                    text_recovery::remove_pending(root)?;
-                }
-                self.stop_text_recovery();
-            } else if !job.pending() && job.message().is_some() {
-                if let Some(root) = &self.root {
-                    text_recovery::promote_pending(root, ti.config())?;
-                }
-                self.stop_text_recovery();
-            }
-        }
         // before the writer lock, which a rebuild holding this waits for
         let guard = ti.lock_rebuild();
         let start = {
             let _w = self.admitted_writer()?;
+            // A refused call keeps what an earlier configuration left to report.
+            if let Some(job) = self.text_recovery.load_full() {
+                if job.failed_configuration() {
+                    if let Some(root) = &self.root {
+                        text_recovery::remove_pending(root)?;
+                    }
+                    self.stop_text_recovery();
+                } else if !job.pending() && job.message().is_some() {
+                    if let Some(root) = &self.root {
+                        text_recovery::promote_pending(root, ti.config())?;
+                    }
+                    self.stop_text_recovery();
+                }
+            }
             ti.start_journal(&guard);
             self.snapshot()
         };

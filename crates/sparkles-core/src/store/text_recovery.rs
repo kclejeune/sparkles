@@ -2052,6 +2052,66 @@ mod tests {
         }
     }
 
+    /// A configuration call that is refused because a transaction started to wait for a
+    /// callback leaves the queued recovery, which then installs the index.
+    #[test]
+    fn a_refused_configuration_keeps_the_recovery() {
+        let _serial = serial();
+        for disable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [busy, root] = ["busy", "queued"].map(|name| dir.path().join(name));
+            for root in [&busy, &root] {
+                std::fs::create_dir(root).unwrap();
+                populate(root);
+                std::fs::remove_dir_all(root.join("text")).unwrap();
+            }
+            // The one worker of the tests is busy, so the second recovery stays queued.
+            let mut worker = Pause::new(&busy, "admitted");
+            let first = Store::open(&busy, Default::default()).unwrap();
+            worker.reached();
+            let store = Store::open(&root, Default::default()).unwrap();
+            let job = store.text_recovery.load_full().unwrap();
+            let files = || {
+                ["text.json", "text.pending.json"].map(|name| std::fs::read(root.join(name)).ok())
+            };
+            let before = files();
+
+            let held = store.writer.lock();
+            let mut admission = Pause::new(&root, "configure-admission");
+            let refused = std::thread::scope(|scope| {
+                let call = scope.spawn(|| {
+                    if disable {
+                        store.disable_text()
+                    } else {
+                        let config = TextConfig {
+                            max_hits: 7,
+                            ..Default::default()
+                        };
+                        store.enable_text(config).map(|_| ())
+                    }
+                });
+                // The call has passed its first check for callbacks.
+                admission.reached();
+                store.writer_callbacks.fetch_add(1, Ordering::SeqCst);
+                admission.resume();
+                call.join().unwrap()
+            });
+            store.writer_callbacks.fetch_sub(1, Ordering::SeqCst);
+            drop(held);
+            assert!(matches!(refused, Err(Error::WriterBusy)), "{refused:?}");
+            let kept = store.text_recovery.load_full().expect("the recovery");
+            assert!(Arc::ptr_eq(&kept, &job));
+            assert!(job.active.load(Ordering::SeqCst));
+            assert_eq!(files(), before);
+
+            worker.resume();
+            wait(&first);
+            wait(&store);
+            assert_eq!(count(&store), 1);
+            assert_eq!(store.text_status().unwrap().config, TextConfig::default());
+        }
+    }
+
     #[test]
     fn install_failure_keeps_rdf_and_retryable_unavailable_state() {
         let _serial = serial();
