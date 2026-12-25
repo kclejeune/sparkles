@@ -890,3 +890,64 @@ fn discovery_polls_cancellation_inside_wide_constraint_list() {
     assert_eq!(last_step.load(AtomicOrdering::Relaxed), 512);
     drop(_guard);
 }
+
+#[test]
+fn discovery_expands_each_shared_child_once() {
+    use std::fmt::Write;
+    let store = Store::in_memory(StoreOptions::default());
+    let snap = store.snapshot();
+
+    // Shared-children chain DAG: 100 chain shapes each referencing the same 40 shared
+    // children and the next chain shape (4,099 edges, 140 distinct shapes). Visitation on
+    // push guarantees each shared child is only expanded once.
+    let mut dag_ttl = String::from(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+         @prefix ex: <http://ex.org/> .\n",
+    );
+    for s in 0..40 {
+        writeln!(dag_ttl, "ex:Shared{s} a sh:NodeShape ; sh:minLength 0 .").unwrap();
+    }
+    for i in 0..100 {
+        write!(dag_ttl, "ex:Chain{i} a sh:NodeShape ;").unwrap();
+        if i == 0 {
+            write!(dag_ttl, " sh:targetNode ex:x, ex:y ;").unwrap();
+        }
+        for s in 0..40 {
+            write!(dag_ttl, " sh:property ex:Shared{s} ;").unwrap();
+        }
+        if i + 1 < 100 {
+            writeln!(dag_ttl, " sh:property ex:Chain{} .", i + 1).unwrap();
+        } else {
+            writeln!(dag_ttl, " .").unwrap();
+        }
+    }
+    let dag_shapes = Shapes::parse(&dag_ttl, RdfFormat::Turtle, None).unwrap();
+
+    let max_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s_hook = Arc::clone(&max_step);
+    let _guard = DiscoveryHookGuard;
+    DISCOVERY_POLL_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |steps| {
+            s_hook.fetch_max(steps, AtomicOrdering::Relaxed);
+        }));
+    });
+    let report = validate(
+        &snap,
+        &dag_shapes,
+        &ValidateOptions {
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.conforms);
+
+    // A step visits one edge or constraint, or leaves one shape, and every 256th is
+    // observed. One expansion per shape takes under 4,300 steps, and expanding the shared
+    // children again for each chain shape would take over 8,192.
+    let steps = max_step.load(AtomicOrdering::Relaxed);
+    assert!(
+        (4096..8192).contains(&steps),
+        "discovery of the shared-children DAG reached step {steps}"
+    );
+}

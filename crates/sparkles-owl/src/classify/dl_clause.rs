@@ -4772,6 +4772,28 @@ mod tests {
         assert!(Lit::x(1) > Lit::ry(u32::MAX));
     }
 
+    #[test]
+    fn the_index_by_successor_literal_is_counted() {
+        // the growth `index_processed` adds to the run's estimate covers what the index
+        // holds, from its first key on, with many distinct keys and then with many clauses
+        // under one key
+        let mut by_succ: FxHashMap<Lit, Vec<u32>> = FxHashMap::default();
+        let mut counted = 0;
+        let held = |m: &FxHashMap<Lit, Vec<u32>>| {
+            table_bytes(m.capacity(), 32) + m.values().map(|v| v.capacity() * 4).sum::<usize>()
+        };
+        let distinct = (0..5000u32).map(|i| (Lit::f(i % 97, i), i));
+        let repeated = (0..5000u32).map(|i| (Lit::f(1, 0), i));
+        for (l, id) in distinct.chain(repeated) {
+            counted += map_vec_push(&mut by_succ, l, id);
+            let held = held(&by_succ);
+            assert!(counted >= held, "{counted} counted for {held} held");
+        }
+        // `Lit::f(1, 0)` is not among the distinct keys
+        assert_eq!(by_succ.len(), 5001);
+        assert_eq!(by_succ[&Lit::f(1, 0)].len(), 5000);
+    }
+
     /// A role's inverse for the tests: roles pair up as 2k and 2k + 1.
     fn inv(r: Role) -> Option<Role> {
         Some(r ^ 1)
