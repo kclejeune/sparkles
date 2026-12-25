@@ -10,7 +10,8 @@ use super::aggext::{Arq, StatAcc};
 use super::ctx::{Charge, Ctx};
 use super::expr::{ChargedVal, Val, finish_charged_string};
 use super::value::{
-    EvalResult, Num, NumOp, TypeError, Value, arith, compare, equals, order_cmp, order_value_cmp,
+    EvalResult, Num, NumOp, TypeError, Value, arith, as_duration, compare, duration_order_key,
+    equals, order_cmp, temporal_instant,
 };
 use crate::error::Result;
 use crate::id::Id;
@@ -49,6 +50,7 @@ pub const FUNCTIONS: &[&str] = &[
     "cypherBound",
     "cypherBool",
     "cypherRank",
+    "cypherOrder",
     "cypherKey",
     "cypherSize",
     "cypherStr",
@@ -156,28 +158,68 @@ fn item_value(item: &str) -> Option<Value> {
     Term::from_str(item).ok().map(|t| Value::from_term(&t))
 }
 
+/// A walk over the elements of lists that stops with the request.
+struct Walk<'c> {
+    ctx: &'c Ctx,
+    steps: usize,
+}
+
+impl<'c> Walk<'c> {
+    fn new(ctx: &'c Ctx) -> Walk<'c> {
+        Walk { ctx, steps: 0 }
+    }
+
+    /// Count an element. The error of a stopped request reaches the caller as a type
+    /// error, and the next check of the query reports it.
+    fn step(&mut self) -> EvalResult<()> {
+        self.steps += 1;
+        if self.steps.is_multiple_of(1024) {
+            self.ctx.check().map_err(|_| TypeError)?;
+        }
+        Ok(())
+    }
+
+    /// Admit the decoding of elements of `len` bytes, which are dropped before the next
+    /// ones of the same list. A term, its value, the buffers of its parser and the exact
+    /// digits of a double live at once.
+    fn admit(&self, held: &Charge<'c>, len: usize) -> EvalResult<()> {
+        let bytes = (len as u64).saturating_mul(4).saturating_add(2048);
+        refuse(self.ctx, held.cover(bytes, 0))
+    }
+}
+
+fn refuse(ctx: &Ctx, r: Result<()>) -> EvalResult<()> {
+    r.map_err(|e| {
+        ctx.fail_memory(&e);
+        TypeError
+    })
+}
+
 /// Cypher's `=` of two lists: false when their lengths or two of their elements differ,
 /// and otherwise null when an element is compared with null.
-fn equal_lists(a: &str, b: &str) -> Option<bool> {
+fn equal_lists(walk: &mut Walk<'_>, a: &str, b: &str) -> EvalResult<Option<bool>> {
     let (Some(mut x), Some(mut y)) = (Items::new(a), Items::new(b)) else {
-        return Some(a == b);
+        return Ok(Some(a == b));
     };
+    let held = charged(walk.ctx, 0)?;
     let mut null = false;
     loop {
+        walk.step()?;
         let (p, q) = match (x.next(), y.next()) {
-            (None, None) => return (!null).then_some(true),
+            (None, None) => return Ok((!null).then_some(true)),
             (Some(Some(p)), Some(Some(q))) => (p, q),
-            (None, _) | (_, None) => return Some(false),
-            _ => return Some(a == b),
+            (None, _) | (_, None) => return Ok(Some(false)),
+            _ => return Ok(Some(a == b)),
         };
         // the text of an IRI or a blank node is its identity
         if p == q && (p.starts_with("_:") || p.starts_with('<') && !p.starts_with("<<(")) {
             continue;
         }
+        walk.admit(&held, p.len().saturating_add(q.len()))?;
         match (item_value(p), item_value(q)) {
-            (Some(v), Some(w)) => match cypher_equals(&v, &w) {
+            (Some(v), Some(w)) => match equal(walk, &v, &w)? {
                 Some(true) => {}
-                Some(false) => return Some(false),
+                Some(false) => return Ok(Some(false)),
                 None => null = true,
             },
             _ => null = true,
@@ -186,60 +228,229 @@ fn equal_lists(a: &str, b: &str) -> Option<bool> {
 }
 
 /// Cypher's `<` and `>` of two lists: the first elements that differ decide, and a list
-/// comes after its own beginning. `None` is null, for elements that do not compare.
-pub(super) fn compare_lists(a: &str, b: &str) -> Option<Ordering> {
-    let (mut x, mut y) = (Items::new(a)?, Items::new(b)?);
+/// comes after its own beginning. An error is null, for elements that do not compare and
+/// for values that are no lists.
+pub(super) fn compare_lists(ctx: &Ctx, a: &Value, b: &Value) -> EvalResult<Option<Ordering>> {
+    lists_in_order(&mut Walk::new(ctx), a, b)
+}
+
+fn lists_in_order(walk: &mut Walk<'_>, a: &Value, b: &Value) -> EvalResult<Option<Ordering>> {
+    let items = |v| list_lex(v).and_then(|l| Items::new(l)).ok_or(TypeError);
+    let (mut x, mut y) = (items(a)?, items(b)?);
+    let held = charged(walk.ctx, 0)?;
     loop {
+        walk.step()?;
         let (p, q) = match (x.next(), y.next()) {
-            (None, None) => return Some(Ordering::Equal),
-            (None, Some(_)) => return Some(Ordering::Less),
-            (Some(_), None) => return Some(Ordering::Greater),
-            (Some(p), Some(q)) => (item_value(p?)?, item_value(q?)?),
+            (None, None) => return Ok(Some(Ordering::Equal)),
+            (None, Some(_)) => return Ok(Some(Ordering::Less)),
+            (Some(_), None) => return Ok(Some(Ordering::Greater)),
+            (Some(p), Some(q)) => (p.ok_or(TypeError)?, q.ok_or(TypeError)?),
         };
-        if cypher_equals(&p, &q)? {
+        walk.admit(&held, p.len().saturating_add(q.len()))?;
+        let p = item_value(p).ok_or(TypeError)?;
+        let q = item_value(q).ok_or(TypeError)?;
+        if equal(walk, &p, &q)?.ok_or(TypeError)? {
             continue;
         }
-        return compare(&p, &q).ok().flatten();
+        return match compare(&p, &q) {
+            Err(TypeError) => lists_in_order(walk, &p, &q),
+            order => order,
+        };
     }
 }
 
-pub(super) fn is_list(v: &Value) -> bool {
-    list_lex(v).is_some()
+/// A string whose order by code point is the order of lists in `ORDER BY`, `min()` and
+/// `max()`, so that sorting decodes no element. The elements compare by the rank of their
+/// types and then by value, null comes after every value, and a list comes after its own
+/// beginning. Lists of equal elements have one key.
+///
+/// An element is the digit of its rank, or `9` for null, and its value. `0` ends a list.
+/// Every value ends itself, so that no value runs into the next element.
+struct OrderKey<'c> {
+    walk: Walk<'c>,
+    out: String,
+    held: Charge<'c>,
 }
 
-/// The order of two literals of which one or both are lists: a list comes last.
-pub(super) fn order_values(a: &Value, b: &Value) -> Ordering {
-    match (list_lex(a), list_lex(b)) {
-        (Some(x), Some(y)) => order_lists(x, y),
-        (x, y) => x.is_some().cmp(&y.is_some()),
-    }
-}
-
-/// The order of two lists in `ORDER BY`, `min()` and `max()`, which is total up to equal
-/// elements. The elements compare by the rank of their types and then by value, null
-/// comes after every value, and a list comes after its own beginning.
-fn order_lists(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = match (Items::new(a), Items::new(b)) {
-        (Some(x), Some(y)) => (x, y),
-        // text that is no list comes last
-        (x, y) => return x.is_none().cmp(&y.is_none()).then_with(|| a.cmp(b)),
+fn order_key<'c>(ctx: &'c Ctx, lex: &str) -> EvalResult<OrderKey<'c>> {
+    let mut key = OrderKey {
+        walk: Walk::new(ctx),
+        out: String::new(),
+        held: charged(ctx, 0)?,
     };
-    loop {
-        let (p, q) = match (x.next(), y.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(p), Some(q)) => (p.and_then(item_value), q.and_then(item_value)),
-        };
-        let order = match (&p, &q) {
-            (Some(v), Some(w)) => rank(v)
-                .cmp(&rank(w))
-                .then_with(|| order_value_cmp(Some(v), Some(w))),
-            _ => p.is_none().cmp(&q.is_none()),
-        };
-        if order != Ordering::Equal {
-            return order;
+    key.list(lex)?;
+    Ok(key)
+}
+
+impl OrderKey<'_> {
+    /// Admit `more` bytes before the buffer grows. Both buffers live while the text moves.
+    fn room(&mut self, more: usize) -> EvalResult<()> {
+        let (len, old) = (self.out.len(), self.out.capacity());
+        let end = len.saturating_add(more);
+        if end > old {
+            let target = end.max(old.saturating_mul(2)).max(64);
+            let ctx = self.walk.ctx;
+            refuse(ctx, self.held.cover((target as u64) + old as u64, 0))?;
+            self.out.reserve_exact(target - len);
+            refuse(ctx, self.held.resize(self.out.capacity() as u64))?;
         }
+        Ok(())
+    }
+
+    fn tag(&mut self, tag: &str) -> EvalResult<()> {
+        self.room(tag.len())?;
+        self.out.push_str(tag);
+        Ok(())
+    }
+
+    /// Text of any length, ended by two zeros. A zero in the text is followed by a one.
+    fn text(&mut self, s: &str) -> EvalResult<()> {
+        let zeros = s.bytes().filter(|b| *b == 0).count();
+        self.room(s.len().saturating_add(zeros).saturating_add(2))?;
+        for (i, part) in s.split('\0').enumerate() {
+            if i > 0 {
+                self.out.push_str("\0\u{1}");
+            }
+            self.out.push_str(part);
+        }
+        self.out.push_str("\0\0");
+        Ok(())
+    }
+
+    fn fixed(&mut self, x: i128) -> EvalResult<()> {
+        self.room(32)?;
+        let _ = write!(self.out, "{:032x}", x.cast_unsigned() ^ (1 << 127));
+        Ok(())
+    }
+
+    fn list(&mut self, lex: &str) -> EvalResult<()> {
+        let Some(items) = Items::new(lex) else {
+            // text that is no list comes last
+            self.tag(":")?;
+            return self.text(lex);
+        };
+        let held = charged(self.walk.ctx, 0)?;
+        for item in items {
+            self.walk.step()?;
+            let item = item.unwrap_or("null");
+            self.walk.admit(&held, item.len())?;
+            match item_value(item) {
+                None => self.tag("9")?,
+                Some(v) => {
+                    self.room(1)?;
+                    let _ = write!(self.out, "{}", rank(&v));
+                    self.value(&v)?;
+                }
+            }
+        }
+        self.tag("0")
+    }
+
+    /// A value in SPARQL's order: its kind, the kind of a literal, and the value.
+    fn value(&mut self, v: &Value) -> EvalResult<()> {
+        if let Some(lex) = list_lex(v) {
+            self.tag("28")?;
+            return self.list(lex);
+        }
+        if v.is_numeric() {
+            self.tag("22")?;
+            return self.number(v);
+        }
+        if let Some(d) = as_duration(v) {
+            self.tag("27")?;
+            let (days, rest) = duration_order_key(d);
+            self.fixed(days)?;
+            return self.fixed(rest);
+        }
+        match v {
+            Value::BNode(s) => {
+                self.tag("0")?;
+                self.text(s)
+            }
+            Value::Iri(s) => {
+                self.tag("1")?;
+                self.text(s)
+            }
+            Value::Triple(t) => {
+                self.tag("3")?;
+                self.value(&Value::from_term(&t.subject.clone().into()))?;
+                self.value(&Value::from_term(&t.predicate.clone().into()))?;
+                self.value(&Value::from_term(&t.object))
+            }
+            Value::Str(s) => {
+                self.tag("20")?;
+                self.text(s)
+            }
+            Value::Lang(s, lang) => {
+                self.tag("21")?;
+                self.text(s)?;
+                self.text(&lang.to_ascii_lowercase())
+            }
+            Value::Bool(b) => self.tag(if *b { "231" } else { "230" }),
+            Value::DateTime(x) => {
+                self.tag("24")?;
+                self.fixed(temporal_instant(x.to_be_bytes()))
+            }
+            Value::Date(x) => {
+                self.tag("25")?;
+                self.fixed(temporal_instant(x.to_be_bytes()))
+            }
+            Value::Time(x) => {
+                self.tag("26")?;
+                self.fixed(temporal_instant(x.to_be_bytes()))
+            }
+            v => {
+                self.tag("29")?;
+                self.text(&v.lexical()?)?;
+                self.text(v.datatype()?.as_str())
+            }
+        }
+    }
+
+    /// A number by its exact value: its sign, the exponent of `0.d₁d₂… × 10ⁿ` and the
+    /// digits. A negative number has the complement of both. NaN comes last.
+    fn number(&mut self, v: &Value) -> EvalResult<()> {
+        let float = match Num::of(v)? {
+            Num::Float(x) => Some(f64::from(f32::from(x))),
+            Num::Double(x) => Some(f64::from(x)),
+            _ => None,
+        };
+        let text: Arc<str> = match float {
+            Some(x) if x.is_nan() => return self.tag("5"),
+            Some(x) if x.is_infinite() => return self.tag(if x > 0.0 { "4" } else { "0" }),
+            // no double has more than 767 significant digits
+            Some(x) => format!("{x:.766e}").into(),
+            None => v.lexical()?,
+        };
+        let (number, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let exponent: i64 = exponent.parse().map_err(|_| TypeError)?;
+        let (negative, number) = match number.strip_prefix('-') {
+            Some(n) => (true, n),
+            None => (false, number.trim_start_matches('+')),
+        };
+        let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+        let digits = || whole.bytes().chain(part.bytes());
+        let len = whole.len() + part.len();
+        let lead = digits().take_while(|d| *d == b'0').count();
+        if lead == len {
+            return self.tag("2");
+        }
+        let trail = digits().rev().take_while(|d| *d == b'0').count();
+        let exponent = exponent + whole.len() as i64 - lead as i64;
+        let ordered = exponent.cast_unsigned() ^ (1 << 63);
+        self.room(len.saturating_add(18))?;
+        let (sign, ordered, end) = if negative {
+            ('1', !ordered, '~')
+        } else {
+            ('3', ordered, ' ')
+        };
+        let _ = write!(self.out, "{sign}{ordered:016x}");
+        for d in digits().skip(lead).take(len - lead - trail) {
+            let d = if negative { b'0' + (b'9' - d) } else { d };
+            self.out.push(char::from(d));
+        }
+        self.out.push(end);
+        Ok(())
     }
 }
 
@@ -322,27 +533,22 @@ fn small_integer(v: &Value) -> EvalResult<i64> {
 }
 
 /// Cypher equality of two values that are not null: SPARQL's `=`, and false where the
-/// types cannot be compared. `None` is null, which only lists that hold a null give.
-fn cypher_equals(a: &Value, b: &Value) -> Option<bool> {
+/// types cannot be compared. `None` is null, which only lists that hold a null give. An
+/// error means that the request is stopped or has no memory for the elements of a list.
+fn cypher_equals(ctx: &Ctx, a: &Value, b: &Value) -> EvalResult<Option<bool>> {
+    equal(&mut Walk::new(ctx), a, b)
+}
+
+fn equal(walk: &mut Walk<'_>, a: &Value, b: &Value) -> EvalResult<Option<bool>> {
     match (a, b) {
         (Value::Other { lex: x, dt: d }, Value::Other { lex: y, dt: e }) => {
             if d == e && &**d == LIST {
-                equal_lists(x, y)
+                equal_lists(walk, x, y)
             } else {
-                Some(d == e && x == y)
+                Ok(Some(d == e && x == y))
             }
         }
-        _ => Some(equals(a, b).unwrap_or(false)),
-    }
-}
-
-/// The memory for the elements that a comparison of two lists decodes, if both are lists.
-fn list_charge<'c>(ctx: &'c Ctx, a: &Value, b: &Value) -> EvalResult<Option<Charge<'c>>> {
-    match (list_lex(a), list_lex(b)) {
-        (Some(x), Some(y)) => {
-            charged(ctx, x.len().saturating_add(y.len()).saturating_mul(4)).map(Some)
-        }
-        _ => Ok(None),
+        _ => Ok(Some(equals(a, b).unwrap_or(false))),
     }
 }
 
@@ -479,8 +685,7 @@ pub(super) fn call<'c>(
         "cypherEq" => {
             let (a, _a) = arg(0)?;
             let (b, _b) = arg(1)?;
-            let _items = list_charge(ctx, &a, &b)?;
-            boolean(cypher_equals(&a, &b).ok_or(TypeError)?)
+            boolean(cypher_equals(ctx, &a, &b)?.ok_or(TypeError)?)
         }
         // `x IN [a, b, …]`: true when one is equal, null when none is and one is null
         "cypherIn" => {
@@ -488,14 +693,11 @@ pub(super) fn call<'c>(
             let mut null = false;
             for i in 1..n {
                 match arg(i) {
-                    Ok((v, _v)) => {
-                        let _items = list_charge(ctx, &x, &v)?;
-                        match cypher_equals(&x, &v) {
-                            Some(true) => return boolean(true),
-                            Some(false) => {}
-                            None => null = true,
-                        }
-                    }
+                    Ok((v, _v)) => match cypher_equals(ctx, &x, &v)? {
+                        Some(true) => return boolean(true),
+                        Some(false) => {}
+                        None => null = true,
+                    },
                     Err(_) => null = true,
                 }
             }
@@ -512,6 +714,18 @@ pub(super) fn call<'c>(
             _ => Err(TypeError),
         },
         "cypherRank" => integer(rank(&arg(0)?.0)),
+        // what a value sorts by among the values of its rank, see `OrderKey`
+        "cypherOrder" => {
+            let (v, c) = arg(0)?;
+            if let Some(lex) = list_lex(&v) {
+                let key = order_key(ctx, lex)?;
+                return finish_charged_string(ctx, None, key.out, key.held);
+            }
+            Ok(ChargedVal {
+                val: Val::V(v),
+                charge: c,
+            })
+        }
         // a key for joins on equality, see `join_key`
         "cypherKey" => {
             let (v, c) = arg(0)?;
@@ -925,26 +1139,51 @@ fn deviation(ctx: &Ctx, ids: impl Iterator<Item = Id>, population: bool) -> Resu
 }
 
 /// The first value that is `want` every other one, by the rank of its type and then by
-/// SPARQL's order.
+/// SPARQL's order, or by its key for a list.
 fn extreme(ctx: &Ctx, ids: impl Iterator<Item = Id>, want: Ordering) -> Result<Id> {
-    let mut best: Option<(Id, i64, Value, Charge<'_>)> = None;
+    struct Best<'c> {
+        id: Id,
+        rank: i64,
+        value: Value,
+        key: Option<OrderKey<'c>>,
+        _credit: Charge<'c>,
+    }
+    let mut best: Option<Best<'_>> = None;
     for (i, id) in ids.enumerate() {
         if i.is_multiple_of(1024) {
             ctx.check()?;
         }
         let credit = ctx.charge(0)?;
-        let Some(v) = ctx.value_checked_into(id, &credit)? else {
+        let Some(value) = ctx.value_checked_into(id, &credit)? else {
             continue;
         };
-        let r = rank(&v);
-        let better = best.as_ref().is_none_or(|(_, br, bv, _)| {
-            r.cmp(br).then_with(|| order_cmp(Some(&v), Some(bv))) == want
+        let key = match list_lex(&value).map(|lex| order_key(ctx, lex)) {
+            Some(Ok(key)) => Some(key),
+            Some(Err(TypeError)) => {
+                // the request is stopped or out of memory
+                ctx.check()?;
+                continue;
+            }
+            None => None,
+        };
+        let rank = rank(&value);
+        let better = best.as_ref().is_none_or(|b| {
+            rank.cmp(&b.rank).then_with(|| match (&key, &b.key) {
+                (Some(x), Some(y)) => x.out.cmp(&y.out),
+                _ => order_cmp(Some(&value), Some(&b.value)),
+            }) == want
         });
         if better {
-            best = Some((id, r, v, credit));
+            best = Some(Best {
+                id,
+                rank,
+                value,
+                key,
+                _credit: credit,
+            });
         }
     }
-    Ok(best.map_or(Id::UNDEF, |(id, ..)| id))
+    Ok(best.map_or(Id::UNDEF, |b| b.id))
 }
 
 #[cfg(test)]
@@ -1200,7 +1439,8 @@ mod tests {
     #[test]
     fn lists_are_equal_by_their_elements() {
         let (one, exact) = (number("1", "integer"), number("1.0", "decimal"));
-        let eq = |a: &str, b: &str| cypher_equals(&list(a), &list(b));
+        let ctx = Ctx::new(Store::in_memory(Default::default()).snapshot());
+        let eq = |a: &str, b: &str| cypher_equals(&ctx, &list(a), &list(b)).unwrap();
         assert_eq!(eq("", ""), Some(true));
         assert_eq!(eq(&one, &exact), Some(true));
         assert_eq!(eq(&one, "\"1\""), Some(false));
@@ -1211,7 +1451,10 @@ mod tests {
         assert_eq!(eq("null \"a\"", "null \"b\""), Some(false));
         assert_eq!(eq("null", "null null"), Some(false));
         assert_eq!(eq("<urn:a> _:b", "<urn:a> _:b"), Some(true));
-        assert_eq!(cypher_equals(&list(&one), &Value::Bool(true)), Some(false));
+        assert_eq!(
+            cypher_equals(&ctx, &list(&one), &Value::Bool(true)),
+            Ok(Some(false))
+        );
         // a list inside a list
         let nest = |items: &str| list(items).to_term().to_string();
         assert_eq!(eq(&nest(&one), &nest(&exact)), Some(true));
@@ -1231,7 +1474,8 @@ mod tests {
     #[test]
     fn lists_compare_by_the_first_difference() {
         let (one, two) = (number("1", "integer"), number("2", "integer"));
-        let cmp = |a: &str, b: &str| compare(&list(a), &list(b)).ok().flatten();
+        let ctx = Ctx::new(Store::in_memory(Default::default()).snapshot());
+        let cmp = |a: &str, b: &str| compare_lists(&ctx, &list(a), &list(b)).ok().flatten();
         assert_eq!(cmp(&one, &two), Some(Ordering::Less));
         assert_eq!(cmp(&two, &one), Some(Ordering::Greater));
         assert_eq!(cmp(&one, &one), Some(Ordering::Equal));
@@ -1242,19 +1486,45 @@ mod tests {
         );
         assert_eq!(cmp(&format!("{one} {two}"), &format!("{one} null")), None);
         assert_eq!(cmp(&one, "\"a\""), None);
-        assert_eq!(compare(&list(&one), &Value::Bool(true)), Err(TypeError));
+        let nest = |items: &str| list(items).to_term().to_string();
+        assert_eq!(cmp(&nest(&one), &nest(&two)), Some(Ordering::Less));
+        assert_eq!(cmp(&nest(&one), &nest("null")), None);
+        assert_eq!(
+            compare_lists(&ctx, &list(&one), &Value::Bool(true)),
+            Err(TypeError)
+        );
+        let t = |b: bool| Some(format!("\"{b}\"{BOOL}"));
+        assert_eq!(cell("spk:cypherList(1, 2) < spk:cypherList(1, 3)"), t(true));
+        assert_eq!(cell("spk:cypherList(1, 2) >= spk:cypherList(1, 1/0)"), None);
+    }
+
+    fn key_of(ctx: &Ctx, v: &Value) -> String {
+        order_key(ctx, list_lex(v).unwrap()).unwrap().out
     }
 
     /// Cypher sorts strings before booleans before numbers before null inside a list.
     #[test]
     fn lists_sort_by_their_elements() {
+        let ctx = Ctx::new(Store::in_memory(Default::default()).snapshot());
         let n = |lex: &str| number(lex, "integer");
+        let nest = |items: &str| list(items).to_term().to_string();
         let sorted = [
             list(""),
+            list("<urn:a>"),
+            list("<urn:a> <urn:a>"),
+            list("<urn:b>"),
+            list(&nest("")),
+            list(&nest(&n("1"))),
+            list(&format!("{} {}", nest(&n("1")), n("0"))),
+            list(&nest(&format!("{} {}", n("1"), n("0")))),
             list("\"a\""),
             list(&format!("\"a\" {}", n("1"))),
             list("\"a\" null"),
+            list("\"ab\""),
             list("\"b\""),
+            list(&number("false", "boolean")),
+            list(&number("true", "boolean")),
+            list(&n("2")),
             list(&format!("{} \"a\"", n("2"))),
             list(&n("10")),
             list("null"),
@@ -1262,29 +1532,128 @@ mod tests {
         ];
         for (i, a) in sorted.iter().enumerate() {
             for (j, b) in sorted.iter().enumerate() {
-                assert_eq!(order_cmp(Some(a), Some(b)), i.cmp(&j), "{a:?} and {b:?}");
-                let key = |v: &Value| super::super::sortkey::SortKey::new(Some(v.clone()));
-                assert_eq!(key(a).cmp(&key(b)), i.cmp(&j), "{a:?} and {b:?}");
+                let order = key_of(&ctx, a).cmp(&key_of(&ctx, b));
+                assert_eq!(order, i.cmp(&j), "{a:?} and {b:?}");
             }
         }
-        // literals of other unknown types stay apart from the lists
-        let other = |lex: &str| Value::Other {
-            lex: lex.into(),
-            dt: "urn:other".into(),
+        assert_eq!(ctx.live_bytes(), 0);
+    }
+
+    /// Inside a list, values of one rank keep the order that `ORDER BY` gives them.
+    #[test]
+    fn the_key_of_a_list_has_the_order_of_its_values() {
+        let ctx = Ctx::new(Store::in_memory(Default::default()).snapshot());
+        let typed = |lex: &str, t: &str| {
+            let dt =
+                oxrdf::NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{t}"));
+            Value::from_term(&oxrdf::Literal::new_typed_literal(lex, dt).into())
         };
-        let directed = Value::from_term(
-            &oxrdf::Literal::new_directional_language_tagged_literal_unchecked(
-                "[z]",
-                "en",
-                oxrdf::BaseDirection::Ltr,
-            )
-            .into(),
-        );
-        for v in [other("0"), other("[z]"), directed] {
-            for l in &sorted {
-                assert_eq!(order_cmp(Some(&v), Some(l)), Ordering::Less);
-                assert_eq!(order_cmp(Some(l), Some(&v)), Ordering::Greater);
+        let mut numbers = Vec::new();
+        for lex in [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "9",
+            "10",
+            "-10",
+            "12",
+            "123",
+            "-12",
+            "-123",
+            "1200",
+            "9007199254740993",
+            "-9007199254740993",
+            "9223372036854775807",
+            "340282366920938463463374607431768211456",
+            "-340282366920938463463374607431768211456",
+        ] {
+            for t in ["integer", "decimal", "float", "double"] {
+                numbers.push(typed(lex, t));
             }
+        }
+        for lex in ["0.1", "-0.1", "0.001", "1.25", "-1.25", "0.12", "0.123"] {
+            for t in ["decimal", "float", "double"] {
+                numbers.push(typed(lex, t));
+            }
+        }
+        for lex in ["INF", "-INF", "NaN", "1E30", "-1E30", "1E-30", "-1E-30"] {
+            for t in ["float", "double"] {
+                numbers.push(typed(lex, t));
+            }
+        }
+        let strings = [
+            "",
+            "\0",
+            "\0\0",
+            "\0a",
+            "\u{1}",
+            "a",
+            "a\0",
+            "a\0b",
+            "ab",
+            "é",
+            "\u{10FFFF}",
+        ]
+        .map(|s| Value::Str(s.into()))
+        .to_vec();
+        let times = [
+            ("2020-01-01T00:00:00Z", "dateTime"),
+            ("2020-01-01T00:00:00+02:00", "dateTime"),
+            ("2019-12-31T23:00:00Z", "dateTime"),
+            ("-0044-03-15T00:00:00Z", "dateTime"),
+            ("2020-01-01", "date"),
+            ("2019-01-01", "date"),
+            ("10:00:00Z", "time"),
+            ("10:00:00+01:00", "time"),
+            ("P1M", "duration"),
+            ("P30D", "dayTimeDuration"),
+            ("P32D", "dayTimeDuration"),
+            ("-P1Y", "yearMonthDuration"),
+        ]
+        .map(|(lex, t)| typed(lex, t))
+        .to_vec();
+        for values in [numbers, strings, times] {
+            let keys: Vec<String> = values
+                .iter()
+                .map(|v| key_of(&ctx, &list(&v.to_term().to_string())))
+                .collect();
+            for (v, k) in values.iter().zip(&keys) {
+                for (w, l) in values.iter().zip(&keys) {
+                    let want = super::super::value::order_value_cmp(Some(v), Some(w));
+                    assert_eq!(k.cmp(l), want, "{} and {}", v.to_term(), w.to_term());
+                }
+            }
+        }
+    }
+
+    /// Comparing and sorting lists admit the elements that they decode and stop with the
+    /// request.
+    #[test]
+    fn comparisons_of_lists_keep_to_the_request() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let store = Store::in_memory(Default::default());
+        let long = list(&format!("\"{}\"", "a".repeat(1 << 20)));
+        let run: [fn(&Ctx, &Value) -> bool; 3] = [
+            |ctx, v| cypher_equals(ctx, v, v).is_ok(),
+            |ctx, v| compare_lists(ctx, v, v).is_ok(),
+            |ctx, v| order_key(ctx, list_lex(v).unwrap()).is_ok(),
+        ];
+        for (i, f) in run.iter().enumerate() {
+            let mut small = Ctx::new(store.snapshot());
+            small.mem_limit = 1 << 20;
+            assert!(!f(&small, &long), "{i}");
+            assert!(small.check().is_err(), "{i}");
+            assert_eq!(small.live_bytes(), 0, "{i}");
+
+            let ctx = Ctx::new(store.snapshot());
+            assert!(f(&ctx, &long), "{i}");
+            assert_eq!(ctx.live_bytes(), 0, "{i}");
+
+            let many = list(&vec![number("1", "integer"); 2_000].join(" "));
+            assert!(f(&ctx, &many), "{i}");
+            ctx.cancel.store(true, Relaxed);
+            assert!(!f(&ctx, &many), "{i}");
         }
     }
 }

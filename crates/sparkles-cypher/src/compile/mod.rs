@@ -45,6 +45,8 @@ pub(crate) enum Ty {
     List,
     Node,
     Rel,
+    /// a literal of the data, of any type but a list
+    Stored,
     Any,
 }
 
@@ -55,6 +57,15 @@ impl Ty {
 
     fn is_string(self) -> bool {
         matches!(self, Ty::Plain | Ty::Str)
+    }
+
+    /// Whether the type of a value is known only when the query runs.
+    fn is_open(self) -> bool {
+        matches!(self, Ty::Stored | Ty::Any)
+    }
+
+    fn may_be_list(self) -> bool {
+        matches!(self, Ty::List | Ty::Any)
     }
 
     /// Whether SPARQL's `=` of the two types is never an error.
@@ -1178,7 +1189,7 @@ impl Compiler<'_> {
                     OrderExpression::Asc(e)
                 }
             };
-            if x.ty == Ty::Any {
+            if x.ty.is_open() {
                 out.push(direction(E::Coalesce(vec![
                     alg::spk("cypherRank", vec![alg::var(&v)]),
                     alg::integer(9),
@@ -1186,7 +1197,12 @@ impl Compiler<'_> {
             } else if !x.some {
                 out.push(direction(alg::not(E::Bound(v.clone()))));
             }
-            out.push(direction(alg::var(&v)));
+            // a list sorts by its elements and not by its text
+            out.push(direction(if x.ty.may_be_list() {
+                alg::spk("cypherOrder", vec![alg::var(&v)])
+            } else {
+                alg::var(&v)
+            }));
         }
         Ok(out)
     }
@@ -1390,7 +1406,7 @@ impl Compiler<'_> {
             alg::var(&v)
         };
         let numbers = |x: &Ex| {
-            if x.ty.is_number() || matches!(x.ty, Ty::Any | Ty::Null) {
+            if x.ty.is_number() || x.ty.is_open() || x.ty == Ty::Null {
                 return Ok(());
             }
             Err(semantic(

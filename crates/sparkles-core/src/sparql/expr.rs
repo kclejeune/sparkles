@@ -1927,7 +1927,12 @@ fn val_cmp(x: Val, y: Val, ctx: &Ctx) -> EvalResult<Option<Ordering>> {
             _ => {}
         }
     }
-    compare(&x.value(ctx)?, &y.value(ctx)?)
+    let (x, y) = (x.value(ctx)?, y.value(ctx)?);
+    match compare(&x, &y) {
+        // the lists of the Cypher view, whose elements need the request's memory
+        Err(TypeError) => super::cypher::compare_lists(ctx, &x, &y),
+        order => order,
+    }
 }
 
 // ------------------------------------------------------------------------------

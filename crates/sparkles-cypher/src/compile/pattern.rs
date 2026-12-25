@@ -1711,11 +1711,12 @@ impl Compiler<'_> {
         rejecting_reads(e, &mut strict);
         self.strict_reads = strict.into_iter().cloned().collect();
         let x = match &e.kind {
-            // where null and false are alike, SPARQL's `=` is Cypher's
+            // Where null and false are alike, SPARQL's `=` is Cypher's, except for lists,
+            // nodes and relationships. A literal of the data is none of them.
             Kind::Binary(Op::Eq, a, b) => {
                 let (a, b) = (self.expr(t, a)?, self.expr(t, b)?);
                 let own = |t: Ty| matches!(t, Ty::Node | Ty::Rel | Ty::List);
-                if own(a.ty) || own(b.ty) {
+                if own(a.ty) || own(b.ty) || a.ty.may_be_list() && b.ty.may_be_list() {
                     self.equality(a, b)
                 } else {
                     Ex::new(alg::equal(a.e, b.e), Ty::Bool, false)
@@ -1737,7 +1738,7 @@ impl Compiler<'_> {
     ) -> Result<Ex> {
         let wanted = (subject.clone(), p.clone());
         if let Some((_, v)) = self.choices.iter().find(|(k, _)| *k == wanted) {
-            return Ok(Ex::new(alg::var(v), Ty::Any, false));
+            return Ok(Ex::new(alg::var(v), Ty::Stored, false));
         }
         if let Some((_, x)) = t.home(subject).props.iter().find(|(k, _)| *k == wanted) {
             return Ok(x.clone());
@@ -1764,7 +1765,7 @@ impl Compiler<'_> {
                 home.bound.insert(v.clone());
                 home.nullable.insert(v.clone());
             }
-            let x = Ex::new(alg::var(&v), Ty::Any, required);
+            let x = Ex::new(alg::var(&v), Ty::Stored, required);
             home.props.push((wanted, x.clone()));
             return Ok(x);
         }
@@ -1802,7 +1803,7 @@ impl Compiler<'_> {
         );
         home.bound.extend([v.clone(), count.clone()]);
         home.nullable.insert(v.clone());
-        let x = Ex::new(alg::var(&v), Ty::Any, false);
+        let x = Ex::new(alg::var(&v), Ty::Stored, false);
         home.props.push((wanted, x.clone()));
         let several = P::Slice {
             inner: Box::new(alg::project(

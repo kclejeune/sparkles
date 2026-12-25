@@ -1580,6 +1580,30 @@ fn lists_compare_and_sort_by_their_elements() {
         db.rows("RETURN [1, 2] < [1, 3], [1, 2] > [1], [1, 2] < [1, null], [1] < ['a']"),
         [json!([true, true, null, null])]
     );
+    // a list with a null is not equal to itself, whatever the compiler knows of its type
+    let mixed = "UNWIND [[null], [1], 1, 'a', null] AS x WITH x";
+    assert_eq!(
+        sorted(db.rows(&format!("{mixed} WHERE x = x RETURN x"))),
+        [json!(["a"]), json!([1]), json!([[1]])]
+    );
+    assert_eq!(
+        db.rows("UNWIND [[1], 2] AS x UNWIND [[1.0], 3] AS y WITH x, y WHERE x = y RETURN x"),
+        [json!([[1]])]
+    );
+    assert_eq!(
+        db.rows(&format!("{mixed} WHERE x < [2] RETURN x")),
+        [json!([[1]])]
+    );
+    assert_eq!(
+        db.rows(&format!("{mixed} RETURN x ORDER BY x")),
+        [
+            json!([[1]]),
+            json!([[null]]),
+            json!(["a"]),
+            json!([1]),
+            json!([null])
+        ]
+    );
     let lists = "UNWIND [[2], ['a'], [], [1, 'b'], null, [1], [null, 1], [10]] AS l";
     let mut up = vec![
         json!([[]]),

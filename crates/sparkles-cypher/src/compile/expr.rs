@@ -488,7 +488,9 @@ impl Compiler<'_> {
         let x = self.expr(t, base)?;
         match x.ty {
             Ty::Null => Ok(Ex::null()),
-            Ty::Any | Ty::Rel | Ty::Node => Err(later(e.pos, "a property of a computed value")),
+            Ty::Any | Ty::Stored | Ty::Rel | Ty::Node => {
+                Err(later(e.pos, "a property of a computed value"))
+            }
             _ => Err(no_properties(e.pos)),
         }
     }
@@ -577,13 +579,13 @@ impl Compiler<'_> {
     pub(super) fn boolean(&self, x: Ex, pos: Pos) -> Result<E> {
         match x.ty {
             Ty::Bool | Ty::Null => Ok(x.e),
-            Ty::Any => Ok(alg::spk("cypherBool", vec![x.e])),
+            Ty::Any | Ty::Stored => Ok(alg::spk("cypherBool", vec![x.e])),
             _ => Err(wrong_type(pos, "a boolean is needed here")),
         }
     }
 
     fn numeric(&self, x: &Ex, pos: Pos) -> Result<()> {
-        if x.ty.is_number() || matches!(x.ty, Ty::Any | Ty::Null) {
+        if x.ty.is_number() || x.ty.is_open() || x.ty == Ty::Null {
             Ok(())
         } else {
             Err(wrong_type(pos, "a number is needed here"))
@@ -594,7 +596,7 @@ impl Compiler<'_> {
     pub(super) fn text(&self, x: Ex, pos: Pos) -> Result<E> {
         match x.ty {
             Ty::Plain | Ty::Null => Ok(x.e),
-            Ty::Str | Ty::Any => Ok(alg::spk("cypherStr", vec![x.e])),
+            Ty::Str | Ty::Any | Ty::Stored => Ok(alg::spk("cypherStr", vec![x.e])),
             _ => Err(wrong_type(pos, "a string is needed here")),
         }
     }
@@ -602,7 +604,7 @@ impl Compiler<'_> {
     /// Cypher's `=`: false for values of different types, null with a null.
     pub(super) fn equality(&self, a: Ex, b: Ex) -> Ex {
         // lists that hold a null can compare as null
-        let lists = [a.ty, b.ty].iter().all(|t| matches!(t, Ty::List | Ty::Any));
+        let lists = a.ty.may_be_list() && b.ty.may_be_list();
         let some = a.some && b.some && !lists;
         let graph = |t: Ty| matches!(t, Ty::Node | Ty::Rel);
         let e = if a.ty == Ty::Null || b.ty == Ty::Null {
@@ -775,7 +777,7 @@ impl Compiler<'_> {
             Ty::List
         } else if x.ty.is_string() || y.ty.is_string() {
             // a list and a string make a list, and an unknown operand may be a list
-            if x.ty == Ty::Any || y.ty == Ty::Any {
+            if x.ty.is_open() || y.ty.is_open() {
                 Ty::Any
             } else {
                 Ty::Plain
@@ -856,7 +858,7 @@ impl Compiler<'_> {
         }
         let Some(list) = self.constant(t, b)? else {
             let y = self.expr(t, b)?;
-            if !matches!(y.ty, Ty::List | Ty::Any | Ty::Null) {
+            if !y.ty.may_be_list() && !matches!(y.ty, Ty::Stored | Ty::Null) {
                 return Err(wrong_type(b.pos, "IN needs a list"));
             }
             return Err(later(b.pos, "IN with a computed list"));
@@ -888,8 +890,7 @@ impl Compiler<'_> {
             });
         }
         // a list that holds a null can compare as null with another list
-        let lists =
-            matches!(x.ty, Ty::List | Ty::Any) && items.iter().any(|c| matches!(c, Const::List(_)));
+        let lists = x.ty.may_be_list() && items.iter().any(|c| matches!(c, Const::List(_)));
         let some = x.some && !lists && !items.contains(&Const::Null);
         let e = if plain {
             E::In(Box::new(x.e), list)
@@ -1081,7 +1082,7 @@ impl Compiler<'_> {
             "size" => {
                 need(n == 1)?;
                 let (x, p) = next();
-                if !matches!(x.ty, Ty::Plain | Ty::Str | Ty::List | Ty::Any | Ty::Null) {
+                if !x.ty.is_string() && !x.ty.is_open() && !matches!(x.ty, Ty::List | Ty::Null) {
                     return Err(wrong_type(p, "size() needs a string or a list"));
                 }
                 Ex::new(alg::spk("cypherSize", vec![x.e]), Ty::Int, false)
@@ -1099,7 +1100,7 @@ impl Compiler<'_> {
                     "tofloat" => ("cypherToFloat", Ty::Float),
                     _ => ("cypherToBoolean", Ty::Bool),
                 };
-                let some = x.some && f == "cypherToString" && x.ty != Ty::Any;
+                let some = x.some && f == "cypherToString" && !x.ty.is_open();
                 Ex::new(alg::spk(f, vec![x.e]), ty, some)
             }
             "lang" | "datatype" => {

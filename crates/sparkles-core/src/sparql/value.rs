@@ -1025,12 +1025,6 @@ pub fn compare(a: &Value, b: &Value) -> EvalResult<Option<Ordering>> {
         {
             Some(super::cdt::compare_cdt(l1, l2, d1, false)?)
         }
-        // the lists of the Cypher view, whose comparison can be null
-        (Other { lex: l1, dt: d1 }, Other { lex: l2, dt: d2 })
-            if d1 == d2 && &**d1 == super::cypher::LIST =>
-        {
-            Some(super::cypher::compare_lists(l1, l2).ok_or(TypeError)?)
-        }
         _ if a.is_numeric() && b.is_numeric() => num_cmp(Num::of(a)?, Num::of(b)?),
         (Str(x), Str(y)) => Some(x.cmp(y)),
         (Lang(x, lx), Lang(y, ly)) if lx.eq_ignore_ascii_case(ly) => Some(x.cmp(y)),
@@ -1213,12 +1207,12 @@ fn order_num_cmp(a: Num<'_>, b: Num<'_>) -> Option<Ordering> {
 /// extension of XSD's partial order: whenever `x.partial_cmp(y) == Some(ord)`,
 /// `temporal_instant(x).cmp(&temporal_instant(y)) == ord`.
 #[inline]
-fn temporal_instant(be: [u8; 18]) -> i128 {
+pub(super) fn temporal_instant(be: [u8; 18]) -> i128 {
     i128::from_be_bytes(be[0..16].try_into().expect("16-byte timestamp slice"))
 }
 
 #[inline]
-fn as_duration(v: &Value) -> Option<Duration> {
+pub(super) fn as_duration(v: &Value) -> Option<Duration> {
     match v {
         Value::Duration(d) => Some(*d),
         Value::YearMonth(d) => Some(Duration::from(*d)),
@@ -1236,7 +1230,7 @@ fn as_duration(v: &Value) -> Option<Duration> {
 /// Computing `(days, subday_1e18s)` of `1969-09-01T00:00:00 + d` by closed-form
 /// proleptic Gregorian arithmetic matches `oxsdatatypes`'s timeline on every comparable
 /// pair while handling extreme durations (such as `P1MT100000000000000000000S`) in O(1).
-fn duration_order_key(d: Duration) -> (i128, i128) {
+pub(super) fn duration_order_key(d: Duration) -> (i128, i128) {
     const UNITS_PER_DAY: i128 = 86_400 * 1_000_000_000_000_000_000;
     const MONTH_DAYS_COMMON: [i128; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
 
@@ -1406,10 +1400,6 @@ pub(crate) fn order_value_cmp(a: Option<&Value>, b: Option<&Value>) -> Ordering 
             if d1 == d2 && super::cdt::is_cdt(d1) =>
         {
             super::cdt::compare_cdt_value(l1, l2, d1)
-        }
-        // the lists of the Cypher view, after the other literals of this rank
-        _ if super::cypher::is_list(a) || super::cypher::is_list(b) => {
-            super::cypher::order_values(a, b)
         }
         _ if a.is_numeric() && b.is_numeric() => {
             if let (Ok(na), Ok(nb)) = (Num::of(a), Num::of(b)) {

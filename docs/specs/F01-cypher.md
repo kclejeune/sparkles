@@ -358,7 +358,11 @@ compared with null, so `[1, null] = [1, null]` is null and `[1, null] = [2, null
 false. `<` and `>` compare lists by their first elements that differ, and a list is
 greater than its own beginning. They are null when those elements do not compare.
 `ORDER BY`, `min()` and `max()` order lists in the same way, but use the order of types
-between elements of different types and place null after every value.
+between elements of different types and place null after every value. They compare a key
+that `spk:cypherOrder` builds once for each list, so a sort decodes no element. The
+comparison operators decode the elements one pair at a time. Both admit that memory and
+stop with the request. A property's value is never a list, so the compiler keeps plain
+SPARQL operators and sort keys for properties.
 
 `DISTINCT`, grouping keys and `UNION` compare values as RDF terms, as SPARQL does. Where
 Cypher's equivalence and RDF term identity differ, as they can for numerically equal
